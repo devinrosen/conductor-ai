@@ -2,8 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::Action;
 use crate::state::{
-    AppState, ColumnFocus, Modal, RepoDetailFocus, SearchPane, View, WorkflowRunDetailFocus,
-    WorktreeDetailFocus,
+    AppState, ColumnFocus, Modal, SearchPane, View, WorkflowRunDetailFocus, WorktreeDetailFocus,
 };
 
 /// Map a key event to an action based on the current app state.
@@ -337,45 +336,11 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
-    // Search bar open — it owns every key (before prompt input, Ctrl+d/u,
+    // Search bar open — it owns every key (before Ctrl+d/u,
     // workflow-column and column-switching bindings) so typed letters never
     // trigger commands.
     if state.editing_search_pane().is_some() {
         return map_search_bar_key(key);
-    }
-
-    // Prompt-input capture — must precede Ctrl+d/Ctrl+u and global character
-    // bindings so the textarea owns every key while focused.
-    //
-    // Bindings (shared by both prompt boxes):
-    //   Enter (no mods) | Ctrl+S        → submit
-    //   Shift+Enter                     → newline (best-effort; terminal-dependent)
-    //   Tab / Shift+Tab                 → next/prev panel
-    //   Esc                             → blur (prev panel)
-    //   anything else                   → textarea
-    if state.column_focus == ColumnFocus::Content {
-        let prompt_actions = match state.view {
-            View::WorktreeDetail
-                if state.worktree_detail_focus == WorktreeDetailFocus::PromptInput =>
-            {
-                Some((Action::SubmitPromptInput, Action::PromptTextAreaInput(key)))
-            }
-            View::RepoDetail
-                if state.repo_detail_focus == RepoDetailFocus::RepoAgentPromptInput =>
-            {
-                Some((
-                    Action::SubmitRepoPromptInput,
-                    Action::RepoPromptTextAreaInput(key),
-                ))
-            }
-            _ => None,
-        };
-        if let Some((submit, textarea_fallback)) = prompt_actions {
-            if let Some(action) = map_prompt_input_key(key, submit) {
-                return action;
-            }
-            return textarea_fallback;
-        }
     }
 
     // `/` opens the focused pane's search; panes without one ignore it (#3658).
@@ -590,22 +555,11 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
 
         let is_active = agent_run.is_some_and(|run| run.is_active());
         let is_waiting_for_feedback = agent_run.is_some_and(|run| run.is_waiting_for_feedback());
-        let is_failed = agent_run.is_some_and(|run| {
-            matches!(
-                run.status,
-                conductor_core::agent::AgentRunStatus::Failed
-                    | conductor_core::agent::AgentRunStatus::Cancelled
-            )
-        });
 
         let focus = state.worktree_detail_focus;
 
-        // PromptInput capture is hoisted above the Ctrl+d/Ctrl+u scroll
-        // early-return at the top of map_key — see the early branch.
-
         match key.code {
             KeyCode::Char('x') if is_active => return Action::StopAgent,
-            KeyCode::Char('R') if is_failed => return Action::RestartAgent,
             KeyCode::Char('f') if is_waiting_for_feedback => return Action::SubmitFeedback,
             KeyCode::Char('F') if is_waiting_for_feedback => return Action::DismissFeedback,
             KeyCode::Char('r') => return Action::ResumeWorktreeWorkflow,
@@ -769,28 +723,6 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
                 _ => {}
             }
         }
-        if state.repo_detail_focus == crate::state::RepoDetailFocus::RepoAgent {
-            let latest_run = state
-                .selected_repo_id
-                .as_ref()
-                .and_then(|id| state.data.latest_repo_agent_runs.get(id));
-            let is_active = latest_run.map(|r| r.is_active()).unwrap_or(false);
-            let is_waiting = latest_run
-                .map(|r| r.is_waiting_for_feedback())
-                .unwrap_or(false);
-            match key.code {
-                KeyCode::Char('j') | KeyCode::Down => return Action::AgentActivityDown,
-                KeyCode::Char('k') | KeyCode::Up => return Action::AgentActivityUp,
-                KeyCode::Char('x') if is_active => return Action::StopAgent,
-                KeyCode::Char('f') if is_waiting => return Action::SubmitFeedback,
-                KeyCode::Char('F') if is_waiting => return Action::DismissFeedback,
-                KeyCode::Enter => return Action::ExpandAgentEvent,
-                _ => {}
-            }
-        }
-        if let KeyCode::Char('p') = key.code {
-            return Action::PromptRepoAgent;
-        }
         if let KeyCode::Char('I') = key.code {
             return Action::ToggleAgentIssues;
         }
@@ -857,31 +789,10 @@ fn map_search_bar_key(key: KeyEvent) -> Action {
     }
 }
 
-/// Shared prompt-input key router. Returns `Some(action)` for keys the
-/// persistent prompt textarea should NOT receive (submit, blur, panel-cycle);
-/// returns `None` to signal "forward to the textarea." Used by both the
-/// worktree and repo-agent prompt boxes — `submit` is the view-specific
-/// submit action.
-fn map_prompt_input_key(key: KeyEvent, submit: Action) -> Option<Action> {
-    let mods = key.modifiers;
-    match key.code {
-        // Submit: bare Enter, or Ctrl+S as a chord-friendly alternative.
-        // Shift+Enter falls through to the textarea so users on terminals
-        // that report modifiers can still type multi-line prompts.
-        KeyCode::Enter if !mods.contains(KeyModifiers::SHIFT) => Some(submit),
-        KeyCode::Char('s') if mods.contains(KeyModifiers::CONTROL) => Some(submit),
-        // Panel navigation owns Tab / Shift+Tab — the textarea must not insert tabs.
-        KeyCode::Tab => Some(Action::NextPanel),
-        KeyCode::BackTab => Some(Action::PrevPanel),
-        // Esc blurs back to the previous pane (same as Shift+Tab).
-        KeyCode::Esc => Some(Action::PrevPanel),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::RepoDetailFocus;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -893,8 +804,8 @@ mod tests {
     use crate::state::WorkflowPickerItem;
 
     fn workflow_picker_state(item_count: usize) -> AppState {
-        let mut items = vec![WorkflowPickerItem::StartAgent];
-        for i in 0..item_count.saturating_sub(2) {
+        let mut items = Vec::new();
+        for i in 0..item_count.saturating_sub(1) {
             items.push(WorkflowPickerItem::Workflow(
                 conductor_core::workflow::WorkflowDef {
                     name: format!("workflow-{i}"),
@@ -911,7 +822,7 @@ mod tests {
                 },
             ));
         }
-        if item_count >= 2 {
+        if item_count >= 1 {
             items.push(WorkflowPickerItem::Skip);
         }
         let mut state = AppState::new();
@@ -919,7 +830,6 @@ mod tests {
             target: crate::state::WorkflowPickerTarget::PostCreate {
                 worktree_id: "wt1".into(),
                 worktree_path: "/tmp/wt".into(),
-                worktree_slug: "wt-slug".into(),
                 repo_path: "/tmp/repo".into(),
                 ticket_id: String::new(),
             },
@@ -1193,86 +1103,7 @@ mod tests {
         ));
     }
 
-    // --- PromptInput focus: Enter / Ctrl+S submit; Tab / Shift+Tab cycle panels;
-    //     Esc blurs; Shift+Enter inserts newline; everything else routes to the textarea ---
-
-    #[test]
-    fn prompt_input_focus_j_routes_to_textarea_not_navigation() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Char('j')), &state),
-            Action::PromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_enter_submits() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Enter), &state),
-            Action::SubmitPromptInput
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_shift_enter_inserts_newline() {
-        // Best-effort multi-line: terminals that report Shift+Enter as a
-        // distinct event let users insert newlines; the textarea handles it.
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
-        assert!(matches!(
-            map_key(shift_enter, &state),
-            Action::PromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_ctrl_s_submits() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert!(matches!(map_key(ctrl_s, &state), Action::SubmitPromptInput));
-    }
-
-    #[test]
-    fn prompt_input_focus_tab_cycles_to_next_panel() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Tab), &state),
-            Action::NextPanel
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_shift_tab_cycles_to_prev_panel() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::BackTab), &state),
-            Action::PrevPanel
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_ctrl_d_routes_to_textarea_not_scroll() {
-        // Regression: Ctrl+D used to be intercepted as half-page scroll before
-        // the PromptInput capture, escaping the textarea while focused.
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert!(matches!(
-            map_key(ctrl_d, &state),
-            Action::PromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_esc_blurs_via_prev_panel() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Esc), &state),
-            Action::PrevPanel
-        ));
-    }
-
-    // --- RepoDetail RepoAgentPromptInput focus: same routing as worktree ---
+    // --- RepoDetail key routing ---
 
     fn repo_detail_state_with_focus(focus: RepoDetailFocus) -> AppState {
         let mut state = AppState::new();
@@ -1282,82 +1113,19 @@ mod tests {
     }
 
     #[test]
-    fn repo_prompt_input_focus_routes_chars_to_textarea() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Char('j')), &state),
-            Action::RepoPromptTextAreaInput(_)
-        ));
-        assert!(matches!(
-            map_key(key(KeyCode::Char('p')), &state),
-            Action::RepoPromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_enter_submits() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Enter), &state),
-            Action::SubmitRepoPromptInput
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_shift_enter_inserts_newline() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
-        assert!(matches!(
-            map_key(shift_enter, &state),
-            Action::RepoPromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_ctrl_s_submits() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert!(matches!(
-            map_key(ctrl_s, &state),
-            Action::SubmitRepoPromptInput
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_tab_cycles_to_next_panel() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Tab), &state),
-            Action::NextPanel
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_shift_tab_cycles_to_prev_panel() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::BackTab), &state),
-            Action::PrevPanel
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_ctrl_d_routes_to_textarea_not_scroll() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert!(matches!(
-            map_key(ctrl_d, &state),
-            Action::RepoPromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
-    fn repo_prompt_input_focus_esc_blurs_via_prev_panel() {
-        let state = repo_detail_state_with_focus(RepoDetailFocus::RepoAgentPromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Esc), &state),
-            Action::PrevPanel
-        ));
+    fn repo_detail_p_does_nothing_in_any_pane() {
+        for focus in [
+            RepoDetailFocus::Info,
+            RepoDetailFocus::Worktrees,
+            RepoDetailFocus::Prs,
+            RepoDetailFocus::Tickets,
+        ] {
+            let state = repo_detail_state_with_focus(focus);
+            assert!(
+                matches!(map_key(key(KeyCode::Char('p')), &state), Action::None),
+                "p in repo detail ({focus:?}) must do nothing"
+            );
+        }
     }
 
     #[test]
@@ -1372,10 +1140,56 @@ mod tests {
     #[test]
     fn worktree_detail_p_key_no_longer_launches_agent() {
         let state = worktree_detail_state_with_focus(WorktreeDetailFocus::InfoPanel);
-        assert!(!matches!(
+        assert!(matches!(
             map_key(key(KeyCode::Char('p')), &state),
-            Action::LaunchAgent
+            Action::None
         ));
+    }
+
+    #[test]
+    fn worktree_detail_shift_r_does_nothing_on_a_failed_run() {
+        use conductor_core::agent::AgentRunStatus;
+        for status in [AgentRunStatus::Failed, AgentRunStatus::Cancelled] {
+            for focus in [
+                WorktreeDetailFocus::InfoPanel,
+                WorktreeDetailFocus::LogPanel,
+            ] {
+                let mut state = worktree_detail_state_with_focus(focus);
+                let run = conductor_core::agent::AgentRun {
+                    id: "run1".into(),
+                    worktree_id: Some("wt1".into()),
+                    repo_id: None,
+                    session_id: None,
+                    prompt: String::new(),
+                    status,
+                    result_text: None,
+                    cost_usd: None,
+                    num_turns: None,
+                    duration_ms: None,
+                    started_at: "2024-01-01T00:00:00Z".into(),
+                    ended_at: Some("2024-01-01T00:01:00Z".into()),
+                    log_file: None,
+                    model: None,
+                    plan: None,
+                    parent_run_id: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    bot_name: None,
+                    subprocess_pid: None,
+                    runtime: "claude".into(),
+                    idle_since: None,
+                    subprocess_started_at: None,
+                    usage_estimated: false,
+                };
+                state.data.latest_agent_runs.insert("wt1".into(), run);
+                assert!(
+                    matches!(map_key(key(KeyCode::Char('R')), &state), Action::None),
+                    "R on a {status:?} run ({focus:?}) must do nothing"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1979,8 +1793,8 @@ mod tests {
     }
 
     #[test]
-    fn open_search_bar_wins_over_prompt_input_focus() {
-        let mut state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
+    fn open_search_bar_wins_over_log_panel_keys() {
+        let mut state = worktree_detail_state_with_focus(WorktreeDetailFocus::LogPanel);
         state.search_mut(SearchPane::Dashboard).open();
         assert!(matches!(
             map_key(key(KeyCode::Char('x')), &state),
@@ -1996,7 +1810,6 @@ mod tests {
             (RepoDetailFocus::Worktrees, SearchPane::RepoWorktrees),
             (RepoDetailFocus::Tickets, SearchPane::RepoTickets),
             (RepoDetailFocus::Prs, SearchPane::RepoPrs),
-            (RepoDetailFocus::RepoAgent, SearchPane::RepoAgentLog),
         ] {
             let mut state = AppState::new();
             state.view = View::RepoDetail;
@@ -2092,15 +1905,6 @@ mod tests {
     }
 
     #[test]
-    fn slash_is_typed_into_the_prompt_input() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Char('/')), &state),
-            Action::PromptTextAreaInput(_)
-        ));
-    }
-
-    #[test]
     fn n_and_shift_n_jump_between_matches_only_in_find_panes() {
         for (desc, state, pane) in searchable_pane_states() {
             let next = map_key(key(KeyCode::Char('n')), &state);
@@ -2133,19 +1937,6 @@ mod tests {
         assert!(matches!(
             map_key(key(KeyCode::Esc), &state),
             Action::SearchCancel
-        ));
-    }
-
-    #[test]
-    fn prompt_input_focus_takes_h_l_as_textarea_input() {
-        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
-        assert!(matches!(
-            map_key(key(KeyCode::Char('h')), &state),
-            Action::PromptTextAreaInput(_)
-        ));
-        assert!(matches!(
-            map_key(key(KeyCode::Char('l')), &state),
-            Action::PromptTextAreaInput(_)
         ));
     }
 

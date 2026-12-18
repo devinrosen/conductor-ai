@@ -78,14 +78,6 @@ pub struct DataCache {
     /// Live turn counts for running agents, keyed by worktree_id.
     /// Populated by the background poller each tick.
     pub live_turns_by_worktree: HashMap<String, i64>,
-    /// repo_id -> latest repo-scoped AgentRun (populated by DB poller)
-    pub latest_repo_agent_runs: HashMap<String, AgentRun>,
-    /// Persisted agent events for the currently viewed repo's repo-scoped agent (from DB)
-    pub repo_agent_events: Vec<AgentRunEvent>,
-    /// run_id -> (run_number, model, started_at) for repo agent run boundary headers
-    pub repo_agent_run_info: HashMap<String, (usize, Option<String>, String)>,
-    /// Pending feedback request for the currently viewed repo's repo agent (if any)
-    pub pending_repo_feedback: Option<FeedbackRequest>,
     /// Estimated remaining time for active workflow runs, keyed by run_id.
     pub workflow_run_estimates: HashMap<String, LiveEstimate>,
     /// Fan-out items keyed by step_run_id (foreach steps only); populated by background poller.
@@ -190,16 +182,6 @@ impl DataCache {
             .collect();
     }
 
-    /// The session id a headless prompt may resume for `run`: `None` for an interactive run or
-    /// one a human has taken over (#3163). The poller-loaded maps avoid a DB query on the
-    /// render thread; the `conductor agent run` backstop still covers a race.
-    pub fn resumable_session_for(&self, run: &AgentRun) -> Option<String> {
-        conductor_core::session::takeover::headless_resumable_session_id(
-            run,
-            self.taken_over_by.contains_key(&run.id),
-        )
-    }
-
     /// Iterate the agent activity list as visual rows, interleaving run-group
     /// separators when there are multiple runs.
     pub fn visual_rows(&self) -> Vec<VisualRow<'_>> {
@@ -216,25 +198,6 @@ impl DataCache {
     /// underlying `AgentRunEvent`.
     pub fn event_at_visual_index(&self, visual_target: usize) -> Option<&AgentRunEvent> {
         event_at_index(&self.agent_events, &self.agent_run_info, visual_target)
-    }
-
-    // --- Repo agent activity helpers (delegates to shared logic) ---
-
-    pub fn repo_agent_visual_rows(&self) -> Vec<VisualRow<'_>> {
-        build_visual_rows(&self.repo_agent_events, &self.repo_agent_run_info)
-    }
-
-    pub fn repo_agent_activity_len(&self) -> usize {
-        self.repo_agent_events.len()
-            + count_run_separators(&self.repo_agent_events, &self.repo_agent_run_info)
-    }
-
-    pub fn repo_agent_event_at_visual_index(&self, visual_target: usize) -> Option<&AgentRunEvent> {
-        event_at_index(
-            &self.repo_agent_events,
-            &self.repo_agent_run_info,
-            visual_target,
-        )
     }
 
     pub fn rebuild_maps(&mut self) {

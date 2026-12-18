@@ -31,7 +31,6 @@ pub fn spawn_db_poller(
     tx: BackgroundSender,
     interval: Duration,
     selected_worktree_id: Arc<Mutex<Option<String>>>,
-    selected_repo_id: Arc<Mutex<Option<String>>>,
 ) {
     use std::collections::{HashMap, HashSet};
 
@@ -61,15 +60,11 @@ pub fn spawn_db_poller(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let sel_repo = selected_repo_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
             if let Some(PollResult {
                 mut action,
                 config,
                 conn,
-            }) = poll_data(sel_wt, sel_repo)
+            }) = poll_data(sel_wt)
             {
                 // Compute live turn counts incrementally, reusing byte offsets from
                 // the previous tick so only newly-appended log bytes are parsed.
@@ -424,12 +419,9 @@ fn build_fallback_events(
 /// open DB connection so the caller can reuse it (e.g. for notification claims) without opening
 /// a second connection on the same tick.
 ///
-/// `selected_worktree_id` and `selected_repo_id` scope the agent-event queries to the
-/// currently-viewed worktree/repo only, preventing a full table scan on every tick.
-pub fn poll_data(
-    selected_worktree_id: Option<String>,
-    selected_repo_id: Option<String>,
-) -> Option<PollResult> {
+/// `selected_worktree_id` scopes the agent-event query to the currently-viewed
+/// worktree only, preventing a full table scan on every tick.
+pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
     let db = db_path();
     let conn = open_database(&db).ok()?;
     let config = load_config().unwrap_or_else(|e| {
@@ -557,7 +549,6 @@ pub fn poll_data(
     let latest_agent_runs = agent_mgr.latest_runs_by_worktree().unwrap_or_default();
     let takeover_links =
         conductor_core::session::takeover::takeover_links(&conn).unwrap_or_default();
-    let latest_repo_agent_runs = agent_mgr.latest_repo_scoped_runs_all().unwrap_or_default();
     let ticket_agent_totals = agent_mgr.totals_by_ticket_all().unwrap_or_default();
     let completed_token_totals_by_worktree = agent_mgr.totals_by_worktree().unwrap_or_default();
 
@@ -577,19 +568,6 @@ pub fn poll_data(
         } else {
             (Vec::new(), None)
         };
-
-    // Same pattern for repo-scoped events, scoped to the currently-selected repo.
-    let (repo_agent_events, repo_agent_events_id) = if let Some(ref repo_id) = selected_repo_id {
-        let mut events = agent_mgr.list_events_for_repo(repo_id).unwrap_or_default();
-        if events.is_empty() {
-            let mut runs = agent_mgr.list_repo_scoped(repo_id).unwrap_or_default();
-            runs.reverse();
-            events = build_fallback_events(&runs);
-        }
-        (events, Some(repo_id.clone()))
-    } else {
-        (Vec::new(), None)
-    };
 
     use conductor_core::workflow::WorkflowRunStatus;
     // Build a per-worktree map of the most recent *root* run for inline indicators.
@@ -717,11 +695,8 @@ pub fn poll_data(
         waiting_gate_steps,
         person_gate_steps,
         live_turns_by_worktree,
-        latest_repo_agent_runs,
         worktree_agent_events,
         worktree_agent_events_id,
-        repo_agent_events,
-        repo_agent_events_id,
         workflow_run_estimates,
         completed_token_totals_by_worktree,
         needs_you,

@@ -68,16 +68,10 @@ pub struct DataRefreshedPayload {
     /// Live turn count for currently running agents, keyed by worktree_id.
     /// Computed in the background poller to avoid blocking the main thread.
     pub live_turns_by_worktree: HashMap<String, i64>,
-    /// repo_id -> latest repo-scoped AgentRun (populated by DB poller)
-    pub latest_repo_agent_runs: HashMap<String, AgentRun>,
     /// Agent events for the currently-selected worktree (populated by background poller).
     pub worktree_agent_events: Vec<AgentRunEvent>,
     /// The worktree_id these events belong to; used as a staleness guard on the main thread.
     pub worktree_agent_events_id: Option<String>,
-    /// Agent events for the currently-selected repo's repo-scoped agent (populated by background poller).
-    pub repo_agent_events: Vec<AgentRunEvent>,
-    /// The repo_id these events belong to; used as a staleness guard on the main thread.
-    pub repo_agent_events_id: Option<String>,
     /// Estimated remaining time for active workflow runs, keyed by run_id.
     pub workflow_run_estimates: HashMap<String, LiveEstimate>,
     /// Cumulative completed token totals per worktree (worktree_id -> (input, output)).
@@ -197,19 +191,7 @@ pub enum Action {
     },
 
     // Agent triggers
-    #[allow(dead_code)]
-    LaunchAgent,
-    /// Submit the persistent prompt input box in WorktreeDetail.
-    SubmitPromptInput,
-    /// Forward a raw key event to the persistent prompt textarea widget.
-    PromptTextAreaInput(crossterm::event::KeyEvent),
-    /// Submit the persistent prompt input box in RepoDetail (repo agent).
-    SubmitRepoPromptInput,
-    /// Forward a raw key event to the RepoDetail repo-agent prompt textarea.
-    RepoPromptTextAreaInput(crossterm::event::KeyEvent),
-    PromptRepoAgent,
     StopAgent,
-    RestartAgent,
     #[allow(dead_code)]
     CopyLastCodeBlock,
     ExpandAgentEvent,
@@ -340,35 +322,9 @@ pub enum Action {
         message: String,
     },
 
-    // Background result for repo agent launch
-    RepoAgentLaunched {
-        result: Result<String, String>,
-    },
-    // Background result for repo agent stop
-    RepoAgentStopComplete {
-        result: Result<String, String>,
-    },
-    // Background result for worktree agent launch
-    AgentLaunchComplete {
-        result: Result<String, String>,
-    },
     // Background result for worktree agent stop
     AgentStopComplete {
         result: Result<String, String>,
-    },
-    // Background result for agent restart
-    AgentRestartComplete {
-        result: Result<String, String>,
-    },
-    /// Live event streamed from a headless agent subprocess via drain_stream_json.
-    AgentEvent {
-        run_id: String,
-        event: conductor_core::agent::AgentEvent,
-    },
-    /// Fired when drain_stream_json returns (agent process has exited).
-    #[allow(dead_code)]
-    AgentComplete {
-        run_id: String,
     },
 
     // Background result for worktree delete readiness check
@@ -443,9 +399,9 @@ pub enum Action {
         items: Vec<crate::state::WorkflowPickerItem>,
         worktree_id: String,
         worktree_path: String,
-        worktree_slug: String,
         ticket_id: String,
         repo_path: String,
+        warnings: Vec<WorkflowWarning>,
     },
 
     // Workflow actions

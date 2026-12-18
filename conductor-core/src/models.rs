@@ -81,59 +81,6 @@ pub fn find_known_model(id_or_alias: &str) -> Option<&'static KnownModel> {
         .find(|m| m.id == id_or_alias || m.alias == id_or_alias)
 }
 
-/// Keywords that suggest a fast/cheap model (haiku).
-const HAIKU_KEYWORDS: &[&str] = &[
-    "commit",
-    "format",
-    "lint",
-    "rename",
-    "typo",
-    "bump version",
-    "changelog",
-    "formatting",
-    "fix typo",
-    "update version",
-];
-
-/// Keywords that suggest a powerful model (opus).
-const OPUS_KEYWORDS: &[&str] = &[
-    "plan",
-    "architect",
-    "design",
-    "refactor",
-    "analyze",
-    "review",
-    "implement",
-    "rewrite",
-    "migrate",
-    "complex",
-];
-
-/// Suggest a model alias based on prompt text using keyword heuristics.
-///
-/// Returns the alias of the suggested model ("haiku", "opus", or "sonnet").
-/// This is a pure function with no side effects.
-pub fn suggest_model(prompt: &str) -> &'static str {
-    let lower = prompt.to_lowercase();
-
-    // Check haiku keywords first (cheap tasks)
-    for kw in HAIKU_KEYWORDS {
-        if lower.contains(kw) {
-            return "haiku";
-        }
-    }
-
-    // Check opus keywords (complex tasks)
-    for kw in OPUS_KEYWORDS {
-        if lower.contains(kw) {
-            return "opus";
-        }
-    }
-
-    // Default to sonnet
-    "sonnet"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,58 +142,6 @@ mod tests {
     #[test]
     fn test_find_known_model_unknown() {
         assert!(find_known_model("gpt-4").is_none());
-    }
-
-    #[test]
-    fn test_suggest_model_commit() {
-        assert_eq!(
-            suggest_model("write a commit message for these changes"),
-            "haiku"
-        );
-    }
-
-    #[test]
-    fn test_suggest_model_format() {
-        assert_eq!(suggest_model("format the code"), "haiku");
-    }
-
-    #[test]
-    fn test_suggest_model_lint() {
-        assert_eq!(suggest_model("fix lint errors"), "haiku");
-    }
-
-    #[test]
-    fn test_suggest_model_plan() {
-        assert_eq!(
-            suggest_model("plan the architecture for authentication"),
-            "opus"
-        );
-    }
-
-    #[test]
-    fn test_suggest_model_refactor() {
-        assert_eq!(suggest_model("refactor the database module"), "opus");
-    }
-
-    #[test]
-    fn test_suggest_model_implement() {
-        assert_eq!(suggest_model("implement the new API endpoint"), "opus");
-    }
-
-    #[test]
-    fn test_suggest_model_default() {
-        assert_eq!(suggest_model("fix the login bug"), "sonnet");
-    }
-
-    #[test]
-    fn test_suggest_model_empty() {
-        assert_eq!(suggest_model(""), "sonnet");
-    }
-
-    #[test]
-    fn test_suggest_model_case_insensitive() {
-        assert_eq!(suggest_model("COMMIT message please"), "haiku");
-        assert_eq!(suggest_model("PLAN the architecture"), "opus");
     }
 
     #[test]

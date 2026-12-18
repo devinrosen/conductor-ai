@@ -19,43 +19,19 @@ fn gate_answer_status(done: &str, after: AfterAnswer) -> String {
 }
 
 impl App {
-    /// Sync the selected worktree/repo IDs into the shared Arcs read by the background poller,
+    /// Sync the selected worktree ID into the shared Arc read by the background poller,
     /// and clear any now-stale cached events when the selection changes.
     ///
     /// Call this once after mutating `state.selected_worktree_id` or `state.selected_repo_id`.
     /// The clear + sync are bundled here so callers cannot accidentally omit either half.
     pub(super) fn sync_selection_arcs(&mut self) {
         let prev_wt = self.selected_worktree_id_shared.lock().unwrap().clone();
-        let prev_repo = self.selected_repo_id_shared.lock().unwrap().clone();
 
         *self.selected_worktree_id_shared.lock().unwrap() = self.state.selected_worktree_id.clone();
-        *self.selected_repo_id_shared.lock().unwrap() = self.state.selected_repo_id.clone();
 
         if prev_wt != self.state.selected_worktree_id {
             self.state.data.agent_events.clear();
         }
-        if prev_repo != self.state.selected_repo_id {
-            self.state.data.repo_agent_events.clear();
-        }
-    }
-
-    /// Find the key (id) in a map by searching for an item with a matching run_id.
-    /// This eliminates the duplicated find_map closures.
-    fn find_run_owner_id<T, F>(
-        runs: &std::collections::HashMap<String, T>,
-        target_run_id: &str,
-        get_run_id: F,
-    ) -> Option<String>
-    where
-        F: Fn(&T) -> &str,
-    {
-        runs.iter().find_map(|(id, run)| {
-            if get_run_id(run) == target_run_id {
-                Some(id.clone())
-            } else {
-                None
-            }
-        })
     }
 
     pub(super) fn handle_action(&mut self, action: Action) -> bool {
@@ -370,22 +346,27 @@ impl App {
                 items,
                 worktree_id,
                 worktree_path,
-                worktree_slug,
                 ticket_id,
                 repo_path,
+                warnings,
             } => {
-                self.state.modal = Modal::WorkflowPicker {
-                    target: crate::state::WorkflowPickerTarget::PostCreate {
-                        worktree_id,
-                        worktree_path,
-                        worktree_slug,
-                        ticket_id,
-                        repo_path,
-                    },
-                    items,
-                    selected: 0,
-                    scroll_offset: 0,
-                };
+                // A `.wf` file that failed to parse is reported in the status line.
+                if let Some(msg) = crate::app::helpers::workflow_parse_warning_message(&warnings) {
+                    self.state.status_message = Some(msg);
+                }
+                if !items.is_empty() {
+                    self.state.modal = Modal::WorkflowPicker {
+                        target: crate::state::WorkflowPickerTarget::PostCreate {
+                            worktree_id,
+                            worktree_path,
+                            ticket_id,
+                            repo_path,
+                        },
+                        items,
+                        selected: 0,
+                        scroll_offset: 0,
+                    };
+                }
             }
             // Settings view
             Action::OpenSettings => self.handle_open_settings(),
@@ -571,75 +552,20 @@ impl App {
             Action::WorkflowRunDetailCopy => self.handle_workflow_run_detail_copy(),
 
             // Agent
-            Action::LaunchAgent => self.handle_launch_agent(),
-            Action::SubmitPromptInput => self.handle_submit_prompt_input(),
-            Action::PromptTextAreaInput(key) => {
-                self.state.prompt_textarea.input(key);
-            }
-            Action::SubmitRepoPromptInput => self.handle_submit_repo_prompt_input(),
-            Action::RepoPromptTextAreaInput(key) => {
-                self.state.repo_agent_prompt_textarea.input(key);
-            }
-            Action::PromptRepoAgent => self.handle_prompt_repo_agent(),
-            Action::StopAgent => {
-                if self.is_repo_agent_context() {
-                    self.handle_stop_repo_agent();
-                } else {
-                    self.handle_stop_agent();
-                }
-            }
-            Action::RestartAgent => self.handle_restart_agent(),
-            Action::SubmitFeedback => {
-                if self.is_repo_agent_context() {
-                    self.handle_submit_repo_feedback();
-                } else {
-                    self.handle_submit_feedback();
-                }
-            }
-            Action::DismissFeedback => {
-                if self.is_repo_agent_context() {
-                    self.handle_dismiss_repo_feedback();
-                } else {
-                    self.handle_dismiss_feedback();
-                }
-            }
+            Action::StopAgent => self.handle_stop_agent(),
+            Action::SubmitFeedback => self.handle_submit_feedback(),
+            Action::DismissFeedback => self.handle_dismiss_feedback(),
             Action::CopyLastCodeBlock => self.handle_copy_last_code_block(),
-            Action::ExpandAgentEvent => {
-                if self.is_repo_agent_context() {
-                    self.handle_expand_repo_agent_event();
-                } else {
-                    self.handle_expand_agent_event();
-                }
-            }
+            Action::ExpandAgentEvent => self.handle_expand_agent_event(),
             Action::AgentActivityDown => {
-                if self.is_repo_agent_context() {
-                    let len = self.state.data.repo_agent_activity_len();
-                    let cur = self
-                        .state
-                        .repo_agent_list_state
-                        .borrow()
-                        .selected()
-                        .unwrap_or(0);
-                    if len > 0 && cur + 1 < len {
-                        self.state.repo_agent_list_state.borrow_mut().select_next();
-                    }
-                } else {
-                    let len = self.state.data.agent_activity_len();
-                    let cur = self.state.agent_list_state.borrow().selected().unwrap_or(0);
-                    if len > 0 && cur + 1 < len {
-                        self.state.agent_list_state.borrow_mut().select_next();
-                    }
+                let len = self.state.data.agent_activity_len();
+                let cur = self.state.agent_list_state.borrow().selected().unwrap_or(0);
+                if len > 0 && cur + 1 < len {
+                    self.state.agent_list_state.borrow_mut().select_next();
                 }
             }
             Action::AgentActivityUp => {
-                if self.is_repo_agent_context() {
-                    self.state
-                        .repo_agent_list_state
-                        .borrow_mut()
-                        .select_previous();
-                } else {
-                    self.state.agent_list_state.borrow_mut().select_previous();
-                }
+                self.state.agent_list_state.borrow_mut().select_previous();
             }
             // Scroll navigation (all views + discover modals)
             Action::GoToTop => match self.state.modal {
@@ -1011,24 +937,18 @@ impl App {
                 self.state.data.active_non_worktree_workflow_runs =
                     payload.active_non_worktree_workflow_runs;
                 self.state.data.live_turns_by_worktree = payload.live_turns_by_worktree;
-                self.state.data.latest_repo_agent_runs = payload.latest_repo_agent_runs;
                 // Apply scoped event payloads only if they are still for the current selection
                 // (guards against a race where navigation changed between poll-fire and dispatch).
                 if payload.worktree_agent_events_id == self.state.selected_worktree_id {
                     self.state.data.agent_events = payload.worktree_agent_events;
-                }
-                if payload.repo_agent_events_id == self.state.selected_repo_id {
-                    self.state.data.repo_agent_events = payload.repo_agent_events;
                 }
                 self.state.data.workflow_run_estimates = payload.workflow_run_estimates;
                 self.state.data.completed_token_totals_by_worktree =
                     payload.completed_token_totals_by_worktree;
                 self.apply_needs_you(payload.needs_you);
                 self.refresh_pending_feedback();
-                self.refresh_pending_repo_feedback();
                 self.state.data.rebuild_maps();
                 self.reload_agent_events();
-                self.reload_repo_agent_events();
                 self.state.rebuild_filtered_tickets();
                 self.clamp_indices();
                 // Always redraw since workflow column is persistent across all views.
@@ -1075,26 +995,11 @@ impl App {
                 self.state.status_message = Some(msg);
                 self.refresh_data();
                 if let Some(tid) = ticket_id {
-                    self.maybe_start_agent_for_worktree(wt_id, wt_path, wt_slug, tid, wt_repo_id);
+                    self.maybe_start_agent_for_worktree(wt_id, wt_path, tid, wt_repo_id);
                 }
             }
             Action::WorktreeCreateFailed { message } => {
                 self.state.modal = Modal::Error { message };
-            }
-            Action::AgentLaunchComplete { result } | Action::AgentRestartComplete { result } => {
-                self.state.modal = Modal::None;
-                match result {
-                    Ok(msg) => {
-                        self.state.status_message = Some(msg);
-                        self.refresh_data();
-                    }
-                    Err(e) => {
-                        self.state.modal = Modal::Error { message: e };
-                    }
-                }
-            }
-            Action::RepoAgentLaunched { result } | Action::RepoAgentStopComplete { result } => {
-                self.handle_repo_agent_result(result);
             }
             Action::AgentStopComplete { result } => {
                 self.state.modal = Modal::None;
@@ -1107,56 +1012,6 @@ impl App {
                         self.state.modal = Modal::Error { message: e };
                     }
                 }
-            }
-            Action::AgentEvent { run_id, event } => {
-                let now = chrono::Utc::now().to_rfc3339();
-                let run_event = conductor_core::agent::AgentRunEvent {
-                    id: conductor_core::new_id(),
-                    run_id: run_id.clone(),
-                    kind: event.kind,
-                    summary: event.summary,
-                    started_at: now,
-                    ended_at: None,
-                    metadata: event.metadata,
-                };
-                // Find which worktree owns this run_id, then append to the display vec
-                // only when the event's worktree is the currently-selected one.
-                let wt_id =
-                    Self::find_run_owner_id(&self.state.data.latest_agent_runs, &run_id, |run| {
-                        &run.id
-                    });
-                if let Some(wt_id) = wt_id {
-                    if self.state.selected_worktree_id.as_deref() == Some(wt_id.as_str()) {
-                        self.state.data.agent_events.push(run_event);
-                        let len = self.state.data.agent_activity_len();
-                        let cur = self.state.agent_list_state.borrow().selected();
-                        // Fix off-by-one: check if user was at bottom before the new event was added
-                        let at_bottom = cur.is_none_or(|idx| idx + 1 >= len - 1);
-                        if at_bottom && len > 0 {
-                            self.state
-                                .agent_list_state
-                                .borrow_mut()
-                                .select(Some(len - 1));
-                        }
-                    }
-                } else {
-                    // Check repo-scoped runs
-                    let repo_id = Self::find_run_owner_id(
-                        &self.state.data.latest_repo_agent_runs,
-                        &run_id,
-                        |run| &run.id,
-                    );
-                    if let Some(repo_id) = repo_id {
-                        if self.state.selected_repo_id.as_deref() == Some(repo_id.as_str()) {
-                            self.state.data.repo_agent_events.push(run_event);
-                        }
-                    }
-                }
-                return true;
-            }
-            Action::AgentComplete { .. } => {
-                // Trigger a DB poll to pick up the finalized run status, cost, and tokens.
-                self.refresh_data();
             }
             Action::BackgroundError { message } => {
                 self.state.modal = Modal::Error { message };
@@ -1582,21 +1437,6 @@ impl App {
             nav: GraphNavState::default(),
             title,
         };
-    }
-
-    /// Handle the result of a repo-scoped agent launch or stop operation.
-    fn handle_repo_agent_result(&mut self, result: Result<String, String>) {
-        self.state.modal = Modal::None;
-        match result {
-            Ok(msg) => {
-                self.state.status_message = Some(msg);
-                self.refresh_data();
-                self.reload_repo_agent_events();
-            }
-            Err(e) => {
-                self.state.modal = Modal::Error { message: e };
-            }
-        }
     }
 }
 

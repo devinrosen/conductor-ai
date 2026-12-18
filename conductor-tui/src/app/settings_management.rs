@@ -38,10 +38,9 @@ impl App {
             AgentPermissionMode::RepoSafe => "repo-safe",
         }
         .to_string();
-        let auto_start = match cfg.general.auto_start_agent {
-            AutoStartAgent::Ask => "ask",
-            AutoStartAgent::Always => "always",
+        let auto_start = match cfg.general.auto_start_agent.effective() {
             AutoStartAgent::Never => "never",
+            _ => "ask",
         }
         .to_string();
         let sync_interval = cfg.general.sync_interval_minutes.to_string();
@@ -241,10 +240,9 @@ impl App {
                 }
                 general_row::AUTO_START => {
                     self.config.general.auto_start_agent =
-                        match self.config.general.auto_start_agent {
-                            AutoStartAgent::Ask => AutoStartAgent::Always,
-                            AutoStartAgent::Always => AutoStartAgent::Never,
+                        match self.config.general.auto_start_agent.effective() {
                             AutoStartAgent::Never => AutoStartAgent::Ask,
+                            _ => AutoStartAgent::Never,
                         };
                     self.save_config_background();
                     self.refresh_settings_display();

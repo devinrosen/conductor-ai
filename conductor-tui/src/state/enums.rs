@@ -135,8 +135,6 @@ pub enum RepoDetailFocus {
     Worktrees,
     Tickets,
     Prs,
-    RepoAgent,
-    RepoAgentPromptInput,
 }
 
 impl RepoDetailFocus {
@@ -145,20 +143,16 @@ impl RepoDetailFocus {
             Self::Info => Self::Worktrees,
             Self::Worktrees => Self::Prs,
             Self::Prs => Self::Tickets,
-            Self::Tickets => Self::RepoAgent,
-            Self::RepoAgent => Self::RepoAgentPromptInput,
-            Self::RepoAgentPromptInput => Self::Info,
+            Self::Tickets => Self::Info,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Info => Self::RepoAgentPromptInput,
+            Self::Info => Self::Tickets,
             Self::Worktrees => Self::Info,
             Self::Prs => Self::Worktrees,
             Self::Tickets => Self::Prs,
-            Self::RepoAgent => Self::Tickets,
-            Self::RepoAgentPromptInput => Self::RepoAgent,
         }
     }
 }
@@ -253,23 +247,20 @@ pub enum WorktreeDetailFocus {
     #[default]
     InfoPanel,
     LogPanel,
-    PromptInput,
 }
 
 impl WorktreeDetailFocus {
     pub fn next(self) -> Self {
         match self {
             Self::InfoPanel => Self::LogPanel,
-            Self::LogPanel => Self::PromptInput,
-            Self::PromptInput => Self::InfoPanel,
+            Self::LogPanel => Self::InfoPanel,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::InfoPanel => Self::PromptInput,
+            Self::InfoPanel => Self::LogPanel,
             Self::LogPanel => Self::InfoPanel,
-            Self::PromptInput => Self::LogPanel,
         }
     }
 }
@@ -335,18 +326,15 @@ pub mod workflow_run_info_row {
 
 /// One selectable item in the workflow picker modal.
 ///
-/// `Workflow` is used in all picker contexts.  `StartAgent` and `Skip` are
-/// extras appended only by the **post-create** flow (after a worktree is
-/// created with a linked ticket) so the user can launch an agent or dismiss
-/// instead of choosing a workflow.
+/// `Workflow` is used in all picker contexts.  `Skip` is an extra appended
+/// only by the **post-create** flow (after a worktree is created with a linked
+/// ticket) so the user can dismiss instead of choosing a workflow.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)] // WorkflowDef grew in runkon 0.10 (schedule); short UI list, boxing adds churn
 pub enum WorkflowPickerItem {
     Workflow(conductor_core::workflow::WorkflowDef),
     /// Non-selectable section header row, grouping workflows by their `group` field.
     Header(String),
-    /// Post-create only: launch an AI agent on the new worktree.
-    StartAgent,
     /// Post-create only: dismiss without running anything.
     Skip,
 }
@@ -360,7 +348,6 @@ impl WorkflowPickerItem {
         match self {
             WorkflowPickerItem::Workflow(def) => def.display_name(),
             WorkflowPickerItem::Header(label) => label.as_str(),
-            WorkflowPickerItem::StartAgent => "Start agent",
             WorkflowPickerItem::Skip => "Skip",
         }
     }
@@ -369,7 +356,6 @@ impl WorkflowPickerItem {
         match self {
             WorkflowPickerItem::Workflow(def) => &def.description,
             WorkflowPickerItem::Header(_) => "",
-            WorkflowPickerItem::StartAgent => "Launch an AI agent to work on this ticket",
             WorkflowPickerItem::Skip => "Dismiss and do nothing",
         }
     }
@@ -427,7 +413,6 @@ pub enum WorkflowPickerTarget {
     PostCreate {
         worktree_id: String,
         worktree_path: String,
-        worktree_slug: String,
         ticket_id: String,
         repo_path: String,
     },
@@ -586,25 +571,6 @@ pub enum InputAction {
     },
     LinkTicket {
         worktree_id: String,
-    },
-    AgentPrompt {
-        worktree_id: String,
-        worktree_path: String,
-        worktree_slug: String,
-        resume_session_id: Option<String>,
-    },
-    /// Second step: optionally override the model for this run.
-    /// `resolved_default` is the already-resolved model (worktree → repo → global config).
-    /// `runtime` is the runtime chosen in the picker (`Some("qwen-local")`, `Some("claude")`, …);
-    /// `None` means the user picked the "Default" row and no override is applied.
-    AgentModelOverride {
-        prompt: String,
-        worktree_id: String,
-        worktree_path: String,
-        worktree_slug: String,
-        resume_session_id: Option<String>,
-        resolved_default: Option<String>,
-        runtime: Option<String>,
     },
     /// Set (or clear) the default model for a worktree.
     SetWorktreeModel {
