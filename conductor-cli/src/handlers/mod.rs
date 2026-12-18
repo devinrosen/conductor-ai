@@ -10,5 +10,6 @@ pub mod session;
 pub mod setup;
 pub mod tickets;
 pub mod usage;
+pub mod web;
 pub mod workflow;
 pub mod worktree;

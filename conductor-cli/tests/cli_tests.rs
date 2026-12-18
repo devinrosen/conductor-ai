@@ -5406,3 +5406,41 @@ fn needs_you_lists_every_open_request() {
     );
     assert!(!lines[1].contains("being fixed"), "{}", lines[1]);
 }
+
+#[test]
+fn web_token_creates_once_then_rotates() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("web-token");
+
+    let first = conductor_cmd(home.path())
+        .args(["web", "token"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let first = String::from_utf8(first.stdout).unwrap().trim().to_string();
+    assert_eq!(first.len(), 64, "{first:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), first);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let second = conductor_cmd(home.path())
+        .args(["web", "token"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), first);
+
+    let rotated = conductor_cmd(home.path())
+        .args(["web", "token", "--rotate"])
+        .output()
+        .unwrap();
+    assert!(rotated.status.success(), "{rotated:?}");
+    let rotated = String::from_utf8(rotated.stdout).unwrap().trim().to_string();
+    assert_eq!(rotated.len(), 64);
+    assert_ne!(rotated, first);
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), rotated);
+}

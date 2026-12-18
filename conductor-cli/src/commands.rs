@@ -93,6 +93,22 @@ pub enum Commands {
         #[command(subcommand)]
         command: SessionCommands,
     },
+    /// conductor-web settings
+    Web {
+        #[command(subcommand)]
+        command: WebCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WebCommands {
+    /// Print the conductor-web API token, creating it (~/.conductor/web-token, mode 0600) on
+    /// first use. conductor-web requires it as a bearer token on every route but /health
+    Token {
+        /// Replace the token with a new one. Restart conductor-web to use it
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 #[derive(Subcommand)]

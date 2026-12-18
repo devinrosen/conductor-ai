@@ -8,6 +8,8 @@ use conductor_core::Conductor;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
+use conductor_core::web_token;
+use conductor_web::auth::{check_bind, with_auth};
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
@@ -15,14 +17,57 @@ use conductor_web::state::AppState;
 /// A plain function, not `#[tokio::main]`: the environment may only change before the
 /// runtime starts its worker threads.
 fn main() -> Result<()> {
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("conductor-web: {e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     conductor_core::config::drop_redundant_db_path_env();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(serve())
+        .block_on(serve(options))
 }
 
-async fn serve() -> Result<()> {
+const USAGE: &str = "\
+Usage: conductor-web [--allow-plain-http]
+
+Serves the conductor API on CONDUCTOR_HOST:CONDUCTOR_PORT (127.0.0.1:3000 by default).
+
+Options:
+  --allow-plain-http  Start with a web token on a non-loopback address without a TLS terminator
+  -h, --help          Print this help
+";
+
+/// The command-line options of conductor-web.
+struct Options {
+    allow_plain_http: bool,
+}
+
+/// The options in `args`, `None` for `--help`, or an error naming an unknown argument.
+fn parse_args(
+    args: impl IntoIterator<Item = String>,
+) -> std::result::Result<Option<Options>, String> {
+    let mut options = Options {
+        allow_plain_http: false,
+    };
+    for arg in args {
+        match arg.as_str() {
+            "--allow-plain-http" => options.allow_plain_http = true,
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Some(options))
+}
+
+async fn serve(options: Options) -> Result<()> {
     conductor_core::build_info::init(conductor_core::git_build_info!());
 
     tracing_subscriber::fmt()
@@ -31,6 +76,24 @@ async fn serve() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    // Check the bind address against the token before opening the database, so a refused
+    // start has no side effects.
+    let host: std::net::IpAddr = std::env::var("CONDUCTOR_HOST")
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_HOST: {e}"))?;
+    let port: u16 = std::env::var("CONDUCTOR_PORT")
+        .unwrap_or_else(|_| "3000".to_string())
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_PORT: {e}"))?;
+    let token = web_token::load_configured(
+        std::env::var_os(web_token::ENV_VAR),
+        &web_token::token_path(),
+    )?;
+    let bind_check = check_bind(host, token.is_some(), options.allow_plain_http)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    bind_check.log(host);
 
     let conductor = Conductor::open()?;
     let _process_guard = conductor_core::process_registry::register_or_warn(
@@ -613,25 +676,6 @@ async fn serve() -> Result<()> {
         }
     });
 
-    let host: std::net::IpAddr = std::env::var("CONDUCTOR_HOST")
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_HOST: {e}"))?;
-    let port: u16 = std::env::var("CONDUCTOR_PORT")
-        .unwrap_or_else(|_| "3000".to_string())
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_PORT: {e}"))?;
-
-    if !host.is_loopback() {
-        tracing::warn!(
-            host = %host,
-            "CONDUCTOR_HOST is bound to a non-loopback address; the conductor-web API has no \
-             authentication and will be reachable by anyone who can reach this host. Use \
-             127.0.0.1 (the default) unless an external auth layer (reverse proxy, VPN, etc.) \
-             is in front of this server."
-        );
-    }
-
     let origins: Vec<HeaderValue> = vec![
         format!("http://localhost:{port}")
             .parse()
@@ -646,7 +690,8 @@ async fn serve() -> Result<()> {
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    let app = app_router()
+    // CORS stays outermost, so a preflight OPTIONS request is answered without the token.
+    let app = with_auth(app_router(), token)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);
@@ -709,8 +754,31 @@ fn compute_step_events(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_step_events;
+    use super::{compute_step_events, parse_args};
     use conductor_core::agent::{AgentRun, AgentRunEvent, AgentRunStatus};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_accepts_the_flag_and_help() {
+        assert!(!parse_args(args(&[])).unwrap().unwrap().allow_plain_http);
+        assert!(
+            parse_args(args(&["--allow-plain-http"]))
+                .unwrap()
+                .unwrap()
+                .allow_plain_http
+        );
+        assert!(parse_args(args(&["--help"])).unwrap().is_none());
+        assert!(parse_args(args(&["-h"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_args_refuses_an_unknown_argument() {
+        let err = parse_args(args(&["--tls"])).err().unwrap();
+        assert!(err.contains("--tls"), "{err}");
+    }
 
     fn make_run(id: &str) -> AgentRun {
         AgentRun {

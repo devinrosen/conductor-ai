@@ -24,6 +24,7 @@ Commands:
   dev            Development utilities
   notifications  Manage notification hooks (alias: notify) [aliases: notify]
   session        Interactive Claude Code sessions: open, resume or focus one in tmux
+  web            conductor-web settings
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -50,3 +51,4 @@ Options:
 | [`conductor dev`](dev.md) |  | Development utilities |
 | [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |
 | [`conductor session`](session.md) |  | Interactive Claude Code sessions: open, resume or focus one in tmux |
+| [`conductor web`](web.md) |  | conductor-web settings |

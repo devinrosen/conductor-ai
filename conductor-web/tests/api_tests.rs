@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 use conductor_web::api_docs::LOCALHOST_ONLY;
+use conductor_web::auth::with_auth;
 use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
 use conductor_web::state::AppState;
@@ -37,6 +38,16 @@ impl TestServer {
     /// live file — routes that open their own connection inside `spawn_blocking` will
     /// see the same data as the shared `db` handle.
     async fn spawn(setup: impl Fn(&Connection)) -> Self {
+        Self::spawn_inner(setup, None).await
+    }
+
+    /// A test server that requires `token` as a bearer token, as `main.rs` builds it when one
+    /// is configured.
+    async fn spawn_with_token(token: &str) -> Self {
+        Self::spawn_inner(|_| {}, Some(token.to_string())).await
+    }
+
+    async fn spawn_inner(setup: impl Fn(&Connection), token: Option<String>) -> Self {
         let tmp = tempfile::NamedTempFile::new().expect("create temp db");
         let db_path = tmp.path().to_path_buf();
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
@@ -44,7 +55,7 @@ impl TestServer {
 
         let state = AppState::new(conn, Config::default(), db_path.clone(), 64);
 
-        let app = app_router().with_state(state);
+        let app = with_auth(app_router(), token).with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2346,6 +2357,75 @@ async fn removed_methods_on_kept_paths_answer_405() {
             .unwrap();
         assert_eq!(resp.status(), 405, "{method} {path}");
     }
+}
+
+// ── Bearer token ────────────────────────────────────────────────────────
+
+const TEST_TOKEN: &str = "test-token-4026";
+
+/// GET `path` on `base`, with `Authorization: Bearer <token>` when `token` is given.
+async fn get_with_token(base: &str, path: &str, token: Option<&str>) -> reqwest::Response {
+    let mut req = reqwest::Client::new().get(format!("{base}{path}"));
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    req.send().await.unwrap()
+}
+
+async fn assert_unauthorized(resp: reqwest::Response) {
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    assert!(resp.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn token_guards_api_routes() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/repos", None).await).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/repos", Some("wrong")).await).await;
+    let resp = get_with_token(&server.base, "/api/repos", Some(TEST_TOKEN)).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.is_array());
+}
+
+#[tokio::test]
+async fn token_guards_the_event_stream() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/events", None).await).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/events", Some("wrong")).await).await;
+    // Read the headers only: the stream stays open.
+    let resp = get_with_token(&server.base, "/api/events", Some(TEST_TOKEN)).await;
+    assert_eq!(resp.status(), 200);
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(content_type.starts_with("text/event-stream"), "{content_type}");
+    drop(resp);
+}
+
+#[tokio::test]
+async fn token_leaves_health_open() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    let resp = get_with_token(&server.base, "/health", None).await;
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn token_guards_the_openapi_document_and_the_fallback() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/openapi.json", None).await).await;
+    assert_unauthorized(get_with_token(&server.base, "/api/x", None).await).await;
+    let resp = get_with_token(&server.base, "/api/x", Some(TEST_TOKEN)).await;
+    assert_eq!(resp.status(), 404);
 }
 
 conductor_core::isolate_test_home!();
