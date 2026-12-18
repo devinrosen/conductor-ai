@@ -1203,20 +1203,35 @@
       },
       "HealthResponse": {
         "properties": {
+          "api": {
+            "description": "The API level, which the app compares against the minimum it needs. It increases\nwith each change the app must know about.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "built_at": {
+            "description": "The commit time of the build (ISO 8601).",
+            "type": "string"
+          },
+          "release": {
+            "description": "The conductor release version, for example `0.34.2`.",
             "type": "string"
           },
           "status": {
+            "description": "Always `\"ok\"`.",
             "type": "string"
           },
           "version": {
+            "description": "The short git SHA of the build, kept for existing readers. It is not the release\nversion: read `release` for that.",
             "type": "string"
           }
         },
         "required": [
           "status",
           "version",
-          "built_at"
+          "built_at",
+          "release",
+          "api"
         ],
         "type": "object"
       },
