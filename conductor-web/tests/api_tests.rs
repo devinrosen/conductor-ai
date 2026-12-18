@@ -626,7 +626,10 @@ async fn contract_health() {
     let server = TestServer::spawn(|_| {}).await;
     let (status, body) = get_json(format!("{}/health", server.base)).await;
     assert_eq!(status, 200);
-    assert_keys(&body, &[&["status", "version", "built_at", "release", "api"]]);
+    assert_keys(
+        &body,
+        &[&["status", "version", "built_at", "release", "api"]],
+    );
     assert_eq!(body["status"], "ok");
     assert_eq!(body["release"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["api"], conductor_web::routes::health::API_LEVEL);
