@@ -1134,16 +1134,32 @@ pub fn current_user_login() -> Result<String> {
     Ok(LOGIN.get_or_init(|| login).clone())
 }
 
-/// An issue's title, body and comments, oldest comment first.
+/// An issue's title, body, label names and comments, oldest comment first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueText {
     pub title: String,
     pub body: String,
+    pub labels: Vec<String>,
     pub comments: Vec<IssueComment>,
 }
 
-/// Read issue `issue_number`'s title, body and comments with `gh issue view` (#3872).
+/// Read issue `issue_number`'s title, body, labels and comments with `gh issue view` (#3872).
 pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<IssueText> {
+    let repo_slug = repo_slug(owner, repo);
+    let output = run_gh(&[
+        "issue",
+        "view",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--json",
+        "title,body,comments,labels",
+    ])?;
+    parse_issue_text(&output.stdout, issue_number)
+}
+
+/// Parse the `gh issue view --json title,body,comments,labels` output of issue `issue_number`.
+fn parse_issue_text(stdout: &[u8], issue_number: &str) -> Result<IssueText> {
     #[derive(Deserialize)]
     struct Author {
         #[serde(default)]
@@ -1156,6 +1172,10 @@ pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<I
         body: String,
     }
     #[derive(Deserialize)]
+    struct Label {
+        name: String,
+    }
+    #[derive(Deserialize)]
     struct Issue {
         #[serde(default)]
         title: String,
@@ -1163,18 +1183,10 @@ pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<I
         body: String,
         #[serde(default)]
         comments: Vec<Comment>,
+        #[serde(default)]
+        labels: Vec<Label>,
     }
-    let repo_slug = repo_slug(owner, repo);
-    let output = run_gh(&[
-        "issue",
-        "view",
-        issue_number,
-        "--repo",
-        &repo_slug,
-        "--json",
-        "title,body,comments",
-    ])?;
-    let issue: Issue = serde_json::from_slice(&output.stdout).map_err(|e| {
+    let issue: Issue = serde_json::from_slice(stdout).map_err(|e| {
         ConductorError::TicketSync(format!(
             "unreadable `gh issue view {issue_number}` output: {e}"
         ))
@@ -1182,6 +1194,7 @@ pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<I
     Ok(IssueText {
         title: issue.title,
         body: issue.body,
+        labels: issue.labels.into_iter().map(|l| l.name).collect(),
         comments: issue
             .comments
             .into_iter()
@@ -2014,6 +2027,27 @@ mod tests {
         );
         assert_eq!(merged_pr_matching(&prs, Some(7), Some("feat/other")), None);
         assert_eq!(merged_pr_matching(&prs, None, None), None);
+    }
+
+    #[test]
+    fn test_parse_issue_text_with_and_without_labels() {
+        let issue = parse_issue_text(
+            br#"{"title":"T","body":"B","labels":[{"id":"1","name":"design-ok"},{"name":"bug"}],
+                "comments":[{"author":{"login":"a"},"body":"hi"},{"author":null,"body":"gone"}]}"#,
+            "7",
+        )
+        .unwrap();
+        assert_eq!(issue.title, "T");
+        assert_eq!(issue.body, "B");
+        assert_eq!(issue.labels, ["design-ok", "bug"]);
+        assert_eq!(issue.comments.len(), 2);
+        assert_eq!(issue.comments[0].author, "a");
+        assert_eq!(issue.comments[1].author, "");
+
+        let bare = parse_issue_text(br#"{"title":"T","body":"B","comments":[]}"#, "7").unwrap();
+        assert!(bare.labels.is_empty());
+        let err = parse_issue_text(b"not json", "7").unwrap_err();
+        assert!(err.to_string().contains("gh issue view 7"), "{err}");
     }
 
     #[test]

@@ -1249,7 +1249,7 @@
             ]
           },
           "fingerprint": {
-            "description": "The fingerprint of the ticket's title, body and comments when it was checked.",
+            "description": "The fingerprint of the ticket's title, body, labels and comments, and of the repo's ready-check rules, when it was checked.",
             "type": [
               "string",
               "null"

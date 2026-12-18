@@ -290,7 +290,8 @@ pub trait QueueHost {
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
     /// The fingerprint ([`super::check::fingerprint`]) of `item`'s ticket as its tracker has it
-    /// now: its title, body and comments, without the check's own comment (#3872).
+    /// now, without the check's own comment and labels (#3872), and of the repo's rules file at
+    /// `origin/<the item's base branch>` (#4011).
     fn ticket_fingerprint(
         &self,
         conn: &Connection,
@@ -299,8 +300,8 @@ pub trait QueueHost {
     ) -> Result<String>;
     /// Start [`super::check::CHECK_WORKFLOW`] on `item`'s ticket in its own process, from the
     /// repo's checkout and with no worktree, and return the run's id (#3872). `inputs` are the
-    /// check's inputs besides `ticket_id`: [`super::check::BLOCKERS_INPUT`] when the workflow
-    /// declares it (#3921).
+    /// check's inputs besides `ticket_id`: [`super::check::BLOCKERS_INPUT`] (#3921) and
+    /// [`super::check::BASE_BRANCH_INPUT`] (#4011), each when the workflow declares it.
     fn launch_check(
         &self,
         conn: &Connection,
@@ -350,6 +351,12 @@ pub trait QueueHost {
             Ok(warnings) => warnings,
             Err(e) => vec![format!("couldn't bring it up to date with origin: {e}")],
         }
+    }
+    /// Fetch `branch`, an item's base, from `origin` before its ticket's fingerprint is read, so
+    /// a change to the repo's rules file there is seen (#4011). Returns a warning when the fetch
+    /// failed: the fingerprint then uses the last fetched `origin/<branch>`.
+    fn fetch_base(&self, repo: &Repo, branch: &str) -> Option<String> {
+        crate::worktree::fetch_base_branch(&repo.local_path, branch)
     }
 }
 
@@ -661,6 +668,9 @@ pub struct RunnerState {
     /// When each repo's checkout was last brought up to date before a ready check, per repo id,
     /// so the checks of one tick fetch once ([`super::check::CHECKOUT_SYNC_EVERY`], #3979).
     pub(super) checkout_synced: HashMap<String, DateTime<Utc>>,
+    /// When each base branch was last fetched before a fingerprint read, per (repo id, branch),
+    /// at most once per [`super::check::CHECKOUT_SYNC_EVERY`] (#4011).
+    pub(super) base_fetched: HashMap<(String, String), DateTime<Utc>>,
     /// The repos (ids) whose ready check was logged as lacking the `queue_blockers` input, so
     /// the runner says so once per repo (#3979).
     pub(super) blockers_input_missing_logged: HashSet<String>,

@@ -213,6 +213,29 @@ pub(super) fn resolve_base_branch(repo_path: &str, configured_default: &str) -> 
 /// this stays well under the runner's stale-heartbeat limit.
 const CHECKOUT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the fetch of a ticket's base branch before its fingerprint may take. Shorter than
+/// [`CHECKOUT_FETCH_TIMEOUT`]: both can run in one runner tick.
+const BASE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Fetch only `branch` from `origin` into `refs/remotes/origin/<branch>`, for at most `timeout`.
+/// Returns why it failed, if it did; the ref is then as it was.
+fn fetch_origin_branch(repo_path: &str, branch: &str, timeout: Duration) -> Option<String> {
+    // A full refspec, so a branch name can't be read as an option.
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    fetch_failure(output_within(
+        git_in(repo_path).args(["fetch", "--no-tags", "origin", &refspec]),
+        timeout,
+    ))
+}
+
+/// Bring `origin/<branch>` of the repo at `repo_path` up to date, for at most
+/// [`BASE_FETCH_TIMEOUT`], so the ready check sees the rules file as `origin` has it (#4011).
+/// Touches no local branch or file. Returns a warning when the fetch failed.
+pub(crate) fn fetch_base_branch(repo_path: &str, branch: &str) -> Option<String> {
+    fetch_origin_branch(repo_path, branch, BASE_FETCH_TIMEOUT)
+        .map(|reason| format!("could not fetch '{branch}' from origin: {reason}"))
+}
+
 /// Fetch `origin` and fast-forward the checkout at `repo_path`'s default branch to
 /// `origin/<default>`, as worktree creation does to its base (#3979). The queue runs its ready
 /// check from the checkout, so this makes the check load the pipeline base `origin` pins.
@@ -234,13 +257,7 @@ fn sync_checkout_within(
     fetch_timeout: Duration,
 ) -> Result<Vec<String>> {
     let base_branch = resolve_base_branch(repo_path, configured_default);
-    // A full refspec, so a branch name can't be read as an option.
-    let refspec = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
-    let fetch = output_within(
-        git_in(repo_path).args(["fetch", "--no-tags", "origin", &refspec]),
-        fetch_timeout,
-    );
-    if let Some(reason) = fetch_failure(fetch) {
+    if let Some(reason) = fetch_origin_branch(repo_path, &base_branch, fetch_timeout) {
         return Ok(vec![format!(
             "could not fetch '{base_branch}' from origin, so the checkout wasn't updated: {reason}"
         )]);
@@ -1503,6 +1520,44 @@ mod tests {
                 .as_deref(),
             Some("0.33.1")
         );
+    }
+
+    #[test]
+    fn fetch_base_branch_picks_up_a_push_and_keeps_the_ref_when_it_fails() {
+        use crate::git::file_at_ref;
+        use crate::test_helpers::{git_fixture, git_rev, lagging_checkout, write_fixture};
+        const RULES: &str = ".conductor/ready-check.md";
+        let dir = TempDir::new().unwrap();
+        let checkout = lagging_checkout(dir.path());
+        let path = checkout.to_str().unwrap();
+        let other = dir.path().join("other");
+        git_fixture(&other, &["checkout", "-q", "-b", "release/1.0.0"]);
+        git_fixture(&other, &["push", "-q", "origin", "release/1.0.0"]);
+        let head = git_rev(&checkout, "HEAD");
+
+        assert_eq!(fetch_base_branch(path, "release/1.0.0"), None);
+        assert_eq!(
+            file_at_ref(&checkout, "origin/release/1.0.0", RULES).unwrap(),
+            None
+        );
+
+        write_fixture(&other, RULES, "- A rule.\n");
+        git_fixture(&other, &["add", "-A"]);
+        git_fixture(&other, &["commit", "-q", "-m", "rules"]);
+        git_fixture(&other, &["push", "-q", "origin", "release/1.0.0"]);
+        assert_eq!(fetch_base_branch(path, "release/1.0.0"), None);
+        let rules = || file_at_ref(&checkout, "origin/release/1.0.0", RULES).unwrap();
+        assert_eq!(rules().as_deref(), Some("- A rule.\n"));
+        assert_eq!(git_rev(&checkout, "HEAD"), head, "the checkout isn't moved");
+
+        let gone = dir.path().join("gone.git");
+        git_fixture(
+            &checkout,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        let warning = fetch_base_branch(path, "release/1.0.0").expect("the remote is gone");
+        assert!(warning.contains("release/1.0.0"), "{warning}");
+        assert_eq!(rules().as_deref(), Some("- A rule.\n"));
     }
 
     #[cfg(unix)]

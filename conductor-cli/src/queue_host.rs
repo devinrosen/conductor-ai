@@ -103,7 +103,7 @@ impl QueueHost for CliQueueHost {
         repo: &Repo,
         item: &QueueItem,
     ) -> CoreResult<String> {
-        queue::check::github_fingerprint(repo, &item.ticket_source_id)
+        queue::check::github_fingerprint(repo, &item.ticket_source_id, &item.base_branch)
     }
 
     fn launch_check(
