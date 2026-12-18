@@ -89,17 +89,27 @@ impl AgentPermissionMode {
     }
 }
 
-/// Controls whether an agent is auto-started after creating a worktree from a ticket.
+/// Controls whether the TUI offers the workflow picker after creating a worktree from a ticket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoStartAgent {
-    /// Prompt the user to confirm (default)
+    /// Offer the workflow picker after creating a worktree (default)
     #[default]
     Ask,
-    /// Always start the agent automatically
+    /// Deprecated: treated as `Ask`.
     Always,
-    /// Never auto-start
+    /// Never offer the picker
     Never,
+}
+
+impl AutoStartAgent {
+    /// The mode to act on: the deprecated `Always` behaves as `Ask`.
+    pub fn effective(self) -> Self {
+        match self {
+            Self::Always => Self::Ask,
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1604,6 +1614,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.general.auto_start_agent, AutoStartAgent::Always);
+    }
+
+    #[test]
+    fn test_auto_start_agent_effective() {
+        assert_eq!(AutoStartAgent::Always.effective(), AutoStartAgent::Ask);
+        assert_eq!(AutoStartAgent::Ask.effective(), AutoStartAgent::Ask);
+        assert_eq!(AutoStartAgent::Never.effective(), AutoStartAgent::Never);
     }
 
     #[test]

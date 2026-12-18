@@ -22,7 +22,7 @@ use super::launch::{
 };
 use crate::agent::status::AgentRunStatus;
 use crate::agent::types::EVENT_KIND_SYSTEM;
-use crate::agent::{AgentManager, AgentRun};
+use crate::agent::AgentManager;
 use crate::config::Config;
 use crate::db::immediate;
 use crate::error::{ConductorError, Result};
@@ -63,17 +63,6 @@ pub fn resumable_session_id(conn: &Connection, session_id: Option<&str>) -> Resu
         return Ok(None);
     }
     Ok(Some(id.to_string()))
-}
-
-/// The one rule for whether a headless run may resume its own session, given whether a human
-/// has taken it over: `None` for an interactive run, a taken-over run, or a missing/empty
-/// session id. The TUI feeds it from its poller-loaded takeover links so the render thread
-/// never queries.
-pub fn headless_resumable_session_id(run: &AgentRun, taken_over: bool) -> Option<String> {
-    if run.is_interactive() || taken_over {
-        return None;
-    }
-    run.session_id.clone().filter(|s| !s.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -937,31 +926,5 @@ mod tests {
         assert_eq!(l1.interactive_status, "idle");
         let l2 = links.iter().find(|l| l.headless_run_id == "h2").unwrap();
         assert_eq!(l2.step_name, None);
-    }
-
-    #[test]
-    fn headless_resumable_session_id_guards_taken_over_interactive_and_empty_ids() {
-        let (conn, _config) = setup();
-        add_headless(&conn, "h1", "completed", Some("sess-1"));
-        add_headless(&conn, "h2", "completed", Some(""));
-        add_headless(&conn, "h3", "completed", Some("sess-3"));
-        conn.execute(
-            "UPDATE agent_runs SET runtime = 'interactive' WHERE id = 'h3'",
-            [],
-        )
-        .unwrap();
-        let mgr = AgentManager::new(&conn);
-        let h1 = mgr.get_run("h1").unwrap().unwrap();
-        let h2 = mgr.get_run("h2").unwrap().unwrap();
-        let h3 = mgr.get_run("h3").unwrap().unwrap();
-        assert!(h3.is_interactive());
-        // An unowned headless session resumes; taken-over, empty-id and interactive runs never do.
-        assert_eq!(
-            headless_resumable_session_id(&h1, false).as_deref(),
-            Some("sess-1")
-        );
-        assert_eq!(headless_resumable_session_id(&h1, true), None);
-        assert_eq!(headless_resumable_session_id(&h2, false), None);
-        assert_eq!(headless_resumable_session_id(&h3, false), None);
     }
 }

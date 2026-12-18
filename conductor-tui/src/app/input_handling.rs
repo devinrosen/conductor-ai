@@ -395,7 +395,7 @@ impl App {
 
         let modal = std::mem::replace(&mut self.state.modal, Modal::None);
 
-        // Extract (value, on_submit) from Input, AgentPrompt, or ModelPicker modals
+        // Extract (value, on_submit) from Input, AgentPrompt (feedback answers), or ModelPicker modals
         let (value, on_submit) = match modal {
             Modal::Input {
                 value, on_submit, ..
@@ -428,20 +428,12 @@ impl App {
                 // that persist runtime context. SetWorktreeModel/SetRepoModel are
                 // intentionally model-only; per-scope runtime persistence is
                 // deferred per #2960.
-                match on_submit {
-                    InputAction::AgentModelOverride {
-                        runtime: ref mut rt_field,
-                        ..
-                    } => {
-                        *rt_field = runtime_opt;
-                    }
-                    InputAction::WorkflowModelOverride {
-                        runtime: ref mut rt_field,
-                        ..
-                    } => {
-                        *rt_field = runtime_opt;
-                    }
-                    _ => {}
+                if let InputAction::WorkflowModelOverride {
+                    runtime: ref mut rt_field,
+                    ..
+                } = on_submit
+                {
+                    *rt_field = runtime_opt;
                 }
                 (value, on_submit)
             }
@@ -615,104 +607,6 @@ impl App {
                     };
                 }
             }
-            InputAction::AgentPrompt {
-                worktree_id,
-                worktree_path,
-                worktree_slug,
-                resume_session_id,
-            } => {
-                if value.is_empty() {
-                    return;
-                }
-                // Resolve the default model: per-worktree → per-repo → global config
-                let wt = self
-                    .state
-                    .data
-                    .worktrees
-                    .iter()
-                    .find(|w| w.id == worktree_id);
-                let wt_model = wt.and_then(|w| w.model.as_deref());
-                let repo_model = wt
-                    .and_then(|w| self.state.data.repos.iter().find(|r| r.id == w.repo_id))
-                    .and_then(|r| r.model.as_deref());
-                let resolved_default = conductor_core::models::resolve_model(
-                    wt_model,
-                    repo_model,
-                    self.config.general.model.as_deref(),
-                );
-
-                // Suggest a model based on the prompt text
-                let suggested = conductor_core::models::suggest_model(&value);
-
-                let (effective_default, effective_source) = match &resolved_default {
-                    Some(m) => {
-                        let source = if wt_model.is_some() {
-                            "worktree"
-                        } else if repo_model.is_some() {
-                            "repo"
-                        } else {
-                            "global config"
-                        };
-                        (Some(m.clone()), source.to_string())
-                    }
-                    None => (None, "not set".to_string()),
-                };
-
-                // Build runtime sections from config
-                let runtime_sections = build_runtime_sections(&self.config);
-
-                // Pre-select the suggested model in the picker
-                let initial_selected = picker_initial_selected(
-                    &runtime_sections,
-                    effective_default.as_deref(),
-                    Some(suggested),
-                    true,
-                );
-
-                self.state.modal = Modal::ModelPicker {
-                    context_label: "agent run".to_string(),
-                    effective_default,
-                    effective_source,
-                    selected: initial_selected,
-                    runtime_sections,
-                    suggested: Some(suggested.to_string()),
-                    allow_default: true,
-                    on_submit: InputAction::AgentModelOverride {
-                        prompt: value,
-                        worktree_id,
-                        worktree_path,
-                        worktree_slug,
-                        resume_session_id,
-                        resolved_default,
-                        runtime: None, // Filled in from picker selection at submit time
-                    },
-                };
-            }
-            InputAction::AgentModelOverride {
-                prompt,
-                worktree_id,
-                worktree_path,
-                worktree_slug,
-                resume_session_id,
-                resolved_default,
-                runtime,
-            } => {
-                // Empty value means "use the resolved default"
-                let model = if value.trim().is_empty() {
-                    resolved_default
-                } else {
-                    Some(value)
-                };
-                self.start_agent_headless(
-                    prompt,
-                    worktree_id,
-                    worktree_path,
-                    worktree_slug,
-                    resume_session_id,
-                    model,
-                    runtime,
-                );
-            }
             InputAction::WorkflowModelOverride {
                 action,
                 inputs,
@@ -864,30 +758,6 @@ impl App {
                     Some(value.trim().to_string())
                 };
                 self.spawn_set_repo_model(slug, model);
-            }
-            InputAction::AgentModelOverride {
-                prompt,
-                worktree_id,
-                worktree_path,
-                worktree_slug,
-                resume_session_id,
-                resolved_default,
-                runtime,
-            } => {
-                let model = if value.trim().is_empty() {
-                    resolved_default
-                } else {
-                    Some(value)
-                };
-                self.start_agent_headless(
-                    prompt,
-                    worktree_id,
-                    worktree_path,
-                    worktree_slug,
-                    resume_session_id,
-                    model,
-                    runtime,
-                );
             }
             InputAction::SettingsSetModel | InputAction::SettingsSetSyncInterval => {
                 self.handle_settings_input_submit(on_submit, value);
@@ -1323,10 +1193,10 @@ mod tests {
         assert_eq!(app.state.status_message.as_deref(), Some(expected.as_str()));
     }
 
-    // The picker injects the resolved runtime into AgentModelOverride so non-claude
-    // selections aren't silently dropped. Default row leaves runtime as None.
+    // The picker resolves the selected row's runtime so non-claude selections
+    // aren't silently dropped. Default row leaves runtime as None.
     #[test]
-    fn model_picker_injects_runtime_into_agent_model_override() {
+    fn model_picker_injects_runtime_into_model_override() {
         use crate::state::RuntimeSection;
         let sections = vec![
             RuntimeSection {
@@ -1354,37 +1224,16 @@ mod tests {
     }
 
     /// Helper: simulate the ModelPicker submission shape and return the runtime
-    /// field that was injected into the resulting `AgentModelOverride`.
+    /// the picker injects into a model-bearing `InputAction`.
     fn pick_and_extract_runtime(
         runtime_sections: Vec<crate::state::RuntimeSection>,
         selected: usize,
         allow_default: bool,
     ) -> Option<String> {
-        use crate::state::InputAction;
-        let mut on_submit = InputAction::AgentModelOverride {
-            prompt: String::new(),
-            worktree_id: "w1".into(),
-            worktree_path: "/tmp/wt".into(),
-            worktree_slug: "feat-test".into(),
-            resume_session_id: None,
-            resolved_default: None,
-            runtime: None,
-        };
-        let runtime_opt = if allow_default && selected == 0 {
+        if allow_default && selected == 0 {
             None
         } else {
             resolve_picker_selection(&runtime_sections, selected, allow_default).map(|(rt, _)| rt)
-        };
-        if let InputAction::AgentModelOverride {
-            runtime: ref mut rt_field,
-            ..
-        } = on_submit
-        {
-            *rt_field = runtime_opt;
-        }
-        match on_submit {
-            InputAction::AgentModelOverride { runtime, .. } => runtime,
-            _ => panic!("expected AgentModelOverride"),
         }
     }
 

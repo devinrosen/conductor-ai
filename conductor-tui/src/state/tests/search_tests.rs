@@ -206,8 +206,6 @@ fn focused_search_pane_follows_focus() {
         (RepoDetailFocus::Worktrees, Some(SearchPane::RepoWorktrees)),
         (RepoDetailFocus::Tickets, Some(SearchPane::RepoTickets)),
         (RepoDetailFocus::Prs, Some(SearchPane::RepoPrs)),
-        (RepoDetailFocus::RepoAgent, Some(SearchPane::RepoAgentLog)),
-        (RepoDetailFocus::RepoAgentPromptInput, None),
     ] {
         state.repo_detail_focus = focus;
         assert_eq!(state.focused_search_pane(), pane, "{focus:?}");
@@ -239,7 +237,6 @@ fn focused_search_pane_follows_focus() {
 #[test]
 fn find_panes_are_the_long_text_panes() {
     assert!(SearchPane::AgentLog.is_find());
-    assert!(SearchPane::RepoAgentLog.is_find());
     assert!(SearchPane::StepAgentLog.is_find());
     assert!(SearchPane::EventDetail.is_find());
     assert!(!SearchPane::Dashboard.is_find());

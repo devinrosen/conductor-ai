@@ -24,8 +24,6 @@ pub enum SearchPane {
     RunSteps,
     /// Worktree detail Agent Activity log (find).
     AgentLog,
-    /// Repo detail Repo Agent log (find).
-    RepoAgentLog,
     /// Workflow run detail step Agent Activity (find).
     StepAgentLog,
     /// The event detail modal (find).
@@ -38,7 +36,7 @@ impl SearchPane {
     pub fn is_find(self) -> bool {
         matches!(
             self,
-            Self::AgentLog | Self::RepoAgentLog | Self::StepAgentLog | Self::EventDetail
+            Self::AgentLog | Self::StepAgentLog | Self::EventDetail
         )
     }
 }

@@ -54,7 +54,6 @@ pub struct App {
     workflow_shutdown: Arc<AtomicBool>,
     /// Shared selection state written by navigation, read by background poller to scope event queries.
     selected_worktree_id_shared: Arc<Mutex<Option<String>>>,
-    selected_repo_id_shared: Arc<Mutex<Option<String>>>,
 }
 
 impl App {
@@ -71,7 +70,6 @@ impl App {
             workflow_threads: Vec::new(),
             workflow_shutdown: Arc::new(AtomicBool::new(false)),
             selected_worktree_id_shared: Arc::new(Mutex::new(None)),
-            selected_repo_id_shared: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -89,7 +87,6 @@ impl App {
             bg_tx.clone(),
             Duration::from_secs(5),
             Arc::clone(&self.selected_worktree_id_shared),
-            Arc::clone(&self.selected_repo_id_shared),
         );
         let sync_mins = self.config.general.sync_interval_minutes as u64;
         background::spawn_stale_process_poller(bg_tx.clone(), Duration::from_secs(60));

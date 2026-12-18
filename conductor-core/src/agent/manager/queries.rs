@@ -98,22 +98,6 @@ impl<'a> AgentManager<'a> {
         Ok(runs)
     }
 
-    /// List a repo's headless repo-scoped agent runs (see [`is_repo_agent_run`]), newest first.
-    pub fn list_repo_scoped(&self, repo_id: &str) -> Result<Vec<AgentRun>> {
-        let mut runs = query_collect(
-            self.conn,
-            &format!(
-                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND {repo_agent} \
-                 ORDER BY started_at DESC",
-                repo_agent = is_repo_agent_run("agent_runs")
-            ),
-            named_params! { ":repo_id": repo_id },
-            row_to_agent_run,
-        )?;
-        self.populate_plans(&mut runs)?;
-        Ok(runs)
-    }
-
     /// Delete a repo's main-checkout session rows (interactive, no worktree).
     ///
     /// `agent_runs.repo_id` has no cascade, so these rows would otherwise block deleting
@@ -124,31 +108,6 @@ impl<'a> AgentManager<'a> {
              AND worktree_id IS NULL AND runtime = :runtime",
             named_params! { ":repo_id": repo_id, ":runtime": INTERACTIVE_RUNTIME },
         )?)
-    }
-
-    /// Returns the latest headless repo-scoped agent run for a repo (see
-    /// [`is_repo_agent_run`]), or `None`.
-    pub fn latest_repo_scoped(&self, repo_id: &str) -> Result<Option<AgentRun>> {
-        let result = self.conn.query_row(
-            &format!(
-                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND {repo_agent} \
-                 ORDER BY started_at DESC LIMIT 1",
-                repo_agent = is_repo_agent_run("agent_runs")
-            ),
-            named_params! { ":repo_id": repo_id },
-            row_to_agent_run,
-        );
-        self.load_optional_run(result)
-    }
-
-    /// Returns true if the worktree has any prior agent runs.
-    pub fn has_runs_for_worktree(&self, worktree_id: &str) -> Result<bool> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) as cnt FROM agent_runs WHERE worktree_id = :worktree_id",
-            named_params! { ":worktree_id": worktree_id },
-            |row| row.get("cnt"),
-        )?;
-        Ok(count > 0)
     }
 
     /// Convert a list of runs into a map keyed by worktree_id, populating plans.
@@ -182,37 +141,6 @@ impl<'a> AgentManager<'a> {
             row_to_agent_run,
         )?;
         self.runs_to_worktree_map(runs)
-    }
-
-    /// Returns the latest repo-scoped agent run for each repo, keyed by repo_id.
-    /// Only includes headless repo-level agents (see [`is_repo_agent_run`]).
-    pub fn latest_repo_scoped_runs_all(&self) -> Result<HashMap<String, AgentRun>> {
-        let mut runs = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {AGENT_RUN_COLS_A} \
-                 FROM agent_runs a \
-                 INNER JOIN ( \
-                     SELECT repo_id, MAX(started_at) AS max_started \
-                     FROM agent_runs \
-                     WHERE {inner} AND repo_id IS NOT NULL \
-                     GROUP BY repo_id \
-                 ) latest ON a.repo_id = latest.repo_id AND a.started_at = latest.max_started \
-                 WHERE {outer}",
-                inner = is_repo_agent_run("agent_runs"),
-                outer = is_repo_agent_run("a")
-            ),
-            [],
-            row_to_agent_run,
-        )?;
-        self.populate_plans(&mut runs)?;
-        let mut map = HashMap::new();
-        for run in runs {
-            if let Some(ref repo_id) = run.repo_id {
-                map.insert(repo_id.clone(), run);
-            }
-        }
-        Ok(map)
     }
 
     /// Returns the latest top-level agent run for a single worktree, or `None` if none exist.
@@ -457,22 +385,6 @@ mod tests {
 
         let missing = mgr.get_run("nonexistent").unwrap();
         assert!(missing.is_none());
-    }
-
-    #[test]
-    fn test_has_runs_for_worktree() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // No runs yet
-        assert!(!mgr.has_runs_for_worktree("w1").unwrap());
-
-        // Create a run
-        mgr.create_run(Some("w1"), "First prompt", None).unwrap();
-        assert!(mgr.has_runs_for_worktree("w1").unwrap());
-
-        // Different worktree still has no runs
-        assert!(!mgr.has_runs_for_worktree("w2").unwrap());
     }
 
     #[test]
@@ -1085,142 +997,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_repo_scoped() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // Create a repo-scoped run (no worktree)
-        let repo_run = mgr.create_repo_run("r1", "Analyse the repo", None).unwrap();
-
-        // Create a worktree-scoped run (should not appear)
-        let _wt_run = mgr.create_run(Some("w1"), "Fix the bug", None).unwrap();
-
-        let runs = mgr.list_repo_scoped("r1").unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].id, repo_run.id);
-        assert!(runs[0].worktree_id.is_none());
-    }
-
-    #[test]
-    fn test_list_repo_scoped_empty() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let runs = mgr.list_repo_scoped("r1").unwrap();
-        assert!(runs.is_empty());
-    }
-
-    #[test]
-    fn test_latest_repo_scoped() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let _older = mgr.create_repo_run("r1", "First question", None).unwrap();
-        let newer = mgr.create_repo_run("r1", "Second question", None).unwrap();
-
-        // Set a session ID on the latest run so we can verify it's returned
-        mgr.update_run_session_id(&newer.id, "sess-repo-latest")
-            .unwrap();
-
-        let latest = mgr.latest_repo_scoped("r1").unwrap().unwrap();
-        assert_eq!(latest.id, newer.id);
-        assert_eq!(latest.session_id.as_deref(), Some("sess-repo-latest"));
-    }
-
-    /// Verify the auto-resume session pattern used by `start_repo_agent`:
-    /// - When `new_session` is false, the latest repo-scoped run's session ID is used.
-    /// - When `new_session` is true, the session ID is skipped (None).
-    /// - When there is no prior run, None is returned regardless.
-    #[test]
-    fn test_auto_resume_session_branching() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // No prior runs → resume returns None
-        let resume_id = mgr
-            .latest_repo_scoped("r1")
-            .unwrap()
-            .and_then(|run| run.session_id);
-        assert!(
-            resume_id.is_none(),
-            "no prior run means no session to resume"
-        );
-
-        // Create a completed run with a session ID
-        let run = mgr.create_repo_run("r1", "Analyse the repo", None).unwrap();
-        mgr.update_run_completed(
-            &run.id,
-            Some("sess-abc"),
-            Some("done"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-
-        // Simulate new_session=false → should get the session ID
-        let resume_id = mgr
-            .latest_repo_scoped("r1")
-            .unwrap()
-            .and_then(|run| run.session_id);
-        assert_eq!(resume_id.as_deref(), Some("sess-abc"));
-
-        // Note: the `new_session=true` branch in start_repo_agent is a trivial
-        // bool guard (`if body.new_session { None }`) — no DB-level test needed.
-    }
-
-    #[test]
-    fn test_latest_repo_scoped_empty() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let result = mgr.latest_repo_scoped("r1").unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_latest_repo_scoped_runs_all() {
-        let conn = setup_db();
-        // Insert a second repo so we can verify cross-repo behaviour.
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-             VALUES ('r2', 'other-repo', '/tmp/other', 'https://github.com/test/other.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-
-        let mgr = AgentManager::new(&conn);
-
-        // No repo-scoped runs yet → empty map
-        let map = mgr.latest_repo_scoped_runs_all().unwrap();
-        assert!(map.is_empty());
-
-        // Create repo-scoped runs
-        let _r1_old = mgr.create_repo_run("r1", "Old prompt", None).unwrap();
-        let r1_new = mgr.create_repo_run("r1", "New prompt", None).unwrap();
-        let r2_only = mgr.create_repo_run("r2", "R2 prompt", None).unwrap();
-
-        // Also create a worktree-scoped run — should NOT appear
-        mgr.create_run(Some("w1"), "Worktree task", None).unwrap();
-
-        let map = mgr.latest_repo_scoped_runs_all().unwrap();
-        assert_eq!(map.len(), 2);
-        assert_eq!(
-            map.get("r1").unwrap().id,
-            r1_new.id,
-            "should return latest for r1"
-        );
-        assert_eq!(
-            map.get("r2").unwrap().id,
-            r2_only.id,
-            "should return the only run for r2"
-        );
-    }
-
-    #[test]
     fn repo_scoped_queries_skip_interactive_main_checkout_runs() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
@@ -1243,10 +1019,6 @@ mod tests {
 
         // Only an interactive run: the repo has no agent run.
         interactive("int-1", "2098-01-01T00:00:00Z");
-        assert!(mgr.list_repo_scoped("r1").unwrap().is_empty());
-        assert!(mgr.latest_repo_scoped("r1").unwrap().is_none());
-        assert!(mgr.latest_repo_scoped_runs_all().unwrap().is_empty());
-        assert!(mgr.list_events_for_repo("r1").unwrap().is_empty());
         assert!(mgr.list_all_repo_events_by_repo().unwrap().is_empty());
 
         // A newer interactive run never hides the headless one.
@@ -1260,20 +1032,6 @@ mod tests {
         )
         .unwrap();
         interactive("int-2", "2099-01-01T00:00:00Z");
-        let runs = mgr.list_repo_scoped("r1").unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].id, headless.id);
-        assert_eq!(
-            mgr.latest_repo_scoped("r1").unwrap().unwrap().id,
-            headless.id
-        );
-        assert_eq!(
-            mgr.latest_repo_scoped_runs_all().unwrap()["r1"].id,
-            headless.id
-        );
-        let events = mgr.list_events_for_repo("r1").unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].summary, "headless");
         let by_repo = mgr.list_all_repo_events_by_repo().unwrap();
         assert_eq!(by_repo["r1"].len(), 1);
         assert_eq!(by_repo["r1"][0].summary, "headless");
