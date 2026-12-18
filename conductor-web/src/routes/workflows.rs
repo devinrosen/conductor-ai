@@ -395,13 +395,7 @@ pub async fn list_all_workflow_runs_handler(
     }
 
     let raw = params.status.as_deref().unwrap_or("");
-    let statuses: Vec<WorkflowRunStatus> = if raw.is_empty() && params.min_percentile.is_some() {
-        vec![
-            WorkflowRunStatus::Completed,
-            WorkflowRunStatus::Failed,
-            WorkflowRunStatus::Stopped,
-        ]
-    } else if raw.is_empty() {
+    let statuses: Vec<WorkflowRunStatus> = if raw.is_empty() {
         vec![]
     } else {
         raw.split(',')
@@ -438,11 +432,13 @@ pub async fn list_all_workflow_runs_handler(
         }
         None => None,
     };
-    let include_inactive = default_include_inactive(
+    // The statuses core will list, so that a default of finished runs counts as history.
+    let listed = conductor_core::workflow::effective_run_statuses(
         &statuses,
-        params.worktree.as_deref(),
-        params.include_inactive,
+        params.min_percentile.is_some(),
     );
+    let include_inactive =
+        default_include_inactive(listed, params.worktree.as_deref(), params.include_inactive);
     let top_level_only = params.top_level_only.unwrap_or(false);
     let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
     let runs = conductor_core::workflow::list_workflow_runs_page(
@@ -1601,6 +1597,18 @@ mod tests {
             paged.extend(page);
         }
         assert_eq!(paged, want.map(String::clone));
+
+        // The default statuses are all finished, so merged worktrees' runs are still listed.
+        let set_worktree_status = |status: &str| {
+            state
+                .db
+                .blocking_lock()
+                .execute("UPDATE worktrees SET status = ?1 WHERE id = 'w1'", [status])
+                .unwrap();
+        };
+        set_worktree_status("merged");
+        assert_eq!(ids_of(&list("min_percentile=90")), want.map(String::clone));
+        set_worktree_status("active");
 
         // The fields, and none for figures that are out of date.
         let body = list("status=completed");

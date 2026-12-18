@@ -17,6 +17,7 @@ use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
+use crate::workflow::run_figures::{current_figures_sql, RANKED_RUN_STATUSES};
 use rusqlite::Connection;
 
 /// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
@@ -674,12 +675,19 @@ fn all_run_statuses_is_exhaustive(s: WorkflowRunStatus) {
     }
 }
 
-/// When `statuses` is empty, returns `WorkflowRunStatus::ACTIVE`; otherwise returns `statuses`.
-fn effective_statuses(statuses: &[WorkflowRunStatus]) -> &[WorkflowRunStatus] {
-    if statuses.is_empty() {
-        &WorkflowRunStatus::ACTIVE
-    } else {
+/// The statuses a run list includes: `statuses`, or when that is empty
+/// `WorkflowRunStatus::ACTIVE`. A search for `outliers` then includes the ranked statuses instead,
+/// because a run in progress has no percentiles.
+pub fn effective_run_statuses(
+    statuses: &[WorkflowRunStatus],
+    outliers: bool,
+) -> &[WorkflowRunStatus] {
+    if !statuses.is_empty() {
         statuses
+    } else if outliers {
+        &RANKED_RUN_STATUSES
+    } else {
+        &WorkflowRunStatus::ACTIVE
     }
 }
 
@@ -981,7 +989,8 @@ fn ticket_match(text: &str) -> (&'static str, Vec<String>) {
 
 /// Filter for [`list_workflow_runs_page`].
 pub struct WorkflowRunListFilter<'a> {
-    /// Statuses to include. Empty defaults to `[running, waiting, pending]`.
+    /// Statuses to include. Empty defaults to `[running, waiting, pending]`, or with
+    /// `min_percentile` to `[completed, failed, stopped]` (see [`effective_run_statuses`]).
     pub statuses: &'a [WorkflowRunStatus],
     /// Restrict to a repo (direct `repo_id` or via the run's worktree).
     pub repo_id: Option<&'a str>,
@@ -1020,7 +1029,7 @@ pub fn list_workflow_runs_page(
 ) -> Result<Vec<ConductorWorkflowRun>> {
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     let mut clauses: Vec<String> = Vec::new();
-    let statuses = effective_statuses(f.statuses);
+    let statuses = effective_run_statuses(f.statuses, f.min_percentile.is_some());
     clauses.push(format!(
         "workflow_runs.status IN ({})",
         sql_placeholders(statuses.len())
@@ -1049,11 +1058,10 @@ pub fn list_workflow_runs_page(
         params.extend(values.into_iter().map(rusqlite::types::Value::Text));
     }
     if let Some(min) = f.min_percentile {
-        // The same test for current figures as in `row_to_conductor_run`.
         clauses.push(format!(
             "(workflow_runs.cost_percentile >= ? OR workflow_runs.duration_percentile >= ?) \
-             AND workflow_runs.figures_ended_at = workflow_runs.ended_at \
-             AND workflow_runs.status IN ({TERMINAL_RUN_STATUSES_SQL})"
+             AND {}",
+            current_figures_sql()
         ));
         params.push(rusqlite::types::Value::Real(min));
         params.push(rusqlite::types::Value::Real(min));

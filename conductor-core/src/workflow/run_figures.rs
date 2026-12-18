@@ -3,8 +3,8 @@
 //!
 //! The figures are computed when a run ends and stored on its `workflow_runs` row, with the
 //! `ended_at` they were computed for. They are *current* only while the run has ended and
-//! `figures_ended_at = ended_at`: a run that was resumed shows none until it ends again, and
-//! [`record_missing`] finds a run that ended without being recorded.
+//! `figures_ended_at = ended_at` (see [`current_figures_sql`]): a run that was resumed shows none
+//! until it ends again, and [`record_missing`] finds a run that ended without being recorded.
 //!
 //! Working time leaves out the waits for a person, a queue slot and a usage limit. Gate steps
 //! give the first. The other two are in `workflow_run_waits`, see [`open_wait`].
@@ -20,7 +20,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::constants::TERMINAL_RUN_STATUSES_SQL;
 use super::helpers::person_gate_sql;
 use super::run_stats::tree_cost;
-use super::WorkflowRun;
+use super::{WorkflowRun, WorkflowRunStatus};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
 
@@ -34,6 +34,24 @@ const WINDOW_DAYS: i64 = 30;
 /// SQL list of the statuses a run is ranked with. A cancelled run says nothing about what its
 /// workflow usually costs.
 const RANKED_RUN_STATUSES_SQL: &str = "'completed', 'failed', 'stopped'";
+
+/// The statuses of [`RANKED_RUN_STATUSES_SQL`], which are also the ones an outlier search lists
+/// by default.
+pub(crate) const RANKED_RUN_STATUSES: [WorkflowRunStatus; 3] = [
+    WorkflowRunStatus::Completed,
+    WorkflowRunStatus::Failed,
+    WorkflowRunStatus::Stopped,
+];
+
+/// SQL condition on `workflow_runs` that holds while a run's stored figures are current. It is
+/// true or false, never NULL, so it can be negated. `row_to_conductor_run` makes the same test.
+pub(crate) fn current_figures_sql() -> String {
+    format!(
+        "(workflow_runs.status IN ({TERMINAL_RUN_STATUSES_SQL}) \
+         AND workflow_runs.ended_at IS NOT NULL \
+         AND workflow_runs.figures_ended_at IS workflow_runs.ended_at)"
+    )
+}
 
 /// A wait that no step row shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,8 +176,9 @@ pub(crate) fn record_missing(conn: &Connection) -> Result<usize> {
         &format!(
             "SELECT id FROM workflow_runs \
              WHERE status IN ({TERMINAL_RUN_STATUSES_SQL}) AND ended_at IS NOT NULL \
-               AND figures_ended_at IS NOT ended_at \
-               AND datetime(ended_at) >= datetime('now', '-{WINDOW_DAYS} days')"
+               AND NOT {current} \
+               AND datetime(ended_at) >= datetime('now', '-{WINDOW_DAYS} days')",
+            current = current_figures_sql()
         ),
         [],
         |r| r.get(0),
@@ -223,7 +242,8 @@ pub(crate) fn backfill(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
 }
 
 /// Store the cost and working time of every run in `ids` first, then the percentiles of those
-/// `is_target` names, so runs recorded together are compared with each other.
+/// `is_target` names, so runs recorded together are compared with each other. A run that can't be
+/// ranked is left without current figures, so that [`record_missing`] tries it again.
 fn record_all(conn: &Connection, ids: &[String], is_target: impl Fn(&str) -> bool) {
     let skip = |id: &str, e: ConductorError| {
         tracing::warn!("run {id}: cost and working time not recorded: {e}")
@@ -248,8 +268,21 @@ fn record_all(conn: &Connection, ids: &[String], is_target: impl Fn(&str) -> boo
         let ranked = rank(conn, run, *measures).and_then(|p| store(conn, run, *measures, p));
         if let Err(e) = ranked {
             skip(&run.id, e);
+            if let Err(e) = discard(conn, run) {
+                tracing::warn!("run {}: could not mark it to be ranked again: {e}", run.id);
+            }
         }
     }
+}
+
+/// Make the stored figures of `run` no longer current.
+fn discard(conn: &Connection, run: &EndedRun) -> Result<()> {
+    conn.execute(
+        "UPDATE workflow_runs SET figures_ended_at = NULL \
+         WHERE id = :id AND ended_at = :ended_at",
+        named_params! { ":id": run.id, ":ended_at": run.ended_at },
+    )?;
+    Ok(())
 }
 
 fn load_ended(conn: &Connection, run_id: &str) -> Result<Option<EndedRun>> {
@@ -410,7 +443,8 @@ fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
                AND datetime(started_at) <= datetime(:started_at) \
                AND (parent_workflow_run_id IS NULL) = :is_root \
                AND status IN ({RANKED_RUN_STATUSES_SQL}) AND dry_run = 0 AND id != :id \
-               AND figures_ended_at = ended_at"
+               AND {current}",
+            current = current_figures_sql()
         ),
         named_params! {
             ":cost": m.cost_usd,
@@ -767,22 +801,65 @@ mod tests {
     #[test]
     fn the_ranking_reads_only_the_index() {
         let conn = setup_db();
-        let plan: Vec<String> = query_collect(
-            &conn,
+        let sql = format!(
             "EXPLAIN QUERY PLAN SELECT COUNT(tree_cost_usd), SUM(active_duration_ms < 1) \
              FROM workflow_runs WHERE workflow_name = 'wf' AND started_at >= '2026' \
                AND started_at < '2027' AND (parent_workflow_run_id IS NULL) = 1 \
                AND status IN ('completed') AND dry_run = 0 AND id != 'r' \
-               AND figures_ended_at = ended_at",
-            [],
-            |r| r.get(3),
-        )
-        .unwrap();
+               AND {}",
+            current_figures_sql()
+        );
+        let plan: Vec<String> = query_collect(&conn, &sql, [], |r| r.get(3)).unwrap();
         assert!(
             plan.iter()
                 .any(|l| l.contains("COVERING INDEX idx_workflow_runs_figures")),
             "{plan:?}"
         );
+    }
+
+    #[test]
+    fn the_ranked_statuses_match_their_sql_list() {
+        let listed = RANKED_RUN_STATUSES.map(|s| format!("'{s}'")).join(", ");
+        assert_eq!(listed, RANKED_RUN_STATUSES_SQL);
+    }
+
+    /// Whether [`current_figures_sql`] holds for `id`, checked against what its row shows.
+    fn is_current(conn: &Connection, id: &str) -> bool {
+        let current: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM workflow_runs WHERE id = ?1",
+                    current_figures_sql()
+                ),
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, figures(conn, id) != RunFigures::default(), "{id}");
+        current
+    }
+
+    #[test]
+    fn the_sql_and_the_row_agree_on_which_figures_are_current() {
+        let conn = setup_db();
+        ended_run(&conn, "r", 0, 60, None);
+        add_cost(&conn, "r", 1.0);
+        assert!(!is_current(&conn, "r"), "never recorded");
+        record(&conn, "r").unwrap();
+        assert!(is_current(&conn, "r"));
+        // Resumed, ended again and not recorded since.
+        set(&conn, "r", &format!("ended_at = '{}'", at(90)));
+        assert!(!is_current(&conn, "r"), "ended again");
+        record(&conn, "r").unwrap();
+        assert!(is_current(&conn, "r"));
+        set(&conn, "r", "status = 'running'");
+        assert!(!is_current(&conn, "r"), "running");
+        set(
+            &conn,
+            "r",
+            "status = 'failed', ended_at = NULL, figures_ended_at = NULL",
+        );
+        assert!(!is_current(&conn, "r"), "no end");
     }
 
     // ── Lifecycle ───────────────────────────────────────────────────
@@ -837,6 +914,32 @@ mod tests {
         assert_eq!((rows, open), (2, 0));
         update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
         assert_eq!(figures(&conn, "r").active_duration_ms.unwrap() / 60_000, 10);
+    }
+
+    #[test]
+    fn a_run_that_could_not_be_ranked_is_recorded_again() {
+        let conn = setup_db();
+        running_run(&conn, "r", 30);
+        let ended = Utc::now().to_rfc3339();
+        set(
+            &conn,
+            "r",
+            &format!("status = 'failed', ended_at = '{ended}'"),
+        );
+        // The first store of the figures succeeds and the one with the percentiles fails.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_ranking BEFORE UPDATE ON workflow_runs \
+             WHEN OLD.figures_ended_at IS NOT NULL AND NEW.figures_ended_at IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'ranking failed'); END",
+        )
+        .unwrap();
+        assert_eq!(record_missing(&conn).unwrap(), 1);
+        assert_eq!(figures(&conn, "r"), RunFigures::default());
+
+        conn.execute_batch("DROP TRIGGER fail_ranking").unwrap();
+        assert_eq!(record_missing(&conn).unwrap(), 1);
+        assert_eq!(figures(&conn, "r").total_cost_usd, Some(2.0));
+        assert_eq!(record_missing(&conn).unwrap(), 0);
     }
 
     #[test]
