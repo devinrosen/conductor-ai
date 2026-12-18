@@ -37,6 +37,8 @@ const UNSET_IN_WAIT: &[&str] = &[
     // The status goldens have both, in the same struct.
     "runner.pause",
     "runner.stop_requested_at",
+    // Set only by a `retry --after` that resumes. The one `queue wait` lists starts over.
+    "items[].waiting_after.from_step",
     // An item being fixed is never behind an outcome: it needs no person and keeps the queue busy.
     "items[].being_fixed",
 ];
