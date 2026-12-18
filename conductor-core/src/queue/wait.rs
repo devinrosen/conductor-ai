@@ -38,7 +38,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::after::waiting_after;
-use super::item_wait::under_way;
+use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
@@ -255,12 +255,10 @@ fn evaluate(
     // queue with nothing in flight has nothing to run. That includes an `approved` item whose
     // merge is held after one the pause keeps from starting.
     let held = |i: &QueueItem| {
-        runner.pause.as_ref().is_some_and(|p| {
-            matches!(
-                i.state,
-                QueueState::Pending | QueueState::Ready | QueueState::Approved
-            ) && !under_way(i, Some(p))
-        })
+        runner
+            .pause
+            .as_ref()
+            .is_some_and(|p| idle_while_paused(i, p))
     };
     // An item being fixed is left to run, but not for the runner (#3877).
     let remaining = items

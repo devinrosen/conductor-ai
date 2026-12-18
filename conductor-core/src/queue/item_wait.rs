@@ -36,14 +36,27 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
     !runner.running || runner.stop_requested_at.is_some()
 }
 
+/// Whether an item in `state` is one a queue pause can hold: it has a run or a merge still to
+/// start.
+fn pausable(state: QueueState) -> bool {
+    matches!(
+        state,
+        QueueState::Pending | QueueState::Ready | QueueState::Approved
+    )
+}
+
 /// Whether `pause` keeps an item in `state` from going on: a `pending` or `ready` one always,
 /// an `approved` one unless the pause lets merges finish (#4040).
 pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
-    match state {
-        QueueState::Pending | QueueState::Ready => true,
-        QueueState::Approved => pause.holds_merges(),
-        _ => false,
-    }
+    pausable(state) && (state != QueueState::Approved || pause.holds_merges())
+}
+
+/// Whether nothing of `item` goes on while `pause` lasts, so `queue wait` doesn't wait for it.
+/// Unlike [`held_by_pause`], a `pending` item whose ticket check is running isn't held, and an
+/// `approved` one whose merge is held after another item is, even if the pause lets merges
+/// finish.
+pub(crate) fn idle_while_paused(item: &QueueItem, pause: &QueuePause) -> bool {
+    pausable(item.state) && !under_way(item, Some(pause))
 }
 
 /// Whether `item` is under way under `pause`: its ticket check, run or merge is going, or it is
