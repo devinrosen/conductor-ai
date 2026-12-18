@@ -1,1 +1,12 @@
-null
+{
+  "RUNKON_NOTIFY_BODY": "Milestone queue is empty: 2 merged, 1 closed as already fixed, 2 failed (alpha#14, alpha#15), 1 waiting for a sign-off (alpha#16), 1 already fixed, to confirm (alpha#18), 1 waiting on another ticket (alpha#17)",
+  "RUNKON_NOTIFY_FIELD_CANCELLED": "1",
+  "RUNKON_NOTIFY_FIELD_CLOSED": "1",
+  "RUNKON_NOTIFY_FIELD_MERGED": "2",
+  "RUNKON_NOTIFY_FIELD_PARKED": "5",
+  "RUNKON_NOTIFY_FIELD_PARKED_TICKETS": "alpha#14,alpha#15,alpha#16,alpha#17,alpha#18",
+  "RUNKON_NOTIFY_FIELD_TIMESTAMP": "<time>",
+  "RUNKON_NOTIFY_KIND": "queue.empty",
+  "RUNKON_NOTIFY_SEVERITY": "info",
+  "RUNKON_NOTIFY_TITLE": "Conductor — Queue empty"
+}

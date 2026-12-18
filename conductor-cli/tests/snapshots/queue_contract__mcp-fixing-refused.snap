@@ -1,1 +1,6 @@
-null
+{
+  "content": [
+    "invalid input: alpha#5 is running, not failed; only a failed item can be marked as being fixed"
+  ],
+  "isError": true
+}

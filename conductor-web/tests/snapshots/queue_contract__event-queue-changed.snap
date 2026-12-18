@@ -1,1 +1,7 @@
-null
+{
+  "data": {
+    "data": {},
+    "event": "queue_changed"
+  },
+  "event": "queue_changed"
+}

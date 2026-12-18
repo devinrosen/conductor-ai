@@ -1,1 +1,7 @@
-null
+{
+  "body": {
+    "code": "queue_item_waiting",
+    "error": "alpha#17 waits on alpha#14; retry that instead"
+  },
+  "status": 409
+}

@@ -1,1 +1,20 @@
-null
+{
+  "RUNKON_NOTIFY_BODY": "alpha#16 (PR #116): not merged: the review was a comment",
+  "RUNKON_NOTIFY_FIELD_ALREADY_FIXED": "false",
+  "RUNKON_NOTIFY_FIELD_DEPENDENTS": "",
+  "RUNKON_NOTIFY_FIELD_FAILED_STEP": "",
+  "RUNKON_NOTIFY_FIELD_KIND": "merge_sign_off",
+  "RUNKON_NOTIFY_FIELD_MERGE_RUN_ID": "<merge run alpha#16>",
+  "RUNKON_NOTIFY_FIELD_PR_NUMBER": "116",
+  "RUNKON_NOTIFY_FIELD_PR_URL": "https://github.com/test/repo/pull/116",
+  "RUNKON_NOTIFY_FIELD_REASON": "not merged: the review was a comment",
+  "RUNKON_NOTIFY_FIELD_REPO_SLUG": "alpha",
+  "RUNKON_NOTIFY_FIELD_RUN_ID": "<merge run alpha#16>",
+  "RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED": "true",
+  "RUNKON_NOTIFY_FIELD_TICKET": "16",
+  "RUNKON_NOTIFY_FIELD_TICKET_URL": "https://example.test/alpha/issues/16",
+  "RUNKON_NOTIFY_FIELD_TIMESTAMP": "<time>",
+  "RUNKON_NOTIFY_KIND": "queue.item_parked",
+  "RUNKON_NOTIFY_SEVERITY": "warning",
+  "RUNKON_NOTIFY_TITLE": "Conductor — PR needs sign-off"
+}

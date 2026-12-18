@@ -1,1 +1,7 @@
-null
+{
+  "body": {
+    "code": "queue_item_not_found",
+    "error": "queue item <ulid> not found; it may have been removed from the queue"
+  },
+  "status": 404
+}

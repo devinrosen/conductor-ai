@@ -1,1 +1,21 @@
-null
+{
+  "items": [],
+  "outcome": "timeout",
+  "remaining": 2,
+  "repos": [
+    "gamma"
+  ],
+  "runner": {
+    "admission_hold_until": "<time>",
+    "admission_message": "the 5-hour window is at 93%",
+    "build": "test-build",
+    "heartbeat_at": "<time>",
+    "last_error": "could not list merged PRs",
+    "pause": null,
+    "pid": 1,
+    "running": true,
+    "started_at": "<time>",
+    "stop_requested_at": null
+  },
+  "waited_secs": 0
+}

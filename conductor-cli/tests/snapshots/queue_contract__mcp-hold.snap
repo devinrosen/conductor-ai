@@ -1,1 +1,6 @@
-null
+{
+  "content": [
+    "Held alpha#9's merge until alpha#10 merges. alpha#9 stays approved and its run goes on; its merge starts once alpha#10 has merged. If alpha#10 fails, needs a person or leaves the queue, alpha#9 is parked as a failed merge once it is approved. End the hold with `conductor queue hold alpha#9 --clear`. It replaces the hold after alpha#8."
+  ],
+  "isError": false
+}

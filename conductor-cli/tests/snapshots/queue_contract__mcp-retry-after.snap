@@ -1,1 +1,6 @@
-null
+{
+  "content": [
+    "alpha#14 is pending and waits for alpha#8 to merge, then it starts a new run once its blockers are done. Its worktree gets the new base first. If alpha#8 fails or leaves the queue, alpha#14 is failed again. alpha#17, delta#1 go back to pending and become ready once it merges. The queue runner picks it up at its next poll."
+  ],
+  "isError": false
+}

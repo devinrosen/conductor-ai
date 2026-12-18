@@ -1,1 +1,6 @@
-null
+{
+  "content": [
+    "invalid input: alpha#10 is merging: its merge already started, so it can't be held; cancel the merge run first"
+  ],
+  "isError": true
+}

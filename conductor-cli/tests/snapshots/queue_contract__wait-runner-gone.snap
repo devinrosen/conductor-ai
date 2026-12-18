@@ -1,1 +1,74 @@
-null
+{
+  "items": [
+    {
+      "being_fixed": null,
+      "cause": "left_to_run",
+      "check": null,
+      "id": "<item gamma#1>",
+      "merge_run_id": null,
+      "parked_from": null,
+      "parked_reason": null,
+      "pr_number": null,
+      "repo": "gamma",
+      "retry": null,
+      "run_id": "<run gamma#1>",
+      "run_status": "running",
+      "sign_off": null,
+      "state": "running",
+      "ticket": "1",
+      "title": "gamma ticket 1",
+      "url": "https://example.test/gamma/issues/1",
+      "waiting_after": null,
+      "waiting_gate": null,
+      "workflow_run_id": "<run gamma#1>"
+    },
+    {
+      "being_fixed": null,
+      "cause": "left_to_run",
+      "check": null,
+      "id": "<item gamma#2>",
+      "merge_run_id": null,
+      "parked_from": null,
+      "parked_reason": null,
+      "pr_number": null,
+      "repo": "gamma",
+      "retry": null,
+      "run_id": null,
+      "run_status": null,
+      "sign_off": null,
+      "state": "pending",
+      "ticket": "2",
+      "title": "gamma ticket 2",
+      "url": "https://example.test/gamma/issues/2",
+      "waiting_after": {
+        "action": "start_over",
+        "from_step": null,
+        "hold": false,
+        "item_id": "<item gamma#1>",
+        "repo": "gamma",
+        "state": "running",
+        "ticket": "1"
+      },
+      "waiting_gate": null,
+      "workflow_run_id": null
+    }
+  ],
+  "outcome": "runner_gone",
+  "remaining": 2,
+  "repos": [
+    "gamma"
+  ],
+  "runner": {
+    "admission_hold_until": "<time>",
+    "admission_message": "the 5-hour window is at 93%",
+    "build": "test-build",
+    "heartbeat_at": "<time>",
+    "last_error": "could not list merged PRs",
+    "pause": null,
+    "pid": null,
+    "running": false,
+    "started_at": "<time>",
+    "stop_requested_at": null
+  },
+  "waited_secs": 0
+}

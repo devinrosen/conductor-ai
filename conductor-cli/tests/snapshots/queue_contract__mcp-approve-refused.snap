@@ -1,1 +1,6 @@
-null
+{
+  "content": [
+    "invalid input: alpha#14 can't be approved: it failed for another reason (failed at verify: boom)"
+  ],
+  "isError": true
+}

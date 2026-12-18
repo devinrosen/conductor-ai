@@ -1,1 +1,7 @@
-null
+{
+  "body": {
+    "code": "queue_item_needs_sign_off",
+    "error": "alpha#16 is waiting for a sign-off; run `conductor queue approve alpha#16`"
+  },
+  "status": 409
+}
