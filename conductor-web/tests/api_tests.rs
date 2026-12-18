@@ -488,6 +488,10 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "repo_id",
     "target_label",
     "default_bot_name",
+    "total_cost_usd",
+    "active_duration_ms",
+    "cost_percentile",
+    "duration_percentile",
 ];
 
 const STEP_KEYS: &[&str] = &[

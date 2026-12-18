@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (102 migrations)
+%% Entity-relationship diagram for conductor.db (103 migrations)
 erDiagram
 
     _conductor_meta {
@@ -280,6 +280,14 @@ erDiagram
         int duration_ms
     }
 
+    workflow_run_waits {
+        text id PK
+        text workflow_run_id FK
+        text kind
+        text started_at
+        text ended_at
+    }
+
     workflow_runs {
         text id PK
         text workflow_name
@@ -319,6 +327,11 @@ erDiagram
         text resume_after
         int resume_waiter_pid
         int usage_limit_resumes
+        real tree_cost_usd
+        int active_duration_ms
+        real cost_percentile
+        real duration_percentile
+        text figures_ended_at
     }
 
     worktrees {
@@ -357,5 +370,6 @@ erDiagram
     agent_runs ||--o| agent_runs : "parent"
     conversations ||--o{ agent_runs : "contains"
     workflow_runs ||--o{ workflow_run_steps : "has"
+    workflow_runs ||--o{ workflow_run_waits : "waits"
     workflow_runs ||--o| workflow_runs : "parent"
     workflow_run_steps ||--o| agent_runs : "spawns"
