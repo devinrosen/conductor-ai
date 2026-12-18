@@ -125,7 +125,7 @@ The `release` workflow runs steps 3 to 5, with a person's approval at its gate b
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict. The milestone queue does the merge and build for the PRs it holds ([docs/queue.md](docs/queue.md#bringing-the-new-base-into-the-next-prs)).
 3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
-4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. Raise `min_conductor` first when `pipeline/base.toml` says so.
+4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. When `pipeline/base.toml` asks for a `min_conductor` raise, `bump.sh` makes it in the release commit; don't raise it by hand before the bump.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.
 7. **On another machine or checkout,** run `./install-cli.sh` after pulling, then reconnect the MCP server (`/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote. `./restart.sh` only rebuilds the TUI.
@@ -136,7 +136,7 @@ The generic part of `.conductor/` (workflows, scripts, agents, prompts, schemas 
 
 - Add a conductor-ai-specific file under those directories to `exclude` in `pipeline/base.toml`, along with the agents and scripts only it uses.
 - Never name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook: `aggregate-reviews.sh` finds reviewers by that name.
-- When a base script starts calling a new `conductor` subcommand, raise `min_conductor` in `pipeline/base.toml`.
+- When a base script starts calling a new `conductor` subcommand, add a `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>` comment line to `pipeline/base.toml` and leave `min_conductor` as it is. `bump.sh` makes the raise ([`min_conductor`](pipeline/README.md#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
 Read the matching section of [pipeline/README.md](pipeline/README.md) before changing the base or a repo's use of it:
 
