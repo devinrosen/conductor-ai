@@ -762,4 +762,52 @@ mod tests {
         }
         assert_eq!(got, want);
     }
+
+    /// The host turns a queue item into the same `queue.*` payloads as `conductor-core`'s
+    /// `tests/queue_contract.rs` records, so both compare with that crate's golden files (#4017).
+    #[test]
+    fn notifications_match_the_queue_contract() {
+        use conductor_core::test_helpers::golden::Goldens;
+        use conductor_core::test_helpers::open_test_db_file;
+        use conductor_core::test_helpers::queue_fixture::{
+            empty_summary, park_scenarios, seed, HookCapture, NOT_READY,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_db_file(&dir.path().join("conductor.db"));
+        let fixture = seed(&conn);
+        let hook = HookCapture::new();
+        let host = CliQueueHost::default();
+        let core = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("conductor-core");
+        let mut goldens = Goldens::new(core, "queue_contract");
+        goldens.know(&fixture.names);
+
+        for s in park_scenarios(&conn, &fixture) {
+            let notice = ParkNotice {
+                reason: s.reason(),
+                kind: s.kind.clone(),
+                run_id: s.run_id.as_deref(),
+                failed_step: s.failed_step,
+                dependents: &s.dependents,
+            };
+            host.notify_parked(&conn, &hook.config, &s.item, &notice);
+            let surface = format!("CliQueueHost::notify_parked ({})", s.golden);
+            goldens.check(s.golden, &surface, &hook.take());
+        }
+
+        let held = [queue::get_item(&conn, fixture.item(NOT_READY)).unwrap()];
+        host.notify_not_ready(&conn, &hook.config, &held, "not-ready");
+        goldens.check(
+            "items-not-ready",
+            "CliQueueHost::notify_not_ready",
+            &hook.take(),
+        );
+
+        host.notify_queue_empty(&conn, &hook.config, &empty_summary());
+        goldens.check("empty", "CliQueueHost::notify_queue_empty", &hook.take());
+        goldens.finish();
+    }
 }

@@ -1,0 +1,849 @@
+//! One queue database with an item in every state the queue shows (#4017), for the golden tests
+//! of its outward shapes in `conductor-core`, `conductor-cli` and `conductor-web`.
+//!
+//! [`seed`] is the only thing that writes the rows. A change of how the queue stores its items
+//! changes it, never the golden files.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rusqlite::{Connection, ToSql};
+use serde_json::Value;
+
+use super::golden::IdNames;
+use super::{
+    insert_blocks_edge, insert_test_pushback_gate, insert_test_repo, insert_test_step_output,
+    insert_test_wf_run, insert_test_wf_step, insert_test_worktree, make_ticket,
+};
+use crate::config::{Config, HookConfig};
+use crate::queue::check::{upsert_verdict, StoredVerdict, Verdict};
+use crate::queue::runner::{ParkedBuckets, QueueEmptySummary};
+use crate::queue::{self, QueueItem, MERGE_HOLD_PREFIX};
+use crate::repo::{Repo, RepoManager};
+use crate::tickets::{Ticket, TicketSyncer};
+use crate::waits::PersonRequestKind;
+
+/// `pending`, its ticket check due.
+pub const CHECK_DUE: &str = "alpha#1";
+/// `pending`, blocked by the Jira ticket `PROJ-7`, which isn't queued.
+pub const BLOCKED: &str = "alpha#2";
+/// `ready`, waiting for the merge of [`MERGING`] into the same base.
+pub const READY: &str = "alpha#3";
+/// `ready` on another base, held by the usage limit only.
+pub const READY_HELD_BY_USAGE: &str = "alpha#4";
+/// `running`; its merge hold ended, so it parks once it is approved.
+pub const RUNNING: &str = "alpha#5";
+/// `gated` at an open gate of its ticket run.
+pub const GATED: &str = "alpha#6";
+/// `gated`, its gate answered: the run waits for a slot.
+pub const ANSWERED: &str = "alpha#7";
+/// `approved`.
+pub const APPROVED: &str = "alpha#8";
+/// `approved`, its merge held after [`APPROVED`] (`queue hold --after`).
+pub const MERGE_HELD_AFTER: &str = "alpha#9";
+/// `merging`, its run going.
+pub const MERGING: &str = "alpha#10";
+/// `merging`, its run at an open gate.
+pub const MERGE_GATED: &str = "alpha#11";
+pub const MERGED: &str = "alpha#12";
+/// `closed` as already fixed.
+pub const CLOSED: &str = "alpha#13";
+/// Failed in its ticket run, which can be resumed. [`DEPENDENT`] and `delta#1` wait on it.
+pub const FAILED: &str = "alpha#14";
+/// Failed in its merge.
+pub const MERGE_FAILED: &str = "alpha#15";
+/// Parked for a sign-off.
+pub const SIGN_OFF: &str = "alpha#16";
+/// Parked behind [`FAILED`].
+pub const DEPENDENT: &str = "alpha#17";
+/// Parked as already fixed.
+pub const ALREADY_FIXED: &str = "alpha#18";
+/// Parked as not ready by its check.
+pub const NOT_READY: &str = "alpha#19";
+/// Parked for a person to merge (`hold_merge`).
+pub const HELD_FOR_PERSON: &str = "alpha#20";
+/// Failed and marked as being fixed.
+pub const BEING_FIXED: &str = "alpha#21";
+/// `pending`, retrying after [`MERGING`] merges (`queue retry --after`).
+pub const RETRY_AFTER: &str = "alpha#22";
+/// The only item of `beta`: failed.
+pub const BETA_FAILED: &str = "beta#1";
+/// `gamma`'s items: one running, one retrying after it.
+pub const GAMMA_RUNNING: &str = "gamma#1";
+pub const GAMMA_RETRY_AFTER: &str = "gamma#2";
+/// The only item of `delta`: parked behind alpha's [`FAILED`].
+pub const DELTA_DEPENDENT: &str = "delta#1";
+
+/// Tickets of `alpha` that aren't queued, for `queue add`. The merged-PR check of the second
+/// fails without asking GitHub, because its number isn't one.
+pub const UNQUEUED: [&str; 2] = ["101", "draft-1"];
+
+/// How far ahead the fixture's holds and marks end.
+const AHEAD_HOURS: i64 = 4;
+
+/// A seeded queue.
+pub struct QueueFixture {
+    /// What each ID shows as in a golden file.
+    pub names: IdNames,
+    items: BTreeMap<String, String>,
+}
+
+impl QueueFixture {
+    /// The ID of the item `label` (`alpha#3`).
+    pub fn item(&self, label: &str) -> &str {
+        self.items
+            .get(label)
+            .unwrap_or_else(|| panic!("the fixture has no queue item {label}"))
+    }
+}
+
+struct Seeder<'a> {
+    conn: &'a Connection,
+    names: IdNames,
+    items: BTreeMap<String, String>,
+}
+
+impl Seeder<'_> {
+    /// A new ULID that shows as `<{name}>`.
+    fn id(&mut self, name: &str) -> String {
+        let id = crate::new_id();
+        self.names.insert(id.clone(), format!("<{name}>"));
+        id
+    }
+
+    fn repo(&mut self, slug: &str) -> Repo {
+        let id = self.id(&format!("repo {slug}"));
+        // Never created: nothing the golden tests call needs the checkout.
+        let path = format!("/nonexistent/queue-contract/{slug}");
+        insert_test_repo(self.conn, &id, slug, &path);
+        RepoManager::new(self.conn, &Config::default())
+            .get_by_id(&id)
+            .unwrap()
+    }
+
+    fn ticket(&mut self, repo: &Repo, source_type: &str, n: &str) -> Ticket {
+        let mut input = make_ticket(n, &format!("{} ticket {n}", repo.slug));
+        input.source_type = source_type.to_string();
+        input.url = format!("https://example.test/{}/issues/{n}", repo.slug);
+        let syncer = TicketSyncer::new(self.conn);
+        syncer.upsert_tickets(&repo.id, &[input]).unwrap();
+        let ticket = syncer.get_by_source_id(&repo.id, n).unwrap();
+        self.names
+            .insert(ticket.id.clone(), format!("<ticket {}#{n}>", repo.slug));
+        ticket
+    }
+
+    /// Queue a new ticket `n` of `repo` onto `base`, then set `columns` on its item. Items keep
+    /// the order they are added in.
+    fn item(&mut self, repo: &Repo, n: &str, base: &str, columns: &[(&str, &dyn ToSql)]) -> String {
+        let ticket = self.ticket(repo, "github", n);
+        let label = format!("{}#{n}", repo.slug);
+        let added = queue::add_items(self.conn, repo, &[ticket], base, "ticket-to-pr")
+            .unwrap()
+            .added;
+        let id = added[0].id.clone();
+        self.names.insert(id.clone(), format!("<item {label}>"));
+        self.items.insert(label, id.clone());
+        if !columns.is_empty() {
+            let set: Vec<String> = columns.iter().map(|(c, _)| format!("{c} = ?")).collect();
+            let mut values: Vec<&dyn ToSql> = columns.iter().map(|(_, v)| *v).collect();
+            values.push(&id);
+            self.conn
+                .execute(
+                    &format!("UPDATE queue_items SET {} WHERE id = ?", set.join(", ")),
+                    values.as_slice(),
+                )
+                .unwrap();
+        }
+        id
+    }
+
+    /// A run of `workflow`, shown as `<{what} {label}>`. A live one holds its lease for hours, so
+    /// nothing reaps it.
+    fn run(&mut self, what: &str, label: &str, workflow: &str, status: &str) -> String {
+        let id = self.id(&format!("{what} {label}"));
+        let error = (status == "failed").then_some("the run failed");
+        insert_test_wf_run(self.conn, &id, workflow, status, error);
+        if matches!(status, "running" | "waiting") {
+            self.conn
+                .execute(
+                    &format!(
+                        "UPDATE workflow_runs SET \
+                         lease_until = datetime('now', '+{AHEAD_HOURS} hours') WHERE id = ?1"
+                    ),
+                    [&id],
+                )
+                .unwrap();
+        }
+        id
+    }
+
+    /// A step `name` at which run `run_id` of `label` failed.
+    fn failed_step(&mut self, label: &str, run_id: &str, name: &str) {
+        let id = self.id(&format!("failed step {label}"));
+        insert_test_wf_step(
+            self.conn,
+            &id,
+            run_id,
+            name,
+            "script",
+            "failed",
+            1,
+            "2026-01-01T00:00:00Z",
+            None,
+            Some("boom"),
+        );
+    }
+
+    /// A `human_review` gate with a prompt in run `run_id` of `label`: open, or with `answered`
+    /// approved while the run still waits.
+    fn gate(&mut self, label: &str, run_id: &str, answered: bool) {
+        let id = self.id(&format!("gate {label}"));
+        let at = "2026-01-01T01:00:00Z";
+        insert_test_pushback_gate(
+            self.conn,
+            &id,
+            run_id,
+            2,
+            "2026-01-01T00:30:00Z",
+            if answered { "completed" } else { "waiting" },
+            answered.then_some("alice"),
+            answered.then_some(at),
+            None,
+        );
+        self.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_prompt = 'Check it, then approve.', \
+                 ended_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, answered.then_some(at)],
+            )
+            .unwrap();
+    }
+
+    fn worktree(&mut self, repo: &Repo, n: &str) -> String {
+        let id = self.id(&format!("worktree {}#{n}", repo.slug));
+        let slug = format!("feat-{n}");
+        let path = format!("/nonexistent/queue-contract/{}-{slug}", repo.slug);
+        insert_test_worktree(self.conn, &id, &repo.id, &slug, &path);
+        id
+    }
+
+    /// The ticket ID of the item `item_id`.
+    fn ticket_of(&self, item_id: &str) -> String {
+        queue::get_item(self.conn, item_id).unwrap().ticket_id
+    }
+}
+
+/// Fill the empty database `conn` with the fixture. Like [`insert_test_wf_run`], it leaves
+/// foreign keys off on `conn`.
+pub fn seed(conn: &Connection) -> QueueFixture {
+    let mut s = Seeder {
+        conn,
+        names: IdNames::new(),
+        items: BTreeMap::new(),
+    };
+    let failed = seed_alpha(&mut s);
+    seed_others(&mut s, &failed);
+
+    let now = Utc::now();
+    let ahead = (now + chrono::Duration::hours(AHEAD_HOURS)).to_rfc3339();
+    // PID 1 is always alive. A heartbeat ahead of the clock never gets too old during a slow test.
+    conn.execute(
+        "INSERT OR REPLACE INTO queue_runner (id, pid, started_at, heartbeat_at, build, \
+         admission_hold_until, admission_message, last_error) \
+         VALUES (1, 1, ?1, ?2, 'test-build', ?2, 'the 5-hour window is at 93%', \
+         'could not list merged PRs')",
+        [&now.to_rfc3339(), &ahead],
+    )
+    .unwrap();
+    QueueFixture {
+        names: s.names,
+        items: s.items,
+    }
+}
+
+/// `alpha`: one item in every state. Returns the ID of [`FAILED`].
+fn seed_alpha(s: &mut Seeder<'_>) -> String {
+    let conn = s.conn;
+    let now = Utc::now();
+    let now_text = now.to_rfc3339();
+    let ahead = (now + chrono::Duration::hours(AHEAD_HOURS)).to_rfc3339();
+    let alpha = s.repo("alpha");
+    let main = "main";
+
+    s.item(&alpha, "1", main, &[("check_state", &"due")]);
+
+    let check_run = s.run("check run", BLOCKED, queue::CHECK_WORKFLOW, "completed");
+    let blocked = s.item(
+        &alpha,
+        "2",
+        main,
+        &[("check_state", &"passed"), ("check_run_id", &check_run)],
+    );
+    let blocker = s.ticket(&alpha, "jira", "PROJ-7");
+    insert_blocks_edge(conn, &blocker.id, &s.ticket_of(&blocked));
+
+    s.item(&alpha, "3", main, &[("state", &"ready")]);
+    s.item(&alpha, "4", "release/9.9", &[("state", &"ready")]);
+
+    let run = s.run("run", RUNNING, "ticket-to-pr", "running");
+    let worktree = s.worktree(&alpha, "5");
+    s.item(
+        &alpha,
+        "5",
+        main,
+        &[
+            ("state", &"running"),
+            ("workflow_run_id", &run),
+            ("worktree_id", &worktree),
+            ("hold_ended", &"alpha#14 failed"),
+        ],
+    );
+
+    for (n, label, answered) in [("6", GATED, false), ("7", ANSWERED, true)] {
+        let run = s.run("run", label, "ticket-to-pr", "waiting");
+        s.gate(label, &run, answered);
+        let worktree = s.worktree(&alpha, n);
+        s.item(
+            &alpha,
+            n,
+            main,
+            &[
+                ("state", &"gated"),
+                ("workflow_run_id", &run),
+                ("worktree_id", &worktree),
+            ],
+        );
+    }
+
+    let approved = s.item(
+        &alpha,
+        "8",
+        main,
+        &[("state", &"approved"), ("pr_number", &108)],
+    );
+    let approved_ticket = s.ticket_of(&approved);
+    s.item(
+        &alpha,
+        "9",
+        main,
+        &[
+            ("state", &"approved"),
+            ("pr_number", &109),
+            ("sign_off", &"given"),
+            ("hold_item_id", &approved),
+            ("hold_ticket_id", &approved_ticket),
+        ],
+    );
+
+    let merge_run = s.run("merge run", MERGING, "verify-and-merge", "running");
+    let merging = s.item(
+        &alpha,
+        "10",
+        main,
+        &[
+            ("state", &"merging"),
+            ("pr_number", &110),
+            ("merge_run_id", &merge_run),
+        ],
+    );
+
+    let merge_run = s.run("merge run", MERGE_GATED, "verify-and-merge", "waiting");
+    // Only a run whose definition can take a moved base gives the merge lane up at its gate.
+    let template = crate::workflow_template::get_embedded_template("verify-and-merge").unwrap();
+    let def = crate::workflow::parse_workflow_str(&template.body, "<test>").unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+        [&merge_run, &serde_json::to_string(&def).unwrap()],
+    )
+    .unwrap();
+    let step = s.id(&format!("merge-gate step {MERGE_GATED}"));
+    insert_test_step_output(
+        conn,
+        &step,
+        &merge_run,
+        "merge-gate",
+        "script",
+        1,
+        "2026-01-01T00:00:00Z",
+        "[]",
+        r#"{"asked_sign_off": "true", "shown_criteria": "[\"one\", \"two\"]"}"#,
+    );
+    s.gate(MERGE_GATED, &merge_run, false);
+    s.item(
+        &alpha,
+        "11",
+        main,
+        &[
+            ("state", &"merging"),
+            ("pr_number", &111),
+            ("merge_run_id", &merge_run),
+        ],
+    );
+
+    s.item(
+        &alpha,
+        "12",
+        main,
+        &[("state", &"merged"), ("pr_number", &112)],
+    );
+    let run = s.run("run", CLOSED, "ticket-to-pr", "completed");
+    s.item(
+        &alpha,
+        "13",
+        main,
+        &[
+            ("state", &"closed"),
+            ("workflow_run_id", &run),
+            ("already_fixed", &already_fixed(&run)),
+        ],
+    );
+
+    let run = s.run("run", FAILED, "ticket-to-pr", "failed");
+    s.failed_step(FAILED, &run, "verify");
+    let worktree = s.worktree(&alpha, "14");
+    let failed = s.item(
+        &alpha,
+        "14",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"run"),
+            ("parked_reason", &"failed at verify: boom"),
+            ("workflow_run_id", &run),
+            ("worktree_id", &worktree),
+            ("pr_number", &114),
+        ],
+    );
+
+    for (n, label, reason, sign_off) in [
+        ("15", MERGE_FAILED, "not merged: a check failed", None),
+        (
+            "16",
+            SIGN_OFF,
+            "not merged: the review was a comment",
+            Some("needed"),
+        ),
+    ] {
+        let run = s.run("merge run", label, "verify-and-merge", "failed");
+        let worktree = s.worktree(&alpha, n);
+        let pr = 100 + n.parse::<i64>().unwrap();
+        s.item(
+            &alpha,
+            n,
+            main,
+            &[
+                ("state", &"parked"),
+                ("parked_from", &"merge"),
+                ("parked_reason", &reason),
+                ("sign_off", &sign_off),
+                ("merge_run_id", &run),
+                ("worktree_id", &worktree),
+                ("pr_number", &pr),
+            ],
+        );
+    }
+
+    let dependent = s.item(
+        &alpha,
+        "17",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"dependency"),
+            ("parked_reason", &format!("waiting on {FAILED}")),
+            ("parked_on", &failed),
+        ],
+    );
+    insert_blocks_edge(conn, &s.ticket_of(&failed), &s.ticket_of(&dependent));
+
+    let run = s.run("run", ALREADY_FIXED, "ticket-to-pr", "completed");
+    s.item(
+        &alpha,
+        "18",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"run"),
+            ("parked_reason", &"already fixed on main by abc1234"),
+            ("workflow_run_id", &run),
+            ("already_fixed", &already_fixed(&run)),
+        ],
+    );
+
+    let check_run = s.run("check run", NOT_READY, queue::CHECK_WORKFLOW, "completed");
+    let fingerprint = "f1".repeat(32);
+    let not_ready = s.item(
+        &alpha,
+        "19",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"run"),
+            ("parked_reason", &"Which repos does this cover?"),
+            ("check_state", &"held"),
+            ("check_run_id", &check_run),
+            ("check_note", &"the ticket couldn't be read again"),
+            ("check_fingerprint", &fingerprint),
+        ],
+    );
+    upsert_verdict(
+        conn,
+        &s.ticket_of(&not_ready),
+        &StoredVerdict {
+            fingerprint: fingerprint.clone(),
+            verdict: Verdict::NotReady,
+            questions: Some("Which repos does this cover?\nIs a migration allowed?".into()),
+            run_id: Some(check_run),
+            checked_at: now_text.clone(),
+        },
+    )
+    .unwrap();
+
+    s.item(
+        &alpha,
+        "20",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"merge"),
+            (
+                "parked_reason",
+                &format!("{MERGE_HOLD_PREFIX}QA merges this PR"),
+            ),
+            ("pr_number", &120),
+        ],
+    );
+
+    let run = s.run("run", BEING_FIXED, "ticket-to-pr", "failed");
+    s.item(
+        &alpha,
+        "21",
+        main,
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"run"),
+            ("parked_reason", &"failed at build: boom"),
+            ("workflow_run_id", &run),
+            ("fixing_note", &"fixing the build by hand"),
+            ("fixing_since", &now_text),
+            ("fixing_until", &ahead),
+        ],
+    );
+
+    let run = s.run("run", RETRY_AFTER, "ticket-to-pr", "failed");
+    s.failed_step(RETRY_AFTER, &run, "verify");
+    let worktree = s.worktree(&alpha, "22");
+    let merging_ticket = s.ticket_of(&merging);
+    s.item(
+        &alpha,
+        "22",
+        main,
+        &[
+            ("workflow_run_id", &run),
+            ("worktree_id", &worktree),
+            ("resume_from_step", &"verify"),
+            ("after_item_id", &merging),
+            ("after_ticket_id", &merging_ticket),
+            ("after_action", &"resume"),
+        ],
+    );
+
+    for n in UNQUEUED {
+        s.ticket(&alpha, "github", n);
+    }
+    failed
+}
+
+/// `beta`, `gamma` and `delta`: the repos whose items give the other outcomes of `queue wait`.
+fn seed_others(s: &mut Seeder<'_>, failed: &str) {
+    let beta = s.repo("beta");
+    let run = s.run("run", BETA_FAILED, "ticket-to-pr", "failed");
+    s.item(
+        &beta,
+        "1",
+        "main",
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"run"),
+            ("parked_reason", &"failed at plan: boom"),
+            ("workflow_run_id", &run),
+        ],
+    );
+
+    let gamma = s.repo("gamma");
+    let run = s.run("run", GAMMA_RUNNING, "ticket-to-pr", "running");
+    let running = s.item(
+        &gamma,
+        "1",
+        "main",
+        &[("state", &"running"), ("workflow_run_id", &run)],
+    );
+    let running_ticket = s.ticket_of(&running);
+    s.item(
+        &gamma,
+        "2",
+        "main",
+        &[
+            ("after_item_id", &running),
+            ("after_ticket_id", &running_ticket),
+            ("after_action", &"start_over"),
+        ],
+    );
+
+    let delta = s.repo("delta");
+    let dependent = s.item(
+        &delta,
+        "1",
+        "main",
+        &[
+            ("state", &"parked"),
+            ("parked_from", &"dependency"),
+            ("parked_reason", &format!("waiting on {FAILED}")),
+            ("parked_on", &failed),
+        ],
+    );
+    insert_blocks_edge(s.conn, &s.ticket_of(failed), &s.ticket_of(&dependent));
+}
+
+/// The `already_fixed` column for run `run_id`.
+fn already_fixed(run_id: &str) -> String {
+    serde_json::json!({
+        "run_id": run_id,
+        "base": "main",
+        "fixed_by": "abc1234",
+        "comment_url": "https://example.test/alpha/issues/13#comment-1",
+    })
+    .to_string()
+}
+
+/// Leave the runner row as a runner that exited does: no process holds the claim.
+pub fn stop_runner(conn: &Connection) {
+    conn.execute("UPDATE queue_runner SET pid = NULL", [])
+        .unwrap();
+}
+
+/// The fixture's paused variant: a queue pause with a reason and an end, and a runner asked to
+/// stop.
+pub fn pause(conn: &Connection) {
+    let request = queue::PauseRequest {
+        reason: Some("cutting a release".into()),
+        for_: Some("2h".into()),
+        let_merges_finish: false,
+    };
+    queue::pause_queue(conn, &request, Utc::now()).unwrap();
+    conn.execute(
+        "UPDATE queue_runner SET stop_requested_at = ?1",
+        [Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+}
+
+/// One `queue.item_parked` notification, as the runner asks its host for it.
+pub struct ParkScenario {
+    /// The golden file's name.
+    pub golden: &'static str,
+    pub item: QueueItem,
+    pub kind: PersonRequestKind,
+    pub run_id: Option<String>,
+    pub failed_step: Option<&'static str>,
+    pub dependents: Vec<String>,
+    /// The PR URL the notification has to name.
+    pub pr_url: Option<String>,
+}
+
+impl ParkScenario {
+    pub fn reason(&self) -> &str {
+        self.item.parked_reason.as_deref().unwrap()
+    }
+}
+
+/// The `queue.item_parked` scenarios: a failure with a PR, a failed step and dependents, a
+/// sign-off, and an already-fixed ticket.
+pub fn park_scenarios(conn: &Connection, fixture: &QueueFixture) -> Vec<ParkScenario> {
+    let item = |label: &str| queue::get_item(conn, fixture.item(label)).unwrap();
+    let pr_url = |n: i64| Some(format!("https://github.com/test/repo/pull/{n}"));
+    let (failed, sign_off, fixed) = (item(FAILED), item(SIGN_OFF), item(ALREADY_FIXED));
+    vec![
+        ParkScenario {
+            golden: "item-parked-failed",
+            run_id: failed.workflow_run_id.clone(),
+            item: failed,
+            kind: PersonRequestKind::Failed,
+            failed_step: Some("verify"),
+            dependents: vec![DEPENDENT.into(), DELTA_DEPENDENT.into()],
+            pr_url: pr_url(114),
+        },
+        ParkScenario {
+            golden: "item-parked-sign-off",
+            run_id: sign_off.merge_run_id.clone(),
+            item: sign_off,
+            kind: PersonRequestKind::MergeSignOff { criteria_count: 0 },
+            failed_step: None,
+            dependents: vec![],
+            pr_url: pr_url(116),
+        },
+        ParkScenario {
+            golden: "item-parked-already-fixed",
+            run_id: fixed.workflow_run_id.clone(),
+            item: fixed,
+            kind: PersonRequestKind::AlreadyFixed,
+            failed_step: None,
+            dependents: vec![],
+            pr_url: None,
+        },
+    ]
+}
+
+/// The `queue.empty` scenario: the queue once nothing of it is left to run.
+pub fn empty_summary() -> QueueEmptySummary {
+    let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    QueueEmptySummary {
+        merged: 2,
+        closed: 1,
+        parked: 5,
+        cancelled: 1,
+        parked_tickets: labels(&[FAILED, MERGE_FAILED, SIGN_OFF, DEPENDENT, ALREADY_FIXED]),
+        buckets: ParkedBuckets {
+            failed: labels(&[FAILED, MERGE_FAILED]),
+            needs_sign_off: labels(&[SIGN_OFF]),
+            waiting: labels(&[DEPENDENT]),
+            already_fixed: labels(&[ALREADY_FIXED]),
+        },
+        dedup_key: "queue-contract".into(),
+    }
+}
+
+/// A shell hook on every `queue.*` event that keeps what it receives.
+pub struct HookCapture {
+    dir: tempfile::TempDir,
+    /// A config with the hook.
+    pub config: Config,
+}
+
+impl HookCapture {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("event").display().to_string();
+        let mut config = Config::default();
+        config.notify.hooks = vec![HookConfig {
+            on: "queue.*".into(),
+            // Renamed into place, so a reader never sees half an event.
+            run: Some(format!(
+                "env | grep '^RUNKON_NOTIFY_' > '{out}.tmp' && mv '{out}.tmp' '{out}'"
+            )),
+            timeout_ms: Some(30_000),
+            ..Default::default()
+        }];
+        HookCapture { dir, config }
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("event")
+    }
+
+    /// The `RUNKON_NOTIFY_*` variables of the event that just fired, as a JSON object. Every
+    /// value has to be one line. Waits for the hook, and panics when it doesn't run.
+    pub fn take(&self) -> Value {
+        let out = self.out();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !out.exists() {
+            assert!(Instant::now() < deadline, "the notification hook never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        let fields = text
+            .lines()
+            .map(|line| {
+                let (name, value) = line
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("not one line per variable: {line:?}"));
+                (name.to_string(), Value::String(value.to_string()))
+            })
+            .collect();
+        Value::Object(fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{park_kind, ParkKind, QueueState};
+    use crate::test_helpers::create_test_conn;
+    use crate::waits::{ResourceWait, Wait};
+
+    #[test]
+    fn the_fixture_has_every_state_the_queue_shows() {
+        let conn = create_test_conn();
+        let fixture = seed(&conn);
+        let items = queue::list_items(&conn).unwrap();
+        assert_eq!(items.len(), fixture.items.len());
+
+        for state in [
+            QueueState::Pending,
+            QueueState::Ready,
+            QueueState::Running,
+            QueueState::Gated,
+            QueueState::Approved,
+            QueueState::Merging,
+            QueueState::Merged,
+            QueueState::Closed,
+            QueueState::Parked,
+        ] {
+            assert!(items.iter().any(|i| i.state == state), "no {state} item");
+        }
+        for (label, kind) in [
+            (FAILED, ParkKind::Failed),
+            (MERGE_FAILED, ParkKind::Failed),
+            (SIGN_OFF, ParkKind::SignOff),
+            (DEPENDENT, ParkKind::Waiting),
+            (ALREADY_FIXED, ParkKind::AlreadyFixed),
+            (BEING_FIXED, ParkKind::BeingFixed),
+            (NOT_READY, ParkKind::NotReady),
+            (HELD_FOR_PERSON, ParkKind::Held),
+        ] {
+            let item = items.iter().find(|i| i.label() == label).unwrap();
+            assert_eq!(park_kind(item), Some(kind), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_fixture_has_every_kind_of_wait_it_is_meant_to() {
+        let conn = create_test_conn();
+        let fixture = seed(&conn);
+        let entries = queue::snapshot(&conn, &Config::default()).unwrap();
+        let entry = |label: &str| {
+            entries
+                .iter()
+                .find(|e| e.item.id == fixture.item(label))
+                .unwrap()
+        };
+        let resource = |label: &str| match &entry(label).wait {
+            Some(Wait::Resource(r)) => r.clone(),
+            other => panic!("{label} waits on {other:?}"),
+        };
+
+        assert_eq!(entry(BLOCKED).waiting_on.len(), 1);
+        assert_eq!(
+            entry(READY).waiting_for_merge.as_ref().unwrap().source_id,
+            "10"
+        );
+        assert!(matches!(
+            resource(READY_HELD_BY_USAGE),
+            ResourceWait::Usage { .. }
+        ));
+        for label in [GATED, MERGE_GATED] {
+            assert!(entry(label).waiting_gate.is_some(), "{label}");
+        }
+        assert!(entry(ANSWERED).waiting_gate.is_none());
+        assert!(entry(ANSWERED).waiting_for_slot.is_some());
+        assert!(entry(MERGE_HELD_AFTER).waiting_after.as_ref().unwrap().hold);
+        assert!(!entry(RETRY_AFTER).waiting_after.as_ref().unwrap().hold);
+        assert!(entry(BEING_FIXED).item.being_fixed_now().is_some());
+        assert_eq!(entry(FAILED).retry.as_ref().unwrap().options.len(), 2);
+    }
+}

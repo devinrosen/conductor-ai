@@ -122,6 +122,33 @@ cargo run --bin gen-cli-docs
 - **A release doesn't change them:** the pages don't contain the version.
 - **Hidden commands and options** (`session hook`, `workflow launch-detached` and the like) are left out, as `--help` leaves them out.
 
+## Queue contract goldens
+
+The milestone queue's outward shapes are a contract: the iPhone app, scripts, notification hooks and MCP clients read them. Golden files store each one in full, taken from one fixture database with an item in every state, so a changed field name, type or value fails a test ([#4017](https://github.com/devinrosen/conductor-ai/issues/4017)).
+
+| Test binary | What it locks |
+|---|---|
+| `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them |
+| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold), with refusals |
+| `conductor-web/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, and the `queue_changed` event |
+
+A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
+
+- **Where they are:** `<crate>/tests/snapshots/queue_contract__<name>.snap`, pretty-printed JSON with sorted keys.
+- **What is replaced:** IDs, by what they stand for (`<item alpha#3>`, or `<ulid>` for an ID made during the test), and times, by `<time>`. Everything else is stored as it is, `null` included.
+- **Reading a failure:** each line names the surface and the field, such as `GET /api/queue: items[3].check.state: missing (golden has type string)`. Outside CI the test also writes the new output next to the golden as `.snap.new`. Git ignores those files; never commit one.
+- **A field that is null everywhere** fails too, because its type could change unnoticed. Set it in the fixture (`conductor-core/src/test_helpers/queue_fixture.rs`), or add it to the test's allow-list with the reason.
+
+When a change of the output is intended, update the files and review the diff:
+
+```bash
+UPDATE_GOLDEN=1 cargo test -p conductor-core --test queue_contract
+UPDATE_GOLDEN=1 cargo test -p conductor-cli --test queue_contract
+UPDATE_GOLDEN=1 cargo test -p conductor-web --test queue_contract
+```
+
+The parts of [#3915](https://github.com/devinrosen/conductor-ai/issues/3915) that move the queue onto `runkon-queue` must not change the golden files. They change how the fixture writes its rows instead.
+
 ## Test isolation
 
 Tests never touch the real conductor home (`~/.conductor`).
