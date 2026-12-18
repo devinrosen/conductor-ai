@@ -64,10 +64,9 @@ impl Goldens {
             update: false,
             write_new: false,
         };
-        Goldens {
-            borrowed: true,
-            ..Self::with_mode(manifest_dir.as_ref(), binary, mode)
-        }
+        let mut goldens = Self::with_mode(manifest_dir.as_ref(), binary, mode);
+        goldens.borrowed = true;
+        goldens
     }
 
     fn with_mode(manifest_dir: &Path, binary: &str, mode: Mode) -> Self {
