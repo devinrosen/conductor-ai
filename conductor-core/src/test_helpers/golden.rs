@@ -4,7 +4,8 @@
 //! The layout and the `.snap.new` file of a mismatch are insta's, so the pipeline's
 //! `precheck-tests.sh` picks them up. The comparison is our own: it walks both trees and names
 //! the surface and the field that changed. `UPDATE_GOLDEN=1` rewrites the files on purpose
-//! (`docs/development.md`, *Queue contract goldens*).
+//! (`docs/development.md`, *Queue contract goldens*). A second test of the same files reads them
+//! with [`Goldens::compare_only`], which never writes.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub struct Goldens {
     binary: String,
     names: IdNames,
     mode: Mode,
+    /// Another test binary owns the files: see [`Goldens::compare_only`].
+    borrowed: bool,
     problems: Vec<String>,
     finished: bool,
 }
@@ -52,6 +55,19 @@ impl Goldens {
     /// (`env!("CARGO_MANIFEST_DIR")`).
     pub fn new(manifest_dir: impl AsRef<Path>, binary: &str) -> Self {
         Self::with_mode(manifest_dir.as_ref(), binary, Mode::from_env())
+    }
+
+    /// The goldens that test binary `binary` of the crate at `manifest_dir` owns, for another
+    /// test to compare with. Nothing is written there, whatever `UPDATE_GOLDEN` says.
+    pub fn compare_only(manifest_dir: impl AsRef<Path>, binary: &str) -> Self {
+        let mode = Mode {
+            update: false,
+            write_new: false,
+        };
+        Goldens {
+            borrowed: true,
+            ..Self::with_mode(manifest_dir.as_ref(), binary, mode)
+        }
     }
 
     fn with_mode(manifest_dir: &Path, binary: &str, mode: Mode) -> Self {
@@ -64,6 +80,7 @@ impl Goldens {
             binary: binary.to_string(),
             names: IdNames::new(),
             mode,
+            borrowed: false,
             problems: Vec::new(),
             finished: false,
         }
@@ -96,7 +113,9 @@ impl Goldens {
             Err(e) => lines.push(format!("no readable golden file {}: {e}", path.display())),
         }
         if lines.is_empty() {
-            let _ = std::fs::remove_file(&pending);
+            if !self.borrowed {
+                let _ = std::fs::remove_file(&pending);
+            }
             return;
         }
         if self.mode.write_new {
@@ -118,14 +137,27 @@ impl Goldens {
         } else {
             String::new()
         };
+        let update = format!(
+            "UPDATE_GOLDEN=1 cargo test -p {} --test {}",
+            self.krate, self.binary
+        );
+        let advice = if self.borrowed {
+            format!(
+                "{} owns these files and this test only compares with them: its output must \
+                 match them. If the change is intended, update them with:\n  {update}\nthen make \
+                 this output match.",
+                self.krate
+            )
+        } else {
+            format!(
+                "These outputs are a contract. If the change is intended, update them with:\n  \
+                 {update}\nand review the diff."
+            )
+        };
         panic!(
-            "{} difference(s) from the golden files:\n{}{more}\n\nThese outputs are a contract. \
-             If the change is intended, update them with:\n  UPDATE_GOLDEN=1 cargo test -p {} \
-             --test {}\nand review the diff.",
+            "{} difference(s) from the golden files:\n{}{more}\n\n{advice}",
             problems.len(),
             problems[..problems.len() - cut].join("\n"),
-            self.krate,
-            self.binary,
         );
     }
 
@@ -406,6 +438,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut goldens = Goldens::with_mode(dir.path(), "bin", COMPARE);
         goldens.check("status", "queue status --json", &golden());
+        goldens.finish();
+    }
+
+    #[test]
+    fn compare_only_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check(dir.path(), UPDATE, &golden()).is_empty());
+        let path = dir.path().join("tests/snapshots/bin__status.snap");
+        let pending = dir.path().join("tests/snapshots/bin__status.snap.new");
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let compare = |name: &str, actual: &Value| {
+            let mut goldens = Goldens::compare_only(dir.path(), "bin");
+            goldens.check(name, "host", actual);
+            goldens.take_problems()
+        };
+
+        let changed = json!({"items": [], "running": true});
+        assert_eq!(
+            compare("status", &changed),
+            ["host: items: array length changed: 1 -> 0"]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+        assert!(!pending.exists());
+
+        // A missing golden isn't created.
+        assert_eq!(compare("other", &golden()).len(), 1);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+
+        // The owner's leftover stays, even on a match.
+        std::fs::write(&pending, "owner's").unwrap();
+        assert!(compare("status", &golden()).is_empty());
+        assert!(pending.exists());
+    }
+
+    #[test]
+    #[should_panic(expected = "only compares with them")]
+    fn compare_only_says_who_owns_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut goldens = Goldens::compare_only(dir.path(), "bin");
+        goldens.check("status", "host", &golden());
         goldens.finish();
     }
 

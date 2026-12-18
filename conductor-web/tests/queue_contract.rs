@@ -105,11 +105,7 @@ async fn get_queue() {
     assert_every_field_seen(
         "GET /api/queue",
         &[&queue, &paused],
-        // Nobody can set it: `queue fixing` doesn't record who set the mark.
-        &[
-            "items[].person_request.claim.by.name",
-            "items[].wait.person.claim.by.name",
-        ],
+        fx::UNSET_IN_STATUS,
     );
 }
 

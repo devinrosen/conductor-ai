@@ -83,6 +83,18 @@ pub const UNQUEUED: [&str; 2] = ["101", "draft-1"];
 /// How far ahead the fixture's holds and marks end.
 const AHEAD_HOURS: i64 = 4;
 
+/// The fields of a queue status that are null in every golden, for
+/// [`assert_every_field_seen`](super::golden::assert_every_field_seen). Nobody can set them:
+/// `queue fixing` doesn't record who set the mark.
+pub const UNSET_IN_STATUS: &[&str] = &[
+    "items[].person_request.claim.by.name",
+    "items[].wait.person.claim.by.name",
+];
+
+/// The runner fields that only a paused or stopping runner sets, for the same check of outputs
+/// taken without one.
+pub const UNSET_WITHOUT_PAUSE: &[&str] = &["runner.pause", "runner.stop_requested_at"];
+
 /// A seeded queue.
 pub struct QueueFixture {
     /// What each ID shows as in a golden file.

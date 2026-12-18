@@ -132,7 +132,7 @@ The milestone queue's outward shapes are a contract: the iPhone app, scripts, no
 | `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold), with refusals |
 | `conductor-web/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, and the `queue_changed` event |
 
-A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
+A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. It only compares: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
 - **Where they are:** `<crate>/tests/snapshots/queue_contract__<name>.snap`, pretty-printed JSON with sorted keys.
 - **What is replaced:** IDs, by what they stand for (`<item alpha#3>`, or `<ulid>` for an ID made during the test), and times, by `<time>`. Everything else is stored as it is, `null` included.

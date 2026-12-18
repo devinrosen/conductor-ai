@@ -27,21 +27,18 @@ conductor_core::isolate_test_home!();
 /// The longest a reply of the MCP server may take before the test fails.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Nobody can set it: `queue fixing` doesn't record who set the mark.
-const UNSET_IN_STATUS: &[&str] = &[
-    "items[].person_request.claim.by.name",
-    "items[].wait.person.claim.by.name",
-];
-
-const UNSET_IN_WAIT: &[&str] = &[
-    // The status goldens have both, in the same struct.
-    "runner.pause",
-    "runner.stop_requested_at",
+/// Null in every `queue wait` golden, besides [`fx::UNSET_WITHOUT_PAUSE`], which the status
+/// goldens have in the same struct.
+const UNSET_ONLY_IN_WAIT: &[&str] = &[
     // Set only by a `retry --after` that resumes. The one `queue wait` lists starts over.
     "items[].waiting_after.from_step",
     // An item being fixed is never behind an outcome: it needs no person and keeps the queue busy.
     "items[].being_fixed",
 ];
+
+fn unset_in_wait() -> Vec<&'static str> {
+    [fx::UNSET_WITHOUT_PAUSE, UNSET_ONLY_IN_WAIT].concat()
+}
 
 /// A conductor home with the seeded fixture, and a `gh` that knows no merged PR.
 struct Home {
@@ -111,7 +108,7 @@ fn queue_status_json() {
     assert_every_field_seen(
         "conductor queue status --json",
         &[&status, &paused],
-        UNSET_IN_STATUS,
+        fx::UNSET_IN_STATUS,
     );
 }
 
@@ -146,7 +143,7 @@ fn queue_wait_json() {
     }
     goldens.finish();
     let seen: Vec<&Value> = seen.iter().collect();
-    assert_every_field_seen("conductor queue wait --json", &seen, UNSET_IN_WAIT);
+    assert_every_field_seen("conductor queue wait --json", &seen, &unset_in_wait());
 }
 
 /// A client of `conductor mcp serve` over stdio.
@@ -280,13 +277,12 @@ fn mcp_queue_status_and_wait() {
     goldens.check("mcp-wait-capped", &surface(WAIT, "capped"), &capped);
     goldens.finish();
 
-    let mut unset_in_status = UNSET_IN_STATUS.to_vec();
-    // The paused status golden of the CLI has both, in the same struct.
-    unset_in_status.extend(["runner.pause", "runner.stop_requested_at"]);
+    // The paused status golden of the CLI has the runner's, in the same struct.
+    let unset_in_status = [fx::UNSET_IN_STATUS, fx::UNSET_WITHOUT_PAUSE].concat();
     let statuses = [&status["content"][0], &all["content"][0]];
     assert_every_field_seen(STATUS, &statuses, &unset_in_status);
     let waits: Vec<&Value> = waits.iter().collect();
-    assert_every_field_seen(WAIT, &waits, UNSET_IN_WAIT);
+    assert_every_field_seen(WAIT, &waits, &unset_in_wait());
 }
 
 /// Call `tool` on a fresh fixture database and compare the reply with the golden `name`.

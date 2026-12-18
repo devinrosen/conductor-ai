@@ -782,7 +782,7 @@ mod tests {
             .parent()
             .unwrap()
             .join("conductor-core");
-        let mut goldens = Goldens::new(core, "queue_contract");
+        let mut goldens = Goldens::compare_only(core, "queue_contract");
         goldens.know(&fixture.names);
 
         for s in park_scenarios(&conn, &fixture) {
