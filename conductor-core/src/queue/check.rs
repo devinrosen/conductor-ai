@@ -1061,7 +1061,10 @@ fn fetch_base_before_read(
     }
     state.base_fetched.insert(key, now);
     if let Some(w) = host.fetch_base(repo, base_branch) {
-        tracing::warn!("queue: {RULES_FILE} of {} may be out of date: {w}", repo.slug);
+        tracing::warn!(
+            "queue: {RULES_FILE} of {} may be out of date: {w}",
+            repo.slug
+        );
     }
 }
 
@@ -1153,20 +1156,18 @@ fn check_inputs(
 ) -> HashMap<String, String> {
     let mut inputs = HashMap::new();
     let label = item.label();
-    let def = match crate::workflow::load_def_by_name(
-        &repo.local_path,
-        &repo.local_path,
-        CHECK_WORKFLOW,
-    ) {
-        Ok(def) => def,
-        // The launch reports a definition it can't load.
-        Err(e) => {
-            tracing::warn!(
-                "{label}: couldn't load {CHECK_WORKFLOW} to see which inputs it has: {e}"
-            );
-            return inputs;
-        }
-    };
+    let def =
+        match crate::workflow::load_def_by_name(&repo.local_path, &repo.local_path, CHECK_WORKFLOW)
+        {
+            Ok(def) => def,
+            // The launch reports a definition it can't load.
+            Err(e) => {
+                tracing::warn!(
+                    "{label}: couldn't load {CHECK_WORKFLOW} to see which inputs it has: {e}"
+                );
+                return inputs;
+            }
+        };
     let declares = |name: &str| def.inputs.iter().any(|i| i.name == name);
     if declares(BASE_BRANCH_INPUT) {
         inputs.insert(BASE_BRANCH_INPUT.to_string(), item.base_branch.clone());
