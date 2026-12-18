@@ -907,6 +907,8 @@ fn build_rk_execution_state(args: RkStateArgs) -> runkon_flow::engine::Execution
         lease_generation: None,
         // The engine replaces this with its own gate resolver registry.
         gate_resolvers: Default::default(),
+        // conductor gives the engine no pool store, so a run takes no places and never suspends.
+        pools: Default::default(),
     }
 }
 
@@ -2574,6 +2576,7 @@ mod tests {
             all_succeeded: false,
             total_duration_ms: 0,
             extensions,
+            suspended: None,
         }
     }
 

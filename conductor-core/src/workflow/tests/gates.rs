@@ -321,7 +321,7 @@ fn wait_for_gate(db_path: &std::path::Path, run_id: &str) -> WorkflowRunStep {
 
 /// Start `def` through the real engine on a background thread and wait until
 /// its run row exists. Returns the thread handle and the run id.
-fn spawn_standalone(
+pub(super) fn spawn_standalone(
     def: runkon_flow::dsl::WorkflowDef,
     ws: &std::path::Path,
     db_path: &std::path::Path,

@@ -127,6 +127,22 @@ pub(crate) mod test_support {
         .unwrap();
     }
 
+    /// Assert that runkon can read the run's `lease_until`, and that the lease was just
+    /// written to last `secs` seconds.
+    pub(crate) fn assert_lease_lasts(conn: &Connection, run_id: &str, secs: i64) {
+        let run = crate::workflow::get_workflow_run(conn, run_id)
+            .unwrap()
+            .unwrap();
+        let stored = run.lease_until.as_deref().expect("the run has a lease");
+        let until = runkon_flow::types::WorkflowRun::parse_stored_time(stored)
+            .unwrap_or_else(|| panic!("runkon can't read lease_until '{stored}'"));
+        let left = (until - chrono::Utc::now()).num_seconds();
+        assert!(
+            (secs - 30..=secs).contains(&left),
+            "lease_until '{stored}' is {left}s away, not {secs}s"
+        );
+    }
+
     pub(crate) fn get_run_status(conn: &Connection, run_id: &str) -> String {
         conn.query_row(
             "SELECT status FROM workflow_runs WHERE id = :id",

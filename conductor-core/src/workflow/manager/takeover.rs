@@ -364,7 +364,7 @@ pub(crate) fn unfinished_sql() -> String {
 #[cfg(test)]
 mod tests {
     use super::super::lease::test_support::{
-        get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+        assert_lease_lasts, get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
     };
     use super::*;
     #[cfg(target_os = "macos")]
@@ -444,6 +444,7 @@ mod tests {
         let (conn, run) = setup();
         assert!(looks_dead(&conn, &run, long_awake()).unwrap());
         assert_eq!(claim(&conn, &run), Takeover::Claimed);
+        assert_lease_lasts(&conn, &run, TAKEOVER_GRACE_SECS);
         assert_eq!(get_run_status(&conn, &run), "failed");
         assert_eq!(iteration(&conn, &run), 1);
         assert!(matches!(

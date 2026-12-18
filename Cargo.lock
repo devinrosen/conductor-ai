@@ -419,6 +419,8 @@ dependencies = [
  "runkon-flow-executors",
  "runkon-google",
  "runkon-notify",
+ "runkon-pool",
+ "runkon-queue",
  "runkon-runtimes",
  "runkon-test-support",
  "rusqlite",
@@ -2320,9 +2322,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-anthropic"
-version = "0.17.0-alpha"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "444b1c9be44b04cb813801e38018c7f59790ece1c9c1cc2dde61cc4e3e9db088"
+checksum = "e36e65915914ba678bd8f35a93c52db7d21cfc1615b7ef0fe6e3605b80467938"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2335,11 +2337,12 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow"
-version = "0.17.0-alpha"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00fbc23f24b48cddf70da9659ced8058c20fa29f680d83079ba2b6f088f82c5f"
+checksum = "6488fde0384a0b25fddaf51644dbfac119689aa2b3eb28035ccc39d5d8e296ea"
 dependencies = [
  "chrono",
+ "runkon-pool",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2356,9 +2359,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow-executors"
-version = "0.17.0-alpha"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63578be41c52195329a3900248829c191c95010561efcaaa861eb8836ca36028"
+checksum = "56dbd93937a483516c7da66067cde7d49313ff2bcbc01ceb1ef958ad50321237"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2371,9 +2374,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-google"
-version = "0.17.0-alpha"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f28ca65a6fa0cca934bd0ba69546d7e39e35bebec8ab3179f1d89ec3d84826a"
+checksum = "960b48feef14a286653c65805af4dbe1a9ad79d1ae17473a3cc662976513f28f"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2386,9 +2389,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-notify"
-version = "0.17.0-alpha"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15b3abeccbf33f3e8e16c9b611f02966bd096b649234f29af75c9fef71d695fa"
+checksum = "3c2fd5b9372a6cbdcb5de0baf3c7ce6ac5cd5c8ed99a7daf8ead0117ae7e4799"
 dependencies = [
  "serde",
  "serde_json",
@@ -2398,10 +2401,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "runkon-runtimes"
-version = "0.17.0-alpha"
+name = "runkon-pool"
+version = "0.19.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4087671c985d570e1da5ecdd685487d278010968b2f66987907e3bc44ddaea5a"
+checksum = "9fdabd2c740748ee8fcf4ff06a0b268778c21243cf16562f0a68a4b460a24a5f"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "thiserror",
+ "ulid",
+]
+
+[[package]]
+name = "runkon-queue"
+version = "0.19.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a8208843d055eb612bc6aa9bc534840e085a6f4c94ed5b52b324ee6cbe9cabe"
+dependencies = [
+ "chrono",
+ "runkon-flow",
+ "runkon-pool",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
+name = "runkon-runtimes"
+version = "0.19.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63f57a6d00c84c9d5d516e0ab3cc806dea5daed9ae79da13b6f86e04f41c7254"
 dependencies = [
  "libc",
  "serde",
@@ -2413,8 +2446,8 @@ dependencies = [
 
 [[package]]
 name = "runkon-test-support"
-version = "0.17.0-alpha"
-source = "git+https://github.com/runkon/runkon?tag=runkon-flow-v0.17.0-alpha#c0e8e1b6c10cb7cb55f3572d4a73629f5102bbff"
+version = "0.19.0-alpha"
+source = "git+https://github.com/runkon/runkon?tag=runkon-flow-v0.19.0-alpha#8863c05c52679f2c1a2e112803341a2bb9bd7989"
 dependencies = [
  "chrono",
 ]
@@ -3334,6 +3367,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
 dependencies = [
  "rand 0.9.4",
+ "serde",
  "web-time",
 ]
 
