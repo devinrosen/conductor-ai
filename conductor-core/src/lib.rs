@@ -64,6 +64,7 @@ pub mod ticket_source;
 pub mod tickets;
 pub mod usage;
 pub mod waits;
+pub mod web_token;
 pub mod workflow;
 pub mod workflow_config;
 pub mod workflow_ephemeral;

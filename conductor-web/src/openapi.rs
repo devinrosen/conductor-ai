@@ -1,4 +1,5 @@
-use utoipa::OpenApi;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
@@ -11,8 +12,11 @@ use conductor_core::worktree::{Worktree, WorktreeStatus};
 const DESCRIPTION: &str = "\
 REST API for the Conductor multi-repo orchestration tool.
 
-**Access.** The API has no login: anyone who can reach the server's port can call it. By default \
-the server listens on 127.0.0.1 only.
+**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server \
+has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but \
+`/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty \
+body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
+or Caddy in front of it.
 
 **Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
 from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
@@ -33,6 +37,7 @@ with an empty body.";
         title = "Conductor API",
         description = DESCRIPTION
     ),
+    modifiers(&BearerAuth),
     paths(
         // Health
         crate::routes::health::health,
@@ -88,6 +93,24 @@ with an empty body.";
     ))
 )]
 pub struct ApiDoc;
+
+/// Registers the `bearerAuth` scheme and requires it on every operation that doesn't opt out
+/// (`/health` does, with `security(())`). The server enforces it only when a token is configured.
+struct BearerAuth;
+
+impl Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "bearerAuth",
+            SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+        openapi.security = Some(vec![SecurityRequirement::new(
+            "bearerAuth",
+            Vec::<String>::new(),
+        )]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -185,6 +208,16 @@ mod tests {
         for (problem, start) in problems.iter().zip(expected) {
             assert!(problem.starts_with(start), "{problem:?} isn't {start:?}");
         }
+    }
+
+    #[test]
+    fn bearer_scheme_is_listed_and_health_is_open() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let scheme = &doc["components"]["securitySchemes"]["bearerAuth"];
+        assert_eq!(scheme["type"], "http");
+        assert_eq!(scheme["scheme"], "bearer");
+        assert_eq!(doc["security"], json!([{"bearerAuth": []}]));
+        assert_eq!(doc["paths"]["/health"]["get"]["security"], json!([{}]));
     }
 
     #[test]

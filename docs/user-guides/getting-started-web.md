@@ -127,8 +127,13 @@ By default, the server binds to `127.0.0.1:3000` (localhost only). You can overr
 |---|---|---|
 | `CONDUCTOR_HOST` | `127.0.0.1` | IP address to bind to |
 | `CONDUCTOR_PORT` | `3000` | Port to listen on |
+| `CONDUCTOR_WEB_TOKEN` | (unset) | Bearer token every route but `/health` requires. Overrides `~/.conductor/web-token`. See [Reaching conductor-web from another network](#reaching-conductor-web-from-another-network) |
 
-To allow access from other devices on your network (e.g. over Tailscale):
+| Flag | Description |
+|---|---|
+| `--allow-plain-http` | Start with a token on a non-loopback address even though conductor-web serves plain HTTP. See [below](#plain-http-is-refused-with-a-token) |
+
+To allow access from other devices on your network without a proxy (prefer the setups in [Reaching conductor-web from another network](#reaching-conductor-web-from-another-network)):
 
 ```bash
 CONDUCTOR_HOST=0.0.0.0 cargo run --bin conductor-web
@@ -164,3 +169,67 @@ To stop serving:
 ```bash
 tailscale serve --bg 3000 off
 ```
+
+## Reaching conductor-web from another network
+
+conductor-web serves plain HTTP and, unless you give it a token, has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
+
+### Your own tailnet
+
+When only your devices are on the network, the network is the lock. Keep conductor-web on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A token is optional here.
+
+### A shared network or work VPN
+
+When other people can reach the machine, turn on the token:
+
+```bash
+conductor web token          # prints the token, creating ~/.conductor/web-token (mode 0600) on first use
+```
+
+Restart conductor-web. It logs that bearer token auth is on, and every route but `/health` then needs the header:
+
+```bash
+curl -H "Authorization: Bearer $(conductor web token)" https://<host>/api/repos
+```
+
+A missing or wrong token gets `401` with an empty body. `/api/events` takes the same header.
+
+`CONDUCTOR_WEB_TOKEN` sets the token instead of the file and wins when both are set. conductor-web refuses to start if the token file can be read by group or other users (fix it with `chmod 600 ~/.conductor/web-token`).
+
+### A TLS terminator is required
+
+A token sent over plain HTTP can be read off the wire. conductor-web serves no TLS itself, so keep it on `127.0.0.1` and put a TLS terminator on the same machine in front of it:
+
+- **`tailscale serve`** (tailnet devices, automatic certificates):
+
+  ```bash
+  tailscale serve --bg 3000
+  ```
+
+- **Caddy** (any network; Caddy gets or makes the certificate). A minimal `Caddyfile`:
+
+  ```
+  conductor.example.internal {
+      reverse_proxy 127.0.0.1:3000
+  }
+  ```
+
+The proxy connects from localhost, so the `x-localhost-only` routes (the ones the API reference marks so) still accept the requests it forwards.
+
+### Plain HTTP is refused with a token
+
+conductor-web refuses to start when a token is configured and `CONDUCTOR_HOST` is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
+
+```bash
+CONDUCTOR_HOST=0.0.0.0 conductor-web --allow-plain-http
+```
+
+It then logs a warning that the token travels in plain text. A non-loopback bind without a token still starts, with a warning naming the token.
+
+### Rotating the token
+
+```bash
+conductor web token --rotate
+```
+
+This writes a new token and prints it. conductor-web reads the token once at startup, so restart it, then update each client.
