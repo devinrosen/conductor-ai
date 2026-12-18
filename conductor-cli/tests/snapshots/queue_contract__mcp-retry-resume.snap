@@ -1,0 +1,6 @@
+{
+  "content": [
+    "Retrying alpha#14: its run resumes from step verify. alpha#17, delta#1 go back to pending and become ready once it merges. The queue runner picks it up at its next poll."
+  ],
+  "isError": false
+}

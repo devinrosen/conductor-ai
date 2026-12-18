@@ -1,0 +1,49 @@
+{
+  "content": [
+    {
+      "items": [
+        {
+          "being_fixed": null,
+          "cause": "dependency",
+          "check": null,
+          "id": "<item delta#1>",
+          "merge_run_id": null,
+          "parked_from": "dependency",
+          "parked_reason": "waiting on alpha#14",
+          "pr_number": null,
+          "repo": "delta",
+          "retry": null,
+          "run_id": null,
+          "run_status": null,
+          "sign_off": null,
+          "state": "parked",
+          "ticket": "1",
+          "title": "delta ticket 1",
+          "url": "https://example.test/delta/issues/1",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": null
+        }
+      ],
+      "outcome": "nothing_to_run",
+      "remaining": 0,
+      "repos": [
+        "delta"
+      ],
+      "runner": {
+        "admission_hold_until": "<time>",
+        "admission_message": "the 5-hour window is at 93%",
+        "build": "test-build",
+        "heartbeat_at": "<time>",
+        "last_error": "could not list merged PRs",
+        "pause": null,
+        "pid": 1,
+        "running": true,
+        "started_at": "<time>",
+        "stop_requested_at": null
+      },
+      "waited_secs": 0
+    }
+  ],
+  "isError": false
+}

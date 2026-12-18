@@ -7,6 +7,9 @@ use std::time::Duration;
 use crate::db;
 use crate::tickets::TicketInput;
 
+pub mod golden;
+pub mod queue_fixture;
+
 /// Global mutex to serialize tests that mutate `ANTHROPIC_API_KEY`.
 ///
 /// `cargo test` runs tests across modules in parallel by default; any test

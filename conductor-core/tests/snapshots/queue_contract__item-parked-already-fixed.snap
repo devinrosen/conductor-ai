@@ -1,0 +1,20 @@
+{
+  "RUNKON_NOTIFY_BODY": "alpha#18: already fixed on main by abc1234",
+  "RUNKON_NOTIFY_FIELD_ALREADY_FIXED": "true",
+  "RUNKON_NOTIFY_FIELD_DEPENDENTS": "",
+  "RUNKON_NOTIFY_FIELD_FAILED_STEP": "",
+  "RUNKON_NOTIFY_FIELD_KIND": "already_fixed",
+  "RUNKON_NOTIFY_FIELD_MERGE_RUN_ID": "",
+  "RUNKON_NOTIFY_FIELD_PR_NUMBER": "",
+  "RUNKON_NOTIFY_FIELD_PR_URL": "",
+  "RUNKON_NOTIFY_FIELD_REASON": "already fixed on main by abc1234",
+  "RUNKON_NOTIFY_FIELD_REPO_SLUG": "alpha",
+  "RUNKON_NOTIFY_FIELD_RUN_ID": "<run alpha#18>",
+  "RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED": "false",
+  "RUNKON_NOTIFY_FIELD_TICKET": "18",
+  "RUNKON_NOTIFY_FIELD_TICKET_URL": "https://example.test/alpha/issues/18",
+  "RUNKON_NOTIFY_FIELD_TIMESTAMP": "<time>",
+  "RUNKON_NOTIFY_KIND": "queue.item_parked",
+  "RUNKON_NOTIFY_SEVERITY": "warning",
+  "RUNKON_NOTIFY_TITLE": "Conductor — Already fixed, confirm"
+}

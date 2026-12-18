@@ -48,6 +48,7 @@ jobs:
               - 'plugin/**'
               - '.claude-plugin/**'
               - 'docs/api/**'
+              - '.conductor/scripts/check-release-ready.sh'
               - '.github/workflows/ci.yml'
             core:
               - 'conductor-core/**'
@@ -56,6 +57,7 @@ jobs:
               - 'conductor-cli/**'
               - 'plugin/**'
               - '.claude-plugin/**'
+              - '.conductor/scripts/check-release-ready.sh'
               - 'conductor-core/**'
               - 'Cargo.lock'
             tui:

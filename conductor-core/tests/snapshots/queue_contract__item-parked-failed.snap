@@ -1,0 +1,20 @@
+{
+  "RUNKON_NOTIFY_BODY": "alpha#14 (PR #114): failed at verify: boom; waiting on it: alpha#17, delta#1",
+  "RUNKON_NOTIFY_FIELD_ALREADY_FIXED": "false",
+  "RUNKON_NOTIFY_FIELD_DEPENDENTS": "alpha#17,delta#1",
+  "RUNKON_NOTIFY_FIELD_FAILED_STEP": "verify",
+  "RUNKON_NOTIFY_FIELD_KIND": "failed",
+  "RUNKON_NOTIFY_FIELD_MERGE_RUN_ID": "",
+  "RUNKON_NOTIFY_FIELD_PR_NUMBER": "114",
+  "RUNKON_NOTIFY_FIELD_PR_URL": "https://github.com/test/repo/pull/114",
+  "RUNKON_NOTIFY_FIELD_REASON": "failed at verify: boom",
+  "RUNKON_NOTIFY_FIELD_REPO_SLUG": "alpha",
+  "RUNKON_NOTIFY_FIELD_RUN_ID": "<run alpha#14>",
+  "RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED": "false",
+  "RUNKON_NOTIFY_FIELD_TICKET": "14",
+  "RUNKON_NOTIFY_FIELD_TICKET_URL": "https://example.test/alpha/issues/14",
+  "RUNKON_NOTIFY_FIELD_TIMESTAMP": "<time>",
+  "RUNKON_NOTIFY_KIND": "queue.item_parked",
+  "RUNKON_NOTIFY_SEVERITY": "warning",
+  "RUNKON_NOTIFY_TITLE": "Conductor — Queue ticket failed"
+}
