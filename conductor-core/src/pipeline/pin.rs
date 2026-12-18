@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::cache_ttl::CacheTtl;
 use super::queue_config::QueueConfig;
+use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
 use crate::error::{ConductorError, Result};
 
 /// Path of the pin file relative to a repo root.
@@ -20,8 +21,8 @@ struct PipelineConfig {
     /// any key is allowed inside the table.
     #[serde(default)]
     models: BTreeMap<String, String>,
-    /// `[review]`: how the review swarm's verdict reaches the PR (#3626) and whether warning
-    /// findings block it (#3722).
+    /// `[review]`: how the review swarm's verdict reaches the PR (#3626), whether warning
+    /// findings block it (#3722) and which paths trigger the repo's own reviewers (#3899).
     review: Option<ReviewConfig>,
     /// `[agents]`: how agent runs are launched (#3729).
     agents: Option<AgentsConfig>,
@@ -144,6 +145,10 @@ pub struct ReviewConfig {
     /// blocking and only critical findings stop the review from approving. A TOML bool only.
     #[serde(default = "default_true")]
     pub warnings_block: bool,
+    /// `[[review.reviewers]]`: the paths that trigger each reviewer called from the repo's
+    /// `hook-reviewers` workflow (#3899).
+    #[serde(default)]
+    pub reviewers: Vec<DeclaredReviewer>,
 }
 
 /// Written by hand: a derived `Default` would set `warnings_block` to `false`, and a
@@ -153,6 +158,7 @@ impl Default for ReviewConfig {
         Self {
             delivery: ReviewDelivery::default(),
             warnings_block: true,
+            reviewers: Vec::new(),
         }
     }
 }
@@ -244,6 +250,10 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         return Err(ConductorError::InvalidInput(format!(
             "{origin}: `[cache_ttl]` has an empty agent name"
         )));
+    }
+    if let Some(review) = &config.review {
+        validate_reviewers(&review.reviewers)
+            .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     }
     if let Some(queue) = &config.queue {
         queue

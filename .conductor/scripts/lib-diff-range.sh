@@ -31,12 +31,12 @@ resolve_diff_range() {
   DIFF_DESC="the PR diff against origin/${BASE_BRANCH}"
 }
 
-# changed_files_to FILE
+# changed_files_to FILE [git diff option...]
 # Writes the NUL-separated names of the files changed in DIFF_ARGS to FILE.
 # A failed diff (for example a missing base ref) must fail the step: reading
 # it as an empty list would skip every conditional reviewer without any error.
 changed_files_to() {
-  if ! git diff "${DIFF_ARGS[@]}" --name-only -z > "$1"; then
+  if ! git diff "${DIFF_ARGS[@]}" --name-only -z "${@:2}" > "$1"; then
     echo "ERROR: git diff ${DIFF_ARGS[*]} failed." >&2
     return 1
   fi

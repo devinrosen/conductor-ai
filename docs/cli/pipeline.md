@@ -14,6 +14,7 @@ Commands:
   smoke              Validate and smoke every registered repo that pins a pipeline base against an unreleased base, before releasing it (#3594)
   verify-config      Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's verify, lint, smoke and detect scripts, and print them (#3705)
   verify-plan        Decide which checks the pipeline's verify.sh runs for the current change and print the plan as JSON (#3706)
+  changed            Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899)
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
@@ -218,6 +219,44 @@ Options:
 
           Possible values:
           - json: The plan as one line of JSON
+
+          [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline changed
+
+```text
+Match changed paths against globs, or against the repo's declared reviewers, and print the result as one line of JSON (#3899).
+
+Reads the changed paths, one per line, from `--paths`. With `--glob` it prints `{"matched", "files"}`: whether any path matched any glob, and which. With `--reviewers` it prints `{"reviewers": [{"agent", "marker", "matched", "files"}]}`, one entry per `[[review.reviewers]]` in .conductor/pipeline.toml, which detect-declared-reviewers.sh turns into markers.
+
+The globs follow the `[[test_when]]` rule: `*` matches within one folder, `**` as a whole segment crosses folders, `?` is one character other than `/`, a trailing `/` means `/**`, and the rest is literal and case-sensitive. Reads no database and no conductor config.
+
+Exit status: 0 whether or not anything matched, or 1 on an invalid pipeline.toml, an unreadable paths file or a blank or absolute glob, printed on stderr.
+
+Usage: conductor pipeline changed [OPTIONS] --paths <FILE> <--glob <GLOB>|--reviewers>
+
+Options:
+      --paths <FILE>
+          Read the changed paths, one per line, from FILE (`-`: stdin)
+
+      --glob <GLOB>
+          A glob on the repo-relative path (repeatable)
+
+      --reviewers
+          Match each `[[review.reviewers]]` entry instead of globs
+
+      --repo <DIR>
+          The directory whose .conductor/pipeline.toml `--reviewers` reads (default: the current directory)
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json: One line of JSON
 
           [default: json]
 

@@ -1254,6 +1254,25 @@ fn reviewer_names_and_steps() {
     assert_eq!(reviewer_step(""), "");
 }
 
+/// A reviewer a repo declares in `[[review.reviewers]]` (#3899) isn't in the table: its finding
+/// still blocks, under the name derived from its step.
+#[test]
+fn an_unlisted_declared_reviewers_finding_blocks_under_its_derived_name() {
+    assert!(REVIEWERS.iter().all(|(s, _, _)| *s != "review-ui-copy"));
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        rev(
+            "review-ui-copy",
+            false,
+            json!([finding("ui/home.ts", 3, "critical")]),
+        ),
+    ]);
+    assert!(!a.overall_approved);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert_eq!(a.blocking_findings[0].reviewer, "UI Copy");
+    assert!(a.reviewed_by.contains("UI Copy"), "{}", a.reviewed_by);
+}
+
 /// The table in lib-reviewers.sh (still used by disputed-reviewers.sh and select-reviewers.sh)
 /// must match [`REVIEWERS`].
 #[test]
