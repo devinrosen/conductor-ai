@@ -73,7 +73,11 @@ fn guarded_calls(
 fn detect_steps(hook: &WorkflowDef) -> Vec<String> {
     script_nodes(hook)
         .into_iter()
-        .filter(|s| Path::new(&s.run).file_name().is_some_and(|f| f == DETECT_SCRIPT))
+        .filter(|s| {
+            Path::new(&s.run)
+                .file_name()
+                .is_some_and(|f| f == DETECT_SCRIPT)
+        })
         .map(|s| s.name.clone())
         .collect()
 }
@@ -358,10 +362,9 @@ mod tests {
 
     #[test]
     fn unreadable_declarations_are_an_error() {
-        let errors =
-            declared_reviewer_errors(&hook(""), Err("bad pipeline.toml".into()), &|_| {
-                Err(WorkflowLoadError::NotFound("no".into()))
-            });
+        let errors = declared_reviewer_errors(&hook(""), Err("bad pipeline.toml".into()), &|_| {
+            Err(WorkflowLoadError::NotFound("no".into()))
+        });
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].message, "bad pipeline.toml");
     }

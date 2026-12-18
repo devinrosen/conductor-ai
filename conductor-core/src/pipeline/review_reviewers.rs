@@ -212,10 +212,7 @@ mod tests {
 
     #[test]
     fn an_unknown_key_is_refused() {
-        let msg = err_of(&format!(
-            "{}name = \"UI\"\n",
-            entry("review-ui", "[\"a\"]")
-        ));
+        let msg = err_of(&format!("{}name = \"UI\"\n", entry("review-ui", "[\"a\"]")));
         assert!(msg.contains("name"), "{msg}");
     }
 

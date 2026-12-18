@@ -6,8 +6,8 @@ use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup};
 use rusqlite::Connection;
 
 use crate::commands::{
-    ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg, RemovedTestsFormat,
-    ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+    ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
+    RemovedTestsFormat, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.

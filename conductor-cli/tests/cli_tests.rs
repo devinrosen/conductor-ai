@@ -3712,10 +3712,8 @@ fn validate_all(dir: &std::path::Path) -> assert_cmd::assert::Assert {
         .assert()
 }
 
-const UI_REVIEWER: &str =
-    "[[review.reviewers]]\nagent = \"review-ui\"\npaths = [\"ui/**\"]\n";
-const UI_CALL: &str =
-    "    call review-ui { if = \"detect-declared-reviewers.run_review_ui\" }";
+const UI_REVIEWER: &str = "[[review.reviewers]]\nagent = \"review-ui\"\npaths = [\"ui/**\"]\n";
+const UI_CALL: &str = "    call review-ui { if = \"detect-declared-reviewers.run_review_ui\" }";
 
 /// #3899: the declarations and the guarded calls must agree, in both directions.
 #[test]
@@ -3747,7 +3745,10 @@ fn workflow_validate_refuses_an_invalid_declared_reviewer() {
         ("paths = [\"a\"]", "has no `agent`"),
         ("agent = \"ui-check\"\npaths = [\"a\"]", "ui-check"),
         ("agent = \"review-ui\"\npaths = []", "review-ui"),
-        ("agent = \"review-security\"\npaths = [\"a\"]", "review-security"),
+        (
+            "agent = \"review-security\"\npaths = [\"a\"]",
+            "review-security",
+        ),
     ] {
         let dir = declared_reviewers_fixture(&format!("[[review.reviewers]]\n{entry}\n"), "");
         let out = validate_all(dir.path()).failure().get_output().clone();
