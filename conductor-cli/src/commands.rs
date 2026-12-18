@@ -1756,6 +1756,43 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = VerifyPlanFormat::Json)]
         format: VerifyPlanFormat,
     },
+    /// Match changed paths against globs, or against the repo's declared reviewers, and print
+    /// the result as one line of JSON (#3899).
+    ///
+    /// Reads the changed paths, one per line, from `--paths`. With `--glob` it prints
+    /// `{"matched", "files"}`: whether any path matched any glob, and which. With
+    /// `--reviewers` it prints `{"reviewers": [{"agent", "marker", "matched", "files"}]}`, one
+    /// entry per `[[review.reviewers]]` in .conductor/pipeline.toml, which
+    /// detect-declared-reviewers.sh turns into markers.
+    ///
+    /// The globs follow the `[[test_when]]` rule: `*` matches within one folder, `**` as a
+    /// whole segment crosses folders, `?` is one character other than `/`, a trailing `/` means
+    /// `/**`, and the rest is literal and case-sensitive. Reads no database and no conductor
+    /// config.
+    ///
+    /// Exit status: 0 whether or not anything matched, or 1 on an invalid pipeline.toml, an
+    /// unreadable paths file or a blank or absolute glob, printed on stderr.
+    #[command(group = clap::ArgGroup::new("against")
+        .args(["glob", "reviewers"])
+        .required(true))]
+    Changed {
+        /// Read the changed paths, one per line, from FILE (`-`: stdin)
+        #[arg(long, value_name = "FILE")]
+        paths: std::path::PathBuf,
+        /// A glob on the repo-relative path (repeatable)
+        #[arg(long, value_name = "GLOB")]
+        glob: Vec<String>,
+        /// Match each `[[review.reviewers]]` entry instead of globs
+        #[arg(long)]
+        reviewers: bool,
+        /// The directory whose .conductor/pipeline.toml `--reviewers` reads (default: the
+        /// current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ChangedFormat::Json)]
+        format: ChangedFormat,
+    },
     /// Aggregate the review swarm's outputs and print the review-aggregator result as one
     /// line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT.
     ///
@@ -1997,6 +2034,13 @@ pub enum ReviewStateFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum HookContextFormat {
     /// One line of JSON, the step's FLOW_OUTPUT
+    Json,
+}
+
+/// The output of `pipeline changed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ChangedFormat {
+    /// One line of JSON
     Json,
 }
 

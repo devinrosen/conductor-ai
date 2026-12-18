@@ -3548,6 +3548,221 @@ impl SpawnWithStdin for std::process::Command {
 }
 
 #[test]
+fn pipeline_changed_matches_globs() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let changed = |globs: &[&str], input: &str| -> serde_json::Value {
+        let mut cmd = conductor_cmd(home.path());
+        cmd.current_dir(dir.path())
+            .args(["pipeline", "changed", "--paths", "-"]);
+        for glob in globs {
+            cmd.args(["--glob", glob]);
+        }
+        let out = cmd.spawn_with_stdin(input);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        changed(&["db/*", "**/*.md"], "db/1.sql\ndb/old/0.sql\ndocs/a.md\n"),
+        serde_json::json!({"matched": true, "files": ["db/1.sql", "docs/a.md"]})
+    );
+    let nothing = serde_json::json!({"matched": false, "files": []});
+    assert_eq!(changed(&["db/**"], "src/a.rs\n"), nothing);
+    assert_eq!(changed(&["**"], ""), nothing);
+
+    // From a file.
+    write_fixture(dir.path(), "changed.txt", "ui/a.ts\n");
+    let out = conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "changed", "--paths", "changed.txt"])
+        .args(["--glob", "ui/"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\"matched\":true,\"files\":[\"ui/a.ts\"]}\n"
+    );
+
+    // A glob that can't match, and a paths file that isn't there.
+    for glob in ["", "/ui/**"] {
+        conductor_cmd(home.path())
+            .current_dir(dir.path())
+            .args(["pipeline", "changed", "--paths", "changed.txt"])
+            .args(["--glob", glob])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("not empty or absolute"));
+    }
+    conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "changed", "--paths", "gone.txt", "--glob", "a"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("could not read gone.txt"));
+
+    // Exactly one of --glob and --reviewers.
+    let neither: &[&str] = &[];
+    for extra in [neither, &["--glob", "a", "--reviewers"]] {
+        conductor_cmd(home.path())
+            .current_dir(dir.path())
+            .args(["pipeline", "changed", "--paths", "changed.txt"])
+            .args(extra)
+            .assert()
+            .code(2);
+    }
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_changed_matches_the_declared_reviewers() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let run = |input: &str| {
+        conductor_cmd(home.path())
+            .args(["pipeline", "changed", "--reviewers", "--paths", "-"])
+            .args(["--repo", repo.path().to_str().unwrap()])
+            .spawn_with_stdin(input)
+    };
+    // No pipeline.toml, then one that declares none.
+    let none = "{\"reviewers\":[]}\n";
+    assert_eq!(String::from_utf8_lossy(&run("a\n").stdout), none);
+    write_fixture(
+        repo.path(),
+        ".conductor/pipeline.toml",
+        "[review]\nwarnings_block = false\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&run("a\n").stdout), none);
+
+    write_fixture(
+        repo.path(),
+        ".conductor/pipeline.toml",
+        "[[review.reviewers]]\nagent = \"review-db-schema\"\npaths = [\"db/**\"]\n\
+         [[review.reviewers]]\nagent = \"review-ui\"\npaths = [\"ui/*\"]\n",
+    );
+    let out = run("db/old/0.sql\nui/deep/a.ts\n");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"reviewers": [
+            {"agent": "review-db-schema", "marker": "run_review_db_schema",
+             "matched": true, "files": ["db/old/0.sql"]},
+            {"agent": "review-ui", "marker": "run_review_ui", "matched": false, "files": []},
+        ]})
+    );
+
+    write_fixture(
+        repo.path(),
+        ".conductor/pipeline.toml",
+        "[[review.reviewers]]\nagent = \"review-ui\"\npaths = []\n",
+    );
+    run("a\n")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("review-ui"))
+        .stderr(predicate::str::contains("pipeline.toml"));
+}
+
+/// A repo whose hook-reviewers runs a stub detect script and has `calls` in its parallel block,
+/// with `toml` as its pipeline.toml.
+fn declared_reviewers_fixture(toml: &str, calls: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), ".conductor/pipeline.toml", toml);
+    for agent in ["review-ui", "review-old"] {
+        write_fixture(
+            dir.path(),
+            &format!(".conductor/agents/{agent}.md"),
+            "---\nrole: reviewer\n---\nReview.\n",
+        );
+    }
+    let script = ".conductor/scripts/detect-declared-reviewers.sh";
+    write_fixture(dir.path(), script, "#!/bin/sh\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.path().join(script),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    write_fixture(
+        dir.path(),
+        ".conductor/workflows/hook-reviewers.wf",
+        format!(
+            "workflow hook-reviewers {{\n  meta {{\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  \
+             script detect-declared-reviewers {{ run = \"{script}\" }}\n  \
+             parallel {{\n    call review-old\n{calls}\n  }}\n}}\n"
+        ),
+    );
+    dir
+}
+
+fn validate_all(dir: &std::path::Path) -> assert_cmd::assert::Assert {
+    conductor_cmd(dir)
+        .args([
+            "workflow",
+            "validate",
+            "--all",
+            "--path",
+            dir.to_str().unwrap(),
+        ])
+        .assert()
+}
+
+const UI_REVIEWER: &str = "[[review.reviewers]]\nagent = \"review-ui\"\npaths = [\"ui/**\"]\n";
+const UI_CALL: &str = "    call review-ui { if = \"detect-declared-reviewers.run_review_ui\" }";
+
+/// #3899: the declarations and the guarded calls must agree, in both directions.
+#[test]
+fn workflow_validate_checks_declared_reviewers_against_the_hook() {
+    let dir = declared_reviewers_fixture(UI_REVIEWER, UI_CALL);
+    validate_all(dir.path())
+        .success()
+        .stdout(predicate::str::contains("PASS  hook-reviewers"));
+
+    let dir = declared_reviewers_fixture(UI_REVIEWER, "");
+    validate_all(dir.path())
+        .failure()
+        .stdout(predicate::str::contains(
+            "reviewer 'review-ui' is declared in [[review.reviewers]] but has no call",
+        ));
+
+    let dir = declared_reviewers_fixture("[review]\nwarnings_block = true\n", UI_CALL);
+    validate_all(dir.path())
+        .failure()
+        .stdout(predicate::str::contains(
+            "reviewer 'review-ui' in hook-reviewers is guarded by",
+        ))
+        .stdout(predicate::str::contains("isn't declared"));
+}
+
+#[test]
+fn workflow_validate_refuses_an_invalid_declared_reviewer() {
+    for (entry, want) in [
+        ("paths = [\"a\"]", "has no `agent`"),
+        ("agent = \"ui-check\"\npaths = [\"a\"]", "ui-check"),
+        ("agent = \"review-ui\"\npaths = []", "review-ui"),
+        (
+            "agent = \"review-security\"\npaths = [\"a\"]",
+            "review-security",
+        ),
+    ] {
+        let dir = declared_reviewers_fixture(&format!("[[review.reviewers]]\n{entry}\n"), "");
+        let out = validate_all(dir.path()).failure().get_output().clone();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(want), "{entry}: {text}");
+        assert!(text.contains("[[review.reviewers]]"), "{entry}: {text}");
+    }
+}
+
+#[test]
 fn pipeline_verify_plan_unknown_diff_and_config_errors() {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();

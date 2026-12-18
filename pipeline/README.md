@@ -887,7 +887,9 @@ hook adds is named `review-<something>`, emits the `review-findings` schema and 
 the review closed instead of being dropped. A reviewer the aggregator's table doesn't list gets
 a name derived from its step name (`review-db-migrations` is "DB Migrations", words of two
 letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
-name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
+name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook. For a reviewer
+that should run when certain files change, declare its paths
+([below](#reviewers-triggered-by-paths-reviewreviewers)) instead of writing a detect script.
 
 **Where the aggregate is decided (#3707).** `aggregate-reviews.sh` is a wrapper: it reads
 `[review] warnings_block`, runs `conductor pipeline review-state --warnings-block <bool> --format
@@ -923,7 +925,7 @@ The Rust tests replay the old scripts' recorded outputs byte for byte, including
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`review-state`, `hook-context`, `commit-message`, `pr-body` and `review-acceptance` subcommands go through
+`changed`, `review-state`, `hook-context`, `commit-message`, `pr-body` and `review-acceptance` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
@@ -949,7 +951,8 @@ as `only_reviewers` ("" for a full review) and is skipped when every selected re
 one. A repo hook honours it by running `select-reviewers.sh` in hook mode (no `CARRY`;
 `ONLY_REVIEWERS = "{{only_reviewers}}"`, `PRIOR_CONTEXTS`, and `REVIEWERS` listing its reviewer
 steps as `step` or `step:detect-step.marker`) under a name other than `select-reviewers`, and
-gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does. A hook
+gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does.
+`detect-declared-reviewers.sh` honours it itself, given `ONLY_REVIEWERS`. A hook
 that ignores the input still runs all its reviewers; their fresh results win over carried ones.
 The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`. When the re-review
 still blocks, a person decides at the [pushback gate](#pushback-gate).
@@ -1042,6 +1045,119 @@ Hooks need a base that contains them (0.24.0 or later) and a conductor that impl
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
 an unfilled one. The caller values need base 0.26.1 or later; on an older base a hook that
 declares them sees its defaults. `hook-at-start` needs base 0.32.0 or later.
+
+### Reviewers triggered by paths: `[[review.reviewers]]`
+
+Most reviewers a repo adds run when the reviewed change touches certain files. Declare those
+paths in `pipeline.toml` (#3899), and the base's `detect-declared-reviewers.sh` decides which
+reviewers run, so the repo needs no detect script of its own:
+
+```toml
+# .conductor/pipeline.toml
+[[review.reviewers]]
+agent = "review-db-schema"
+paths = ["db/migrations/**", "db/schema.sql"]
+
+[[review.reviewers]]
+agent = "review-ui-copy"
+paths = ["app/strings/"]
+```
+
+- `agent` is the reviewer's agent, found in the usual layers (the worktree, the repo, the pinned
+  base). It must be named `review-<name>`, because the aggregator finds reviewers by that name; it
+  is also the step name, so there is no separate name key.
+- `paths` are globs on the repo-relative path, with the same rule as
+  [`[[test_when]]`](#a-slow-suite-that-runs-only-when-the-pr-changes-it-test_when).
+
+The declaration is only the trigger. The calls stay in the repo's `hook-reviewers.wf`, which runs
+the script once and guards each declared reviewer with its marker, `run_` plus the agent's name
+with each `-` as `_`:
+
+```
+workflow hook-reviewers {
+  meta {
+    trigger = "manual"
+    targets = ["pr", "worktree"]
+  }
+  inputs {
+    base_branch default = ""
+    scope default = "full"
+    since default = ""
+    previous_round default = ""
+    user_decisions default = ""
+    only_reviewers default = ""
+  }
+
+  script detect-declared-reviewers {
+    run = ".conductor/scripts/detect-declared-reviewers.sh"
+    env = {
+      BASE_BRANCH    = "{{base_branch}}"
+      SCOPE          = "{{scope}}"
+      SINCE          = "{{since}}"
+      ONLY_REVIEWERS = "{{only_reviewers}}"
+    }
+  }
+  // A reviewer whose trigger needs code keeps its own detect script.
+  script detect-api-break {
+    run = ".conductor/scripts/detect-api-break.sh"
+    env = { BASE_BRANCH = "{{base_branch}}" }
+  }
+
+  parallel {
+    output    = "review-findings"
+    with      = ["review-diff-scope", "off-diff-findings"]
+    fail_fast = false
+    call review-db-schema { retries = 1  if = "detect-declared-reviewers.run_review_db_schema" }
+    call review-ui-copy   { retries = 1  if = "detect-declared-reviewers.run_review_ui_copy" }
+    call review-api-break { retries = 1  if = "detect-api-break.has_api_break" }
+  }
+}
+```
+
+**When a declared reviewer runs.**
+
+- In a full review, when the PR changes a file matching its `paths`; in an incremental one, when
+  the commits since the last review do.
+- In a [disputed-only re-review](#hooks), when it is selected, whether or not its paths match.
+- When the changed files can't be listed (a failed `git diff`), always: every declared reviewer
+  runs, as every `[[test_when]]` suite does then.
+- When the declarations can't be read (an invalid `pipeline.toml`, a conductor without `pipeline
+  changed`), the step fails, and with it the review.
+
+With no declarations the script sets no marker and succeeds. A repo that declares nothing and
+doesn't run the script sees no change.
+
+**Errors.** An entry without `agent`, an `agent` not named `review-<name>` or with characters
+other than letters, digits, `-` and `_`, missing or empty `paths`, a blank or absolute path, a base
+reviewer (`review-security`, for example), `review-reply-check` or `review-aggregator`, two entries
+with the same marker, and an unknown key are all refused, naming the file and, except for an
+unknown key, the entry and its agent.
+
+`conductor workflow validate` also checks the declarations against `hook-reviewers`, both ways:
+every declared reviewer needs a call guarded by its own marker (the call's `if`, or an `if` block
+around it), and every call guarded by one of the script's markers must be declared. Either
+mismatch is an error naming the agent, since the reviewer would silently never run. The error is
+reported on `hook-reviewers`, or on `review-pr` when only that one is validated or the repo has no
+`hook-reviewers`.
+
+**`conductor pipeline changed`** does the matching, and any hook can use it to gate a step on
+paths. It reads the changed paths, one per line, from `--paths FILE` (`-` for stdin), and prints
+one line of JSON:
+
+```bash
+git diff --name-only origin/main...HEAD | conductor pipeline changed --paths - --glob 'ui/**' --glob '*.css'
+# {"matched":true,"files":["ui/home.ts"]}
+conductor pipeline changed --paths changed.txt --reviewers   # --repo DIR picks the pipeline.toml
+# {"reviewers":[{"agent":"review-db-schema","marker":"run_review_db_schema","matched":false,"files":[]}]}
+```
+
+It exits 0 whether or not anything matched, and 1 with a message for an invalid `pipeline.toml`,
+an unreadable paths file or a blank or absolute glob. A path containing a newline is read as two.
+
+**Upgrade first, then declare.** This needs conductor and base 0.35.0 or later. An older conductor
+refuses a `pipeline.toml` with `[[review.reviewers]]`, and every agent step reads that file, so
+declaring a reviewer before every machine that runs the repo's workflows is upgraded breaks its
+runs.
 
 ### Caller values
 

@@ -7,6 +7,7 @@
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
+pub mod changed;
 pub mod commit_message;
 pub mod hook_context;
 pub mod isolation;
@@ -16,6 +17,7 @@ pub mod pr_body;
 pub mod queue_config;
 pub mod removed_tests;
 pub mod resolve;
+pub mod review_reviewers;
 pub mod review_state;
 pub mod smoke;
 pub mod text_scrub;
@@ -35,6 +37,10 @@ pub use bump::{
 pub use cache_ttl::{
     brief_cache_ttl, cache_ttl_env, resolve_step_cache_ttl, role_default_cache_ttl, CacheTtl,
     CacheTtlSource, StepCacheTtl, SHORT_CACHE_ENV,
+};
+pub use changed::{
+    changed_globs, changed_reviewers, check_path_glob, ChangedGlobs, ChangedReviewer,
+    ChangedReviewers,
 };
 pub use commit_message::{commit_message, CommitMessage, PrSnapshot};
 pub use hook_context::{hook_context_json, HookContext, HookInputs};
@@ -63,6 +69,7 @@ pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
+pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
 pub use review_state::{
     aggregate_text, review_state_json, Aggregate, AggregateError, GitHead, HeadFiles,
     ReviewStateFailure,

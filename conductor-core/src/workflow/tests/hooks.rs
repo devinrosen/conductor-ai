@@ -505,6 +505,83 @@ fn a_hook_that_stops_stops_the_run_despite_on_fail_continue() {
     );
 }
 
+/// A script that sets `markers` (a JSON array).
+fn script_marking(markers: &str) -> String {
+    format!(
+        "#!/bin/sh\necho '<<<FLOW_OUTPUT>>>'\n\
+         echo '{{\"markers\": {markers}, \"context\": \"detect\"}}'\n\
+         echo '<<<END_FLOW_OUTPUT>>>'\n"
+    )
+}
+
+/// `hook-reviewers` with declared reviewers (#3899): the one detect-declared-reviewers marks
+/// runs, an unmarked one doesn't, as a guarded call in `parallel` or under an `if` block, and a
+/// reviewer with its own detect script still runs next to them. The reviewers that run are
+/// script steps, so no test makes a model call.
+#[test]
+fn a_marked_declared_reviewer_runs_next_to_an_old_style_one() {
+    let version = "7.1.13";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let e = env(version);
+    write_repo_file(
+        &e,
+        "workflows/hook-reviewers.wf",
+        &wf(
+            "hook-reviewers",
+            r#" script detect-declared-reviewers { run = ".conductor/scripts/detect-declared-reviewers.sh" }
+ script detect-old { run = ".conductor/scripts/detect-old.sh" }
+ parallel {
+   fail_fast = false
+   call review-unmarked-call { if = "detect-declared-reviewers.run_review_unmarked_call" }
+ }
+ if detect-declared-reviewers.run_review_marked {
+   script review-marked { run = ".conductor/scripts/review.sh" }
+ }
+ if detect-declared-reviewers.run_review_unmarked {
+   script review-unmarked { run = ".conductor/scripts/review.sh" }
+ }
+ if detect-old.has_old {
+   script review-old { run = ".conductor/scripts/review.sh" }
+ }"#,
+        ),
+    );
+    write_repo_file(
+        &e,
+        "agents/review-unmarked-call.md",
+        "---\nrole: reviewer\n---\nReview.\n",
+    );
+    write_repo_file(
+        &e,
+        "scripts/detect-declared-reviewers.sh",
+        &script_marking("[\"run_review_marked\"]"),
+    );
+    write_repo_file(
+        &e,
+        "scripts/detect-old.sh",
+        &script_marking("[\"has_old\"]"),
+    );
+    write_repo_file(&e, "scripts/review.sh", &script_saying("reviewed"));
+
+    let def = parent(" call workflow hook-reviewers { optional = true }");
+    let result =
+        crate::workflow::execute_workflow_standalone(&params(&e, def)).expect("the run completes");
+    assert!(result.all_succeeded);
+    let steps = steps_of(&e, "hook-reviewers");
+    for ran in ["review-marked", "review-old"] {
+        assert_eq!(
+            status_of(&steps, ran),
+            Some(WorkflowStepStatus::Completed),
+            "{ran}: {steps:?}"
+        );
+    }
+    assert_eq!(
+        status_of(&steps, "review-unmarked-call"),
+        Some(WorkflowStepStatus::Skipped),
+        "{steps:?}"
+    );
+    assert_eq!(status_of(&steps, "review-unmarked"), None, "{steps:?}");
+}
+
 /// The parsed base workflow `.conductor/workflows/<name>.wf`.
 fn base_workflow(name: &str) -> runkon_flow::dsl::WorkflowDef {
     let path = format!(

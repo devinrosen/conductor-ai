@@ -27,6 +27,7 @@ version = "0.34.2"
 # Set to "0.34.1" since the 0.34.1 release: update-pr-smokes.sh calls `pr-body --section
 # verification` and pr-body.sh passes `PR_BODY_HEAD` (#4022; an older conductor leaves
 # ## Verification as the PR opened it and records no SHA).
+# Raise it to "0.35.0" with the 0.35.0 release: detect-declared-reviewers.sh calls conductor pipeline changed (#3899)
 min_conductor = "0.34.1"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
