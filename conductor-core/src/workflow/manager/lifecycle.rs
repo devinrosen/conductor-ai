@@ -244,7 +244,7 @@ pub fn set_workflow_run_inputs(
 }
 
 /// Grace period a resumed run's lease gets before its engine takes it over.
-const RESUME_GRACE_LEASE_SECS: i64 = 60;
+pub(crate) const RESUME_GRACE_LEASE_SECS: i64 = 60;
 
 /// Move a run back to `running` for resume, holding it with an unowned grace
 /// lease until the engine acquires its own.
@@ -441,6 +441,15 @@ fn cancel_pending_usage_resume(
     Ok(())
 }
 
+/// Cancel a run: stop its agents, fail its open steps, cancel its child runs and end it
+/// `cancelled` with `reason`.
+///
+/// While an engine runs it, the run is marked `cancelling` first. Stopping an agent can take
+/// seconds, and the engine sees the stopped agent as a failed attempt: it then reads the run's
+/// status (and its ancestors') to decide whether to start a retry or `on_fail`, so the cancel
+/// must be stored before the agent is stopped (runkon/runkon#301). A run with no live lease
+/// has no engine that could retry, and none that would finish a `cancelling` run if this
+/// process died, so it goes straight to `cancelled`.
 pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
     let run = super::queries::get_workflow_run(conn, run_id)?
         .ok_or_else(|| ConductorError::Workflow(format!("Workflow run not found: {run_id}")))?;
@@ -464,6 +473,21 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
     // success without re-running the cancellation sequence.
     if run.status == WorkflowRunStatus::Cancelling {
         return Ok(());
+    }
+
+    let mut marked_cancelling = false;
+    if run.lease_expired(Utc::now()) == Some(false) {
+        match update_workflow_status_guarded(
+            conn,
+            run_id,
+            WorkflowRunStatus::Cancelling,
+            Some(reason),
+            None,
+        ) {
+            Ok(write) => marked_cancelling = matches!(write, RunStatusWrite::Applied),
+            // Still stop the agents: the final write below reports a lasting problem.
+            Err(e) => tracing::warn!("run {run_id}: could not mark it cancelling: {e}"),
+        }
     }
 
     let agent_mgr = AgentManager::new(conn);
@@ -532,10 +556,20 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         Some(reason),
         None,
     )? {
-        RunStatusWrite::Applied
-        | RunStatusWrite::Kept {
+        RunStatusWrite::Applied => Ok(()),
+        RunStatusWrite::Kept {
             status: WorkflowRunStatus::Cancelled,
-        } => Ok(()),
+        } => {
+            // The engine saw `cancelling` and ended the run first, with its own summary.
+            if marked_cancelling {
+                conn.execute(
+                    "UPDATE workflow_runs SET result_summary = :reason \
+                     WHERE id = :id AND status = 'cancelled'",
+                    named_params![":reason": reason, ":id": run_id],
+                )?;
+            }
+            Ok(())
+        }
         RunStatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(
             "Run {run_id} already ended {status}; it was not cancelled"
         ))),

@@ -33,6 +33,8 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
    │  runkon-anthropic        │    │    config.toml            │
    │  runkon-google           │    │    workspaces/<repo>/     │
    │  runkon-notify           │    │      <worktree>/          │
+   │  runkon-pool             │    │                           │
+   │  runkon-queue            │    │                           │
    └────────────┬─────────────┘    └───────────────────────────┘
                 ▼
    ┌──────────────────────────┐
@@ -55,7 +57,7 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-web` | axum API server: the `/api` routes and live events the iPhone app uses. It serves no pages |
 
-The runkon crates, all versioned together (conductor uses `0.10.0-alpha`):
+The runkon crates, all versioned together (conductor uses `0.19.0-alpha`):
 
 | Crate | Role |
 |---|---|
@@ -65,6 +67,8 @@ The runkon crates, all versioned together (conductor uses `0.10.0-alpha`):
 | `runkon-anthropic` | Claude executors: direct API calls and the headless `claude` CLI |
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
+| `runkon-pool` | Resource pools with limited places, and their SQLite store. Not used yet (#3915) |
+| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. Not used yet (#3915) |
 
 ### Why the engine is a separate project
 

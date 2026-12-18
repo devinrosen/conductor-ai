@@ -13,7 +13,7 @@
 //!
 //! Only the gate loop (`executors/gate.rs`: its poll loop, and the re-check before it records
 //! a resolver's decision) and the human gate resolver call `get_gate_approval` in runkon-flow
-//! 0.17. Check that again when runkon is upgraded: a new caller may not expect it to block.
+//! 0.19. Check that again when runkon is upgraded: a new caller may not expect it to block.
 //!
 //! The wrapper implements runkon's five store traits ([`RunStore`], [`StepStore`],
 //! [`FanOutStore`], [`LeaseStore`] and [`GateDecisionStore`]), so it is a
@@ -649,10 +649,16 @@ mod tests {
 mod store_conformance {
     use std::sync::{Arc, Mutex};
 
+    use chrono::Utc;
+    use runkon_flow::traits::persistence::{LeaseStore, NewRun, RunStore};
+    use runkon_flow::types::WorkflowRun;
     use rusqlite::Connection;
 
     use super::SlotHoldPersistence;
     use crate::config::Config;
+    use crate::workflow::manager::lease::test_support::assert_lease_lasts;
+    use crate::workflow::manager::lifecycle::RESUME_GRACE_LEASE_SECS;
+    use crate::workflow::{create_workflow_run, mark_run_resuming};
 
     /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
     /// the trigger `conformance` and its fan-out items the type `t`, which conductor never
@@ -695,4 +701,55 @@ mod store_conformance {
     }
 
     runkon_test_support::flow_store_conformance!(make_slot_hold_store());
+
+    /// runkon reads `started_at` and `lease_until` only as RFC 3339 or
+    /// `YYYY-MM-DD HH:MM:SS[.f]` UTC (since 0.18). The suite above has no case for it, so this
+    /// checks the store's writes and conductor's own.
+    #[test]
+    fn runkon_reads_the_stored_run_times() {
+        let parse = |stored: &str| {
+            WorkflowRun::parse_stored_time(stored)
+                .unwrap_or_else(|| panic!("runkon can't read the stored time '{stored}'"))
+        };
+        let store = make_slot_hold_store();
+        let read = |id: &str| store.get_run(id).unwrap().expect("run row");
+
+        // Written by the store.
+        let now = parse("2026-12-18T10:00:00.250Z");
+        let new_run = NewRun {
+            workflow_name: "wf".into(),
+            parent_run_id: "agent".into(),
+            dry_run: false,
+            trigger: "manual".into(),
+            definition_snapshot: None,
+            parent_workflow_run_id: None,
+        };
+        let id = store.create_run(new_run, now).unwrap().id;
+        assert!(store.acquire_lease(&id, "tok", 60, now).unwrap().is_some());
+        let run = read(&id);
+        assert_eq!(parse(&run.started_at), now);
+        // Leases are stored to the second.
+        assert_eq!(
+            parse(run.lease_until.as_deref().expect("a lease")),
+            parse("2026-12-18T10:01:00Z")
+        );
+
+        // Written by conductor: a new run, then the grace lease of a resume.
+        let before = Utc::now();
+        let id = {
+            let conn = store.conn.lock().unwrap();
+            create_workflow_run(&conn, "wf", None, "agent", false, "manual", None)
+                .unwrap()
+                .run
+                .id
+        };
+        let run = read(&id);
+        let started = parse(&run.started_at);
+        assert!((before..=Utc::now()).contains(&started), "{started}");
+        assert_eq!(run.lease_until, None);
+
+        let conn = store.conn.lock().unwrap();
+        mark_run_resuming(&conn, &id).unwrap();
+        assert_lease_lasts(&conn, &id, RESUME_GRACE_LEASE_SECS);
+    }
 }
