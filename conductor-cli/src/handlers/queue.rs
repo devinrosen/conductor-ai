@@ -324,8 +324,8 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     }
     if let Some(placed) = &report.placed {
         lines.push(match &placed.anchor {
-            Some(anchor) => format!("Placed {} {anchor}", placed.placement.as_str()),
-            None => format!("Placed {}", placed.placement.as_str()),
+            Some(anchor) => format!("Placed {} {anchor}", placed.placement),
+            None => format!("Placed {}", placed.placement),
         });
     }
     for s in &report.skipped {

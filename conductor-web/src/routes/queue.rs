@@ -200,24 +200,14 @@ pub async fn move_queue_item(
     };
     let req = serde_json::from_slice::<QueueMoveRequest>(&body).map_err(invalid)?;
     // Not `resolve_place`: it also takes ticket specs, and this route takes item IDs only.
-    let place = match queue::place_spec(
+    let place = queue::place_spec(
         req.before.as_deref(),
         req.after.as_deref(),
         req.first,
         req.last,
     )?
     .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?
-    {
-        queue::PlaceSpec::Anchor(placement, anchor) => {
-            queue::QueuePlace::Anchor(queue::QueueAnchor {
-                placement,
-                item_id: anchor.to_string(),
-                label: anchor.to_string(),
-            })
-        }
-        queue::PlaceSpec::First => queue::QueuePlace::First,
-        queue::PlaceSpec::Last => queue::QueuePlace::Last,
-    };
+    .into_place(|id| Ok((id.to_string(), id.to_string())))?;
 
     let config = state.config.read().await.clone();
     // Its own connection, as in `get_queue`.
