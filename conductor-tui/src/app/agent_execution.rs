@@ -297,10 +297,8 @@ impl App {
         ticket_id: String,
         repo_id: String,
     ) {
-        match self.config.general.auto_start_agent {
-            AutoStartAgent::Never => return,
-            // `Always` is deprecated and treated as `Ask`: offer the workflow picker.
-            AutoStartAgent::Ask | AutoStartAgent::Always => {}
+        if self.config.general.auto_start_agent.effective() == AutoStartAgent::Never {
+            return;
         }
 
         // Look up the repo path for workflow discovery

@@ -102,6 +102,16 @@ pub enum AutoStartAgent {
     Never,
 }
 
+impl AutoStartAgent {
+    /// The mode to act on: the deprecated `Always` behaves as `Ask`.
+    pub fn effective(self) -> Self {
+        match self {
+            Self::Always => Self::Ask,
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotificationConfig {
     #[serde(default)]
@@ -1604,6 +1614,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.general.auto_start_agent, AutoStartAgent::Always);
+    }
+
+    #[test]
+    fn test_auto_start_agent_effective() {
+        assert_eq!(AutoStartAgent::Always.effective(), AutoStartAgent::Ask);
+        assert_eq!(AutoStartAgent::Ask.effective(), AutoStartAgent::Ask);
+        assert_eq!(AutoStartAgent::Never.effective(), AutoStartAgent::Never);
     }
 
     #[test]

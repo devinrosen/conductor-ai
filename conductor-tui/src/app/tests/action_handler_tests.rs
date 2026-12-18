@@ -1703,6 +1703,26 @@ fn post_create_picker_is_skipped_without_workflows_or_with_never() {
     }
 }
 
+#[test]
+fn settings_cycle_auto_start_agent_never_offers_always() {
+    use conductor_core::config::AutoStartAgent;
+    for (from, to) in [
+        (AutoStartAgent::Ask, AutoStartAgent::Never),
+        (AutoStartAgent::Always, AutoStartAgent::Never),
+        (AutoStartAgent::Never, AutoStartAgent::Ask),
+    ] {
+        let mut app = make_app();
+        app.config.general.auto_start_agent = from;
+        app.state.settings_focus = crate::state::SettingsFocus::SettingsList;
+        app.state.settings_category = crate::state::SettingsCategory::General;
+        app.state.settings_row_index = crate::ui::settings::general_row::AUTO_START;
+
+        app.handle_settings_cycle_value();
+
+        assert_eq!(app.config.general.auto_start_agent, to, "from {from:?}");
+    }
+}
+
 /// Dispatch PickWorkflow, check it loads off the main thread, and return the loaded action.
 fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Action {
     open_picker_and_receive(app, rx, Action::PickWorkflow)

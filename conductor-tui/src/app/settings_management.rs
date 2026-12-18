@@ -38,10 +38,9 @@ impl App {
             AgentPermissionMode::RepoSafe => "repo-safe",
         }
         .to_string();
-        let auto_start = match cfg.general.auto_start_agent {
-            // `Always` is deprecated and behaves as `Ask`.
-            AutoStartAgent::Ask | AutoStartAgent::Always => "ask",
+        let auto_start = match cfg.general.auto_start_agent.effective() {
             AutoStartAgent::Never => "never",
+            _ => "ask",
         }
         .to_string();
         let sync_interval = cfg.general.sync_interval_minutes.to_string();
@@ -241,11 +240,9 @@ impl App {
                 }
                 general_row::AUTO_START => {
                     self.config.general.auto_start_agent =
-                        match self.config.general.auto_start_agent {
-                            // `Always` is deprecated: it shows as "ask", so the
-                            // next value is `Never`. It is no longer offered.
-                            AutoStartAgent::Ask | AutoStartAgent::Always => AutoStartAgent::Never,
+                        match self.config.general.auto_start_agent.effective() {
                             AutoStartAgent::Never => AutoStartAgent::Ask,
+                            _ => AutoStartAgent::Never,
                         };
                     self.save_config_background();
                     self.refresh_settings_display();
