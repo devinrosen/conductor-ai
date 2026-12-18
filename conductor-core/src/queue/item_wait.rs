@@ -3,8 +3,8 @@
 //! Each unfinished queue item waits on at most one thing. [`person_request`](super::person) works
 //! out the request a person has to answer, from the open gate (which always wins) or the item's
 //! park ([`park_kind_at`]), and each [`StatusEntry`] carries it. An item with no request may wait
-//! on a resource ([`resource_wait`]): a blocker, a merge, a runner slot, the runner itself, the
-//! usage hold, or the items ahead of it (#3929).
+//! on a resource ([`resource_wait`]): a blocker, a merge, a runner slot, the queue pause, the
+//! runner itself, the usage hold, or the items ahead of it (#3929).
 //!
 //! [`item_waits`] works out each entry's one wait when the snapshot is built, and stores it in
 //! [`StatusEntry::wait`]; [`QueueItemSource`] reads it from there, so `queue status` and
@@ -16,10 +16,12 @@
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
+use super::check;
 use super::parking::{park_kind_at, ParkKind};
+use super::pause::QueuePause;
 use super::readiness::{snapshot, StatusEntry};
 use super::runner::RunnerStatus;
-use super::QueueState;
+use super::{QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::Result;
 use crate::waits::{admission_hold, run_wait, ResourceWait, Subject, Wait, WaitSource};
@@ -34,6 +36,44 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
     !runner.running || runner.stop_requested_at.is_some()
 }
 
+/// Whether an item in `state` is one a queue pause can hold: it has a run or a merge still to
+/// start.
+fn pausable(state: QueueState) -> bool {
+    matches!(
+        state,
+        QueueState::Pending | QueueState::Ready | QueueState::Approved
+    )
+}
+
+/// Whether `pause` keeps an item in `state` from going on: a `pending` or `ready` one always,
+/// an `approved` one unless the pause lets merges finish (#4040).
+pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
+    pausable(state) && (state != QueueState::Approved || pause.holds_merges())
+}
+
+/// Whether nothing of `item` goes on while `pause` lasts, so `queue wait` doesn't wait for it.
+/// Unlike [`held_by_pause`], a `pending` item whose ticket check is running isn't held, and an
+/// `approved` one whose merge is held after another item is, even if the pause lets merges
+/// finish.
+pub(crate) fn idle_while_paused(item: &QueueItem, pause: &QueuePause) -> bool {
+    pausable(item.state) && !under_way(item, Some(pause))
+}
+
+/// Whether `item` is under way under `pause`: its ticket check, run or merge is going, or it is
+/// `approved` and its merge can still start with nothing new starting first (no merge hold, and
+/// the pause, if any, lets merges finish). [`super::QueueStatus`]'s `in_flight` and `queue wait`
+/// both ask this, so they agree on when a paused queue has drained.
+pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
+    check::is_checking(item)
+        || match item.state {
+            QueueState::Running | QueueState::Merging => true,
+            QueueState::Approved => {
+                item.may_finish() && !pause.is_some_and(QueuePause::holds_merges)
+            }
+            _ => false,
+        }
+}
+
 /// What `entry`, which has no person request, waits on at `now`. `entries` is the whole
 /// snapshot (to name a dependency park's root and the PR of an item waited for) and `position`
 /// the place an `InLine` wait gets. `runner` is `None` when it couldn't be read: the waits that
@@ -44,7 +84,7 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
 /// blocker is held. An `approved` item whose merge is held after another (#3933) waits on that
 /// one's merge.
 ///
-/// In order: a blocker, a merge, a slot, the runner stopped, the runner's usage hold (a `ready`
+/// In order: a blocker, a merge, a slot, the queue pause, the runner stopped, the runner's usage hold (a `ready`
 /// item), a usage limit on the item's own run, then its place in line. `None` when it waits on
 /// nothing: it is running, at a gate conductor decides itself, finished, or a `pending` item
 /// waiting for its check.
@@ -122,6 +162,17 @@ pub(crate) fn resource_wait(
         if let Some(slot) = &entry.waiting_for_slot {
             return Some(ResourceWait::Slot {
                 after_step: slot.step_name.clone(),
+            });
+        }
+    }
+    // The queue pause (#4040) holds what would start next: a `pending` or `ready` item (one
+    // with blockers or a merge to wait for already has its wait), and an `approved` one when the
+    // pause holds merges. Before the stopped runner: resuming is what lets it go on.
+    if let Some(pause) = runner.and_then(|r| r.pause.as_ref()) {
+        if held_by_pause(item.state, pause) {
+            return Some(ResourceWait::QueuePaused {
+                reason: pause.reason.clone(),
+                until: pause.until.clone(),
             });
         }
     }
@@ -811,6 +862,69 @@ mod tests {
             resource(&entries, &stopped, "r"),
             Some(ResourceWait::RunnerStopped)
         );
+    }
+
+    fn paused_runner(let_merges_finish: bool) -> RunnerStatus {
+        RunnerStatus {
+            pause: Some(QueuePause {
+                reason: Some("cutting 0.34.2".into()),
+                since: "2026-12-16T11:00:00Z".into(),
+                until: Some("2026-12-16T14:00:00Z".into()),
+                let_merges_finish,
+            }),
+            ..running()
+        }
+    }
+
+    #[test]
+    fn the_queue_pause_holds_what_would_start_next() {
+        let mut blocked = entry(item("b", "4", QueueState::Pending));
+        blocked.waiting_on = vec![WaitingOn {
+            repo_slug: "alpha".into(),
+            source_id: "9".into(),
+            ticket_id: "t9".into(),
+            title: "a blocker".into(),
+            base_branch: "main".into(),
+            reason: REASON_NOT_MERGED.into(),
+            origin: ORIGIN_DECLARED.into(),
+        }];
+        let entries = [
+            entry(item("r", "1", QueueState::Ready)),
+            entry(item("p", "2", QueueState::Pending)),
+            entry(item("a", "3", QueueState::Approved)),
+            blocked,
+            entry(item("m", "5", QueueState::Merging)),
+        ];
+        let paused = ResourceWait::QueuePaused {
+            reason: Some("cutting 0.34.2".into()),
+            until: Some("2026-12-16T14:00:00Z".into()),
+        };
+        let holding = paused_runner(false);
+        for id in ["r", "p", "a"] {
+            assert_eq!(
+                resource(&entries, &holding, id),
+                Some(paused.clone()),
+                "{id}"
+            );
+        }
+        // A blocker keeps its own wait, and a merge in flight goes on.
+        assert!(matches!(
+            resource(&entries, &holding, "b"),
+            Some(ResourceWait::Blocker { .. })
+        ));
+        assert_eq!(resource(&entries, &holding, "m"), None);
+
+        // Merges finish: the approved item isn't held.
+        let draining = paused_runner(true);
+        assert_eq!(resource(&entries, &draining, "a"), None);
+        assert_eq!(resource(&entries, &draining, "r"), Some(paused.clone()));
+
+        // The pause wins over a stopped runner: resuming is what lets the item go on.
+        let stopped = RunnerStatus {
+            running: false,
+            ..paused_runner(false)
+        };
+        assert_eq!(resource(&entries, &stopped, "r"), Some(paused));
     }
 
     #[test]

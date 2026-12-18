@@ -1292,6 +1292,8 @@ async fn contract_queue_empty_without_a_runner() {
     assert_eq!(body["items"], json!([]));
     assert_eq!(body["runner"]["running"], false);
     assert!(body["runner"]["pid"].is_null());
+    assert!(body["runner"]["pause"].is_null());
+    assert_eq!(body["in_flight"], false);
 }
 
 #[tokio::test]
@@ -1965,6 +1967,213 @@ async fn contract_queue_move_from_another_machine_changes_nothing() {
     assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
 }
 
+/// POST `body` as it is to `/api/queue/<what>` (`pause` or `resume`).
+async fn post_queue(base: &str, what: &str, body: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/queue/{what}"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap())
+}
+
+/// Store `value` as the queue pause, as `conductor queue pause` does.
+fn store_pause(conn: &Connection, value: Value) {
+    conn.execute(
+        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES ('queue_pause', ?1)",
+        [value.to_string()],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn contract_queue_shows_a_pause() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+        store_pause(
+            conn,
+            json!({
+                "reason": "cutting 0.34.2",
+                "since": "2026-12-17T10:00:00+00:00",
+                "until": "2999-01-01T00:00:00+00:00",
+                "let_merges_finish": true,
+            }),
+        );
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["runner"]["pause"],
+        json!({
+            "reason": "cutting 0.34.2",
+            "since": "2026-12-17T10:00:00+00:00",
+            "until": "2999-01-01T00:00:00+00:00",
+            "let_merges_finish": true,
+        })
+    );
+    let wait = &body["items"][0]["wait"]["resource"];
+    assert_eq!(wait["kind"], "queue_paused", "{body}");
+    assert_eq!(wait["reason"], "cutting 0.34.2");
+    assert_eq!(wait["until"], "2999-01-01T00:00:00+00:00");
+
+    // A pause whose `until` has passed is over.
+    store_pause(
+        &server.conn(),
+        json!({
+            "reason": null,
+            "since": "2026-01-01T00:00:00+00:00",
+            "until": "2026-01-01T01:00:00+00:00",
+            "let_merges_finish": false,
+        }),
+    );
+    let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert!(body["runner"]["pause"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn contract_queue_pause_and_resume_round_trip() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let (_, listed) = get_json(format!("{}/api/queue", server.base)).await;
+    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+
+    let (status, body) = post_queue(
+        &server.base,
+        "pause",
+        &json!({"reason": "release", "for": "2h"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(keys(&body), keys(&listed));
+    let pause = &body["runner"]["pause"];
+    assert_eq!(pause["reason"], "release");
+    assert_eq!(pause["let_merges_finish"], false);
+    assert!(
+        pause["since"].is_string() && pause["until"].is_string(),
+        "{pause}"
+    );
+    let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(&again["runner"]["pause"], pause);
+    assert_eq!(
+        again["items"][0]["wait"]["resource"]["kind"],
+        "queue_paused"
+    );
+
+    // No body pauses with nothing given, replacing the pause.
+    let (status, body) = post_queue(&server.base, "pause", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["runner"]["pause"]["reason"].is_null(), "{body}");
+    assert!(body["runner"]["pause"]["until"].is_null(), "{body}");
+
+    let (status, body) = post_queue(&server.base, "resume", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["runner"]["pause"].is_null(), "{body}");
+    assert_ne!(body["items"][0]["wait"]["resource"]["kind"], "queue_paused");
+    // Resuming a queue that isn't paused changes nothing.
+    let (status, body) = post_queue(&server.base, "resume", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["runner"]["pause"].is_null());
+}
+
+#[tokio::test]
+async fn contract_queue_pause_bad_body_is_400() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let long = "x".repeat(201);
+    let bodies = [
+        "{".to_string(),
+        json!({"typo": 1}).to_string(),
+        json!({"for": "soon"}).to_string(),
+        json!({"for": "0m"}).to_string(),
+        json!({"for": "31d"}).to_string(),
+        json!({"reason": long}).to_string(),
+        json!({"let_merges_finish": "yes"}).to_string(),
+    ];
+    for body in bodies {
+        let (status, reply) = post_queue(&server.base, "pause", &body).await;
+        assert_eq!(status, 400, "{body}: {reply}");
+        assert!(reply["error"].is_string(), "{body}: {reply}");
+        let pause = queue::read_pause(&server.conn()).unwrap();
+        assert!(pause.is_none(), "{body}");
+    }
+}
+
+/// Like a move, a pause or resume from another machine is refused with a 400.
+#[tokio::test]
+async fn contract_queue_pause_from_another_machine_changes_nothing() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    seed_three_queued(&conn);
+    let held = queue::pause_queue(
+        &conn,
+        &queue::PauseRequest {
+            reason: Some("held".into()),
+            ..Default::default()
+        },
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
+    let app = app_router().with_state(state);
+    for (path, body) in [
+        ("/api/queue/pause", json!({"reason": "other"}).to_string()),
+        ("/api/queue/resume", String::new()),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(other_machine));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+    }
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    assert_eq!(queue::read_pause(&conn).unwrap(), Some(held));
+}
+
+#[tokio::test]
+async fn contract_queue_reports_in_flight() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(body["in_flight"], false, "only pending items");
+
+    let first = queue::list_items(&conn).unwrap()[0].id.clone();
+    queue::set_state(&conn, &first, QueueState::Running, None).unwrap();
+    let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(body["in_flight"], true, "a running item");
+
+    // An approved item counts only while its merge can start.
+    queue::set_state(&conn, &first, QueueState::Approved, None).unwrap();
+    let (_, body) = post_queue(&server.base, "pause", "{}").await;
+    assert_eq!(body["in_flight"], false, "{body}");
+    let (_, body) = post_queue(
+        &server.base,
+        "pause",
+        &json!({"let_merges_finish": true}).to_string(),
+    )
+    .await;
+    assert_eq!(body["in_flight"], true, "{body}");
+}
+
 // ── The route list ───────────────────────────────────────────────────
 
 /// Every route the server documents: what the iPhone app needs, and `/health`.
@@ -1979,6 +2188,8 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/queue"),
     ("post", "/api/queue/{item_id}/retry"),
     ("post", "/api/queue/{item_id}/move"),
+    ("post", "/api/queue/pause"),
+    ("post", "/api/queue/resume"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
@@ -2136,6 +2347,7 @@ async fn documented_errors_match_the_server() {
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
     const RETRY: &str = "/api/queue/{item_id}/retry";
     const MOVE: &str = "/api/queue/{item_id}/move";
+    const PAUSE: &str = "/api/queue/pause";
     const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
 
@@ -2194,6 +2406,8 @@ async fn documented_errors_match_the_server() {
         (RETRY, &["nope"], JSON, "{", 422, JSON),
         (MOVE, &["nope"], JSON, r#"{"after":"nope"}"#, 404, JSON),
         (MOVE, &["nope"], JSON, "{", 400, JSON),
+        (PAUSE, &[], JSON, "{", 400, JSON),
+        (PAUSE, &[], JSON, r#"{"for":"soon"}"#, 400, JSON),
     ];
 
     /// `path` with its parameters replaced by `ids`, in order.

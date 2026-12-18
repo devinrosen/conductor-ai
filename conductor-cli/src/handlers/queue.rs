@@ -9,6 +9,7 @@ use conductor_core::queue::{
     self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
     RunnerStatus, StatusEntry,
 };
+use conductor_core::waits::{ResourceWait, Wait};
 
 use crate::color::{self, Painter};
 use crate::commands::QueueCommands;
@@ -160,8 +161,28 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 (message, false) => println!("{message}"),
                 (message, true) => bail!("{message}"),
             }
+            if let Some(note) = crate::queue_host::paused_note(conn)? {
+                println!("{note}");
+            }
         }
         QueueCommands::Stop => println!("{}", stop_message(runner::request_stop(conn, config)?)),
+        QueueCommands::Pause {
+            reason,
+            for_,
+            let_merges_finish,
+        } => println!(
+            "{}",
+            crate::queue_host::pause(
+                conn,
+                config,
+                &queue::PauseRequest {
+                    reason,
+                    for_,
+                    let_merges_finish,
+                },
+            )?
+        ),
+        QueueCommands::Resume => println!("{}", crate::queue_host::resume(conn)?),
     }
     Ok(())
 }
@@ -251,6 +272,18 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
               lag behind their runs until it runs"
             .to_string(),
     };
+    if let Some(pause) = &r.pause {
+        out.push_str(&format!(
+            "\nQueue paused {}; runs in flight go on, {}; nothing new starts (`conductor queue \
+             resume`)",
+            crate::queue_host::describe_pause(pause),
+            if pause.let_merges_finish {
+                "approved items still merge"
+            } else {
+                "approved items wait too"
+            }
+        ));
+    }
     if let Some(until) = &r.admission_hold_until {
         // A refused merge's hold lives in the runner's memory, so status can't show it (#3875).
         out.push_str(&format!(
@@ -401,6 +434,9 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             )
         } else if let Some(s) = &e.waiting_for_slot {
             format!("answered at gate {}; waiting for a free slot", s.step_name)
+        } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
+            // An item the pause holds (#4040): ready, pending, or approved while merges wait.
+            "the queue pause (`conductor queue resume`)".to_string()
         } else if let Some(m) = &e.waiting_for_merge {
             // A ready item waits for one in its own repo, a merge for one in any repo.
             let repo = if m.repo_slug == i.repo_slug {
@@ -669,6 +705,90 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("last error: boom"));
+    }
+
+    #[test]
+    fn runner_lines_show_the_queue_pause() {
+        let now = Utc::now();
+        let mut paused = RunnerStatus {
+            running: true,
+            pid: Some(77),
+            heartbeat_at: Some(now.to_rfc3339()),
+            pause: Some(queue::QueuePause {
+                reason: Some("cutting 0.34.2".into()),
+                since: "2026-12-17T10:00:00+00:00".into(),
+                until: Some("2026-12-17T12:00:00+00:00".into()),
+                let_merges_finish: true,
+            }),
+            ..Default::default()
+        };
+        let text = render_runner(&paused, now);
+        assert!(
+            text.contains(
+                "Queue paused since 2026-12-17T10:00:00+00:00 until 2026-12-17T12:00:00+00:00: \
+                 cutting 0.34.2; runs in flight go on, approved items still merge; nothing new \
+                 starts (`conductor queue resume`)"
+            ),
+            "{text}"
+        );
+        paused.pause.as_mut().unwrap().let_merges_finish = false;
+        assert!(render_runner(&paused, now).contains("approved items wait too"));
+        assert!(!render_runner(&RunnerStatus::default(), now).contains("Queue paused"));
+    }
+
+    #[test]
+    fn status_text_names_the_queue_pause_in_waits_on() {
+        let mut held = entry(QueueState::Ready, None);
+        held.item.parked_reason = None;
+        held.wait = Some(Wait::Resource(ResourceWait::QueuePaused {
+            reason: None,
+            until: None,
+        }));
+        let text = plain_text(&[held]);
+        assert!(
+            text.contains("the queue pause (`conductor queue resume`)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_store_and_clear_the_pause() {
+        let conn = create_test_conn();
+        let config = Config::default();
+        let message = crate::queue_host::pause(
+            &conn,
+            &config,
+            &queue::PauseRequest {
+                reason: Some("release".into()),
+                for_: None,
+                let_merges_finish: true,
+            },
+        )
+        .unwrap();
+        assert!(message.starts_with("Queue paused since "), "{message}");
+        assert!(message.contains(": release."), "{message}");
+        assert!(message.contains("approved items still merge"), "{message}");
+        assert!(message.contains("No queue runner is running"), "{message}");
+        assert!(crate::queue_host::paused_note(&conn).unwrap().is_some());
+
+        let message = crate::queue_host::resume(&conn).unwrap();
+        assert!(message.starts_with("Queue resumed"), "{message}");
+        assert!(queue::read_pause(&conn).unwrap().is_none());
+        assert_eq!(
+            crate::queue_host::resume(&conn).unwrap(),
+            "The queue wasn't paused."
+        );
+        assert!(crate::queue_host::paused_note(&conn).unwrap().is_none());
+
+        let refused = crate::queue_host::pause(
+            &conn,
+            &config,
+            &queue::PauseRequest {
+                for_: Some("soon".into()),
+                ..Default::default()
+            },
+        );
+        assert!(refused.is_err());
     }
 
     /// Work out the entry's `person_request` from its item and gate, as `snapshot` does. Call it

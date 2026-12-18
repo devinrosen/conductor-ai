@@ -1991,6 +1991,70 @@ fn snapshot_fills_in_the_gate_and_the_merge_an_item_waits_for() {
 
 /// The scripts, the MCP tool and the iPhone app read these names, and an absent value is `null`.
 #[test]
+fn in_flight_says_whether_anything_is_still_under_way() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.queue("alpha", &[&a, &b], "main");
+    let in_flight = |runner: &RunnerStatus| {
+        QueueStatus::new(&snapshot(&f.conn, &f.config).unwrap(), runner).in_flight
+    };
+    let idle = RunnerStatus::default();
+    let pause = |let_merges_finish| RunnerStatus {
+        pause: Some(QueuePause {
+            reason: None,
+            since: "2026-12-17T10:00:00+00:00".into(),
+            until: None,
+            let_merges_finish,
+        }),
+        ..RunnerStatus::default()
+    };
+    // Only pending items: nothing is under way.
+    assert!(!in_flight(&idle));
+
+    let first = resolve_item(&f.conn, "alpha#1").unwrap();
+    for state in [QueueState::Running, QueueState::Merging] {
+        set_state(&f.conn, &first.id, state, None).unwrap();
+        assert!(in_flight(&idle), "{state}");
+        assert!(in_flight(&pause(false)), "{state} goes on while paused");
+    }
+    // An approved item is under way while its merge can still start.
+    set_state(&f.conn, &first.id, QueueState::Approved, None).unwrap();
+    assert!(in_flight(&idle));
+    assert!(in_flight(&pause(true)));
+    assert!(!in_flight(&pause(false)));
+    // Not one whose merge is held after an item the pause keeps from starting.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ?2 WHERE id = ?1",
+            [&first.id, &b.id],
+        )
+        .unwrap();
+    assert!(!in_flight(&pause(true)));
+    // Nor one whose hold ended: it parks instead of merging.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
+             hold_ended = 'the other item failed' WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
+    assert!(!in_flight(&pause(true)));
+    // A gated item waits for a person.
+    set_state(&f.conn, &first.id, QueueState::Gated, None).unwrap();
+    assert!(!in_flight(&idle));
+    // A ticket check under way counts, paused or not.
+    set_state(&f.conn, &first.id, QueueState::Pending, None).unwrap();
+    f.conn
+        .execute(
+            "UPDATE queue_items SET check_state = 'checking' WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
+    assert!(in_flight(&idle));
+    assert!(in_flight(&pause(false)));
+}
+
+#[test]
 fn status_json_has_exactly_these_keys() {
     fn keys(v: &Value) -> Vec<&str> {
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
@@ -2006,7 +2070,8 @@ fn status_json_has_exactly_these_keys() {
         &RunnerStatus::default(),
     );
 
-    assert_eq!(keys(&json), ["items", "runner"]);
+    assert_eq!(keys(&json), ["in_flight", "items", "runner"]);
+    assert_eq!(json["in_flight"], false);
     assert_eq!(
         json["runner"],
         json!({
@@ -2019,6 +2084,7 @@ fn status_json_has_exactly_these_keys() {
             "admission_hold_until": null,
             "admission_message": null,
             "last_error": null,
+            "pause": null,
         })
     );
     let item = &json["items"][0];

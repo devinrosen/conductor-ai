@@ -65,6 +65,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/queue", get(queue::get_queue))
         .route("/api/queue/{item_id}/retry", post(queue::retry_queue_item))
         .route("/api/queue/{item_id}/move", post(queue::move_queue_item))
+        .route("/api/queue/pause", post(queue::pause_queue))
+        .route("/api/queue/resume", post(queue::resume_queue))
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
         // Workflows

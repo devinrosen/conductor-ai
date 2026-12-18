@@ -270,6 +270,12 @@ pub enum ResourceWait {
     InLine { position: u32 },
     /// The runner that would start the work isn't running.
     RunnerStopped,
+    /// The queue is paused (`conductor queue pause`, #4040): nothing new starts until it is
+    /// resumed, or until `until` when the pause was given a length. `reason` is the one given.
+    QueuePaused {
+        reason: Option<String>,
+        until: Option<String>,
+    },
 }
 
 impl ResourceWait {
@@ -327,6 +333,16 @@ impl ResourceWait {
             Self::PrChecks => "Waiting for the PR's checks".to_string(),
             Self::InLine { position } => format!("In line: {} to start", ordinal(*position)),
             Self::RunnerStopped => "Waiting for the queue runner to start".to_string(),
+            Self::QueuePaused { reason, until } => {
+                let mut line = "Held by the queue pause".to_string();
+                if let Some(until) = until {
+                    line.push_str(&format!(" until {until}"));
+                }
+                if let Some(reason) = reason {
+                    line.push_str(&format!(": {reason}"));
+                }
+                line
+            }
         }
     }
 }
@@ -548,6 +564,13 @@ mod tests {
                 ResourceWait::RunnerStopped,
                 json!({"kind": "runner_stopped"}),
             ),
+            (
+                ResourceWait::QueuePaused {
+                    reason: Some("release".into()),
+                    until: None,
+                },
+                json!({"kind": "queue_paused", "reason": "release", "until": null}),
+            ),
         ];
         for (wait, want) in cases {
             let v = serde_json::to_value(&wait).unwrap();
@@ -761,6 +784,14 @@ mod tests {
             ResourceWait::PrChecks,
             ResourceWait::InLine { position: 2 },
             ResourceWait::RunnerStopped,
+            ResourceWait::QueuePaused {
+                reason: None,
+                until: None,
+            },
+            ResourceWait::QueuePaused {
+                reason: Some("cutting 0.34.2".into()),
+                until: Some("2026-12-17T18:00:00Z".into()),
+            },
         ]
     }
 
@@ -806,6 +837,14 @@ mod tests {
         assert_eq!(
             ResourceWait::InLine { position: 2 }.describe(),
             "In line: 2nd to start"
+        );
+        assert_eq!(
+            ResourceWait::QueuePaused {
+                reason: Some("cutting 0.34.2".into()),
+                until: Some("2026-12-17T18:00:00Z".into()),
+            }
+            .describe(),
+            "Held by the queue pause until 2026-12-17T18:00:00Z: cutting 0.34.2"
         );
     }
 

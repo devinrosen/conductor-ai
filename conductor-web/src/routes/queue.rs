@@ -1,5 +1,6 @@
-//! The milestone queue: its status (#3817), the retry of a failed item (#3848) and moving an
-//! item before or after another (#4023). Adding and removing items stay with the CLI and MCP.
+//! The milestone queue: its status (#3817), the retry of a failed item (#3848), moving an
+//! item before or after another (#4023), and pausing and resuming the queue (#4040). Adding and
+//! removing items stay with the CLI and MCP.
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
@@ -15,7 +16,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, a ticket check is running, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
@@ -29,15 +30,7 @@ pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let db_path = state.db_path.clone();
-    let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        let entries = queue::snapshot(&conn, &config)?;
-        Ok(QueueStatus::new(
-            &entries,
-            &runner::runner_status(&conn, &config)?,
-        ))
-    })
-    .await??;
+    let status = tokio::task::spawn_blocking(move || queue_status(&db_path, &config)).await??;
     Ok(Json(status))
 }
 
@@ -222,6 +215,131 @@ pub async fn move_queue_item(
             &entries,
             &runner::runner_status(&conn, &config)?,
         ))
+    })
+    .await??;
+    // No event: the queue watcher sends `queue_changed`.
+    Ok(Json(status))
+}
+
+/// How to pause the queue. Every field may be left out, and so may the body.
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueuePauseRequest {
+    /// Why the queue is paused, at most 200 characters.
+    pub reason: Option<String>,
+    /// End the pause by itself after this long: `30m`, `2h`, `1d` (at most 30 days). Without it
+    /// the pause lasts until `POST /api/queue/resume`.
+    #[serde(rename = "for")]
+    pub for_: Option<String>,
+    /// Still merge approved items while paused, so the queue drains. Without it they wait too.
+    #[serde(default)]
+    pub let_merges_finish: bool,
+}
+
+/// The queue as `GET /api/queue` returns it, on its own connection.
+fn queue_status(
+    db_path: &std::path::Path,
+    config: &conductor_core::config::Config,
+) -> CoreResult<QueueStatus> {
+    let conn = conductor_core::db::open_database(db_path)?;
+    let entries = queue::snapshot(&conn, config)?;
+    Ok(QueueStatus::new(
+        &entries,
+        &runner::runner_status(&conn, config)?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/queue/pause",
+    request_body(
+        content = Option<QueuePauseRequest>,
+        content_type = "application/json",
+        description = "The reason, the length and whether merges finish; the body may be left out",
+    ),
+    responses(
+        (status = 200, description = "The queue is paused; the queue, as `GET /api/queue` returns it, with the pause in `runner.pause`", body = QueueStatus),
+        (status = 400, description = "Nothing changed: a malformed body, an unknown field, a reason over 200 characters, a `for` that can't be read or is zero or over 30 days, or not called from localhost", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Pause the milestone queue without stopping its runner.
+///
+/// Only requests from localhost are accepted. Runs in flight keep going, and the queue runner
+/// still records the ones that end, resumes runs after a usage limit or a dead engine and keeps
+/// its claim, but starts no ticket run and no ticket check, and no merge unless
+/// `let_merges_finish` is set. The pause is stored: it holds with no runner running and outlasts
+/// a runner restart. Pausing a paused queue replaces the pause. Same as `conductor queue pause`.
+pub async fn pause_queue(
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<QueueStatus>, ApiError> {
+    super::ensure_loopback(peer, "queue pause")?;
+    let invalid = |e: serde_json::Error| {
+        ApiError::Core(ConductorError::InvalidInput(format!(
+            "invalid request body: {e}"
+        )))
+    };
+    // Not `Option<Json<_>>`: see `reject_gate`.
+    let req = if body.trim_ascii().is_empty() {
+        QueuePauseRequest::default()
+    } else {
+        serde_json::from_slice::<Option<QueuePauseRequest>>(&body)
+            .map_err(invalid)?
+            .unwrap_or_default()
+    };
+    let request = queue::PauseRequest {
+        reason: req.reason,
+        for_: req.for_,
+        let_merges_finish: req.let_merges_finish,
+    };
+
+    let config = state.config.read().await.clone();
+    // Its own connection, as in `get_queue`.
+    let db_path = state.db_path.clone();
+    let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
+        {
+            let conn = conductor_core::db::open_database(&db_path)?;
+            queue::pause_queue(&conn, &request, chrono::Utc::now())?;
+        }
+        queue_status(&db_path, &config)
+    })
+    .await??;
+    // No event: the queue watcher sends `queue_changed` (the pause is part of the runner's state).
+    Ok(Json(status))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/queue/resume",
+    responses(
+        (status = 200, description = "The queue isn't paused (also when it wasn't); the queue, as `GET /api/queue` returns it, with `runner.pause` null", body = QueueStatus),
+        (status = 400, description = "Not called from localhost; nothing changed", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// End the milestone queue's pause: the runner's next poll starts the next item.
+///
+/// Only requests from localhost are accepted. Same as `conductor queue resume`.
+pub async fn resume_queue(
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    State(state): State<AppState>,
+) -> Result<Json<QueueStatus>, ApiError> {
+    super::ensure_loopback(peer, "queue resume")?;
+    let config = state.config.read().await.clone();
+    // Its own connection, as in `get_queue`.
+    let db_path = state.db_path.clone();
+    let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
+        {
+            let conn = conductor_core::db::open_database(&db_path)?;
+            queue::resume_queue(&conn, chrono::Utc::now())?;
+        }
+        queue_status(&db_path, &config)
     })
     .await??;
     // No event: the queue watcher sends `queue_changed`.
