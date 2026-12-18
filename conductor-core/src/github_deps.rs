@@ -219,10 +219,7 @@ pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
 
 /// [`parse_body`] for a ticket in `own_repo`, so that the umbrella is also recognised when
 /// a clause writes the ticket's own repo in full.
-fn parse_body_in(
-    body: &str,
-    own_repo: Option<(&str, &str)>,
-) -> (Option<PartHeader>, Vec<DepRef>) {
+fn parse_body_in(body: &str, own_repo: Option<(&str, &str)>) -> (Option<PartHeader>, Vec<DepRef>) {
     let text = strip_code_and_quotes(body);
 
     let header = HEADER_RE.captures(&text).and_then(|c| {
