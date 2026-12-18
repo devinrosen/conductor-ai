@@ -77,6 +77,24 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// One short line for Claude Code's status line: what needs you, what runs and the queue
+    ///
+    /// Prints, across all repos, the open requests for a person by group (decide, answer, fix),
+    /// the running top-level workflow runs, and the queue's unfinished items with the runner's
+    /// state (stopped, paused, held by the usage limit, or running) and the parked items. A part
+    /// that is zero is left out, so the line is empty when there is nothing to show.
+    ///
+    /// Reads conductor's database only, and reuses what it read for 10 seconds. On any error it
+    /// prints nothing and exits 0.
+    Statusline {
+        /// Print no colors (also when NO_COLOR is set)
+        #[arg(long)]
+        no_color: bool,
+        /// Drop the queue, then the running runs, when the line is wider than N columns
+        /// [default: the COLUMNS environment variable, when set]
+        #[arg(long, value_name = "N")]
+        max_width: Option<usize>,
+    },
     /// Development utilities
     Dev {
         #[command(subcommand)]
@@ -1260,6 +1278,33 @@ mod tests {
                 _ => panic!("expected needs-you"),
             }
         }
+    }
+
+    #[test]
+    fn test_statusline_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "statusline"], (false, None)),
+            (
+                vec![
+                    "conductor",
+                    "statusline",
+                    "--no-color",
+                    "--max-width",
+                    "60",
+                ],
+                (true, Some(60)),
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Statusline {
+                    no_color,
+                    max_width,
+                } => assert_eq!((no_color, max_width), want),
+                _ => panic!("expected statusline"),
+            }
+        }
+        let wide = ["conductor", "statusline", "--max-width", "wide"];
+        assert!(Cli::try_parse_from(wide).is_err());
     }
 
     #[test]

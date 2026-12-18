@@ -21,6 +21,7 @@ Commands:
   mcp            Model Context Protocol server (stdio transport for Claude Code integration)
   usage          Show the latest Claude usage-window reading recorded from agent runs, with an estimate
   needs-you      What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first
+  statusline     One short line for Claude Code's status line: what needs you, what runs and the queue
   dev            Development utilities
   notifications  Manage notification hooks (alias: notify) [aliases: notify]
   session        Interactive Claude Code sessions: open, resume or focus one in tmux
@@ -48,6 +49,7 @@ Options:
 | [`conductor mcp`](mcp.md) |  | Model Context Protocol server (stdio transport for Claude Code integration) |
 | [`conductor usage`](usage.md) |  | Show the latest Claude usage-window reading recorded from agent runs, with an estimate |
 | [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first |
+| [`conductor statusline`](statusline.md) |  | One short line for Claude Code's status line: what needs you, what runs and the queue |
 | [`conductor dev`](dev.md) |  | Development utilities |
 | [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |
 | [`conductor session`](session.md) |  | Interactive Claude Code sessions: open, resume or focus one in tmux |

@@ -59,6 +59,7 @@ pub(crate) mod retry;
 pub mod runtime;
 pub mod schema_config;
 pub mod session;
+pub mod statusline;
 pub mod text_util;
 pub mod ticket_source;
 pub mod tickets;

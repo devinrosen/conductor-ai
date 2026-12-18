@@ -35,13 +35,13 @@ dirs = "6"
 rmcp = { version = "1", features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "fs", "time", "sync"] }
 tracing = "0.1"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 conductor-core = { path = "../conductor-core", features = ["test-helpers"] }
-tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
 toml = "0.8"
