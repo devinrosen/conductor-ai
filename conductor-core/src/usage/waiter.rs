@@ -270,6 +270,7 @@ mod tests {
             all_succeeded: true,
             total_duration_ms: 0,
             extensions: Default::default(),
+            suspended: None,
         }
     }
 

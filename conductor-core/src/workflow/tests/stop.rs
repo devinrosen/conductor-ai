@@ -502,3 +502,53 @@ fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
     assert_eq!(status, "completed");
     assert_eq!(markers.as_deref(), Some(r#"["over_budget"]"#));
 }
+
+/// Cancelling a run during a step with retries starts no further attempt (runkon/runkon#301).
+#[test]
+fn cancelling_a_run_during_a_step_with_retries_starts_no_retry() {
+    let e = env();
+    let attempts = e.ws.path().join("attempts");
+    let release = e.ws.path().join("release");
+    // Waits for the release file, for about 30 seconds at most, then fails.
+    write_script(
+        &e,
+        "flaky",
+        &format!(
+            "echo attempt >> '{}'\nn=0\n\
+             while [ ! -f '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\nexit 1\n",
+            attempts.display(),
+            release.display()
+        ),
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "retrying",
+            " script flaky { run = \".conductor/scripts/flaky.sh\" retries = 2 }",
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let (engine, run_id) = super::gates::spawn_standalone(def, e.ws.path(), &e.db_path);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !attempts.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first attempt never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    crate::workflow::cancel_run(&conn(&e), &run_id, "Cancelled by user").unwrap();
+    std::fs::write(&release, "").unwrap();
+    // A cancelled run comes back as an error or as a failed result; the rows decide.
+    let _ = engine.join().unwrap();
+
+    let ran = std::fs::read_to_string(&attempts).unwrap();
+    assert_eq!(ran.lines().count(), 1, "one attempt: {ran:?}");
+    let steps = steps_named(&e, &run_id, "flaky");
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+    let run = run_of(&e, "retrying");
+    assert_eq!(run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(run.result_summary.as_deref(), Some("Cancelled by user"));
+}
