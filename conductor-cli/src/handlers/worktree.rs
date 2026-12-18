@@ -1,17 +1,13 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
-use conductor_core::repo::RepoManager;
-use conductor_core::tickets::{build_agent_prompt, TicketSyncer};
 use conductor_core::worktree::{
     ensure_safe_worktree_name, MergedCleanup, WorktreeAdoptOptions, WorktreeCreateOptions,
     WorktreeManager,
 };
 
 use crate::commands::WorktreeCommands;
-use crate::handlers::agent::run_agent;
 
 pub fn handle_worktree(
     command: WorktreeCommands,
@@ -32,7 +28,6 @@ pub fn handle_worktree(
             from,
             from_pr,
             ticket,
-            auto_agent,
             force,
         } => {
             // `create` checks this too; here it comes before the prompt below.
@@ -93,46 +88,6 @@ pub fn handle_worktree(
             }
             println!("Created worktree: {} ({})", wt.slug, wt.branch);
             print_slug_and_path(&wt);
-
-            if auto_agent {
-                // `wt.ticket_id` is the ULID core resolved from `--ticket`.
-                if let Some(ref tid) = wt.ticket_id {
-                    let syncer = TicketSyncer::new(conn);
-                    match syncer.get_by_id(tid) {
-                        Ok(t) => {
-                            let prompt = build_agent_prompt(&t);
-                            println!("Starting agent...");
-                            // Resolve model: per-worktree → per-repo config → global config
-                            let repo_mgr = RepoManager::new(conn, config);
-                            let repo_model = repo_mgr.get_by_slug(&repo).ok().and_then(|r| r.model);
-                            let resolved_model = conductor_core::models::resolve_model(
-                                wt.model.as_deref(),
-                                repo_model.as_deref(),
-                                config.general.model.as_deref(),
-                            );
-                            let model = resolved_model.as_deref();
-                            let agent_mgr = AgentManager::new(conn);
-                            let run = agent_mgr.create_run(Some(&wt.id), &prompt, model)?;
-                            run_agent(
-                                conn,
-                                &run.id,
-                                &wt.path,
-                                &prompt,
-                                None,
-                                model,
-                                None,
-                                None,
-                                &[],
-                            )?;
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: could not load ticket for agent prompt: {e}");
-                        }
-                    }
-                } else {
-                    eprintln!("Warning: --auto-agent requires --ticket to be set");
-                }
-            }
         }
         WorktreeCommands::List { repo } => {
             let mgr = WorktreeManager::new(conn, config);

@@ -152,6 +152,45 @@ pub(crate) mod test_support {
     use rusqlite::Connection;
 
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    use crate::waits::PersonRequestKind;
+
+    /// One of each kind. The match has no catch-all, so a new kind fails to compile here
+    /// until it is added to the list.
+    pub fn every_kind() -> Vec<PersonRequestKind> {
+        use PersonRequestKind::*;
+        let kinds = vec![
+            PlanDecisions,
+            ReviewStopped,
+            ReviewPushback,
+            Release,
+            MergeSignOff { criteria_count: 0 },
+            MergeSignOff { criteria_count: 2 },
+            MergeCheck { criteria_count: 1 },
+            MergeConfirm,
+            Gate,
+            NotReady,
+            Failed,
+            AlreadyFixed,
+            Question,
+        ];
+        for kind in &kinds {
+            match kind {
+                PlanDecisions
+                | ReviewStopped
+                | ReviewPushback
+                | Release
+                | MergeSignOff { .. }
+                | MergeCheck { .. }
+                | MergeConfirm
+                | Gate
+                | NotReady
+                | Failed
+                | AlreadyFixed
+                | Question => {}
+            }
+        }
+        kinds
+    }
 
     /// A `workflow_runs` row of `workflow` with `status`, under `parent` when given.
     pub fn run(conn: &Connection, id: &str, workflow: &str, status: &str, parent: Option<&str>) {

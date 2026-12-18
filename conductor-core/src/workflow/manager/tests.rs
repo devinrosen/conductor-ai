@@ -283,6 +283,7 @@ fn page_filter<'a>(
         repo_id: None,
         worktree_id: None,
         ticket: None,
+        min_percentile: None,
         include_inactive,
         include_dry_run: false,
         top_level_only: false,
@@ -297,6 +298,32 @@ fn set_started_at(conn: &rusqlite::Connection, id: &str, started_at: &str) {
         rusqlite::params![started_at, id],
     )
     .unwrap();
+}
+
+#[test]
+fn test_list_workflow_runs_page_outliers_without_statuses_lists_ranked_runs() {
+    let conn = setup_db();
+    let statuses = ["completed", "failed", "stopped", "cancelled", "running"];
+    for status in statuses {
+        let run = create_worktree_run(&conn, "w1");
+        conn.execute(
+            "UPDATE workflow_runs SET status = ?1, ended_at = '2025-01-01T01:00:00Z', \
+             figures_ended_at = '2025-01-01T01:00:00Z', cost_percentile = 95 WHERE id = ?2",
+            rusqlite::params![status, run.id],
+        )
+        .unwrap();
+    }
+    let filter = crate::workflow::WorkflowRunListFilter {
+        min_percentile: Some(90.0),
+        ..page_filter(&[], false, 50, 0)
+    };
+    let mut listed: Vec<String> = crate::workflow::list_workflow_runs_page(&conn, &filter)
+        .unwrap()
+        .iter()
+        .map(|r| r.status.to_string())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["completed", "failed", "stopped"]);
 }
 
 #[test]

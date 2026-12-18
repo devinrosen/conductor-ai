@@ -95,7 +95,7 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 | Repos and worktrees | `repos`, `repo_issue_sources`, `worktrees` |
 | Tickets | `tickets`, `ticket_labels`, `ticket_dependencies` |
 | Agent runs | `agent_runs`, `agent_run_events`, `agent_created_issues` |
-| Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items` |
+| Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_run_waits` (a run's waits for a queue slot or a usage limit, which its working time leaves out) |
 | Queue | `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`), `queue_runner` (one row: the runner's PID, heartbeat, stop request, admission hold and last error) |
 | Other | `notification_log`, `usage_readings` |
 

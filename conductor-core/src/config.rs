@@ -1039,6 +1039,11 @@ pub fn config_path() -> PathBuf {
     conductor_dir().join("config.toml")
 }
 
+/// Returns the directory for files that only save work and can be deleted at any time.
+pub fn cache_dir() -> PathBuf {
+    conductor_dir().join("cache")
+}
+
 /// Returns the directory for agent log files.
 pub fn agent_log_dir() -> PathBuf {
     conductor_dir().join("agent-logs")

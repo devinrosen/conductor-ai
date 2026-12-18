@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 
 use super::types::{parse_since, Subject, Wait};
 
@@ -19,13 +19,35 @@ pub fn collect_waits(
     conn: &Connection,
     sources: &[&dyn WaitSource],
 ) -> Result<Vec<(Subject, Wait)>> {
+    gather(conn, sources, |e| {
+        tracing::warn!("a wait source failed and was skipped: {e}");
+        Ok(())
+    })
+}
+
+/// [`collect_waits`], but the first source that fails fails the whole list: for a caller that
+/// would rather show nothing than too few requests.
+pub fn try_collect_waits(
+    conn: &Connection,
+    sources: &[&dyn WaitSource],
+) -> Result<Vec<(Subject, Wait)>> {
+    gather(conn, sources, Err)
+}
+
+/// Gather and order the waits. `on_error` gets a failing source's error: `Ok` skips the source,
+/// `Err` fails the list.
+fn gather(
+    conn: &Connection,
+    sources: &[&dyn WaitSource],
+    on_error: impl Fn(ConductorError) -> Result<()>,
+) -> Result<Vec<(Subject, Wait)>> {
     let mut people = Vec::new();
     let mut resources = Vec::new();
     for source in sources {
         let waits = match source.waits(conn) {
             Ok(w) => w,
             Err(e) => {
-                tracing::warn!("a wait source failed and was skipped: {e}");
+                on_error(e)?;
                 continue;
             }
         };
@@ -54,7 +76,6 @@ pub fn collect_waits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ConductorError;
     use crate::waits::{PersonRequest, PersonRequestKind, ResourceWait};
 
     struct Fixed(Vec<(Subject, Wait)>);
@@ -142,6 +163,15 @@ mod tests {
         let a = Fixed(vec![person("a", "2026-12-15T10:00:00Z")]);
         let b = Fixed(vec![resource("b")]);
         let got = collect_waits(&conn(), &[&a, &Broken, &b]).unwrap();
+        assert_eq!(ids(&got), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failing_source_fails_the_strict_list() {
+        let a = Fixed(vec![person("a", "2026-12-15T10:00:00Z")]);
+        let b = Fixed(vec![resource("b")]);
+        assert!(try_collect_waits(&conn(), &[&a, &Broken, &b]).is_err());
+        let got = try_collect_waits(&conn(), &[&b, &a]).unwrap();
         assert_eq!(ids(&got), ["a", "b"]);
     }
 

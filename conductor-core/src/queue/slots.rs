@@ -291,6 +291,13 @@ fn merge_is_blocked(conn: &Connection, item_id: &str, no_runner: bool) -> Result
     Ok(lanes.is_held(item_id) && lanes.blocker(item_id).is_some())
 }
 
+/// What a held run waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldReason {
+    Slot,
+    MergeLane,
+}
+
 /// Whether the engine may act on an answered gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateHold {
@@ -300,6 +307,7 @@ pub(crate) enum GateHold {
     /// waits for the other merge, not for the runner.
     Held {
         run_id: String,
+        reason: HoldReason,
         runner_silent: bool,
     },
 }
@@ -329,6 +337,7 @@ pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Re
             if merge_is_blocked(conn, &item_id, presence == RunnerPresence::Gone)? {
                 GateHold::Held {
                     run_id,
+                    reason: HoldReason::MergeLane,
                     runner_silent: false,
                 }
             } else {
@@ -340,6 +349,7 @@ pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Re
         RunnerPresence::Gone => GateHold::Free,
         RunnerPresence::Live | RunnerPresence::Silent => GateHold::Held {
             run_id,
+            reason: HoldReason::Slot,
             runner_silent: presence == RunnerPresence::Silent,
         },
     })

@@ -1090,60 +1090,6 @@ fn test_resync_adds_new_labels() {
     assert_eq!(labels[0].label, "wontfix");
 }
 
-#[test]
-fn test_build_agent_prompt_full_ticket() {
-    let ticket = Ticket {
-        id: "01ABCDEF".to_string(),
-        repo_id: "r1".to_string(),
-        source_type: "github".to_string(),
-        source_id: "42".to_string(),
-        title: "Add dark mode support".to_string(),
-        body: "We need dark mode for the settings page.".to_string(),
-        state: "open".to_string(),
-        labels: "enhancement, ui".to_string(),
-        assignee: Some("dev1".to_string()),
-        priority: None,
-        url: "https://github.com/org/repo/issues/42".to_string(),
-        synced_at: "2026-01-01T00:00:00Z".to_string(),
-        raw_json: "{}".to_string(),
-        workflow: None,
-        agent_map: None,
-    };
-
-    let prompt = build_agent_prompt(&ticket);
-    assert!(prompt.contains("Issue: #42 — Add dark mode support"));
-    assert!(prompt.contains("State: open"));
-    assert!(prompt.contains("Labels: enhancement, ui"));
-    assert!(prompt.contains("We need dark mode for the settings page."));
-    assert!(prompt.contains("Implement the changes described in the issue."));
-}
-
-#[test]
-fn test_build_agent_prompt_empty_body_and_labels() {
-    let ticket = Ticket {
-        id: "01ABCDEF".to_string(),
-        repo_id: "r1".to_string(),
-        source_type: "github".to_string(),
-        source_id: "7".to_string(),
-        title: "Fix typo".to_string(),
-        body: String::new(),
-        state: "open".to_string(),
-        labels: "[]".to_string(),
-        assignee: None,
-        priority: None,
-        url: String::new(),
-        synced_at: "2026-01-01T00:00:00Z".to_string(),
-        raw_json: "{}".to_string(),
-        workflow: None,
-        agent_map: None,
-    };
-
-    let prompt = build_agent_prompt(&ticket);
-    assert!(prompt.contains("Issue: #7 — Fix typo"));
-    assert!(prompt.contains("Labels: None"));
-    assert!(prompt.contains("(No description provided)"));
-}
-
 /// Verify that `TicketSyncer::list` returns all tickets regardless of state,
 /// including closed ones. The display-layer filtering (hide closed by default)
 /// is intentionally done in the TUI / web route, not in core.

@@ -835,6 +835,9 @@
             "$ref": "#/components/schemas/WorkflowRun"
           },
           {
+            "$ref": "#/components/schemas/RunFigures"
+          },
+          {
             "properties": {
               "default_bot_name": {
                 "type": [
@@ -2748,6 +2751,44 @@
         ],
         "type": "object"
       },
+      "RunFigures": {
+        "description": "What a finished run cost and took, and how that ranks among the recent runs of its workflow.\nComputed when the run ends. Every field is `null` while the run is in progress.",
+        "properties": {
+          "active_duration_ms": {
+            "description": "The time the run worked, in milliseconds: from its start to its end, less the time it\nwaited for a person at a gate, for a free queue slot, or for a usage limit to reset. Waits\nin child runs count too. For runs that ended before conductor 0.35.0, only the time at\ngates is left out, because the other waits weren't recorded.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cost_percentile": {
+            "description": "How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, so a run\nthat cost more than all of them has 100. It is compared with the completed, failed and\nstopped runs of the same workflow that started in the 30 days before it. Child runs and\ntop-level runs are compared separately, and dry runs are left out. `null` with fewer than\n20 such runs, without a cost, and for cancelled runs and dry runs.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "duration_percentile": {
+            "description": "How the run's `active_duration_ms` ranks, by the same rule as `cost_percentile`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "total_cost_usd": {
+            "description": "The run's recorded cost in US dollars, including all its child runs, as\n`conductor workflow run-stats` adds it up. `null` when no cost was recorded.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "RunSize": {
         "properties": {
           "cost_usd": {
@@ -4651,11 +4692,11 @@
     },
     "/api/workflows/runs": {
       "get": {
-        "description": "Without a `status`, only runs that are running, waiting or pending are listed.",
+        "description": "Without a `status`, only runs that are running, waiting or pending are listed, or with\n`min_percentile` only those that completed, failed or stopped.",
         "operationId": "list_all_workflow_runs_handler",
         "parameters": [
           {
-            "description": "Comma-separated list of statuses. Defaults to running, waiting, pending (owned by the manager layer).",
+            "description": "Comma-separated list of statuses. Defaults to running, waiting, pending (owned by the manager layer),\nor with `min_percentile` to completed, failed, stopped.",
             "in": "query",
             "name": "status",
             "required": false,
@@ -4763,6 +4804,19 @@
                 "null"
               ]
             }
+          },
+          {
+            "description": "Find outliers: only finished runs whose `cost_percentile` or `duration_percentile` is at\nleast this, from 0 to 100. Without a `status`, completed, failed and stopped runs are\nlisted, because a run in progress has no percentiles.",
+            "in": "query",
+            "name": "min_percentile",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -4780,7 +4834,7 @@
             "description": "List of workflow runs",
             "headers": {
               "X-Conductor-Filters": {
-                "description": "The filters applied to this response, out of `top_level_only` and `ticket`, in that order and separated by a comma and a space. Absent when neither is applied, and from older servers, which ignore both parameters.",
+                "description": "The filters applied to this response, out of `top_level_only`, `ticket` and `min_percentile`, in that order and separated by a comma and a space. Absent when none is applied. A filter that was asked for and isn't named was ignored by an older server.",
                 "schema": {
                   "type": "string"
                 }
@@ -4800,7 +4854,7 @@
                 }
               }
             },
-            "description": "Unknown or empty status (JSON), or malformed query string (plain text)"
+            "description": "Unknown or empty status or a `min_percentile` outside 0 to 100 (JSON), or malformed query string (plain text)"
           },
           "404": {
             "content": {

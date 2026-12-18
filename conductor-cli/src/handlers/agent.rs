@@ -211,7 +211,7 @@ fn agent_isolation(
 /// Uses `--output-format stream-json` to emit structured events. Claude's output is streamed
 /// and parsed for result metadata; a human-readable summary is printed to stderr.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_agent(
+fn run_agent(
     conn: &rusqlite::Connection,
     run_id: &str,
     worktree_path: &str,

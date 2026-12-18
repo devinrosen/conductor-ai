@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 
 /// How long a connection waits for a conflicting lock before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -64,16 +64,40 @@ pub fn open_database_read_only(path: &Path) -> Result<Option<Connection>> {
     if !path.exists() {
         return Ok(None);
     }
+    let (conn, _) = open_read_only(path, BUSY_TIMEOUT)?;
+    Ok(Some(conn))
+}
+
+/// Open an existing database read-only, and only when its schema is exactly the one this
+/// binary knows.
+///
+/// Used by `conductor statusline`, which prints nothing rather than wait or guess: a missing
+/// file, an older or newer schema and a lock held longer than `busy_timeout` are all errors.
+/// The file is never created or migrated.
+pub fn open_current_database_read_only(path: &Path, busy_timeout: Duration) -> Result<Connection> {
+    let (conn, version) = open_read_only(path, busy_timeout)?;
+    if version != i64::from(migrations::LATEST_SCHEMA_VERSION) {
+        return Err(ConductorError::Schema(format!(
+            "Database schema version ({version}) is older than this binary needs ({})",
+            migrations::LATEST_SCHEMA_VERSION
+        )));
+    }
+    Ok(conn)
+}
+
+/// A read-only connection to the existing file `path`, and its schema version, which is never
+/// newer than this binary supports.
+fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i64)> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     trace::install(&mut conn);
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.busy_timeout(busy_timeout)?;
     conn.pragma_update(None, "query_only", "1")?;
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
-    Ok(Some(conn))
+    Ok((conn, version))
 }
 
 /// Open (or create) the SQLite database in compatibility mode.
@@ -372,7 +396,6 @@ mod tests {
 #[cfg(test)]
 mod read_only_tests {
     use super::*;
-    use crate::error::ConductorError;
 
     fn set_version(path: &Path, v: i64) {
         let conn = Connection::open(path).unwrap();
@@ -428,5 +451,38 @@ mod read_only_tests {
         set_version(&path, older);
         assert!(open_database_read_only(&path).unwrap().is_some());
         assert_eq!(version_of(&path), older);
+    }
+
+    #[test]
+    fn the_current_schema_opens_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        crate::test_helpers::open_test_db_file(&path);
+        let conn = open_current_database_read_only(&path, Duration::ZERO).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM repos", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert!(conn.execute("DELETE FROM _conductor_meta", []).is_err());
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error_for_the_current_schema_and_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        assert!(open_current_database_read_only(&path, Duration::ZERO).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn any_other_schema_is_an_error_for_the_current_schema_and_unchanged() {
+        let latest = i64::from(migrations::LATEST_SCHEMA_VERSION);
+        for version in [latest - 1, latest + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("conductor.db");
+            crate::test_helpers::open_test_db_file(&path);
+            set_version(&path, version);
+            let err = open_current_database_read_only(&path, Duration::ZERO).unwrap_err();
+            assert!(matches!(err, ConductorError::Schema(_)), "{err}");
+            assert_eq!(version_of(&path), version);
+        }
     }
 }

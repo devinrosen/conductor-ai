@@ -17,6 +17,7 @@ pub(crate) mod gate_refusal;
 pub mod helpers;
 pub mod review_acceptance;
 pub mod review_report;
+pub(crate) mod run_figures;
 pub mod run_stats;
 pub use helpers::{format_waiting_on, gate_type_or_name, is_gate_step, is_waiting_gate};
 pub(crate) mod item_provider;
@@ -100,13 +101,14 @@ pub use manager::lifecycle::{
     FailedRunWrite, RecordedPipeline,
 };
 pub use manager::queries::{
-    active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
-    find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
-    get_active_steps_for_runs, get_completed_run_timelines, get_current_step_attempts_for_runs,
-    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_step_by_id,
-    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
-    get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
-    get_workflow_spike_baseline, get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
+    active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
+    find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
+    get_active_chain_for_run, get_active_run_for_worktree, get_active_steps_for_runs,
+    get_completed_run_timelines, get_current_step_attempts_for_runs, get_plan_estimates_for_runs,
+    get_progress_steps_for_runs, get_step_by_id, get_step_summaries_and_attempts_for_runs,
+    get_step_summaries_for_runs, get_steps_for_runs, get_workflow_run,
+    get_workflow_run_ids_for_agent_runs, get_workflow_run_status, get_workflow_spike_baseline,
+    get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
     list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
     list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
@@ -179,7 +181,7 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
-    ConductorWorkflowRun, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    ConductorWorkflowRun, RunFigures, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
     WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
     WorkflowRunStepWithMetrics,
 };
