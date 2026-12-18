@@ -576,4 +576,87 @@ assert_stdout_contains "Could not render smokes"
 assert_stdout_not_contains "No workflow smokes"
 [ ! -e "$GH_DIR/calls" ] || fail "gh was called: $(cat "$GH_DIR/calls")"
 
+# --- update-pr-smokes.sh: the ## Verification record (#4022) ---------------------------
+TESTED=0123456789abcdef0123456789abcdef01234567
+LATER=89abcdef0123456789abcdef0123456789abcdef
+SHA_VERIFY=$(jq -nc --arg sha "$TESTED" '{step:"verify", iteration:0, context:"PASS", markers:[], structured_output: ({passed:true, tested_sha:$sha, checks:[{name:"cargo clippy --workspace",status:"pass",summary:""}], smokes:[]} | tojson)}')
+BOTH_VERIFY=$(jq -nc --arg sha "$TESTED" '{step:"verify", iteration:0, context:"PASS", markers:[], structured_output: ({passed:true, tested_sha:$sha, checks:[{name:"cargo clippy",status:"pass",summary:""}], smokes:[{workflow:"child",reason:"changed",status:"pass",run_id:"01RUNNEW",detail:""}]} | tojson)}')
+OLD_VERIFICATION="## Summary
+
+s
+
+## Verification
+
+The verify step passed at \`fedcba9876543210fedcba9876543210fedcba98\`:
+
+- cargo clippy
+
+<!-- conductor:verified-sha fedcba9876543210fedcba9876543210fedcba98 -->
+<!-- conductor:verified-passed [\"cargo clippy\"] -->
+
+## Smokes
+
+- \`child\` (changed): pass, run \`01RUNOLD\`
+
+## Risks and open questions
+
+- r"
+
+case_begin "update-pr-smokes: a verify with a tested commit refreshes ## Verification alone"
+update "$OLD_VERIFICATION" "$SHA_VERIFY" "PR_BODY_HEAD=$LATER"
+assert_exit 0
+assert_context_contains "Updated the ## Verification section of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+case "$edited" in *"<!-- conductor:verified-sha $TESTED -->"*) ;; *) fail "new record missing: $edited" ;; esac
+case "$edited" in *fedcba98765*) fail "old record kept: $edited" ;; esac
+case "$edited" in *"Commits followed it: \`$LATER\`"*) ;; *) fail "later head not flagged: $edited" ;; esac
+case "$edited" in *'cargo clippy -\u002dworkspace'*) ;; *) fail "-- not escaped in the passed list: $edited" ;; esac
+case "$edited" in *"## Verification"*"## Smokes"*01RUNOLD*"## Risks"*) ;; *) fail "sections out of order or Smokes touched: $edited" ;; esac
+assert_eq "1" "$(grep -c '^pr edit' "$GH_DIR/calls")" "pr edit calls"
+
+case_begin "update-pr-smokes: smokes and verification go in with one edit, verification before smokes"
+update "## Summary
+
+s
+
+Closes #9" "$BOTH_VERIFY" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_context_contains "Updated the ## Verification and ## Smokes sections of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+case "$edited" in *"## Verification"*"<!-- conductor:verified-sha $TESTED -->"*"## Smokes"*01RUNNEW*"Closes #9"*) ;; *) fail "expected Verification, then Smokes, then Closes: $edited" ;; esac
+case "$edited" in *"Commits followed it"*) fail "the tested head was flagged: $edited" ;; esac
+assert_eq "1" "$(grep -c '^pr edit' "$GH_DIR/calls")" "pr edit calls"
+
+case_begin "update-pr-smokes: a conductor that rejects --section verification warns and still updates the smokes"
+OLDV_DIR=$(scratch_dir)
+cat > "$OLDV_DIR/conductor" <<STUB
+#!/usr/bin/env bash
+case " \$* " in
+  *" --section verification "*) echo "error: invalid value 'verification' for '--section <SECTION>'" >&2; exit 2 ;;
+esac
+exec ${VERIFY_CONFIG_CONDUCTOR} "\$@"
+STUB
+chmod +x "$OLDV_DIR/conductor"
+update "## Summary
+
+s" "$BOTH_VERIFY" "PR_BODY_HEAD=$TESTED" "VERIFY_CONFIG_CONDUCTOR=$OLDV_DIR/conductor"
+assert_exit 0
+assert_stderr_contains "could not put the verification record in the body of PR #7"
+assert_context_contains "Updated the ## Smokes section of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+case "$edited" in *01RUNNEW*) ;; *) fail "smokes not updated: $edited" ;; esac
+case "$edited" in *"## Verification"*) fail "verification spliced: $edited" ;; esac
+
+case_begin "update-pr-smokes: a verify without a tested commit leaves ## Verification alone"
+update "$OLD_VERIFICATION" "$NOSMOKE_VERIFY" "PR_BODY_HEAD=$LATER"
+assert_exit 0
+assert_context_contains "No workflow smokes in this cycle; PR body unchanged."
+[ ! -e "$GH_DIR/calls" ] || fail "gh was called: $(cat "$GH_DIR/calls")"
+
+case_begin "update-pr-smokes: no verify at all leaves the body alone"
+update "$OLD_VERIFICATION" "$(jq -nc '{step:"plan", iteration:0, context:"x", markers:[], structured_output:({summary:"S."}|tojson)}')" "PR_BODY_HEAD=$LATER"
+assert_exit 0
+assert_context_contains "PR body unchanged"
+[ ! -e "$GH_DIR/calls" ] || fail "gh was called: $(cat "$GH_DIR/calls")"
+
 finish

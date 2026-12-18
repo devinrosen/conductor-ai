@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# update-pr-smokes.sh — put the cycle's workflow smokes in the PR description (#3453).
+# update-pr-smokes.sh — put the cycle's workflow smokes (#3453) and verify's record of the
+# commit it tested (#4022) in the PR description.
 #
 # iterate-pr and quick-fix-pr run this after push. verify.sh ran the dry-run smokes for a .wf/.wft change
 # in this cycle and recorded them in its structured output; pr-body.sh (PR_BODY_SECTION=smokes)
 # renders them as the `## Smokes` section. This replaces that section in the PR body, or
 # inserts it before `## Risks and open questions`, else before a trailing `Closes #N` line,
-# else at the end. A verify entry with no smokes leaves the body alone.
+# else at the end. A verify entry with no smokes leaves it alone.
 #
-# Since #3708 the splice is `conductor pipeline pr-body --section smokes --replace-in`
-# (conductor-core's pipeline::pr_body::replace_smokes_section, conductor 0.29.0 or later),
-# given the section pr-body.sh rendered, so a repo override of pr-body.sh still decides the
-# text. Every other line of the body is kept as it was.
+# It also refreshes `## Verification` (#4022): pr-body.sh (PR_BODY_SECTION=verification, with
+# PR_BODY_HEAD the commit just pushed) renders it from the latest passing verify, naming the
+# commit verify tested (`tested_sha`) and saying so when later commits followed it. Only a
+# section that carries the `<!-- conductor:verified-sha … -->` record replaces the old one: a
+# verify that recorded no commit, or a conductor that predates the section (older than 0.34.1),
+# leaves `## Verification` as it was. The section replaces the old one, or goes before
+# `## Smokes`, else where Smokes would go. Both sections go in with one `gh pr edit`.
+#
+# Since #3708 the splice is `conductor pipeline pr-body --section <s> --replace-in`
+# (conductor-core's pipeline::pr_body, conductor 0.29.0 or later; `--section verification`
+# 0.34.1), given the section pr-body.sh rendered, so a repo override of pr-body.sh still
+# decides the text. Every other line of the body is kept as it was.
 #
 # Env: PR_NUMBER, PRIOR_CONTEXTS. Never fails the run: a gh error, or a conductor that can't
-# splice, warns on stderr and exits 0 (the smokes are in verify's step output either way).
+# splice, warns on stderr and exits 0 (the smokes and the record are in verify's step output
+# either way); a splice that fails for one section still lets the other through.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -28,21 +38,45 @@ emit() {
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-render_err=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-err.XXXXXX")
-if section=$(PR_BODY_SECTION=smokes "$(lib_path pr-body.sh)" 2>"${render_err}"); then
-  render_rc=0
-else
-  render_rc=$?
-fi
-if [ "${render_rc}" -ne 0 ]; then
-  echo "WARNING: pr-body.sh failed (exit ${render_rc}): $(cat "${render_err}")" >&2
-  rm -f "${render_err}"
-  emit "Could not render smokes; PR body not updated."
-  exit 0
-fi
-rm -f "${render_err}"
-if [ -z "${section}" ]; then
-  emit "No workflow smokes in this cycle; PR body unchanged."
+# render SECTION — run pr-body.sh for PR_BODY_SECTION=SECTION; sets RENDERED and RENDER_RC,
+# and warns on stderr when it fails.
+render() {
+  local err
+  err=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-err.XXXXXX")
+  if RENDERED=$(PR_BODY_SECTION="$1" "$(lib_path pr-body.sh)" 2>"${err}"); then
+    RENDER_RC=0
+  else
+    RENDER_RC=$?
+  fi
+  if [ "${RENDER_RC}" -ne 0 ]; then
+    echo "WARNING: pr-body.sh failed for the $1 section (exit ${RENDER_RC}): $(cat "${err}")" >&2
+    RENDERED=""
+  fi
+  rm -f "${err}"
+}
+
+# The commit just pushed: the verification section flags it when verify tested an earlier one.
+PR_BODY_HEAD="${PR_BODY_HEAD:-$(git rev-parse HEAD 2>/dev/null)}"
+export PR_BODY_HEAD
+
+render smokes
+section="${RENDERED}"
+smokes_rc="${RENDER_RC}"
+
+# Only a section that carries the record replaces the old one (#4022). An older conductor
+# prints the whole body for an unknown PR_BODY_SECTION, which has no such heading.
+render verification
+verification=""
+case "${RENDERED}" in
+  "## Verification"*"<!-- conductor:verified-sha "*) verification="${RENDERED}" ;;
+esac
+
+if [ -z "${section}" ] && [ -z "${verification}" ]; then
+  if [ "${smokes_rc}" -ne 0 ]; then
+    emit "Could not render smokes; PR body not updated."
+  else
+    emit "No workflow smokes in this cycle; PR body unchanged."
+  fi
   exit 0
 fi
 
@@ -62,32 +96,52 @@ fi
 body_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-body.XXXXXX")
 section_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-section.XXXXXX")
 trap 'rm -f "${body_file}" "${section_file}"' EXIT
-printf '%s\n' "${body}" > "${body_file}"
-printf '%s\n' "${section}" > "${section_file}"
-if ! pipeline_conductor pipeline pr-body --section smokes --replace-in "${body_file}" \
-     --section-file "${section_file}"; then
-  if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
-    why="could not create a temp file"
-  elif pipeline_conductor_unavailable; then
-    why="\`${PC_CMD_TEXT}\` has no \`pipeline pr-body\` (conductor older than 0.29.0); run ./install-cli.sh"
-  else
-    why="\`${PC_CMD_TEXT} pipeline pr-body --replace-in\` failed (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3)"
+
+# splice SECTION TEXT WHAT — put TEXT in $new_body through `pipeline pr-body --replace-in`;
+# warns and leaves $new_body alone when that fails.
+new_body="${body}"
+splice() {
+  local why
+  printf '%s\n' "${new_body}" > "${body_file}"
+  printf '%s\n' "$2" > "${section_file}"
+  if ! pipeline_conductor pipeline pr-body --section "$1" --replace-in "${body_file}" \
+       --section-file "${section_file}"; then
+    if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
+      why="could not create a temp file"
+    elif pipeline_conductor_unavailable; then
+      why="\`${PC_CMD_TEXT}\` has no \`pipeline pr-body\` (conductor older than 0.29.0); run ./install-cli.sh"
+    else
+      why="\`${PC_CMD_TEXT} pipeline pr-body --section $1 --replace-in\` failed (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3)"
+    fi
+    echo "WARNING: could not put $3 in the body of PR #${pr}: ${why}" >&2
+    return 1
   fi
-  echo "WARNING: could not put the smokes in the body of PR #${pr}: ${why}" >&2
+  if [ -z "${PC_OUT}" ]; then
+    echo "WARNING: could not put $3 in the body of PR #${pr}: \`${PC_CMD_TEXT} pipeline pr-body --replace-in\` printed an empty body${PC_ERR:+: $(printf '%s' "${PC_ERR}" | tail -n 3)}" >&2
+    return 1
+  fi
+  [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
+  new_body="${PC_OUT}"
+}
+
+updated=""
+if [ -n "${verification}" ] && splice verification "${verification}" "the verification record"; then
+  updated="## Verification"
+fi
+if [ -n "${section}" ] && splice smokes "${section}" "the smokes"; then
+  updated="${updated:+${updated} and }## Smokes"
+fi
+if [ -z "${updated}" ]; then
   emit "Could not update PR #${pr}; PR body not updated."
   exit 0
 fi
-if [ -z "${PC_OUT}" ]; then
-  echo "WARNING: could not put the smokes in the body of PR #${pr}: \`${PC_CMD_TEXT} pipeline pr-body --replace-in\` printed an empty body${PC_ERR:+: $(printf '%s' "${PC_ERR}" | tail -n 3)}" >&2
-  emit "Could not update PR #${pr}; PR body not updated."
-  exit 0
-fi
-[ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
-new_body="${PC_OUT}"
 
 printf '%s\n' "${new_body}" > "${body_file}"
 if gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
-  emit "Updated the ## Smokes section of PR #${pr}."
+  case "${updated}" in
+    *" and "*) emit "Updated the ${updated} sections of PR #${pr}." ;;
+    *) emit "Updated the ${updated} section of PR #${pr}." ;;
+  esac
 else
   echo "WARNING: could not update the body of PR #${pr}" >&2
   emit "Could not update PR #${pr}; PR body not updated."

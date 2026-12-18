@@ -29,6 +29,12 @@ After the base merge, the pipeline ran these path-triggered test suites (verify.
 
 First run `git rev-parse HEAD`. When it prints {{suites_head}}, this overrides the recipe: do not run these commands again, and do not run a recipe check that runs the same command or the same test suite. Record each one in `checks` with `result` `pass`, its command (the second code span on its line above) as `command`, and the excerpt `passed on <the first 7 characters of {{suites_head}}> after the base merge (merged-suites)`, and count it as the recipe's check for that suite. When HEAD is any other commit, ignore this section and run every check the recipe requires.
 {{/if}}
+{{#if verified_sha_script}}
+
+## The verified-SHA helper
+
+When the recipe tells you to run `verified-sha.sh` (to skip a check verify already passed on this head), run it as `bash {{verified_sha_script}}`, wherever the recipe says the script is. This PR is #{{pr_number}}: pass `--pr {{pr_number}} --head "$(git rev-parse HEAD)"` and the check's `--check` name. Only when it exits 0, record the check in `checks` with `result` `pass`, the command you ran, and the excerpt `passed on <sha> in verify`, and don't run the check itself. On any other exit, run the check.
+{{/if}}
 
 Steps:
 1. Read `.conductor/verify-recipe.md`. If it does not exist, stop and return `verified: false`, empty `criteria` and `checks`, and the summary "no .conductor/verify-recipe.md". Do nothing else.

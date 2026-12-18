@@ -429,6 +429,50 @@ commit_file "$repo" README.md "hi" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_jq '.failures == [] and .failure_count == 0'
 
+# --- The tested commit (#4022) ----------------------------------------------------------
+
+case_begin "tested_sha: a clean tree records HEAD on a pass"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_no_markers
+assert_eq "$(git rev-parse HEAD)" "$(flow_output | jq -r .tested_sha)" "tested_sha"
+
+case_begin "tested_sha: a failing run records HEAD too"
+new_repo "$FAILING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_eq "$(git rev-parse HEAD)" "$(flow_output | jq -r .tested_sha)" "tested_sha"
+
+case_begin "tested_sha: a run the plan skips records HEAD"
+new_repo "$PASSING"
+commit_file "$repo" README.md "hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_eq "$(git rev-parse HEAD)" "$(flow_output | jq -r .tested_sha)" "tested_sha"
+
+case_begin "tested_sha: uncommitted changes to tracked files record none"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+printf '%s\n' "echo changed" > "$repo/.conductor/scripts/foo.sh"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_jq 'has("tested_sha") and .tested_sha == ""'
+
+case_begin "tested_sha: an untracked file doesn't count as a dirty tree"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+printf '%s\n' "scratch" > "$repo/untracked.txt"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_eq "$(git rev-parse HEAD)" "$(flow_output | jq -r .tested_sha)" "tested_sha"
+
+case_begin "tested_sha: a HEAD that moves during the run records none"
+new_repo 'git commit -q --allow-empty -m moved; echo "passed: 1, failed: 0"; exit 0'
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+before=$(git rev-parse HEAD)
+run_script verify.sh FEATURE_BASE_BRANCH=main
+[ "$(git rev-parse HEAD)" != "$before" ] || fail "the fake suite did not move HEAD"
+assert_jq 'has("tested_sha") and .tested_sha == ""'
+
 case_begin "signature: a failing script test case is one entry"
 new_repo "$FAILING"
 commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change

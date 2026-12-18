@@ -1,9 +1,9 @@
 //! The PR description ticket-to-pr, iterate-pr and quick-fix-pr write (#3148, #3333), behind
 //! `conductor pipeline pr-body` (#3708).
 //!
-//! `.conductor/scripts/pr-body.sh` calls [`pr_body`] with the engine's `prior_contexts`, and
-//! `update-pr-smokes.sh` calls [`replace_smokes_section`] after a push. Both reproduce the jq
-//! and awk they replaced byte for byte. The body is:
+//! `.conductor/scripts/pr-body.sh` calls [`pr_body_at`] with the engine's `prior_contexts`, and
+//! `update-pr-smokes.sh` calls [`replace_smokes_section`] and [`replace_verification_section`]
+//! after a push (#4022). Both reproduce the jq and awk they replaced byte for byte. The body is:
 //!
 //! - `## Summary`: the plan's summary (implement's when there is no plan), minus sentences
 //!   naming a local path ([`super::text_scrub`], #3422).
@@ -17,13 +17,19 @@
 //!   **with structured output** counts, so the summary entry `call workflow verify` appends
 //!   doesn't hide the checks. The passing checks are listed, then the skipped `test_when: `
 //!   checks with their reason (#3785: a `[[test_when]]` suite the PR didn't change); other
-//!   skipped checks are not listed.
+//!   skipped checks are not listed. When verify recorded the commit it tested (`tested_sha`,
+//!   #4022), the intro names it, a line says so when the head the section is written for
+//!   differs ("Commits followed it"), and two HTML comments carry the record for scripts:
+//!   `<!-- conductor:verified-sha <sha> -->` and `<!-- conductor:verified-passed [names] -->`
+//!   (the JSON names of the passing checks, with `>` and `--` escaped so the comment can't end
+//!   early). Without `tested_sha` the section is what it was before #4022.
 //! - `## Smokes`: verify's dry-run smokes (#3453), FAIL never dropped, with a closing line when
 //!   they ran against a copy of the database (#3469).
 //! - `## Risks and open questions`.
 //!
-//! [`Section::Smokes`] prints only the `## Smokes` section and [`Section::Decisions`] the
-//! Decisions text without its heading (#3484). Nothing is printed when there is neither a plan
+//! [`Section::Smokes`] prints only the `## Smokes` section, [`Section::Verification`] only the
+//! `## Verification` section (#4022) and [`Section::Decisions`] the Decisions text without its
+//! heading (#3484). Nothing is printed when there is neither a plan
 //! nor an implement summary, so the caller falls back to the commit bodies.
 //!
 //! jq's regexes are Unicode-aware (Oniguruma) and `regex_lite` is ASCII-only, so sentences are
@@ -39,6 +45,14 @@ use std::sync::LazyLock;
 const SMOKES_HEADING: &str = "## Smokes";
 /// The `## Risks and open questions` heading, where a new Smokes section is inserted before.
 const RISKS_HEADING: &str = "## Risks and open questions";
+/// The `## Verification` heading: `full()`, `Section::Verification` and
+/// `replace_verification_section` match on it.
+pub const VERIFICATION_HEADING: &str = "## Verification";
+/// The HTML comment that records the commit verify tested (#4022): `<!-- conductor:verified-sha
+/// <sha> -->`. `verified-sha.sh` reads it from inside `## Verification`.
+const VERIFIED_SHA_MARK: &str = "conductor:verified-sha";
+/// The HTML comment that lists, as a JSON array, the checks that passed on the recorded commit.
+const VERIFIED_PASSED_MARK: &str = "conductor:verified-passed";
 /// The `## Removed or changed tests` heading review-pr's detect-removed-tests step keeps in the
 /// PR body (#3986), through [`replace_section`].
 pub const REMOVED_TESTS_HEADING: &str = "## Removed or changed tests";
@@ -62,17 +76,21 @@ pub enum Section {
     Smokes,
     /// Only the Decisions text, without its heading.
     Decisions,
+    /// Only the `## Verification` section (#4022), for the refresh after a push.
+    Verification,
     /// The `## Removed or changed tests` section (#3986). Only with `--replace-in`: the text
     /// comes from `--section-file`, and nothing is built from the prior contexts.
     RemovedTests,
 }
 
 impl Section {
-    /// `PR_BODY_SECTION`'s reading: `smokes`, `decisions`, anything else the whole body.
+    /// `PR_BODY_SECTION`'s reading: `smokes`, `decisions`, `verification`, anything else the
+    /// whole body.
     pub fn from_env_value(v: &str) -> Self {
         match v {
             "smokes" => Section::Smokes,
             "decisions" => Section::Decisions,
+            "verification" => Section::Verification,
             _ => Section::Full,
         }
     }
@@ -122,11 +140,24 @@ pub fn is_unusable(prior_contexts: &str) -> bool {
 
 /// The text to print for `section`, `None` when there is nothing to print. `gate_feedback`
 /// is `None` when the plan gate never ran (`PLAN_GATE_FEEDBACK` unset or the literal
-/// `{{human_review.feedback}}`), else the feedback ("" for the defaults kept).
+/// `{{human_review.feedback}}`), else the feedback ("" for the defaults kept). Same as
+/// [`pr_body_at`] with no head.
 pub fn pr_body(
     prior_contexts: &str,
     gate_feedback: Option<&str>,
     section: Section,
+) -> Result<Option<String>, PrBodyError> {
+    pr_body_at(prior_contexts, gate_feedback, section, None)
+}
+
+/// [`pr_body`] for the commit `head` (the one being pushed or shown, #4022). When the passing
+/// verify recorded a `tested_sha` and `head` is set, non-empty and different, `## Verification`
+/// says commits followed the verified one. `None` or `""` means no head is known.
+pub fn pr_body_at(
+    prior_contexts: &str,
+    gate_feedback: Option<&str>,
+    section: Section,
+    head: Option<&str>,
 ) -> Result<Option<String>, PrBodyError> {
     if is_unusable(prior_contexts) {
         return Err(PrBodyError::Unusable);
@@ -138,6 +169,7 @@ pub fn pr_body(
         entries,
         gate: gate_feedback.is_some(),
         feedback: gate_feedback.unwrap_or(""),
+        head: head.map(str::trim).filter(|h| !h.is_empty()),
     };
     let text = match section {
         Section::Smokes => {
@@ -147,6 +179,10 @@ pub fn pr_body(
         Section::Decisions => {
             let d = ctx.decisions(&ctx.plan())?;
             (!d.is_empty()).then_some(d)
+        }
+        Section::Verification => {
+            let vf = ctx.verification()?;
+            (!vf.is_empty()).then(|| format!("{VERIFICATION_HEADING}\n\n{vf}"))
         }
         Section::Full => ctx.full()?,
         Section::RemovedTests => None,
@@ -367,6 +403,21 @@ struct Ctx<'a> {
     entries: Vec<&'a serde_json::Map<String, Value>>,
     gate: bool,
     feedback: &'a str,
+    /// The commit the body is written for, when known (#4022).
+    head: Option<&'a str>,
+}
+
+/// A full commit SHA: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+fn is_full_sha(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The JSON array of `names` for the passed-checks comment, with `>` and `--` escaped so the
+/// HTML comment can't end early (`cargo clippy --workspace` has `--`). JSON readers see the
+/// same strings.
+fn passed_names_json(names: &[&str]) -> String {
+    let json = serde_json::to_string(names).unwrap_or_else(|_| "[]".to_string());
+    json.replace('>', "\\u003e").replace("--", "-\\u002d")
 }
 
 fn is_step(e: &serde_json::Map<String, Value>, name: &str) -> bool {
@@ -438,22 +489,54 @@ impl<'a> Ctx<'a> {
             for check in skipped {
                 skip_lines.push(check_line(check)?);
             }
-            if !ok.is_empty() {
+            // The commit verify tested, when it recorded one (#4022).
+            let sha = index(&o, "tested_sha")?
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_full_sha(s));
+            let passed: Vec<&str> = ok
+                .iter()
+                .filter_map(|check| check.get("name").and_then(Value::as_str))
+                .collect();
+            let text = if !ok.is_empty() {
                 let mut lines = Vec::new();
-                for check in ok {
+                for check in &ok {
                     lines.push(check_line(check)?);
                 }
                 lines.extend(skip_lines);
-                return Ok(format!(
-                    "The verify step passed before this PR was opened:\n\n{}",
-                    lines.join("\n")
+                let intro = match sha {
+                    Some(sha) => format!("The verify step passed at `{sha}`:"),
+                    None => "The verify step passed before this PR was opened:".to_string(),
+                };
+                format!("{intro}\n\n{}", lines.join("\n"))
+            } else if !skip_lines.is_empty() {
+                // Nothing else ran (the plan skipped): verify's own line, then the skips.
+                format!("{c}\n\n{}", skip_lines.join("\n"))
+            } else {
+                c
+            };
+            let Some(sha) = sha else {
+                return Ok(text);
+            };
+            let mut out = text;
+            if ok.is_empty() {
+                out = if out.is_empty() {
+                    format!("Verified at `{sha}`.")
+                } else {
+                    format!("{out}\n\nVerified at `{sha}`.")
+                };
+            }
+            if let Some(head) = self.head.filter(|h| *h != sha) {
+                out.push_str(&format!(
+                    "\n\nCommits followed it: `{head}`, the head this section was written for, \
+                     was not verified."
                 ));
             }
-            if !skip_lines.is_empty() {
-                // Nothing else ran (the plan skipped): verify's own line, then the skips.
-                return Ok(format!("{c}\n\n{}", skip_lines.join("\n")));
-            }
-            return Ok(c);
+            out.push_str(&format!(
+                "\n\n<!-- {VERIFIED_SHA_MARK} {sha} -->\n<!-- {VERIFIED_PASSED_MARK} {} -->",
+                passed_names_json(&passed)
+            ));
+            return Ok(out);
         }
         if o.is_null() && c.starts_with("PASS") {
             return Ok(c);
@@ -623,7 +706,7 @@ impl<'a> Ctx<'a> {
             out.push_str(&format!("\n\n## Decisions\n\n{dc}"));
         }
         if !vf.is_empty() {
-            out.push_str(&format!("\n\n## Verification\n\n{vf}"));
+            out.push_str(&format!("\n\n{VERIFICATION_HEADING}\n\n{vf}"));
         }
         if !sm.is_empty() {
             out.push_str(&format!("\n\n{SMOKES_HEADING}\n\n{sm}"));
@@ -656,6 +739,31 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
 /// existing one (#3986: the `## Removed or changed tests` section goes when the list is
 /// empty). The result ends in one newline.
 pub fn replace_section(body: &str, heading: &str, section: &str) -> String {
+    replace_section_before(body, heading, section, &[RISKS_HEADING])
+}
+
+/// Put `section` (a rendered `## Verification` section) in the PR body `body` after a push
+/// (#4022): an existing `## Verification` section is dropped as [`replace_section`] drops one,
+/// then the section goes before `## Smokes`, else before `## Removed or changed tests`, else
+/// before `## Risks and open questions`, else before a trailing `Closes|Fixes|Resolves #N`
+/// line, else at the end, which keeps the full body's order. An empty `section` leaves the body
+/// as it was: the old record is never removed without a new one. The result ends in one
+/// newline.
+pub fn replace_verification_section(body: &str, section: &str) -> String {
+    if section.trim().is_empty() {
+        return format!("{}\n", body.trim_end_matches('\n'));
+    }
+    replace_section_before(
+        body,
+        VERIFICATION_HEADING,
+        section,
+        &[SMOKES_HEADING, REMOVED_TESTS_HEADING, RISKS_HEADING],
+    )
+}
+
+/// [`replace_section`] with the headings a new section goes before, the first one found in
+/// `anchors` order winning, else a trailing Closes line, else the end.
+fn replace_section_before(body: &str, heading: &str, section: &str, anchors: &[&str]) -> String {
     let section = section.trim_end_matches('\n');
     let body = body.trim_end_matches('\n');
 
@@ -696,7 +804,9 @@ pub fn replace_section(body: &str, heading: &str, section: &str) -> String {
 
     // Insert. A here-string adds the newline, so "" is one empty line.
     let lines: Vec<&str> = rest.split('\n').collect();
-    let mut at = lines.iter().position(|l| l.starts_with(RISKS_HEADING));
+    let mut at = anchors
+        .iter()
+        .find_map(|a| lines.iter().position(|l| l.starts_with(a)));
     if at.is_none() {
         if let Some(last) = lines
             .iter()

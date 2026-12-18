@@ -24,6 +24,9 @@ version = "0.34.0"
 # release, add `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>`, the phrase on one line,
 # and leave min_conductor as it is: scripts/release/bump.sh X.Y.Z sets min_conductor to X.Y.Z
 # and rewords the phrase to `Set to "X.Y.Z" since the X.Y.Z release` in the release commit.
+# Raise it to "0.34.1" with the 0.34.1 release: update-pr-smokes.sh calls `pr-body --section
+# verification` and pr-body.sh passes `PR_BODY_HEAD` (#4022; an older conductor leaves
+# ## Verification as the PR opened it and records no SHA).
 min_conductor = "0.34.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
