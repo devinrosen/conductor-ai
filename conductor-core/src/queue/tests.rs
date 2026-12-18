@@ -596,11 +596,24 @@ fn move_places_an_item_before_or_after_another_and_renumbers() {
     };
     let id = |f: &Fixture, n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
 
-    move_item(&f.conn, &id(&f, "3"), Placement::Before, &id(&f, "1")).unwrap();
+    let move_to = |f: &Fixture, n: &str, side: Placement, anchor: &str| {
+        move_items_to(&f.conn, &[id(f, n)], &anchored(side, id(f, anchor)))
+    };
+
+    move_to(&f, "3", Placement::Before, "1").unwrap();
     assert_eq!(order(&f), ["3:0", "1:1", "2:2"]);
-    move_item(&f.conn, &id(&f, "3"), Placement::After, &id(&f, "2")).unwrap();
+    move_to(&f, "3", Placement::After, "2").unwrap();
     assert_eq!(order(&f), ["1:0", "2:1", "3:2"]);
-    assert!(move_item(&f.conn, &id(&f, "1"), Placement::After, &id(&f, "1")).is_err());
+    assert!(move_to(&f, "1", Placement::After, "1").is_err());
+}
+
+/// The place `side` of the item `item_id`.
+fn anchored(side: Placement, item_id: String) -> QueuePlace {
+    QueuePlace::Anchor(QueueAnchor {
+        placement: side,
+        label: item_id.clone(),
+        item_id,
+    })
 }
 
 /// `alpha#<n>` for every item, in queue order, with positions renumbered `0..n`.
@@ -624,10 +637,10 @@ fn a_placed_add_puts_the_new_tickets_after_the_anchor_in_order() {
     let f = Fixture::new();
     queue_alpha(&f, 3);
     let new = [f.ticket("alpha", "8"), f.ticket("alpha", "9")];
-    let at = resolve_anchor(&f.conn, None, Some("alpha#1"))
+    let at = resolve_place(&f.conn, None, Some("alpha#1"), false, false)
         .unwrap()
         .unwrap();
-    let report = add_items_placed(
+    let report = add_items_at(
         &f.conn,
         &f.repo("alpha"),
         &new,
@@ -644,8 +657,8 @@ fn a_placed_add_puts_the_new_tickets_after_the_anchor_in_order() {
     assert_eq!(
         report.placed,
         Some(AddPlacement {
-            placement: Placement::After,
-            anchor: "alpha#1".into()
+            placement: "after",
+            anchor: Some("alpha#1".into())
         })
     );
     let positions: Vec<i64> = report.added.iter().map(|i| i.position).collect();
@@ -662,8 +675,10 @@ fn a_placed_add_puts_the_new_tickets_before_the_anchor_in_order() {
     let f = Fixture::new();
     queue_alpha(&f, 3);
     let new = [f.ticket("alpha", "8"), f.ticket("alpha", "9")];
-    let at = resolve_anchor(&f.conn, Some("3"), None).unwrap().unwrap();
-    add_items_placed(
+    let at = resolve_place(&f.conn, Some("3"), None, false, false)
+        .unwrap()
+        .unwrap();
+    add_items_at(
         &f.conn,
         &f.repo("alpha"),
         &new,
@@ -684,8 +699,10 @@ fn a_placed_add_that_adds_nothing_reports_no_placement() {
     let f = Fixture::new();
     queue_alpha(&f, 2);
     let again = [f.ticket("alpha", "2")];
-    let at = resolve_anchor(&f.conn, Some("1"), None).unwrap().unwrap();
-    let report = add_items_placed(
+    let at = resolve_place(&f.conn, Some("1"), None, false, false)
+        .unwrap()
+        .unwrap();
+    let report = add_items_at(
         &f.conn,
         &f.repo("alpha"),
         &again,
@@ -704,16 +721,22 @@ fn a_placed_add_that_adds_nothing_reports_no_placement() {
 fn resolve_anchor_refuses_both_and_an_unknown_anchor() {
     let f = Fixture::new();
     queue_alpha(&f, 2);
-    let err = resolve_anchor(&f.conn, Some("1"), Some("2"))
+    let err = resolve_place(&f.conn, Some("1"), Some("2"), false, false)
         .unwrap_err()
         .to_string();
     assert!(err.contains("not both"), "{err}");
-    let err = resolve_anchor(&f.conn, None, Some("alpha#99"))
+    let err = resolve_place(&f.conn, None, Some("alpha#99"), false, false)
         .unwrap_err()
         .to_string();
     assert!(err.contains("no queue item matches"), "{err}");
-    assert_eq!(resolve_anchor(&f.conn, Some(" "), None).unwrap(), None);
-    assert_eq!(resolve_anchor(&f.conn, None, None).unwrap(), None);
+    assert_eq!(
+        resolve_place(&f.conn, Some(" "), None, false, false).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_place(&f.conn, None, None, false, false).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -735,12 +758,12 @@ fn a_placed_add_whose_anchor_is_gone_adds_nothing() {
     queue_alpha(&f, 2);
     let before = queue_order(&f);
     let new = [f.ticket("alpha", "8")];
-    let gone = QueueAnchor {
+    let gone = QueuePlace::Anchor(QueueAnchor {
         placement: Placement::After,
         item_id: crate::new_id(),
         label: "alpha#404".into(),
-    };
-    let err = add_items_placed(
+    });
+    let err = add_items_at(
         &f.conn,
         &f.repo("alpha"),
         &new,
@@ -760,17 +783,21 @@ fn move_items_moves_a_block_before_or_after_an_anchor() {
     queue_alpha(&f, 5);
     let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
 
-    move_items(&f.conn, &[id("5"), id("4")], Placement::Before, &id("2")).unwrap();
+    move_items_to(
+        &f.conn,
+        &[id("5"), id("4")],
+        &anchored(Placement::Before, id("2")),
+    )
+    .unwrap();
     assert_eq!(
         queue_order(&f),
         ["alpha#1", "alpha#5", "alpha#4", "alpha#2", "alpha#3"]
     );
     // A repeated id counts once.
-    move_items(
+    move_items_to(
         &f.conn,
         &[id("1"), id("2"), id("1")],
-        Placement::After,
-        &id("3"),
+        &anchored(Placement::After, id("3")),
     )
     .unwrap();
     assert_eq!(
@@ -786,24 +813,179 @@ fn move_items_refuses_an_anchor_in_the_block_or_an_unknown_id() {
     let before = queue_order(&f);
     let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
 
-    let err = move_items(&f.conn, &[id("1"), id("2")], Placement::After, &id("2"))
-        .unwrap_err()
-        .to_string();
+    let err = move_items_to(
+        &f.conn,
+        &[id("1"), id("2")],
+        &anchored(Placement::After, id("2")),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("relative to itself"), "{err}");
-    let err = move_items(
+    let err = move_items_to(
         &f.conn,
         &[id("1"), crate::new_id()],
-        Placement::After,
-        &id("3"),
+        &anchored(Placement::After, id("3")),
     )
     .unwrap_err()
     .to_string();
     assert!(err.contains("not found"), "{err}");
-    let err = move_items(&f.conn, &[id("1")], Placement::After, &crate::new_id())
-        .unwrap_err()
-        .to_string();
+    let err = move_items_to(
+        &f.conn,
+        &[id("1")],
+        &anchored(Placement::After, crate::new_id()),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("not found"), "{err}");
     assert_eq!(queue_order(&f), before);
+}
+
+#[test]
+fn move_items_to_first_goes_ahead_of_the_first_not_started_item() {
+    let f = Fixture::new();
+    queue_alpha(&f, 7);
+    let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+    set_state(&f.conn, &id("1"), QueueState::Running, None).unwrap();
+    set_state(&f.conn, &id("2"), QueueState::Gated, None).unwrap();
+    set_state(&f.conn, &id("3"), QueueState::Approved, None).unwrap();
+    set_state(&f.conn, &id("4"), QueueState::Merging, None).unwrap();
+    set_state(&f.conn, &id("6"), QueueState::Ready, None).unwrap();
+
+    move_items_to(&f.conn, &[id("7"), id("6")], &QueuePlace::First).unwrap();
+    assert_eq!(
+        queue_order(&f),
+        ["alpha#1", "alpha#2", "alpha#3", "alpha#4", "alpha#7", "alpha#6", "alpha#5"]
+    );
+}
+
+#[test]
+fn move_items_to_first_goes_ahead_of_a_ready_item() {
+    let f = Fixture::new();
+    queue_alpha(&f, 3);
+    let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+    set_state(&f.conn, &id("1"), QueueState::Running, None).unwrap();
+    set_state(&f.conn, &id("2"), QueueState::Ready, None).unwrap();
+
+    move_items_to(&f.conn, &[id("3")], &QueuePlace::First).unwrap();
+    assert_eq!(queue_order(&f), ["alpha#1", "alpha#3", "alpha#2"]);
+}
+
+#[test]
+fn move_items_to_first_with_nothing_else_not_started_goes_at_the_end() {
+    let f = Fixture::new();
+    queue_alpha(&f, 3);
+    let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+    set_state(&f.conn, &id("2"), QueueState::Running, None).unwrap();
+    set_state(&f.conn, &id("3"), QueueState::Gated, None).unwrap();
+
+    move_items_to(&f.conn, &[id("1")], &QueuePlace::First).unwrap();
+    assert_eq!(queue_order(&f), ["alpha#2", "alpha#3", "alpha#1"]);
+}
+
+#[test]
+fn move_items_to_last_goes_behind_every_item() {
+    let f = Fixture::new();
+    queue_alpha(&f, 4);
+    let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+    set_state(&f.conn, &id("4"), QueueState::Running, None).unwrap();
+
+    move_items_to(&f.conn, &[id("2"), id("1")], &QueuePlace::Last).unwrap();
+    assert_eq!(
+        queue_order(&f),
+        ["alpha#3", "alpha#4", "alpha#2", "alpha#1"]
+    );
+}
+
+#[test]
+fn a_placed_add_first_or_last_reports_the_placement_without_an_anchor() {
+    let f = Fixture::new();
+    queue_alpha(&f, 3);
+    let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+    set_state(&f.conn, &id("1"), QueueState::Running, None).unwrap();
+
+    let new = [f.ticket("alpha", "8"), f.ticket("alpha", "9")];
+    let report = add_items_at(
+        &f.conn,
+        &f.repo("alpha"),
+        &new,
+        "main",
+        DEFAULT_WORKFLOW,
+        false,
+        Some(&QueuePlace::First),
+    )
+    .unwrap();
+    assert_eq!(
+        queue_order(&f),
+        ["alpha#1", "alpha#8", "alpha#9", "alpha#2", "alpha#3"]
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["placed"], json!({"placement": "first"}));
+
+    let new = [f.ticket("alpha", "10")];
+    let report = add_items_at(
+        &f.conn,
+        &f.repo("alpha"),
+        &new,
+        "main",
+        DEFAULT_WORKFLOW,
+        false,
+        Some(&QueuePlace::Last),
+    )
+    .unwrap();
+    assert_eq!(
+        queue_order(&f),
+        ["alpha#1", "alpha#8", "alpha#9", "alpha#2", "alpha#3", "alpha#10"]
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["placed"], json!({"placement": "last"}));
+}
+
+#[test]
+fn place_spec_takes_exactly_one_placement() {
+    let err = place_spec(Some("1"), Some("2"), false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not both"), "{err}");
+    for (before, after, first, last) in [
+        (None, None, true, true),
+        (Some("1"), None, true, false),
+        (None, Some("1"), false, true),
+    ] {
+        let err = place_spec(before, after, first, last)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only one"), "{err}");
+    }
+    assert_eq!(place_spec(None, None, false, false).unwrap(), None);
+    assert_eq!(
+        place_spec(Some(" "), None, true, false).unwrap(),
+        Some(PlaceSpec::First)
+    );
+    assert_eq!(
+        place_spec(None, Some(""), false, true).unwrap(),
+        Some(PlaceSpec::Last)
+    );
+    assert_eq!(
+        place_spec(None, Some(" x "), false, false).unwrap(),
+        Some(PlaceSpec::Anchor(Placement::After, "x"))
+    );
+}
+
+#[test]
+fn resolve_place_refuses_two_placements_before_an_add_writes_anything() {
+    let f = Fixture::new();
+    queue_alpha(&f, 2);
+    let before = queue_order(&f);
+    f.ticket("alpha", "8");
+    let err = resolve_place(&f.conn, Some("1"), None, true, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("only one"), "{err}");
+    assert_eq!(queue_order(&f), before);
+    assert_eq!(
+        resolve_place(&f.conn, None, None, true, false).unwrap(),
+        Some(QueuePlace::First)
+    );
 }
 
 #[test]

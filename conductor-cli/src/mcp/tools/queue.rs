@@ -160,11 +160,13 @@ fn queue_add(
     // On unless `check: false`, or the repo's `queue_check = false` (#3872).
     let check = (!args.contains_key("check") || get_bool_arg(args, "check"))
         && conductor.config.queue_check_enabled(&repo.slug);
-    // A bad anchor refuses before any milestone or GitHub work.
-    let at = match queue::resolve_anchor(
+    // A bad anchor, or two placements, refuses before any milestone or GitHub work.
+    let at = match queue::resolve_place(
         &conductor.conn,
         get_arg(args, "before"),
         get_arg(args, "after"),
+        get_bool_arg(args, "first"),
+        get_bool_arg(args, "last"),
     ) {
         Ok(at) => at,
         Err(e) => return tool_err(e),
@@ -209,8 +211,8 @@ pub(super) fn tool_queue_remove(
     }
 }
 
-/// Move one or several tickets, as a block, before or after another. Same path as
-/// `conductor queue move`.
+/// Move one or several tickets, as a block, before or after another, first or last. Same path
+/// as `conductor queue move`.
 pub(super) fn tool_queue_move(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
@@ -224,6 +226,8 @@ pub(super) fn tool_queue_move(
         &tickets,
         get_arg(args, "before"),
         get_arg(args, "after"),
+        get_bool_arg(args, "first"),
+        get_bool_arg(args, "last"),
     ) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
@@ -590,6 +594,62 @@ mod tests {
             let r = tool_queue_move(&c, &args(a.clone()));
             assert!(err_text(&r).contains(want), "{a}: {}", err_text(&r));
         }
+        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
+    }
+
+    #[test]
+    fn move_first_and_last_place_the_block_at_either_end() {
+        let (_f, c) = queued_three();
+        let running = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        queue::set_state(&c.conn, &running.id, queue::QueueState::Running, None).unwrap();
+        let moved = tool_queue_move(&c, &args(json!({"ticket": "alpha#3", "first": true})));
+        assert_eq!(
+            text(&moved),
+            "Moved alpha#3 first, ahead of every item not yet started"
+        );
+        assert_eq!(order(&c), ["alpha#1", "alpha#3", "alpha#2"]);
+        let moved = tool_queue_move(
+            &c,
+            &args(json!({"ticket": ["alpha#3", "alpha#1"], "last": true})),
+        );
+        assert_eq!(text(&moved), "Moved alpha#3, alpha#1 last");
+        assert_eq!(order(&c), ["alpha#2", "alpha#3", "alpha#1"]);
+    }
+
+    #[test]
+    fn a_placed_add_first_reports_the_placement() {
+        let (_f, c) = queued_three();
+        let added = queue_add(
+            &c,
+            &args(json!({
+                "repo": "alpha", "tickets": ["5", "4"], "first": true, "check": false
+            })),
+            &NothingMerged,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["placed"], json!({"placement": "first"}));
+        assert_eq!(
+            order(&c),
+            ["alpha#5", "alpha#4", "alpha#1", "alpha#2", "alpha#3"]
+        );
+    }
+
+    #[test]
+    fn two_placements_are_refused_and_change_nothing() {
+        let (_f, c) = queued_three();
+        for a in [
+            json!({"ticket": "alpha#3", "first": true, "last": true}),
+            json!({"ticket": "alpha#3", "first": true, "after": "alpha#1"}),
+        ] {
+            let r = tool_queue_move(&c, &args(a.clone()));
+            assert!(err_text(&r).contains("only one"), "{a}: {}", err_text(&r));
+        }
+        let r = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["4"], "first": true, "last": true})),
+            &NothingMerged,
+        );
+        assert!(err_text(&r).contains("only one"), "{}", err_text(&r));
         assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
     }
 

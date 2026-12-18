@@ -364,14 +364,16 @@ pub fn hold(
 }
 
 /// `queue move`: move `tickets`, as one block in the order given, directly before or after the
-/// queued ticket `before` or `after` names (the checks live in [`queue::resolve_anchor`] and
-/// [`queue::move_items`]). The one path the CLI and `conductor_queue_move` share. Returns the
-/// message to print.
+/// queued ticket `before` or `after` names, `first` (ahead of every item not yet started) or
+/// `last` (the checks live in [`queue::resolve_place`] and [`queue::move_items_to`]). The one
+/// path the CLI and `conductor_queue_move` share. Returns the message to print.
 pub fn move_tickets(
     conn: &Connection,
     tickets: &[String],
     before: Option<&str>,
     after: Option<&str>,
+    first: bool,
+    last: bool,
 ) -> anyhow::Result<String> {
     if tickets.is_empty() {
         anyhow::bail!("name at least one ticket to move");
@@ -380,10 +382,10 @@ pub fn move_tickets(
         .iter()
         .map(|t| queue::resolve_item(conn, t))
         .collect::<CoreResult<Vec<QueueItem>>>()?;
-    let anchor = queue::resolve_anchor(conn, before, after)?
+    let place = queue::resolve_place(conn, before, after, first, last)?
         .ok_or_else(|| anyhow::anyhow!(queue::NO_ANCHOR))?;
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-    queue::move_items(conn, &ids, anchor.placement, &anchor.item_id)?;
+    queue::move_items_to(conn, &ids, &place)?;
     let mut labels: Vec<String> = Vec::new();
     for item in &items {
         let label = item.label();
@@ -391,12 +393,18 @@ pub fn move_tickets(
             labels.push(label);
         }
     }
-    Ok(format!(
-        "Moved {} {} {}",
-        labels.join(", "),
-        anchor.placement.as_str(),
-        anchor.label
-    ))
+    let labels = labels.join(", ");
+    Ok(match &place {
+        queue::QueuePlace::Anchor(anchor) => format!(
+            "Moved {labels} {} {}",
+            anchor.placement.as_str(),
+            anchor.label
+        ),
+        queue::QueuePlace::First => {
+            format!("Moved {labels} first, ahead of every item not yet started")
+        }
+        queue::QueuePlace::Last => format!("Moved {labels} last"),
+    })
 }
 
 /// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT, or
