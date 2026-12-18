@@ -1813,6 +1813,141 @@ async fn contract_queue_retry_from_another_machine_changes_nothing() {
     assert_eq!(whole_row(&conn, &item), before);
 }
 
+/// POST `body` as it is to the move route of `item_id`.
+async fn post_move(base: &str, item_id: &str, body: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/queue/{item_id}/move"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap())
+}
+
+/// Seed the repo and queue tickets 1, 2 and 3; returns their item ids in that order.
+fn seed_three_queued(conn: &Connection) -> Vec<String> {
+    seed_repo_and_worktree(conn);
+    queue_tickets(conn, &["1", "2", "3"])
+}
+
+/// The ticket numbers of the queue, in queue order.
+fn queued_tickets(conn: &Connection) -> Vec<String> {
+    queue::list_items(conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.ticket_source_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn contract_queue_move_reorders_and_returns_the_queue() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let ids: Vec<String> = queue::list_items(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    let (_, listed) = get_json(format!("{}/api/queue", server.base)).await;
+    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+
+    let shown = |v: &Value| -> Vec<Value> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["ticket"].clone())
+            .collect()
+    };
+    let (status, body) = post_move(&server.base, &ids[2], &json!({"after": ids[0]}).to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(keys(&body), keys(&listed));
+    assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
+    assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
+    let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(shown(&again), shown(&body));
+
+    let (status, body) = post_move(&server.base, &ids[1], &json!({"before": ids[0]}).to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shown(&body), [json!("2"), json!("1"), json!("3")]);
+    assert_eq!(queued_tickets(&conn), ["2", "1", "3"]);
+}
+
+#[tokio::test]
+async fn contract_queue_move_unknown_item_is_404() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let anchor = queue::list_items(&conn).unwrap()[0].id.clone();
+    let (status, reply) =
+        post_move(&server.base, "nope", &json!({"after": anchor}).to_string()).await;
+    assert_eq!(status, 404, "{reply}");
+    assert!(reply["error"].is_string(), "{reply}");
+    assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
+}
+
+#[tokio::test]
+async fn contract_queue_move_bad_body_is_400() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let ids: Vec<String> = queue::list_items(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    let bodies = [
+        "".to_string(),
+        "{".to_string(),
+        "{}".to_string(),
+        json!({"before": ids[0], "after": ids[1]}).to_string(),
+        json!({"after": ids[0], "typo": 1}).to_string(),
+        json!({"after": "01NOTAQUEUEITEM0000000000"}).to_string(),
+        json!({"after": ids[2]}).to_string(),
+    ];
+    for body in bodies {
+        let (status, reply) = post_move(&server.base, &ids[2], &body).await;
+        assert_eq!(status, 400, "{body}: {reply}");
+        assert!(reply["error"].is_string(), "{body}: {reply}");
+        assert_eq!(queued_tickets(&conn), ["1", "2", "3"], "{body}");
+    }
+}
+
+/// Like a retry, a move from another machine is refused with a 400.
+#[tokio::test]
+async fn contract_queue_move_from_another_machine_changes_nothing() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let ids = seed_three_queued(&conn);
+    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
+    let app = app_router().with_state(state);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/queue/{}/move", ids[2]))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"before": ids[0]}).to_string()))
+        .unwrap();
+    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(other_machine));
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
+}
+
 // ── The route list ───────────────────────────────────────────────────
 
 /// Every route the server documents: what the iPhone app needs, and `/health`.
@@ -1826,6 +1961,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
     ("post", "/api/queue/{item_id}/retry"),
+    ("post", "/api/queue/{item_id}/move"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
@@ -1982,6 +2118,7 @@ async fn documented_errors_match_the_server() {
     const APPROVE: &str = "/api/workflows/runs/{id}/gate/approve";
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
     const RETRY: &str = "/api/queue/{item_id}/retry";
+    const MOVE: &str = "/api/queue/{item_id}/move";
     const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
 
@@ -2038,6 +2175,8 @@ async fn documented_errors_match_the_server() {
         (REJECT, &[run], JSON, "{", 422, JSON),
         (RETRY, &["nope"], JSON, "", 404, JSON),
         (RETRY, &["nope"], JSON, "{", 422, JSON),
+        (MOVE, &["nope"], JSON, r#"{"after":"nope"}"#, 404, JSON),
+        (MOVE, &["nope"], JSON, "{", 400, JSON),
     ];
 
     /// `path` with its parameters replaced by `ids`, in order.

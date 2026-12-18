@@ -1688,6 +1688,27 @@
           }
         ]
       },
+      "QueueMoveRequest": {
+        "additionalProperties": false,
+        "description": "Where to move the item: give exactly one of `before` and `after`.",
+        "properties": {
+          "after": {
+            "description": "Put the item directly after this queue item (`id` in `/api/queue`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Put the item directly before this queue item (`id` in `/api/queue`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "QueueRetryRequest": {
         "additionalProperties": false,
         "description": "What a retry should do. Send an option of the item's `retry` in `/api/queue`.",
@@ -3945,6 +3966,81 @@
         "tags": [
           "queue"
         ]
+      }
+    },
+    "/api/queue/{item_id}/move": {
+      "post": {
+        "description": "Only requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
+        "operationId": "move_queue_item",
+        "parameters": [
+          {
+            "description": "Queue item ID (`id` in `/api/queue`)",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMoveRequest"
+              }
+            }
+          },
+          "description": "`{\"before\": \"<item_id>\"}` or `{\"after\": \"<item_id>\"}`",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            },
+            "description": "The item moved; the new queue, as `GET /api/queue` returns it"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Nothing moved: a malformed body, an unknown field, both or neither of `before` and `after`, an anchor that isn't queued or is the item itself, or not called from localhost"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No queue item has this ID"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Move a milestone queue item directly before or after another, and renumber the queue.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/queue/{item_id}/retry": {

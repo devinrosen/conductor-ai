@@ -55,6 +55,7 @@ with an empty body.";
         // Milestone queue
         crate::routes::queue::get_queue,
         crate::routes::queue::retry_queue_item,
+        crate::routes::queue::move_queue_item,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
         // Workflows

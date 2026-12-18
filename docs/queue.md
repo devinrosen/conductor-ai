@@ -94,7 +94,25 @@ already fixed is `closed`: finished, with no PR merged.
   finished items and from the database alone, so `waiting_on` and readiness can lag behind GitHub
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
-  [Failures and retry](#failures-and-retry)).
+  [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
+  the order bullet below).
+- **Order** (#4023). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
+  `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
+  order given (a milestone in issue order), directly before or after a queued ticket instead of at
+  the end. It is refused, adding nothing, when that ticket isn't queued or both are given; the
+  move happens in the add's own transaction, so an anchor removed during the add fails it too.
+  The report's `placed` (`placement` `before` or `after`, and `anchor`, `<repo>#<n>`) says where
+  the tickets went; it is `null` when they went at the end or nothing was added.
+  `conductor queue move <ticket>... --before|--after <ticket>` (MCP `conductor_queue_move`, with
+  `ticket`, one or several, and `before` or `after`) moves one or several tickets as a block, in
+  the order given. Both refuse a move relative to one of the moved tickets, a ticket that isn't
+  queued, and both or neither of before and after. `POST /api/queue/{item_id}/move` (localhost
+  only) takes `{"before": "<item_id>"}` or `{"after": "<item_id>"}` with item ids from
+  `GET /api/queue`, and returns the new queue in the `GET /api/queue` shape; an unknown item id is
+  a 404 and a bad body, or an anchor that isn't queued or is the item itself, a 400. The queue
+  watcher sends `queue_changed` for the new order. Order matters only for items not yet started:
+  moving a running, gated or merging item changes nothing until it is retried, and the runner's
+  ready check still runs before any start.
 - `conductor queue remove <ticket>...` removes items, all or none. It is refused while an item's
   run, gate or merge is in flight (cancel the run first). An item whose own run has ended
   (cancelled, failed with no resume coming, completed, stopped) can be removed at once, even with
@@ -125,7 +143,8 @@ already fixed is `closed`: finished, with no PR merged.
   queued ticket merges, and `conductor queue hold <ticket> --clear` ends the hold (see
   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
-  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve`,
+  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
+  `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them.

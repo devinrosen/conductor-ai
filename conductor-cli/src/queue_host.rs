@@ -363,6 +363,42 @@ pub fn hold(
     ))
 }
 
+/// `queue move`: move `tickets`, as one block in the order given, directly before or after the
+/// queued ticket `before` or `after` names (the checks live in [`queue::resolve_anchor`] and
+/// [`queue::move_items`]). The one path the CLI and `conductor_queue_move` share. Returns the
+/// message to print.
+pub fn move_tickets(
+    conn: &Connection,
+    tickets: &[String],
+    before: Option<&str>,
+    after: Option<&str>,
+) -> anyhow::Result<String> {
+    if tickets.is_empty() {
+        anyhow::bail!("name at least one ticket to move");
+    }
+    let items = tickets
+        .iter()
+        .map(|t| queue::resolve_item(conn, t))
+        .collect::<CoreResult<Vec<QueueItem>>>()?;
+    let anchor = queue::resolve_anchor(conn, before, after)?
+        .ok_or_else(|| anyhow::anyhow!("give exactly one of before and after"))?;
+    let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+    queue::move_items(conn, &ids, anchor.placement, &anchor.item_id)?;
+    let mut labels: Vec<String> = Vec::new();
+    for item in &items {
+        let label = item.label();
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    Ok(format!(
+        "Moved {} {} {}",
+        labels.join(", "),
+        anchor.placement.as_str(),
+        anchor.label
+    ))
+}
+
 /// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT, or
 /// start an item its check held as not ready anyway (the checks live in
 /// [`queue::approve_item`]). The one path the CLI and `conductor_queue_approve` share. Returns

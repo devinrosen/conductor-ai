@@ -5078,6 +5078,62 @@ fn queue_wait_exit_codes_and_json() {
         .stderr(predicate::str::contains("repo not found: nope"));
 }
 
+/// `queue add --before/--after` refuses both flags and an anchor that isn't queued, adding
+/// nothing, and `queue move` moves several tickets as a block (#4023).
+#[test]
+fn queue_add_placement_refusals_and_block_move() {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-place-alpha");
+    let config = conductor_core::config::Config::default();
+    let repo = conductor_core::queue::find_repo(&conn, &config, "alpha").unwrap();
+    let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+    let tickets: Vec<_> = ["1", "2", "3", "4"]
+        .iter()
+        .map(|n| {
+            syncer
+                .upsert_tickets("r1", &[th::make_ticket(n, "queued")])
+                .unwrap();
+            syncer.get_by_source_id("r1", n).unwrap()
+        })
+        .collect();
+    conductor_core::queue::add_items(&conn, &repo, &tickets[..3], "main", "ticket-to-pr").unwrap();
+    let order = || -> Vec<String> {
+        conductor_core::queue::list_items(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.label())
+            .collect()
+    };
+
+    conductor_cmd(home.path())
+        .args(["queue", "add", "alpha", "4", "--before", "1", "--after", "2"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    conductor_cmd(home.path())
+        .args(["queue", "add", "alpha", "4", "--after", "alpha#99"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no queue item matches"));
+    assert_eq!(order(), ["alpha#1", "alpha#2", "alpha#3"]);
+
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#3", "alpha#2", "--before", "alpha#1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Moved alpha#3, alpha#2 before alpha#1",
+        ));
+    assert_eq!(order(), ["alpha#3", "alpha#2", "alpha#1"]);
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#1", "--after", "alpha#1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("relative to itself"));
+}
+
 /// Two registered repos, `alpha` and `beta`, that both have issue #305 (#3781). `alpha`
 /// also has #7 and a worktree.
 struct SharedNumber {
