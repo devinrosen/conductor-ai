@@ -1010,7 +1010,7 @@ pub enum SourceCommands {
 pub enum WorktreeCommands {
     /// Create a new worktree
     #[command(
-        after_help = "Examples:\n  conductor worktree create my-repo fix-42-crash --ticket 42\n  conductor worktree create my-repo smart-playlists --from main\n  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42 --auto-agent\n  conductor worktree create my-repo pr-42-fix --from-pr 42"
+        after_help = "Examples:\n  conductor worktree create my-repo fix-42-crash --ticket 42\n  conductor worktree create my-repo smart-playlists --from main\n  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42\n  conductor worktree create my-repo pr-42-fix --from-pr 42"
     )]
     Create {
         /// Repo slug
@@ -1027,9 +1027,6 @@ pub enum WorktreeCommands {
         /// Resolved before any git change; run `conductor tickets sync` first for a new issue
         #[arg(long)]
         ticket: Option<String>,
-        /// Auto-start an agent after creation (requires --ticket)
-        #[arg(long)]
-        auto_agent: bool,
         /// Proceed even if the base branch has uncommitted changes
         #[arg(long)]
         force: bool,
@@ -1265,6 +1262,25 @@ mod tests {
             } => milestone,
             _ => panic!("expected agent create-issue"),
         }
+    }
+
+    #[test]
+    fn test_worktree_create_refuses_auto_agent() {
+        let argv = [
+            "conductor",
+            "worktree",
+            "create",
+            "my-repo",
+            "fix-42-crash",
+            "--ticket",
+            "42",
+        ];
+        assert!(Cli::try_parse_from(argv).is_ok());
+
+        let kind = Cli::try_parse_from(argv.into_iter().chain(["--auto-agent"]))
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(kind, Some(clap::error::ErrorKind::UnknownArgument));
     }
 
     #[test]

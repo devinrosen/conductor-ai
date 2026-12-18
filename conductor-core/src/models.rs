@@ -60,9 +60,8 @@ pub const KNOWN_MODELS: &[KnownModel] = &[
 /// Resolve the effective model using the per-worktree → per-repo → global config
 /// precedence chain. All inputs are optional; returns `None` if nothing is set.
 ///
-/// This is a pure function — callers supply already-loaded values so it works
-/// in both the CLI (loads from DB before calling) and the TUI (reads from
-/// cached in-memory state without blocking the render thread).
+/// This is a pure function — callers supply already-loaded values, so the TUI
+/// can call it with cached in-memory state without blocking the render thread.
 pub fn resolve_model(
     worktree_model: Option<&str>,
     repo_model: Option<&str>,
