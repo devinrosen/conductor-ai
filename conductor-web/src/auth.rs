@@ -221,12 +221,18 @@ mod tests {
     fn loopback_always_starts() {
         assert_eq!(check_bind(ip("127.0.0.1"), false, false), Ok(BindCheck::Ok));
         assert_eq!(check_bind(ip("::1"), false, false), Ok(BindCheck::Ok));
-        assert_eq!(check_bind(ip("127.0.0.1"), true, false), Ok(BindCheck::AuthOn));
+        assert_eq!(
+            check_bind(ip("127.0.0.1"), true, false),
+            Ok(BindCheck::AuthOn)
+        );
     }
 
     #[test]
     fn non_loopback_without_token_warns() {
-        assert_eq!(check_bind(ip("0.0.0.0"), false, false), Ok(BindCheck::WarnNoToken));
+        assert_eq!(
+            check_bind(ip("0.0.0.0"), false, false),
+            Ok(BindCheck::WarnNoToken)
+        );
     }
 
     #[test]
@@ -238,6 +244,9 @@ mod tests {
 
     #[test]
     fn non_loopback_with_token_and_flag_starts() {
-        assert_eq!(check_bind(ip("10.0.0.5"), true, true), Ok(BindCheck::AuthOnPlainHttp));
+        assert_eq!(
+            check_bind(ip("10.0.0.5"), true, true),
+            Ok(BindCheck::AuthOnPlainHttp)
+        );
     }
 }

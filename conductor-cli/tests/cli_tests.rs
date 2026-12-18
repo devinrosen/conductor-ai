@@ -5439,7 +5439,10 @@ fn web_token_creates_once_then_rotates() {
         .output()
         .unwrap();
     assert!(rotated.status.success(), "{rotated:?}");
-    let rotated = String::from_utf8(rotated.stdout).unwrap().trim().to_string();
+    let rotated = String::from_utf8(rotated.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
     assert_eq!(rotated.len(), 64);
     assert_ne!(rotated, first);
     assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), rotated);

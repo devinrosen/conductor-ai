@@ -200,7 +200,10 @@ mod tests {
         let path = dir.path().join("web-token");
         assert_eq!(load_configured(Some("  ".into()), &path).unwrap(), None);
         let (token, _) = get_or_create(&path).unwrap();
-        assert_eq!(load_configured(Some("".into()), &path).unwrap(), Some(token));
+        assert_eq!(
+            load_configured(Some("".into()), &path).unwrap(),
+            Some(token)
+        );
     }
 
     #[cfg(unix)]
