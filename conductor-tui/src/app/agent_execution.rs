@@ -326,25 +326,34 @@ impl App {
         let rp = repo_path.clone();
         std::thread::spawn(move || {
             use conductor_core::workflow::WorkflowTrigger;
-            let manual_defs: Vec<_> = match conductor_core::workflow::list_defs(&wt_path, &rp) {
-                Ok((defs, _warnings)) => defs
-                    .into_iter()
-                    .filter(|d| d.trigger == WorkflowTrigger::Manual)
-                    .filter(|d| d.targets.iter().any(|t| t == "worktree"))
-                    .collect(),
+            let (defs, warnings) = match conductor_core::workflow::list_defs(&wt_path, &rp) {
+                Ok(loaded) => loaded,
                 Err(e) => {
-                    tracing::warn!("failed to list workflow defs: {e}");
-                    Vec::new()
+                    if let Some(ref tx) = bg_tx {
+                        let _ = tx.send(Action::BackgroundError {
+                            message: format!("Failed to list workflows in {wt_path}: {e}"),
+                        });
+                    }
+                    return;
                 }
             };
+            let manual_defs: Vec<_> = defs
+                .into_iter()
+                .filter(|d| d.trigger == WorkflowTrigger::Manual)
+                .filter(|d| d.targets.iter().any(|t| t == "worktree"))
+                .collect();
 
-            // Nothing to offer: skip the picker entirely.
-            if manual_defs.is_empty() {
+            // Nothing to offer and nothing to report: skip the picker entirely.
+            if manual_defs.is_empty() && warnings.is_empty() {
                 return;
             }
 
-            let mut items = crate::app::workflow_management::insert_group_headers(manual_defs);
-            items.push(WorkflowPickerItem::Skip);
+            // Empty `items` opens no picker; the warnings are still shown.
+            let mut items = Vec::new();
+            if !manual_defs.is_empty() {
+                items = crate::app::workflow_management::insert_group_headers(manual_defs);
+                items.push(WorkflowPickerItem::Skip);
+            }
 
             if let Some(ref tx) = bg_tx {
                 let _ = tx.send(Action::PostCreatePickerReady {
@@ -353,6 +362,7 @@ impl App {
                     worktree_path,
                     ticket_id,
                     repo_path,
+                    warnings,
                 });
             }
         });

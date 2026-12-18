@@ -348,18 +348,27 @@ impl App {
                 worktree_path,
                 ticket_id,
                 repo_path,
+                warnings,
             } => {
-                self.state.modal = Modal::WorkflowPicker {
-                    target: crate::state::WorkflowPickerTarget::PostCreate {
-                        worktree_id,
-                        worktree_path,
-                        ticket_id,
-                        repo_path,
-                    },
-                    items,
-                    selected: 0,
-                    scroll_offset: 0,
-                };
+                // A `.wf` file that failed to parse is reported in the status line.
+                if let Some(msg) =
+                    crate::app::helpers::workflow_parse_warning_message(&warnings)
+                {
+                    self.state.status_message = Some(msg);
+                }
+                if !items.is_empty() {
+                    self.state.modal = Modal::WorkflowPicker {
+                        target: crate::state::WorkflowPickerTarget::PostCreate {
+                            worktree_id,
+                            worktree_path,
+                            ticket_id,
+                            repo_path,
+                        },
+                        items,
+                        selected: 0,
+                        scroll_offset: 0,
+                    };
+                }
             }
             // Settings view
             Action::OpenSettings => self.handle_open_settings(),

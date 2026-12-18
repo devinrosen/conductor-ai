@@ -1723,6 +1723,78 @@ fn settings_cycle_auto_start_agent_never_offers_always() {
     }
 }
 
+#[test]
+fn post_create_reports_a_broken_workflow_file_with_and_without_a_picker() {
+    use conductor_core::config::AutoStartAgent;
+    for has_workflow in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_wf(&wt, "broken", "workflow broken {{{ this is not a workflow");
+        if has_workflow {
+            write_wf(&wt, "build", &worktree_wf("build"));
+        }
+        let (mut app, rx) = make_post_create_app(AutoStartAgent::Ask, &repo);
+
+        app.maybe_start_agent_for_worktree(
+            "wt1".into(),
+            wt.to_string_lossy().into_owned(),
+            "t1".into(),
+            "A".into(),
+        );
+        let action = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the parse warning is sent back");
+        app.update(action);
+
+        let status = app.state.status_message.clone().unwrap_or_default();
+        assert!(
+            status.contains("failed to parse") && status.contains("broken"),
+            "has_workflow={has_workflow}: got {status:?}"
+        );
+        assert_eq!(
+            matches!(app.state.modal, Modal::WorkflowPicker { .. }),
+            has_workflow,
+            "got {:?}",
+            app.state.modal
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn post_create_shows_an_error_when_workflows_cannot_be_listed() {
+    use conductor_core::config::AutoStartAgent;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_wf(&wt, "build", &worktree_wf("build"));
+    let wf_dir = wt.join(".conductor").join("workflows");
+    std::fs::set_permissions(&wf_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (mut app, rx) = make_post_create_app(AutoStartAgent::Ask, &repo);
+
+    app.maybe_start_agent_for_worktree(
+        "wt1".into(),
+        wt.to_string_lossy().into_owned(),
+        "t1".into(),
+        "A".into(),
+    );
+    let action = rx.recv_timeout(std::time::Duration::from_secs(10));
+    // Restore before asserting so the temp dir can be removed.
+    std::fs::set_permissions(&wf_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.update(action.expect("the listing error is sent back"));
+
+    match &app.state.modal {
+        Modal::Error { message } => {
+            assert!(message.contains("Failed to list workflows"), "{message}")
+        }
+        other => panic!("expected an error modal, got {other:?}"),
+    }
+}
+
 /// Dispatch PickWorkflow, check it loads off the main thread, and return the loaded action.
 fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Action {
     open_picker_and_receive(app, rx, Action::PickWorkflow)

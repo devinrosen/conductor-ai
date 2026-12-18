@@ -401,6 +401,7 @@ pub enum Action {
         worktree_path: String,
         ticket_id: String,
         repo_path: String,
+        warnings: Vec<WorkflowWarning>,
     },
 
     // Workflow actions
