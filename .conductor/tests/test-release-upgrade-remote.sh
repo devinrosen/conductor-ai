@@ -52,6 +52,11 @@ case "$1 ${2:-}" in
   "queue stop") [ "${STUB_RUNNER_STUCK:-0}" = 1 ] || rm -f "$s/runner" ;;
   "queue run") touch "$s/runner" ;;
   "queue status")
+    # STUB_STATUS_BROKEN_AFTER: unreadable once that call has been made.
+    if [ -n "${STUB_STATUS_BROKEN_AFTER:-}" ] && grep -F "$STUB_STATUS_BROKEN_AFTER" "$s/calls" >/dev/null; then
+      echo "error: database schema is newer" >&2
+      exit 1
+    fi
     if [ -f "$s/runner" ]; then r=true; else r=false; fi
     echo "{\"items\":[],\"runner\":{\"running\":$r}}" ;;
   "pipeline fetch") ;;
@@ -64,6 +69,7 @@ EOF
   cat > "$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 [ -f "$STUB_STATE/web-running" ] || exit 7
+[ "${STUB_HEALTH_NO_BUILD:-0}" != 1 ] || { echo '{"status":"ok"}'; exit 0; }
 printf '{"status":"ok","version":"%s","built_at":"t"}\n' "$(cat "$STUB_STATE/web-running")"
 EOF
   cat > "$bin/launchctl" <<'EOF'
@@ -283,6 +289,37 @@ write_conf studio 'web_launchd_label = "com.example.conductor-web"'
 STUB_SMOKE_JSON='not json' STUB_SMOKE_RC=1 run_upgrade studio 0.9.9
 assert_exit 1
 assert_stderr_contains "step smoke failed: can't read conductor pipeline smoke --json"
+
+case_begin "smoke exits non-zero with no failed repo in its report: fails at smoke"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_SMOKE_RC=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stdout_contains "smoke: 2 smoked, 0 failed, 1 skipped"
+assert_stderr_contains "step smoke failed: conductor pipeline smoke exited 1 with no failed repo"
+assert_stdout_not_contains "studio: upgraded"
+
+case_begin "status unreadable while waiting for the stop: names the cause"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_STATUS_BROKEN_AFTER="queue stop" run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "step stop-runner failed: can't read conductor queue status --json: error: database schema is newer"
+assert_not_called "queue run"
+
+case_begin "status unreadable at verify-runner: names the cause"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_STATUS_BROKEN_AFTER="queue run" POLL=5 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "step verify-runner failed: can't read conductor queue status --json: error: database schema is newer"
+assert_not_called "pipeline smoke"
+
+case_begin "health answers without a build: shows the answer"
+new_fixture
+STUB_HEALTH_NO_BUILD=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains 'step verify-health failed: can'"'"'t read the build from http://127.0.0.1:3000/health: unusable output: {"status":"ok"}'
 
 case_begin "--dry-run: prints the remote commands, runs no ssh, changes nothing"
 new_fixture

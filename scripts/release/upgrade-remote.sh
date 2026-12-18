@@ -103,7 +103,7 @@ if [[ -z $v ]]; then
   if [[ $dry -eq 0 ]]; then
     git fetch --quiet --tags origin || echo "warning: git fetch --tags origin failed; using the local tags" >&2
   fi
-  v=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -1)
+  v=$(git tag -l 'v[0-9]*' --sort=-v:refname | sed -n '1p')
   [[ -n $v ]] || die "no v* tag in this checkout; give the version"
 fi
 v=${v#v}
@@ -182,21 +182,61 @@ fail_step() {
   return 1
 }
 
-# runner_running — sets `running` from `conductor queue status --json` (true/false); returns
-# 1 when the status can't be read.
-runner_running() {
-  remote "$1" "conductor queue status --json"
-  [[ $R_RC -eq 0 ]] || return 1
-  running=$(jq -r '.runner.running // false' <<<"$R_OUT" 2>/dev/null) || return 1
-  [[ $running == true || $running == false ]] || return 1
+# record_failure STEP REASON — report a failed check and go on. upgrade_host's `first` and
+# `first_reason` keep the first one.
+record_failure() {
+  fail_step "$1" "$2" || true
+  [[ -n $first ]] || { first=$1; first_reason=$2; }
 }
 
-# health_version — sets `web_sha` from /health on the remote; returns 1 when it doesn't answer.
+# wait_for TIMEOUT_SECS CMD... — run CMD every $poll seconds until it succeeds; returns 1 when
+# it still fails after TIMEOUT_SECS.
+wait_for() {
+  local timeout=$1 since=$SECONDS
+  shift
+  until "$@"; do
+    (( SECONDS - since < timeout )) || return 1
+    sleep "$poll"
+  done
+}
+
+# A probe that can't read its answer sets probe_err to why: the command's own error, or the
+# output it couldn't use.
+probe_err=
+unusable_output() {
+  local o=${R_OUT//$'\n'/ }
+  probe_err="unusable output: ${o:-(empty)}"
+  probe_err=${probe_err:0:200}
+}
+
+# runner_running STEP — sets `running` from `conductor queue status --json` (true/false);
+# returns 1 with probe_err set when the status can't be read.
+runner_running() {
+  probe_err=
+  remote "$1" "conductor queue status --json"
+  [[ $R_RC -eq 0 ]] || { probe_err=$(last_err); return 1; }
+  running=$(jq -r '.runner.running // false' <<<"$R_OUT" 2>/dev/null) || { unusable_output; return 1; }
+  [[ $running == true || $running == false ]] || { unusable_output; return 1; }
+}
+
+# The runner has stopped, or waiting longer is no use because its status can't be read.
+runner_stopped_or_unreadable() {
+  runner_running stop-runner || return 0
+  [[ $running == false ]]
+}
+
+runner_live() {
+  runner_running verify-runner && [[ $running == true ]]
+}
+
+# health_version STEP — sets `web_sha` from /health on the remote; returns 1 with probe_err set
+# when it can't.
 health_version() {
+  probe_err=
   remote "$1" "curl -fsS --max-time 5 http://127.0.0.1:$web_port/health"
-  [[ $R_RC -eq 0 ]] || return 1
-  web_sha=$(jq -r '.version // empty' <<<"$R_OUT" 2>/dev/null) || return 1
-  [[ -n $web_sha ]]
+  [[ $R_RC -eq 0 ]] || { probe_err=$(last_err); return 1; }
+  web_sha=$(jq -r '.version // empty' <<<"$R_OUT" 2>/dev/null) || { unusable_output; return 1; }
+  [[ -n $web_sha ]] || { unusable_output; return 1; }
 }
 
 # --- One host -----------------------------------------------------------------------------
@@ -228,7 +268,7 @@ upgrade_host() {
   : "${runner_command:=conductor queue run}" "${stop_timeout:=120}"
   [[ $web_port =~ ^[0-9]+$ ]] || { fail_step settings "web_port '$web_port' is not a number"; return 1; }
   [[ $stop_timeout =~ ^[0-9]+$ ]] || { fail_step settings "stop_timeout_secs '$stop_timeout' is not a number"; return 1; }
-  local co manual='' tag_sha='<tag commit>' running web_sha start
+  local co manual='' tag_sha='<tag commit>' running web_sha
 
   # 1. checkout
   co=$(rword "$checkout")
@@ -264,22 +304,17 @@ git rev-parse '$tag^{commit}'"
     remote stop-runner "conductor queue stop"
     remote stop-runner "conductor queue status --json   # until .runner.running is false, up to ${stop_timeout}s"
   else
-    runner_running stop-runner || { fail_step stop-runner "can't read conductor queue status --json: $(last_err)"; return 1; }
+    runner_running stop-runner || { fail_step stop-runner "can't read conductor queue status --json: $probe_err"; return 1; }
     if [[ $running == false ]]; then
       echo "    no queue runner is running"
     else
       remote stop-runner "conductor queue stop"
       [[ $R_RC -eq 0 ]] || { fail_step stop-runner "conductor queue stop: $(last_err)"; return 1; }
-      start=$SECONDS
-      while :; do
-        runner_running stop-runner || { fail_step stop-runner "can't read conductor queue status --json: $(last_err)"; return 1; }
-        [[ $running == true ]] || break
-        if (( SECONDS - start >= stop_timeout )); then
-          fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; it was asked to stop and was not signalled"
-          return 1
-        fi
-        sleep "$poll"
-      done
+      if ! wait_for "$stop_timeout" runner_stopped_or_unreadable; then
+        fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; it was asked to stop and was not signalled"
+        return 1
+      fi
+      [[ -z $probe_err ]] || { fail_step stop-runner "can't read conductor queue status --json: $probe_err"; return 1; }
       echo "    the queue runner stopped"
     fi
   fi
@@ -299,12 +334,8 @@ git rev-parse '$tag^{commit}'"
     echo "manual step: $manual"
   fi
   if [[ $restarted -eq 1 && $dry -eq 0 ]]; then
-    # Wait (about 30s) for the new server to answer.
-    start=$SECONDS
-    until health_version restart-web; do
-      (( SECONDS - start < 30 )) || break
-      sleep "$poll"
-    done
+    # Wait (about 30s) for the new server to answer; verify-health reports one that doesn't.
+    wait_for 30 health_version restart-web || true
   fi
 
   # 5. start-runner
@@ -322,8 +353,7 @@ git rev-parse '$tag^{commit}'"
       echo "    verify-version: conductor $got"
     else
       [[ $R_RC -eq 0 ]] || got="conductor --version failed: $(last_err)"
-      echo "error: $name: step verify-version failed: expected conductor $v, found ${got:-nothing}" >&2
-      [[ -n $first ]] || { first=verify-version; first_reason="expected conductor $v, found ${got:-nothing}"; }
+      record_failure verify-version "expected conductor $v, found ${got:-nothing}"
     fi
   fi
 
@@ -333,36 +363,24 @@ git rev-parse '$tag^{commit}'"
     if [[ ${web_sha:0:7} == "${tag_sha:0:7}" && ( $tag_sha == "$web_sha"* || $web_sha == "$tag_sha"* ) ]]; then
       echo "    verify-health: conductor-web on ${web_sha}"
     else
-      echo "error: $name: step verify-health failed: conductor-web reports build $web_sha, expected $tag ($tag_sha)" >&2
-      [[ -n $first ]] || { first=verify-health; first_reason="conductor-web reports build $web_sha, expected $tag ($tag_sha)"; }
+      record_failure verify-health "conductor-web reports build $web_sha, expected $tag ($tag_sha)"
     fi
   else
-    echo "error: $name: step verify-health failed: no answer from http://127.0.0.1:$web_port/health: $(last_err)" >&2
-    [[ -n $first ]] || { first=verify-health; first_reason="no answer from http://127.0.0.1:$web_port/health"; }
+    record_failure verify-health "can't read the build from http://127.0.0.1:$web_port/health: $probe_err"
   fi
 
   if [[ $dry -eq 1 ]]; then
     remote verify-runner "conductor queue status --json   # .runner.running is true"
+  # The detached runner needs a moment to claim and heartbeat.
+  elif wait_for 15 runner_live; then
+    echo "    verify-runner: the queue runner is live"
+  elif [[ -n $probe_err ]]; then
+    record_failure verify-runner "can't read conductor queue status --json: $probe_err"
   else
-    # The detached runner needs a moment to claim and heartbeat.
-    start=$SECONDS
-    running=false
-    while :; do
-      runner_running verify-runner || running=false
-      [[ $running == false ]] || break
-      (( SECONDS - start < 15 )) || break
-      sleep "$poll"
-    done
-    if [[ $running == true ]]; then
-      echo "    verify-runner: the queue runner is live"
-    else
-      echo "error: $name: step verify-runner failed: no live queue runner in conductor queue status --json" >&2
-      [[ -n $first ]] || { first=verify-runner; first_reason="no live queue runner in conductor queue status --json"; }
-    fi
+    record_failure verify-runner "no live queue runner in conductor queue status --json"
   fi
   if [[ -n $first ]]; then
-    failed_step=$first
-    echo "error: $name: step $first failed: $first_reason (the smoke was skipped)" >&2
+    fail_step "$first" "$first_reason (the smoke was skipped)" || true
     [[ -z $manual ]] || echo "manual step: $manual" >&2
     return 1
   fi
@@ -373,32 +391,35 @@ git rev-parse '$tag^{commit}'"
   [[ $R_RC -eq 0 ]] || { fail_step smoke "conductor pipeline fetch $v: $(last_err)"; return 1; }
   remote smoke "conductor pipeline smoke --base-dir \"\${CONDUCTOR_HOME:-\$HOME/.conductor}/pipeline-base/$v\" --json"
   if [[ $dry -eq 0 ]]; then
-    local counts failed_repos
-    # A repo failed when it has an error, a failed validate, or a failed smoke
-    # (RepoSmoke::failed); a repo with skipped_reason was skipped.
-    if ! counts=$(jq -r '
+    local report n_ok n_fail n_skip failed_repos
+    # One pass: the counts on the first line, then a line per failed repo. A repo failed when
+    # it has an error, a failed validate, or a failed smoke (RepoSmoke::failed); a repo with
+    # skipped_reason was skipped.
+    if ! report=$(jq -r '
         def failed: .error != null or (.validate != null and .validate.passed == false)
           or any((.smokes // [])[]; .status == "fail");
-        [ ([.repos[] | select(.skipped_reason == null and (failed | not))] | length),
-          ([.repos[] | select(.skipped_reason == null and failed)] | length),
-          ([.repos[] | select(.skipped_reason != null)] | length) ] | @tsv' <<<"$R_OUT" 2>/dev/null) \
-      || [[ -z $counts ]]; then
+        [.repos[] | select(.skipped_reason == null)] as $ran
+        | [$ran[] | select(failed)] as $bad
+        | "\(($ran | length) - ($bad | length))\t\($bad | length)\t\((.repos | length) - ($ran | length))",
+          ($bad[] | "  \(.repo)" + (if .error != null then ": \(.error)"
+              elif (.validate != null and .validate.passed == false) then ": workflow validate failed"
+              else ": smoke failed (" + ([.smokes[] | select(.status == "fail") | .workflow] | join(", ")) + ")" end))' <<<"$R_OUT" 2>/dev/null) \
+      || [[ -z $report ]]; then
       fail_step smoke "can't read conductor pipeline smoke --json (exit $R_RC): $(last_err)"
       return 1
     fi
-    local n_ok n_fail n_skip
-    IFS=$'\t' read -r n_ok n_fail n_skip <<<"$counts"
+    IFS=$'\t' read -r n_ok n_fail n_skip <<<"$report"
+    failed_repos=$(sed '1d' <<<"$report")
     echo "smoke: $n_ok smoked, $n_fail failed, $n_skip skipped"
     if [[ $n_fail -gt 0 ]]; then
-      failed_repos=$(jq -r '
-        def failed: .error != null or (.validate != null and .validate.passed == false)
-          or any((.smokes // [])[]; .status == "fail");
-        .repos[] | select(.skipped_reason == null and failed)
-        | "  \(.repo)" + (if .error != null then ": \(.error)"
-            elif (.validate != null and .validate.passed == false) then ": workflow validate failed"
-            else ": smoke failed (" + ([.smokes[] | select(.status == "fail") | .workflow] | join(", ")) + ")" end)' <<<"$R_OUT")
       printf '%s\n' "$failed_repos"
       fail_step smoke "$n_fail repo(s) failed against base $v: $(printf '%s\n' "$failed_repos" | sed 's/^  //; s/:.*//' | paste -sd, - | sed 's/,/, /g')"
+      [[ -z $manual ]] || echo "manual step: $manual" >&2
+      return 1
+    fi
+    # conductor decides whether the smoke passed; the report only says which repos failed.
+    if [[ $R_RC -ne 0 ]]; then
+      fail_step smoke "conductor pipeline smoke exited $R_RC with no failed repo in its report: $(last_err)"
       [[ -z $manual ]] || echo "manual step: $manual" >&2
       return 1
     fi
