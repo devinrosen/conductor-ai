@@ -23,6 +23,19 @@ pub(crate) const REVIEWER_WORKFLOWS: &[&str] =
 /// `.conductor/scripts/lib-reviewers.sh`; change both together.
 pub(crate) const NON_REVIEWER_REVIEW_STEPS: &[&str] = &["review-reply-check", "review-aggregator"];
 
+/// The reviewers the base `review-pr` calls itself. A repo can't declare one of them in
+/// `[[review.reviewers]]` (#3899). Not `pipeline::review_state::REVIEWERS`, which also names
+/// conductor-ai's own hook reviewers; a test keeps this equal to the calls in `review-pr.wf`.
+pub(crate) const BASE_REVIEWERS: &[&str] = &[
+    "review-architecture",
+    "review-dry-abstraction",
+    "review-security",
+    "review-performance",
+    "review-error-handling",
+    "review-test-coverage",
+    "review-workflow-semantics",
+];
+
 const REVIEW_FINDINGS_SCHEMA: &str = "review-findings";
 
 fn is_reviewer_name(step: &str) -> bool {
@@ -132,6 +145,27 @@ mod tests {
             "workflow {name} {{\n  meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n{body}\n}}\n"
         );
         runkon_flow::dsl::parse_workflow_str(&src, "test.wf").expect("parse")
+    }
+
+    #[test]
+    fn base_reviewers_are_the_ones_review_pr_calls() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.conductor/workflows/review-pr.wf"
+        );
+        let src = std::fs::read_to_string(path).unwrap();
+        let wf = runkon_flow::dsl::parse_workflow_str(&src, path).unwrap();
+        let mut calls = Vec::new();
+        collect(&wf.body, &mut calls);
+        collect(&wf.always, &mut calls);
+        let called: std::collections::BTreeSet<String> = calls
+            .iter()
+            .map(|(agent, _)| agent.step_key())
+            .filter(|step| is_reviewer_name(step))
+            .collect();
+        let listed: std::collections::BTreeSet<String> =
+            BASE_REVIEWERS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(called, listed);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup};
 use rusqlite::Connection;
 
 use crate::commands::{
-    CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg, RemovedTestsFormat,
+    ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg, RemovedTestsFormat,
     ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
 };
 
@@ -59,6 +59,13 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             smokes_only,
             format,
         ),
+        PipelineCommands::Changed {
+            paths,
+            glob,
+            reviewers,
+            repo,
+            format,
+        } => handle_changed(&paths, &glob, reviewers, repo.as_deref(), format),
         PipelineCommands::ReviewState {
             input,
             warnings_block,
@@ -723,6 +730,54 @@ pub fn handle_verify_config(
     Ok(0)
 }
 
+/// The changed paths in `file`, one per line (`-`: stdin), for a `--paths` option.
+fn read_paths(file: &Path) -> Result<Vec<String>> {
+    let text = if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .context("could not read the paths from stdin")?;
+        s
+    } else {
+        std::fs::read_to_string(file)
+            .with_context(|| format!("could not read {}", file.display()))?
+    };
+    Ok(text.lines().map(str::to_string).collect())
+}
+
+/// Print which of the changed `paths` match `globs`, or each `[[review.reviewers]]` entry of
+/// `repo`'s pipeline.toml with the paths that trigger it (#3899). Needs no database and no
+/// config. Exit 0 whether or not anything matched, or 1 with the error on stderr.
+pub fn handle_changed(
+    paths: &Path,
+    globs: &[String],
+    reviewers: bool,
+    repo: Option<&Path>,
+    format: ChangedFormat,
+) -> Result<i32> {
+    let ChangedFormat::Json = format;
+    let json = if reviewers {
+        let root = repo.unwrap_or(Path::new("."));
+        let declared = match pipeline::read_declared_reviewers(root, root) {
+            Ok(declared) => declared,
+            Err(e) => {
+                eprintln!("{e}");
+                return Ok(1);
+            }
+        };
+        serde_json::to_string(&pipeline::changed_reviewers(&declared, &read_paths(paths)?))?
+    } else {
+        for glob in globs {
+            if let Err(e) = pipeline::check_path_glob(glob) {
+                eprintln!("`--glob` {e}");
+                return Ok(1);
+            }
+        }
+        serde_json::to_string(&pipeline::changed_globs(globs, &read_paths(paths)?))?
+    };
+    println!("{json}");
+    Ok(0)
+}
+
 /// Print which checks verify.sh runs (#3706). The config is `--file`, else
 /// `<repo>/.conductor/verify.toml`; the changed files come from `--paths` (a file, or `-` for
 /// stdin), else from git against `--base`, `$FEATURE_BASE_BRANCH` or `main`. Needs no
@@ -753,18 +808,7 @@ pub fn handle_verify_plan(
     let (wf, mut warnings) = pipeline::workflow_index(root);
     let mut merge_base = None;
     let changed: Option<Vec<String>> = match paths {
-        Some(p) => {
-            let text = if p == Path::new("-") {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
-                    .context("could not read the paths from stdin")?;
-                s
-            } else {
-                std::fs::read_to_string(p)
-                    .with_context(|| format!("could not read {}", p.display()))?
-            };
-            Some(text.lines().map(str::to_string).collect())
-        }
+        Some(p) => Some(read_paths(p)?),
         None => {
             let base = base
                 .filter(|b| !b.is_empty())

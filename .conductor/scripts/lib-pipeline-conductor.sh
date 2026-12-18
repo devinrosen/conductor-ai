@@ -3,8 +3,8 @@
 # verify-config and verify-plan (lib-verify-config.sh, #3705, #3706), review-state
 # (aggregate-reviews.sh) and hook-context (hook-context.sh, #3707), commit-message
 # (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708; detect-removed-tests.sh,
-# #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853) and
-# removed-tests (detect-removed-tests.sh, #3986).
+# #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853),
+# removed-tests (detect-removed-tests.sh, #3986) and changed (detect-declared-reviewers.sh, #3899).
 # Source it; it defines functions and runs nothing.
 #
 # pipeline_conductor ARGS...

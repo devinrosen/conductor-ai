@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crate::agent_config::{self, AgentSpec};
 use crate::prompt_config;
 use crate::schema_config;
+use crate::workflow::declared_reviewers::{self, HOOK_WORKFLOW};
 use crate::workflow::placeholder_scan::placeholder_names;
 use crate::workflow::reviewer_convention::reviewer_naming_issues;
 use runkon_flow::dsl::{
@@ -617,6 +618,8 @@ where
     let validation_ctx = validation_context(&validation_registry, Some(&agent_exists));
     let validation_engine = validation_engine(Some((wt_path, &fallback)));
 
+    let hook_in_batch = workflows.iter().any(|wf| wf.name == HOOK_WORKFLOW);
+
     let mut entries = Vec::new();
     for (workflow, wf_refs) in workflows.iter().zip(per_wf_refs.iter()) {
         let wf_name = &workflow.name;
@@ -725,6 +728,20 @@ where
         let (naming_errors, naming_warnings) = reviewer_naming_issues(workflow);
         wf_errors.extend(naming_errors);
         warnings.extend(naming_warnings);
+
+        // --- [[review.reviewers]] against the calls in hook-reviewers (#3899) ---
+        if declared_reviewers::reports_on(wf_name, hook_in_batch) {
+            let declared = crate::pipeline::read_declared_reviewers(
+                std::path::Path::new(wt_path),
+                std::path::Path::new(repo_path),
+            )
+            .map_err(|e| e.to_string());
+            wf_errors.extend(declared_reviewers::declared_reviewer_errors(
+                workflow,
+                declared,
+                &cached_loader,
+            ));
+        }
 
         // --- Unknown {{variables}} (warnings) ---
         let mut texts: Vec<(String, String, TextKind)> = Vec::new();
