@@ -102,11 +102,7 @@ async fn get_queue() {
     assert_eq!(status, 200, "{paused}");
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
     goldens.finish();
-    assert_every_field_seen(
-        "GET /api/queue",
-        &[&queue, &paused],
-        fx::UNSET_IN_STATUS,
-    );
+    assert_every_field_seen("GET /api/queue", &[&queue, &paused], fx::UNSET_IN_STATUS);
 }
 
 /// One retry on a fresh database.

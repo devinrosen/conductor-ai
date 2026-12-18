@@ -464,7 +464,10 @@ mod tests {
 
         // A missing golden isn't created.
         assert_eq!(compare("other", &golden()).len(), 1);
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
 
         // The owner's leftover stays, even on a match.
         std::fs::write(&pending, "owner's").unwrap();
