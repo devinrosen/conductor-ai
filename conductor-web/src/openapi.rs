@@ -61,6 +61,8 @@ with an empty body.";
         crate::routes::queue::get_queue,
         crate::routes::queue::retry_queue_item,
         crate::routes::queue::move_queue_item,
+        crate::routes::queue::pause_queue,
+        crate::routes::queue::resume_queue,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
         // Workflows
@@ -365,12 +367,14 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 11] = [
-            ("QueueStatus", &["runner", "items"]),
+        let expected: [(&str, &[&str]); 13] = [
+            ("QueueStatus", &["runner", "items", "in_flight"]),
             (
                 "RunnerStatus",
-                &["running", "admission_hold_until", "admission_message"],
+                &["running", "admission_hold_until", "admission_message", "pause"],
             ),
+            ("QueuePause", &["reason", "since", "until", "let_merges_finish"]),
+            ("QueuePauseRequest", &["reason", "for", "let_merges_finish"]),
             (
                 "QueueStatusItem",
                 &[

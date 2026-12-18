@@ -99,6 +99,9 @@ const OTHER_TOOLS: &[&str] = &[
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
+    // Writes or deletes the stored queue pause.
+    "conductor_queue_pause",
+    "conductor_queue_resume",
     // Shells out to git, and may clone or fetch conductor-ai over the network.
     "conductor_pipeline_drift",
     // Creates a worktree, runs validate and the smokes as subprocesses, pushes and opens a PR.
@@ -750,6 +753,11 @@ fn all_tools() -> Vec<Tool> {
              for other states. Only the queue runner changes `state`: a terminal `run_status` \
              (completed, failed, cancelled, stopped), or `running` on a `gated` item whose gate \
              was answered, means the runner hasn't recorded it yet (check `runner.running`). \
+             `runner.pause` is the queue pause in force (`reason`, `since`, `until`, \
+             `let_merges_finish`; conductor_queue_pause), null when the queue isn't paused: \
+             nothing new starts, and an item it holds has `wait` `queue_paused`. `in_flight` is \
+             true while an item is running or merging, or an approved one can still merge; wait \
+             for it to be false to know a paused queue has drained. \
              Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
              every item and no `finished_hidden`.",
@@ -1121,8 +1129,48 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_stop",
             "Ask the queue runner to stop starting items and exit at its next poll. Runs \
-             already started keep going in their own processes; `conductor_queue_run` \
-             starts a new runner, which picks them up again.",
+             already started keep going in their own processes, but no runner records them \
+             ending or merges approved PRs until `conductor_queue_run` starts a new runner, \
+             which picks them up again. To hold the queue and keep the runner up, use \
+             conductor_queue_pause.",
+            schema(&[]),
+        ),
+        Tool::new(
+            "conductor_queue_pause",
+            "Pause the queue without stopping its runner: runs in flight keep going, and the \
+             runner still records the ones that end, resumes runs after a usage limit or a dead \
+             engine and keeps its claim, but starts no ticket run and no ticket check. With \
+             `let_merges_finish` it still merges approved items, so the queue drains; without \
+             it they wait too. Stored, so it holds with no runner running and outlasts \
+             conductor_queue_stop + conductor_queue_run; `for` ends it by itself. Pausing a \
+             paused queue replaces the pause. conductor_queue_status shows it as \
+             `runner.pause`. Same as `conductor queue pause`.",
+            schema_typed(&[
+                (
+                    "reason",
+                    "string",
+                    "Why the queue is paused, at most 200 characters",
+                    false,
+                ),
+                (
+                    "for",
+                    "string",
+                    "End the pause by itself after this long: 30m, 2h, 1d (at most 30 days). \
+                     Without it the pause lasts until conductor_queue_resume",
+                    false,
+                ),
+                (
+                    "let_merges_finish",
+                    "boolean",
+                    "Still merge approved items while paused (default false)",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_resume",
+            "End the queue pause (conductor_queue_pause): the runner's next poll starts the \
+             next item. Says whether a pause was in force. Same as `conductor queue resume`.",
             schema(&[]),
         ),
         Tool::new(
@@ -1527,6 +1575,8 @@ pub(super) fn dispatch_tool(
         "conductor_queue_hold" => queue::tool_queue_hold(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
+        "conductor_queue_pause" => queue::tool_queue_pause(conductor, args),
+        "conductor_queue_resume" => queue::tool_queue_resume(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),

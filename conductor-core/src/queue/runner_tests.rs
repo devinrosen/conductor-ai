@@ -7278,3 +7278,133 @@ fn claim_merge_refuses_a_held_item_and_one_whose_hold_ended() {
     clear_hold(&f.conn, "alpha#1").unwrap();
     assert!(lane::claim_merge(&f.conn, &one).unwrap());
 }
+
+// ---------------------------------------------------------------------------------------
+// The queue pause (#4040)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// `conductor queue pause`, at the host's clock.
+    fn pause(&self, for_: Option<&str>, let_merges_finish: bool) -> QueuePause {
+        pause_queue(
+            &self.conn,
+            &PauseRequest {
+                reason: Some("cutting a release".into()),
+                for_: for_.map(str::to_string),
+                let_merges_finish,
+            },
+            self.host.now(),
+        )
+        .unwrap()
+    }
+
+    fn resume(&self) -> Option<QueuePause> {
+        resume_queue(&self.conn, self.host.now()).unwrap()
+    }
+
+    /// Whether a pause value is stored at all, expired or not.
+    fn pause_stored(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM _conductor_meta WHERE key = 'queue_pause'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+}
+
+#[test]
+fn a_paused_queue_records_ended_runs_and_starts_nothing_until_resumed() {
+    let f = Fixture::new(3);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.pause(None, false);
+
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    let report = f.tick();
+    assert!(report.paused);
+    // The run that ended is recorded; its merge waits, and nothing new starts.
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(report.merges_started.is_empty());
+    assert!(report.started.is_empty());
+    assert!(f.host.merge_launches.borrow().is_empty());
+    assert_eq!(f.launches(), 1);
+    assert!(f.tick().merges_started.is_empty());
+    assert!(f.runner().running, "the runner keeps its claim");
+
+    assert!(f.resume().is_some());
+    let report = f.tick();
+    assert!(!report.paused);
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+}
+
+#[test]
+fn a_pause_that_lets_merges_finish_merges_approved_items_only() {
+    let f = Fixture::new(2);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.pause(None, true);
+
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    let report = f.tick();
+    assert!(report.paused);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+
+    f.set_run_status(&f.item(1).merge_run_id.unwrap(), "completed");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert!(report.started.is_empty());
+    assert_eq!(f.launches(), 1);
+
+    f.resume();
+    assert_eq!(f.tick().started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_paused_queue_starts_no_ticket_check() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.pause(None, true);
+    assert!(f.tick().paused);
+    assert_eq!(f.check_launches(), 0);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+
+    f.resume();
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+}
+
+#[test]
+fn the_pause_survives_a_runner_restart() {
+    let f = Fixture::new(2);
+    let pause = f.pause(None, false);
+    release(&f.conn, RUNNER).unwrap();
+    assert_eq!(f.claim(RUNNER), Claim::Claimed);
+    *f.state.borrow_mut() = RunnerState::default();
+    assert_eq!(f.runner().pause, Some(pause));
+
+    let report = f.tick();
+    assert!(report.paused);
+    assert!(report.started.is_empty());
+    assert_eq!(f.launches(), 0);
+}
+
+#[test]
+fn a_pause_for_a_while_ends_by_itself() {
+    let f = Fixture::new(1);
+    f.pause(Some("30m"), false);
+    assert!(f.tick().started.is_empty());
+    assert!(f.runner().pause.is_some());
+
+    f.host.advance(30 * 60);
+    assert_eq!(f.runner().pause, None, "an ended pause reads as none");
+    let report = f.tick();
+    assert!(!report.paused);
+    assert_eq!(report.started, vec![f.item(1).id]);
+    assert!(!f.pause_stored(), "the runner deletes an ended pause");
+}

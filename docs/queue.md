@@ -27,9 +27,13 @@ already fixed is `closed`: finished, with no PR merged.
   `~/.conductor/logs/queue-runner.log`.
 - `conductor queue stop` asks the runner to stop starting items and exit at its next poll.
   Runs already started live in their own processes and keep going. `queue run` starts a new
-  runner, which picks them up again.
-- `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, a ticket-run
-  admission hold, the last error) above the items. A refused merge's hold isn't shown: it lives
+  runner, which picks them up again. Until then nothing records a run that ends or merges an
+  approved PR; to hold the queue and keep the runner up, pause it instead.
+- `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish]` holds the
+  queue without stopping the runner, and `conductor queue resume` ends the pause (see
+  [Pause and resume](#pause-and-resume)).
+- `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
+  pause, a ticket-run admission hold, the last error) above the items. A refused merge's hold isn't shown: it lives
   in the runner's memory (see [Admission holds](#admission-holds)). `--json` and `conductor_queue_status` carry the same in
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
@@ -142,7 +146,8 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue hold <ticket> --after <other>` holds an unfinished item's merge until another
   queued ticket merges, and `conductor queue hold <ticket> --clear` ends the hold (see
   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
-- MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
+- MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
+  `let_merges_finish`), `conductor_queue_resume`, `conductor_queue_wait`,
   `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
   `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
@@ -153,6 +158,57 @@ already fixed is `closed`: finished, with no PR merged.
   on runs outside the queue and agent questions (see
   [What needs you](user-guides/getting-started-cli.md#what-needs-you)).
 
+## Pause and resume
+
+`conductor queue pause` holds the queue while the runner stays up (#4040). Runs in flight keep
+going; the queue stops starting new work.
+
+- **What keeps going.** Each poll still records the runs that end and moves their items on
+  (`running` to `gated`, `approved` or failed), resumes runs after a usage limit or a dead engine,
+  gives answered runs a slot, runs the base checks after a merge, retries the items whose
+  `retry --after` wait is over, and heartbeats, so the runner keeps its claim.
+- **What waits.** No ticket run starts, and no ticket check. Approved items wait too, unless the
+  pause was given `--let-merges-finish`: then they still merge, one at a time, so the queue
+  drains.
+- **`--reason <text>`** (at most 200 characters) is shown with the pause. **`--for <duration>`**
+  (`30m`, `2h`, `1d`, at most 30 days) ends the pause by itself; without it the pause lasts until
+  `conductor queue resume`. Pausing a paused queue replaces the pause.
+- **Stored, not in the runner.** The pause is one JSON value under the key `queue_pause` in the
+  `_conductor_meta` table (`reason`, `since`, `until`, `let_merges_finish`); no migration. So it
+  holds with no runner running, `queue run` leaves it in place, and it outlasts `queue stop` +
+  `queue run`. A pause whose `until` has passed reads as no pause, with or without a runner; the
+  runner also deletes it. A value that can't be read holds the queue until `queue resume`
+  deletes it.
+- **Where it shows.** `queue status` prints `Queue paused since <since> [until <until>][:
+  <reason>]` under the runner line, and each item it holds (a `pending` or `ready` item, and an
+  `approved` one while merges wait) says `the queue pause (`conductor queue resume`)` in WAITS ON.
+  The JSON (`--json`, `conductor_queue_status`, `GET /api/queue`) has it as `runner.pause`
+  (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
+  "reason", "until"}}`. The web server's `queue_changed` event fires on a pause and a resume.
+- **`in_flight`.** The status JSON's `in_flight` is true while an item is `running` or
+  `merging`, or an `approved` one can still merge (the queue isn't paused, or its pause lets
+  merges finish). A `gated` item doesn't count: it waits for a person. A script waits for
+  `in_flight` to be false to know a paused queue has drained; the release's
+  `check-release-ready` does.
+- **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing
+  in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
+  conductor queue resume`.
+- **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`) and
+  `conductor_queue_resume`; `POST /api/queue/pause` (body `{"reason", "for",
+  "let_merges_finish"}`, each optional) and `POST /api/queue/resume`, localhost only, which return
+  the queue as `GET /api/queue` does.
+
+| | `queue pause` | `queue stop` |
+|---|---|---|
+| The runner | keeps running | exits at its next poll |
+| Runs in flight | keep going, and their end is recorded | keep going; nothing records their end until `queue run` |
+| Approved items | wait, or merge with `--let-merges-finish` | wait for a runner |
+| New ticket runs and checks | none | none |
+| Ends with | `queue resume`, or `--for` running out | `queue run` |
+| Stored | in `_conductor_meta`; outlasts a runner restart | as a stop request on the runner row |
+
+The pause holds the queue, not its runs: a run in flight goes on to its end.
+
 ## Waiting for the queue
 
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
@@ -162,7 +218,7 @@ and no changes to the items. It returns `gate_waiting` or `parked` for exactly t
 
 | Exit | `outcome` | Returned when |
 |---|---|---|
-| 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person |
+| 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person. Items held by the queue pause don't count as left to run (see [Pause and resume](#pause-and-resume)) |
 | 2 | `timeout` | `--timeout` seconds passed |
 | 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
 | 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
@@ -176,7 +232,7 @@ such as an unknown repo.
   with its own `cause`.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
-  `parked`, `dependency` or `left_to_run`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `parked`, `dependency`, `left_to_run` or `paused`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says

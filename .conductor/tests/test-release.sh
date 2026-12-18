@@ -284,6 +284,15 @@ echo '{"items": [{"repo": "app", "ticket": "9", "state": "running"}, {"repo": "a
 ready
 assert_exit 1
 assert_stderr_contains "the milestone queue is running app#9 (running)"
+assert_stderr_contains "hold the queue with conductor queue pause --let-merges-finish"
+echo '{"in_flight": true, "items": [{"repo": "app", "ticket": "9", "state": "approved"}]}' > "$STUB/queue.json"
+ready
+assert_exit 1
+assert_stderr_contains "the milestone queue has an approved item about to merge"
+assert_stderr_contains "conductor queue pause --let-merges-finish"
+echo '{"in_flight": false, "runner": {"pause": {"reason": "release"}}, "items": [{"repo": "app", "ticket": "9", "state": "approved"}]}' > "$STUB/queue.json"
+ready
+assert_exit 0
 rm "$STUB/queue.json"
 touch "$STUB/queue_fail"
 ready

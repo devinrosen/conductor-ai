@@ -1709,6 +1709,63 @@
         },
         "type": "object"
       },
+      "QueuePause": {
+        "description": "A pause in force: `conductor queue pause`, `conductor_queue_pause` or `POST /api/queue/pause`.",
+        "properties": {
+          "let_merges_finish": {
+            "description": "Approved items still merge while paused, so the queue drains. Without it they wait too.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why the queue is paused, as the person who paused it said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "When it was paused (RFC 3339).",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the pause ends by itself (RFC 3339), set by `--for`; `null` until `queue resume`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "let_merges_finish"
+        ],
+        "type": "object"
+      },
+      "QueuePauseRequest": {
+        "additionalProperties": false,
+        "description": "How to pause the queue. Every field may be left out, and so may the body.",
+        "properties": {
+          "for": {
+            "description": "End the pause by itself after this long: `30m`, `2h`, `1d` (at most 30 days). Without it\nthe pause lasts until `POST /api/queue/resume`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "let_merges_finish": {
+            "description": "Still merge approved items while paused, so the queue drains. Without it they wait too.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why the queue is paused, at most 200 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "QueueRetryRequest": {
         "additionalProperties": false,
         "description": "What a retry should do. Send an option of the item's `retry` in `/api/queue`.",
@@ -1805,6 +1862,10 @@
       "QueueStatus": {
         "description": "The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and\n`GET /api/queue` return them. An absent value is `null`, never a missing key.",
         "properties": {
+          "in_flight": {
+            "description": "True while anything is still under way: an item is `running` or `merging`, or an\n`approved` one can still merge (the queue isn't paused, or its pause lets merges finish).\nA `gated` item doesn't count: it waits for a person. A script waits for this to be false\nto know a paused queue has drained (#4040).",
+            "type": "boolean"
+          },
           "items": {
             "description": "In queue order.",
             "items": {
@@ -1813,12 +1874,14 @@
             "type": "array"
           },
           "runner": {
-            "$ref": "#/components/schemas/RunnerStatus"
+            "$ref": "#/components/schemas/RunnerStatus",
+            "description": "The runner, and the queue pause in force (`runner.pause`, #4040)."
           }
         },
         "required": [
           "runner",
-          "items"
+          "items",
+          "in_flight"
         ],
         "type": "object"
       },
@@ -2534,6 +2597,33 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "The queue is paused (`conductor queue pause`, #4040): nothing new starts until it is\nresumed, or until `until` when the pause was given a length. `reason` is the one given.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "queue_paused"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "until": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -2700,6 +2790,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueuePause",
+                "description": "The queue pause in force (`conductor queue pause`, #4040), `null` when the queue isn't\npaused. Kept apart from the runner's claim: it holds with no runner running and outlasts\n`queue stop` + `queue run`. While it is in force the runner starts no ticket run and no\nticket check, and no merge unless `let_merges_finish` is set; runs in flight go on."
+              }
             ]
           },
           "pid": {
@@ -3955,7 +4056,7 @@
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again"
           },
           "500": {
             "content": {
@@ -3972,6 +4073,109 @@
         "tags": [
           "queue"
         ]
+      }
+    },
+    "/api/queue/pause": {
+      "post": {
+        "description": "Only requests from localhost are accepted. Runs in flight keep going, and the queue runner\nstill records the ones that end, resumes runs after a usage limit or a dead engine and keeps\nits claim, but starts no ticket run and no ticket check, and no merge unless\n`let_merges_finish` is set. The pause is stored: it holds with no runner running and outlasts\na runner restart. Pausing a paused queue replaces the pause. Same as `conductor queue pause`.",
+        "operationId": "pause_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/QueuePauseRequest"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "The reason, the length and whether merges finish; the body may be left out"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            },
+            "description": "The queue is paused; the queue, as `GET /api/queue` returns it, with the pause in `runner.pause`"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Nothing changed: a malformed body, an unknown field, a reason over 200 characters, a `for` that can't be read or is zero or over 30 days, or not called from localhost"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Pause the milestone queue without stopping its runner.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/resume": {
+      "post": {
+        "description": "Only requests from localhost are accepted. Same as `conductor queue resume`.",
+        "operationId": "resume_queue",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            },
+            "description": "The queue isn't paused (also when it wasn't); the queue, as `GET /api/queue` returns it, with `runner.pause` null"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost; nothing changed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "End the milestone queue's pause: the runner's next poll starts the next item.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/queue/{item_id}/move": {

@@ -491,6 +491,69 @@ pub fn stop_message(stopped: Option<u32>) -> String {
     }
 }
 
+/// One line describing `pause`: since when, until when, why, and whether merges finish.
+pub fn describe_pause(pause: &queue::QueuePause) -> String {
+    let mut line = format!("since {}", pause.since);
+    if let Some(until) = &pause.until {
+        line.push_str(&format!(" until {until}"));
+    }
+    if let Some(reason) = &pause.reason {
+        line.push_str(&format!(": {reason}"));
+    }
+    line
+}
+
+/// `queue pause` (#4040): store the pause and say what it does. The one path the CLI and
+/// `conductor_queue_pause` share. Returns the message to print.
+pub fn pause(
+    conn: &Connection,
+    config: &Config,
+    request: &queue::PauseRequest,
+) -> anyhow::Result<String> {
+    let pause = queue::pause_queue(conn, request, Utc::now())?;
+    let merges = if pause.let_merges_finish {
+        "approved items still merge"
+    } else {
+        "approved items wait too"
+    };
+    let mut message = format!(
+        "Queue paused {}. Runs in flight keep going and are recorded; {merges}; nothing new          starts until `conductor queue resume`{}.",
+        describe_pause(&pause),
+        if pause.until.is_some() {
+            " or the pause ends"
+        } else {
+            ""
+        }
+    );
+    if !runner::runner_status(conn, config)?.running {
+        message.push_str(" No queue runner is running; the pause applies when one starts.");
+    }
+    Ok(message)
+}
+
+/// `queue resume` (#4040): end the pause. The one path the CLI and `conductor_queue_resume`
+/// share. Returns the message to print.
+pub fn resume(conn: &Connection) -> anyhow::Result<String> {
+    Ok(match queue::resume_queue(conn, Utc::now())? {
+        Some(pause) => format!(
+            "Queue resumed (it was paused {}); the runner's next poll starts the next item.",
+            describe_pause(&pause)
+        ),
+        None => "The queue wasn't paused.".to_string(),
+    })
+}
+
+/// The note `queue run` adds while the queue is paused, so starting the runner doesn't look
+/// like it resumes the queue.
+pub fn paused_note(conn: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(queue::read_pause(conn)?.map(|p| {
+        format!(
+            "The queue is paused {}; nothing new starts until `conductor queue resume`.",
+            describe_pause(&p)
+        )
+    }))
+}
+
 /// How long to wait for a started runner to claim the queue.
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
 

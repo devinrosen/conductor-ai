@@ -19,7 +19,9 @@ Commands:
   fixing   Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
   hold     Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state and its ticket run goes on; only its verify-and-merge waits, and the approved items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved (`queue retry` then runs the merge again). For a pending, ready, running, gated or approved item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
   run      Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs one at a time with verify-and-merge and moves each item along. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
-  stop     Ask the queue runner to stop starting items and exit. Runs already started keep going
+  stop     Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
+  pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+  resume   End the queue pause: the runner's next poll starts the next item
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -296,9 +298,42 @@ Options:
 ## conductor queue stop
 
 ```text
-Ask the queue runner to stop starting items and exit. Runs already started keep going
+Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
 
 Usage: conductor queue stop
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue pause
+
+```text
+Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
+
+Usage: conductor queue pause [OPTIONS]
+
+Options:
+      --reason <REASON>
+          Why the queue is paused (at most 200 characters), shown by `queue status`
+
+      --for <DURATION>
+          End the pause by itself after this long: 30m, 2h, 1d (at most 30 days). Without it the pause lasts until `queue resume`
+
+      --let-merges-finish
+          Still merge approved items while paused, so the queue drains. Without it they wait too
+
+  -h, --help
+          Print help
+```
+
+## conductor queue resume
+
+```text
+End the queue pause: the runner's next poll starts the next item
+
+Usage: conductor queue resume
 
 Options:
   -h, --help

@@ -16,6 +16,8 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
 | GET | `/api/needs-you` | List what a person is asked to answer, oldest first. | reads | anyone who can reach the server |
 | GET | `/api/queue` | Show the milestone queue: the runner's state and the unfinished items. | reads | anyone who can reach the server |
+| POST | `/api/queue/pause` | Pause the milestone queue without stopping its runner. | **changes** | **localhost only** |
+| POST | `/api/queue/resume` | End the milestone queue's pause: the runner's next poll starts the next item. | **changes** | **localhost only** |
 | POST | `/api/queue/{item_id}/move` | Move a milestone queue item directly before or after another, and renumber the queue. | **changes** | **localhost only** |
 | POST | `/api/queue/{item_id}/retry` | Retry a failed item of the milestone queue, or close one its run found already fixed. | **changes** | **localhost only** |
 | GET | `/api/repos` | List the registered repos. | reads | anyone who can reach the server |
