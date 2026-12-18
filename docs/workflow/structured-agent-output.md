@@ -463,7 +463,7 @@ points:
 
 1. **Schema loading** — resolve `output` reference to a `.yaml` file, parse
    the schema definition
-2. **Prompt building** (`build_agent_prompt`) — if the call has an `output`
+2. **Prompt building** — if the call has an `output`
    schema, generate schema-specific output instructions instead of the generic
    `FLOW_OUTPUT` instructions
 3. **Output parsing** — parse the JSON between delimiters, validate against

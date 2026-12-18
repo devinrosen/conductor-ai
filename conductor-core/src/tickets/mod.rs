@@ -171,38 +171,5 @@ pub(super) fn ticket_not_found(
     }
 }
 
-/// Build a rich agent prompt from a ticket's context.
-pub fn build_agent_prompt(ticket: &Ticket) -> String {
-    let labels_display = if ticket.labels.is_empty() || ticket.labels == "[]" {
-        "None".to_string()
-    } else {
-        ticket.labels.clone()
-    };
-
-    let body_display = if ticket.body.is_empty() {
-        "(No description provided)".to_string()
-    } else {
-        ticket.body.clone()
-    };
-
-    format!(
-        "Work on the following GitHub issue in this repository.\n\
-         \n\
-         Issue: #{source_id} — {title}\n\
-         State: {state}\n\
-         Labels: {labels}\n\
-         \n\
-         Description:\n\
-         {body}\n\
-         \n\
-         Implement the changes described in the issue. Follow existing code conventions and patterns. Write tests if appropriate.",
-        source_id = ticket.source_id,
-        title = ticket.title,
-        state = ticket.state,
-        labels = labels_display,
-        body = body_display,
-    )
-}
-
 #[cfg(test)]
 mod tests;

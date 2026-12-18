@@ -50,9 +50,6 @@ Options:
       --ticket <TICKET>
           Link a ticket: issue number (42 or #42), Jira key or ticket ULID. Resolved before any git change; run `conductor tickets sync` first for a new issue
 
-      --auto-agent
-          Auto-start an agent after creation (requires --ticket)
-
       --force
           Proceed even if the base branch has uncommitted changes
 
@@ -62,7 +59,7 @@ Options:
 Examples:
   conductor worktree create my-repo fix-42-crash --ticket 42
   conductor worktree create my-repo smart-playlists --from main
-  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42 --auto-agent
+  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42
   conductor worktree create my-repo pr-42-fix --from-pr 42
 ```
 
