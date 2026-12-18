@@ -5,6 +5,8 @@
 # A repo's hook-reviewers workflow runs it once, as the step detect-declared-reviewers, and
 # guards each declared reviewer's call with its marker:
 #   call review-x { retries = 1  if = "detect-declared-reviewers.run_review_x" }
+# inside its `parallel` block. A `call` outside one takes no `if` key; guard it with a block:
+#   if detect-declared-reviewers.run_review_x { call review-x { retries = 1 } }
 # Never name the step review-*: aggregate-reviews.sh counts every review-* step as a reviewer.
 #
 # Env:
@@ -103,8 +105,9 @@ if [ -n "${ONLY//[[:space:],]/}" ] && [[ "${ONLY}" != *"{{"* ]]; then
   echo "only_reviewers names ${BAD}, which is not a reviewer step; deciding from the changed files." >&2
 fi
 
+# --no-renames: a file moved out of a declared path must list its old path too.
 # Both calls stay in the condition: set -e would end the script on a failed diff.
-if ! { resolve_diff_range && changed_files_to "${tmp_dir}/changed.z"; }; then
+if ! { resolve_diff_range && changed_files_to "${tmp_dir}/changed.z" --no-renames; }; then
   echo "WARNING: could not list the changed files; running every declared reviewer." >&2
   emit "${DECLARED}" "Could not list the changed files, so every declared reviewer runs: $(names "${DECLARED}")."
   exit 0

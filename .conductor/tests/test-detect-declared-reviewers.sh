@@ -62,6 +62,22 @@ commit_file "$PWD" docs/y.md docs "docs only"
 run_script "$SCRIPT" BASE_BRANCH=main SCOPE=incremental "SINCE=$(git rev-parse HEAD~1)"
 assert_exit 0; assert_no_markers
 
+case_begin "a file moved out of a declared path still marks its reviewer"
+declared_repo "$TWO"
+before=$(git rev-parse HEAD)
+git config diff.renames true
+mkdir -p lib
+git mv db/old/1.sql lib/1.sql
+git commit -q -m "move out of db"
+for scope in "SCOPE=full" "SCOPE=incremental"; do
+  # The full PR diff never had db/ on the base, so compare against the commit that did.
+  git update-ref refs/remotes/origin/main "$before"
+  run_script "$SCRIPT" BASE_BRANCH=main "$scope" "SINCE=$before"
+  assert_exit 0
+  assert_jq '.markers == ["run_review_db_schema"]'
+  assert_context_contains "db/old/1.sql"
+done
+
 case_begin "ONLY_REVIEWERS runs a selected reviewer whose paths don't match, and no other"
 declared_repo "$TWO"
 run_script "$SCRIPT" BASE_BRANCH=main SCOPE=incremental "SINCE=$DB_SHA" \
