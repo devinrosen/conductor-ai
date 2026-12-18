@@ -40,10 +40,31 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+/// Wraps an I/O error with what was being done and to which path, keeping its kind.
+fn io_context<'a>(
+    action: &'a str,
+    path: &'a Path,
+) -> impl FnOnce(std::io::Error) -> ConductorError + 'a {
+    move |e| {
+        ConductorError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to {action} {}: {e}", path.display()),
+        ))
+    }
+}
+
+/// Write `token` and a newline to `file`, which is open at `path`, and sync it.
+fn write_token(mut file: std::fs::File, token: &str, path: &Path) -> Result<()> {
+    writeln!(file, "{token}").map_err(io_context("write the web token file", path))?;
+    file.sync_all()
+        .map_err(io_context("sync the web token file", path))
+}
+
 fn ensure_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .map_err(io_context("create the web token directory", parent))?;
         }
     }
     Ok(())
@@ -54,7 +75,10 @@ fn read_file(path: &Path) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode();
+        let mode = std::fs::metadata(path)
+            .map_err(io_context("read the web token file", path))?
+            .permissions()
+            .mode();
         if mode & 0o077 != 0 {
             return Err(ConductorError::Config(format!(
                 "the web token file {} can be read by other users (mode {:o}); \
@@ -65,7 +89,10 @@ fn read_file(path: &Path) -> Result<String> {
             )));
         }
     }
-    let token = std::fs::read_to_string(path)?.trim().to_string();
+    let token = std::fs::read_to_string(path)
+        .map_err(io_context("read the web token file", path))?
+        .trim()
+        .to_string();
     if token.is_empty() {
         return Err(ConductorError::Config(format!(
             "the web token file {} is empty; run `conductor web token --rotate`",
@@ -81,15 +108,13 @@ pub fn get_or_create(path: &Path) -> Result<(String, bool)> {
     ensure_parent(path)?;
     let token = generate()?;
     match create_private(path) {
-        Ok(mut file) => {
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
+        Ok(file) => {
+            write_token(file, &token, path)?;
             Ok((token, true))
         }
         // Another call created it first, or it was already there: read it.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok((read_file(path)?, false)),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(io_context("create the web token file", path)(e)),
     }
 }
 
@@ -103,12 +128,9 @@ pub fn rotate(path: &Path) -> Result<String> {
         .unwrap_or_else(|| "web-token".to_string());
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", ulid::Ulid::new()));
     let result = (|| -> Result<()> {
-        let mut file = create_private(&tmp)?;
-        file.write_all(token.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        let file = create_private(&tmp).map_err(io_context("create the web token file", &tmp))?;
+        write_token(file, &token, &tmp)?;
+        std::fs::rename(&tmp, path).map_err(io_context("replace the web token file", path))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -128,7 +150,7 @@ pub fn load_configured(env: Option<OsString>, path: &Path) -> Result<Option<Stri
     match std::fs::symlink_metadata(path) {
         Ok(_) => read_file(path).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(io_context("read the web token file", path)(e)),
     }
 }
 
@@ -228,5 +250,81 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let err = load_configured(None, &path).unwrap_err().to_string();
         assert!(err.contains("empty"), "{err}");
+    }
+
+    /// Assert that `err` says what failed and on which path.
+    fn assert_names(err: ConductorError, action: &str, path: &Path) {
+        let err = err.to_string();
+        let expected = format!("failed to {action} {}: ", path.display());
+        assert!(err.contains(&expected), "{err}");
+    }
+
+    #[test]
+    fn parent_directory_failure_names_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-dir");
+        std::fs::write(&parent, "").unwrap();
+        let path = parent.join("web-token");
+        let action = "create the web token directory";
+        assert_names(get_or_create(&path).unwrap_err(), action, &parent);
+        assert_names(rotate(&path).unwrap_err(), action, &parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_and_create_failures_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Longer than any file system allows, so it fails with something other than NotFound.
+        let path = dir.path().join("x".repeat(300));
+        assert_names(
+            load_configured(None, &path).unwrap_err(),
+            "read the web token file",
+            &path,
+        );
+        assert_names(
+            get_or_create(&path).unwrap_err(),
+            "create the web token file",
+            &path,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("web-token");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &path).unwrap();
+        let action = "read the web token file";
+        assert_names(load_configured(None, &path).unwrap_err(), action, &path);
+        assert_names(get_or_create(&path).unwrap_err(), action, &path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_content_names_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A private directory passes the mode check and then can't be read as a file.
+        let path = dir.path().join("web-token");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_names(
+            load_configured(None, &path).unwrap_err(),
+            "read the web token file",
+            &path,
+        );
+    }
+
+    #[test]
+    fn failed_rename_names_the_file_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("web-token");
+        std::fs::create_dir(&path).unwrap();
+        assert_names(
+            rotate(&path).unwrap_err(),
+            "replace the web token file",
+            &path,
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
