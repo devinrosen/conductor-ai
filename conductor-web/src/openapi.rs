@@ -371,9 +371,17 @@ mod tests {
             ("QueueStatus", &["runner", "items", "in_flight"]),
             (
                 "RunnerStatus",
-                &["running", "admission_hold_until", "admission_message", "pause"],
+                &[
+                    "running",
+                    "admission_hold_until",
+                    "admission_message",
+                    "pause",
+                ],
             ),
-            ("QueuePause", &["reason", "since", "until", "let_merges_finish"]),
+            (
+                "QueuePause",
+                &["reason", "since", "until", "let_merges_finish"],
+            ),
             ("QueuePauseRequest", &["reason", "for", "let_merges_finish"]),
             (
                 "QueueStatusItem",

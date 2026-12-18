@@ -420,10 +420,7 @@ mod tests {
 
         assert!(text(&tool_queue_resume(&c)).starts_with("Queue resumed"));
         assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
-        assert_eq!(
-            text(&tool_queue_resume(&c)),
-            "The queue wasn't paused."
-        );
+        assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
     }
 
     #[test]

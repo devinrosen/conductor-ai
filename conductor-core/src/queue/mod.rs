@@ -100,11 +100,11 @@ pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
+pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use pause::{
     pause_queue, read_pause, read_pause_at, resume_queue, PauseRequest, QueuePause,
     PAUSE_REASON_MAX_CHARS,
 };
-pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };

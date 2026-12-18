@@ -2053,10 +2053,16 @@ async fn contract_queue_pause_and_resume_round_trip() {
     let pause = &body["runner"]["pause"];
     assert_eq!(pause["reason"], "release");
     assert_eq!(pause["let_merges_finish"], false);
-    assert!(pause["since"].is_string() && pause["until"].is_string(), "{pause}");
+    assert!(
+        pause["since"].is_string() && pause["until"].is_string(),
+        "{pause}"
+    );
     let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(&again["runner"]["pause"], pause);
-    assert_eq!(again["items"][0]["wait"]["resource"]["kind"], "queue_paused");
+    assert_eq!(
+        again["items"][0]["wait"]["resource"]["kind"],
+        "queue_paused"
+    );
 
     // No body pauses with nothing given, replacing the pause.
     let (status, body) = post_queue(&server.base, "pause", "").await;

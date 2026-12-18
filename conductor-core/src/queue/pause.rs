@@ -247,7 +247,11 @@ mod tests {
         );
         assert!(!pause.holds_merges());
         assert_eq!(read_pause_at(&conn, now).unwrap(), Some(pause.clone()));
-        assert_eq!(schema_version(&conn), version, "never touches schema_version");
+        assert_eq!(
+            schema_version(&conn),
+            version,
+            "never touches schema_version"
+        );
 
         assert_eq!(resume_queue(&conn, now).unwrap(), Some(pause));
         assert_eq!(read_pause_at(&conn, now).unwrap(), None);

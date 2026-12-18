@@ -872,7 +872,11 @@ mod tests {
         };
         let holding = paused_runner(false);
         for id in ["r", "p", "a"] {
-            assert_eq!(resource(&entries, &holding, id), Some(paused.clone()), "{id}");
+            assert_eq!(
+                resource(&entries, &holding, id),
+                Some(paused.clone()),
+                "{id}"
+            );
         }
         // A blocker keeps its own wait, and a merge in flight goes on.
         assert!(matches!(

@@ -1036,7 +1036,10 @@ mod tests {
         );
         assert!(s.runner.pause.is_some());
         let text = format_queue_wait(&s);
-        assert!(text.contains("held by the queue pause: alpha#2 (ready)"), "{text}");
+        assert!(
+            text.contains("held by the queue pause: alpha#2 (ready)"),
+            "{text}"
+        );
         assert!(text.contains("next: conductor queue resume"), "{text}");
         let v = wait_json(&s);
         assert_eq!(v["items"][0]["cause"], "paused");
