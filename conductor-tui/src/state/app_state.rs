@@ -15,7 +15,7 @@ use super::{
     parse_target_label, push_children, push_steps_for_run, ColumnFocus, DashboardRow, DataCache,
     FilterState, Modal, RepoDetailFocus, RuntimeDetailState, RuntimeDisplayRow, SearchPane,
     SearchState, SettingsCategory, SettingsFocus, TargetType, TicketSort, TreePosition, View,
-    WorkflowDefFocus, WorkflowRunDetailFocus, WorkflowRunRow, WorkflowsFocus, WorktreeDetailFocus,
+    WorkflowRunDetailFocus, WorkflowRunRow, WorkflowsFocus, WorktreeDetailFocus,
 };
 use crate::theme::Theme;
 
@@ -108,9 +108,6 @@ pub struct AppState {
 
     // Workflow state
     pub workflows_focus: WorkflowsFocus,
-    /// Whether the workflow definitions pane is collapsed (session-only, not persisted).
-    pub workflow_defs_collapsed: bool,
-    pub workflow_def_index: usize,
     pub workflow_run_index: usize,
     pub workflow_step_index: usize,
     pub workflow_run_detail_focus: WorkflowRunDetailFocus,
@@ -168,19 +165,6 @@ pub struct AppState {
 
     /// Cached home directory path for `~` substitution in path display. Never changes.
     pub home_dir: Option<String>,
-
-    /// The workflow definition currently being viewed in WorkflowDefDetail.
-    pub selected_workflow_def: Option<conductor_core::workflow::WorkflowDef>,
-    /// Vertical scroll offset for the steps pane in WorkflowDefDetail.
-    pub workflow_def_detail_scroll: usize,
-
-    /// Which sub-pane of the workflow column Defs view has focus.
-    pub workflow_def_focus: WorkflowDefFocus,
-    /// Selected row index in the step tree pane (when `workflow_def_focus == Steps`).
-    pub workflow_def_step_index: usize,
-    /// Set of dot-path strings identifying expanded `CallWorkflow` nodes in the step tree.
-    /// Cleared whenever `workflow_def_index` changes.
-    pub workflow_def_expanded_calls: HashSet<String>,
 
     // ── Settings view ────────────────────────────────────────────────────────
     /// Which pane of the Settings view has keyboard focus.
@@ -268,8 +252,6 @@ impl AppState {
             status_message_at: None,
             github_orgs_cache: Vec::new(),
             workflows_focus: WorkflowsFocus::Runs,
-            workflow_defs_collapsed: false,
-            workflow_def_index: 0,
             workflow_run_index: 0,
             workflow_step_index: 0,
             workflow_run_detail_focus: WorkflowRunDetailFocus::Steps,
@@ -295,11 +277,6 @@ impl AppState {
             workflow_column_visible: true,
             home_dir: dirs::home_dir().map(|p| p.to_string_lossy().into_owned()),
             theme: Theme::default(),
-            selected_workflow_def: None,
-            workflow_def_detail_scroll: 0,
-            workflow_def_focus: WorkflowDefFocus::List,
-            workflow_def_step_index: 0,
-            workflow_def_expanded_calls: HashSet::new(),
             settings_focus: SettingsFocus::CategoryList,
             settings_category: SettingsCategory::General,
             settings_category_index: 0,
@@ -354,11 +331,8 @@ impl AppState {
         }
         if self.column_focus == ColumnFocus::Workflow {
             return match self.workflows_focus {
-                WorkflowsFocus::Defs if self.workflow_def_focus == WorkflowDefFocus::List => {
-                    Some(SearchPane::WorkflowDefs)
-                }
                 WorkflowsFocus::Runs => Some(SearchPane::WorkflowRuns),
-                _ => None,
+                WorkflowsFocus::Gates => None,
             };
         }
         match self.view {
@@ -379,7 +353,7 @@ impl AppState {
                 WorkflowRunDetailFocus::AgentActivity => Some(SearchPane::StepAgentLog),
                 WorkflowRunDetailFocus::Info | WorkflowRunDetailFocus::Error => None,
             },
-            View::WorkflowDefDetail | View::Settings => None,
+            View::Settings => None,
         }
     }
 
@@ -417,10 +391,6 @@ impl AppState {
             SearchPane::RepoPrs => {
                 self.rebuild_filtered_prs();
                 clamp_index(&mut self.detail_pr_index, self.filtered_detail_prs.len());
-            }
-            SearchPane::WorkflowDefs => {
-                let len = self.visible_workflow_def_indices().len();
-                clamp_index(&mut self.workflow_def_index, len);
             }
             SearchPane::WorkflowRuns => {
                 self.rebuild_workflow_run_rows();
@@ -534,45 +504,6 @@ impl AppState {
             })
             .cloned()
             .collect();
-    }
-
-    /// Indices into `data.workflow_defs` of the definitions the Definitions pane shows,
-    /// in order. `workflow_def_index` indexes into this list.
-    pub fn visible_workflow_def_indices(&self) -> Vec<usize> {
-        let query = self.search_query(SearchPane::WorkflowDefs);
-        self.data
-            .workflow_defs
-            .iter()
-            .enumerate()
-            .filter(|(i, def)| match query.as_deref() {
-                Some(q) => super::any_matches(
-                    [
-                        def.name.as_str(),
-                        def.display_name(),
-                        def.group.as_deref().unwrap_or(""),
-                        self.data
-                            .workflow_def_slugs
-                            .get(*i)
-                            .map(String::as_str)
-                            .unwrap_or(""),
-                    ],
-                    q,
-                ),
-                None => true,
-            })
-            .map(|(i, _)| i)
-            .collect()
-    }
-
-    /// The definition selected in the Definitions pane, with its index into
-    /// `data.workflow_defs`.
-    pub fn selected_list_workflow_def(
-        &self,
-    ) -> Option<(usize, &conductor_core::workflow::WorkflowDef)> {
-        let idx = *self
-            .visible_workflow_def_indices()
-            .get(self.workflow_def_index)?;
-        self.data.workflow_defs.get(idx).map(|d| (idx, d))
     }
 
     /// Indices into `data.workflow_steps` of the steps the Steps pane shows, in order.
@@ -755,10 +686,6 @@ impl AppState {
         // When workflow column is focused, navigate within workflow panes.
         if self.column_focus == ColumnFocus::Workflow {
             return match self.workflows_focus {
-                WorkflowsFocus::Defs => (
-                    self.workflow_def_index,
-                    self.visible_workflow_def_indices().len(),
-                ),
                 WorkflowsFocus::Gates => (self.needs_you_index, self.needs_you.rows.len()),
                 WorkflowsFocus::Runs => (
                     self.workflow_run_index,
@@ -801,7 +728,6 @@ impl AppState {
                     self.data.step_agent_events.len(),
                 ),
             },
-            View::WorkflowDefDetail => (self.workflow_def_detail_scroll, 0),
             View::Settings => (self.settings_row_index, 0),
         }
     }
@@ -811,7 +737,6 @@ impl AppState {
         // When workflow column is focused, update workflow pane indices.
         if self.column_focus == ColumnFocus::Workflow {
             match self.workflows_focus {
-                WorkflowsFocus::Defs => self.workflow_def_index = index,
                 WorkflowsFocus::Gates => self.needs_you_index = index,
                 WorkflowsFocus::Runs => self.workflow_run_index = index,
             }
@@ -838,9 +763,6 @@ impl AppState {
                 WorkflowRunDetailFocus::Steps => self.workflow_step_index = index,
                 WorkflowRunDetailFocus::AgentActivity => self.step_agent_event_index = index,
             },
-            View::WorkflowDefDetail => {
-                self.workflow_def_detail_scroll = index;
-            }
             View::Settings => {
                 self.settings_row_index = index;
             }

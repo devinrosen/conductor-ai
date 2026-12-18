@@ -413,30 +413,11 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         match key.code {
             KeyCode::Char('H') => return Action::ToggleCompletedRuns,
             KeyCode::Char('V') => return Action::ToggleDismissedRuns,
-            KeyCode::Char('r') => return Action::RunWorkflow,
-            KeyCode::Char('v')
-                if state.workflows_focus == crate::state::WorkflowsFocus::Defs
-                    && state.workflow_def_focus == crate::state::WorkflowDefFocus::List =>
-            {
-                return Action::ViewWorkflowDef;
-            }
-            KeyCode::Char('e')
-                if state.workflows_focus == crate::state::WorkflowsFocus::Defs
-                    && state.workflow_def_focus == crate::state::WorkflowDefFocus::List =>
-            {
-                return Action::EditWorkflowDef;
-            }
+            // `r` and `w` open the same picker from Runs or Gates. `r` must stay here so it
+            // never falls through to the view's `r` (resume in the worktree view).
+            KeyCode::Char('r') | KeyCode::Char('w') => return Action::PickWorkflow,
             KeyCode::Char(' ') if state.workflows_focus == crate::state::WorkflowsFocus::Runs => {
                 return Action::ToggleWorkflowRunCollapse;
-            }
-            KeyCode::Char(' ')
-                if state.workflows_focus == crate::state::WorkflowsFocus::Defs
-                    && state.workflow_def_focus == crate::state::WorkflowDefFocus::List =>
-            {
-                return Action::ToggleWorkflowDefsCollapse;
-            }
-            KeyCode::Char('w') if state.workflows_focus == crate::state::WorkflowsFocus::Runs => {
-                return Action::PickWorkflow;
             }
             KeyCode::Char('t') if state.workflows_focus == crate::state::WorkflowsFocus::Runs => {
                 return Action::PickTemplate;
@@ -446,12 +427,6 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             }
             KeyCode::Char('f') if state.workflows_focus == crate::state::WorkflowsFocus::Gates => {
                 return Action::AnswerNeedsYouQuestion;
-            }
-            // Right / l: enter or exit the step tree pane when viewing defs.
-            KeyCode::Right | KeyCode::Char('l')
-                if state.workflows_focus == crate::state::WorkflowsFocus::Defs =>
-            {
-                return Action::ToggleDefStepTree;
             }
             KeyCode::Enter => return Action::Select,
             _ => {}
@@ -1544,7 +1519,7 @@ mod tests {
         ));
     }
 
-    // --- `w` key: PickWorkflow / RunWorkflow bindings ---
+    // --- `w` key: PickWorkflow bindings ---
 
     // --- `r` key: ResumeWorktreeWorkflow binding ---
 
@@ -1558,13 +1533,50 @@ mod tests {
     }
 
     #[test]
-    fn r_maps_to_run_workflow_in_workflow_column_focus() {
+    fn r_maps_to_pick_workflow_in_workflow_column_focus() {
         let mut state = AppState::new();
         state.column_focus = crate::state::ColumnFocus::Workflow;
         assert!(matches!(
             map_key(key(KeyCode::Char('r')), &state),
-            Action::RunWorkflow
+            Action::PickWorkflow
         ));
+    }
+
+    #[test]
+    fn r_and_w_map_to_pick_workflow_with_gates_focus() {
+        let mut state = AppState::new();
+        state.column_focus = crate::state::ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Gates;
+        for c in ['r', 'w'] {
+            assert!(
+                matches!(map_key(key(KeyCode::Char(c)), &state), Action::PickWorkflow),
+                "{c} with Gates focus must open the workflow picker"
+            );
+        }
+    }
+
+    #[test]
+    fn r_in_worktree_detail_workflow_column_picks_instead_of_resuming() {
+        let mut state = worktree_detail_state_with_focus(WorktreeDetailFocus::InfoPanel);
+        state.column_focus = crate::state::ColumnFocus::Workflow;
+        // A failed run that the view's `r` (resume) would act on.
+        state.data.workflow_runs = vec![crate::state::tests::make_workflow_run(
+            "run-1",
+            conductor_core::workflow::WorkflowRunStatus::Failed,
+            None,
+        )];
+        for focus in [
+            crate::state::WorkflowsFocus::Runs,
+            crate::state::WorkflowsFocus::Gates,
+        ] {
+            state.workflows_focus = focus;
+            let action = map_key(key(KeyCode::Char('r')), &state);
+            assert!(
+                matches!(action, Action::PickWorkflow),
+                "r in the workflow column must open the picker, got {action:?}"
+            );
+            assert!(!matches!(action, Action::ResumeWorktreeWorkflow));
+        }
     }
 
     #[test]
@@ -1899,21 +1911,6 @@ mod tests {
     }
 
     #[test]
-    fn workflow_defs_l_still_toggles_step_tree() {
-        let mut state = AppState::new();
-        state.column_focus = crate::state::ColumnFocus::Workflow;
-        state.workflows_focus = crate::state::WorkflowsFocus::Defs;
-        assert!(matches!(
-            map_key(key(KeyCode::Char('l')), &state),
-            Action::ToggleDefStepTree
-        ));
-        assert!(matches!(
-            map_key(key(KeyCode::Right), &state),
-            Action::ToggleDefStepTree
-        ));
-    }
-
-    #[test]
     fn input_modal_takes_h_l_as_typed_chars() {
         let mut state = AppState::new();
         state.modal = Modal::Input {
@@ -2013,15 +2010,10 @@ mod tests {
             SearchPane::AgentLog,
         ));
 
-        for (focus, pane) in [
-            (crate::state::WorkflowsFocus::Defs, SearchPane::WorkflowDefs),
-            (crate::state::WorkflowsFocus::Runs, SearchPane::WorkflowRuns),
-        ] {
-            let mut state = AppState::new();
-            state.column_focus = ColumnFocus::Workflow;
-            state.workflows_focus = focus;
-            cases.push(("workflow column", state, pane));
-        }
+        let mut state = AppState::new();
+        state.column_focus = ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Runs;
+        cases.push(("workflow column", state, SearchPane::WorkflowRuns));
 
         for (focus, pane) in [
             (WorkflowRunDetailFocus::Steps, SearchPane::RunSteps),
@@ -2190,17 +2182,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn t_does_not_map_to_pick_template_in_workflow_column_defs() {
-        let mut state = AppState::new();
-        state.column_focus = crate::state::ColumnFocus::Workflow;
-        state.workflows_focus = crate::state::WorkflowsFocus::Defs;
-        assert!(!matches!(
-            map_key(key(KeyCode::Char('t')), &state),
-            Action::PickTemplate
-        ));
-    }
-
     // Regression test for #2092: Enter in workflow column (Runs focus) must
     // produce Action::Select (drill into run), not Action::LinkTicket.
     #[test]
@@ -2208,17 +2189,6 @@ mod tests {
         let mut state = AppState::new();
         state.column_focus = crate::state::ColumnFocus::Workflow;
         state.workflows_focus = crate::state::WorkflowsFocus::Runs;
-        assert!(matches!(
-            map_key(key(KeyCode::Enter), &state),
-            Action::Select
-        ));
-    }
-
-    #[test]
-    fn enter_in_workflow_column_defs_maps_to_select() {
-        let mut state = AppState::new();
-        state.column_focus = crate::state::ColumnFocus::Workflow;
-        state.workflows_focus = crate::state::WorkflowsFocus::Defs;
         assert!(matches!(
             map_key(key(KeyCode::Enter), &state),
             Action::Select

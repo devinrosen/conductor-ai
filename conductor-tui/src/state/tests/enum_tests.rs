@@ -55,10 +55,6 @@ fn workflows_focus_next_for_gates_with_gates() {
     );
     assert_eq!(
         WorkflowsFocus::Runs.next_for_gates(true),
-        WorkflowsFocus::Defs
-    );
-    assert_eq!(
-        WorkflowsFocus::Defs.next_for_gates(true),
         WorkflowsFocus::Gates
     );
 }
@@ -67,10 +63,10 @@ fn workflows_focus_next_for_gates_with_gates() {
 fn workflows_focus_next_for_gates_without_gates() {
     assert_eq!(
         WorkflowsFocus::Runs.next_for_gates(false),
-        WorkflowsFocus::Defs
+        WorkflowsFocus::Runs
     );
     assert_eq!(
-        WorkflowsFocus::Defs.next_for_gates(false),
+        WorkflowsFocus::Gates.next_for_gates(false),
         WorkflowsFocus::Runs
     );
 }
@@ -78,28 +74,24 @@ fn workflows_focus_next_for_gates_without_gates() {
 #[test]
 fn workflows_focus_prev_for_gates_with_gates() {
     assert_eq!(
-        WorkflowsFocus::Defs.prev_for_gates(true),
-        WorkflowsFocus::Runs
-    );
-    assert_eq!(
         WorkflowsFocus::Runs.prev_for_gates(true),
         WorkflowsFocus::Gates
     );
     assert_eq!(
         WorkflowsFocus::Gates.prev_for_gates(true),
-        WorkflowsFocus::Defs
+        WorkflowsFocus::Runs
     );
 }
 
 #[test]
 fn workflows_focus_prev_for_gates_without_gates() {
     assert_eq!(
-        WorkflowsFocus::Defs.prev_for_gates(false),
+        WorkflowsFocus::Runs.prev_for_gates(false),
         WorkflowsFocus::Runs
     );
     assert_eq!(
-        WorkflowsFocus::Runs.prev_for_gates(false),
-        WorkflowsFocus::Defs
+        WorkflowsFocus::Gates.prev_for_gates(false),
+        WorkflowsFocus::Runs
     );
 }
 
@@ -243,17 +235,6 @@ fn workflow_run_detail_focus_next_prev_are_inverses() {
 // --- ColumnFocus navigation tests ---
 
 #[test]
-fn focused_index_and_len_workflow_column_defs() {
-    let mut state = AppState::new();
-    state.column_focus = ColumnFocus::Workflow;
-    state.workflows_focus = WorkflowsFocus::Defs;
-    state.workflow_def_index = 2;
-    let (idx, len) = state.focused_index_and_len();
-    assert_eq!(idx, 2);
-    assert_eq!(len, state.data.workflow_defs.len());
-}
-
-#[test]
 fn focused_index_and_len_workflow_column_runs() {
     let mut state = AppState::new();
     state.column_focus = ColumnFocus::Workflow;
@@ -279,15 +260,6 @@ fn focused_index_and_len_content_column_not_affected_by_workflow_index() {
 }
 
 #[test]
-fn set_focused_index_workflow_column_defs() {
-    let mut state = AppState::new();
-    state.column_focus = ColumnFocus::Workflow;
-    state.workflows_focus = WorkflowsFocus::Defs;
-    state.set_focused_index(3);
-    assert_eq!(state.workflow_def_index, 3);
-}
-
-#[test]
 fn set_focused_index_workflow_column_runs() {
     let mut state = AppState::new();
     state.column_focus = ColumnFocus::Workflow;
@@ -300,10 +272,10 @@ fn set_focused_index_workflow_column_runs() {
 fn set_focused_index_content_column_does_not_touch_workflow_indices() {
     let mut state = AppState::new();
     state.column_focus = ColumnFocus::Content;
-    state.workflows_focus = WorkflowsFocus::Defs;
-    state.workflow_def_index = 5;
+    state.workflows_focus = WorkflowsFocus::Runs;
+    state.workflow_run_index = 5;
     state.set_focused_index(2);
-    assert_eq!(state.workflow_def_index, 5);
+    assert_eq!(state.workflow_run_index, 5);
     assert_eq!(state.dashboard_index, 2);
 }
 

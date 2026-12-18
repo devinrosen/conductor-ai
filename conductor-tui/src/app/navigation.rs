@@ -2,7 +2,7 @@ use ratatui::widgets::ListState;
 
 use crate::state::{
     info_row, model_picker_total, repo_info_row, workflow_run_info_row, ConfirmAction,
-    DashboardRow, FormField, Modal, RepoDetailFocus, View, WorkflowDefFocus, WorkflowPickerItem,
+    DashboardRow, FormField, Modal, RepoDetailFocus, View, WorkflowPickerItem,
     WorkflowRunDetailFocus, WorkflowsFocus, WorktreeDetailFocus,
 };
 
@@ -146,14 +146,6 @@ impl App {
     }
 
     pub(super) fn go_back(&mut self) {
-        // If the step tree pane is active, Esc exits the pane rather than the view.
-        if self.state.column_focus == crate::state::ColumnFocus::Workflow
-            && self.state.workflows_focus == WorkflowsFocus::Defs
-            && self.state.workflow_def_focus == WorkflowDefFocus::Steps
-        {
-            self.state.workflow_def_focus = WorkflowDefFocus::List;
-            return;
-        }
         match self.state.view {
             View::Dashboard => self.show_confirm_quit(),
             View::Settings => {
@@ -195,13 +187,6 @@ impl App {
                     self.poll_workflow_data_async();
                 }
             }
-            View::WorkflowDefDetail => {
-                self.state.view = self.state.previous_view.take().unwrap_or(View::Dashboard);
-                self.state.selected_workflow_def = None;
-                self.state.workflow_def_detail_scroll = 0;
-                self.state.column_focus = crate::state::ColumnFocus::Workflow;
-                self.state.workflows_focus = WorkflowsFocus::Defs;
-            }
         }
     }
 
@@ -209,14 +194,9 @@ impl App {
         use crate::state::ColumnFocus;
         match self.state.column_focus {
             ColumnFocus::Workflow => {
-                // Exit step tree first if active, then cycle Defs → Gates → Runs → Defs.
-                if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
-                    self.state.workflow_def_focus = WorkflowDefFocus::List;
-                } else {
-                    let has_gates = !self.state.needs_you.rows.is_empty();
-                    self.state.workflows_focus =
-                        self.state.workflows_focus.next_for_gates(has_gates);
-                }
+                // Gates (Needs you) ↔ Runs; stays on Runs when there are no gates.
+                let has_gates = !self.state.needs_you.rows.is_empty();
+                self.state.workflows_focus = self.state.workflows_focus.next_for_gates(has_gates);
             }
             ColumnFocus::Content => match self.state.view {
                 View::Dashboard => {} // single panel — Tab is a no-op
@@ -230,7 +210,6 @@ impl App {
                 View::WorktreeDetail => {
                     self.state.worktree_detail_focus = self.state.worktree_detail_focus.next();
                 }
-                View::WorkflowDefDetail => {} // single panel — Tab is a no-op
             },
         }
     }
@@ -239,15 +218,8 @@ impl App {
         use crate::state::ColumnFocus;
         match self.state.column_focus {
             ColumnFocus::Workflow => {
-                if self.state.workflows_focus == WorkflowsFocus::Defs
-                    && self.state.workflow_def_focus == WorkflowDefFocus::Steps
-                {
-                    self.state.workflow_def_focus = WorkflowDefFocus::List;
-                } else {
-                    let has_gates = !self.state.needs_you.rows.is_empty();
-                    self.state.workflows_focus =
-                        self.state.workflows_focus.prev_for_gates(has_gates);
-                }
+                let has_gates = !self.state.needs_you.rows.is_empty();
+                self.state.workflows_focus = self.state.workflows_focus.prev_for_gates(has_gates);
             }
             ColumnFocus::Content => match self.state.view {
                 View::Dashboard => {} // single panel — Tab is a no-op
@@ -261,7 +233,6 @@ impl App {
                 View::WorktreeDetail => {
                     self.state.worktree_detail_focus = self.state.worktree_detail_focus.prev();
                 }
-                View::WorkflowDefDetail => {} // single panel — Tab is a no-op
             },
         }
     }
@@ -298,16 +269,6 @@ impl App {
 
     pub(super) fn workflow_column_move_up(&mut self) {
         match self.state.workflows_focus {
-            WorkflowsFocus::Defs => {
-                if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
-                    self.state.workflow_def_step_index =
-                        self.state.workflow_def_step_index.saturating_sub(1);
-                } else {
-                    self.state.workflow_def_index = self.state.workflow_def_index.saturating_sub(1);
-                    self.state.workflow_def_step_index = 0;
-                    self.state.workflow_def_expanded_calls.clear();
-                }
-            }
             WorkflowsFocus::Gates => {
                 self.state.needs_you_index = self.state.needs_you_index.saturating_sub(1);
             }
@@ -319,32 +280,6 @@ impl App {
 
     pub(super) fn workflow_column_move_down(&mut self) {
         match self.state.workflows_focus {
-            WorkflowsFocus::Defs => {
-                if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
-                    let step_count = self
-                        .state
-                        .selected_list_workflow_def()
-                        .map(|(_, d)| {
-                            crate::ui::workflows::build_def_step_lines(
-                                &d.body,
-                                0,
-                                &self.state.theme,
-                                &self.state.data.workflow_defs,
-                                &self.state.workflow_def_expanded_calls,
-                                "",
-                                &std::collections::HashSet::new(),
-                            )
-                            .len()
-                        })
-                        .unwrap_or(0);
-                    clamp_increment(&mut self.state.workflow_def_step_index, step_count);
-                } else {
-                    let def_len = self.state.visible_workflow_def_indices().len();
-                    clamp_increment(&mut self.state.workflow_def_index, def_len);
-                    self.state.workflow_def_step_index = 0;
-                    self.state.workflow_def_expanded_calls.clear();
-                }
-            }
             WorkflowsFocus::Gates => {
                 clamp_increment(
                     &mut self.state.needs_you_index,
@@ -415,36 +350,6 @@ impl App {
 
     pub(super) fn workflow_column_select(&mut self) {
         match self.state.workflows_focus {
-            WorkflowsFocus::Defs => {
-                if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
-                    // Enter on a step row: toggle expansion if it's a CallWorkflow node.
-                    if let Some((_, def)) = self.state.selected_list_workflow_def() {
-                        let path = crate::ui::workflows::get_def_step_node_at(
-                            &def.body,
-                            &self.state.data.workflow_defs,
-                            &self.state.workflow_def_expanded_calls,
-                            "",
-                            &std::collections::HashSet::new(),
-                            self.state.workflow_def_step_index,
-                            &mut 0,
-                        );
-                        if let Some(p) = path {
-                            if self.state.workflow_def_expanded_calls.contains(&p) {
-                                self.state.workflow_def_expanded_calls.remove(&p);
-                            } else {
-                                self.state.workflow_def_expanded_calls.insert(p);
-                            }
-                        }
-                    }
-                    return;
-                }
-                if let Some(def) = self.selected_workflow_def() {
-                    self.state.selected_workflow_def = Some(def);
-                    self.state.workflow_def_detail_scroll = 0;
-                    self.state.previous_view = Some(self.state.view);
-                    self.state.view = View::WorkflowDefDetail;
-                }
-            }
             WorkflowsFocus::Gates => self.select_needs_you_row(),
             WorkflowsFocus::Runs => {
                 let visible = self.state.visible_workflow_run_rows();
@@ -650,10 +555,6 @@ impl App {
                 self.state.worktree_detail_selected_row =
                     self.state.worktree_detail_selected_row.saturating_sub(1);
             }
-            View::WorkflowDefDetail => {
-                self.state.workflow_def_detail_scroll =
-                    self.state.workflow_def_detail_scroll.saturating_sub(1);
-            }
             View::Settings => {
                 self.settings_move_up();
             }
@@ -839,10 +740,6 @@ impl App {
                     info_row::COUNT - 1
                 };
                 clamp_increment(&mut self.state.worktree_detail_selected_row, count);
-            }
-            View::WorkflowDefDetail => {
-                self.state.workflow_def_detail_scroll =
-                    self.state.workflow_def_detail_scroll.saturating_add(1);
             }
             View::Settings => {
                 self.settings_move_down();
@@ -1109,7 +1006,6 @@ impl App {
                 }
             }
             View::WorktreeDetail => {}
-            View::WorkflowDefDetail => {}
             View::Settings => {}
         }
     }
@@ -1123,7 +1019,7 @@ const _: Option<FormField> = None;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ColumnFocus, View, WorkflowDefFocus, WorkflowPickerTarget, WorkflowsFocus};
+    use crate::state::{ColumnFocus, View, WorkflowPickerTarget, WorkflowsFocus};
 
     fn make_test_app() -> App {
         crate::test_support::isolate_conductor_home();
@@ -1345,43 +1241,6 @@ mod tests {
         assert!(app.state.selected_workflow_run_id.is_none());
     }
 
-    #[test]
-    fn go_back_workflow_def_detail_restores_defs_focus() {
-        let mut app = make_test_app();
-        app.state.view = View::WorkflowDefDetail;
-        app.state.previous_view = Some(View::Dashboard);
-        app.state.selected_workflow_def = Some(conductor_core::workflow::WorkflowDef {
-            name: "test".into(),
-            title: None,
-            description: String::new(),
-            trigger: conductor_core::workflow::WorkflowTrigger::Manual,
-            targets: vec![],
-            group: None,
-            inputs: vec![],
-            body: vec![],
-            always: vec![],
-            source_path: String::new(),
-            schedule: None,
-        });
-        app.go_back();
-        assert_eq!(app.state.view, View::Dashboard);
-        assert!(app.state.selected_workflow_def.is_none());
-        assert_eq!(app.state.column_focus, ColumnFocus::Workflow);
-        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Defs);
-    }
-
-    #[test]
-    fn go_back_from_step_tree_exits_pane_not_view() {
-        let mut app = make_test_app();
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Defs;
-        app.state.workflow_def_focus = WorkflowDefFocus::Steps;
-        app.state.view = View::Dashboard;
-        app.go_back();
-        assert_eq!(app.state.workflow_def_focus, WorkflowDefFocus::List);
-        assert_eq!(app.state.view, View::Dashboard);
-    }
-
     // ── next_panel / prev_panel ───────────────────────────────────────
 
     #[test]
@@ -1461,46 +1320,42 @@ mod tests {
     }
 
     #[test]
-    fn next_panel_workflow_column_cycles_defs_to_runs_no_gates() {
+    fn workflow_column_tab_stays_on_runs_without_gates() {
         let mut app = make_test_app();
         app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Defs;
-        // No gates → should skip Gates and go to Runs
+        app.state.workflows_focus = WorkflowsFocus::Runs;
         app.next_panel();
         assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
-    }
-
-    #[test]
-    fn next_panel_workflow_column_cycles_with_gates() {
-        let mut app = make_test_app();
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Defs;
-        // Add a gate so Gates pane is visible
-        app.state.needs_you.rows = vec![needs_you_row(gate_target("run1", "s1"))];
-        app.next_panel();
-        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Gates);
-        app.next_panel();
-        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
-    }
-
-    #[test]
-    fn prev_panel_workflow_column_cycles_backward() {
-        let mut app = make_test_app();
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Defs;
-        // No gates
         app.prev_panel();
         assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
     }
 
     #[test]
-    fn next_panel_step_tree_exits_to_list() {
+    fn workflow_column_tab_leaves_gates_when_there_are_none() {
         let mut app = make_test_app();
         app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Defs;
-        app.state.workflow_def_focus = WorkflowDefFocus::Steps;
+        app.state.workflows_focus = WorkflowsFocus::Gates;
         app.next_panel();
-        assert_eq!(app.state.workflow_def_focus, WorkflowDefFocus::List);
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
+        app.state.workflows_focus = WorkflowsFocus::Gates;
+        app.prev_panel();
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
+    }
+
+    #[test]
+    fn workflow_column_tab_alternates_gates_and_runs() {
+        let mut app = make_test_app();
+        app.state.column_focus = ColumnFocus::Workflow;
+        app.state.workflows_focus = WorkflowsFocus::Runs;
+        app.state.needs_you.rows = vec![needs_you_row(gate_target("run1", "s1"))];
+        app.next_panel();
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Gates);
+        app.next_panel();
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
+        app.prev_panel();
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Gates);
+        app.prev_panel();
+        assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
     }
 
     // ── move_up / move_down ───────────────────────────────────────────

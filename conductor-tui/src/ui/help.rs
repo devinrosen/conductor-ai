@@ -109,11 +109,8 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &crate::theme::Theme) {
         )),
         Line::from(""),
         help_line("H", "Toggle completed/cancelled runs", theme),
-        help_line("r", "Run selected workflow", theme),
-        help_line("v", "View workflow definition (Defs tab)", theme),
-        help_line("e", "Edit workflow definition in $EDITOR (Defs tab)", theme),
+        help_line("r / w", "Pick a workflow to run", theme),
         help_line("Space", "Collapse/expand run group (Runs tab)", theme),
-        help_line("l / →", "Toggle step tree pane (Defs tab)", theme),
         Line::from(""),
         Line::from(Span::styled(
             "Worktree Detail — Info Panel (Tab to switch)",
@@ -162,18 +159,6 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &crate::theme::Theme) {
         help_line("r", "Resume workflow run", theme),
         help_line("Enter", "Approve waiting gate step", theme),
         help_line("O", "Take over the step's agent session in tmux", theme),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Workflow Definition Detail",
-            Style::default()
-                .fg(theme.label_accent)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        help_line("j / k", "Scroll steps", theme),
-        help_line("r", "Run this workflow", theme),
-        help_line("e", "Edit in $EDITOR", theme),
-        help_line("Esc", "Back", theme),
         Line::from(""),
         Line::from(Span::styled(
             "Press Esc or ? to close",

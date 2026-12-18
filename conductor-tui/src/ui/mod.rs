@@ -8,7 +8,6 @@ mod needs_you;
 mod repo_detail;
 pub(crate) mod settings;
 mod workflow_column;
-mod workflow_def_detail;
 pub(crate) mod workflows;
 mod worktree_detail;
 
@@ -37,7 +36,6 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         View::RepoDetail => repo_detail::render(frame, body_area, state),
         View::WorktreeDetail => worktree_detail::render(frame, body_area, state),
         View::WorkflowRunDetail => workflows::render_run_detail(frame, body_area, state),
-        View::WorkflowDefDetail => workflow_def_detail::render(frame, body_area, state),
         View::Settings => settings::render(frame, body_area, state),
     }
 

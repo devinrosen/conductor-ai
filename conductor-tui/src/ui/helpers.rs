@@ -32,21 +32,9 @@ pub fn shorten_paths(summary: &str, worktree_path: &str, home_dir: Option<&str>)
     }
 }
 
-/// Format a workflow condition for display. Uses `step.marker` notation for
-/// step-marker conditions and the bare input name for boolean inputs.
-pub fn format_condition(c: &conductor_core::workflow::Condition) -> String {
-    match c {
-        conductor_core::workflow::Condition::StepMarker { step, marker } => {
-            format!("{step}.{marker}")
-        }
-        conductor_core::workflow::Condition::BoolInput { input } => input.clone(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::workflow::Condition;
 
     // ── visual_idx_with_headers ─────────────────────────────────────────
 
@@ -116,24 +104,5 @@ mod tests {
     fn shorten_paths_empty_worktree_path() {
         let result = shorten_paths("no change", "", None);
         assert_eq!(result, "no change");
-    }
-
-    // ── format_condition ────────────────────────────────────────────────
-
-    #[test]
-    fn format_condition_step_marker() {
-        let c = Condition::StepMarker {
-            step: "build".into(),
-            marker: "success".into(),
-        };
-        assert_eq!(format_condition(&c), "build.success");
-    }
-
-    #[test]
-    fn format_condition_bool_input() {
-        let c = Condition::BoolInput {
-            input: "dry_run".into(),
-        };
-        assert_eq!(format_condition(&c), "dry_run");
     }
 }
