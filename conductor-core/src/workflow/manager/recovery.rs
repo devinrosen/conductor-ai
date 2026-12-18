@@ -1392,6 +1392,8 @@ pub fn run_workflow_maintenance(
             Err(e) => tracing::warn!("claim_needs_resume_runs failed: {e}"),
         }
     }
+    // Last, so that it also sees the runs ended above.
+    crate::workflow::run_figures::record_missing_best_effort(conn);
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

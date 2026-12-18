@@ -1,6 +1,7 @@
 use crate::db::{active_workflow_parent_run_ids, query_collect};
 use crate::error::Result;
 use crate::workflow::manager::lease::ExpiredLeases;
+use crate::workflow::run_figures::record_missing_best_effort;
 
 use super::super::db::{row_to_agent_run, AGENT_RUN_SELECT};
 use super::super::log_parsing::try_recover_from_log;
@@ -61,6 +62,9 @@ impl<'a> AgentManager<'a> {
                AND status IN ('running', 'waiting', 'pending')",
             rusqlite::named_params! { ":ended_at": now, ":agent_run_id": agent_run_id },
         )?;
+        if changed > 0 {
+            record_missing_best_effort(self.conn);
+        }
         Ok(changed)
     }
 
@@ -125,6 +129,7 @@ impl<'a> AgentManager<'a> {
             tracing::warn!(
                 "reap_workflow_runs_with_dead_parent: failed {changed} workflow run(s) whose parent agent run is terminal"
             );
+            record_missing_best_effort(self.conn);
         }
         Ok(changed)
     }
@@ -593,6 +598,19 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("parent agent run reached terminal state"));
+    }
+
+    /// The reapers end runs in bulk, so they record what those cost and took afterwards.
+    #[test]
+    fn a_reaped_workflow_run_gets_its_figures() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let wf_run_id = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "running");
+        mgr.reap_orphaned_runs().unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, &wf_run_id)
+            .unwrap()
+            .unwrap();
+        assert!(run.figures.active_duration_ms.is_some());
     }
 
     /// A workflow_run in `waiting` status (which may carry a `blocked_on` value)

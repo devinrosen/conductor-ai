@@ -34,6 +34,31 @@ pub struct ConductorWorkflowRun {
     /// `conductor-stop:` line or a person's gate rejection (#3611; its status stays `failed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    #[serde(flatten)]
+    pub figures: RunFigures,
+}
+
+/// What a finished run cost and took, and how that ranks among the recent runs of its workflow.
+/// Computed when the run ends. Every field is `null` while the run is in progress.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunFigures {
+    /// The run's recorded cost in US dollars, including all its child runs, as
+    /// `conductor workflow run-stats` adds it up. `null` when no cost was recorded.
+    pub total_cost_usd: Option<f64>,
+    /// The time the run worked, in milliseconds: from its start to its end, less the time it
+    /// waited for a person at a gate, for a free queue slot, or for a usage limit to reset. Waits
+    /// in child runs count too. For runs that ended before conductor 0.35.0, only the time at
+    /// gates is left out, because the other waits weren't recorded.
+    pub active_duration_ms: Option<i64>,
+    /// How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, so a run
+    /// that cost more than all of them has 100. It is compared with the completed, failed and
+    /// stopped runs of the same workflow that started in the 30 days before it. Child runs and
+    /// top-level runs are compared separately, and dry runs are left out. `null` with fewer than
+    /// 20 such runs, without a cost, and for cancelled runs and dry runs.
+    pub cost_percentile: Option<f64>,
+    /// How the run's `active_duration_ms` ranks, by the same rule as `cost_percentile`.
+    pub duration_percentile: Option<f64>,
 }
 
 // What a waiting run is blocked on, in the shape `/api` and conductor 0.33 and earlier use:

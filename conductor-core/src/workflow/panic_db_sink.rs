@@ -43,7 +43,7 @@ fn record_panic_in_db(db_path: &Path, run_id: &str, msg: &str) {
                          panic recorded in per-run log only"
                     );
                 }
-                Ok(_) => {}
+                Ok(_) => super::run_figures::record_best_effort(&conn, run_id),
                 Err(e) => {
                     tracing::error!(run_id = %run_id, "engine_log: failed to record panic in DB: {e}");
                 }

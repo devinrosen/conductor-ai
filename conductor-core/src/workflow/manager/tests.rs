@@ -283,6 +283,7 @@ fn page_filter<'a>(
         repo_id: None,
         worktree_id: None,
         ticket: None,
+        min_percentile: None,
         include_inactive,
         include_dry_run: false,
         top_level_only: false,

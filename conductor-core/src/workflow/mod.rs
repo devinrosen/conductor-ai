@@ -17,6 +17,7 @@ pub(crate) mod gate_refusal;
 pub mod helpers;
 pub mod review_acceptance;
 pub mod review_report;
+pub(crate) mod run_figures;
 pub mod run_stats;
 pub use helpers::{format_waiting_on, gate_type_or_name, is_gate_step, is_waiting_gate};
 pub(crate) mod item_provider;
@@ -179,7 +180,7 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
-    ConductorWorkflowRun, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    ConductorWorkflowRun, RunFigures, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
     WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
     WorkflowRunStepWithMetrics,
 };

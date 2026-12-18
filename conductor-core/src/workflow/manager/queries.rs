@@ -698,6 +698,7 @@ pub fn list_active_workflow_runs(
             repo_id: None,
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             include_inactive: false,
             // This list has never hidden dry runs; a running smoke is active.
             include_dry_run: true,
@@ -736,6 +737,7 @@ pub fn list_all_workflow_runs_filtered_paginated(
             repo_id: None,
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             include_inactive: flags.include_inactive,
             include_dry_run: flags.include_dry_run,
             top_level_only: flags.top_level_only,
@@ -930,6 +932,7 @@ pub fn list_active_workflow_runs_for_repo(
             repo_id: Some(repo_id),
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             // A running smoke is genuinely active for its few seconds.
             include_inactive: false,
             include_dry_run: true,
@@ -990,6 +993,9 @@ pub struct WorkflowRunListFilter<'a> {
     /// or title, ignoring case for ASCII letters only. Blank text doesn't filter (see
     /// [`ticket_search_text`]).
     pub ticket: Option<&'a str>,
+    /// Restrict to finished runs whose cost or duration percentile is at least this
+    /// ([`crate::workflow::RunFigures`]).
+    pub min_percentile: Option<f64>,
     /// Include runs on merged and abandoned worktrees.
     pub include_inactive: bool,
     /// Include dry-run runs and their child runs.
@@ -1041,6 +1047,16 @@ pub fn list_workflow_runs_page(
              WHERE t.id IN (workflow_runs.ticket_id, worktrees.ticket_id) AND ({matches}))"
         ));
         params.extend(values.into_iter().map(rusqlite::types::Value::Text));
+    }
+    if let Some(min) = f.min_percentile {
+        // The same test for current figures as in `row_to_conductor_run`.
+        clauses.push(format!(
+            "(workflow_runs.cost_percentile >= ? OR workflow_runs.duration_percentile >= ?) \
+             AND workflow_runs.figures_ended_at = workflow_runs.ended_at \
+             AND workflow_runs.status IN ({TERMINAL_RUN_STATUSES_SQL})"
+        ));
+        params.push(rusqlite::types::Value::Real(min));
+        params.push(rusqlite::types::Value::Real(min));
     }
     if !f.include_inactive {
         clauses.push(format!("({ACTIVE_WORKTREE_GUARD})"));

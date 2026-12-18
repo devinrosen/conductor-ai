@@ -1351,6 +1351,7 @@ mod tests {
             default_bot_name: None,
             usage_limit: None,
             stop_reason: None,
+            figures: Default::default(),
         }
     }
 

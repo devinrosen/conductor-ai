@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::parse_time;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
+use crate::workflow::run_figures::{open_wait, WaitKind};
 use crate::workflow::ConductorWorkflowRun;
 
 /// A usage-limit failure found on a run.
@@ -270,6 +271,12 @@ pub fn record_usage_limit_failure(
     let Some(hit) = detect_usage_limit(conn, run_id, since, now)? else {
         return Ok(None);
     };
+    // Before the return below: a person can resume a run whose reset time is unknown. Without a
+    // resume the wait stays open, and covers none of the run.
+    let stopped_at = run.ended_at.clone().unwrap_or_else(|| now.to_rfc3339());
+    if let Err(e) = open_wait(conn, run_id, WaitKind::UsageLimit, &stopped_at) {
+        tracing::warn!(run_id, "could not record the run's usage-limit pause: {e}");
+    }
     let Some(resets_at) = hit.resets_at else {
         tracing::warn!(
             run_id,
@@ -483,6 +490,42 @@ mod tests {
             rec.0.borrow().as_slice(),
             &[("r1".to_string(), at(900).to_rfc3339())]
         );
+    }
+
+    #[test]
+    fn a_detected_limit_opens_a_wait_even_without_a_reset_time() {
+        let conn = create_test_conn();
+        failed_run(&conn);
+        conn.execute(
+            "UPDATE workflow_runs SET ended_at = ?1",
+            [at(15).to_rfc3339()],
+        )
+        .unwrap();
+        let waits = || -> Vec<(String, String, bool)> {
+            crate::db::query_collect(
+                &conn,
+                "SELECT kind, started_at, ended_at IS NULL FROM workflow_run_waits",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let rec = Recorder::default();
+        let run = || {
+            record_usage_limit_failure(&conn, &Config::default(), "r1", at(0), at(20), &rec)
+                .unwrap()
+        };
+        // Another failure is no pause.
+        add_agent(&conn, "a0", "p1", "failed", "boom", 5);
+        assert!(run().is_none());
+        assert!(waits().is_empty());
+
+        add_agent(&conn, "a1", "p1", "failed", "You've hit your limit", 10);
+        assert!(run().is_none());
+        let since = at(15).to_rfc3339();
+        assert_eq!(waits(), [("usage_limit".to_string(), since.clone(), true)]);
+        crate::workflow::mark_run_resuming(&conn, "r1").unwrap();
+        assert_eq!(waits(), [("usage_limit".to_string(), since, false)]);
     }
 
     #[test]

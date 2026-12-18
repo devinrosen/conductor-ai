@@ -161,6 +161,8 @@ struct AgentRow {
     prompt: String,
     started_at: Option<DateTime<Utc>>,
     usage: Usage,
+    /// Whether the row has a cost. `usage.cost_usd` is 0 without one.
+    has_cost: bool,
 }
 
 fn parse_ts(s: Option<&str>) -> Option<DateTime<Utc>> {
@@ -285,12 +287,13 @@ const AGENT_COLS: &str = "id, prompt, started_at, cost_usd, num_turns, input_tok
 
 fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
     let started: Option<String> = r.get(2)?;
+    let cost_usd: Option<f64> = r.get(3)?;
     Ok(AgentRow {
         id: r.get(0)?,
         prompt: r.get(1)?,
         started_at: parse_ts(started.as_deref()),
         usage: Usage {
-            cost_usd: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+            cost_usd: cost_usd.unwrap_or(0.0),
             num_turns: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             input_tokens: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
             output_tokens: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
@@ -298,6 +301,7 @@ fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
             cache_creation_input_tokens: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
             agent_runs: 1,
         },
+        has_cost: cost_usd.is_some(),
     })
 }
 
@@ -328,7 +332,8 @@ struct Tree {
     unattributed: Usage,
 }
 
-fn load_tree(conn: &Connection, root_ids: &[String]) -> Result<Tree> {
+/// The root runs and every child run below them, each parent before its children.
+fn load_runs(conn: &Connection, root_ids: &[String]) -> Result<Vec<RunRow>> {
     let mut runs: Vec<RunRow> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for root in root_ids {
@@ -345,18 +350,21 @@ fn load_tree(conn: &Connection, root_ids: &[String]) -> Result<Tree> {
             queue.extend(kids);
         }
     }
+    Ok(runs)
+}
 
-    let mut steps: Vec<StepRow> = Vec::new();
-    for r in &runs {
-        steps.extend(load_steps(conn, &r.id)?);
-    }
-
-    // Agent runs: every run the workflow runs created (they share the run's synthetic
-    // parent agent run), plus any a step links that lives elsewhere.
+/// The agent runs of `runs`, and the workflow run each belongs to: every run the workflow runs
+/// created (they share the run's synthetic parent agent run), plus any a step links that lives
+/// elsewhere. `step_links` has each step's workflow run and `child_run_id`.
+fn load_agents<'a>(
+    conn: &Connection,
+    runs: &[RunRow],
+    step_links: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(Vec<AgentRow>, HashMap<String, String>)> {
     let mut agents: Vec<AgentRow> = Vec::new();
     let mut agent_ids: HashSet<String> = HashSet::new();
     let mut parent_to_run: HashMap<&str, &str> = HashMap::new();
-    for r in &runs {
+    for r in runs {
         parent_to_run.entry(&r.parent_run_id).or_insert(&r.id);
     }
     let mut agent_run_of: HashMap<String, String> = HashMap::new();
@@ -369,17 +377,51 @@ fn load_tree(conn: &Connection, root_ids: &[String]) -> Result<Tree> {
         }
     }
     let run_ids: HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-    for s in &steps {
-        if let Some(c) = &s.child_run_id {
-            if !agent_ids.contains(c) && !run_ids.contains(c.as_str()) {
-                if let Some(a) = load_agent_by_id(conn, c)? {
-                    agent_ids.insert(a.id.clone());
-                    agent_run_of.insert(a.id.clone(), s.run_id.clone());
-                    agents.push(a);
-                }
+    for (run_id, child) in step_links {
+        if !agent_ids.contains(child) && !run_ids.contains(child) {
+            if let Some(a) = load_agent_by_id(conn, child)? {
+                agent_ids.insert(a.id.clone());
+                agent_run_of.insert(a.id.clone(), run_id.to_string());
+                agents.push(a);
             }
         }
     }
+    Ok((agents, agent_run_of))
+}
+
+/// The cost `run-stats` reports for `run_id`, its child runs included, or `None` when no agent
+/// run in the tree has a recorded cost. Reads no step outputs, which can be large.
+pub(crate) fn tree_cost(conn: &Connection, run_id: &str) -> Result<Option<f64>> {
+    let runs = load_runs(conn, &[run_id.to_string()])?;
+    let mut links: Vec<(&str, String)> = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT child_run_id FROM workflow_run_steps \
+         WHERE workflow_run_id = ?1 AND child_run_id IS NOT NULL",
+    )?;
+    for r in &runs {
+        for child in stmt.query_map(params![r.id], |row| row.get(0))? {
+            links.push((r.id.as_str(), child?));
+        }
+    }
+    let (agents, _) = load_agents(conn, &runs, links.iter().map(|(r, c)| (*r, c.as_str())))?;
+    let mut costs = agents
+        .iter()
+        .filter(|a| a.has_cost)
+        .map(|a| a.usage.cost_usd)
+        .peekable();
+    Ok(costs.peek().is_some().then(|| costs.sum()))
+}
+
+fn load_tree(conn: &Connection, root_ids: &[String]) -> Result<Tree> {
+    let runs = load_runs(conn, root_ids)?;
+    let mut steps: Vec<StepRow> = Vec::new();
+    for r in &runs {
+        steps.extend(load_steps(conn, &r.id)?);
+    }
+    let links = steps
+        .iter()
+        .filter_map(|s| Some((s.run_id.as_str(), s.child_run_id.as_deref()?)));
+    let (agents, agent_run_of) = load_agents(conn, &runs, links)?;
 
     // Attribute.
     let mut by_child: HashMap<&str, usize> = HashMap::new();
@@ -1506,6 +1548,34 @@ mod tests {
         let conn = db();
         let err = collect_run_stats(&conn, &["nope".to_string()]).unwrap_err();
         assert!(matches!(err, ConductorError::WorkflowRunNotFound { .. }));
+    }
+
+    #[test]
+    fn tree_cost_is_the_run_stats_total() {
+        let conn = db();
+        two_cycle_fixture(&conn);
+        // A failed first attempt that no step links any more, and a linked run that lives
+        // elsewhere.
+        agent(&conn, "retry", "PA", "implement", 1, 0.75, 5);
+        step(&conn, "x", "C1", "extra", 0, 5, 6, Some("ax"), None);
+        agent(&conn, "ax", "elsewhere", "extra", 5, 0.125, 5);
+        for root in ["R", "C1", "C2"] {
+            let total = collect_run_stats(&conn, &[root.to_string()])
+                .unwrap()
+                .usage
+                .cost_usd;
+            let cost = tree_cost(&conn, root).unwrap().unwrap();
+            assert!((cost - total).abs() < 1e-9, "{root}: {cost} != {total}");
+        }
+
+        // Unknown is not free: only a tree with no recorded cost at all has none.
+        conn.execute("UPDATE agent_runs SET cost_usd = NULL WHERE id != 'a0'", [])
+            .unwrap();
+        assert_eq!(tree_cost(&conn, "R").unwrap(), Some(1.0));
+        assert_eq!(tree_cost(&conn, "C1").unwrap(), None);
+        conn.execute("UPDATE agent_runs SET cost_usd = 0 WHERE id = 'ra1'", [])
+            .unwrap();
+        assert_eq!(tree_cost(&conn, "C1").unwrap(), Some(0.0));
     }
 
     #[test]

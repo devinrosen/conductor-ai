@@ -281,7 +281,8 @@ pub struct GateRejectRequest {
 /// Query params for GET /api/workflows/runs
 #[derive(Deserialize, utoipa::IntoParams)]
 pub struct ListAllRunsQuery {
-    /// Comma-separated list of statuses. Defaults to running, waiting, pending (owned by the manager layer).
+    /// Comma-separated list of statuses. Defaults to running, waiting, pending (owned by the manager layer),
+    /// or with `min_percentile` to completed, failed, stopped.
     pub status: Option<String>,
     /// Filter by repo id or slug. When provided, only runs associated with this repo are returned.
     pub repo: Option<String>,
@@ -305,23 +306,32 @@ pub struct ListAllRunsQuery {
     /// doesn't find 410. Other text matches any part of the key or title, ignoring case. Blank
     /// text doesn't filter.
     pub ticket: Option<String>,
+    /// Find outliers: only finished runs whose `cost_percentile` or `duration_percentile` is at
+    /// least this, from 0 to 100. Without a `status`, completed, failed and stopped runs are
+    /// listed, because a run in progress has no percentiles.
+    pub min_percentile: Option<f64>,
 }
 
 /// Response header naming the filters applied to a run list, so a client can tell a filtered
 /// answer from that of an older server, which ignores the parameters and never sends it.
 const FILTERS_HEADER: &str = "x-conductor-filters";
 
-/// The [`FILTERS_HEADER`] header, or no header when neither filter is applied.
-fn applied_filters_header(top_level_only: bool, ticket: bool) -> HeaderMap {
-    let value = match (top_level_only, ticket) {
-        (true, true) => "top_level_only, ticket",
-        (true, false) => "top_level_only",
-        (false, true) => "ticket",
-        (false, false) => return HeaderMap::new(),
-    };
+/// The [`FILTERS_HEADER`] header, or no header when no filter is applied.
+fn applied_filters_header(top_level_only: bool, ticket: bool, min_percentile: bool) -> HeaderMap {
+    let applied: Vec<&str> = [
+        ("top_level_only", top_level_only),
+        ("ticket", ticket),
+        ("min_percentile", min_percentile),
+    ]
+    .into_iter()
+    .filter_map(|(name, applied)| applied.then_some(name))
+    .collect();
+    if applied.is_empty() {
+        return HeaderMap::new();
+    }
     HeaderMap::from_iter([(
         axum::http::HeaderName::from_static(FILTERS_HEADER),
-        HeaderValue::from_static(value),
+        HeaderValue::from_str(&applied.join(", ")).expect("parameter names are visible ASCII"),
     )])
 }
 
@@ -352,12 +362,12 @@ fn default_include_inactive(
         (status = 200, description = "List of workflow runs", body = Vec<WorkflowRunResponse>,
             headers(
                 ("X-Conductor-Filters" = String, description = "The filters applied to this \
-                    response, out of `top_level_only` and `ticket`, in that order and separated \
-                    by a comma and a space. Absent when neither is applied, and from older \
-                    servers, which ignore both parameters.")
+                    response, out of `top_level_only`, `ticket` and `min_percentile`, in that \
+                    order and separated by a comma and a space. Absent when none is applied. A \
+                    filter that was asked for and isn't named was ignored by an older server.")
             )
         ),
-        (status = 400, description = "Unknown or empty status (JSON), or malformed query string (plain text)",
+        (status = 400, description = "Unknown or empty status or a `min_percentile` outside 0 to 100 (JSON), or malformed query string (plain text)",
             content((ErrorResponse = "application/json"), (String = "text/plain"))),
         (status = 404, description = "Repo not found", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
@@ -366,15 +376,32 @@ fn default_include_inactive(
 )]
 /// List workflow runs, newest first, with their active steps and time estimates.
 ///
-/// Without a `status`, only runs that are running, waiting or pending are listed.
+/// Without a `status`, only runs that are running, waiting or pending are listed, or with
+/// `min_percentile` only those that completed, failed or stopped.
 pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
 ) -> Result<(HeaderMap, Json<Vec<WorkflowRunResponse>>), ApiError> {
     use std::str::FromStr;
 
+    // NaN is in no range.
+    if params
+        .min_percentile
+        .is_some_and(|min| !(0.0..=100.0).contains(&min))
+    {
+        return Err(ApiError::Core(ConductorError::InvalidInput(
+            "min_percentile must be a number from 0 to 100".into(),
+        )));
+    }
+
     let raw = params.status.as_deref().unwrap_or("");
-    let statuses: Vec<WorkflowRunStatus> = if raw.is_empty() {
+    let statuses: Vec<WorkflowRunStatus> = if raw.is_empty() && params.min_percentile.is_some() {
+        vec![
+            WorkflowRunStatus::Completed,
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Stopped,
+        ]
+    } else if raw.is_empty() {
         vec![]
     } else {
         raw.split(',')
@@ -425,6 +452,7 @@ pub async fn list_all_workflow_runs_handler(
             repo_id: repo_id.as_deref(),
             worktree_id: params.worktree.as_deref(),
             ticket,
+            min_percentile: params.min_percentile,
             include_inactive,
             include_dry_run: params.include_dry_run.unwrap_or(false),
             top_level_only,
@@ -603,7 +631,7 @@ pub async fn list_all_workflow_runs_handler(
         .collect();
 
     Ok((
-        applied_filters_header(top_level_only, ticket.is_some()),
+        applied_filters_header(top_level_only, ticket.is_some(), params.min_percentile.is_some()),
         Json(responses),
     ))
 }
@@ -1500,6 +1528,115 @@ mod tests {
         assert_eq!(search("ticket=41&include_inactive=true"), runs);
     }
 
+    /// Give a finished run its figures, as they are stored when it ends.
+    fn set_percentiles(state: &AppState, id: &str, cost: Option<f64>, duration: Option<f64>) {
+        state
+            .db
+            .blocking_lock()
+            .execute(
+                "UPDATE workflow_runs SET ended_at = '2025-01-01T01:00:00Z', \
+                 figures_ended_at = '2025-01-01T01:00:00Z', tree_cost_usd = 1.5, \
+                 active_duration_ms = 600000, cost_percentile = ?1, duration_percentile = ?2 \
+                 WHERE id = ?3",
+                rusqlite::params![cost, duration, id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn runs_min_percentile_finds_outliers_on_either_measure() {
+        use WorkflowRunStatus::*;
+        let state = seeded_state();
+        let runs = seed_runs(&state, "w1", Completed, 7, 0);
+        let figures = [
+            (Some(95.0), Some(10.0)),
+            (Some(10.0), Some(90.0)),
+            (Some(89.96), Some(89.0)),
+            (None, None),
+            (None, Some(100.0)),
+            (Some(99.0), None),
+        ];
+        for (id, (cost, duration)) in runs.iter().zip(figures) {
+            set_percentiles(&state, id, cost, duration);
+        }
+        // Resumed and ended again since its figures were stored.
+        set_percentiles(&state, &runs[6], Some(99.0), Some(99.0));
+        state
+            .db
+            .blocking_lock()
+            .execute(
+                "UPDATE workflow_runs SET ended_at = '2025-01-02T00:00:00Z' WHERE id = ?1",
+                [&runs[6]],
+            )
+            .unwrap();
+        let failed = seed_runs(&state, "w1", Failed, 1, 10);
+        set_percentiles(&state, &failed[0], Some(91.0), None);
+        seed_runs(&state, "w1", Running, 1, 11);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let list = |query: &str| {
+            let uri = format!("/api/workflows/runs?{query}");
+            let (status, body) = rt.block_on(get_response(&uri, state.clone()));
+            assert_eq!(status, StatusCode::OK, "{query}");
+            body
+        };
+        // Newest first. Without a status, every kind of finished run is listed.
+        let want = [&failed[0], &runs[5], &runs[4], &runs[1], &runs[0]];
+        assert_eq!(ids_of(&list("min_percentile=90")), want.map(String::clone));
+        assert_eq!(
+            ids_of(&list("min_percentile=90&status=failed")),
+            [failed[0].clone()]
+        );
+        assert!(ids_of(&list("min_percentile=90&status=running")).is_empty());
+        assert_eq!(ids_of(&list("min_percentile=90&repo=test-repo")).len(), 5);
+
+        let mut paged = Vec::new();
+        for (offset, len) in [(0, 2), (2, 2), (4, 1), (6, 0)] {
+            let page = ids_of(&list(&format!(
+                "min_percentile=90&limit=2&offset={offset}"
+            )));
+            assert_eq!(page.len(), len, "offset {offset}");
+            paged.extend(page);
+        }
+        assert_eq!(paged, want.map(String::clone));
+
+        // The fields, and none for figures that are out of date.
+        let body = list("status=completed");
+        let run = |id: &str| {
+            let runs = body.as_array().unwrap();
+            runs.iter().find(|r| r["id"] == id).unwrap().clone()
+        };
+        let outlier = run(&runs[0]);
+        assert_eq!(outlier["total_cost_usd"], 1.5);
+        assert_eq!(outlier["active_duration_ms"], 600_000);
+        assert_eq!(outlier["cost_percentile"], 95.0);
+        assert_eq!(outlier["duration_percentile"], 10.0);
+        let resumed = run(&runs[6]);
+        for key in [
+            "total_cost_usd",
+            "active_duration_ms",
+            "cost_percentile",
+            "duration_percentile",
+        ] {
+            assert!(resumed[key].is_null(), "{key}: {resumed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_min_percentile_outside_0_to_100_is_400() {
+        for value in ["101", "-1", "NaN"] {
+            let uri = format!("/api/workflows/runs?min_percentile={value}");
+            let (status, body) = get_response(&uri, empty_state()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert_error_contains(&body, "min_percentile");
+        }
+        for value in ["0", "100"] {
+            let uri = format!("/api/workflows/runs?min_percentile={value}");
+            let (status, _) = get_response(&uri, empty_state()).await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+        }
+    }
+
     #[tokio::test]
     async fn runs_filters_header_names_the_applied_filters() {
         for (query, want) in [
@@ -1512,6 +1649,11 @@ mod tests {
             (
                 "?ticket=41&top_level_only=true",
                 Some("top_level_only, ticket"),
+            ),
+            ("?min_percentile=90", Some("min_percentile")),
+            (
+                "?min_percentile=0&ticket=41&top_level_only=true",
+                Some("top_level_only, ticket, min_percentile"),
             ),
         ] {
             let uri = format!("/api/workflows/runs{query}");

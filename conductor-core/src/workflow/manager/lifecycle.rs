@@ -9,6 +9,7 @@ use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
 
+use crate::workflow::run_figures::{close_waits, record_best_effort};
 use crate::workflow::types::ConductorWorkflowRun;
 use crate::workflow::{extract_workflow_title, WorkflowRun};
 use crate::workflow::{WorkflowRunStatus, WorkflowStepStatus};
@@ -111,6 +112,7 @@ pub fn create_workflow_run_with_targets(
         default_bot_name: None,
         usage_limit: None,
         stop_reason: None,
+        figures: Default::default(),
     })
 }
 
@@ -289,6 +291,8 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
         ),
         named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
     )?;
+    // The pause for a usage limit ends here, and so does a slot wait whose engine died.
+    close_waits(&tx, workflow_run_id, None, Utc::now())?;
     tx.commit()?;
     Ok(())
 }
@@ -331,7 +335,7 @@ fn write_status(
 
     // Always clear blocked_on — the only way to enter Waiting (which sets
     // blocked_on) is through set_waiting_on().
-    Ok(conn.execute(
+    let changed = conn.execute(
         "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
              ended_at = :ended_at, blocked_on = NULL, error = :error \
          WHERE id = :id AND (:only_from IS NULL OR status = :only_from)",
@@ -343,7 +347,11 @@ fn write_status(
             ":id": workflow_run_id,
             ":only_from": only_from,
         ],
-    )?)
+    )?;
+    if changed > 0 && status.is_terminal() {
+        record_best_effort(conn, workflow_run_id);
+    }
+    Ok(changed)
 }
 
 /// [`update_workflow_status`], guarded like runkon's run-status writes: a run that already
@@ -438,6 +446,7 @@ fn cancel_pending_usage_resume(
         ),
         named_params![":now": now, ":reason": reason, ":id": run_id],
     )?;
+    record_best_effort(conn, run_id);
     Ok(())
 }
 
