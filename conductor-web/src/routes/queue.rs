@@ -204,8 +204,11 @@ pub async fn move_queue_item(
     body: Bytes,
 ) -> Result<Json<QueueStatus>, ApiError> {
     super::ensure_loopback(peer, "queue move")?;
-    let invalid =
-        |e: String| ApiError::Core(ConductorError::InvalidInput(format!("invalid request body: {e}")));
+    let invalid = |e: String| {
+        ApiError::Core(ConductorError::InvalidInput(format!(
+            "invalid request body: {e}"
+        )))
+    };
     let (placement, anchor) = serde_json::from_slice::<QueueMoveRequest>(&body)
         .map_err(|e| invalid(e.to_string()))?
         .anchor()

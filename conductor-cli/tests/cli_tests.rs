@@ -5108,7 +5108,9 @@ fn queue_add_placement_refusals_and_block_move() {
     };
 
     conductor_cmd(home.path())
-        .args(["queue", "add", "alpha", "4", "--before", "1", "--after", "2"])
+        .args([
+            "queue", "add", "alpha", "4", "--before", "1", "--after", "2",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));

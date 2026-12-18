@@ -1863,7 +1863,8 @@ async fn contract_queue_move_reorders_and_returns_the_queue() {
             .map(|i| i["ticket"].clone())
             .collect()
     };
-    let (status, body) = post_move(&server.base, &ids[2], &json!({"after": ids[0]}).to_string()).await;
+    let (status, body) =
+        post_move(&server.base, &ids[2], &json!({"after": ids[0]}).to_string()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(keys(&body), keys(&listed));
     assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
@@ -1871,7 +1872,12 @@ async fn contract_queue_move_reorders_and_returns_the_queue() {
     let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(shown(&again), shown(&body));
 
-    let (status, body) = post_move(&server.base, &ids[1], &json!({"before": ids[0]}).to_string()).await;
+    let (status, body) = post_move(
+        &server.base,
+        &ids[1],
+        &json!({"before": ids[0]}).to_string(),
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(shown(&body), [json!("2"), json!("1"), json!("3")]);
     assert_eq!(queued_tickets(&conn), ["2", "1", "3"]);

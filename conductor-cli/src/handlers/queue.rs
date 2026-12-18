@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind,
-    QueueState, RunnerStatus, StatusEntry,
+    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
+    RunnerStatus, StatusEntry,
 };
 
 use crate::color::{self, Painter};

@@ -504,11 +504,26 @@ mod tests {
     fn move_refuses_itself_an_unqueued_ticket_and_a_bad_placement() {
         let (_f, c) = queued_three();
         let cases = [
-            (json!({"ticket": "alpha#1", "after": "alpha#1"}), "relative to itself"),
-            (json!({"ticket": ["alpha#1", "alpha#2"], "before": "2"}), "relative to itself"),
-            (json!({"ticket": "alpha#4", "after": "alpha#1"}), "no queue item matches"),
-            (json!({"ticket": "alpha#1", "after": "alpha#4"}), "no queue item matches"),
-            (json!({"ticket": "alpha#1", "before": "2", "after": "3"}), "not both"),
+            (
+                json!({"ticket": "alpha#1", "after": "alpha#1"}),
+                "relative to itself",
+            ),
+            (
+                json!({"ticket": ["alpha#1", "alpha#2"], "before": "2"}),
+                "relative to itself",
+            ),
+            (
+                json!({"ticket": "alpha#4", "after": "alpha#1"}),
+                "no queue item matches",
+            ),
+            (
+                json!({"ticket": "alpha#1", "after": "alpha#4"}),
+                "no queue item matches",
+            ),
+            (
+                json!({"ticket": "alpha#1", "before": "2", "after": "3"}),
+                "not both",
+            ),
             (json!({"ticket": "alpha#1"}), "exactly one"),
             (json!({"after": "alpha#1"}), "ticket"),
         ];

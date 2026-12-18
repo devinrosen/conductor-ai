@@ -624,7 +624,9 @@ fn a_placed_add_puts_the_new_tickets_after_the_anchor_in_order() {
     let f = Fixture::new();
     queue_alpha(&f, 3);
     let new = [f.ticket("alpha", "8"), f.ticket("alpha", "9")];
-    let at = resolve_anchor(&f.conn, None, Some("alpha#1")).unwrap().unwrap();
+    let at = resolve_anchor(&f.conn, None, Some("alpha#1"))
+        .unwrap()
+        .unwrap();
     let report = add_items_placed(
         &f.conn,
         &f.repo("alpha"),
@@ -649,7 +651,10 @@ fn a_placed_add_puts_the_new_tickets_after_the_anchor_in_order() {
     let positions: Vec<i64> = report.added.iter().map(|i| i.position).collect();
     assert_eq!(positions, [1, 2]);
     let json = serde_json::to_value(&report).unwrap();
-    assert_eq!(json["placed"], json!({"placement": "after", "anchor": "alpha#1"}));
+    assert_eq!(
+        json["placed"],
+        json!({"placement": "after", "anchor": "alpha#1"})
+    );
 }
 
 #[test]
@@ -772,9 +777,14 @@ fn move_items_refuses_an_anchor_in_the_block_or_an_unknown_id() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("relative to itself"), "{err}");
-    let err = move_items(&f.conn, &[id("1"), crate::new_id()], Placement::After, &id("3"))
-        .unwrap_err()
-        .to_string();
+    let err = move_items(
+        &f.conn,
+        &[id("1"), crate::new_id()],
+        Placement::After,
+        &id("3"),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("not found"), "{err}");
     let err = move_items(&f.conn, &[id("1")], Placement::After, &crate::new_id())
         .unwrap_err()
