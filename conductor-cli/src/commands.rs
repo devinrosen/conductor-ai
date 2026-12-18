@@ -422,8 +422,29 @@ pub enum QueueCommands {
         #[arg(long)]
         foreground: bool,
     },
-    /// Ask the queue runner to stop starting items and exit. Runs already started keep going
+    /// Ask the queue runner to stop starting items and exit. Runs already started keep going,
+    /// but a stopped runner records none of them ending and merges nothing. To hold the queue
+    /// and keep the runner up, use `queue pause`
     Stop,
+    /// Pause the queue: the runner keeps running, records the runs that end, resumes runs after
+    /// a usage limit or a dead engine and keeps its claim, but starts no ticket run and no
+    /// ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run`
+    /// and holds with no runner running. Pausing a paused queue replaces the pause
+    Pause {
+        /// Why the queue is paused (at most 200 characters), shown by `queue status`
+        #[arg(long)]
+        reason: Option<String>,
+        /// End the pause by itself after this long: 30m, 2h, 1d (at most 30 days). Without
+        /// it the pause lasts until `queue resume`
+        #[arg(long = "for", value_name = "DURATION")]
+        for_: Option<String>,
+        /// Still merge approved items while paused, so the queue drains. Without it they wait
+        /// too
+        #[arg(long)]
+        let_merges_finish: bool,
+    },
+    /// End the queue pause: the runner's next poll starts the next item
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -1410,6 +1431,39 @@ mod tests {
             argv.extend_from_slice(bad);
             assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn test_queue_pause_and_resume_parse() {
+        match queue_command(&[
+            "pause",
+            "--reason",
+            "cutting 0.34.2",
+            "--for",
+            "2h",
+            "--let-merges-finish",
+        ]) {
+            QueueCommands::Pause {
+                reason,
+                for_,
+                let_merges_finish,
+            } => {
+                assert_eq!(reason.as_deref(), Some("cutting 0.34.2"));
+                assert_eq!(for_.as_deref(), Some("2h"));
+                assert!(let_merges_finish);
+            }
+            _ => panic!("expected pause"),
+        }
+        match queue_command(&["pause"]) {
+            QueueCommands::Pause {
+                reason,
+                for_,
+                let_merges_finish,
+            } => assert!(reason.is_none() && for_.is_none() && !let_merges_finish),
+            _ => panic!("expected pause"),
+        }
+        assert!(matches!(queue_command(&["resume"]), QueueCommands::Resume));
+        assert!(Cli::try_parse_from(["conductor", "queue", "resume", "--reason", "x"]).is_err());
     }
 
     #[test]

@@ -20,6 +20,10 @@
 //! returns `parked`. It doesn't keep a wait from returning `runner_gone`: the runner has nothing
 //! to do for it.
 //!
+//! While the queue is paused (#4040), the items the pause holds (`pending`, `ready`, and
+//! `approved` when merges wait too) aren't left to run: a paused queue with nothing in flight
+//! returns `nothing_to_run`, listing them with the cause `paused`.
+//!
 //! Each item carries `run_status`, the status of its own run (#3951), read the same way as for
 //! `queue status`. The outcomes don't use it: only the runner writes item states, so with the
 //! runner stopped an item whose run ended still counts as left to run and the wait returns
@@ -34,6 +38,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::after::waiting_after;
+use super::item_wait::idle_while_paused;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
@@ -125,6 +130,8 @@ pub enum QueueWaitCause {
     Dependency,
     /// Left to run, with no runner to run it.
     LeftToRun,
+    /// Held by the queue pause (#4040): it goes on once the queue is resumed.
+    Paused,
 }
 
 impl QueueWaitCause {
@@ -209,12 +216,13 @@ pub struct QueueWaitSummary {
     pub waited_secs: u64,
     /// The repos the wait was limited to. Empty means every repo.
     pub repos: Vec<String>,
-    /// How many items are left to run in those repos.
+    /// How many items are left to run in those repos. The items the queue pause holds don't
+    /// count (#4040).
     pub remaining: usize,
     pub runner: RunnerStatus,
     /// The items behind the outcome, in queue order: every gated, failed and sign-off one, or the
     /// stranded ones when the runner is gone. With nothing left to run, the items parked
-    /// behind another repo's item. Empty after a timeout.
+    /// behind another repo's item and the ones the queue pause holds. Empty after a timeout.
     pub items: Vec<QueueWaitItem>,
 }
 
@@ -243,9 +251,24 @@ fn evaluate(
         items.retain(|i| ids.contains(&i.repo_id));
     }
     let now = Utc::now();
+    // An item the queue pause holds (#4040) isn't left to run while the pause lasts: a paused
+    // queue with nothing in flight has nothing to run. That includes an `approved` item whose
+    // merge is held after one the pause keeps from starting.
+    let held = |i: &QueueItem| {
+        runner
+            .pause
+            .as_ref()
+            .is_some_and(|p| idle_while_paused(i, p))
+    };
     // An item being fixed is left to run, but not for the runner (#3877).
-    let remaining = items.iter().filter(|i| item_left_to_run(i, now)).count();
-    let for_runner = items.iter().filter(|i| i.state.is_left_to_run()).count();
+    let remaining = items
+        .iter()
+        .filter(|i| item_left_to_run(i, now) && !held(i))
+        .count();
+    let for_runner = items
+        .iter()
+        .filter(|i| i.state.is_left_to_run() && !held(i))
+        .count();
 
     let mut need_person = Vec::new();
     let mut others = Vec::new();
@@ -261,11 +284,18 @@ fn evaluate(
         else {
             continue;
         };
+        let cause = if cause == QueueWaitCause::LeftToRun && held(&item) {
+            QueueWaitCause::Paused
+        } else {
+            cause
+        };
         let list = match cause {
             QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
                 &mut need_person
             }
-            QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
+            QueueWaitCause::Dependency | QueueWaitCause::LeftToRun | QueueWaitCause::Paused => {
+                &mut others
+            }
         };
         let waiting_after = waiting_after(conn, &item);
         list.push(QueueWaitItem {
@@ -288,7 +318,7 @@ fn evaluate(
         };
         (Some(outcome), need_person)
     } else if remaining == 0 {
-        // Only dependency parks can be in `others` here.
+        // Only dependency parks and items held by the queue pause can be in `others` here.
         (Some(QueueWaitOutcome::NothingToRun), others)
     } else if !runner.running && for_runner > 0 {
         others.retain(|i| i.cause == QueueWaitCause::LeftToRun);
@@ -489,6 +519,12 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             (QueueWaitCause::Dependency, _) => {
                 out.push_str(&format!("waiting: {label}: {reason}\n"));
             }
+            (QueueWaitCause::Paused, _) => {
+                out.push_str(&format!(
+                    "held by the queue pause: {label} ({})\n",
+                    w.item.state
+                ));
+            }
             (QueueWaitCause::LeftToRun, _) => {
                 let lag = w.run_lag().map(|l| format!("; {l}")).unwrap_or_default();
                 out.push_str(&format!("left to run: {label} ({}{lag})\n", w.item.state));
@@ -528,6 +564,19 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 };
                 out.push_str(&format!("  next: {command}\n"));
             }
+        }
+    }
+    if s.outcome == QueueWaitOutcome::NothingToRun {
+        if let Some(pause) = &s.runner.pause {
+            let reason = pause
+                .reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "the queue is paused since {}{reason}\nnext: conductor queue resume\n",
+                pause.since
+            ));
         }
     }
     if s.outcome == QueueWaitOutcome::RunnerGone {
@@ -954,6 +1003,109 @@ mod tests {
         // Over the whole queue the root is the one that needs a person.
         let s = f.wait(&[]);
         assert_eq!(causes(&s), [("beta#9".to_string(), QueueWaitCause::Parked)]);
+    }
+
+    fn pause(f: &Fixture, let_merges_finish: bool) {
+        crate::queue::pause_queue(
+            &f.conn,
+            &crate::queue::PauseRequest {
+                reason: Some("cutting a release".into()),
+                for_: None,
+                let_merges_finish,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_paused_queue_with_nothing_in_flight_has_nothing_to_run() {
+        let f = Fixture::new();
+        f.set(QueueState::Ready, &["alpha#2"]);
+        pause(&f, false);
+
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.remaining, 0);
+        assert_eq!(
+            causes(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::Paused),
+                ("alpha#2".to_string(), QueueWaitCause::Paused),
+                ("alpha#3".to_string(), QueueWaitCause::Paused),
+            ]
+        );
+        assert!(s.runner.pause.is_some());
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains("held by the queue pause: alpha#2 (ready)"),
+            "{text}"
+        );
+        assert!(text.contains("next: conductor queue resume"), "{text}");
+        let v = wait_json(&s);
+        assert_eq!(v["items"][0]["cause"], "paused");
+        assert_eq!(v["runner"]["pause"]["reason"], "cutting a release");
+
+        // With no runner either, the pause is the answer, not a gone runner.
+        f.no_runner();
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::NothingToRun);
+    }
+
+    #[test]
+    fn a_paused_queue_waits_for_what_is_in_flight() {
+        let f = Fixture::new();
+        f.set(QueueState::Running, &["alpha#1"]);
+        pause(&f, false);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 1);
+
+        // An approved item waits for its merge only when the pause lets merges finish.
+        f.set(QueueState::Merged, &["alpha#1"]);
+        f.set(QueueState::Approved, &["alpha#2"]);
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::NothingToRun);
+        pause(&f, true);
+        assert_eq!(f.wait(&["alpha"]).outcome, QueueWaitOutcome::Timeout);
+
+        // Resumed: the pending items are left to run again.
+        crate::queue::resume_queue(&f.conn, Utc::now()).unwrap();
+        f.set(QueueState::Merged, &["alpha#2"]);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 1);
+    }
+
+    #[test]
+    fn a_paused_queue_waits_for_a_ticket_check_in_flight() {
+        let f = Fixture::new();
+        f.conn
+            .execute(
+                "UPDATE queue_items SET check_state = 'checking' WHERE ticket_id IN \
+                 (SELECT id FROM tickets WHERE source_id = '1')",
+                [],
+            )
+            .unwrap();
+        pause(&f, false);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 1);
+    }
+
+    #[test]
+    fn a_paused_queue_does_not_wait_for_a_held_merge() {
+        let f = Fixture::new();
+        f.set(QueueState::Approved, &["alpha#1"]);
+        f.conn
+            .execute(
+                "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ticket_id \
+                 WHERE state = 'approved'",
+                [],
+            )
+            .unwrap();
+        pause(&f, true);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.remaining, 0);
     }
 
     #[test]

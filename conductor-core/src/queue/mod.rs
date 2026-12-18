@@ -39,6 +39,9 @@
 //! builds is parked. Which items wait for which checks is generic lane logic ([`follow_up`]),
 //! kept apart from conductor's check (git, `verify.toml`'s build, the push).
 //!
+//! `conductor queue pause` holds the queue without stopping its runner ([`pause`], #4040): runs
+//! in flight go on and are recorded, but nothing new starts until `conductor queue resume`.
+//!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
 //!
@@ -75,6 +78,7 @@ pub mod hold;
 pub mod item_wait;
 pub(crate) mod lane;
 pub mod parking;
+pub mod pause;
 pub mod person;
 pub mod readiness;
 pub mod retry;
@@ -97,6 +101,10 @@ pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
+pub use pause::{
+    pause_queue, read_pause, read_pause_at, resume_queue, PauseRequest, QueuePause,
+    PAUSE_REASON_MAX_CHARS,
+};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
@@ -1614,9 +1622,16 @@ pub fn find_repo(conn: &Connection, config: &Config, slug: &str) -> Result<Repo>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatus {
+    /// The runner, and the queue pause in force (`runner.pause`, #4040).
     pub runner: RunnerStatus,
     /// In queue order.
     pub items: Vec<QueueStatusItem>,
+    /// True while anything is still under way: an item is `running` or `merging`, its ticket
+    /// check is running (`check.state` `checking`), or an `approved` one can still merge (its
+    /// merge isn't held after another item, and the queue isn't paused or its pause lets merges
+    /// finish). A `gated` item doesn't count: it waits for a person. A script waits for this to be false
+    /// to know a paused queue has drained (#4040).
+    pub in_flight: bool,
 }
 
 /// One item of [`QueueStatus`].
@@ -1792,9 +1807,13 @@ pub struct QueueStatusSlot {
 impl QueueStatus {
     /// Every entry given, finished or not: a caller that hides some leaves them out first.
     pub fn new(entries: &[StatusEntry], runner: &RunnerStatus) -> Self {
+        let in_flight = entries
+            .iter()
+            .any(|e| item_wait::under_way(&e.item, runner.pause.as_ref()));
         QueueStatus {
             runner: runner.clone(),
             items: entries.iter().map(QueueStatusItem::from).collect(),
+            in_flight,
         }
     }
 }

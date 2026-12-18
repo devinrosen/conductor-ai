@@ -86,7 +86,10 @@ pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
     };
     match start_runner(&conductor.conn, &conductor.config, &exe) {
         Ok(outcome) => match outcome.describe() {
-            (message, false) => tool_ok(message),
+            (message, false) => match crate::queue_host::paused_note(&conductor.conn) {
+                Ok(Some(note)) => tool_ok(format!("{message}\n{note}")),
+                _ => tool_ok(message),
+            },
             (message, true) => tool_err(message),
         },
         Err(e) => tool_err(format!("{e:#}")),
@@ -98,6 +101,32 @@ pub(super) fn tool_queue_stop(conductor: &Conductor) -> CallToolResult {
     match runner::request_stop(&conductor.conn, &conductor.config) {
         Ok(stopped) => tool_ok(crate::queue_host::stop_message(stopped)),
         Err(e) => tool_err(e),
+    }
+}
+
+/// Pause the queue without stopping its runner (#4040). Same as `conductor queue pause`.
+pub(super) fn tool_queue_pause(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let request = queue::PauseRequest {
+        reason: get_arg(args, "reason").map(str::to_string),
+        for_: get_arg(args, "for")
+            .filter(|f| !f.trim().is_empty())
+            .map(str::to_string),
+        let_merges_finish: get_bool_arg(args, "let_merges_finish"),
+    };
+    match crate::queue_host::pause(&conductor.conn, &conductor.config, &request) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
+/// End the queue pause. Same as `conductor queue resume`.
+pub(super) fn tool_queue_resume(conductor: &Conductor) -> CallToolResult {
+    match crate::queue_host::resume(&conductor.conn) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
     }
 }
 
@@ -370,6 +399,36 @@ mod tests {
             .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("2", "two")])
             .unwrap();
         (file, c)
+    }
+
+    #[test]
+    fn a_pause_shows_in_the_status_and_resume_clears_it() {
+        let (_f, c) = seeded();
+        assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
+        assert_eq!(status_json(&c, false)["in_flight"], false);
+
+        let paused = tool_queue_pause(
+            &c,
+            &args(json!({"reason": "cutting 0.34.2", "for": "2h", "let_merges_finish": true})),
+        );
+        assert!(text(&paused).starts_with("Queue paused since "));
+        let pause = &status_json(&c, false)["runner"]["pause"];
+        assert_eq!(pause["reason"], "cutting 0.34.2");
+        assert_eq!(pause["let_merges_finish"], true);
+        assert!(pause["since"].is_string());
+        assert!(pause["until"].is_string());
+
+        assert!(text(&tool_queue_resume(&c)).starts_with("Queue resumed"));
+        assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
+        assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
+    }
+
+    #[test]
+    fn a_bad_pause_length_is_refused() {
+        let (_f, c) = seeded();
+        let refused = tool_queue_pause(&c, &args(json!({"for": "soon"})));
+        assert!(err_text(&refused).contains("pause length"));
+        assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
     }
 
     #[test]

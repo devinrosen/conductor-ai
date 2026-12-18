@@ -542,6 +542,26 @@ mod tests {
     }
 
     #[test]
+    fn queue_watcher_reports_a_pause_and_a_resume() {
+        let (_tmp, conn) = open();
+        queue_ticket(&conn);
+        let cfg = Config::default();
+        let mut watcher = QueueWatcher::default();
+        let mut changed = || match watcher.poll(&conn, &cfg).unwrap() {
+            Some(ConductorEvent::QueueChanged {}) => true,
+            None => false,
+            Some(other) => panic!("unexpected event {other:?}"),
+        };
+        assert!(!changed(), "the first poll is the baseline");
+        queue::pause_queue(&conn, &queue::PauseRequest::default(), Utc::now()).unwrap();
+        assert!(changed(), "a pause");
+        assert!(!changed());
+        queue::resume_queue(&conn, Utc::now()).unwrap();
+        assert!(changed(), "a resume");
+        assert!(!changed());
+    }
+
+    #[test]
     fn queue_watcher_reports_each_change_once() {
         let (_tmp, conn) = open();
         let item = queue_ticket(&conn);

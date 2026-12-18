@@ -92,6 +92,11 @@
 //! a time on a thread, take no slot and no usage admission, start only while no merge uses the
 //! lane, and hold it while they run; the base's next merge waits for its checks.
 //!
+//! A queue pause (`conductor queue pause`, [`super::pause`], #4040) keeps the runner up: each
+//! tick still records the runs that end, resumes dead engines, gives answered runs a slot and
+//! runs the base checks after a merge, but starts no ticket check and no ticket run, and no merge
+//! unless the pause lets merges finish. It lives outside the runner row, so it outlasts a restart.
+//!
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
@@ -107,6 +112,7 @@ use super::base_check;
 use super::follow_up::{FollowUps, PendingCheck};
 use super::lane::{claim_merge, Lane, Lanes};
 use super::parking::reconcile_parked;
+use super::pause::{clear_expired, read_pause_at, QueuePause};
 use super::person::{park_notice_kind, person_request};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
@@ -397,6 +403,11 @@ pub struct RunnerStatus {
     pub admission_hold_until: Option<String>,
     pub admission_message: Option<String>,
     pub last_error: Option<String>,
+    /// The queue pause in force (`conductor queue pause`, #4040), `null` when the queue isn't
+    /// paused. Kept apart from the runner's claim: it holds with no runner running and outlasts
+    /// `queue stop` + `queue run`. While it is in force the runner starts no ticket run and no
+    /// ticket check, and no merge unless `let_merges_finish` is set; runs in flight go on.
+    pub pause: Option<QueuePause>,
 }
 
 pub(super) fn read_row(conn: &Connection) -> Result<RunnerStatus> {
@@ -418,6 +429,7 @@ pub(super) fn read_row(conn: &Connection) -> Result<RunnerStatus> {
                     admission_hold_until: r.get(5)?,
                     admission_message: r.get(6)?,
                     last_error: r.get(7)?,
+                    pause: None,
                 })
             },
         )
@@ -449,6 +461,7 @@ pub fn runner_status_with(
 ) -> Result<RunnerStatus> {
     let mut row = read_row(conn)?;
     row.running = holds_claim(&row, now, stale_secs, alive);
+    row.pause = read_pause_at(conn, now)?;
     Ok(row)
 }
 
@@ -651,6 +664,9 @@ pub struct RunnerState {
     /// The repos (ids) whose ready check was logged as lacking the `queue_blockers` input, so
     /// the runner says so once per repo (#3979).
     pub(super) blockers_input_missing_logged: HashSet<String>,
+    /// Whether the last tick found the queue paused, so the runner logs a pause once when it
+    /// begins and once when it ends (#4040).
+    paused: bool,
 }
 
 /// Consecutive transient start failures after which an item is parked: about 50 s at the
@@ -796,6 +812,8 @@ pub struct TickReport {
     pub base_checks: Vec<String>,
     /// The first error that stopped something this tick (also stored for `queue status`).
     pub error: Option<String>,
+    /// The queue was paused for this tick (#4040): nothing new started.
+    pub paused: bool,
 }
 
 /// One pass: heartbeat, watch the running, gated and merging items, mark `merged` an item
@@ -807,7 +825,9 @@ pub struct TickReport {
 /// check, then (once no check is due or in flight) start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
 /// its dependents, and an approved or merging one holds the ready items for the same repo and
-/// base. `pid` is this runner's claimed PID.
+/// base. While the queue is paused (#4040) the tick starts no ticket check and no ready item,
+/// and no merge unless the pause lets merges finish; the rest runs as usual. `pid` is this
+/// runner's claimed PID.
 pub fn tick(
     conn: &Connection,
     config: &Config,
@@ -874,6 +894,29 @@ pub fn tick(
         return Ok(report);
     }
 
+    // The queue pause (#4040), read once for the tick. A `--for` pause that ended is deleted
+    // first, so status stops showing it. While paused, everything up to the merges still runs
+    // (recording, retries, holds, checks already started, slots, recoveries, base checks);
+    // no ticket check and no ticket run starts, and no merge unless the pause lets merges finish.
+    if let Err(e) = clear_expired(conn, now) {
+        note_error(&mut report, format!("ending the queue pause: {e}"));
+    }
+    let pause = read_pause_at(conn, now)?;
+    report.paused = pause.is_some();
+    if state.paused != report.paused {
+        state.paused = report.paused;
+        match &pause {
+            Some(p) => tracing::info!(
+                "queue runner: the queue is paused{}; nothing new starts",
+                p.reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default()
+            ),
+            None => tracing::info!("queue runner: the queue pause ended"),
+        }
+    }
+
     // Before the merges and starts: a released retry may be one of them (#3877).
     if let Err(e) = super::after::release_waits(conn, config, host, pid, &mut report) {
         note_error(
@@ -935,16 +978,20 @@ pub fn tick(
     // wait for the checks of their base (#3934).
     base_check::run_base_checks(conn, config, host, state, &mut report);
 
-    start_merge(conn, config, host, pid, state, &mut report)?;
-    if report.lost {
-        return Ok(report);
+    if pause.as_ref().is_none_or(|p| !p.holds_merges()) {
+        start_merge(conn, config, host, pid, state, &mut report)?;
+        if report.lost {
+            return Ok(report);
+        }
     }
 
     // After the merges (a merge unblocks more than a check does) and before the starts, which
     // wait for every check (#3872).
-    super::check::start_check(conn, config, host, pid, state, &mut report)?;
-    if report.lost {
-        return Ok(report);
+    if pause.is_none() {
+        super::check::start_check(conn, config, host, pid, state, &mut report)?;
+        if report.lost {
+            return Ok(report);
+        }
     }
     if let Err(e) = super::check::notify_held(conn, config, host, state) {
         note_error(
@@ -953,10 +1000,13 @@ pub fn tick(
         );
     }
 
-    start_ready(conn, config, host, pid, state, &mut report)?;
-    if report.lost {
-        return Ok(report);
+    if pause.is_none() {
+        start_ready(conn, config, host, pid, state, &mut report)?;
+        if report.lost {
+            return Ok(report);
+        }
     }
+    // A paused queue with items left to run isn't empty: they count as left to run.
     if let Err(e) = check_queue_empty(conn, config, host, state) {
         note_error(&mut report, format!("checking for an empty queue: {e}"));
     }
