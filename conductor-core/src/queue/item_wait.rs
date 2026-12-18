@@ -16,11 +16,12 @@
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
+use super::check;
 use super::parking::{park_kind_at, ParkKind};
 use super::pause::QueuePause;
 use super::readiness::{snapshot, StatusEntry};
 use super::runner::RunnerStatus;
-use super::QueueState;
+use super::{QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::Result;
 use crate::waits::{admission_hold, run_wait, ResourceWait, Subject, Wait, WaitSource};
@@ -43,6 +44,21 @@ pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
         QueueState::Approved => pause.holds_merges(),
         _ => false,
     }
+}
+
+/// Whether `item` is under way under `pause`: its ticket check, run or merge is going, or it is
+/// `approved` and its merge can still start with nothing new starting first (no merge hold, and
+/// the pause, if any, lets merges finish). [`super::QueueStatus`]'s `in_flight` and `queue wait`
+/// both ask this, so they agree on when a paused queue has drained.
+pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
+    check::is_checking(item)
+        || match item.state {
+            QueueState::Running | QueueState::Merging => true,
+            QueueState::Approved => {
+                item.may_finish() && !pause.is_some_and(QueuePause::holds_merges)
+            }
+            _ => false,
+        }
 }
 
 /// What `entry`, which has no person request, waits on at `now`. `entries` is the whole

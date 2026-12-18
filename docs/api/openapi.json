@@ -1863,7 +1863,7 @@
         "description": "The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and\n`GET /api/queue` return them. An absent value is `null`, never a missing key.",
         "properties": {
           "in_flight": {
-            "description": "True while anything is still under way: an item is `running` or `merging`, or an\n`approved` one can still merge (the queue isn't paused, or its pause lets merges finish).\nA `gated` item doesn't count: it waits for a person. A script waits for this to be false\nto know a paused queue has drained (#4040).",
+            "description": "True while anything is still under way: an item is `running` or `merging`, its ticket\ncheck is running (`check.state` `checking`), or an `approved` one can still merge (its\nmerge isn't held after another item, and the queue isn't paused or its pause lets merges\nfinish). A `gated` item doesn't count: it waits for a person. A script waits for this to be false\nto know a paused queue has drained (#4040).",
             "type": "boolean"
           },
           "items": {
@@ -4056,7 +4056,7 @@
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, a ticket check is running, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again"
           },
           "500": {
             "content": {

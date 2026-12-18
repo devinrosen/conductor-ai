@@ -1626,9 +1626,10 @@ pub struct QueueStatus {
     pub runner: RunnerStatus,
     /// In queue order.
     pub items: Vec<QueueStatusItem>,
-    /// True while anything is still under way: an item is `running` or `merging`, or an
-    /// `approved` one can still merge (the queue isn't paused, or its pause lets merges finish).
-    /// A `gated` item doesn't count: it waits for a person. A script waits for this to be false
+    /// True while anything is still under way: an item is `running` or `merging`, its ticket
+    /// check is running (`check.state` `checking`), or an `approved` one can still merge (its
+    /// merge isn't held after another item, and the queue isn't paused or its pause lets merges
+    /// finish). A `gated` item doesn't count: it waits for a person. A script waits for this to be false
     /// to know a paused queue has drained (#4040).
     pub in_flight: bool,
 }
@@ -1806,12 +1807,9 @@ pub struct QueueStatusSlot {
 impl QueueStatus {
     /// Every entry given, finished or not: a caller that hides some leaves them out first.
     pub fn new(entries: &[StatusEntry], runner: &RunnerStatus) -> Self {
-        let merges_held = runner.pause.as_ref().is_some_and(QueuePause::holds_merges);
-        let in_flight = entries.iter().any(|e| match e.item.state {
-            QueueState::Running | QueueState::Merging => true,
-            QueueState::Approved => !merges_held,
-            _ => false,
-        });
+        let in_flight = entries
+            .iter()
+            .any(|e| item_wait::under_way(&e.item, runner.pause.as_ref()));
         QueueStatus {
             runner: runner.clone(),
             items: entries.iter().map(QueueStatusItem::from).collect(),

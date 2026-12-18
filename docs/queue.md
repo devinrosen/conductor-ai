@@ -186,8 +186,9 @@ going; the queue stops starting new work.
   (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
   "reason", "until"}}`. The web server's `queue_changed` event fires on a pause and a resume.
 - **`in_flight`.** The status JSON's `in_flight` is true while an item is `running` or
-  `merging`, or an `approved` one can still merge (the queue isn't paused, or its pause lets
-  merges finish). A `gated` item doesn't count: it waits for a person. A script waits for
+  `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
+  held with `queue hold --after`, and the queue isn't paused or its pause lets merges finish).
+  A `gated` item doesn't count: it waits for a person. A script waits for
   `in_flight` to be false to know a paused queue has drained; the release's
   `check-release-ready` does.
 - **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing

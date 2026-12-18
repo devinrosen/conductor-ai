@@ -2022,9 +2022,36 @@ fn in_flight_says_whether_anything_is_still_under_way() {
     assert!(in_flight(&idle));
     assert!(in_flight(&pause(true)));
     assert!(!in_flight(&pause(false)));
+    // Not one whose merge is held after an item the pause keeps from starting.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ?2 WHERE id = ?1",
+            [&first.id, &b.id],
+        )
+        .unwrap();
+    assert!(!in_flight(&pause(true)));
+    // Nor one whose hold ended: it parks instead of merging.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
+             hold_ended = 'the other item failed' WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
+    assert!(!in_flight(&pause(true)));
     // A gated item waits for a person.
     set_state(&f.conn, &first.id, QueueState::Gated, None).unwrap();
     assert!(!in_flight(&idle));
+    // A ticket check under way counts, paused or not.
+    set_state(&f.conn, &first.id, QueueState::Pending, None).unwrap();
+    f.conn
+        .execute(
+            "UPDATE queue_items SET check_state = 'checking' WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
+    assert!(in_flight(&idle));
+    assert!(in_flight(&pause(false)));
 }
 
 #[test]

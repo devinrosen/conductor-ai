@@ -38,7 +38,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::after::waiting_after;
-use super::item_wait::held_by_pause;
+use super::item_wait::under_way;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
@@ -252,12 +252,15 @@ fn evaluate(
     }
     let now = Utc::now();
     // An item the queue pause holds (#4040) isn't left to run while the pause lasts: a paused
-    // queue with nothing in flight has nothing to run.
+    // queue with nothing in flight has nothing to run. That includes an `approved` item whose
+    // merge is held after one the pause keeps from starting.
     let held = |i: &QueueItem| {
-        runner
-            .pause
-            .as_ref()
-            .is_some_and(|p| held_by_pause(i.state, p))
+        runner.pause.as_ref().is_some_and(|p| {
+            matches!(
+                i.state,
+                QueueState::Pending | QueueState::Ready | QueueState::Approved
+            ) && !under_way(i, Some(p))
+        })
     };
     // An item being fixed is left to run, but not for the runner (#3877).
     let remaining = items
@@ -1072,6 +1075,39 @@ mod tests {
         let s = f.wait(&["alpha"]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
         assert_eq!(s.remaining, 1);
+    }
+
+    #[test]
+    fn a_paused_queue_waits_for_a_ticket_check_in_flight() {
+        let f = Fixture::new();
+        f.conn
+            .execute(
+                "UPDATE queue_items SET check_state = 'checking' WHERE ticket_id IN \
+                 (SELECT id FROM tickets WHERE source_id = '1')",
+                [],
+            )
+            .unwrap();
+        pause(&f, false);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 1);
+    }
+
+    #[test]
+    fn a_paused_queue_does_not_wait_for_a_held_merge() {
+        let f = Fixture::new();
+        f.set(QueueState::Approved, &["alpha#1"]);
+        f.conn
+            .execute(
+                "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ticket_id \
+                 WHERE state = 'approved'",
+                [],
+            )
+            .unwrap();
+        pause(&f, true);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(s.remaining, 0);
     }
 
     #[test]

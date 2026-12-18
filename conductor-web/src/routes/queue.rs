@@ -16,7 +16,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, a ticket check is running, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
@@ -30,15 +30,7 @@ pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus
     let config = state.config.read().await.clone();
     // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let db_path = state.db_path.clone();
-    let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
-        let conn = conductor_core::db::open_database(&db_path)?;
-        let entries = queue::snapshot(&conn, &config)?;
-        Ok(QueueStatus::new(
-            &entries,
-            &runner::runner_status(&conn, &config)?,
-        ))
-    })
-    .await??;
+    let status = tokio::task::spawn_blocking(move || queue_status(&db_path, &config)).await??;
     Ok(Json(status))
 }
 

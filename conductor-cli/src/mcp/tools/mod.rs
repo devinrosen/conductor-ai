@@ -756,7 +756,8 @@ fn all_tools() -> Vec<Tool> {
              `runner.pause` is the queue pause in force (`reason`, `since`, `until`, \
              `let_merges_finish`; conductor_queue_pause), null when the queue isn't paused: \
              nothing new starts, and an item it holds has `wait` `queue_paused`. `in_flight` is \
-             true while an item is running or merging, or an approved one can still merge; wait \
+             true while an item is running or merging, a ticket check is running, or an approved \
+             one can still merge; wait \
              for it to be false to know a paused queue has drained. \
              Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \

@@ -8,7 +8,8 @@
 #   1. BASE_BRANCH is release/<version>; VERSION, when given, equals that suffix. A version is
 #      X.Y or X.Y.Z (digits).
 #   2. The milestone queue runs no item (`running` or `merging`), and has nothing else in flight
-#      (`in_flight`, from a conductor with the queue pause: an approved item about to merge): the
+#      (`in_flight`, from a conductor with the queue pause: a ticket check running, or an
+#      approved item about to merge): the
 #      run would compete with it for the one agent-run slot. `conductor queue pause
 #      --let-merges-finish` holds the queue while what is in flight drains. An unreadable queue
 #      status is a warning only.
@@ -84,7 +85,7 @@ if QUEUE=$(conductor queue status --json 2>&1); then
     if [ -n "${BUSY}" ]; then
       reason "the milestone queue is running ${BUSY}; ${HOLD}"
     elif [ "${IN_FLIGHT}" = "true" ]; then
-      reason "the milestone queue has an approved item about to merge; ${HOLD}"
+      reason "the milestone queue has a ticket check running or an approved item about to merge; ${HOLD}"
     fi
   else
     reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${BUSY})"
