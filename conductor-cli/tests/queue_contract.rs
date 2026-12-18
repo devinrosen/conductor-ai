@@ -1,0 +1,532 @@
+//! The outward shapes of the milestone queue in `conductor` (#4017): `queue status --json`,
+//! `queue wait --json` and the MCP queue tools, over one fixture database, against golden files
+//! in `tests/snapshots/`. Also that `check-release-ready.sh` can still read the status.
+//!
+//! See *Queue contract goldens* in `docs/development.md`.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+use assert_cmd::prelude::*;
+use conductor_core::queue::{self, QueueState};
+use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
+use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
+use conductor_core::test_helpers::{open_test_db_file, write_merge_def};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+mod common;
+
+conductor_core::isolate_test_home!();
+
+/// The longest a reply of the MCP server may take before the test fails.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Null in every `queue wait` golden, besides [`fx::UNSET_WITHOUT_PAUSE`], which the status
+/// goldens have in the same struct.
+const UNSET_ONLY_IN_WAIT: &[&str] = &[
+    // Set only by a `retry --after` that resumes. The one `queue wait` lists starts over.
+    "items[].waiting_after.from_step",
+    // An item being fixed is never behind an outcome: it needs no person and keeps the queue busy.
+    "items[].being_fixed",
+];
+
+fn unset_in_wait() -> Vec<&'static str> {
+    [fx::UNSET_WITHOUT_PAUSE, UNSET_ONLY_IN_WAIT].concat()
+}
+
+/// A conductor home with the seeded fixture, and a `gh` that knows no merged PR.
+struct Home {
+    dir: tempfile::TempDir,
+    conn: Connection,
+    fixture: QueueFixture,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'pr list') echo '[]' ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let conn = open_test_db_file(&dir.path().join("conductor.db"));
+        let fixture = fx::seed(&conn);
+        Home { dir, conn, fixture }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, self.dir.path(), &[&self.dir.path().join("bin")]);
+        cmd
+    }
+
+    /// The JSON `conductor queue <args>` prints, which has to exit with `code`.
+    fn queue_json(&self, args: &[&str], code: i32) -> Value {
+        let out = self
+            .command()
+            .arg("queue")
+            .args(args)
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+}
+
+fn goldens() -> Goldens {
+    Goldens::new(env!("CARGO_MANIFEST_DIR"), "queue_contract")
+}
+
+#[test]
+fn queue_status_json() {
+    let mut goldens = goldens();
+    let home = Home::new();
+    goldens.know(&home.fixture.names);
+    let status = home.queue_json(&["status", "--json"], 0);
+    goldens.check("status", "conductor queue status --json", &status);
+
+    fx::pause(&home.conn);
+    let paused = home.queue_json(&["status", "--json"], 0);
+    goldens.check(
+        "status-paused",
+        "conductor queue status --json (paused)",
+        &paused,
+    );
+    goldens.finish();
+    assert_every_field_seen(
+        "conductor queue status --json",
+        &[&status, &paused],
+        fx::UNSET_IN_STATUS,
+    );
+}
+
+/// `(golden, repo, exit code)` of each `queue wait` outcome. The last needs a stopped runner.
+const WAITS: [(&str, &str, i32); 5] = [
+    ("gate-waiting", "alpha", 4),
+    ("parked", "beta", 5),
+    ("timeout", "gamma", 2),
+    ("nothing-to-run", "delta", 0),
+    ("runner-gone", "gamma", 6),
+];
+
+#[test]
+fn queue_wait_json() {
+    let mut goldens = goldens();
+    let home = Home::new();
+    goldens.know(&home.fixture.names);
+    let mut seen = Vec::new();
+    for (name, repo, code) in WAITS {
+        if name == "runner-gone" {
+            fx::stop_runner(&home.conn);
+        }
+        let args = ["wait", "--json", "--repo", repo, "--timeout", "0"];
+        let json = home.queue_json(&args, code);
+        assert_eq!(json["outcome"], name.replace('-', "_"));
+        goldens.check(
+            &format!("wait-{name}"),
+            &format!("conductor queue wait --json ({name})"),
+            &json,
+        );
+        seen.push(json);
+    }
+    goldens.finish();
+    let seen: Vec<&Value> = seen.iter().collect();
+    assert_every_field_seen("conductor queue wait --json", &seen, &unset_in_wait());
+}
+
+/// A client of `conductor mcp serve` over stdio.
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn start(home: &Home) -> Self {
+        let mut child = home
+            .command()
+            .args(["mcp", "serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        // Read on a thread, so a server that doesn't answer fails the test through
+        // REPLY_TIMEOUT. The thread ends when the server's stdout closes.
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut mcp = Mcp {
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        };
+        mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "queue-contract-test", "version": "0"},
+            }),
+        );
+        mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(REPLY_TIMEOUT)
+                .unwrap_or_else(|e| panic!("no reply to {method} from conductor mcp serve: {e}"));
+            let mut reply: Value = serde_json::from_str(&line).unwrap();
+            // Anything else is a notification.
+            if reply["id"] == id {
+                assert!(reply.get("error").is_none(), "{method}: {reply}");
+                return reply["result"].take();
+            }
+        }
+    }
+
+    /// Call `tool`: its `isError`, and its content with any JSON text parsed.
+    fn call(&mut self, tool: &str, args: Value) -> Value {
+        let result = self.request("tools/call", json!({"name": tool, "arguments": args}));
+        let content: Vec<Value> = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let text = c["text"].as_str().unwrap();
+                match serde_json::from_str::<Value>(text) {
+                    Ok(parsed) if parsed.is_object() => parsed,
+                    _ => json!(text),
+                }
+            })
+            .collect();
+        json!({"isError": result["isError"], "content": content})
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// How a golden failure names `tool`'s reply of the golden or case `name`.
+fn surface(tool: &str, name: &str) -> String {
+    format!("MCP {tool} ({name})")
+}
+
+#[test]
+fn mcp_queue_status_and_wait() {
+    const STATUS: &str = "conductor_queue_status";
+    const WAIT: &str = "conductor_queue_wait";
+    let mut goldens = goldens();
+    let home = Home::new();
+    goldens.know(&home.fixture.names);
+    let mut mcp = Mcp::start(&home);
+
+    let status = mcp.call(STATUS, json!({}));
+    goldens.check("mcp-status", &surface(STATUS, "unfinished"), &status);
+    let all = mcp.call(STATUS, json!({"all": true}));
+    goldens.check("mcp-status-all", &surface(STATUS, "all"), &all);
+
+    let mut waits = Vec::new();
+    for (name, repo, _) in WAITS {
+        if name == "runner-gone" {
+            fx::stop_runner(&home.conn);
+        }
+        let reply = mcp.call(WAIT, json!({"repo": repo, "timeout_secs": 0}));
+        goldens.check(&format!("mcp-wait-{name}"), &surface(WAIT, name), &reply);
+        waits.push(reply["content"][0].clone());
+    }
+    // Over the longest timeout a client without a progress token gets.
+    let capped = mcp.call(WAIT, json!({"repo": "beta", "timeout_secs": 100_000}));
+    assert!(capped["content"][0]["note"].is_string(), "{capped}");
+    goldens.check("mcp-wait-capped", &surface(WAIT, "capped"), &capped);
+    goldens.finish();
+
+    // The paused status golden of the CLI has the runner's, in the same struct.
+    let unset_in_status = [fx::UNSET_IN_STATUS, fx::UNSET_WITHOUT_PAUSE].concat();
+    let statuses = [&status["content"][0], &all["content"][0]];
+    assert_every_field_seen(STATUS, &statuses, &unset_in_status);
+    let waits: Vec<&Value> = waits.iter().collect();
+    assert_every_field_seen(WAIT, &waits, &unset_in_wait());
+}
+
+/// Call `tool` on a fresh fixture database and compare the reply with the golden `name`.
+fn check_write(
+    goldens: &mut Goldens,
+    name: &str,
+    tool: &str,
+    args: Value,
+    is_error: bool,
+) -> Value {
+    let home = Home::new();
+    goldens.know(&home.fixture.names);
+    let reply = Mcp::start(&home).call(tool, args);
+    assert_eq!(reply["isError"], is_error, "{name}: {reply}");
+    goldens.check(name, &surface(tool, name), &reply);
+    reply
+}
+
+#[test]
+fn mcp_queue_add_remove_and_clear() {
+    let mut goldens = goldens();
+    // One already queued, and one whose merged-PR check fails.
+    let added = check_write(
+        &mut goldens,
+        "mcp-add",
+        "conductor_queue_add",
+        json!({
+            "repo": "alpha",
+            "tickets": [fx::UNQUEUED[0], fx::UNQUEUED[1], "3"],
+            "after": fx::CHECK_DUE,
+        }),
+        false,
+    );
+    check_write(
+        &mut goldens,
+        "mcp-remove",
+        "conductor_queue_remove",
+        json!({"tickets": [fx::CHECK_DUE, fx::MERGE_FAILED]}),
+        false,
+    );
+    let mut cleared = Vec::new();
+    for (name, dry_run) in [("mcp-clear-dry-run", true), ("mcp-clear", false)] {
+        let args = json!({"dry_run": dry_run});
+        let tool = "conductor_queue_clear";
+        cleared.push(check_write(&mut goldens, name, tool, args, false));
+    }
+    goldens.finish();
+
+    // A new item has few fields set; the cleared ones have the rest of the same struct.
+    let mut report = added["content"][0].clone();
+    let new_items = report.as_object_mut().unwrap().remove("added").unwrap();
+    assert_every_field_seen("conductor_queue_add", &[&report], &[]);
+    let clear = &cleared[0]["content"][0];
+    assert_every_field_seen(
+        "the queue items of conductor_queue_add and conductor_queue_clear",
+        &[&new_items, &clear["removed"], &clear["in_flight"]],
+        &[],
+    );
+}
+
+#[test]
+fn mcp_queue_approve_and_retry() {
+    const APPROVE: &str = "conductor_queue_approve";
+    const RETRY: &str = "conductor_queue_retry";
+    let mut goldens = goldens();
+
+    // A sign-off needs the merge workflow in the item's worktree.
+    let home = Home::new();
+    goldens.know(&home.fixture.names);
+    let worktree: PathBuf = home.dir.path().join("worktree");
+    write_merge_def(&worktree, true);
+    let item = queue::get_item(&home.conn, home.fixture.item(fx::SIGN_OFF)).unwrap();
+    home.conn
+        .execute(
+            "UPDATE worktrees SET path = ?1 WHERE id = ?2",
+            rusqlite::params![worktree.to_str().unwrap(), item.worktree_id],
+        )
+        .unwrap();
+    let reply = Mcp::start(&home).call(APPROVE, json!({"ticket": fx::SIGN_OFF}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    goldens.check("mcp-approve", &surface(APPROVE, "mcp-approve"), &reply);
+
+    for (name, tool, args, is_error) in [
+        (
+            "mcp-approve-not-ready",
+            APPROVE,
+            json!({"ticket": fx::NOT_READY}),
+            false,
+        ),
+        (
+            "mcp-approve-refused",
+            APPROVE,
+            json!({"ticket": fx::FAILED}),
+            true,
+        ),
+        (
+            "mcp-retry-start-over",
+            RETRY,
+            json!({"ticket": fx::FAILED}),
+            false,
+        ),
+        (
+            "mcp-retry-resume",
+            RETRY,
+            json!({"ticket": fx::FAILED, "action": "resume"}),
+            false,
+        ),
+        (
+            "mcp-retry-after",
+            RETRY,
+            json!({"ticket": fx::FAILED, "after": fx::APPROVED}),
+            false,
+        ),
+        (
+            "mcp-retry-refused",
+            RETRY,
+            json!({"ticket": fx::SIGN_OFF}),
+            true,
+        ),
+    ] {
+        check_write(&mut goldens, name, tool, args, is_error);
+    }
+    goldens.finish();
+}
+
+#[test]
+fn mcp_queue_fixing_and_hold() {
+    const FIXING: &str = "conductor_queue_fixing";
+    const HOLD: &str = "conductor_queue_hold";
+    let mut goldens = goldens();
+    for (name, tool, args, is_error) in [
+        (
+            "mcp-fixing",
+            FIXING,
+            json!({"ticket": fx::FAILED, "note": "fixing the flaky test", "hours": 2}),
+            false,
+        ),
+        (
+            "mcp-fixing-clear",
+            FIXING,
+            json!({"ticket": fx::BEING_FIXED, "clear": true}),
+            false,
+        ),
+        (
+            "mcp-fixing-refused",
+            FIXING,
+            json!({"ticket": fx::RUNNING, "note": "nothing failed"}),
+            true,
+        ),
+        (
+            "mcp-hold",
+            HOLD,
+            json!({"ticket": fx::MERGE_HELD_AFTER, "after": fx::MERGING}),
+            false,
+        ),
+        (
+            "mcp-hold-clear",
+            HOLD,
+            json!({"ticket": fx::MERGE_HELD_AFTER, "clear": true}),
+            false,
+        ),
+        (
+            "mcp-hold-refused",
+            HOLD,
+            json!({"ticket": fx::MERGING, "after": fx::APPROVED}),
+            true,
+        ),
+    ] {
+        check_write(&mut goldens, name, tool, args, is_error);
+    }
+    goldens.finish();
+}
+
+/// The single-quoted jq program that `check-release-ready.sh` assigns to `variable`.
+fn jq_program(script: &str, variable: &str) -> String {
+    let start = format!("{variable}=$(jq -r '");
+    script
+        .split_once(&start)
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(program, _)| program.to_string())
+        .unwrap_or_else(|| {
+            panic!(
+                "check-release-ready.sh has no `{start}...'`: point this test at how the script \
+                 reads the queue status now"
+            )
+        })
+}
+
+fn jq(program: &str, input: &Path) -> String {
+    let out = Command::new("jq")
+        .args(["-r", program])
+        .arg(input)
+        .output()
+        .unwrap_or_else(|e| panic!("this test needs jq on PATH: {e}"));
+    assert!(
+        out.status.success(),
+        "jq: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// `check-release-ready.sh` refuses a release while the queue is busy. Its own jq programs, on
+/// the real `queue status --json`, have to find the items under way.
+#[test]
+fn check_release_ready_reads_the_queue_status() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join(".conductor/scripts/check-release-ready.sh");
+    let script = std::fs::read_to_string(script).unwrap();
+    let busy = jq_program(&script, "BUSY");
+    let in_flight = jq_program(&script, "IN_FLIGHT");
+
+    let home = Home::new();
+    let status = home.queue_json(&["status", "--json"], 0);
+    let file = home.dir.path().join("status.json");
+    let run = |program: &str, json: &Value| {
+        std::fs::write(&file, json.to_string()).unwrap();
+        jq(program, &file)
+    };
+
+    let expected = queue::list_items(&home.conn)
+        .unwrap()
+        .iter()
+        .filter(|i| matches!(i.state, QueueState::Running | QueueState::Merging))
+        .map(|i| format!("{} ({})", i.label(), i.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        expected.contains("(running)") && expected.contains("(merging)"),
+        "{expected}"
+    );
+    assert_eq!(run(&busy, &status), expected);
+    assert_eq!(run(&in_flight, &status), "true");
+
+    // The programs do read these fields: without one, the answer is another.
+    for field in ["state", "repo", "ticket"] {
+        let mut renamed = status.clone();
+        for item in renamed["items"].as_array_mut().unwrap() {
+            let item = item.as_object_mut().unwrap();
+            let value = item.remove(field).unwrap();
+            item.insert(format!("{field}_renamed"), value);
+        }
+        assert_ne!(run(&busy, &renamed), expected, "{field}");
+    }
+}

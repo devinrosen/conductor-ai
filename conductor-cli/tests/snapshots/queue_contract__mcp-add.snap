@@ -1,0 +1,105 @@
+{
+  "content": [
+    {
+      "added": [
+        {
+          "after": null,
+          "already_fixed": null,
+          "base_branch": "main",
+          "being_fixed": null,
+          "check": {
+            "checked_at": null,
+            "fingerprint": null,
+            "note": null,
+            "questions": null,
+            "run_id": null,
+            "state": "due",
+            "verdict": null
+          },
+          "created_at": "<time>",
+          "hold": null,
+          "hold_ended": null,
+          "id": "<ulid>",
+          "merge_run_id": null,
+          "parked_from": null,
+          "parked_on": null,
+          "parked_reason": null,
+          "position": 1,
+          "pr_number": null,
+          "repo_id": "<repo alpha>",
+          "repo_slug": "alpha",
+          "resume_from_step": null,
+          "sign_off": null,
+          "state": "pending",
+          "ticket_id": "<ticket alpha#101>",
+          "ticket_source_id": "101",
+          "ticket_title": "alpha ticket 101",
+          "ticket_url": "https://example.test/alpha/issues/101",
+          "updated_at": "<time>",
+          "workflow": "ticket-to-pr",
+          "workflow_run_id": null,
+          "worktree_id": null
+        },
+        {
+          "after": null,
+          "already_fixed": null,
+          "base_branch": "main",
+          "being_fixed": null,
+          "check": {
+            "checked_at": null,
+            "fingerprint": null,
+            "note": null,
+            "questions": null,
+            "run_id": null,
+            "state": "due",
+            "verdict": null
+          },
+          "created_at": "<time>",
+          "hold": null,
+          "hold_ended": null,
+          "id": "<ulid>",
+          "merge_run_id": null,
+          "parked_from": null,
+          "parked_on": null,
+          "parked_reason": null,
+          "position": 2,
+          "pr_number": null,
+          "repo_id": "<repo alpha>",
+          "repo_slug": "alpha",
+          "resume_from_step": null,
+          "sign_off": null,
+          "state": "pending",
+          "ticket_id": "<ticket alpha#draft-1>",
+          "ticket_source_id": "draft-1",
+          "ticket_title": "alpha ticket draft-1",
+          "ticket_url": "https://example.test/alpha/issues/draft-1",
+          "updated_at": "<time>",
+          "workflow": "ticket-to-pr",
+          "workflow_run_id": null,
+          "worktree_id": null
+        }
+      ],
+      "checking": [
+        "alpha#101",
+        "alpha#draft-1"
+      ],
+      "lookup_failed": [
+        {
+          "reason": "merged-PR check failed: invalid input: 'draft-1' is not a GitHub issue number",
+          "ticket": "alpha#draft-1"
+        }
+      ],
+      "placed": {
+        "anchor": "alpha#1",
+        "placement": "after"
+      },
+      "skipped": [
+        {
+          "reason": "already queued",
+          "ticket": "alpha#3"
+        }
+      ]
+    }
+  ],
+  "isError": false
+}

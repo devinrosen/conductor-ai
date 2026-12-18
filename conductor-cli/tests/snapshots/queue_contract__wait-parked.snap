@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "being_fixed": null,
+      "cause": "parked",
+      "check": null,
+      "id": "<item beta#1>",
+      "merge_run_id": null,
+      "parked_from": "run",
+      "parked_reason": "failed at plan: boom",
+      "pr_number": null,
+      "repo": "beta",
+      "retry": {
+        "options": [
+          {
+            "action": "start_over",
+            "description": "Starts the ticket over with a new run.",
+            "from_step": null
+          }
+        ]
+      },
+      "run_id": "<run beta#1>",
+      "run_status": null,
+      "sign_off": null,
+      "state": "parked",
+      "ticket": "1",
+      "title": "beta ticket 1",
+      "url": "https://example.test/beta/issues/1",
+      "waiting_after": null,
+      "waiting_gate": null,
+      "workflow_run_id": "<run beta#1>"
+    }
+  ],
+  "outcome": "parked",
+  "remaining": 0,
+  "repos": [
+    "beta"
+  ],
+  "runner": {
+    "admission_hold_until": "<time>",
+    "admission_message": "the 5-hour window is at 93%",
+    "build": "test-build",
+    "heartbeat_at": "<time>",
+    "last_error": "could not list merged PRs",
+    "pause": null,
+    "pid": 1,
+    "running": true,
+    "started_at": "<time>",
+    "stop_requested_at": null
+  },
+  "waited_secs": 0
+}

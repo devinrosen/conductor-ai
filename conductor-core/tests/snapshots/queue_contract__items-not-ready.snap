@@ -1,0 +1,10 @@
+{
+  "RUNKON_NOTIFY_BODY": "1 queued ticket is not ready; answer on the ticket, or run `conductor queue approve` to start one anyway. alpha#19: Which repos does this cover?",
+  "RUNKON_NOTIFY_FIELD_COUNT": "1",
+  "RUNKON_NOTIFY_FIELD_TICKETS": "alpha#19",
+  "RUNKON_NOTIFY_FIELD_TICKET_URLS": "https://example.test/alpha/issues/19",
+  "RUNKON_NOTIFY_FIELD_TIMESTAMP": "<time>",
+  "RUNKON_NOTIFY_KIND": "queue.items_not_ready",
+  "RUNKON_NOTIFY_SEVERITY": "warning",
+  "RUNKON_NOTIFY_TITLE": "Conductor — Queue tickets not ready"
+}

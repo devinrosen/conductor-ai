@@ -1,0 +1,245 @@
+{
+  "content": [
+    {
+      "items": [
+        {
+          "being_fixed": null,
+          "cause": "gate",
+          "check": null,
+          "id": "<item alpha#6>",
+          "merge_run_id": null,
+          "parked_from": null,
+          "parked_reason": null,
+          "pr_number": null,
+          "repo": "alpha",
+          "retry": null,
+          "run_id": "<run alpha#6>",
+          "run_status": "waiting",
+          "sign_off": null,
+          "state": "gated",
+          "ticket": "6",
+          "title": "alpha ticket 6",
+          "url": "https://example.test/alpha/issues/6",
+          "waiting_after": null,
+          "waiting_gate": {
+            "gate_type": "human_review",
+            "prompt": "Check it, then approve.",
+            "run_id": "<run alpha#6>",
+            "step_id": "<gate alpha#6>",
+            "step_name": "human_review",
+            "waiting_since": "<time>"
+          },
+          "workflow_run_id": "<run alpha#6>"
+        },
+        {
+          "being_fixed": null,
+          "cause": "gate",
+          "check": null,
+          "id": "<item alpha#11>",
+          "merge_run_id": "<merge run alpha#11>",
+          "parked_from": null,
+          "parked_reason": null,
+          "pr_number": 111,
+          "repo": "alpha",
+          "retry": null,
+          "run_id": "<merge run alpha#11>",
+          "run_status": "waiting",
+          "sign_off": null,
+          "state": "merging",
+          "ticket": "11",
+          "title": "alpha ticket 11",
+          "url": "https://example.test/alpha/issues/11",
+          "waiting_after": null,
+          "waiting_gate": {
+            "gate_type": "human_review",
+            "prompt": "Check it, then approve.",
+            "run_id": "<merge run alpha#11>",
+            "step_id": "<gate alpha#11>",
+            "step_name": "human_review",
+            "waiting_since": "<time>"
+          },
+          "workflow_run_id": null
+        },
+        {
+          "being_fixed": null,
+          "cause": "parked",
+          "check": null,
+          "id": "<item alpha#14>",
+          "merge_run_id": null,
+          "parked_from": "run",
+          "parked_reason": "failed at verify: boom",
+          "pr_number": 114,
+          "repo": "alpha",
+          "retry": {
+            "options": [
+              {
+                "action": "resume",
+                "description": "Resumes the run from step verify. Earlier finished steps are kept.",
+                "from_step": "verify"
+              },
+              {
+                "action": "start_over",
+                "description": "Starts the ticket over with a new run in the same worktree.",
+                "from_step": null
+              }
+            ]
+          },
+          "run_id": "<run alpha#14>",
+          "run_status": null,
+          "sign_off": null,
+          "state": "parked",
+          "ticket": "14",
+          "title": "alpha ticket 14",
+          "url": "https://example.test/alpha/issues/14",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": "<run alpha#14>"
+        },
+        {
+          "being_fixed": null,
+          "cause": "parked",
+          "check": null,
+          "id": "<item alpha#15>",
+          "merge_run_id": "<merge run alpha#15>",
+          "parked_from": "merge",
+          "parked_reason": "not merged: a check failed",
+          "pr_number": 115,
+          "repo": "alpha",
+          "retry": {
+            "options": [
+              {
+                "action": "merge_again",
+                "description": "Runs the merge checks again and merges the PR if they pass.",
+                "from_step": null
+              }
+            ]
+          },
+          "run_id": "<merge run alpha#15>",
+          "run_status": null,
+          "sign_off": null,
+          "state": "parked",
+          "ticket": "15",
+          "title": "alpha ticket 15",
+          "url": "https://example.test/alpha/issues/15",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": null
+        },
+        {
+          "being_fixed": null,
+          "cause": "parked",
+          "check": null,
+          "id": "<item alpha#16>",
+          "merge_run_id": "<merge run alpha#16>",
+          "parked_from": "merge",
+          "parked_reason": "not merged: the review was a comment",
+          "pr_number": 116,
+          "repo": "alpha",
+          "retry": null,
+          "run_id": "<merge run alpha#16>",
+          "run_status": null,
+          "sign_off": "needed",
+          "state": "parked",
+          "ticket": "16",
+          "title": "alpha ticket 16",
+          "url": "https://example.test/alpha/issues/16",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": null
+        },
+        {
+          "being_fixed": null,
+          "cause": "parked",
+          "check": null,
+          "id": "<item alpha#18>",
+          "merge_run_id": null,
+          "parked_from": "run",
+          "parked_reason": "already fixed on main by abc1234",
+          "pr_number": null,
+          "repo": "alpha",
+          "retry": {
+            "options": [
+              {
+                "action": "close_as_fixed",
+                "description": "Closes the issue as completed with a link to the evidence, and finishes the item; the items waiting on it become ready.",
+                "from_step": null
+              },
+              {
+                "action": "start_over",
+                "description": "Starts the ticket over with a new run, for when it isn't fixed.",
+                "from_step": null
+              }
+            ]
+          },
+          "run_id": "<run alpha#18>",
+          "run_status": null,
+          "sign_off": null,
+          "state": "parked",
+          "ticket": "18",
+          "title": "alpha ticket 18",
+          "url": "https://example.test/alpha/issues/18",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": "<run alpha#18>"
+        },
+        {
+          "being_fixed": null,
+          "cause": "not_ready",
+          "check": {
+            "checked_at": "<time>",
+            "fingerprint": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+            "note": "the ticket couldn't be read again",
+            "questions": "Which repos does this cover?\nIs a migration allowed?",
+            "run_id": "<check run alpha#19>",
+            "state": "held",
+            "verdict": "not_ready"
+          },
+          "id": "<item alpha#19>",
+          "merge_run_id": null,
+          "parked_from": "run",
+          "parked_reason": "Which repos does this cover?",
+          "pr_number": null,
+          "repo": "alpha",
+          "retry": {
+            "options": [
+              {
+                "action": "check_again",
+                "description": "Checks the ticket again, even if it didn't change. Editing or commenting on the ticket checks it again too, and `conductor queue approve` starts it anyway.",
+                "from_step": null
+              }
+            ]
+          },
+          "run_id": null,
+          "run_status": null,
+          "sign_off": null,
+          "state": "parked",
+          "ticket": "19",
+          "title": "alpha ticket 19",
+          "url": "https://example.test/alpha/issues/19",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": null
+        }
+      ],
+      "outcome": "gate_waiting",
+      "remaining": 13,
+      "repos": [
+        "alpha"
+      ],
+      "runner": {
+        "admission_hold_until": "<time>",
+        "admission_message": "the 5-hour window is at 93%",
+        "build": "test-build",
+        "heartbeat_at": "<time>",
+        "last_error": "could not list merged PRs",
+        "pause": null,
+        "pid": 1,
+        "running": true,
+        "started_at": "<time>",
+        "stop_requested_at": null
+      },
+      "waited_secs": 0
+    }
+  ],
+  "isError": false
+}

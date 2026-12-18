@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "invalid request body: from_step applies only to the action resume, not to start_over"
+  },
+  "status": 422
+}
