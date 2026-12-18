@@ -2010,9 +2010,7 @@ mod tests {
             SearchPane::AgentLog,
         ));
 
-        for (focus, pane) in [
-            (crate::state::WorkflowsFocus::Runs, SearchPane::WorkflowRuns),
-        ] {
+        for (focus, pane) in [(crate::state::WorkflowsFocus::Runs, SearchPane::WorkflowRuns)] {
             let mut state = AppState::new();
             state.column_focus = ColumnFocus::Workflow;
             state.workflows_focus = focus;

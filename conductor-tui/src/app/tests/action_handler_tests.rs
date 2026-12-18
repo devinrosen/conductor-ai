@@ -1598,11 +1598,7 @@ fn picker_worktree(
 /// Two repos, each with a repo-level workflow and worktrees holding their own:
 /// repo A (`ra`) with worktree `wa` (`a`) and worktree `wa2` (`a2`), and repo B (`rb`)
 /// with worktree `wb` (`b`). Returns the app, its test channel and the temp dir.
-fn make_picker_app() -> (
-    App,
-    std::sync::mpsc::Receiver<Action>,
-    tempfile::TempDir,
-) {
+fn make_picker_app() -> (App, std::sync::mpsc::Receiver<Action>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let ra = tmp.path().join("repo-a");
     let wa = tmp.path().join("wt-a");

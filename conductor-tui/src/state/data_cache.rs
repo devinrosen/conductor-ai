@@ -7,8 +7,8 @@ use conductor_core::repo::Repo;
 use conductor_core::session::takeover::TakeoverLink;
 use conductor_core::tickets::{Ticket, TicketDependencies, TicketLabel};
 use conductor_core::workflow::{
-    ConductorWorkflowRun, FanOutItemRow, InputDecl, LiveEstimate, StepAttempt,
-    WorkflowRunStep, WorkflowStepSummary,
+    ConductorWorkflowRun, FanOutItemRow, InputDecl, LiveEstimate, StepAttempt, WorkflowRunStep,
+    WorkflowStepSummary,
 };
 use conductor_core::worktree::Worktree;
 
