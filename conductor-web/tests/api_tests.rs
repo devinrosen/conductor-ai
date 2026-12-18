@@ -15,6 +15,7 @@ use conductor_web::api_docs::LOCALHOST_ONLY;
 use conductor_web::auth::with_auth;
 use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
+use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
 
 /// Spawn a test server on a random port and return the base URL.
@@ -55,10 +56,15 @@ impl TestServer {
 
         let state = AppState::new(conn, Config::default(), db_path.clone(), 64);
 
-        let app = with_auth(app_router(), token).with_state(state);
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
+        // Wired as in `main.rs`: the cross-origin write check ahead of the token check.
+        let app = with_origin_check(
+            with_auth(app_router(), token),
+            localhost_origins(addr.port()),
+        )
+        .with_state(state);
 
         tokio::spawn(async move {
             // Keep `tmp` alive for the lifetime of the server so the temp file is not
@@ -2712,6 +2718,188 @@ async fn token_guards_the_openapi_document_and_the_fallback() {
     assert_unauthorized(get_with_token(&server.base, "/api/x", None).await).await;
     let resp = get_with_token(&server.base, "/api/x", Some(TEST_TOKEN)).await;
     assert_eq!(resp.status(), 404);
+}
+
+
+// ── Cross-origin browser writes ─────────────────────────────────────────
+
+/// A server whose queue is paused; returns it and the pause.
+async fn spawn_paused() -> (TestServer, queue::QueuePause) {
+    let server = TestServer::spawn(|conn| {
+        queue::pause_queue(
+            conn,
+            &queue::PauseRequest {
+                reason: Some("release".into()),
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    })
+    .await;
+    let pause = queue::read_pause(&server.conn())
+        .unwrap()
+        .expect("seeded pause");
+    (server, pause)
+}
+
+/// POST `body` as JSON to `path` on `server`, with the given extra headers.
+async fn post_with_headers(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .post(format!("{}{path}", server.base))
+        .json(&body);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    req.send().await.unwrap()
+}
+
+/// A gate-approve path for the server's one seeded waiting run.
+fn gate_approve_path(server: &TestServer) -> String {
+    let run_id: String = server
+        .conn()
+        .query_row("SELECT id FROM workflow_runs", [], |r| r.get(0))
+        .unwrap();
+    format!("/api/workflows/runs/{run_id}/gate/approve")
+}
+
+/// Step `g1`'s status and gate feedback.
+fn gate_row(server: &TestServer) -> (String, Option<String>) {
+    server
+        .conn()
+        .query_row(
+            "SELECT status, gate_feedback FROM workflow_run_steps WHERE id = 'g1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// The two localhost origins the server allows.
+fn allowed_origins(server: &TestServer) -> [String; 2] {
+    [
+        server.base.clone(),
+        server.base.replace("127.0.0.1", "localhost"),
+    ]
+}
+
+async fn assert_cross_origin_refused(resp: reqwest::Response) {
+    assert_eq!(resp.status(), 403);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("cross-origin request refused"),
+        "{body}"
+    );
+}
+
+const FOREIGN_ORIGIN: (&str, &str) = ("origin", "https://example.com");
+const CROSS_SITE: (&str, &str) = ("sec-fetch-site", "cross-site");
+
+#[tokio::test]
+async fn cross_origin_queue_resume_is_refused() {
+    for header in [FOREIGN_ORIGIN, CROSS_SITE] {
+        let (server, pause) = spawn_paused().await;
+        let resp = post_with_headers(&server, "/api/queue/resume", json!({}), &[header]).await;
+        assert_cross_origin_refused(resp).await;
+        assert_eq!(
+            queue::read_pause(&server.conn()).unwrap(),
+            Some(pause),
+            "{header:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_origin_gate_approve_is_refused() {
+    for header in [FOREIGN_ORIGIN, CROSS_SITE] {
+        let server = TestServer::spawn(|conn| {
+            seed_waiting_gate(conn);
+        })
+        .await;
+        let path = gate_approve_path(&server);
+        let body = json!({"step_id": "g1", "feedback": "a note"});
+        let resp = post_with_headers(&server, &path, body, &[header]).await;
+        assert_cross_origin_refused(resp).await;
+        assert_eq!(
+            gate_row(&server),
+            ("waiting".to_string(), None),
+            "{header:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn gate_approve_from_a_localhost_origin_or_no_origin_passes() {
+    for origin in [Some(0), Some(1), None] {
+        let server = TestServer::spawn(|conn| {
+            seed_waiting_gate(conn);
+        })
+        .await;
+        let path = gate_approve_path(&server);
+        let origins = allowed_origins(&server);
+        let headers: Vec<(&str, &str)> = origin
+            .map(|i| vec![("origin", origins[i].as_str())])
+            .unwrap_or_default();
+        let body = json!({"step_id": "g1", "feedback": "a note"});
+        let resp = post_with_headers(&server, &path, body, &headers).await;
+        assert_eq!(resp.status(), 200, "{origin:?}");
+        assert_eq!(
+            gate_row(&server),
+            ("completed".to_string(), Some("a note".to_string())),
+            "{origin:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_origin_queue_resume_passes() {
+    let (server, _) = spawn_paused().await;
+    let origin = server.base.clone();
+    let resp = post_with_headers(
+        &server,
+        "/api/queue/resume",
+        json!({}),
+        &[("origin", origin.as_str()), ("sec-fetch-site", "same-origin")],
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(queue::read_pause(&server.conn()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn cross_origin_reads_are_unaffected() {
+    let server = TestServer::spawn(seed_repo_and_worktree).await;
+    for path in ["/api/repos", "/api/queue"] {
+        let resp = reqwest::Client::new()
+            .get(format!("{}{path}", server.base))
+            .header(FOREIGN_ORIGIN.0, FOREIGN_ORIGIN.1)
+            .header(CROSS_SITE.0, CROSS_SITE.1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn cross_origin_write_is_refused_with_the_right_token() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/queue/resume", server.base))
+        .bearer_auth(TEST_TOKEN)
+        .header(CROSS_SITE.0, CROSS_SITE.1)
+        .send()
+        .await
+        .unwrap();
+    assert_cross_origin_refused(resp).await;
 }
 
 conductor_core::isolate_test_home!();
