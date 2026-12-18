@@ -90,7 +90,7 @@
 - Monitor workflow run history and step logs across all repos
 **Entry points:**
 - CLI (`conductor workflow validate`, `conductor workflow run`, `conductor repo add`)
-- TUI workflow column — browse, run, and inspect workflow definitions and runs
+- TUI workflow column — watch runs and pending gates; start a workflow from the `w` picker
 - Direct file editing of `.conductor/` directory in the repo
 **Goals:**
 - Define reliable, repeatable automated pipelines for common development tasks (ticket-to-PR, diagram generation, UX analysis, etc.)

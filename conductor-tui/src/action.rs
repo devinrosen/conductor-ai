@@ -25,10 +25,6 @@ pub struct GithubDiscoverPayload {
 /// Payload for workflow data refresh (workflow runs + steps for current context).
 #[derive(Debug)]
 pub struct WorkflowDataPayload {
-    pub workflow_defs: Option<Vec<WorkflowDef>>, // None = defs not re-scanned, keep existing
-    /// Pre-computed repo slug for each def in `workflow_defs` (parallel vec, same length).
-    /// Empty in worktree-scoped mode (single repo implied).
-    pub workflow_def_slugs: Option<Vec<String>>,
     pub workflow_runs: Vec<ConductorWorkflowRun>,
     pub workflow_steps: Vec<WorkflowRunStep>,
     /// "attempt x of up to y" for the selected run's steps, keyed by step id.
@@ -37,8 +33,6 @@ pub struct WorkflowDataPayload {
     pub step_agent_events: Vec<AgentRunEvent>,
     /// Agent run metadata for the selected step's child_run_id
     pub step_agent_run: Option<AgentRun>,
-    /// Structured parse warnings for any `.wf` files that failed to load
-    pub workflow_parse_warnings: Vec<WorkflowWarning>,
     /// Steps for every leaf run in the current scope (run_id → ordered steps).
     pub all_run_steps: HashMap<String, Vec<WorkflowRunStep>>,
     /// Fan-out items for foreach steps (step_run_id → ordered items).
@@ -463,8 +457,6 @@ pub enum Action {
     CycleTicketSort,
     /// Toggle expand/collapse for the hovered parent run row.
     ToggleWorkflowRunCollapse,
-    /// Toggle collapse/expand for the workflow definitions pane (Space key on Defs focus).
-    ToggleWorkflowDefsCollapse,
     /// Open a workflow picker for the current context (worktree, PR, etc.)
     PickWorkflow,
     /// Open the template picker for the current context (scaffold a new workflow from a template).
@@ -475,7 +467,6 @@ pub enum Action {
         prompt: String,
         suggested_filename: String,
     },
-    RunWorkflow,
     RunPrWorkflow,
     ResumeWorkflow,
     /// Resume the latest failed/paused workflow run for the selected worktree (WorktreeDetail view).
@@ -501,12 +492,6 @@ pub enum Action {
     },
     ApproveGate,
     RejectGate,
-    /// View the selected workflow definition's YAML source in a scrollable modal.
-    ViewWorkflowDef,
-    /// Open the selected workflow definition's source file in $EDITOR.
-    EditWorkflowDef,
-    /// Enter or exit the step tree pane for the selected workflow definition.
-    ToggleDefStepTree,
     GateInputChar(char),
     GateInputBackspace,
     /// Toggle the focused checklist option in a multi-select gate modal.
@@ -520,13 +505,10 @@ pub enum Action {
     WorkflowPickerDefsLoaded {
         target: crate::state::WorkflowPickerTarget,
         defs: Vec<WorkflowDef>,
+        /// Parse warnings for `.wf` files that failed to load, shown in the status line.
+        warnings: Vec<WorkflowWarning>,
         /// If list_defs failed, carries the error message so the user sees the real reason.
         error: Option<String>,
-    },
-    /// Background result: worktree-scoped workflow defs reloaded.
-    WorkflowDefsReloaded {
-        defs: Vec<WorkflowDef>,
-        warnings: Vec<WorkflowWarning>,
     },
 
     // Settings → Runtimes

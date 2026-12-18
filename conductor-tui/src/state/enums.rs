@@ -4,7 +4,6 @@ pub enum View {
     RepoDetail,
     WorktreeDetail,
     WorkflowRunDetail,
-    WorkflowDefDetail,
     Settings,
 }
 
@@ -166,7 +165,6 @@ impl RepoDetailFocus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowsFocus {
-    Defs,
     /// The Needs you pane at the top of the workflow column: every open person request.
     Gates,
     Runs,
@@ -180,34 +178,19 @@ pub enum TargetType {
 }
 
 impl WorkflowsFocus {
-    /// Cycle forward: Gates (Needs you) → Runs → Defs → Gates, skipping Gates when empty.
+    /// Cycle forward: Gates (Needs you) ↔ Runs. With no gates, focus stays on Runs.
     pub fn next_for_gates(self, has_gates: bool) -> Self {
         match self {
             Self::Gates => Self::Runs,
-            Self::Runs => Self::Defs,
-            Self::Defs => {
-                if has_gates {
-                    Self::Gates
-                } else {
-                    Self::Runs
-                }
-            }
+            Self::Runs if has_gates => Self::Gates,
+            Self::Runs => Self::Runs,
         }
     }
 
-    /// Cycle backward: Defs → Runs → Gates (Needs you) → Defs, skipping Gates when empty.
+    /// Cycle backward: Runs ↔ Gates (Needs you). With no gates, focus stays on Runs.
     pub fn prev_for_gates(self, has_gates: bool) -> Self {
-        match self {
-            Self::Defs => Self::Runs,
-            Self::Runs => {
-                if has_gates {
-                    Self::Gates
-                } else {
-                    Self::Defs
-                }
-            }
-            Self::Gates => Self::Defs,
-        }
+        // Two panes: backward and forward land on the same pane.
+        self.next_for_gates(has_gates)
     }
 }
 
@@ -263,16 +246,6 @@ impl WorkflowRunDetailFocus {
             Self::AgentActivity => Self::Steps,
         }
     }
-}
-
-/// Focus state for the workflow column when viewing workflow definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WorkflowDefFocus {
-    /// Definition list has focus; right column shows workflow runs.
-    #[default]
-    List,
-    /// Step tree has focus; right column shows the step tree for the selected def.
-    Steps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

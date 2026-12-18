@@ -109,7 +109,6 @@ pub fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
             View::RepoDetail => "Repo Detail",
             View::WorktreeDetail => "Worktree Detail",
             View::WorkflowRunDetail => "Workflow Run",
-            View::WorkflowDefDetail => "Workflow Definition",
             View::Settings => "Settings",
         };
         if state.view == View::Settings {
