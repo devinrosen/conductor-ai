@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.34.0"
+version = "0.34.1"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -24,10 +24,10 @@ version = "0.34.0"
 # release, add `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>`, the phrase on one line,
 # and leave min_conductor as it is: scripts/release/bump.sh X.Y.Z sets min_conductor to X.Y.Z
 # and rewords the phrase to `Set to "X.Y.Z" since the X.Y.Z release` in the release commit.
-# Raise it to "0.34.1" with the 0.34.1 release: update-pr-smokes.sh calls `pr-body --section
+# Set to "0.34.1" since the 0.34.1 release: update-pr-smokes.sh calls `pr-body --section
 # verification` and pr-body.sh passes `PR_BODY_HEAD` (#4022; an older conductor leaves
 # ## Verification as the PR opened it and records no SHA).
-min_conductor = "0.34.0"
+min_conductor = "0.34.1"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
