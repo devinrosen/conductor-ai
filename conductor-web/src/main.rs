@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::http::{header, HeaderValue, Method};
+use axum::http::{header, Method};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::Conductor;
@@ -12,6 +12,7 @@ use conductor_core::web_token;
 use conductor_web::auth::{check_bind, with_auth};
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
+use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
 
 /// A plain function, not `#[tokio::main]`: the environment may only change before the
@@ -676,22 +677,17 @@ async fn serve(options: Options) -> Result<()> {
         }
     });
 
-    let origins: Vec<HeaderValue> = vec![
-        format!("http://localhost:{port}")
-            .parse()
-            .expect("localhost CORS origin is always valid for a u16 port"),
-        format!("http://127.0.0.1:{port}")
-            .parse()
-            .expect("localhost CORS origin is always valid for a u16 port"),
-    ];
+    let origins = localhost_origins(port);
 
     let cors = CorsLayer::new()
-        .allow_origin(origins)
+        .allow_origin(origins.clone())
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    // CORS stays outermost, so a preflight OPTIONS request is answered without the token.
-    let app = with_auth(app_router(), token)
+    // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
+    // cross-origin write check runs inside it and ahead of the token check, so a cross-site
+    // browser write gets a 403 whether or not a token is configured.
+    let app = with_origin_check(with_auth(app_router(), token), origins)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);
