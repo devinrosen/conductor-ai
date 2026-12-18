@@ -69,6 +69,7 @@ It bumps the version in three places and refreshes the lockfile:
 
 It then commits only those four files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
 
+- **Published crates only:** before it edits anything, it refuses a `[patch]` section in the root `Cargo.toml` or `.cargo/config.toml`, and a workspace crate's git dependency that follows a `branch` or names no `branch`, `tag` or `rev`. A branch moves, so a release built from one can't be rebuilt (#4068). A git dependency pinned with `tag` or `rev` is allowed, such as `runkon-test-support`, which isn't on crates.io. The message names each entry and its file; move onto published crates, then bump again. The `release` workflow stops with the same message.
 - `--no-commit` stops before the commit and prints the commit command.
 - **A change that must land after the release commit:** drop the release commit, keeping the change, and run `bump.sh` again. Then force-push the release branch, before its PR merges. A repo admin can, because the `release/**` ruleset lets admins bypass it. Running `bump.sh X.Y.Z` at the version the files already have prints the commands:
 

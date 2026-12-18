@@ -7,6 +7,8 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+command -v cargo >/dev/null 2>&1 || die "cargo is required"
+
 # new_repo — a scratch origin with main, and a clone on a release branch one commit ahead. Sets
 # ORIGIN and WT; cds into WT.
 new_repo() {
@@ -105,6 +107,39 @@ touch "$BUMP_LOG.refuse"
 run_script release-bump.sh VERSION=0.32.0 DRY_RUN=false BUMP_LOG="$BUMP_LOG"
 assert_exit 1
 assert_stderr_contains "FLOW_STOP: release: scripts/release/bump.sh 0.32.0 refused: error: pipeline/base.toml asks for min_conductor"
+
+# The real bump.sh, since the stop reason depends on it keeping every entry on one `error:` line.
+case_begin "release-bump: unpublished crates stop the run, with every entry in the stop reason"
+new_repo
+mkdir -p scripts/release a/src plugin/.claude-plugin pipeline .cargo
+cp "$REPO_ROOT/scripts/release/bump.sh" scripts/release/bump.sh
+GIT_URL=https://example.invalid/runkon
+printf '[workspace]\nmembers = ["a"]\nresolver = "2"\n\n[workspace.package]\nversion = "0.31.0"\n\n[patch.crates-io]\np1 = { git = "%s" }\n' "$GIT_URL" > Cargo.toml
+printf '[patch.crates-io]\np2 = { git = "%s" }\n' "$GIT_URL" > .cargo/config.toml
+printf '[package]\nname = "a"\nversion.workspace = true\nedition = "2021"\n\n[dependencies]\nd1 = { git = "%s", branch = "next" }\nd2 = { git = "%s" }\n' \
+  "$GIT_URL" "$GIT_URL" > a/Cargo.toml
+: > a/src/lib.rs
+: > Cargo.lock
+printf '{\n  "version": "0.31.0"\n}\n' > plugin/.claude-plugin/plugin.json
+printf 'version = "0.31.0"\n' > pipeline/base.toml
+git add -A
+git commit -q -m "chore: a workspace with unpublished crates"
+head_before=$(git rev-parse HEAD)
+run_script release-bump.sh VERSION=0.32.0 DRY_RUN=false
+assert_exit 1
+stop=$(printf '%s\n' "$STDERR" | tail -n 1)
+case "$stop" in
+  "FLOW_STOP: release: scripts/release/bump.sh 0.32.0 refused: error: a release must build from published crates"*) ;;
+  *) fail "the last stderr line is not the stop reason: $stop" ;;
+esac
+for entry in "[patch.crates-io] p1 in Cargo.toml" "[patch.crates-io] p2 in .cargo/config.toml" \
+  "d1 (git $GIT_URL, branch next) in a/Cargo.toml" \
+  "d2 (git $GIT_URL, no tag or rev, so its default branch) in a/Cargo.toml" \
+  "Move onto published crates first"; do
+  case "$stop" in *"$entry"*) ;; *) fail "the stop reason does not contain [$entry]: $stop" ;; esac
+done
+assert_eq "$head_before" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "worktree"
 
 case_begin "release-bump: a dry run runs --no-commit and leaves the files as they were"
 new_repo

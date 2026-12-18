@@ -5,8 +5,8 @@
 # Idempotent: when HEAD's subject is already `release: X.Y.Z` (a resume, or a second run after the
 # commit was pushed), nothing happens. bump.sh raises min_conductor itself when base.toml asks
 # for it. Its refusals (a min_conductor above the version, files already at the version after a
-# late change) stop the run with its message. With DRY_RUN it
-# runs `bump.sh --no-commit`, then restores the files. Not in the pipeline base.
+# late change, a [patch] or a git dependency without a tag or rev) stop the run with its message.
+# With DRY_RUN it runs `bump.sh --no-commit`, then restores the files. Not in the pipeline base.
 #
 # Env: VERSION, DRY_RUN.
 set -uo pipefail
