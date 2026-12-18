@@ -5540,3 +5540,55 @@ fn test_cancel_run_fails_when_the_run_completed_meanwhile() {
         "got: {err}"
     );
 }
+
+/// Cancel a run that a live engine holds, with `on_step_write` run (as trigger SQL) when its
+/// step is written. Returns the run's status at that write, and the run afterwards.
+fn cancel_leased_run(on_step_write: &str) -> (String, ConductorWorkflowRun) {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    set_status(&conn, &run.id, WorkflowRunStatus::Running);
+    set_lease(&conn, &run.id, "datetime('now', '+60 seconds')");
+    crate::workflow::insert_step(&conn, &run.id, "build", "actor", false, 0, 0).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE seen (status TEXT); \
+         CREATE TEMP TRIGGER on_step_write AFTER UPDATE ON workflow_run_steps \
+         BEGIN \
+           INSERT INTO seen SELECT status FROM workflow_runs WHERE id = NEW.workflow_run_id; \
+           {on_step_write} \
+         END;"
+    ))
+    .unwrap();
+
+    crate::workflow::cancel_run(&conn, &run.id, "abort").unwrap();
+
+    let seen = conn
+        .query_row("SELECT status FROM seen LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let run = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap();
+    (seen, run)
+}
+
+/// The engine checks for a cancel when its agent dies, so the cancel is stored first (#4018).
+#[test]
+fn test_cancel_run_marks_a_leased_run_cancelling_before_its_steps() {
+    let (seen, run) = cancel_leased_run("");
+
+    assert_eq!(seen, "cancelling");
+    assert_eq!(run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(run.result_summary.as_deref(), Some("abort"));
+    assert!(run.ended_at.is_some());
+}
+
+#[test]
+fn test_cancel_run_keeps_its_reason_when_the_engine_ends_the_run_first() {
+    let (seen, run) = cancel_leased_run(
+        "UPDATE workflow_runs SET status = 'cancelled', result_summary = 'engine summary' \
+         WHERE id = NEW.workflow_run_id;",
+    );
+
+    assert_eq!(seen, "cancelling");
+    assert_eq!(run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(run.result_summary.as_deref(), Some("abort"));
+}

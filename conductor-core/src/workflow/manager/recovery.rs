@@ -1729,6 +1729,11 @@ mod tests {
             1,
             "iteration should be bumped to 1 after claim"
         );
+        crate::workflow::manager::lease::test_support::assert_lease_lasts(
+            &conn,
+            "run1",
+            super::TAKEOVER_GRACE_SECS,
+        );
     }
 
     #[test]

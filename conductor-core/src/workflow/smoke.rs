@@ -896,6 +896,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         }
     }
 
