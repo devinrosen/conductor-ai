@@ -631,7 +631,11 @@ pub async fn list_all_workflow_runs_handler(
         .collect();
 
     Ok((
-        applied_filters_header(top_level_only, ticket.is_some(), params.min_percentile.is_some()),
+        applied_filters_header(
+            top_level_only,
+            ticket.is_some(),
+            params.min_percentile.is_some(),
+        ),
         Json(responses),
     ))
 }
@@ -1592,9 +1596,7 @@ mod tests {
 
         let mut paged = Vec::new();
         for (offset, len) in [(0, 2), (2, 2), (4, 1), (6, 0)] {
-            let page = ids_of(&list(&format!(
-                "min_percentile=90&limit=2&offset={offset}"
-            )));
+            let page = ids_of(&list(&format!("min_percentile=90&limit=2&offset={offset}")));
             assert_eq!(page.len(), len, "offset {offset}");
             paged.extend(page);
         }

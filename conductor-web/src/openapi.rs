@@ -3,8 +3,8 @@ use utoipa::{Modify, OpenApi};
 
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, UsageLimitState, WorkflowRunStatus,
-    WorkflowRunStep, WorkflowStepStatus,
+    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, UsageLimitState,
+    WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 

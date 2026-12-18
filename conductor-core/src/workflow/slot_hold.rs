@@ -166,8 +166,7 @@ impl SlotHoldPersistence {
         let result = self.hold(step_id, &mut slot_waiter);
         if let Some(run_id) = slot_waiter {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let closed =
-                run_figures::close_waits(&conn, &run_id, Some(WaitKind::Slot), Utc::now());
+            let closed = run_figures::close_waits(&conn, &run_id, Some(WaitKind::Slot), Utc::now());
             if let Err(e) = closed {
                 tracing::warn!("run {run_id}: could not record the end of its slot wait: {e}");
             }

@@ -169,10 +169,7 @@ pub(crate) fn record_missing(conn: &Connection) -> Result<usize> {
     }
     // One transaction, so that no run is left with its cost but without its percentiles. The
     // caller may have one open already.
-    let tx = conn
-        .is_autocommit()
-        .then(|| immediate(conn))
-        .transpose()?;
+    let tx = conn.is_autocommit().then(|| immediate(conn)).transpose()?;
     record_all(conn, &ids, |_| true);
     if let Some(tx) = tx {
         tx.commit()?;
@@ -228,7 +225,9 @@ pub(crate) fn backfill(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
 /// Store the cost and working time of every run in `ids` first, then the percentiles of those
 /// `is_target` names, so runs recorded together are compared with each other.
 fn record_all(conn: &Connection, ids: &[String], is_target: impl Fn(&str) -> bool) {
-    let skip = |id: &str, e: ConductorError| tracing::warn!("run {id}: cost and working time not recorded: {e}");
+    let skip = |id: &str, e: ConductorError| {
+        tracing::warn!("run {id}: cost and working time not recorded: {e}")
+    };
     let measure_one = |id: &str| -> Result<Option<(EndedRun, Measures)>> {
         let Some(run) = load_ended(conn, id)? else {
             return Ok(None);
@@ -315,7 +314,10 @@ fn active_ms(conn: &Connection, run: &EndedRun) -> Result<Option<i64>> {
     let parse = |stored: &str| {
         let time = WorkflowRun::parse_stored_time(stored);
         if time.is_none() {
-            tracing::warn!("run {}: unreadable time '{stored}': no working time", run.id);
+            tracing::warn!(
+                "run {}: unreadable time '{stored}': no working time",
+                run.id
+            );
         }
         time
     };
@@ -834,10 +836,7 @@ mod tests {
             .unwrap();
         assert_eq!((rows, open), (2, 0));
         update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
-        assert_eq!(
-            figures(&conn, "r").active_duration_ms.unwrap() / 60_000,
-            10
-        );
+        assert_eq!(figures(&conn, "r").active_duration_ms.unwrap() / 60_000, 10);
     }
 
     #[test]
@@ -847,7 +846,11 @@ mod tests {
         running_run(&conn, "old", 30);
         running_run(&conn, "busy", 30);
         let ended = Utc::now().to_rfc3339();
-        set(&conn, "r", &format!("status = 'failed', ended_at = '{ended}'"));
+        set(
+            &conn,
+            "r",
+            &format!("status = 'failed', ended_at = '{ended}'"),
+        );
         let long_ago = (Utc::now() - Duration::days(31)).to_rfc3339();
         set(
             &conn,
@@ -862,7 +865,11 @@ mod tests {
         assert_eq!(record_missing(&conn).unwrap(), 0);
 
         // Also inside a caller's transaction.
-        set(&conn, "busy", &format!("status = 'failed', ended_at = '{ended}'"));
+        set(
+            &conn,
+            "busy",
+            &format!("status = 'failed', ended_at = '{ended}'"),
+        );
         let tx = conn.unchecked_transaction().unwrap();
         assert_eq!(record_missing(&tx).unwrap(), 1);
         tx.commit().unwrap();
