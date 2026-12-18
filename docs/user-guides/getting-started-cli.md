@@ -273,6 +273,37 @@ conductor needs-you --json   # the body of GET /api/needs-you
 
 Each line has how long the request has waited, its kind, its subject (`<repo>#<ticket>`, or the run ID when there is no ticket) and what it asks. `--json` prints the same JSON as `GET /api/needs-you`: each request with its actions and claim, and what it is about (repo, ticket, title, URL, workflow, run and PR). The `conductor_needs_you` MCP tool returns the same JSON.
 
+### In Claude Code's status line
+
+`conductor statusline` prints the same requests as counts, with what is running, in one short line for the status line under every Claude Code session:
+
+```text
+● 2 decide ● 1 answer ● 1 fix  │  ▶ 2 running  │  queue 4 · running · parked 1
+```
+
+- **What needs you:** requests to decide (orange: plans, merges, releases, reviews and other gates), to answer (blue: agent questions and tickets that aren't ready) and to fix (red: failures).
+- **Running:** the top-level workflow runs that are running now.
+- **Queue:** the unfinished queue items, the runner's state, and how many items are parked. The state is the first that applies of `stopped` (no live runner), `paused` (`conductor queue pause`), `held` (the usage limit) and `running`.
+
+A part that is zero is left out, and the line is empty when there is nothing to show. The command only reads the database, and on any error it prints nothing and exits 0.
+
+To add it to another status line, join the two in the `statusLine` setting of `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "printf '%s  %s\\n' \"$(~/.claude/statusline.sh)\" \"$(conductor statusline --max-width 60)\"",
+    "refreshInterval": 15
+  }
+}
+```
+
+- **`refreshInterval`** runs the command every 15 seconds. Without it Claude Code runs it only on session events, so an idle session keeps old counts. The counts are cached for 10 seconds and shared by all sessions, so the timer costs little.
+- **`--max-width`** drops the queue, then the running runs, when the line is wider than that many columns. What needs you always stays. Without the flag the limit is `COLUMNS`, which Claude Code sets to the width of the whole terminal, so give a smaller one when another status line uses part of it.
+
+`--no-color`, or `NO_COLOR` in the environment, prints the line without colors.
+
 ## Resuming failed runs
 
 ```bash

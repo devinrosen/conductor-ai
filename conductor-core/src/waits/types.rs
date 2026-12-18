@@ -54,6 +54,30 @@ pub enum PersonRequestKind {
     Question,
 }
 
+/// What a person request asks for, in three broad groups. A short summary such as
+/// `conductor statusline` counts requests by group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonRequestGroup {
+    /// Make a decision: approve, sign off, confirm.
+    Decide,
+    /// Answer an open question.
+    Answer,
+    /// Fix something that failed.
+    Fix,
+}
+
+impl PersonRequestGroup {
+    /// The group of the request kind named `kind` ([`PersonRequestKind::as_str`]). A name this
+    /// build doesn't know is in [`Self::Decide`].
+    pub fn of_kind(kind: &str) -> Self {
+        match kind {
+            "question" | "not_ready" => Self::Answer,
+            "failed" => Self::Fix,
+            _ => Self::Decide,
+        }
+    }
+}
+
 fn criteria(n: u32) -> String {
     if n == 1 {
         "the 1 acceptance criterion".to_string()
@@ -79,6 +103,11 @@ impl PersonRequestKind {
             Self::AlreadyFixed => "already_fixed",
             Self::Question => "question",
         }
+    }
+
+    /// The group the kind belongs to.
+    pub fn group(&self) -> PersonRequestGroup {
+        PersonRequestGroup::of_kind(self.as_str())
     }
 
     /// A short label for a person: the CLI's `needs-you` list and the TUI (#3930) show it.
@@ -735,6 +764,33 @@ mod tests {
             waited_for("2026-12-16 00:00:00", now),
             Some(chrono::Duration::zero())
         );
+    }
+
+    #[test]
+    fn every_kind_has_its_group() {
+        use PersonRequestGroup::{Answer, Decide, Fix};
+        let groups = [
+            ("plan_decisions", Decide),
+            ("review_stopped", Decide),
+            ("review_pushback", Decide),
+            ("release", Decide),
+            ("merge_sign_off", Decide),
+            ("merge_check", Decide),
+            ("merge_confirm", Decide),
+            ("gate", Decide),
+            ("not_ready", Answer),
+            ("failed", Fix),
+            ("already_fixed", Decide),
+            ("question", Answer),
+        ];
+        for kind in crate::waits::test_support::every_kind() {
+            let (_, want) = groups
+                .iter()
+                .find(|(name, _)| *name == kind.as_str())
+                .unwrap_or_else(|| panic!("{kind:?} isn't in the table"));
+            assert_eq!(kind.group(), *want, "{kind:?}");
+        }
+        assert_eq!(PersonRequestGroup::of_kind("from_a_newer_build"), Decide);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod queue;
 pub mod repo;
 pub mod session;
 pub mod setup;
+pub mod statusline;
 pub mod tickets;
 pub mod usage;
 pub mod web;
