@@ -351,9 +351,7 @@ impl App {
                 warnings,
             } => {
                 // A `.wf` file that failed to parse is reported in the status line.
-                if let Some(msg) =
-                    crate::app::helpers::workflow_parse_warning_message(&warnings)
-                {
+                if let Some(msg) = crate::app::helpers::workflow_parse_warning_message(&warnings) {
                     self.state.status_message = Some(msg);
                 }
                 if !items.is_empty() {
