@@ -89,16 +89,16 @@ impl AgentPermissionMode {
     }
 }
 
-/// Controls whether an agent is auto-started after creating a worktree from a ticket.
+/// Controls whether the TUI offers the workflow picker after creating a worktree from a ticket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoStartAgent {
-    /// Prompt the user to confirm (default)
+    /// Offer the workflow picker after creating a worktree (default)
     #[default]
     Ask,
-    /// Always start the agent automatically
+    /// Deprecated: treated as `Ask`.
     Always,
-    /// Never auto-start
+    /// Never offer the picker
     Never,
 }
 

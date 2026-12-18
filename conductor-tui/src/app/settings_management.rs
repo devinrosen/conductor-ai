@@ -39,8 +39,8 @@ impl App {
         }
         .to_string();
         let auto_start = match cfg.general.auto_start_agent {
-            AutoStartAgent::Ask => "ask",
-            AutoStartAgent::Always => "always",
+            // `Always` is deprecated and behaves as `Ask`.
+            AutoStartAgent::Ask | AutoStartAgent::Always => "ask",
             AutoStartAgent::Never => "never",
         }
         .to_string();
@@ -242,8 +242,9 @@ impl App {
                 general_row::AUTO_START => {
                     self.config.general.auto_start_agent =
                         match self.config.general.auto_start_agent {
-                            AutoStartAgent::Ask => AutoStartAgent::Always,
-                            AutoStartAgent::Always => AutoStartAgent::Never,
+                            // `Always` is deprecated: it shows as "ask", so the
+                            // next value is `Never`. It is no longer offered.
+                            AutoStartAgent::Ask | AutoStartAgent::Always => AutoStartAgent::Never,
                             AutoStartAgent::Never => AutoStartAgent::Ask,
                         };
                     self.save_config_background();

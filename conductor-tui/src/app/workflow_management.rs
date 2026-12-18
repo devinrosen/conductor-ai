@@ -675,23 +675,6 @@ impl App {
                 }
                 self.show_workflow_inputs_or_run(target, def, prefill);
             }
-            WorkflowPickerItem::StartAgent => {
-                if let WorkflowPickerTarget::PostCreate {
-                    worktree_id,
-                    worktree_path,
-                    worktree_slug,
-                    ticket_id,
-                    ..
-                } = target
-                {
-                    self.show_agent_prompt_for_ticket(
-                        worktree_id,
-                        worktree_path,
-                        worktree_slug,
-                        ticket_id,
-                    );
-                }
-            }
             WorkflowPickerItem::Skip => {
                 // No-op — modal already dismissed
             }

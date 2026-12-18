@@ -160,11 +160,8 @@ fn data_refreshed_updates_repos() {
             waiting_gate_steps: vec![],
             person_gate_steps: vec![],
             live_turns_by_worktree: std::collections::HashMap::new(),
-            latest_repo_agent_runs: std::collections::HashMap::new(),
             worktree_agent_events: vec![],
             worktree_agent_events_id: None,
-            repo_agent_events: vec![],
-            repo_agent_events_id: None,
             workflow_run_estimates: std::collections::HashMap::new(),
             completed_token_totals_by_worktree: std::collections::HashMap::new(),
             needs_you: crate::state::NeedsYouView::default(),
@@ -387,11 +384,6 @@ fn next_panel_cycles_worktree_detail_focus() {
     assert_eq!(
         app.state.worktree_detail_focus,
         crate::state::WorktreeDetailFocus::LogPanel
-    );
-    app.update(Action::NextPanel);
-    assert_eq!(
-        app.state.worktree_detail_focus,
-        crate::state::WorktreeDetailFocus::PromptInput
     );
     app.update(Action::NextPanel);
     assert_eq!(
@@ -1628,6 +1620,86 @@ fn make_picker_app() -> (App, std::sync::mpsc::Receiver<Action>, tempfile::TempD
     (app, bg_rx, tmp)
 }
 
+// --- Post-create picker (after a worktree is created for a ticket) ---
+
+/// App with a test channel, one repo and an `auto_start_agent` mode, for the post-create picker.
+fn make_post_create_app(
+    mode: conductor_core::config::AutoStartAgent,
+    repo_path: &std::path::Path,
+) -> (App, std::sync::mpsc::Receiver<Action>) {
+    let mut app = make_app();
+    app.config.general.auto_start_agent = mode;
+    let (bg_tx, bg_rx) = crate::event::BackgroundSender::channel_for_test();
+    app.bg_tx = Some(bg_tx);
+    app.state.data.repos = vec![picker_repo("A", repo_path)];
+    (app, bg_rx)
+}
+
+#[test]
+fn post_create_picker_offers_workflows_and_skip_for_ask_and_always() {
+    use conductor_core::config::AutoStartAgent;
+    use crate::state::WorkflowPickerItem;
+    // `always` is deprecated and treated as `ask`.
+    for mode in [AutoStartAgent::Ask, AutoStartAgent::Always] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        write_wf(&wt, "build", &worktree_wf("build"));
+        let (mut app, rx) = make_post_create_app(mode, &repo);
+
+        app.maybe_start_agent_for_worktree(
+            "wt1".into(),
+            wt.to_string_lossy().into_owned(),
+            "t1".into(),
+            "A".into(),
+        );
+        assert!(
+            matches!(app.state.modal, Modal::None),
+            "{mode:?}: no agent prompt opens"
+        );
+
+        let action = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the post-create picker loads");
+        let Action::PostCreatePickerReady { items, .. } = action else {
+            panic!("{mode:?}: expected PostCreatePickerReady");
+        };
+        let names: Vec<&str> = items.iter().map(|i| i.name()).collect();
+        assert_eq!(names, vec!["build", "Skip"], "{mode:?}");
+        assert!(matches!(items[0], WorkflowPickerItem::Workflow(_)));
+        assert!(matches!(items[1], WorkflowPickerItem::Skip));
+    }
+}
+
+#[test]
+fn post_create_picker_is_skipped_without_workflows_or_with_never() {
+    use conductor_core::config::AutoStartAgent;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&wt).unwrap();
+    let with_wf = tmp.path().join("wt-wf");
+    write_wf(&with_wf, "build", &worktree_wf("build"));
+
+    // `ask` with no workflow to offer, and `never` even with one.
+    for (mode, wt_path) in [(AutoStartAgent::Ask, &wt), (AutoStartAgent::Never, &with_wf)] {
+        let (mut app, rx) = make_post_create_app(mode, &repo);
+        app.maybe_start_agent_for_worktree(
+            "wt1".into(),
+            wt_path.to_string_lossy().into_owned(),
+            "t1".into(),
+            "A".into(),
+        );
+        assert!(matches!(app.state.modal, Modal::None), "{mode:?}");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
+            "{mode:?}: no picker opens"
+        );
+    }
+}
+
 /// Dispatch PickWorkflow, check it loads off the main thread, and return the loaded action.
 fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Action {
     open_picker_and_receive(app, rx, Action::PickWorkflow)
@@ -1944,59 +2016,6 @@ fn sync_selection_arcs_preserves_events_when_selection_unchanged() {
 }
 
 #[test]
-fn sync_selection_arcs_clears_repo_events_on_change() {
-    let mut app = make_app();
-    app.state.data.repo_agent_events = vec![make_agent_event("e2")];
-    *app.selected_repo_id_shared.lock().unwrap() = Some("r1".into());
-
-    app.state.selected_repo_id = Some("r2".into());
-    app.sync_selection_arcs();
-
-    assert!(
-        app.state.data.repo_agent_events.is_empty(),
-        "repo events must be cleared when repo selection changes"
-    );
-    assert_eq!(
-        *app.selected_repo_id_shared.lock().unwrap(),
-        Some("r2".into())
-    );
-}
-
-#[test]
-fn sync_selection_arcs_preserves_repo_events_when_unchanged() {
-    let mut app = make_app();
-    app.state.data.repo_agent_events = vec![make_agent_event("e5")];
-    *app.selected_repo_id_shared.lock().unwrap() = Some("r1".into());
-
-    // Same repo — no change
-    app.state.selected_repo_id = Some("r1".into());
-    app.sync_selection_arcs();
-
-    assert_eq!(
-        app.state.data.repo_agent_events.len(),
-        1,
-        "repo events must NOT be cleared when repo selection is unchanged"
-    );
-}
-
-#[test]
-fn sync_selection_arcs_clears_repo_on_deselect() {
-    let mut app = make_app();
-    app.state.data.repo_agent_events = vec![make_agent_event("e6")];
-    *app.selected_repo_id_shared.lock().unwrap() = Some("r1".into());
-
-    // Deselect repo
-    app.state.selected_repo_id = None;
-    app.sync_selection_arcs();
-
-    assert!(
-        app.state.data.repo_agent_events.is_empty(),
-        "repo events must be cleared when repo is deselected"
-    );
-    assert_eq!(*app.selected_repo_id_shared.lock().unwrap(), None);
-}
-
-#[test]
 fn sync_selection_arcs_clears_on_deselect() {
     let mut app = make_app();
     app.state.data.agent_events = vec![make_agent_event("e3")];
@@ -2026,21 +2045,6 @@ fn sync_selection_arcs_no_clear_on_first_select() {
     assert!(
         app.state.data.agent_events.is_empty(),
         "events should be cleared on first selection (None → Some)"
-    );
-}
-
-#[test]
-fn sync_selection_arcs_repo_no_clear_on_first_select() {
-    let mut app = make_app();
-    // Repo arc starts None, state moves to Some — IS a change, so repo events clear.
-    app.state.data.repo_agent_events = vec![make_agent_event("e7")];
-    // Arc already None (default), state transitions from None → Some
-    app.state.selected_repo_id = Some("r1".into());
-    app.sync_selection_arcs();
-
-    assert!(
-        app.state.data.repo_agent_events.is_empty(),
-        "repo events should be cleared on first repo selection (None → Some)"
     );
 }
 
@@ -2490,155 +2494,6 @@ fn workflow_picker_confirm_worktree_target() {
         matches!(app.state.modal, Modal::ModelPicker { .. }),
         "expected ModelPicker after confirming worktree workflow with no inputs"
     );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// handle_submit_prompt_input tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[test]
-fn submit_prompt_input_empty_is_noop() {
-    let mut app = make_app();
-    // Default textarea is empty — should return without side effects.
-    app.handle_submit_prompt_input();
-    assert!(matches!(app.state.modal, Modal::None));
-    assert!(app.state.status_message.is_none());
-}
-
-#[test]
-fn submit_prompt_input_no_worktree_sets_status() {
-    let mut app = make_app();
-    app.state.prompt_textarea = tui_textarea::TextArea::new(vec!["hello".to_string()]);
-    app.state.selected_worktree_id = None;
-    app.handle_submit_prompt_input();
-    assert_eq!(
-        app.state.status_message.as_deref(),
-        Some("Select a worktree first")
-    );
-}
-
-#[test]
-fn submit_prompt_input_with_worktree_opens_model_picker_and_resets_textarea() {
-    let mut app = make_app();
-    app.state.prompt_textarea = tui_textarea::TextArea::new(vec!["do the thing".to_string()]);
-    app.state.data.worktrees = vec![conductor_core::worktree::Worktree {
-        id: "w1".into(),
-        repo_id: "r1".into(),
-        slug: "feat-a".into(),
-        branch: "feat/a".into(),
-        path: "/tmp/ws/feat-a".into(),
-        ticket_id: None,
-        status: conductor_core::worktree::WorktreeStatus::Active,
-        created_at: "2024-01-01T00:00:00Z".into(),
-        completed_at: None,
-        model: None,
-        base_branch: None,
-    }];
-    app.state.selected_worktree_id = Some("w1".into());
-    app.handle_submit_prompt_input();
-    // No running agent → proceeds to ModelPicker.
-    assert!(
-        matches!(app.state.modal, Modal::ModelPicker { .. }),
-        "expected ModelPicker after submit with a valid worktree"
-    );
-    // Textarea must be reset to empty.
-    assert!(
-        app.state.prompt_textarea.lines().join("").trim().is_empty(),
-        "textarea must be cleared after submit"
-    );
-    // Focus must return to LogPanel.
-    assert_eq!(
-        app.state.worktree_detail_focus,
-        crate::state::WorktreeDetailFocus::LogPanel
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// handle_submit_repo_prompt_input tests
-// ═══════════════════════════════════════════════════════════════════════
-
-#[test]
-fn submit_repo_prompt_input_empty_is_noop() {
-    let mut app = make_app();
-    app.handle_submit_repo_prompt_input();
-    assert!(matches!(app.state.modal, Modal::None));
-    assert!(app.state.status_message.is_none());
-}
-
-#[test]
-fn submit_repo_prompt_input_no_repo_sets_status() {
-    let mut app = make_app();
-    app.state.repo_agent_prompt_textarea = tui_textarea::TextArea::new(vec!["hello".to_string()]);
-    app.state.selected_repo_id = None;
-    app.handle_submit_repo_prompt_input();
-    assert_eq!(
-        app.state.status_message.as_deref(),
-        Some("No repo selected")
-    );
-}
-
-#[test]
-fn submit_repo_prompt_input_with_repo_resets_textarea_and_blurs_to_repo_agent() {
-    let mut app = make_app();
-    app.state.repo_agent_prompt_textarea =
-        tui_textarea::TextArea::new(vec!["why does X happen".to_string()]);
-    app.state.data.repos = vec![conductor_core::repo::Repo {
-        id: "r1".into(),
-        slug: "my-app".into(),
-        remote_url: "https://github.com/me/my-app".into(),
-        local_path: "/tmp/repos/my-app".into(),
-        default_branch: "main".into(),
-        workspace_dir: "/tmp/repos/my-app/.worktrees".into(),
-        created_at: "2024-01-01T00:00:00Z".into(),
-        model: None,
-        allow_agent_issue_creation: false,
-        runtime_overrides: None,
-    }];
-    app.state.selected_repo_id = Some("r1".into());
-    app.state.repo_detail_focus = crate::state::RepoDetailFocus::RepoAgentPromptInput;
-    app.handle_submit_repo_prompt_input();
-    // Textarea must be reset.
-    assert!(
-        app.state
-            .repo_agent_prompt_textarea
-            .lines()
-            .join("")
-            .trim()
-            .is_empty(),
-        "textarea must be cleared after submit"
-    );
-    // Focus blurs back to the activity pane.
-    assert_eq!(
-        app.state.repo_detail_focus,
-        crate::state::RepoDetailFocus::RepoAgent
-    );
-}
-
-// `p` in RepoDetail now focuses the prompt input rather than opening a modal.
-#[test]
-fn prompt_repo_agent_focuses_prompt_input() {
-    let mut app = make_app();
-    app.state.view = View::RepoDetail;
-    app.state.data.repos = vec![conductor_core::repo::Repo {
-        id: "r1".into(),
-        slug: "my-app".into(),
-        remote_url: "https://github.com/me/my-app".into(),
-        local_path: "/tmp/repos/my-app".into(),
-        default_branch: "main".into(),
-        workspace_dir: "/tmp/repos/my-app/.worktrees".into(),
-        created_at: "2024-01-01T00:00:00Z".into(),
-        model: None,
-        allow_agent_issue_creation: false,
-        runtime_overrides: None,
-    }];
-    app.state.selected_repo_id = Some("r1".into());
-    app.handle_prompt_repo_agent();
-    assert!(matches!(app.state.modal, Modal::None));
-    assert_eq!(
-        app.state.repo_detail_focus,
-        crate::state::RepoDetailFocus::RepoAgentPromptInput
-    );
-    assert_eq!(app.state.column_focus, crate::state::ColumnFocus::Content);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -3565,53 +3420,6 @@ fn stop_agent_refuses_running_and_waiting_interactive_run() {
             .as_deref()
             .is_some_and(|m| m.contains("interactive Claude Code session")));
     }
-}
-
-#[test]
-fn stop_repo_agent_refuses_interactive_run() {
-    use conductor_core::agent::AgentRunStatus;
-    for status in [AgentRunStatus::Running, AgentRunStatus::WaitingForFeedback] {
-        let mut app = make_app();
-        app.state.selected_repo_id = Some("r1".into());
-        app.state
-            .data
-            .latest_repo_agent_runs
-            .insert("r1".into(), make_interactive_run(status, "interactive"));
-        app.handle_stop_repo_agent();
-        assert!(
-            matches!(app.state.modal, Modal::None),
-            "no stop progress modal for interactive {status}"
-        );
-        assert!(app
-            .state
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("interactive Claude Code session")));
-    }
-}
-
-#[test]
-fn agent_busy_guard_message_depends_on_runtime() {
-    use conductor_core::agent::AgentRunStatus;
-    let mut app = make_app();
-    app.state.data.latest_agent_runs.insert(
-        "wt1".into(),
-        make_interactive_run(AgentRunStatus::Running, "interactive"),
-    );
-    assert!(app.agent_busy_guard("wt1"));
-    let msg = app.state.status_message.clone().unwrap();
-    assert!(msg.contains("interactive Claude Code session"), "{msg}");
-    assert!(!msg.contains("press x"), "{msg}");
-
-    app.state.data.latest_agent_runs.insert(
-        "wt1".into(),
-        make_interactive_run(AgentRunStatus::Running, "claude"),
-    );
-    assert!(app.agent_busy_guard("wt1"));
-    assert_eq!(
-        app.state.status_message.as_deref(),
-        Some("Agent already running — press x to stop")
-    );
 }
 
 // --- Take over (#3163): status-message branches, none of which spawn tmux ---

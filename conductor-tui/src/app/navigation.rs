@@ -520,13 +520,6 @@ impl App {
                 RepoDetailFocus::Prs => {
                     self.state.detail_pr_index = self.state.detail_pr_index.saturating_sub(1);
                 }
-                RepoDetailFocus::RepoAgent => {
-                    self.state
-                        .repo_agent_list_state
-                        .borrow_mut()
-                        .select_previous();
-                }
-                RepoDetailFocus::RepoAgentPromptInput => {}
             },
             View::WorkflowRunDetail => match self.state.workflow_run_detail_focus {
                 WorkflowRunDetailFocus::Info => {
@@ -685,19 +678,6 @@ impl App {
                         self.state.filtered_detail_prs.len(),
                     );
                 }
-                RepoDetailFocus::RepoAgent => {
-                    let len = self.state.data.repo_agent_activity_len();
-                    let cur = self
-                        .state
-                        .repo_agent_list_state
-                        .borrow()
-                        .selected()
-                        .unwrap_or(0);
-                    if len > 0 && cur + 1 < len {
-                        self.state.repo_agent_list_state.borrow_mut().select_next();
-                    }
-                }
-                RepoDetailFocus::RepoAgentPromptInput => {}
             },
             View::WorkflowRunDetail => match self.state.workflow_run_detail_focus {
                 WorkflowRunDetailFocus::Info => {
@@ -792,9 +772,6 @@ impl App {
             self.state.rebuild_filtered_tickets();
             self.state.repo_detail_focus = RepoDetailFocus::Worktrees;
             self.state.view = View::RepoDetail;
-            self.reload_repo_agent_events();
-            self.refresh_pending_repo_feedback();
-            *self.state.repo_agent_list_state.borrow_mut() = ratatui::widgets::ListState::default();
 
             // First-run prompt: if repo has no issue sources and is GitHub-hosted, offer to add one.
             let has_source = self
@@ -897,13 +874,6 @@ impl App {
                 }
                 RepoDetailFocus::Prs => {
                     // No-op: PR selection deferred to a future ticket.
-                }
-                RepoDetailFocus::RepoAgent => {
-                    // Enter on repo agent event opens detail modal
-                    self.handle_expand_repo_agent_event();
-                }
-                RepoDetailFocus::RepoAgentPromptInput => {
-                    // Enter is captured by the textarea — see input.rs.
                 }
             },
             View::WorkflowRunDetail => {
@@ -1274,6 +1244,50 @@ mod tests {
     }
 
     #[test]
+    fn next_panel_repo_detail_cycles_four_panes() {
+        let mut app = make_test_app();
+        app.state.view = View::RepoDetail;
+        app.state.column_focus = ColumnFocus::Content;
+        app.state.repo_detail_focus = RepoDetailFocus::Info;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.next_panel();
+            seen.push(app.state.repo_detail_focus);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                RepoDetailFocus::Worktrees,
+                RepoDetailFocus::Prs,
+                RepoDetailFocus::Tickets,
+                RepoDetailFocus::Info,
+            ]
+        );
+    }
+
+    #[test]
+    fn prev_panel_repo_detail_cycles_four_panes() {
+        let mut app = make_test_app();
+        app.state.view = View::RepoDetail;
+        app.state.column_focus = ColumnFocus::Content;
+        app.state.repo_detail_focus = RepoDetailFocus::Info;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.prev_panel();
+            seen.push(app.state.repo_detail_focus);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                RepoDetailFocus::Tickets,
+                RepoDetailFocus::Prs,
+                RepoDetailFocus::Worktrees,
+                RepoDetailFocus::Info,
+            ]
+        );
+    }
+
+    #[test]
     fn next_panel_worktree_detail_cycles_forward() {
         let mut app = make_test_app();
         app.state.view = View::WorktreeDetail;
@@ -1283,11 +1297,6 @@ mod tests {
         assert_eq!(
             app.state.worktree_detail_focus,
             WorktreeDetailFocus::LogPanel
-        );
-        app.next_panel();
-        assert_eq!(
-            app.state.worktree_detail_focus,
-            WorktreeDetailFocus::PromptInput
         );
         app.next_panel();
         assert_eq!(
@@ -1302,11 +1311,6 @@ mod tests {
         app.state.view = View::WorktreeDetail;
         app.state.column_focus = ColumnFocus::Content;
         app.state.worktree_detail_focus = WorktreeDetailFocus::InfoPanel;
-        app.prev_panel();
-        assert_eq!(
-            app.state.worktree_detail_focus,
-            WorktreeDetailFocus::PromptInput
-        );
         app.prev_panel();
         assert_eq!(
             app.state.worktree_detail_focus,
