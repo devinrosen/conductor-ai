@@ -1285,13 +1285,7 @@ mod tests {
         for (argv, want) in [
             (vec!["conductor", "statusline"], (false, None)),
             (
-                vec![
-                    "conductor",
-                    "statusline",
-                    "--no-color",
-                    "--max-width",
-                    "60",
-                ],
+                vec!["conductor", "statusline", "--no-color", "--max-width", "60"],
                 (true, Some(60)),
             ),
         ] {

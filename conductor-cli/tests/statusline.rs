@@ -22,8 +22,7 @@ conductor_core::isolate_test_home!();
 
 const REQUESTS: &str = "● 1 decide ● 1 answer ● 1 fix";
 const WITH_RUNNING: &str = "● 1 decide ● 1 answer ● 1 fix  │  ▶ 1 running";
-const FULL: &str =
-    "● 1 decide ● 1 answer ● 1 fix  │  ▶ 1 running  │  queue 2 · running · parked 1";
+const FULL: &str = "● 1 decide ● 1 answer ● 1 fix  │  ▶ 1 running  │  queue 2 · running · parked 1";
 
 fn db_file(home: &Path) -> PathBuf {
     home.join("conductor.db")

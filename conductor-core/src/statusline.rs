@@ -86,12 +86,7 @@ impl RunnerWord {
 pub fn read_counts(conn: &Connection, config: &Config) -> Result<StatuslineCounts> {
     // Deferred, so it only ever takes a read lock; dropping it ends it.
     let tx = conn.unchecked_transaction()?;
-    read_counts_at(
-        &tx,
-        config,
-        Utc::now(),
-        &crate::process_utils::pid_is_alive,
-    )
+    read_counts_at(&tx, config, Utc::now(), &crate::process_utils::pid_is_alive)
 }
 
 /// [`read_counts`] at `now`, with `alive` deciding whether the runner's PID is a live process.
