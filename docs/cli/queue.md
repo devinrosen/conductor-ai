@@ -8,12 +8,12 @@ The machine-wide milestone queue: what to work on, in what order
 Usage: conductor queue <COMMAND>
 
 Commands:
-  add      Queue a milestone's open tickets, or the tickets given, behind what is already queued. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`
+  add      Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
   status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
   wait     Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left to run, the runner is gone, or the wait times out. Reads only the database
   remove   Remove tickets from the queue (refused while a run, gate or merge is in flight)
   clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
-  move     Move a ticket before or after another in the queue
+  move     Move one or several tickets, as a block in the order given, before or after another in the queue. Order matters only for items not yet started: moving a running, gated or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
   approve  Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again
   retry    Retry a failed item: a failed ticket run starts over with a new run, or with --from-step resumes from that step; an item that failed in verify-and-merge runs it again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
   fixing   Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
@@ -30,7 +30,7 @@ Options:
 ## conductor queue add
 
 ```text
-Queue a milestone's open tickets, or the tickets given, behind what is already queued. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`
+Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
 
 Usage: conductor queue add [OPTIONS] <REPO> [TICKETS]...
 
@@ -56,6 +56,12 @@ Options:
 
       --no-check
           Don't check that the tickets are ready before they start. By default the runner checks each new ticket with qualify-ticket-comment first and holds one that isn't ready; `[repos.<slug>] queue_check = false` turns it off for a repo
+
+      --before <TICKET>
+          Put the new tickets, in order, directly before this queued ticket instead of at the end; refused, adding nothing, when it isn't queued
+
+      --after <TICKET>
+          Put the new tickets, in order, directly after this queued ticket instead of at the end; refused, adding nothing, when it isn't queued
 
   -h, --help
           Print help
@@ -162,20 +168,20 @@ Options:
 ## conductor queue move
 
 ```text
-Move a ticket before or after another in the queue
+Move one or several tickets, as a block in the order given, before or after another in the queue. Order matters only for items not yet started: moving a running, gated or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
 
-Usage: conductor queue move [OPTIONS] <TICKET>
+Usage: conductor queue move [OPTIONS] <TICKETS>...
 
 Arguments:
-  <TICKET>
-          The ticket to move
+  <TICKETS>...
+          The tickets to move, as a block in the order given
 
 Options:
       --before <BEFORE>
-          Place it directly before this ticket
+          Place them directly before this ticket
 
       --after <AFTER>
-          Place it directly after this ticket
+          Place them directly after this ticket
 
   -h, --help
           Print help

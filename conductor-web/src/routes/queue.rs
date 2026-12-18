@@ -1,10 +1,10 @@
-//! The milestone queue: its status (#3817) and the retry of a failed item (#3848). Adding,
-//! moving and removing items stay with the CLI and MCP.
+//! The milestone queue: its status (#3817), the retry of a failed item (#3848) and moving an
+//! item before or after another (#4023). Adding and removing items stay with the CLI and MCP.
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::Json;
-use conductor_core::error::Result as CoreResult;
+use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::queue::{self, runner, QueueStatus, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
@@ -147,4 +147,83 @@ pub async fn retry_queue_item(
     .await??;
     // No event: the queue watcher sends `queue_changed`.
     Ok(Json(response))
+}
+
+/// Where to move the item: give exactly one of `before` and `after`.
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueueMoveRequest {
+    /// Put the item directly before this queue item (`id` in `/api/queue`).
+    pub before: Option<String>,
+    /// Put the item directly after this queue item (`id` in `/api/queue`).
+    pub after: Option<String>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/queue/{item_id}/move",
+    params(
+        ("item_id" = String, Path, description = "Queue item ID (`id` in `/api/queue`)"),
+    ),
+    request_body(
+        content = QueueMoveRequest,
+        content_type = "application/json",
+        description = "`{\"before\": \"<item_id>\"}` or `{\"after\": \"<item_id>\"}`",
+    ),
+    responses(
+        (status = 200, description = "The item moved; the new queue, as `GET /api/queue` returns it", body = QueueStatus),
+        (status = 400, description = "Nothing moved: a malformed body, an unknown field, both or neither of `before` and `after`, an anchor that isn't queued or is the item itself, or not called from localhost", body = ErrorResponse),
+        (status = 404, description = "No queue item has this ID", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Move a milestone queue item directly before or after another, and renumber the queue.
+///
+/// Only requests from localhost are accepted. Order matters only for items not yet started:
+/// moving a running, gated or merging item changes nothing until it is retried, and the queue
+/// runner's ready check still runs before any start. Same as `conductor queue move`.
+pub async fn move_queue_item(
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<QueueStatus>, ApiError> {
+    super::ensure_loopback(peer, "queue move")?;
+    let invalid = |e: serde_json::Error| {
+        ApiError::Core(ConductorError::InvalidInput(format!(
+            "invalid request body: {e}"
+        )))
+    };
+    let req = serde_json::from_slice::<QueueMoveRequest>(&body).map_err(invalid)?;
+    // Not `resolve_anchor`: it also takes ticket specs, and this route takes item IDs only.
+    let (placement, anchor) = queue::anchor_spec(req.before.as_deref(), req.after.as_deref())?
+        .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?;
+    let anchor = anchor.to_string();
+
+    let config = state.config.read().await.clone();
+    // Its own connection, as in `get_queue`.
+    let db_path = state.db_path.clone();
+    let status = tokio::task::spawn_blocking(move || -> Result<QueueStatus, ApiError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        if let Err(e) = queue::get_item(&conn, &item_id) {
+            return Err(match e {
+                // `get_item`'s error for an unknown id.
+                ConductorError::InvalidInput(_) => {
+                    ApiError::NotFound(format!("queue item {item_id} not found"))
+                }
+                other => other.into(),
+            });
+        }
+        queue::move_items(&conn, &[item_id], placement, &anchor)?;
+        let entries = queue::snapshot(&conn, &config)?;
+        Ok(QueueStatus::new(
+            &entries,
+            &runner::runner_status(&conn, &config)?,
+        ))
+    })
+    .await??;
+    // No event: the queue watcher sends `queue_changed`.
+    Ok(Json(status))
 }
