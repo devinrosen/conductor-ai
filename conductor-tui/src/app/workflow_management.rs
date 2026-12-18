@@ -406,17 +406,13 @@ impl App {
         };
 
         // Every target loads its definitions from disk off the main thread.
-        match &target {
+        let (repo_path, wt_paths) = match &target {
             WorkflowPickerTarget::Ticket {
                 repo_path, repo_id, ..
             }
             | WorkflowPickerTarget::Repo {
                 repo_path, repo_id, ..
-            } => {
-                let rp = repo_path.clone();
-                let wt_paths = self.repo_worktree_paths(repo_id);
-                self.spawn_load_picker_defs(target, rp, wt_paths);
-            }
+            } => (repo_path.clone(), self.repo_worktree_paths(repo_id)),
             WorkflowPickerTarget::Worktree {
                 worktree_path,
                 repo_path,
@@ -425,44 +421,48 @@ impl App {
                 // Only this worktree and its repo, never another worktree's or repo's
                 // workflows. A worktree directory that is gone falls back to the
                 // repo-only load.
-                let rp = repo_path.clone();
                 let wt_paths = if std::path::Path::new(worktree_path).exists() {
                     vec![worktree_path.clone()]
                 } else {
                     vec![]
                 };
-                self.spawn_load_picker_defs(target, rp, wt_paths);
+                (repo_path.clone(), wt_paths)
             }
             WorkflowPickerTarget::WorkflowRun {
                 repo_path,
                 worktree_path,
                 ..
-            } => {
-                let rp = repo_path.clone();
-                let wt_paths: Vec<String> = worktree_path.iter().cloned().collect();
-                self.spawn_load_picker_defs(target, rp, wt_paths);
-            }
+            } => (repo_path.clone(), worktree_path.iter().cloned().collect()),
             WorkflowPickerTarget::Pr { .. } => {
-                let Some(repo) = self
-                    .state
-                    .selected_repo_id
-                    .as_ref()
-                    .and_then(|id| self.state.data.repos.iter().find(|r| &r.id == id))
-                else {
-                    self.state.status_message = Some("Repo not found for this PR".to_string());
+                let Some(sources) = self.pr_picker_sources() else {
                     return;
                 };
-                let rp = repo.local_path.clone();
-                let wt_paths = self.repo_worktree_paths(&repo.id);
-                self.spawn_load_picker_defs(target, rp, wt_paths);
+                sources
             }
             WorkflowPickerTarget::PostCreate { .. } => {
                 // `resolve_workflow_target` never produces this target: the
                 // post-create picker is opened by the worktree-created handler.
                 self.state.status_message =
                     Some("No valid target for workflow in this context".to_string());
+                return;
             }
-        }
+        };
+        self.spawn_load_picker_defs(target, repo_path, wt_paths);
+    }
+
+    /// The repo path and worktree paths a PR picker loads from: those of the selected
+    /// repo. Sets the status message and returns `None` when that repo is unknown.
+    fn pr_picker_sources(&mut self) -> Option<(String, Vec<String>)> {
+        let Some(repo) = self
+            .state
+            .selected_repo_id
+            .as_ref()
+            .and_then(|id| self.state.data.repos.iter().find(|r| &r.id == id))
+        else {
+            self.state.status_message = Some("Repo not found for this PR".to_string());
+            return None;
+        };
+        Some((repo.local_path.clone(), self.repo_worktree_paths(&repo.id)))
     }
 
     /// The paths of every registered worktree of `repo_id`.
@@ -1250,28 +1250,14 @@ impl App {
 
         // Load defs directly from the selected repo's local path so the PR workflow
         // picker works even when no worktrees are registered.
-        let repo_local_path = self
-            .state
-            .selected_repo_id
-            .as_ref()
-            .and_then(|id| self.state.data.repos.iter().find(|r| &r.id == id))
-            .map(|r| r.local_path.clone());
-
-        let Some(rp) = repo_local_path else {
-            self.state.status_message = Some("Repo not found for this PR".to_string());
+        let Some((repo_path, wt_paths)) = self.pr_picker_sources() else {
             return;
         };
         let target = crate::state::WorkflowPickerTarget::Pr {
             pr_number: pr.number,
             pr_title: pr.title.clone(),
         };
-        let wt_paths = self
-            .state
-            .selected_repo_id
-            .clone()
-            .map(|rid| self.repo_worktree_paths(&rid))
-            .unwrap_or_default();
-        self.spawn_load_picker_defs(target, rp, wt_paths);
+        self.spawn_load_picker_defs(target, repo_path, wt_paths);
     }
 
     /// Spawn an ephemeral PR workflow execution in a background thread.

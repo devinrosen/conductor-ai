@@ -1554,10 +1554,14 @@ fn write_wf(dir: &std::path::Path, name: &str, content: &str) {
     std::fs::write(wf_dir.join(format!("{name}.wf")), content).unwrap();
 }
 
-fn worktree_wf(name: &str) -> String {
+fn targeted_wf(name: &str, target: &str) -> String {
     format!(
-        "workflow {name} {{\n    meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n    call agent\n}}\n"
+        "workflow {name} {{\n    meta {{ trigger = \"manual\" targets = [\"{target}\"] }}\n    call agent\n}}\n"
     )
+}
+
+fn worktree_wf(name: &str) -> String {
+    targeted_wf(name, "worktree")
 }
 
 fn picker_repo(id: &str, path: &std::path::Path) -> conductor_core::repo::Repo {
@@ -1626,7 +1630,16 @@ fn make_picker_app() -> (App, std::sync::mpsc::Receiver<Action>, tempfile::TempD
 
 /// Dispatch PickWorkflow, check it loads off the main thread, and return the loaded action.
 fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Action {
-    app.update(Action::PickWorkflow);
+    open_picker_and_receive(app, rx, Action::PickWorkflow)
+}
+
+/// Like `pick_and_receive`, for any action that opens a workflow picker.
+fn open_picker_and_receive(
+    app: &mut App,
+    rx: &std::sync::mpsc::Receiver<Action>,
+    open: Action,
+) -> Action {
+    app.update(open);
     assert!(
         matches!(app.state.modal, Modal::Progress { .. }),
         "the picker must show a progress modal while it loads, got {:?}",
@@ -1637,7 +1650,8 @@ fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Ac
         .expect("the picker loader sends its result")
 }
 
-fn loaded_names(action: &Action) -> Vec<String> {
+/// The target and sorted workflow names of a successful picker load.
+fn loaded_defs(action: &Action) -> (&crate::state::WorkflowPickerTarget, Vec<String>) {
     match action {
         Action::WorkflowPickerDefsLoaded {
             target,
@@ -1646,15 +1660,83 @@ fn loaded_names(action: &Action) -> Vec<String> {
             ..
         } => {
             assert!(error.is_none(), "unexpected load error: {error:?}");
-            assert!(
-                matches!(target, crate::state::WorkflowPickerTarget::Worktree { worktree_id, .. } if worktree_id == "wa"),
-                "expected the worktree target for wa, got {target:?}"
-            );
             let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
             names.sort();
-            names
+            (target, names)
         }
         other => panic!("expected WorkflowPickerDefsLoaded, got {other:?}"),
+    }
+}
+
+/// The names loaded for worktree `wa`'s picker.
+fn loaded_names(action: &Action) -> Vec<String> {
+    let (target, names) = loaded_defs(action);
+    assert!(
+        matches!(target, crate::state::WorkflowPickerTarget::Worktree { worktree_id, .. } if worktree_id == "wa"),
+        "expected the worktree target for wa, got {target:?}"
+    );
+    names
+}
+
+/// Put `app` on repo A's PRs pane with one PR selected.
+fn focus_repo_a_pr(app: &mut App) {
+    app.state.view = View::RepoDetail;
+    app.state.selected_repo_id = Some("A".into());
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Prs;
+    app.state.filtered_detail_prs = vec![conductor_core::github::GithubPr {
+        number: 7,
+        title: "a pr".into(),
+        url: "https://github.com/x/A/pull/7".into(),
+        author: "someone".into(),
+        state: "OPEN".into(),
+        head_ref_name: "feat/a".into(),
+        is_draft: false,
+        review_decision: None,
+        ci_status: "success".into(),
+    }];
+    app.state.detail_pr_index = 0;
+}
+
+#[test]
+fn pr_picker_loads_only_the_selected_repos_worktree_workflows() {
+    for open in [Action::PickWorkflow, Action::RunPrWorkflow] {
+        let (mut app, rx, tmp) = make_picker_app();
+        for (dir, name) in [
+            ("repo-a", "ra"),
+            ("wt-a", "a"),
+            ("wt-a2", "a2"),
+            ("repo-b", "rb"),
+            ("wt-b", "b"),
+        ] {
+            write_wf(&tmp.path().join(dir), name, &targeted_wf(name, "pr"));
+        }
+        focus_repo_a_pr(&mut app);
+        let action = open_picker_and_receive(&mut app, &rx, open);
+        let (target, names) = loaded_defs(&action);
+        assert!(
+            matches!(
+                target,
+                crate::state::WorkflowPickerTarget::Pr { pr_number: 7, .. }
+            ),
+            "expected the PR target, got {target:?}"
+        );
+        assert_eq!(names, vec!["a", "a2"]);
+    }
+}
+
+#[test]
+fn pr_picker_reports_an_unknown_repo_without_loading() {
+    for open in [Action::PickWorkflow, Action::RunPrWorkflow] {
+        let (mut app, _rx, _tmp) = make_picker_app();
+        focus_repo_a_pr(&mut app);
+        app.state.selected_repo_id = Some("gone".into());
+        app.update(open);
+        assert_eq!(
+            app.state.status_message.as_deref(),
+            Some("Repo not found for this PR")
+        );
+        assert!(!app.state.loading_workflow_picker_defs);
+        assert!(matches!(app.state.modal, Modal::None));
     }
 }
 
