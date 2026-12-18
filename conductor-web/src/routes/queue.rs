@@ -207,11 +207,13 @@ pub async fn move_queue_item(
     )?
     .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?
     {
-        queue::PlaceSpec::Anchor(placement, anchor) => queue::QueuePlace::Anchor(queue::QueueAnchor {
-            placement,
-            item_id: anchor.to_string(),
-            label: anchor.to_string(),
-        }),
+        queue::PlaceSpec::Anchor(placement, anchor) => {
+            queue::QueuePlace::Anchor(queue::QueueAnchor {
+                placement,
+                item_id: anchor.to_string(),
+                label: anchor.to_string(),
+            })
+        }
         queue::PlaceSpec::First => queue::QueuePlace::First,
         queue::PlaceSpec::Last => queue::QueuePlace::Last,
     };

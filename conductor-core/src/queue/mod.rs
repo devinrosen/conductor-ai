@@ -624,7 +624,15 @@ pub fn add_items_placed(
     at: Option<&QueueAnchor>,
 ) -> Result<AddReport> {
     let at = at.cloned().map(QueuePlace::Anchor);
-    add_items_at(conn, repo, tickets, base_branch, workflow, check, at.as_ref())
+    add_items_at(
+        conn,
+        repo,
+        tickets,
+        base_branch,
+        workflow,
+        check,
+        at.as_ref(),
+    )
 }
 
 /// [`add_items_checked`], with `at`: the new items go, as one block in the order given, where
@@ -1132,16 +1140,16 @@ fn reorder_block(conn: &Connection, ids: &[String], target: Target<'_>) -> Resul
         order
             .iter()
             .position(|(i, _)| i == anchor_id)
-            .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {anchor_id} not found")))
+            .ok_or_else(|| {
+                ConductorError::InvalidInput(format!("queue item {anchor_id} not found"))
+            })
     };
     let at = match target {
         Target::Before(a) => anchor(a)?,
         Target::After(a) => anchor(a)? + 1,
         Target::First => order
             .iter()
-            .position(|(_, s)| {
-                s == QueueState::Pending.as_str() || s == QueueState::Ready.as_str()
-            })
+            .position(|(_, s)| s == QueueState::Pending.as_str() || s == QueueState::Ready.as_str())
             .unwrap_or(order.len()),
         Target::Last => order.len(),
     };

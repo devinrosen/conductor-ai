@@ -1977,8 +1977,7 @@ async fn contract_queue_move_first_and_last() {
     assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
     assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
 
-    let (status, body) =
-        post_move(&server.base, &ids[0], &json!({"last": true}).to_string()).await;
+    let (status, body) = post_move(&server.base, &ids[0], &json!({"last": true}).to_string()).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(shown(&body), [json!("3"), json!("2"), json!("1")]);
     assert_eq!(queued_tickets(&conn), ["3", "2", "1"]);

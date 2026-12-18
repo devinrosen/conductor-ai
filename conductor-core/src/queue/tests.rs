@@ -844,7 +844,10 @@ fn move_items_to_last_goes_behind_every_item() {
     set_state(&f.conn, &id("4"), QueueState::Running, None).unwrap();
 
     move_items_to(&f.conn, &[id("2"), id("1")], &QueuePlace::Last).unwrap();
-    assert_eq!(queue_order(&f), ["alpha#3", "alpha#4", "alpha#2", "alpha#1"]);
+    assert_eq!(
+        queue_order(&f),
+        ["alpha#3", "alpha#4", "alpha#2", "alpha#1"]
+    );
 }
 
 #[test]
