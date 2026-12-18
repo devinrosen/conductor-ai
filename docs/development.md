@@ -77,7 +77,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a migration change, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh` and `smoke-downstream.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
 Rulesets:
 

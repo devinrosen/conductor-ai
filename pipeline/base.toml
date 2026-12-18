@@ -59,6 +59,7 @@ exclude = [
   "tests/test-release-bump.sh",
   "tests/test-release-finish.sh",
   "tests/test-release-smoke-downstream.sh",
+  "tests/test-release-upgrade-remote.sh",
   "tests/test-pipeline-base.sh",
   # Tests conductor-ai's root scripts/prune-cargo-target.sh (the shared cargo target dir prune, #3685).
   "tests/test-prune-cargo-target.sh",

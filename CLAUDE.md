@@ -128,7 +128,7 @@ The `release` workflow runs steps 3 to 5, with a person's approval at its gate b
 4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. Raise `min_conductor` first when `pipeline/base.toml` says so.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.
-7. **On another machine or checkout,** run `./install-cli.sh` after pulling, then reconnect the MCP server (`/mcp`). `./restart.sh` only rebuilds the TUI.
+7. **On another machine or checkout,** run `./install-cli.sh` after pulling, then reconnect the MCP server (`/mcp`), or, from this machine, run `scripts/release/upgrade-remote.sh <host>` (or `--all`) for each remote. `./restart.sh` only rebuilds the TUI.
 
 ### Pipeline base
 
