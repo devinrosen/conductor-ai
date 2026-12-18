@@ -1597,7 +1597,8 @@ fn picker_worktree(
 
 /// Two repos, each with a repo-level workflow and worktrees holding their own:
 /// repo A (`ra`) with worktree `wa` (`a`) and worktree `wa2` (`a2`), and repo B (`rb`)
-/// with worktree `wb` (`b`). Returns the app, its test channel and the temp dir.
+/// with worktree `wb` (`b`). A worktree with its own `.conductor/` is the repo layer too,
+/// so it doesn't list the registered checkout's workflows (#3568). Returns the app, its test channel and the temp dir.
 fn make_picker_app() -> (App, std::sync::mpsc::Receiver<Action>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let ra = tmp.path().join("repo-a");
@@ -1658,12 +1659,12 @@ fn loaded_names(action: &Action) -> Vec<String> {
 }
 
 #[test]
-fn pick_workflow_from_worktree_detail_loads_only_that_worktree_and_its_repo() {
+fn pick_workflow_from_worktree_detail_loads_only_that_worktree() {
     let (mut app, rx, _tmp) = make_picker_app();
     app.state.view = View::WorktreeDetail;
     app.state.selected_worktree_id = Some("wa".into());
     let action = pick_and_receive(&mut app, &rx);
-    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+    assert_eq!(loaded_names(&action), vec!["a"]);
     app.update(action);
     assert!(
         matches!(app.state.modal, Modal::WorkflowPicker { .. }),
@@ -1673,7 +1674,7 @@ fn pick_workflow_from_worktree_detail_loads_only_that_worktree_and_its_repo() {
 }
 
 #[test]
-fn pick_workflow_from_dashboard_worktree_row_loads_only_that_worktree_and_its_repo() {
+fn pick_workflow_from_dashboard_worktree_row_loads_only_that_worktree() {
     let (mut app, rx, _tmp) = make_picker_app();
     app.state.view = View::Dashboard;
     let row = app
@@ -1684,11 +1685,11 @@ fn pick_workflow_from_dashboard_worktree_row_loads_only_that_worktree_and_its_re
         .expect("the dashboard lists worktree wa");
     app.state.dashboard_index = row;
     let action = pick_and_receive(&mut app, &rx);
-    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+    assert_eq!(loaded_names(&action), vec!["a"]);
 }
 
 #[test]
-fn pick_workflow_from_repo_detail_worktrees_loads_only_that_worktree_and_its_repo() {
+fn pick_workflow_from_repo_detail_worktrees_loads_only_that_worktree() {
     let (mut app, rx, _tmp) = make_picker_app();
     app.state.view = View::RepoDetail;
     app.state.selected_repo_id = Some("A".into());
@@ -1696,7 +1697,17 @@ fn pick_workflow_from_repo_detail_worktrees_loads_only_that_worktree_and_its_rep
     app.state.detail_worktrees = vec![app.state.data.worktrees[0].clone()];
     app.state.detail_wt_index = 0;
     let action = pick_and_receive(&mut app, &rx);
-    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+    assert_eq!(loaded_names(&action), vec!["a"]);
+}
+
+#[test]
+fn pick_workflow_on_a_worktree_without_its_own_conductor_dir_loads_its_repo() {
+    let (mut app, rx, tmp) = make_picker_app();
+    std::fs::remove_dir_all(tmp.path().join("wt-a").join(".conductor")).unwrap();
+    app.state.view = View::WorktreeDetail;
+    app.state.selected_worktree_id = Some("wa".into());
+    let action = pick_and_receive(&mut app, &rx);
+    assert_eq!(loaded_names(&action), vec!["ra"]);
 }
 
 #[test]

@@ -2010,12 +2010,10 @@ mod tests {
             SearchPane::AgentLog,
         ));
 
-        for (focus, pane) in [(crate::state::WorkflowsFocus::Runs, SearchPane::WorkflowRuns)] {
-            let mut state = AppState::new();
-            state.column_focus = ColumnFocus::Workflow;
-            state.workflows_focus = focus;
-            cases.push(("workflow column", state, pane));
-        }
+        let mut state = AppState::new();
+        state.column_focus = ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Runs;
+        cases.push(("workflow column", state, SearchPane::WorkflowRuns));
 
         for (focus, pane) in [
             (WorkflowRunDetailFocus::Steps, SearchPane::RunSteps),
