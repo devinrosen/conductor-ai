@@ -11,7 +11,7 @@ use runkon_pool::{Holder, PoolKey, PoolStatus};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::readiness::try_waiting_gate;
-use super::runkon::item::{AGENT_POOL, MERGE_POOL};
+use super::runkon::item::MERGE_POOL;
 use super::{QueueItem, QueueState};
 use crate::error::Result;
 use crate::waits::{named_pool, ResourceWait};
@@ -266,6 +266,7 @@ pub(crate) fn held_merge<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::runkon::item::AGENT_POOL;
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_worktree, seed_workflow_run_on_worktree,
     };
