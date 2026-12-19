@@ -1516,7 +1516,11 @@ pub fn drive_pending_run(pending: &PendingRunStart) -> Result<Option<WorkflowRes
         crate::pipeline::FetchPolicy::FetchIfMissing,
     )?;
     // Last, so a failure before it leaves the run pending and startable.
-    if !crate::workflow::claim_pending_run(&lock_shared(&shared_conn)?, run_id)? {
+    let claimed = {
+        let guard = lock_shared(&shared_conn)?;
+        crate::workflow::claim_pending_run(&guard, run_id)?
+    };
+    if !claimed {
         tracing::info!("run {run_id} is no longer pending; leaving it to its owner");
         return Ok(None);
     }
