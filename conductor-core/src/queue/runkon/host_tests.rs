@@ -661,7 +661,7 @@ impl Fixture {
                     Some("pending" | "running")
                 );
                 if !working {
-                    self.pools.release(place).unwrap();
+                    let _ = self.pools.release(place).unwrap();
                 }
             }
         }

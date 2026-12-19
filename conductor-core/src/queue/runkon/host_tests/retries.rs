@@ -228,7 +228,7 @@ fn a_retry_after_another_item_starts_over_on_the_new_base() {
 
     f.finish_merge(2);
     let one = f.item(1);
-    assert_eq!(f.fake().base_merges, [one.id.clone()]);
+    assert_eq!(f.fake().base_merges, std::slice::from_ref(&one.id));
     assert_eq!(one.state, QueueState::Running);
     assert_eq!(one.after, None);
     assert_eq!(f.runs(), 3);

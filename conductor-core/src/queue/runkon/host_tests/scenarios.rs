@@ -777,7 +777,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         Runkon("until_passing_clears_the_pause_and_the_next_poll_claims_again"),
         &["a_pause_for_a_while_ends_by_itself"],
     ),
-]
+];
 
 /// The names of the `#[test]` functions in `source`.
 fn tests_in(source: &str) -> Vec<&str> {

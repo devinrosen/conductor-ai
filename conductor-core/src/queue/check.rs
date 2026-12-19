@@ -1230,7 +1230,7 @@ pub(super) fn check_inputs(
         inputs.insert(BASE_BRANCH_INPUT.to_string(), item.base_branch.clone());
     }
     if declares(BLOCKERS_INPUT) {
-        match blockers_input_with(conn, config, item, lookup, live) {
+        match blockers_input(conn, config, item, lookup, live) {
             Ok(text) => {
                 inputs.insert(BLOCKERS_INPUT.to_string(), text);
             }
@@ -1247,19 +1247,8 @@ pub(super) fn check_inputs(
 /// The queue's view of `item`'s blockers, as markdown for the check's agent (#3921): each blocker
 /// that isn't done, from [`super::readiness::evaluate`] (what `queue status` shows as
 /// `waiting_on`), with its state, whether it is queued and whether the queue waits for it.
-pub(super) fn blockers_input(
-    conn: &Connection,
-    config: &Config,
-    item: &QueueItem,
-    lookup: &dyn super::readiness::MergeLookup,
-) -> Result<String> {
-    blockers_input_with(conn, config, item, lookup, &|ticket_id| {
-        super::live_item_for_ticket(conn, ticket_id)
-    })
-}
-
-/// [`blockers_input`], with the blockers' own queue items from `live`.
-fn blockers_input_with(
+/// The blockers' own queue items come from `live`.
+fn blockers_input(
     conn: &Connection,
     config: &Config,
     item: &QueueItem,

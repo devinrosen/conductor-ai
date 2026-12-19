@@ -495,7 +495,7 @@ fn after_a_merge_the_next_item_on_its_base_is_checked_before_its_merge() {
     f.set_base_check(None);
     f.first_merges();
     let two = f.item(2).id;
-    assert_eq!(f.fake().base_checks, [two.clone()]);
+    assert_eq!(f.fake().base_checks, std::slice::from_ref(&two));
     assert_eq!(f.state(2), QueueState::Approved);
     assert_eq!(f.asked_about(MERGE_WORKFLOW), 1, "its merge isn't admitted");
 
