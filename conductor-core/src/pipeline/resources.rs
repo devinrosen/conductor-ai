@@ -295,7 +295,7 @@ mod tests {
         write_fixture(
             repo.path(),
             ".conductor/workflows/w.wf",
-            &source(
+            source(
                 "call workflow verify\n call workflow nested\n call implement\n \
                  script verify { run = \"v.sh\" }",
             ),
