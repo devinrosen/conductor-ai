@@ -57,7 +57,7 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-web` | axum API server: the `/api` routes and live events the iPhone app uses. It serves no pages |
 
-The runkon crates, all versioned together (conductor uses `0.19.0-alpha`):
+The runkon crates, all versioned together (conductor builds on the unreleased `release/0.20.0-alpha` branch until #4067, see [development.md](development.md#building-on-an-unreleased-runkon)):
 
 | Crate | Role |
 |---|---|
@@ -67,8 +67,8 @@ The runkon crates, all versioned together (conductor uses `0.19.0-alpha`):
 | `runkon-anthropic` | Claude executors: direct API calls and the headless `claude` CLI |
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
-| `runkon-pool` | Resource pools with limited places, and their SQLite store. Not used yet (#3915) |
-| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. Not used yet (#3915) |
+| `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are defined for it, but nothing uses them yet (#3915) |
+| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. `conductor-core/src/queue/runkon/` maps the queue's data onto it and can copy it there, but nothing calls that yet: the queue still runs on `queue_items` (#3915) |
 
 ### Why the engine is a separate project
 
@@ -112,6 +112,8 @@ Don't drop these in a cleanup:
 ### Schema compatibility
 
 A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the web server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
+
+runkon-queue and runkon-pool keep their own tables in the same file, each with its own schema version (`runkon_queue_schema_versions`, `runkon_pool_schema_versions`). A binary refuses a database where either is newer than it knows, too. A database without those tables is fine. Where conductor opens a newer database in compatibility mode, it logs a warning instead.
 
 `CONDUCTOR_DB_PATH` names the database file and wins over `CONDUCTOR_HOME`, so when it is set, a scratch `CONDUCTOR_HOME` moves everything except the database. Conductor sets the variable itself for some processes it starts, such as the queue runner. To keep it from reaching agent and script steps, each conductor binary removes it from its own environment at startup when it only repeats the default, `<its home>/conductor.db` (`config::drop_redundant_db_path_env`, #3828). A value that names any other file is kept, and everything the process starts inherits it. Unset it yourself anyway: the shell you are in may have such a value, or have been started by an older conductor.
 

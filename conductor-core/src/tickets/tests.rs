@@ -21,6 +21,15 @@ fn get_ticket_state(conn: &Connection, source_id: &str) -> String {
     .unwrap()
 }
 
+#[test]
+fn test_repo_slug_of_a_ticket_with_no_repo_is_repo_not_found() {
+    let conn = setup_db();
+    let mut ticket = make_ticket_stub("open");
+    ticket.repo_id = "nope".to_string();
+    let err = TicketSyncer::new(&conn).repo_slug(&ticket).unwrap_err();
+    assert!(matches!(err, ConductorError::RepoNotFound { slug } if slug == "nope"));
+}
+
 fn make_ticket_stub(state: &str) -> Ticket {
     Ticket {
         id: "stub".to_string(),

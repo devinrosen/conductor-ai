@@ -1,0 +1,838 @@
+//! A queue item as runkon-queue keeps it, and back; a ticket's stored verdict as a remembered
+//! result, and back.
+//!
+//! | conductor | runkon |
+//! |---|---|
+//! | `pending`/`ready` | `Pending`, or waiting in `run` once its check passed or it has a run to resume |
+//! | its check in flight | running in `check` |
+//! | `running`, `gated` | running or gated in `run`; running once the gate is answered |
+//! | `approved`, `merging` | waiting, running or gated in `merge` |
+//! | `merged`, `closed` | `Done`, by itself or by a person |
+//! | failed in its run or merge, and a legacy `failed` row | parked as `Failed` |
+//! | sign-off, already fixed, not ready | parked as `NeedsPerson`, with that kind |
+//! | parked behind another item | not parked: where it was, with `waits_behind` |
+//! | held for a person to merge | not parked: waiting in `merge`, with `hold_merge` |
+//! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
+//! | `hold --after` | `hold` in the payload |
+//!
+//! The two that aren't parked need no person today and keep their dependents waiting. A park
+//! would do the opposite in runkon: every park is a request to a person, and it ends the holds
+//! of the items that wait for it.
+//!
+//! `pending` and `ready` aren't told apart in runkon: whether the blockers are done is asked
+//! each time, as [`readiness`](crate::queue::readiness) does.
+
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use runkon_flow::dsl::GateKind;
+use runkon_flow::types::GateWait;
+use runkon_queue::{
+    After, AfterEnd, ItemId, Park, ParkReason, PhaseMemo, PhaseName, PhaseState, PhaseStep,
+    RememberedOutcome, RememberedResult, ResumeFrom,
+};
+use rusqlite::{named_params, Connection};
+
+use super::item::{
+    plan, ticket_blockers, CheckRecord, ConductorItem, PhaseRuns, WaitsBehind, CHECK_PHASE,
+    MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
+};
+use crate::error::{ConductorError, Result};
+use crate::queue::check::StoredVerdict;
+use crate::queue::parking::stored_park_kind;
+use crate::queue::readiness::ItemFacts;
+use crate::queue::{
+    hold_reason, BeingFixed, CheckState, ItemCheck, ParkKind, ParkedFrom, QueueItem, QueueState,
+    RetryAction, RetryAfter, RetryPlan, Verdict, MERGE_HOLD_PREFIX,
+};
+use crate::usage::parse_time;
+use crate::workflow::WaitGateSummary;
+
+/// The kind of a park for a person's sign-off on the PR.
+pub const KIND_SIGN_OFF: &str = "sign_off";
+/// The kind of a park for a ticket its run found already fixed.
+pub const KIND_ALREADY_FIXED: &str = "already_fixed";
+/// The kind of a park for a ticket its check found not ready.
+pub const KIND_NOT_READY: &str = "not_ready";
+
+/// The error of a legacy `failed` row that has no reason.
+const LEGACY_FAILED: &str = "failed before the move";
+
+/// A runkon queue item with conductor's payload.
+pub type RunkonItem = runkon_queue::QueueItem<ConductorItem>;
+
+/// A queue item mapped onto runkon's.
+#[derive(Debug, Clone)]
+pub(super) struct Mapped {
+    /// `claim`, `claim_generation` and `revision` belong to the store and are empty.
+    pub(super) item: RunkonItem,
+    /// The row said a run was going but had none recorded, because the runner died in between.
+    /// runkon never moves a running item without a run, so its phase starts again.
+    pub(super) restarted: bool,
+}
+
+/// Where an item is: everything of runkon's item that follows from the row's state.
+struct Place {
+    phase: PhaseState,
+    park: Option<Park>,
+    after: Option<After>,
+    restarted: bool,
+}
+
+impl Place {
+    fn at(phase: PhaseState) -> Self {
+        Place {
+            phase,
+            park: None,
+            after: None,
+            restarted: false,
+        }
+    }
+}
+
+/// `item` in runkon-queue, with what `facts` read of its run, gate and retry. Its gate is the
+/// one thing that isn't in the row and is kept in runkon.
+///
+/// Not for a `cancelled` row, which has no place there.
+pub(super) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
+    let id = item_id(&item.id)?;
+    let Place {
+        phase,
+        park,
+        after,
+        restarted,
+    } = place(item, facts)?;
+
+    let run_of = |phase_name: &str, run_id: &Option<String>| {
+        let held = run_in_phase(&phase, after.as_ref())
+            .is_some_and(|(p, run)| p.as_str() == phase_name && Some(run) == run_id.as_deref());
+        run_id.clone().filter(|_| !held)
+    };
+    let check_run = item.check.as_ref().and_then(|c| c.run_id.clone());
+    let payload = ConductorItem {
+        repo_id: item.repo_id.clone(),
+        ticket_id: item.ticket_id.clone(),
+        base_branch: item.base_branch.clone(),
+        workflow: item.workflow.clone(),
+        worktree_id: item.worktree_id.clone(),
+        pr_number: item.pr_number,
+        already_fixed: item.already_fixed.clone(),
+        sign_off: item.sign_off,
+        runs: PhaseRuns {
+            check: run_of(CHECK_PHASE, &check_run),
+            run: run_of(RUN_PHASE, &item.workflow_run_id),
+            merge: run_of(MERGE_PHASE, &item.merge_run_id),
+        },
+        // Set below, once the phase is there to compare with.
+        check: None,
+        waits_behind: (stored_park_kind(item) == Some(ParkKind::Waiting)).then(|| WaitsBehind {
+            item_id: item.parked_on.clone(),
+            reason: item.parked_reason.clone(),
+        }),
+        hold_merge: (stored_park_kind(item) == Some(ParkKind::Held))
+            .then(|| hold_reason(item).map(str::to_string))
+            .flatten(),
+        after_ticket_id: item.after.as_ref().map(|a| a.ticket_id.clone()),
+        hold: item.hold.clone(),
+        hold_ended: item.hold_ended.clone(),
+        resume_from_step: item
+            .resume_from_step
+            .clone()
+            .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
+    };
+    let mut mapped = RunkonItem {
+        id,
+        position: item.position,
+        payload,
+        phases: plan(item.check_state()),
+        phase,
+        depends_on: vec![ticket_blockers(&item.ticket_id)],
+        after,
+        park,
+        claim: None,
+        attempts: Vec::new(),
+        max_attempts: MAX_ATTEMPTS,
+        claim_generation: 0,
+        revision: 0,
+        created_at: time(&item.id, "created_at", &item.created_at)?,
+        updated_at: time(&item.id, "updated_at", &item.updated_at)?,
+    };
+    mapped.payload.check = item.check.as_ref().and_then(|c| check_record(c, &mapped));
+    Ok(Mapped {
+        item: mapped,
+        restarted,
+    })
+}
+
+/// What `item`'s phase doesn't say about `check`; `None` when it says everything.
+fn check_record(check: &ItemCheck, item: &RunkonItem) -> Option<CheckRecord> {
+    let in_phase = check_state_in_phase(item);
+    // `checking` with no run recorded: the phase starts again, so the check is due.
+    let restarted = check.state == CheckState::Checking && in_phase == Some(CheckState::Due);
+    let record = CheckRecord {
+        state: Some(check.state).filter(|s| in_phase != Some(*s) && !restarted),
+        note: check.note.clone(),
+        fingerprint: check
+            .fingerprint
+            .clone()
+            .filter(|f| check_fingerprint(&item.phase) != Some(f.as_str())),
+    };
+    (record != CheckRecord::default()).then_some(record)
+}
+
+fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
+    match stored_park_kind(item) {
+        // In the phase it stopped in, as a park of runkon's own leaves it.
+        Some(
+            kind @ (ParkKind::Failed
+            | ParkKind::BeingFixed
+            | ParkKind::SignOff
+            | ParkKind::AlreadyFixed
+            | ParkKind::NotReady),
+        ) => parked(item, kind, facts.retry.as_ref()),
+        Some(ParkKind::Held) => Ok(Place::at(waiting(MERGE_PHASE))),
+        // A dependency park held back a `pending` or `ready` item.
+        Some(ParkKind::Waiting) => not_started(item),
+        None => match item.state {
+            QueueState::Pending | QueueState::Ready => not_started(item),
+            QueueState::Running => Ok(with_run(
+                RUN_PHASE,
+                item.workflow_run_id.as_deref(),
+                PhaseStep::Running,
+            )),
+            QueueState::Gated => {
+                // Once a person answered, the run only waits for a slot.
+                let step = if facts.waiting_gate.is_none() && facts.waiting_for_slot.is_some() {
+                    PhaseStep::Running
+                } else {
+                    gated(facts.waiting_gate.as_ref())
+                };
+                Ok(with_run(RUN_PHASE, item.workflow_run_id.as_deref(), step))
+            }
+            QueueState::Approved => Ok(Place::at(waiting(MERGE_PHASE))),
+            QueueState::Merging => {
+                let step = match &facts.waiting_gate {
+                    Some(gate) => gated(Some(gate)),
+                    None => PhaseStep::Running,
+                };
+                Ok(with_run(MERGE_PHASE, item.merge_run_id.as_deref(), step))
+            }
+            QueueState::Merged | QueueState::Closed => Ok(Place::at(PhaseState::Done {
+                closed_by_person: item.state == QueueState::Closed,
+                at: time(&item.id, "updated_at", &item.updated_at)?,
+            })),
+            QueueState::Cancelled | QueueState::Parked | QueueState::Failed => {
+                Err(ConductorError::InvalidInput(format!(
+                    "queue item {} is {}, which has no place in runkon-queue",
+                    item.id, item.state
+                )))
+            }
+        },
+    }
+}
+
+/// The place of an item whose ticket run or merge hasn't started: `pending`, `ready` or parked
+/// behind another item.
+fn not_started(item: &QueueItem) -> Result<Place> {
+    if let Some(after) = &item.after {
+        return Ok(Place {
+            after: Some(After {
+                item: item_id(&after.item_id)?,
+                then: Some(runkon_option(
+                    after.action,
+                    item.resume_from_step.as_deref(),
+                    item.workflow_run_id.as_deref(),
+                )),
+                since: time(&item.id, "updated_at", &item.updated_at)?,
+            }),
+            ..Place::at(waiting(action_phase(after.action)))
+        });
+    }
+    if let Some(check) = &item.check {
+        if check.state == CheckState::Due {
+            return Ok(Place::at(PhaseState::Pending));
+        }
+        if check.state == CheckState::Checking {
+            let mut place = with_run(CHECK_PHASE, check.run_id.as_deref(), PhaseStep::Running);
+            if !place.restarted {
+                set_memo(&mut place.phase, check.fingerprint.clone(), false);
+            }
+            return Ok(place);
+        }
+    }
+    let resume = item.workflow_run_id.as_ref().and_then(|run_id| {
+        Some(ResumeFrom {
+            run_id: run_id.clone(),
+            step: Some(item.resume_from_step.clone()?),
+        })
+    });
+    let first_phase_is_run = !plan(item.check_state())
+        .iter()
+        .any(|p| p.as_str() == CHECK_PHASE);
+    Ok(Place::at(if resume.is_none() && first_phase_is_run {
+        PhaseState::Pending
+    } else {
+        PhaseState::InPhase {
+            name: RUN_PHASE.into(),
+            step: PhaseStep::Waiting,
+            run_id: None,
+            resume,
+            memo: PhaseMemo::default(),
+        }
+    }))
+}
+
+/// The place of an item that needs a person, parked as `kind`.
+fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result<Place> {
+    let check = item.check.as_ref();
+    let (name, run_id) = match (kind, item.parked_from) {
+        (ParkKind::NotReady, _) => (CHECK_PHASE, check.and_then(|c| c.run_id.as_ref())),
+        (_, Some(ParkedFrom::Merge)) => (MERGE_PHASE, item.merge_run_id.as_ref()),
+        // A row from before lanes were recorded counts as its run's.
+        _ => (RUN_PHASE, item.workflow_run_id.as_ref()),
+    };
+    // Without a run it waits in the phase. That isn't a restart: nothing starts a parked item.
+    let mut phase = with_run(name, run_id.map(String::as_str), PhaseStep::Running).phase;
+    if kind == ParkKind::NotReady {
+        set_memo(
+            &mut phase,
+            check.and_then(|c| c.fingerprint.clone()),
+            // Its answer is a remembered one, so the runner checks an edited ticket again.
+            true,
+        );
+    }
+    let message = match (&item.parked_reason, item.state) {
+        (Some(reason), _) if !reason.trim().is_empty() => reason.clone(),
+        (_, QueueState::Failed) => LEGACY_FAILED.to_string(),
+        (reason, _) => reason.clone().unwrap_or_default(),
+    };
+    let needs_person = |kind: &str| ParkReason::NeedsPerson {
+        phase: Some(name.into()),
+        run_id: run_id.cloned(),
+        kind: kind.to_string(),
+        message: message.clone(),
+    };
+    let reason = match kind {
+        ParkKind::SignOff => needs_person(KIND_SIGN_OFF),
+        ParkKind::AlreadyFixed => needs_person(KIND_ALREADY_FIXED),
+        ParkKind::NotReady => needs_person(KIND_NOT_READY),
+        _ => ParkReason::Failed {
+            phase: Some(name.into()),
+            run_id: run_id.cloned(),
+            error: message.clone(),
+        },
+    };
+    let mut options: Vec<runkon_queue::RetryOption> = retry
+        .map(|plan| plan.options.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|o| runkon_option(o.action, o.from_step.as_deref(), run_id.map(String::as_str)))
+        .collect();
+    // A sign-off has no retry plan: approving it runs the merge again.
+    if options.is_empty() {
+        options.push(runkon_queue::RetryOption::RunPhaseAgain);
+    }
+    // Built here and not with runkon's `mark_being_fixed`, which refuses a mark that ran out.
+    let being_fixed = match &item.being_fixed {
+        Some(mark) if kind == ParkKind::Failed => Some(runkon_queue::BeingFixed {
+            note: mark.note.clone(),
+            by: None,
+            since: time(&item.id, "fixing_since", &mark.since)?,
+            until: time(&item.id, "fixing_until", &mark.until)?,
+        }),
+        _ => None,
+    };
+    Ok(Place {
+        park: Some(Park {
+            reason,
+            options,
+            since: time(&item.id, "updated_at", &item.updated_at)?,
+            being_fixed,
+        }),
+        ..Place::at(phase)
+    })
+}
+
+/// In phase `name` at `step` with run `run_id`; without a run, waiting to start (again).
+fn with_run(name: &str, run_id: Option<&str>, step: PhaseStep) -> Place {
+    let Some(run_id) = run_id else {
+        return Place {
+            restarted: true,
+            ..Place::at(waiting(name))
+        };
+    };
+    Place::at(PhaseState::InPhase {
+        name: name.into(),
+        step,
+        run_id: Some(run_id.to_string()),
+        resume: None,
+        memo: PhaseMemo::default(),
+    })
+}
+
+fn waiting(name: &str) -> PhaseState {
+    PhaseState::in_phase(name, PhaseStep::Waiting)
+}
+
+fn set_memo(phase: &mut PhaseState, fingerprint: Option<String>, parked: bool) {
+    if let PhaseState::InPhase { memo, .. } = phase {
+        memo.fingerprint = fingerprint;
+        memo.parked = parked;
+    }
+}
+
+/// The step of a run at `gate`. `None` for a run at a gate no person answers.
+fn gated(gate: Option<&WaitGateSummary>) -> PhaseStep {
+    PhaseStep::Gated {
+        gate: gate.map(|g| {
+            Box::new(GateWait {
+                run_id: g.run_id.clone(),
+                gate_name: g.step_name.clone(),
+                kind: GateKind::parse(&g.gate_type),
+                prompt: g.prompt.clone(),
+                options: g.options.clone(),
+                approvals_needed: None,
+                since: g.waiting_since.clone().unwrap_or_default(),
+            })
+        }),
+    }
+}
+
+/// The phase a retry with `action` runs.
+fn action_phase(action: RetryAction) -> &'static str {
+    match action {
+        RetryAction::MergeAgain => MERGE_PHASE,
+        RetryAction::CheckAgain => CHECK_PHASE,
+        RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
+    }
+}
+
+/// The runkon option that does what `action` does, for an item in [`action_phase`]. A `resume`
+/// needs the run; without one (its row is gone) the phase can only run again.
+///
+/// `start_over` is not runkon's `StartOver`, which goes back to the first phase and would check
+/// the ticket again.
+fn runkon_option(
+    action: RetryAction,
+    step: Option<&str>,
+    run_id: Option<&str>,
+) -> runkon_queue::RetryOption {
+    match (action, run_id) {
+        (RetryAction::Resume, Some(run_id)) => runkon_queue::RetryOption::ResumeFrom {
+            run_id: run_id.to_string(),
+            step: step.map(str::to_string),
+        },
+        (RetryAction::CloseAsFixed, _) => runkon_queue::RetryOption::CloseAsDone,
+        _ => runkon_queue::RetryOption::RunPhaseAgain,
+    }
+}
+
+/// What `option` of an item in `phase` is to conductor: the action, and the step a resume
+/// resumes from.
+fn retry_action(
+    option: &runkon_queue::RetryOption,
+    phase: &PhaseState,
+) -> (RetryAction, Option<String>) {
+    match option {
+        runkon_queue::RetryOption::ResumeFrom { step, .. } => (RetryAction::Resume, step.clone()),
+        runkon_queue::RetryOption::CloseAsDone => (RetryAction::CloseAsFixed, None),
+        runkon_queue::RetryOption::StartOver => (RetryAction::StartOver, None),
+        runkon_queue::RetryOption::RunPhaseAgain => {
+            let action = match phase {
+                PhaseState::InPhase { name, .. } if name.as_str() == MERGE_PHASE => {
+                    RetryAction::MergeAgain
+                }
+                PhaseState::InPhase { name, .. } if name.as_str() == CHECK_PHASE => {
+                    RetryAction::CheckAgain
+                }
+                _ => RetryAction::StartOver,
+            };
+            (action, None)
+        }
+    }
+}
+
+/// What a retry of the parked `item` can do, the recommended first, each with the step a resume
+/// resumes from. Empty for an item that isn't parked, or that needs a sign-off, which is approved
+/// and not retried.
+pub fn retry_actions(item: &RunkonItem) -> Vec<(RetryAction, Option<String>)> {
+    match &item.park {
+        Some(park) if park_kind_of(&park.reason) != Some(KIND_SIGN_OFF) => park
+            .options
+            .iter()
+            .map(|o| retry_action(o, &item.phase))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The phase whose run the item's phase state holds, or will resume, and that run.
+fn run_in_phase<'a>(
+    phase: &'a PhaseState,
+    after: Option<&'a After>,
+) -> Option<(&'a PhaseName, &'a str)> {
+    let PhaseState::InPhase {
+        name,
+        run_id,
+        resume,
+        ..
+    } = phase
+    else {
+        return None;
+    };
+    let resumed = resume.as_ref().map(|r| &r.run_id);
+    let after = after.and_then(|a| match &a.then {
+        Some(runkon_queue::RetryOption::ResumeFrom { run_id, .. }) => Some(run_id),
+        _ => None,
+    });
+    let run = run_id.as_ref().or(resumed).or(after)?;
+    Some((name, run.as_str()))
+}
+
+/// The step the item's phase state, or the retry its `after` applies, resumes a run from.
+fn carried_step<'a>(phase: &'a PhaseState, after: Option<&'a After>) -> Option<&'a str> {
+    if let PhaseState::InPhase {
+        resume: Some(resume),
+        ..
+    } = phase
+    {
+        return resume.step.as_deref();
+    }
+    match after?.then.as_ref()? {
+        runkon_queue::RetryOption::ResumeFrom { step, .. } => step.as_deref(),
+        _ => None,
+    }
+}
+
+/// The fingerprint an item in its `check` phase was checked with.
+fn check_fingerprint(phase: &PhaseState) -> Option<&str> {
+    match phase {
+        PhaseState::InPhase { name, memo, .. } if name.as_str() == CHECK_PHASE => {
+            memo.fingerprint.as_deref()
+        }
+        _ => None,
+    }
+}
+
+fn park_kind_of(reason: &ParkReason) -> Option<&str> {
+    match reason {
+        ParkReason::NeedsPerson { kind, .. } => Some(kind),
+        _ => None,
+    }
+}
+
+/// The state of the ready check as the item's phase gives it. `None` when the item has no
+/// `check` phase, or is done and no longer says.
+fn check_state_in_phase(item: &RunkonItem) -> Option<CheckState> {
+    if !item.phases.iter().any(|p| p.as_str() == CHECK_PHASE) {
+        return None;
+    }
+    match &item.phase {
+        PhaseState::Done { .. } => None,
+        PhaseState::Pending => Some(CheckState::Due),
+        PhaseState::InPhase { name, step, .. } if name.as_str() == CHECK_PHASE => {
+            Some(match (&item.park, step) {
+                (Some(park), _) if park_kind_of(&park.reason) == Some(KIND_NOT_READY) => {
+                    CheckState::Held
+                }
+                (Some(_), _) => CheckState::Failed,
+                (None, PhaseStep::Waiting) => CheckState::Due,
+                (None, PhaseStep::Running | PhaseStep::Gated { .. }) => CheckState::Checking,
+                (None, PhaseStep::Done) => CheckState::Passed,
+            })
+        }
+        PhaseState::InPhase { .. } => Some(CheckState::Passed),
+    }
+}
+
+/// The names `queue status` shows for an item, from its repo and ticket rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketNames {
+    pub repo_slug: String,
+    pub ticket_source_id: String,
+    pub ticket_title: String,
+    pub ticket_url: String,
+}
+
+impl TicketNames {
+    /// The names of `item`'s repo and ticket.
+    pub fn read(conn: &Connection, item: &ConductorItem) -> Result<Self> {
+        Ok(conn.query_row(
+            "SELECT r.slug, t.source_id, t.title, t.url FROM tickets t, repos r \
+             WHERE t.id = :ticket AND r.id = :repo",
+            named_params! { ":ticket": item.ticket_id, ":repo": item.repo_id },
+            |r| {
+                Ok(TicketNames {
+                    repo_slug: r.get(0)?,
+                    ticket_source_id: r.get(1)?,
+                    ticket_title: r.get(2)?,
+                    ticket_url: r.get(3)?,
+                })
+            },
+        )?)
+    }
+}
+
+/// What the mapping back needs that a runkon item doesn't hold.
+#[derive(Debug, Clone)]
+pub struct RowFacts {
+    pub names: TicketNames,
+    /// A ticket that blocks it isn't done: it is `pending` and not `ready`.
+    pub blocked: bool,
+    /// Its ticket run's gate is answered and the run waits for a slot: it is still `gated`.
+    pub waiting_for_slot: bool,
+    /// The remembered answer of its ticket's check ([`from_remembered`]).
+    pub answer: Option<StoredVerdict>,
+}
+
+/// `item` as conductor's queue item, with `facts` from outside the queue's store.
+///
+/// A legacy `failed` row comes back as `parked`, and a resume of a run that is gone as a fresh
+/// start. Times have runkon's precision, whole microseconds.
+pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
+    let payload = &item.payload;
+    let state = state_of(item, &facts)?;
+    let (parked_from, parked_reason, parked_on) = park_columns(item);
+    let held_run = run_in_phase(&item.phase, item.after.as_ref());
+    let run_of = |phase: &str, stored: &Option<String>| {
+        held_run
+            .filter(|(name, _)| name.as_str() == phase)
+            .map(|(_, run)| run.to_string())
+            .or_else(|| stored.clone())
+    };
+    Ok(QueueItem {
+        id: item.id.to_string(),
+        repo_id: payload.repo_id.clone(),
+        repo_slug: facts.names.repo_slug,
+        ticket_id: payload.ticket_id.clone(),
+        ticket_source_id: facts.names.ticket_source_id,
+        ticket_title: facts.names.ticket_title,
+        ticket_url: facts.names.ticket_url,
+        base_branch: payload.base_branch.clone(),
+        workflow: payload.workflow.clone(),
+        position: item.position,
+        state,
+        workflow_run_id: run_of(RUN_PHASE, &payload.runs.run),
+        worktree_id: payload.worktree_id.clone(),
+        pr_number: payload.pr_number,
+        parked_reason,
+        created_at: item.created_at.to_rfc3339(),
+        updated_at: item.updated_at.to_rfc3339(),
+        merge_run_id: run_of(MERGE_PHASE, &payload.runs.merge),
+        sign_off: payload.sign_off,
+        parked_from,
+        parked_on,
+        resume_from_step: carried_step(&item.phase, item.after.as_ref())
+            .map(str::to_string)
+            .or_else(|| payload.resume_from_step.clone()),
+        already_fixed: payload.already_fixed.clone(),
+        after: retry_after(item),
+        being_fixed: item
+            .park
+            .as_ref()
+            .and_then(|p| p.being_fixed.as_ref())
+            .map(|mark| BeingFixed {
+                note: mark.note.clone(),
+                since: mark.since.to_rfc3339(),
+                until: mark.until.to_rfc3339(),
+            }),
+        check: item_check(
+            item,
+            run_of(CHECK_PHASE, &payload.runs.check),
+            facts.answer.as_ref(),
+        ),
+        hold: payload.hold.clone(),
+        hold_ended: payload.hold_ended.clone(),
+    })
+}
+
+/// The stored state of `item`. An error for a phase conductor doesn't have.
+fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
+    let payload = &item.payload;
+    if item.park.is_some() || payload.waits_behind.is_some() || payload.hold_merge.is_some() {
+        return Ok(QueueState::Parked);
+    }
+    let awaits_start = if item.after.is_some() || facts.blocked {
+        QueueState::Pending
+    } else {
+        QueueState::Ready
+    };
+    let (name, step) = match &item.phase {
+        PhaseState::Done {
+            closed_by_person: true,
+            ..
+        } => return Ok(QueueState::Closed),
+        PhaseState::Done { .. } => return Ok(QueueState::Merged),
+        PhaseState::Pending if check_state_in_phase(item).is_some() => {
+            return Ok(QueueState::Pending)
+        }
+        PhaseState::Pending => return Ok(awaits_start),
+        PhaseState::InPhase { name, step, .. } => (name.as_str(), step),
+    };
+    Ok(match (name, step) {
+        (CHECK_PHASE, PhaseStep::Done) => awaits_start,
+        (CHECK_PHASE, _) => QueueState::Pending,
+        (RUN_PHASE, PhaseStep::Waiting) => awaits_start,
+        (RUN_PHASE, PhaseStep::Running) if facts.waiting_for_slot => QueueState::Gated,
+        (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
+        (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
+        (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
+        (MERGE_PHASE, PhaseStep::Waiting) if item.after.is_some() => QueueState::Pending,
+        (MERGE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
+        (MERGE_PHASE, PhaseStep::Running | PhaseStep::Gated { .. }) => QueueState::Merging,
+        (MERGE_PHASE, PhaseStep::Done) => QueueState::Merged,
+        (other, _) => {
+            return Err(ConductorError::Workflow(format!(
+                "queue item {} is in phase {other}, which conductor doesn't have",
+                item.id
+            )))
+        }
+    })
+}
+
+/// The `parked_from`, `parked_reason` and `parked_on` columns.
+fn park_columns(item: &RunkonItem) -> (Option<ParkedFrom>, Option<String>, Option<String>) {
+    if let Some(park) = &item.park {
+        let from = match &item.phase {
+            PhaseState::InPhase { name, .. } if name.as_str() == MERGE_PHASE => ParkedFrom::Merge,
+            _ => ParkedFrom::Run,
+        };
+        let reason = Some(park_text(&park.reason)).filter(|r| !r.is_empty());
+        return (Some(from), reason, None);
+    }
+    if let Some(behind) = &item.payload.waits_behind {
+        return (
+            Some(ParkedFrom::Dependency),
+            behind.reason.clone(),
+            behind.item_id.clone(),
+        );
+    }
+    if let Some(reason) = &item.payload.hold_merge {
+        return (
+            Some(ParkedFrom::Merge),
+            Some(format!("{MERGE_HOLD_PREFIX}{reason}")),
+            None,
+        );
+    }
+    (None, None, None)
+}
+
+/// A park's reason in words. The copy makes only the first two kinds; runkon's runner makes the
+/// others.
+fn park_text(reason: &ParkReason) -> String {
+    match reason {
+        ParkReason::Failed { error, .. } => error.clone(),
+        ParkReason::NeedsPerson { message, .. } => message.clone(),
+        ParkReason::AttemptsExhausted { attempts } => {
+            format!("it failed to start {} times", attempts.len())
+        }
+        ParkReason::AfterEnded { end, .. } => match end {
+            AfterEnd::OtherFailed => "the item it waited for failed",
+            AfterEnd::OtherLeft => "the item it waited for left the queue",
+            AfterEnd::OtherNeedsPerson => "the item it waited for needs a person",
+        }
+        .to_string(),
+        ParkReason::Held { note } => note.clone(),
+        ParkReason::RunDied {
+            run_id, resumes, ..
+        } => format!("run {run_id} died after {resumes} resumes"),
+        _ => "parked for a reason this build doesn't know".to_string(),
+    }
+}
+
+/// The retry that waits for another item (`queue retry --after`). A hold without a retry isn't
+/// conductor's, so it has none.
+fn retry_after(item: &RunkonItem) -> Option<RetryAfter> {
+    let after = item.after.as_ref()?;
+    let (action, _) = retry_action(after.then.as_ref()?, &item.phase);
+    Some(RetryAfter {
+        item_id: after.item.to_string(),
+        ticket_id: item.payload.after_ticket_id.clone().unwrap_or_default(),
+        action,
+    })
+}
+
+/// The item's ready check, or `None` when it isn't checked. The verdict, questions and time are
+/// those of the ticket's remembered `answer`.
+fn item_check(
+    item: &RunkonItem,
+    run_id: Option<String>,
+    answer: Option<&StoredVerdict>,
+) -> Option<ItemCheck> {
+    let record = item.payload.check.clone().unwrap_or_default();
+    Some(ItemCheck {
+        state: record.state.or_else(|| check_state_in_phase(item))?,
+        note: record.note,
+        run_id,
+        fingerprint: check_fingerprint(&item.phase)
+            .map(str::to_string)
+            .or(record.fingerprint),
+        verdict: answer.map(|a| a.verdict),
+        questions: answer.and_then(|a| a.questions.clone()),
+        checked_at: answer.map(|a| a.checked_at.clone()),
+    })
+}
+
+/// The stored `verdict` of ticket `ticket_id` as the remembered result of its `check` phase. The
+/// text of a `ready` answer, which says what the check looked at, is the advance's note.
+pub fn to_remembered(ticket_id: &str, verdict: &StoredVerdict) -> Result<RememberedResult> {
+    Ok(RememberedResult {
+        subject: ticket_id.to_string(),
+        phase: CHECK_PHASE.into(),
+        fingerprint: verdict.fingerprint.clone(),
+        outcome: match verdict.verdict {
+            Verdict::Ready => RememberedOutcome::Advance {
+                note: verdict.questions.clone(),
+            },
+            Verdict::NotReady => RememberedOutcome::Park {
+                kind: KIND_NOT_READY.to_string(),
+                reason: verdict.questions.clone().unwrap_or_default(),
+            },
+        },
+        run_id: verdict.run_id.clone(),
+        recorded_at: parse_time(&verdict.checked_at).ok_or_else(|| {
+            ConductorError::InvalidInput(format!(
+                "the ready check of ticket {ticket_id} has an unreadable checked_at: {:?}",
+                verdict.checked_at
+            ))
+        })?,
+    })
+}
+
+/// The verdict that the remembered `result` of a `check` phase stands for. A park with no reason
+/// comes back with no questions.
+pub fn from_remembered(result: &RememberedResult) -> Result<StoredVerdict> {
+    let (verdict, questions) = match &result.outcome {
+        RememberedOutcome::Advance { note } => (Verdict::Ready, note.clone()),
+        RememberedOutcome::Park { kind, reason } if kind == KIND_NOT_READY => (
+            Verdict::NotReady,
+            Some(reason.clone()).filter(|r| !r.is_empty()),
+        ),
+        other => {
+            return Err(ConductorError::Workflow(format!(
+                "the remembered check of ticket {} isn't a ready check's answer: {other:?}",
+                result.subject
+            )))
+        }
+    };
+    Ok(StoredVerdict {
+        fingerprint: result.fingerprint.clone(),
+        verdict,
+        questions,
+        run_id: result.run_id.clone(),
+        checked_at: result.recorded_at.to_rfc3339(),
+    })
+}
+
+fn item_id(id: &str) -> Result<ItemId> {
+    ItemId::from_str(id).map_err(Into::into)
+}
+
+/// The time in column `column` of the row `id`.
+fn time(id: &str, column: &str, text: &str) -> Result<DateTime<Utc>> {
+    parse_time(text).ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "queue item {id} has an unreadable {column}: {text:?}"
+        ))
+    })
+}

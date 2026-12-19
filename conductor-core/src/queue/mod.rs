@@ -48,6 +48,9 @@
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
 //!
+//! [`runkon`] maps the items and the checks' verdicts onto runkon-queue and copies them there
+//! (#4019). Nothing uses the copy yet: the queue still runs on `queue_items`.
+//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -57,7 +60,7 @@ use std::str::FromStr;
 
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -83,6 +86,7 @@ pub mod person;
 pub mod readiness;
 pub mod retry;
 pub mod run_wait;
+pub mod runkon;
 pub mod runner;
 pub mod slots;
 pub mod wait;
@@ -238,7 +242,7 @@ crate::impl_sql_enum!(QueueState);
 
 /// Whether a parked item waits for a person's sign-off on a review that was posted as a
 /// COMMENT (`needed`), or already has it (`given`, set by `queue approve`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SignOff {

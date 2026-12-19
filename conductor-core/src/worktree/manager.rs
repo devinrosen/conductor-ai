@@ -9,7 +9,7 @@ use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::git::{check_gh_output, check_output, git_in};
 use crate::github::MergedPr;
-use crate::repo::RepoManager;
+use crate::repo::{slug_by_id, RepoManager};
 use crate::tickets::TicketSyncer;
 
 use super::git_helpers::*;
@@ -946,14 +946,7 @@ impl<'a> WorktreeManager<'a> {
             }
         }
 
-        let repo_slug: String = self
-            .conn
-            .query_row(
-                "SELECT slug FROM repos WHERE id = :id",
-                named_params![":id": repo_id],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| repo_id.to_string());
+        let repo_slug = slug_by_id(self.conn, repo_id).unwrap_or_else(|_| repo_id.to_string());
         let available = self.list_by_repo_id(repo_id, false).unwrap_or_default();
         let slugs: Vec<&str> = available.iter().map(|w| w.slug.as_str()).collect();
         let needle = slug_or_branch

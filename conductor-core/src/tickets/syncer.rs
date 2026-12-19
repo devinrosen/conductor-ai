@@ -7,6 +7,7 @@ use tracing::warn;
 use crate::db::{query_collect, sql_placeholders, with_in_clause};
 use crate::error::{ConductorError, Result};
 use crate::github::{merged_branches_for_repo, MergedPr};
+use crate::repo::slug_by_id;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
@@ -707,11 +708,7 @@ impl<'a> TicketSyncer<'a> {
 
     /// The slug of the repo `ticket` belongs to.
     pub fn repo_slug(&self, ticket: &Ticket) -> Result<String> {
-        Ok(self.conn.query_row(
-            "SELECT slug FROM repos WHERE id = :id",
-            named_params! { ":id": ticket.repo_id },
-            |row| row.get("slug"),
-        )?)
+        slug_by_id(self.conn, &ticket.repo_id)
     }
 
     /// Fetch a single ticket by its internal (ULID) ID.

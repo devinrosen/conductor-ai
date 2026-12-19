@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::runner::{
     admit_or_hold, beat, note_error, run_held, HoldKind, QueueHost, RunnerState, StartError,
@@ -49,6 +49,7 @@ use super::{
     list_items, park_item, parking, ParkKind, ParkedFrom, QueueItem, QueueState, CLEAR_PARK_SQL,
 };
 use crate::config::Config;
+use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::RepoManager;
 
@@ -86,7 +87,7 @@ const MAX_REREADS_PER_TICK: usize = 2;
 const REASON_MAX_CHARS: usize = 200;
 
 /// Where an item's check stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CheckState {
@@ -386,6 +387,28 @@ pub fn get_verdict(conn: &Connection, ticket_id: &str) -> Result<Option<StoredVe
             },
         )
         .optional()?)
+}
+
+/// Every stored verdict with its ticket's ID, also of tickets that aren't queued.
+pub(super) fn list_verdicts(conn: &Connection) -> Result<Vec<(String, StoredVerdict)>> {
+    query_collect(
+        conn,
+        "SELECT ticket_id, fingerprint, verdict, questions, run_id, checked_at \
+         FROM ticket_checks ORDER BY ticket_id",
+        [],
+        |r| {
+            Ok((
+                r.get("ticket_id")?,
+                StoredVerdict {
+                    fingerprint: r.get("fingerprint")?,
+                    verdict: r.get("verdict")?,
+                    questions: r.get("questions")?,
+                    run_id: r.get("run_id")?,
+                    checked_at: r.get("checked_at")?,
+                },
+            ))
+        },
+    )
 }
 
 /// Store `verdict` as `ticket_id`'s, replacing any earlier one.
