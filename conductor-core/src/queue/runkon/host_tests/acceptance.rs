@@ -16,7 +16,7 @@ use runkon_flow::traits::persistence::{
     GateStepInfo, LeaseStore as _, NewStep, RunStatusWrite, RunStore as _, StepStore as _,
     StepUpdate,
 };
-use runkon_flow::types::GatePlace;
+use runkon_flow::types::{GatePlace, NO_AGENT_POOL};
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _};
 use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
 use rusqlite::{named_params, Connection};
@@ -262,8 +262,10 @@ impl Engines {
             .get_mut(run_id)
             .unwrap_or_else(|| panic!("run {run_id} has no engine"));
         let of_item = engine.places.gate.as_ref().filter(|_| named.is_none());
-        let (pool, holder, priority) = match (of_item, named.or(engine.places.agent_pool.as_ref()))
-        {
+        // A merge's agent steps have no pool.
+        let agent_pool = engine.places.agent_pool.as_ref();
+        let agent_pool = agent_pool.filter(|pool| pool.as_str() != NO_AGENT_POOL);
+        let (pool, holder, priority) = match (of_item, named.or(agent_pool)) {
             (Some(gate), _) => (gate.pool.clone(), gate.holder.clone(), gate.priority),
             (None, Some(pool)) => {
                 let holder = Holder::run(run_id, step);
@@ -1330,6 +1332,8 @@ fn a_merge_that_waits_for_the_simulator_says_so_and_keeps_its_place() {
     w.finish_run(&merges);
     w.settle();
     let merge = w.merge_run_of(&merges);
+    let merge_agent_pool = w.engines.state().live[&merge].places.agent_pool.clone();
+    assert_eq!(merge_agent_pool, Some(PoolKey::new(NO_AGENT_POOL)));
     assert!(!w
         .engines
         .enter_pool(&merge, "merged-suites", Some(&simulator)));

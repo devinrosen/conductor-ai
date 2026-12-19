@@ -1084,8 +1084,10 @@ fn finalize_driver(
 }
 
 /// The pool store of a run started by a queue, or `None` for any other run, whose steps then take
-/// no places. A queue's run says which pool its agent steps use, brings a place, or names the
-/// place to give back at its gates. A child run uses its parent's store ([`ParentRun`]).
+/// no places. A queue's run names the pool of its agent steps, or says with
+/// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) that they use none, as a merge does. Both
+/// open the store, because a step can name a pool of its own (`resource`). So does a place the run
+/// brings, or one it gives back at its gates. A child run uses its parent's store ([`ParentRun`]).
 ///
 /// The queue's runner recorded the pools' sizes in the database. `queue` sizes a pool that a repo
 /// named and the runner didn't know.
@@ -2782,7 +2784,7 @@ mod tests {
 
     #[test]
     fn only_a_run_with_a_pool_or_a_place_opens_a_pool_store() {
-        use runkon_flow::types::WorkflowExecConfig;
+        use runkon_flow::types::{WorkflowExecConfig, NO_AGENT_POOL};
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("pools.db");
         let queue = crate::config::QueueConfig::default();
@@ -2806,8 +2808,15 @@ mod tests {
             ..Default::default()
         };
         assert!(opens(&placed).is_some());
-        // A merge run: no agent pool, only a place to give back at its gates.
+        // A merge run that keeps its place at gates: its script steps can still name a pool.
+        let keeping = WorkflowExecConfig {
+            agent_pool: Some(runkon_pool::PoolKey::new(NO_AGENT_POOL)),
+            ..Default::default()
+        };
+        assert!(opens(&keeping).is_some());
+        // A merge run with a place to give back at its gates.
         let merging = WorkflowExecConfig {
+            agent_pool: Some(runkon_pool::PoolKey::new(NO_AGENT_POOL)),
             gate_place: Some(runkon_flow::types::GatePlace {
                 pool: runkon_pool::PoolKey::new("merge:r/main"),
                 holder: runkon_pool::Holder::queue_item("i", "merge"),
