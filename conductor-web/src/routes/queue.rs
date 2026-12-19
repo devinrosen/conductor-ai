@@ -118,13 +118,12 @@ pub async fn retry_queue_item(
     };
     let request = RetryRequest::new(req.action, req.from_step).map_err(invalid)?;
 
-    let config = state.config.read().await.clone();
     // Its own connection, as in `get_queue`.
     let db_path = state.db_path.clone();
     let response = tokio::task::spawn_blocking(move || -> CoreResult<QueueRetryResponse> {
         let conn = conductor_core::db::open_database(&db_path)?;
         // Read first: once the retry is recorded, nothing may report it as failed.
-        let runner_running = runner::runner_status(&conn, &config)?.running;
+        let runner_running = runner::runner_status(&conn)?.running;
         let outcome = queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
         Ok(QueueRetryResponse {
             status: "retrying",
@@ -225,10 +224,7 @@ pub async fn move_queue_item(
         }
         queue::move_items_to(&conn, &[item_id], &place)?;
         let entries = queue::snapshot(&conn, &config)?;
-        Ok(QueueStatus::new(
-            &entries,
-            &runner::runner_status(&conn, &config)?,
-        ))
+        Ok(QueueStatus::new(&entries, &runner::runner_status(&conn)?))
     })
     .await??;
     // No event: the queue watcher sends `queue_changed`.
@@ -257,10 +253,7 @@ fn queue_status(
 ) -> CoreResult<QueueStatus> {
     let conn = conductor_core::db::open_database(db_path)?;
     let entries = queue::snapshot(&conn, config)?;
-    Ok(QueueStatus::new(
-        &entries,
-        &runner::runner_status(&conn, config)?,
-    ))
+    Ok(QueueStatus::new(&entries, &runner::runner_status(&conn)?))
 }
 
 #[utoipa::path(

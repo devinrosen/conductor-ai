@@ -165,14 +165,6 @@ async fn serve(options: Options) -> Result<()> {
                 Err(e) => tracing::warn!("reap_stale_workflow_runs failed on startup: {e}"),
             }
         }
-        {
-            let conductor_bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
-            conductor_core::workflow::claim_and_resume_expired_leases(
-                &conductor.conn,
-                &conductor.config,
-                conductor_bin_dir,
-            );
-        }
     }
 
     // Install the conductor's connection and config in Axum router state.
@@ -247,42 +239,6 @@ async fn serve(options: Options) -> Result<()> {
                         }
                         Ok(_) => {}
                         Err(e) => tracing::warn!("reap_stale_workflow_runs failed: {e}"),
-                    }
-                }
-                {
-                    let conductor_bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
-                    conductor_core::workflow::claim_and_resume_expired_leases(
-                        &conn,
-                        &cfg,
-                        conductor_bin_dir.clone(),
-                    );
-                    let auto_resume_limit = cfg.general.auto_resume_limit;
-                    if auto_resume_limit > 0 {
-                        match conductor_core::workflow::classify_resumable_workflows(
-                            &conn,
-                            auto_resume_limit,
-                        ) {
-                            Ok(n) if n > 0 => {
-                                tracing::info!(
-                                    "Classifier flagged {n} workflow run(s) for auto-resume"
-                                )
-                            }
-                            Ok(_) => {}
-                            Err(e) => tracing::warn!("classify_resumable_workflows failed: {e}"),
-                        }
-                        match conductor_core::workflow::claim_needs_resume_runs(&conn, &cfg) {
-                            Ok(claimed) => {
-                                for run_id in claimed {
-                                    conductor_core::workflow::spawn_workflow_resume(
-                                        run_id,
-                                        Arc::new((*cfg).clone()),
-                                        conductor_bin_dir.clone(),
-                                        conductor_core::db::connection_db_path(&conn),
-                                    );
-                                }
-                            }
-                            Err(e) => tracing::warn!("claim_needs_resume_runs failed: {e}"),
-                        }
                     }
                 }
 

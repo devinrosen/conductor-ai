@@ -96,7 +96,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_fixing",
     // Writes the merge hold.
     "conductor_queue_hold",
-    // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
+    // Starts the detached queue runner (waits up to 10 s for an old one to exit and 10 s for the
+    // new one to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
     // Writes or deletes the stored queue pause.
@@ -573,8 +574,8 @@ fn all_tools() -> Vec<Tool> {
              The run continues on its own once the gate is approved; don't call \
              conductor_resume_run unless the run's process has died. When the run belongs to a \
              queue item and no `[queue] max_concurrent` slot is free, the reply says it is \
-             waiting for one: the answer is recorded, and the run continues before any other \
-             ready item starts.",
+             waiting for one: the answer is recorded, and the run continues when its turn in the \
+             queue order comes, as long as the queue runner is running.",
             Arc::new({
                 let mut m = serde_json::Map::new();
                 m.insert("type".into(), json!("object"));
@@ -597,7 +598,7 @@ fn all_tools() -> Vec<Tool> {
             "Reject a waiting gate in a workflow run, named by its step_id; refused like an \
              approval when that gate isn't waiting. Like an approval, the answer is recorded \
              straight away, and the reply says so when a queue item's run has to wait for a free \
-             slot before it acts on it.",
+             slot before it acts on it, which takes a running queue runner.",
             schema(&[
                 ("run_id", "Workflow run ID: the run that owns the gate", true),
                 (
@@ -722,9 +723,8 @@ fn all_tools() -> Vec<Tool> {
              again. `check` is the ticket's ready check (`state`: due, checking, passed, held, \
              failed, skipped or overridden; `note` says why a failed check didn't check it, and \
              the item then goes on unchecked); null when the item isn't checked. An item whose \
-             check is due or checking stays `pending`, and no new item starts until every check \
-             is done. Its ticket run found the ticket already \
-             fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
+             check is due or checking stays `pending`; other items start meanwhile. Its ticket \
+             run found the ticket already fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
              evidence `comment_url`): nothing failed, a person confirms it, and `retry.options` \
              offers `close_as_fixed` (recommended: closes the issue and finishes the item as \
              state `closed`, which counts as done for the items waiting on it) and `start_over`. Its PR is held for a person to merge (`parked_from` `merge` and \
@@ -831,7 +831,7 @@ fn all_tools() -> Vec<Tool> {
              add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
              umbrella is refused unless `force` is true. By default the queue runner then checks \
              that each new ticket is ready (qualify-ticket-comment, one at a time, through the \
-             usage check) before it starts any of them; `checking` lists those tickets. A ticket \
+             usage check) before it starts that ticket; `checking` lists those tickets. A ticket \
              that isn't ready is held as not ready with its questions. `check: false`, or \
              `[repos.<slug>] queue_check = false` in the user config, turns the check off. \
              Returns the items added and the tickets skipped with reasons.",
@@ -1150,9 +1150,11 @@ fn all_tools() -> Vec<Tool> {
              `queue.item_parked` notification; every item that depends on it waits on it \
              (`waiting on <repo>#<n>`) while independent items keep starting; `conductor_queue_retry` \
              re-queues it. A usage-limit failure is not a failure: the item keeps running \
-             and resumes after the reset. An approved item is merged next, one at a time, by \
-             verify-and-merge (merging, then merged; failed with the reason and a \
-             notification when it refuses). When the review was a COMMENT because the PR changes \
+             and resumes after the reset. A run whose engine died is resumed too, also one \
+             started outside the queue, at most `[general] auto_resume_limit` times; then its \
+             item fails. Nothing else resumes a dead run. An approved item is merged next, one \
+             at a time per repo and base, by verify-and-merge (merging, then merged; failed with \
+             the reason and a notification when it refuses). When the review was a COMMENT because the PR changes \
              the review pipeline, the merge asks a person at its `human_review` gate; in a repo \
              with a pipeline base before 0.31.0 the item waits for a sign-off instead, with a \
              notification, and `conductor_queue_approve` resumes it. `queue.empty` fires when nothing is left to \
@@ -1245,6 +1247,8 @@ fn all_tools() -> Vec<Tool> {
             "Resume a failed or paused workflow run from its last failed step, in its own process on the installed conductor. \
              Use conductor_get_run to check the run status before resuming. A run waiting at a \
              gate whose engine is still alive resumes itself after approval, so don't resume it. \
+             The queue runner resumes a run whose engine died while it is still marked running; \
+             this refuses it. \
              Refused like conductor_run_workflow when it would not fit in the usage window; pass force: true to override.",
             with_force(schema(&[
                 ("run_id", "Workflow run ID to resume", true),

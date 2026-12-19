@@ -1188,6 +1188,7 @@ mod tests {
                 pool_priority: 3,
                 agent_pool: None,
                 start_place: None,
+                gate_place: None,
             }),
         };
         let start = LaunchSpec::Start {
@@ -1200,6 +1201,7 @@ mod tests {
                 start_place: None,
                 agent_pool: None,
                 pool_priority: -1,
+                gate_place: None,
             },
             db_path: Some(PathBuf::from("/tmp/db")),
         };

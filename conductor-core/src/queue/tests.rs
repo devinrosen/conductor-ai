@@ -166,6 +166,22 @@ impl Fixture {
 }
 
 #[test]
+fn polled_reads_never_read_the_finished_history() {
+    let conn = crate::test_helpers::create_test_conn();
+    let done = crate::queue::insert_item(&conn, "r1", "1");
+    set_state(&conn, &done, QueueState::Merged, None).unwrap();
+    crate::queue::insert_item(&conn, "r1", "2");
+    // Reading the done item fails.
+    conn.execute(
+        "UPDATE runkon_queue_items SET payload = '{' WHERE id = ?1",
+        [&done],
+    )
+    .unwrap();
+    assert!(list_items(&conn).is_err());
+    assert_eq!(snapshot(&conn, &Config::default()).unwrap().len(), 1);
+}
+
+#[test]
 fn dependent_is_ready_only_after_the_blocker_merges_into_its_base() {
     let f = Fixture::new();
     let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
@@ -502,9 +518,9 @@ fn add_skips_queued_tickets_and_appends_in_order() {
 
     assert_eq!(f.queue("beta", &[&c], "main").added[0].position, 2);
 
-    // A cancelled item frees its ticket.
+    // A removed item frees its ticket.
     let item = resolve_item(&f.conn, "alpha#1").unwrap();
-    set_state(&f.conn, &item.id, QueueState::Cancelled, None).unwrap();
+    remove_item(&f.conn, &item.id).unwrap();
     assert_eq!(f.queue("alpha", &[&a], "main").added.len(), 1);
 }
 
@@ -582,20 +598,13 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
 }
 
 #[test]
-fn move_places_an_item_before_or_after_another_and_renumbers() {
+fn move_places_an_item_before_or_after_another() {
     let f = Fixture::new();
     let ts: Vec<Ticket> = ["1", "2", "3"]
         .iter()
         .map(|n| f.ticket("alpha", n))
         .collect();
     f.queue("alpha", &[&ts[0], &ts[1], &ts[2]], "main");
-    let order = |f: &Fixture| -> Vec<String> {
-        list_items(&f.conn)
-            .unwrap()
-            .into_iter()
-            .map(|i| format!("{}:{}", i.ticket_source_id, i.position))
-            .collect()
-    };
     let id = |f: &Fixture, n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
 
     let move_to = |f: &Fixture, n: &str, side: Placement, anchor: &str| {
@@ -603,9 +612,9 @@ fn move_places_an_item_before_or_after_another_and_renumbers() {
     };
 
     move_to(&f, "3", Placement::Before, "1").unwrap();
-    assert_eq!(order(&f), ["3:0", "1:1", "2:2"]);
+    assert_eq!(queue_order(&f), ["alpha#3", "alpha#1", "alpha#2"]);
     move_to(&f, "3", Placement::After, "2").unwrap();
-    assert_eq!(order(&f), ["1:0", "2:1", "3:2"]);
+    assert_eq!(queue_order(&f), ["alpha#1", "alpha#2", "alpha#3"]);
     assert!(move_to(&f, "1", Placement::After, "1").is_err());
 }
 
@@ -618,13 +627,22 @@ fn anchored(side: Placement, item_id: String) -> QueuePlace {
     })
 }
 
-/// `alpha#<n>` for every item, in queue order, with positions renumbered `0..n`.
+/// `alpha#<n>` for every item, in queue order, whose positions grow from 0 or later. A move may
+/// leave a gap.
 fn queue_order(f: &Fixture) -> Vec<String> {
     let items = list_items(&f.conn).unwrap();
-    for (pos, item) in items.iter().enumerate() {
-        assert_eq!(item.position, pos as i64, "positions are renumbered 0..n");
-    }
+    let positions: Vec<i64> = items.iter().map(|i| i.position).collect();
+    assert!(positions.iter().all(|p| *p >= 0), "{positions:?}");
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
     items.into_iter().map(|i| i.label()).collect()
+}
+
+/// Every state an item can be put in. A `cancelled` item isn't stored any more.
+fn stored_states() -> Vec<QueueState> {
+    QueueState::ALL
+        .into_iter()
+        .filter(|s| *s != QueueState::Cancelled)
+        .collect()
 }
 
 /// Queue tickets `alpha#1..=n` at the end, in order.
@@ -873,7 +891,7 @@ fn move_items_to_first_goes_ahead_of_a_ready_item() {
 }
 
 #[test]
-fn move_items_to_first_with_nothing_else_not_started_goes_at_the_end() {
+fn move_items_to_first_with_nothing_else_not_started_changes_nothing() {
     let f = Fixture::new();
     queue_alpha(&f, 3);
     let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
@@ -881,7 +899,7 @@ fn move_items_to_first_with_nothing_else_not_started_goes_at_the_end() {
     set_state(&f.conn, &id("3"), QueueState::Gated, None).unwrap();
 
     move_items_to(&f.conn, &[id("1")], &QueuePlace::First).unwrap();
-    assert_eq!(queue_order(&f), ["alpha#2", "alpha#3", "alpha#1"]);
+    assert_eq!(queue_order(&f), ["alpha#1", "alpha#2", "alpha#3"]);
 }
 
 #[test]
@@ -1018,7 +1036,7 @@ fn remove_still_deletes_finished_items() {
     f.queue("alpha", &[&a, &b], "main");
     for (spec, state) in [
         ("alpha#1", QueueState::Merged),
-        ("alpha#2", QueueState::Cancelled),
+        ("alpha#2", QueueState::Closed),
     ] {
         let item = resolve_item(&f.conn, spec).unwrap();
         set_state(&f.conn, &item.id, state, None).unwrap();
@@ -1039,7 +1057,7 @@ fn set_run_status(f: &Fixture, run_id: &str, status: &str) {
 
 #[test]
 fn remove_takes_a_gated_item_whose_run_was_cancelled() {
-    // No runner row: the runner is stopped, so the item stays `gated` (#3952).
+    // No runner: the item stays `gated` (#3952).
     let f = Fixture::new();
     running_item_with_run(&f, "cancelled");
     let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
@@ -1114,16 +1132,10 @@ fn remove_refuses_an_item_whose_failed_run_has_a_pending_resume() {
 }
 
 #[test]
-fn remove_refuses_an_item_whose_run_failed_because_its_engine_died() {
+fn remove_refuses_an_item_whose_runs_engine_died() {
     let f = Fixture::new();
-    running_item_with_run(&f, "failed");
+    running_item_with_run(&f, "needs_resume");
     let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET error = ?1 WHERE id = 'run1'",
-            [crate::workflow::manager::takeover::DEAD_PARENT_MSG],
-        )
-        .unwrap();
     let err = remove_item(&f.conn, &id).unwrap_err().to_string();
     assert!(
         err.contains("engine died") && err.contains("start the queue runner"),
@@ -1186,16 +1198,14 @@ fn remove_items_with_an_in_flight_run_removes_nothing() {
 }
 
 #[test]
-fn delete_unless_active_keeps_an_item_started_meanwhile() {
+fn remove_keeps_an_item_started_since_it_was_read() {
     let f = Fixture::new();
     let a = f.ticket("alpha", "1");
     f.queue("alpha", &[&a], "main");
     // The stale copy is the remover's read; the state change is a runner starting the item.
     let stale = resolve_item(&f.conn, "alpha#1").unwrap();
     set_state(&f.conn, &stale.id, QueueState::Running, None).unwrap();
-    let err = delete_unless_active(&f.conn, &stale)
-        .unwrap_err()
-        .to_string();
+    let err = remove_item(&f.conn, &stale.id).unwrap_err().to_string();
     assert!(
         err.contains("cancel its run") && err.contains("running"),
         "{err}"
@@ -1204,17 +1214,13 @@ fn delete_unless_active_keeps_an_item_started_meanwhile() {
 }
 
 #[test]
-fn delete_unless_active_reports_a_row_deleted_meanwhile() {
+fn remove_reports_an_item_removed_since_it_was_read() {
     let f = Fixture::new();
     let a = f.ticket("alpha", "1");
     f.queue("alpha", &[&a], "main");
     let stale = resolve_item(&f.conn, "alpha#1").unwrap();
-    f.conn
-        .execute("DELETE FROM queue_items WHERE id = ?1", [&stale.id])
-        .unwrap();
-    let err = delete_unless_active(&f.conn, &stale)
-        .unwrap_err()
-        .to_string();
+    remove_item(&f.conn, &stale.id).unwrap();
+    let err = remove_item(&f.conn, &stale.id).unwrap_err().to_string();
     assert!(err.contains("not found"), "{err}");
 }
 
@@ -1803,12 +1809,13 @@ fn merge_run_and_sign_off_round_trip_and_show_in_status_json() {
     assert_eq!(json["items"][0]["merge_run_id"], "mrun");
     assert_eq!(json["items"][0]["sign_off"], "given");
 
-    // The run's deletion clears the link instead of failing.
+    // The run can be deleted, and the item still names it: it reads as missing.
     f.conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     f.conn
         .execute("DELETE FROM workflow_runs WHERE id = 'mrun'", [])
         .unwrap();
-    assert_eq!(get_item(&f.conn, &item.id).unwrap().merge_run_id, None);
+    let got = get_item(&f.conn, &item.id).unwrap();
+    assert_eq!(got.merge_run_id.as_deref(), Some("mrun"));
 }
 
 /// A waiting gate step of `gate_type` in `run_id`, with a prompt.
@@ -1900,6 +1907,44 @@ fn a_gate_in_a_child_run_is_shown_with_the_childs_run_id() {
     assert_eq!(gate_run().as_deref(), Some("kid"));
     set_state(&f.conn, &item.id, QueueState::Running, None).unwrap();
     assert_eq!(gate_run(), None);
+}
+
+/// Other merges pass one whose run waits for a person, anywhere in its tree.
+#[test]
+fn a_merge_is_at_a_gate_only_while_a_person_must_answer() {
+    let at_gate = |gate_type: &str, status: &str, answered: bool, in_child: bool| {
+        let f = Fixture::new();
+        let t = f.ticket("alpha", "1");
+        f.queue("alpha", &[&t], "main");
+        let item = resolve_item(&f.conn, "alpha#1").unwrap();
+        for run in ["mrun", "kid"] {
+            crate::test_helpers::insert_test_wf_run(&f.conn, run, "a-flow", "waiting", None);
+        }
+        f.conn
+            .execute_batch(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'mrun' WHERE id = 'kid'; \
+                 UPDATE workflow_runs SET definition_snapshot = '[\"sync-base\"]' \
+                 WHERE id = 'mrun';",
+            )
+            .unwrap();
+        insert_waiting_gate(&f.conn, if in_child { "kid" } else { "mrun" }, gate_type);
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET status = ?1, \
+                 gate_approved_at = CASE WHEN ?2 THEN '2026-12-16T11:00:00Z' END",
+                rusqlite::params![status, answered],
+            )
+            .unwrap();
+        set_merge_run(&f.conn, &item.id, Some("mrun")).unwrap();
+        set_state(&f.conn, &item.id, QueueState::Merging, None).unwrap();
+        let item = get_item(&f.conn, &item.id).unwrap();
+        pool_wait::merge_at_gate(&f.conn, &item).unwrap()
+    };
+    assert!(at_gate("human_approval", "waiting", false, false));
+    assert!(at_gate("human_review", "waiting", false, true));
+    assert!(!at_gate("human_approval", "waiting", true, false));
+    assert!(!at_gate("human_approval", "completed", false, false));
+    assert!(!at_gate("pr_checks", "waiting", false, false));
 }
 
 #[test]
@@ -2135,11 +2180,11 @@ fn snapshot_shows_a_pending_item_ready_once_its_blockers_item_merged() {
 #[test]
 fn snapshot_leaves_out_only_finished_items() {
     let f = Fixture::new();
-    let tickets: Vec<Ticket> = (1..=QueueState::ALL.len())
+    let tickets: Vec<Ticket> = (1..=stored_states().len())
         .map(|n| f.ticket("alpha", &n.to_string()))
         .collect();
     f.queue("alpha", &tickets.iter().collect::<Vec<_>>(), "main");
-    for (item, state) in list_items(&f.conn).unwrap().iter().zip(QueueState::ALL) {
+    for (item, state) in list_items(&f.conn).unwrap().iter().zip(stored_states()) {
         set_state(&f.conn, &item.id, state, None).unwrap();
     }
     let shown: Vec<String> = snapshot(&f.conn, &f.config)
@@ -2149,7 +2194,7 @@ fn snapshot_leaves_out_only_finished_items() {
         .collect();
     let expected: Vec<String> = tickets
         .iter()
-        .zip(QueueState::ALL)
+        .zip(stored_states())
         .filter(|(_, s)| !s.is_finished())
         .map(|(t, _)| t.source_id.clone())
         .collect();
@@ -2207,33 +2252,38 @@ fn in_flight_says_whether_anything_is_still_under_way() {
     assert!(in_flight(&pause(true)));
     assert!(!in_flight(&pause(false)));
     // Not one whose merge is held after an item the pause keeps from starting.
-    f.conn
-        .execute(
-            "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ?2 WHERE id = ?1",
-            [&first.id, &b.id],
-        )
-        .unwrap();
+    edit_item(&f.conn, &first.id, |item| {
+        item.hold = Some(ItemHold {
+            item_id: "other".into(),
+            ticket_id: b.id.clone(),
+        });
+    })
+    .unwrap();
     assert!(!in_flight(&pause(true)));
     // Nor one whose hold ended: it parks instead of merging.
-    f.conn
-        .execute(
-            "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
-             hold_ended = 'the other item failed' WHERE id = ?1",
-            [&first.id],
-        )
-        .unwrap();
+    edit_item(&f.conn, &first.id, |item| {
+        item.hold = None;
+        item.hold_ended = Some("the other item failed".into());
+    })
+    .unwrap();
     assert!(!in_flight(&pause(true)));
     // A gated item waits for a person.
     set_state(&f.conn, &first.id, QueueState::Gated, None).unwrap();
     assert!(!in_flight(&idle));
     // A ticket check under way counts, paused or not.
     set_state(&f.conn, &first.id, QueueState::Pending, None).unwrap();
-    f.conn
-        .execute(
-            "UPDATE queue_items SET check_state = 'checking' WHERE id = ?1",
-            [&first.id],
-        )
-        .unwrap();
+    edit_item(&f.conn, &first.id, |item| {
+        item.check = Some(ItemCheck {
+            state: CheckState::Checking,
+            note: None,
+            run_id: Some("check1".into()),
+            fingerprint: None,
+            verdict: None,
+            questions: None,
+            checked_at: None,
+        });
+    })
+    .unwrap();
     assert!(in_flight(&idle));
     assert!(in_flight(&pause(false)));
 }
@@ -2358,34 +2408,31 @@ fn status_json_has_exactly_these_keys() {
 #[test]
 fn clear_removes_only_items_not_in_flight_or_finished() {
     let f = Fixture::new();
-    let tickets: Vec<Ticket> = (1..=QueueState::ALL.len())
+    let states = stored_states();
+    let tickets: Vec<Ticket> = (1..=states.len())
         .map(|n| f.ticket("alpha", &n.to_string()))
         .collect();
     let refs: Vec<&Ticket> = tickets.iter().collect();
     f.queue("alpha", &refs, "main");
-    for (n, state) in QueueState::ALL.iter().enumerate() {
+    for (n, state) in states.iter().enumerate() {
         set_to(&f, &format!("alpha#{}", n + 1), *state);
     }
 
-    let preview = clear_preview(&f.conn, None).unwrap();
+    // A failed item is stored as a parked one.
+    let removed = ["pending", "ready", "parked", "parked"];
+    let preview = clear(&f.conn, &f.config, None, true).unwrap();
     let labels = |v: &[QueueItem]| v.iter().map(|i| i.state.as_str()).collect::<Vec<_>>();
-    assert_eq!(
-        labels(&preview.removed),
-        ["pending", "ready", "parked", "failed"]
-    );
+    assert_eq!(labels(&preview.removed), removed);
     assert_eq!(
         list_items(&f.conn).unwrap().len(),
-        QueueState::ALL.len(),
+        states.len(),
         "a preview removes nothing"
     );
     assert!(preview.dry_run);
 
-    let report = clear_items(&f.conn, None).unwrap();
+    let report = clear(&f.conn, &f.config, None, false).unwrap();
     assert_eq!(serde_json::to_value(&report).unwrap()["dry_run"], false);
-    assert_eq!(
-        labels(&report.removed),
-        ["pending", "ready", "parked", "failed"]
-    );
+    assert_eq!(labels(&report.removed), removed);
     assert_eq!(
         labels(&report.in_flight),
         ["running", "gated", "approved", "merging"]
@@ -2404,7 +2451,6 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
             QueueState::Merging,
             QueueState::Merged,
             QueueState::Closed,
-            QueueState::Cancelled,
         ]
     );
 }
@@ -2439,7 +2485,7 @@ fn clear_with_a_repo_leaves_other_repos_items() {
 #[test]
 fn clear_of_an_empty_queue_reports_nothing() {
     let f = Fixture::new();
-    let report = clear_items(&f.conn, None).unwrap();
+    let report = clear(&f.conn, &f.config, None, false).unwrap();
     assert!(report.removed.is_empty());
     assert!(report.in_flight.is_empty());
 }
@@ -2453,10 +2499,10 @@ fn item_labels(items: &[QueueItem]) -> Vec<String> {
 /// alpha#2..#4) and keep nothing in flight; `why` names the case.
 fn assert_clear_removes_alpha1(f: &Fixture, why: &str) {
     let all = ["alpha#1", "alpha#2", "alpha#3", "alpha#4"];
-    let preview = clear_preview(&f.conn, None).unwrap();
+    let preview = clear(&f.conn, &f.config, None, true).unwrap();
     assert_eq!(item_labels(&preview.removed), all, "{why}");
     assert!(preview.in_flight.is_empty(), "{why}");
-    let report = clear_items(&f.conn, None).unwrap();
+    let report = clear(&f.conn, &f.config, None, false).unwrap();
     assert_eq!(item_labels(&report.removed), all, "{why}");
     assert!(report.in_flight.is_empty(), "{why}");
     assert!(list_items(&f.conn).unwrap().is_empty(), "{why}");
@@ -2466,10 +2512,10 @@ fn assert_clear_removes_alpha1(f: &Fixture, why: &str) {
 /// pending alpha#2..#4; `why` names the case.
 fn assert_clear_keeps_alpha1(f: &Fixture, why: &str) {
     let rest = ["alpha#2", "alpha#3", "alpha#4"];
-    let preview = clear_preview(&f.conn, None).unwrap();
+    let preview = clear(&f.conn, &f.config, None, true).unwrap();
     assert_eq!(item_labels(&preview.removed), rest, "{why}");
     assert_eq!(item_labels(&preview.in_flight), ["alpha#1"], "{why}");
-    let report = clear_items(&f.conn, None).unwrap();
+    let report = clear(&f.conn, &f.config, None, false).unwrap();
     assert_eq!(item_labels(&report.removed), rest, "{why}");
     assert_eq!(item_labels(&report.in_flight), ["alpha#1"], "{why}");
     assert_eq!(
@@ -2481,7 +2527,7 @@ fn assert_clear_keeps_alpha1(f: &Fixture, why: &str) {
 
 #[test]
 fn clear_removes_a_gated_item_whose_run_was_cancelled() {
-    // No runner row: the runner is stopped, so the item stays `gated` (#3961).
+    // No runner: the item stays `gated` (#3961).
     let f = Fixture::new();
     running_item_with_run(&f, "cancelled");
     let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
@@ -2531,15 +2577,9 @@ fn clear_keeps_items_whose_run_is_in_flight() {
     .unwrap();
     assert_clear_keeps_alpha1(&f, "pending resume");
 
-    // Failed because its engine died: the runner resumes it.
+    // Its engine died: the runner resumes it.
     let f = Fixture::new();
-    running_item_with_run(&f, "failed");
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET error = ?1 WHERE id = 'run1'",
-            [crate::workflow::manager::takeover::DEAD_PARENT_MSG],
-        )
-        .unwrap();
+    running_item_with_run(&f, "needs_resume");
     assert_clear_keeps_alpha1(&f, "dead engine");
 }
 
@@ -2555,7 +2595,7 @@ fn clear_checks_a_merging_items_merge_run() {
     assert_clear_keeps_alpha1(&f, "merge run live");
 
     set_run_status(&f, "merge1", "cancelled");
-    let report = clear_items(&f.conn, None).unwrap();
+    let report = clear(&f.conn, &f.config, None, false).unwrap();
     assert_eq!(item_labels(&report.removed), ["alpha#1"]);
     assert!(report.in_flight.is_empty());
     assert!(list_items(&f.conn).unwrap().is_empty());
@@ -2580,7 +2620,7 @@ fn status_reads_a_finished_run_without_moving_its_item() {
     let f = Fixture::new();
     running_item_with_run(&f, "completed");
 
-    // No runner row: the runner is stopped (#3951).
+    // No runner (#3951).
     let entries = snapshot(&f.conn, &f.config).unwrap();
     let e = &entries[0];
     assert_eq!(e.item.state, QueueState::Running);

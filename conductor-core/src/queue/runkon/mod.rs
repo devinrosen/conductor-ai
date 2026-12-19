@@ -1,18 +1,16 @@
-//! Conductor's queue on [runkon-queue](runkon_queue) (#4019 and #4020, parts 3 and 4 of #3915).
-//!
-//! Nothing here runs yet: the live queue is still `queue_items` and its runner (#4021 moves it).
-//! This module says how the same data looks in runkon-queue, copies it there, and answers what
-//! runkon's runner asks of its host with the live queue's rules.
+//! Conductor's queue on [runkon-queue](runkon_queue) (#3915): what conductor keeps in a queue
+//! item, what runkon's runner asks of its host, and what conductor does around each poll.
 //!
 //! - [`item`]: the [`ConductorItem`] payload, the phases ([`phases`]) and the pools, with the
 //!   pool each item merges in ([`item_merge_pool`]).
 //! - [`mapping`]: a queue item to runkon's and back, and a ticket's stored verdict to runkon's
 //!   remembered result and back.
-//! - [`migrate_queue_to_runkon`]: copies `queue_items` and `ticket_checks` into runkon's tables,
-//!   through runkon-queue's public API. The old tables stay as they are.
+//! - [`migrate_queue_to_runkon`]: copies the queue of 0.34 into runkon's tables once, at the
+//!   first start after the upgrade. The old tables stay as they are.
 //! - [`host`]: the [`ConductorQueueHost`], what each of runkon's questions answers for a ticket.
 //! - [`passes`]: the [`QueueDriver`], which polls the runner and does what runkon doesn't ask
 //!   about around each poll.
+//! - [`run_loop`]: the queue runner, which drives the driver until it is told to stop.
 //! - [`launcher`]: the [`QueueLauncher`], the side effects of both, which `conductor-cli`
 //!   implements and tests fake.
 
@@ -25,9 +23,11 @@ pub mod launcher;
 pub mod mapping;
 mod notices;
 pub mod passes;
+mod run_loop;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use copy::{already_ran, prepare, refuse_while_old_runner_lives};
 pub use copy::{migrate_queue_to_runkon, QueueCopyReport};
 pub use host::ConductorQueueHost;
 pub use item::{
@@ -36,3 +36,4 @@ pub use item::{
 pub use launcher::{QueueLauncher, RunRequest};
 pub use mapping::{from_remembered, from_runkon, to_remembered, RowFacts, TicketNames};
 pub use passes::{ConductorRunner, DriverReport, QueueDriver};
+pub use run_loop::{run_loop, LoopEnd};

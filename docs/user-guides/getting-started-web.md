@@ -86,7 +86,7 @@ It differs from `conductor queue status --json` in three ways:
 
 - **Finished items are left out.** It has no `merged`, `closed` or `cancelled` items.
 - **It never asks GitHub.** It reads the database, so it is quick and can be called often. `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and a blocker that only GitHub knows is done can still be listed.
-- **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute, but not while its slots are full or an admission hold is on. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
+- **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
 
 When an item or the runner's state changes, `/api/events` sends `queue_changed` within a few seconds. It has no details (`{"event":"queue_changed","data":{}}`): fetch `/api/queue` again. The runner's heartbeat alone doesn't send it. Events aren't replayed, so also fetch after connecting and after a `lagged` event.
 

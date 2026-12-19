@@ -4,7 +4,9 @@
 use runkon_pool::PoolKey;
 
 use super::*;
+use crate::queue::{snapshot, WaitingForMerge};
 use crate::test_helpers::write_merge_def_that_asks;
+use crate::workflow::WorkflowStepStatus;
 
 const REFUSED: &str = "verify-and-merge: required checks failing: Test";
 const NEEDS_SIGN_OFF: &str =
@@ -85,17 +87,9 @@ fn a_merge_holds_only_items_with_its_repo_and_base() {
 #[test]
 fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
     let f = Fixture::new(3);
-    let merge = f.to_merging(1);
     // Only a run that can take a moved base lets the next item start.
-    f.conn
-        .execute(
-            "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
-            [
-                merge.as_str(),
-                r#"{"body":[{"Script":{"name":"sync-base"}}]}"#,
-            ],
-        )
-        .unwrap();
+    f.merges_yield_at_gates();
+    let merge = f.to_merging(1);
     f.open_gate(&merge);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
@@ -106,6 +100,162 @@ fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
     f.settle();
     assert_eq!(f.state(2), QueueState::Parked);
     assert_eq!(f.state(3), QueueState::Ready);
+}
+
+impl Fixture {
+    /// alpha#1's merge gave its place up at a gate, and alpha#2 merges meanwhile. Returns both
+    /// merge runs.
+    fn one_passed_at_a_gate(n: usize) -> (Self, String, String) {
+        let f = Self::with_slots(3, n);
+        f.merges_yield_at_gates();
+        let first = f.to_merging(1);
+        f.finish_approved(2);
+        f.settle();
+        assert_eq!(f.state(2), QueueState::Approved);
+        f.open_gate(&first);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Merging);
+        assert_eq!(f.state(2), QueueState::Merging);
+        let second = f.merge_run_of(2);
+        (f, first, second)
+    }
+
+    /// The merge that `queue status` says item `n` waits for.
+    fn waiting_for_merge(&self, n: usize) -> Option<WaitingForMerge> {
+        let id = self.item(n).id;
+        let entries = snapshot(&self.conn, &self.config).unwrap();
+        let mut entries = entries.into_iter();
+        entries.find(|e| e.item.id == id)?.waiting_for_merge
+    }
+}
+
+#[test]
+fn another_approved_item_merges_while_a_merge_waits_at_a_gate() {
+    let (f, first, second) = Fixture::one_passed_at_a_gate(2);
+    assert_ne!(first, second);
+    assert!(!f.has_merge_place(1) && f.has_merge_place(2));
+    f.finish_merge(2);
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.merge_run_of(1), first);
+}
+
+#[test]
+fn an_answered_merge_waits_while_another_one_runs() {
+    let (f, first, _) = Fixture::one_passed_at_a_gate(2);
+    assert_eq!(f.waiting_for_merge(1), None);
+
+    assert_eq!(f.answers(&first, true), AfterAnswer::WaitsForMerge);
+    f.goes_on(&first);
+    f.settle();
+    assert!(f.resumed().is_empty());
+    assert!(!f.has_merge_place(1));
+    let ahead = f.waiting_for_merge(1).unwrap();
+    assert_eq!(ahead.item_id, f.item(2).id);
+    assert_eq!(ahead.answered_step.as_deref(), Some("plan-approval"));
+
+    f.finish_merge(2);
+    assert_eq!(f.resumed(), [first]);
+    assert!(f.has_merge_place(1));
+    assert_eq!(f.waiting_for_merge(1), None);
+    f.finish_merge(1);
+}
+
+#[test]
+fn a_rejected_merge_waits_for_its_turn_like_an_approved_one() {
+    let (f, first, _) = Fixture::one_passed_at_a_gate(2);
+    assert_eq!(f.answers(&first, false), AfterAnswer::WaitsForMerge);
+    f.goes_on(&first);
+    f.settle();
+    assert!(f.resumed().is_empty());
+
+    f.finish_merge(2);
+    assert_eq!(f.resumed(), [first.as_str()]);
+    let text = "not merged: rejected at human_review: not yet";
+    f.stop_run(&first, "record-rejection", text);
+    f.settle();
+    assert_eq!(f.reason(1), format!("verify-and-merge: {text}"));
+}
+
+#[test]
+fn an_answered_merge_goes_before_a_new_one() {
+    // Answered before the runner's next poll, so the new merge has lost its turn.
+    let f = Fixture::with_slots(2, 2);
+    f.merges_yield_at_gates();
+    let first = f.to_merging(1);
+    f.finish_approved(2);
+    f.settle();
+    f.open_gate(&first);
+    assert_eq!(f.answers(&first, true), AfterAnswer::Continues);
+    f.goes_on(&first);
+    f.settle();
+    assert!(f.has_merge_place(1));
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.merges().len(), 1);
+
+    // Answered while one merges: before the next that is approved already.
+    let (f, first, _) = Fixture::one_passed_at_a_gate(3);
+    f.finish_approved(3);
+    f.settle();
+    assert_eq!(f.state(3), QueueState::Approved);
+    assert_eq!(f.answers(&first, true), AfterAnswer::WaitsForMerge);
+    f.goes_on(&first);
+    f.finish_merge(2);
+    assert_eq!(f.resumed(), [first]);
+    assert!(f.has_merge_place(1));
+    assert_eq!(f.state(3), QueueState::Approved);
+    f.finish_merge(1);
+    assert_eq!(f.state(3), QueueState::Merging);
+}
+
+/// Its new engine skips the answered gate, as the answer is kept, and stops until the merge place
+/// is free.
+#[test]
+fn a_dead_answered_merge_waits_for_its_turn() {
+    let (f, first, _) = Fixture::one_passed_at_a_gate(2);
+    f.kill_engine(&first);
+    assert_eq!(f.answers(&first, true), AfterAnswer::WaitsForMerge);
+    f.settle();
+    assert_eq!(f.resumed(), [first.as_str()]);
+    assert_eq!(f.run_status(&first).as_deref(), Some("waiting"));
+    assert!(!f.has_merge_place(1));
+
+    f.finish_merge(2);
+    assert_eq!(f.resumed(), [first.as_str(), first.as_str()]);
+    assert_eq!(f.run_status(&first).as_deref(), Some("running"));
+    assert!(f.has_merge_place(1));
+    let steps = crate::workflow::get_workflow_steps(&f.conn, &first).unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+}
+
+#[test]
+fn a_night_without_polls_costs_a_merge_neither_its_place_nor_an_attempt() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.advance(8 * 3600);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert!(f.has_merge_place(1));
+    assert!(f.raw(1).attempts.is_empty());
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.merges().len(), 1);
+}
+
+/// Without a `sync-base` step the merge would go on with a base it never saw.
+#[test]
+fn a_merge_whose_workflow_does_not_sync_the_base_keeps_its_place_at_a_gate() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    let first = f.merge_run_of(1);
+    f.open_gate(&first);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert!(f.has_merge_place(1));
+
+    assert_eq!(f.answers(&first, true), AfterAnswer::Continues);
+    f.goes_on(&first);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.merges().len(), 1);
 }
 
 /// How each ending of a merge run that isn't a merge parks its item.
@@ -316,6 +466,21 @@ fn a_usage_refusal_holds_the_merge_and_leaves_the_item_approved() {
     f.advance(700);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn a_usage_refusal_holds_a_merge_that_would_pass_one_at_a_gate() {
+    let f = Fixture::with_slots(2, 2);
+    f.merges_yield_at_gates();
+    let first = f.to_merging(1);
+    f.finish_approved(2);
+    f.settle();
+    f.refuse(MERGE_WORKFLOW, 3600);
+    f.open_gate(&first);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.merges().len(), 1);
     assert_eq!(f.notices(PARKED), 0);
 }
 

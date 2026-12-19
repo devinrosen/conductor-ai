@@ -779,11 +779,8 @@ pub fn handle_workflow(
     conn: &Connection,
     config: &Config,
 ) -> Result<()> {
-    // Finalize and resume stuck workflow runs before handling any workflow command.
-    {
-        let conductor_bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
-        conductor_core::workflow::run_workflow_maintenance(conn, config, conductor_bin_dir);
-    }
+    // Finalize stuck workflow runs before handling any workflow command.
+    conductor_core::workflow::run_workflow_maintenance(conn);
 
     match command {
         WorkflowCommands::Active => {
@@ -1567,7 +1564,7 @@ pub fn handle_workflow(
                 selections: None,
             };
             let step_id = step_id.as_deref();
-            answer_named_gate(conn, config, &run_id, step_id, answer, "approved")?;
+            answer_named_gate(conn, &run_id, step_id, answer, "approved")?;
         }
         WorkflowCommands::GateReject {
             run_id,
@@ -1581,7 +1578,7 @@ pub fn handle_workflow(
                 feedback: feedback.as_deref(),
             };
             let step_id = step_id.as_deref();
-            answer_named_gate(conn, config, &run_id, step_id, answer, "rejected")?;
+            answer_named_gate(conn, &run_id, step_id, answer, "rejected")?;
         }
         WorkflowCommands::GateFeedback {
             run_id,
@@ -1594,7 +1591,7 @@ pub fn handle_workflow(
             };
             let step_id = step_id.as_deref();
             let done = "approved with feedback";
-            answer_named_gate(conn, config, &run_id, step_id, answer, done)?;
+            answer_named_gate(conn, &run_id, step_id, answer, done)?;
         }
         WorkflowCommands::Purge {
             repo,
@@ -1950,14 +1947,13 @@ fn run_and_report(input: conductor_core::workflow::WorkflowExecStandalone) -> Re
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing.
 fn answer_named_gate(
     conn: &Connection,
-    config: &Config,
     run_id: &str,
     step_id: Option<&str>,
     answer: GateAnswer<'_>,
     done: &str,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let gate = answer_gate(conn, config, run_id, step_id, &user, answer)?;
+    let gate = answer_gate(conn, run_id, step_id, &user, answer)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {

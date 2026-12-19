@@ -7,7 +7,7 @@ description: Stop, clear or unpause conductor's milestone queue with supported c
 
 Stop, clear or unpause the milestone queue through conductor's own commands, and report what happened. Each section below stands alone: do only what the user asked for.
 
-**Never write to `~/.conductor/conductor.db`.** No `sqlite3`, no `UPDATE queue_runner`, no `DELETE FROM queue_items`. Every step here has a command; if one seems missing, stop and say so instead of improvising a write.
+**Never write to `~/.conductor/conductor.db`.** No `sqlite3`, no `UPDATE` or `DELETE` on the `runkon_queue_*` and `runkon_pool_*` tables. (The old `queue_items` and `queue_runner` tables are unused leftovers: they don't show the queue.) Every step here has a command; if one seems missing, stop and say so instead of improvising a write.
 
 **Never cancel a run** (`conductor_cancel_run`) to make a stop or a clear complete, unless the user asks for that run by name or explicitly says to cancel in-flight work.
 
@@ -27,6 +27,7 @@ Call `conductor_queue_status` (`all: false`). Note:
    - Runs already started live in their own processes and keep going.
    - A gated item still waits for its gate to be answered.
    - An approved item is merged only when a runner runs again; nothing merges while it is stopped.
+   - A run that needs a free slot, or whose process died, stays `waiting` or `running` until a runner runs again.
    - `conductor_queue_run` starts a runner again, which picks the in-flight items back up.
 4. Call `conductor_queue_status` again and confirm `stop_requested_at` is set, or that `running` is false.
 
@@ -44,13 +45,13 @@ If the user also wants the queue stopped, do **Stop** first, so the runner doesn
 
 ## Unpause after a usage hold
 
-A hold shows as `runner.admission_hold_until` with `admission_message` in the status: the runner refused a ticket run on a usage reading and won't start or resume ticket runs before that time. The hold can outlive its cause, for example after a switch to another Claude account or once the window has room again.
+A hold shows as `runner.admission_hold_until` with `admission_message` in the status: the runner refused a ticket run on a usage reading and won't start a ticket run or ticket check, or a `--from-step` resume, before that time. Runs that were started go on. The hold can outlive its cause, for example after a switch to another Claude account or once the window has room again.
 
 1. Take a fresh reading: `conductor usage --json`. Note `reading.five_hour.used_percentage`, `reading.five_hour.resets_at`, `reading.seven_day.used_percentage` and `age_seconds`. It probes when the last reading is older than 10 minutes.
 2. Ask for the admission decision: `conductor usage check ticket-to-pr --repo <slug> --json` (the queue's workflow and the repo of the next ready item). Read `admitted`.
 3. If it would be refused: leave the hold, report the reading and `resets_at`, and stop. Don't start anything else.
 4. If it would be admitted: call `conductor_queue_run`. On a live runner it clears the hold (and cancels a pending stop); with no runner, the new runner clears the hold when it claims the queue. Clearing the hold forces nothing: the next launch is checked again as usual.
-5. Call `conductor_queue_status` again. Confirm `admission_hold_until` is `null`, and that the next ready item becomes `running` within a poll or two. If it doesn't, say why: a new hold from a fresh refusal, `max_concurrent` slots already taken, items still waiting on blockers, or `last_error`.
+5. Call `conductor_queue_status` again. Confirm `admission_hold_until` is `null`, and that the next ready item becomes `running` within a poll or two. If it doesn't, say why: a new hold from a fresh refusal, all `max_concurrent` agent slots taken, an approved or merging item on the same base, items still waiting on blockers, or `last_error`.
 
 ## What to report
 

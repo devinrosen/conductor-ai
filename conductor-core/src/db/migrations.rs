@@ -188,18 +188,34 @@ const RUNKON_SCHEMAS: [(&str, &str, i64); 2] = [
     ),
 ];
 
+/// The version in a runkon store's version table, `None` without the store's tables.
+fn runkon_version(conn: &Connection, table: &str) -> Result<Option<i64>> {
+    if !table_exists(conn, table)? {
+        return Ok(None);
+    }
+    Ok(
+        conn.query_row(&format!("SELECT MAX(version) FROM {table}"), [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Whether the tables of every runkon store are there, at the version this binary knows. Writes
+/// nothing.
+pub(crate) fn runkon_schemas_are_current(conn: &Connection) -> Result<bool> {
+    for (_, table, known) in RUNKON_SCHEMAS {
+        if runkon_version(conn, table)? != Some(known) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What is wrong when a runkon store's schema is newer than this binary supports; `None` when
 /// none is. A database without the store's tables is fine. Writes nothing.
 fn newer_runkon_schema(conn: &Connection) -> Result<Option<String>> {
     for (name, table, known) in RUNKON_SCHEMAS {
-        if !table_exists(conn, table)? {
-            continue;
-        }
-        let stored: Option<i64> =
-            conn.query_row(&format!("SELECT MAX(version) FROM {table}"), [], |r| {
-                r.get(0)
-            })?;
-        if let Some(stored) = stored.filter(|v| *v > known) {
+        if let Some(stored) = runkon_version(conn, table)?.filter(|v| *v > known) {
             return Ok(Some(newer_schema_message(
                 &format!("Database {name}"),
                 stored,
@@ -220,9 +236,15 @@ pub(crate) fn check_runkon_not_newer(conn: &Connection) -> Result<()> {
 }
 
 /// Run all schema migrations. Uses a simple version counter in a meta table.
+///
+/// Then the tables of runkon's stores, and the copy of the queue into them
+/// ([`crate::queue::runkon::migrate_queue_to_runkon`]). While a queue runner of an earlier
+/// release still runs on a queue that isn't copied, nothing is migrated at all.
 pub fn run(conn: &Connection) -> Result<()> {
     check_runkon_not_newer(conn)?;
-    run_own(conn)
+    crate::queue::runkon::refuse_while_old_runner_lives(conn)?;
+    run_own(conn)?;
+    crate::queue::runkon::prepare(conn)
 }
 
 /// [`run`] without the check of the runkon stores' schemas, which [`run_compat`] only warns about.
@@ -1957,11 +1979,13 @@ pub fn run_compat(conn: &Connection) -> Result<()> {
     }
 
     if let Some(message) = newer_runkon_schema(conn)? {
+        // Its queue can't be opened; everything else can.
         tracing::warn!("{message}; running in compatibility mode");
+        return run_own(conn);
     }
 
     // The normal migration path.
-    run_own(conn)
+    run(conn)
 }
 
 #[cfg(test)]

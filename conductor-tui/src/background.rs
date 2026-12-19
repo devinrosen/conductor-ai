@@ -494,50 +494,6 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
                 Ok(_) => {}
                 Err(e) => tracing::warn!("reap_finalization_stuck_workflow_runs failed: {e}"),
             }
-            {
-                let conductor_bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
-                let stale_mins = config.general.stale_workflow_minutes;
-                let configurable_threshold = if stale_mins > 0 {
-                    Some((stale_mins * 60) as i64)
-                } else {
-                    None
-                };
-                match conductor_core::workflow::claim_stuck_workflows(
-                    &conn,
-                    &config,
-                    configurable_threshold,
-                ) {
-                    Ok(claimed) => conductor_core::workflow::spawn_claimed_runs(
-                        claimed,
-                        Arc::new(config.clone()),
-                        conductor_bin_dir.clone(),
-                        conductor_core::db::connection_db_path(&conn),
-                    ),
-                    Err(e) => tracing::warn!("claim_stuck_workflows failed: {e}"),
-                }
-                let auto_resume_limit = config.general.auto_resume_limit;
-                if auto_resume_limit > 0 {
-                    match conductor_core::workflow::classify_resumable_workflows(
-                        &conn,
-                        auto_resume_limit,
-                    ) {
-                        Ok(n) if n > 0 => {
-                            tracing::info!("Classifier flagged {n} workflow run(s) for auto-resume")
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("classify_resumable_workflows failed: {e}"),
-                    }
-                    match conductor_core::workflow::claim_needs_resume_runs(&conn, &config) {
-                        Ok(claimed) => conductor_core::workflow::spawn_claimed_runs(
-                            claimed,
-                            Arc::new(config.clone()),
-                            conductor_bin_dir.clone(),
-                            conductor_core::db::connection_db_path(&conn),
-                        ),
-                        Err(e) => tracing::warn!("claim_needs_resume_runs failed: {e}"),
-                    }
-                }
-            }
         }
     }
 

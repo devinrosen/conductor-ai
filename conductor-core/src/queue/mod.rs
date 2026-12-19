@@ -1,27 +1,29 @@
 //! The machine-wide milestone queue (#3494, part 1 of #3146).
 //!
-//! `queue_items` records which tickets are queued, in what order, against which base branch
-//! and with which workflow. This module holds the records and the commands over them (add,
-//! list, remove, move) and the readiness rule ([`readiness`]) that the commands and the
-//! runner ([`runner`], #3495) share. The runner is the one thing that starts a workflow from
-//! a queue item and moves the item along as its run does. Once the run's PR is approved the
-//! same runner merges it (#3496): one `verify-and-merge` run at a time, and a person's
-//! sign-off ([`approve_item`]) resumes an item parked on a COMMENT review.
+//! The queue is kept by runkon-queue, in its own tables of conductor's database (#3915). An item
+//! there is a ticket to take through three phases: a check that it is ready, its ticket run, and
+//! the merge of its PR. Which run works on an item, who may start next, the pools with their
+//! places, the pause and the runner's lease are runkon's. This module says what each of them
+//! means for a ticket, and shows the items as conductor's [`QueueItem`]s, whose shape hasn't
+//! changed.
+//!
+//! - [`commands`]: add, remove, clear, move and approve. [`store`] reads and writes the items.
+//! - [`readiness`]: whether a ticket's blockers are done, for the commands and the runner alike.
+//! - [`runkon`]: the payload, the phases and pools, the mapping to a [`QueueItem`] and back, the
+//!   host that answers the runner's questions and the passes around each of its polls.
+//! - [`runner`]: the rules the host applies to a run that ended, and the runner's status.
+//! - [`pool_wait`] and [`gate_answer`]: what a run that gave its place up at a gate (#3801, #3855)
+//!   waits for once a person answered.
 //!
 //! A ticket run that found its ticket already fixed parks the item as already fixed
 //! ([`already_fixed`], #3891); closing it as fixed makes it `closed`, which counts as done.
 //!
-//! A failure parks the item instead of ending it (#3497): [`parking`] parks every queued item
-//! downstream of a parked one, and [`retry`] re-queues a parked item (resuming its run
-//! from a step, or starting over) and lets the dependents go back to `pending`.
+//! A failure parks the item instead of ending it (#3497): [`parking`] shows every queued item
+//! downstream of a parked one as waiting behind it, and [`retry`] re-queues a parked item
+//! (resuming its run from a step, or starting over) and lets the dependents go back to `pending`.
 //!
-//! `parked` is the stored state and the JSON value. People read "failed", "sign-off",
-//! "waiting", "already-fixed", "not-ready" or "held" instead ([`parking::park_kind`], #3848,
-//! #3891, #3920).
-//!
-//! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
-//! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
-//! does the same with the merge lane ([`lane`], #3855).
+//! `parked` is the JSON value. People read "failed", "sign-off", "waiting", "already-fixed",
+//! "not-ready" or "held" instead ([`parking::park_kind`], #3848, #3891, #3920).
 //!
 //! A person who already decided what to do about a failed item records it (#3877): `queue retry
 //! --after` makes it wait for another item to merge and then retries it, and `queue fixing`
@@ -30,9 +32,9 @@
 //! `queue hold <ticket> --after <other>` holds an unfinished item's merge until another item is
 //! done ([`hold`], #3933). Its ticket run goes on; only the start of its merge waits.
 //!
-//! Before the runner starts new tickets it checks that each one is ready ([`check`], #3872): a
-//! ticket that isn't is parked as not ready with its questions, until it changes or a person
-//! starts it anyway ([`approve_item`]).
+//! The runner checks that each new ticket is ready ([`check`], #3872): one that isn't is parked as
+//! not ready with its questions, until it changes or a person starts it anyway
+//! ([`approve_item`]).
 //!
 //! After a merge into a base, the other `approved` items on that base get the new base merged
 //! in and built before their turn ([`base_check`], #3934), and one that conflicts or no longer
@@ -48,8 +50,8 @@
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
 //!
-//! [`runkon`] maps the items and the checks' verdicts onto runkon-queue and copies them there
-//! (#4019). Nothing uses the copy yet: the queue still runs on `queue_items`.
+//! The tables of the queue up to 0.34 are only read once, by the copy into runkon's
+//! ([`old_tables`]).
 //!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
@@ -64,35 +66,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
-use crate::workflow::manager::takeover::failed_by_dead_engine;
 use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 pub mod after;
 pub mod already_fixed;
 pub mod base_check;
 pub mod check;
+mod commands;
 pub mod follow_up;
+pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
-pub(crate) mod lane;
+pub(crate) mod old_tables;
 pub mod parking;
 pub mod pause;
 pub mod person;
+pub(crate) mod pool_wait;
 pub mod readiness;
 pub mod retry;
 pub mod run_wait;
 pub mod runkon;
 pub mod runner;
-pub mod slots;
+pub(crate) mod store;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_setters;
 pub mod wait;
 
-#[cfg(test)]
-mod runner_tests;
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +105,11 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
+pub use commands::{
+    add_items, add_items_at, add_items_checked, approve_item, clear, move_items_to, remove_item,
+    remove_items, ClearReport,
+};
+pub use gate_answer::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
@@ -112,6 +120,8 @@ pub use pause::{
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
+pub(crate) use pool_wait::waits_for_place;
+pub use pool_wait::WaitingForSlot;
 pub use readiness::{
     evaluate, refresh, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
@@ -123,7 +133,12 @@ pub use retry::{
 };
 pub use run_wait::{run_wait_for, RunWaits};
 pub use runner::RunnerStatus;
-pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
+pub(crate) use store::{
+    find_item, forget_deleted_tickets, list_live_items, live_item_for_ticket, live_run_ids,
+};
+pub use store::{get_item, list_items};
+#[cfg(any(test, feature = "test-helpers"))]
+pub use test_setters::*;
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
     QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress, QueueWaitSummary,
@@ -324,8 +339,8 @@ impl FromStr for ParkedFrom {
 
 crate::impl_sql_enum!(ParkedFrom);
 
-/// A row of `queue_items`, joined with the repo slug and the ticket's identifying fields.
-#[derive(Debug, Clone, Serialize)]
+/// A queue item as conductor shows it, with the repo slug and the ticket's identifying fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueueItem {
     pub id: String,
     pub repo_id: String,
@@ -402,117 +417,11 @@ impl QueueItem {
     }
 }
 
-const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket_id, \
-     t.source_id AS ticket_source_id, t.title AS ticket_title, t.url AS ticket_url, \
-     q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
-     q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off, \
-     q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed, q.after_item_id, \
-     q.after_ticket_id, q.after_action, q.fixing_note, q.fixing_since, q.fixing_until, \
-     q.check_state, q.check_run_id, q.check_note, q.check_fingerprint, \
-     q.hold_item_id, q.hold_ticket_id, q.hold_ended, \
-     tc.verdict AS check_verdict, tc.questions AS check_questions, \
-     tc.checked_at AS check_checked_at \
-     FROM queue_items q \
-     JOIN repos r ON r.id = q.repo_id \
-     JOIN tickets t ON t.id = q.ticket_id \
-     LEFT JOIN ticket_checks tc ON tc.ticket_id = q.ticket_id";
-
-fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
-    Ok(QueueItem {
-        id: row.get("id")?,
-        repo_id: row.get("repo_id")?,
-        repo_slug: row.get("repo_slug")?,
-        ticket_id: row.get("ticket_id")?,
-        ticket_source_id: row.get("ticket_source_id")?,
-        ticket_title: row.get("ticket_title")?,
-        ticket_url: row.get("ticket_url")?,
-        base_branch: row.get("base_branch")?,
-        workflow: row.get("workflow")?,
-        position: row.get("position")?,
-        state: row.get("state")?,
-        workflow_run_id: row.get("workflow_run_id")?,
-        worktree_id: row.get("worktree_id")?,
-        pr_number: row.get("pr_number")?,
-        parked_reason: row.get("parked_reason")?,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
-        merge_run_id: row.get("merge_run_id")?,
-        sign_off: row.get("sign_off")?,
-        parked_from: row.get("parked_from")?,
-        parked_on: row.get("parked_on")?,
-        resume_from_step: row.get("resume_from_step")?,
-        already_fixed: parse_already_fixed(row.get("id")?, row.get("already_fixed")?),
-        after: after::parse_after(
-            row.get("id")?,
-            row.get("after_item_id")?,
-            row.get("after_ticket_id")?,
-            row.get("after_action")?,
-        ),
-        being_fixed: after::parse_being_fixed(
-            row.get("fixing_note")?,
-            row.get("fixing_since")?,
-            row.get("fixing_until")?,
-        ),
-        check: check::item_check(row)?,
-        hold: hold::parse_hold(row.get("hold_item_id")?, row.get("hold_ticket_id")?),
-        hold_ended: row.get("hold_ended")?,
-    })
-}
-
 /// Whether the runner still has something to do for `item` at `now`: its state is left to run
 /// ([`QueueState::is_left_to_run`]), or it is being fixed (#3877). `queue.empty` and `queue
 /// wait`'s `nothing_to_run` wait for both, so a fix under way doesn't end them.
 pub fn item_left_to_run(item: &QueueItem, now: chrono::DateTime<Utc>) -> bool {
     item.state.is_left_to_run() || park_kind_at(item, now) == Some(ParkKind::BeingFixed)
-}
-
-/// The `already_fixed` column; JSON that doesn't parse is logged and read as `None`.
-fn parse_already_fixed(id: String, json: Option<String>) -> Option<AlreadyFixed> {
-    let json = json?;
-    serde_json::from_str(&json)
-        .map_err(|e| tracing::warn!("queue item {id}: unreadable already_fixed {json:?}: {e}"))
-        .ok()
-}
-
-/// Every queue item, in queue order.
-pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
-    query_collect(
-        conn,
-        &format!("{ITEM_SELECT} ORDER BY q.position, q.id"),
-        [],
-        row_to_item,
-    )
-}
-
-/// The items that aren't finished, in queue order: the live queue, bounded by what is in flight
-/// and not by the history.
-pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
-    query_collect(
-        conn,
-        &format!(
-            "{ITEM_SELECT} WHERE {} ORDER BY q.position, q.id",
-            crate::waits::live_queue_item_sql("q")
-        ),
-        [],
-        row_to_item,
-    )
-}
-
-/// One queue item by its id.
-pub fn get_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
-    find_item(conn, item_id)?
-        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))
-}
-
-/// [`get_item`], with `None` for an unknown id.
-pub(crate) fn find_item(conn: &Connection, item_id: &str) -> Result<Option<QueueItem>> {
-    Ok(conn
-        .query_row(
-            &format!("{ITEM_SELECT} WHERE q.id = :id"),
-            named_params! { ":id": item_id },
-            row_to_item,
-        )
-        .optional()?)
 }
 
 /// A ticket that `add_items` did not queue, and why.
@@ -532,24 +441,15 @@ pub(crate) struct LiveItem {
     pub worktree_id: Option<String>,
 }
 
-/// The ticket's live (non-cancelled) queue item. The one place that decides which item counts
-/// as the ticket's own.
-pub(crate) fn live_item_for_ticket(conn: &Connection, ticket_id: &str) -> Result<Option<LiveItem>> {
-    Ok(conn
-        .query_row(
-            "SELECT base_branch, state, pr_number, worktree_id FROM queue_items \
-             WHERE ticket_id = :t AND state != 'cancelled'",
-            named_params! { ":t": ticket_id },
-            |r| {
-                Ok(LiveItem {
-                    base_branch: r.get(0)?,
-                    state: r.get(1)?,
-                    pr_number: r.get(2)?,
-                    worktree_id: r.get(3)?,
-                })
-            },
-        )
-        .optional()?)
+impl From<&QueueItem> for LiveItem {
+    fn from(item: &QueueItem) -> Self {
+        LiveItem {
+            base_branch: item.base_branch.clone(),
+            state: item.state,
+            pr_number: item.pr_number,
+            worktree_id: item.worktree_id.clone(),
+        }
+    }
 }
 
 /// The branch of worktree `worktree_id`, if the worktree still exists.
@@ -585,335 +485,6 @@ pub struct AddPlacement {
     pub placement: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
-}
-
-/// Append `tickets` (all in `repo`) to the queue as `pending` items.
-///
-/// A ticket that already has a non-cancelled item is skipped as `already queued`. Everything
-/// else is inserted at the end, in the order given, in one transaction. Deciding that a
-/// ticket's PR already merged needs GitHub, so [`enqueue`] filters those out first. The items
-/// aren't checked before they start; [`add_items_checked`] checks them.
-pub fn add_items(
-    conn: &Connection,
-    repo: &Repo,
-    tickets: &[Ticket],
-    base_branch: &str,
-    workflow: &str,
-) -> Result<AddReport> {
-    add_items_checked(conn, repo, tickets, base_branch, workflow, false)
-}
-
-/// [`add_items`], with `check`: the runner checks each new item's ticket is ready before it
-/// starts it (#3872), unless the ticket already has a worktree or a PR.
-pub fn add_items_checked(
-    conn: &Connection,
-    repo: &Repo,
-    tickets: &[Ticket],
-    base_branch: &str,
-    workflow: &str,
-    check: bool,
-) -> Result<AddReport> {
-    add_items_at(conn, repo, tickets, base_branch, workflow, check, None)
-}
-
-/// [`add_items_checked`], with `at`: the new items go, as one block in the order given, where
-/// `at` says ([`QueuePlace`]) instead of at the end. The move happens in the add's
-/// transaction, so an anchor that is no longer queued fails the add and adds nothing. A
-/// placement is reported in [`AddReport::placed`], `last` included, though the end is where
-/// an add puts its items anyway.
-pub fn add_items_at(
-    conn: &Connection,
-    repo: &Repo,
-    tickets: &[Ticket],
-    base_branch: &str,
-    workflow: &str,
-    check: bool,
-    at: Option<&QueuePlace>,
-) -> Result<AddReport> {
-    let tx = conn.unchecked_transaction()?;
-    let mut report = AddReport::default();
-    let mut next: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position), -1) + 1 FROM queue_items",
-        [],
-        |r| r.get(0),
-    )?;
-    let now = Utc::now().to_rfc3339();
-    let mut new_ids = Vec::new();
-    for ticket in tickets {
-        if live_item_for_ticket(&tx, &ticket.id)?.is_some() {
-            report.skipped.push(Skipped {
-                ticket: format!("{}#{}", repo.slug, ticket.source_id),
-                reason: "already queued".into(),
-            });
-            continue;
-        }
-        let id = crate::new_id();
-        let check_state = check::initial_state(&tx, &ticket.id, check)?;
-        tx.execute(
-            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, workflow, position, \
-             state, check_state, created_at, updated_at) \
-             VALUES (:id, :repo, :ticket, :base, :wf, :pos, 'pending', :check, :now, :now)",
-            named_params! {
-                ":id": id, ":repo": repo.id, ":ticket": ticket.id, ":base": base_branch,
-                ":wf": workflow, ":pos": next, ":check": check_state, ":now": now,
-            },
-        )?;
-        next += 1;
-        new_ids.push(id);
-    }
-    if let (Some(at), false) = (at, new_ids.is_empty()) {
-        reorder_block(&tx, &new_ids, at)?;
-        report.placed = Some(AddPlacement {
-            placement: at.name(),
-            anchor: at.anchor_label().map(str::to_string),
-        });
-    }
-    tx.commit()?;
-    for id in new_ids {
-        let item = get_item(conn, &id)?;
-        if item.check_state() == Some(CheckState::Due) {
-            report.checking.push(item.label());
-        }
-        report.added.push(item);
-    }
-    Ok(report)
-}
-
-/// Delete a queue item. Refused while a run, gate or merge is in flight for it: cancel the
-/// run first. An item whose own run has ended (cancelled, completed, stopped, or failed with
-/// no resume coming; a run whose engine died is resumed by the runner, so it hasn't) is removed whatever its stored state, even with the runner stopped and
-/// before it notices (#3952). The delete re-checks the item in the same transaction, so an
-/// item a live runner starts meanwhile is kept and the call fails. Returns the removed item.
-pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
-    let tx = crate::db::immediate(conn)?;
-    let item = get_item(&tx, item_id)?;
-    let removed = delete_unless_active(&tx, &item)?;
-    tx.commit()?;
-    Ok(removed)
-}
-
-/// Remove the items `specs` name (see [`resolve_item`]). Every spec is resolved and checked,
-/// and the items are deleted, in one transaction, so a typo, an in-flight item or an item a
-/// runner starts meanwhile fails the call and removes nothing. An item whose own run has
-/// ended is removed whatever its stored state (see [`remove_item`]). A spec naming an item
-/// another spec already named is ignored.
-pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
-    let tx = crate::db::immediate(conn)?;
-    let mut items: Vec<QueueItem> = Vec::new();
-    for spec in specs {
-        let item = resolve_item(&tx, spec)?;
-        if !items.iter().any(|i| i.id == item.id) {
-            items.push(item);
-        }
-    }
-    let mut removed = Vec::new();
-    for item in &items {
-        removed.push(delete_unless_active(&tx, item)?);
-    }
-    tx.commit()?;
-    Ok(removed)
-}
-
-/// The error for removing `item` while a run, gate or merge is in flight for it, or while it
-/// is active with no run recorded yet.
-fn in_flight_error(item: &QueueItem) -> ConductorError {
-    ConductorError::InvalidInput(format!(
-        "{} is {}; cancel its run before removing it from the queue",
-        item.label(),
-        item.state
-    ))
-}
-
-/// The error for removing `item` while its run waits to be resumed after its engine died. Such
-/// a run is `failed`, so it can't be cancelled until the runner has resumed it.
-fn dead_engine_error(item: &QueueItem) -> ConductorError {
-    ConductorError::InvalidInput(format!(
-        "{} is {} and its run's engine died; start the queue runner to resume the run, then \
-         cancel it before removing the item from the queue",
-        item.label(),
-        item.state
-    ))
-}
-
-/// Whether `item`'s own run (see [`readiness::own_run_id`]) has ended: cancelled, completed,
-/// stopped, failed with no usage-limit resume or engine takeover coming, or its row deleted.
-/// False when the run is live or waiting at a gate, when a resume is pending, when it failed
-/// only because its engine died (the runner resumes it), and when the item has no run recorded
-/// (the runner may be about to start it).
-fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
-    use crate::workflow::{classify_run, RunClass};
-    let Some(run_id) = readiness::own_run_id(item) else {
-        return Ok(false);
-    };
-    Ok(match classify_run(conn, run_id)? {
-        RunClass::Live { .. }
-        | RunClass::Failed {
-            pending_resume: true,
-            ..
-        } => false,
-        // Its engine died: the run comes back, as the runner and the lane see it.
-        RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => false,
-        RunClass::Completed
-        | RunClass::Cancelled
-        | RunClass::Stopped { .. }
-        | RunClass::Failed {
-            pending_resume: false,
-            ..
-        }
-        | RunClass::Missing => true,
-    })
-}
-
-/// A run, gate or merge is in flight for `item`: it is active and its own run hasn't ended
-/// (see [`own_run_ended`]). `queue remove` refuses such an item and `queue clear` keeps it.
-/// An `approved` item whose merge is held (#3933) isn't: its merge can't start until the hold
-/// ends, and [`lane::claim_merge`] checks that in its own transaction.
-fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
-    if item.state == QueueState::Approved && !item.may_finish() {
-        return Ok(false);
-    }
-    Ok(item.state.is_active() && !own_run_ended(conn, item)?)
-}
-
-/// What [`delete_if_not_in_flight`] did with a row.
-enum Deletion {
-    Deleted,
-    /// Kept because it is in flight: the row as read now.
-    InFlight(Box<QueueItem>),
-    /// There is no such row.
-    Missing,
-}
-
-/// The one guarded delete behind `queue remove` and `queue clear`: read the row again and
-/// delete it unless it is [`in_flight`]. It deletes a finished item too, so a caller that keeps
-/// those leaves them out. Opens no transaction: the caller holds an immediate one, so nothing
-/// changes the row between the check and the delete.
-fn delete_if_not_in_flight(conn: &Connection, item_id: &str) -> Result<Deletion> {
-    let Some(now) = find_item(conn, item_id)? else {
-        return Ok(Deletion::Missing);
-    };
-    if in_flight(conn, &now)? {
-        return Ok(Deletion::InFlight(Box::new(now)));
-    }
-    conn.execute(
-        "DELETE FROM queue_items WHERE id = :id",
-        named_params! { ":id": item_id },
-    )?;
-    Ok(Deletion::Deleted)
-}
-
-/// Delete `item`'s row unless it is now active with its own run still in flight (or not
-/// recorded yet), and return `item`. The state and run checked are the ones in the caller's
-/// transaction; an item whose run has ended is deleted whatever its stored state (#3952). When
-/// nothing is deleted: an item a runner started since `item` was read, or whose run is in
-/// flight, gives the in-flight error, and a row deleted meanwhile gives not-found.
-fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
-    match delete_if_not_in_flight(conn, &item.id)? {
-        Deletion::Deleted => Ok(item.clone()),
-        Deletion::InFlight(now) => Err(match readiness::own_run_id(&now) {
-            Some(run_id) if failed_by_dead_engine(conn, run_id)? => dead_engine_error(&now),
-            _ => in_flight_error(&now),
-        }),
-        Deletion::Missing => Err(ConductorError::InvalidInput(format!(
-            "queue item {} not found",
-            item.id
-        ))),
-    }
-}
-
-/// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
-/// it: the item is active and its own run hasn't ended, as `queue remove` judges it. Finished
-/// (merged, closed or cancelled) items are history: a clear keeps them and doesn't list them.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ClearReport {
-    /// Nothing was deleted: `removed` lists what a clear would remove.
-    pub dry_run: bool,
-    /// In queue order.
-    pub removed: Vec<QueueItem>,
-    /// In queue order.
-    pub in_flight: Vec<QueueItem>,
-}
-
-/// `conductor queue clear` and `conductor_queue_clear`: clear the queue, or only the items of
-/// the repo with slug `repo`. With `dry_run`, only report what that would remove.
-pub fn clear(
-    conn: &Connection,
-    config: &Config,
-    repo: Option<&str>,
-    dry_run: bool,
-) -> Result<ClearReport> {
-    let repo_id = match repo {
-        Some(slug) => Some(find_repo(conn, config, slug)?.id),
-        None => None,
-    };
-    if dry_run {
-        clear_preview(conn, repo_id.as_deref())
-    } else {
-        clear_items(conn, repo_id.as_deref())
-    }
-}
-
-/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. An item whose
-/// run, gate or merge is in flight (see [`in_flight`]) is kept and listed. A pending, ready,
-/// parked or failed item is removed, and so is an active one whose own run has ended, as with
-/// `queue remove`, even with the runner stopped. A finished one is in neither list.
-fn clear_plan(
-    conn: &Connection,
-    items: Vec<QueueItem>,
-) -> Result<(Vec<QueueItem>, Vec<QueueItem>)> {
-    let mut to_remove = Vec::new();
-    let mut kept = Vec::new();
-    for item in items {
-        if in_flight(conn, &item)? {
-            kept.push(item);
-        } else if item.state.is_removable() || item.state.is_active() {
-            to_remove.push(item);
-        }
-    }
-    Ok((to_remove, kept))
-}
-
-/// The items, optionally only `repo_id`'s, in queue order.
-fn items_for_repo(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<QueueItem>> {
-    Ok(list_items(conn)?
-        .into_iter()
-        .filter(|i| repo_id.is_none_or(|r| i.repo_id == r))
-        .collect())
-}
-
-/// What [`clear_items`] would do now, without removing anything.
-fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
-    let (removed, in_flight) = clear_plan(conn, items_for_repo(conn, repo_id)?)?;
-    Ok(ClearReport {
-        dry_run: true,
-        removed,
-        in_flight,
-    })
-}
-
-/// Remove every pending, ready, parked or failed item, and every active item whose own run has
-/// ended (only `repo_id`'s when given), in one transaction. Items whose run, gate or merge is in
-/// flight (see [`in_flight`]) are kept and reported in `in_flight`; finished items are kept.
-/// Each planned item is deleted through [`delete_if_not_in_flight`], as `queue remove` does, and
-/// only rows actually deleted are reported.
-fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
-    let tx = crate::db::immediate(conn)?;
-    let (to_remove, mut kept) = clear_plan(&tx, items_for_repo(&tx, repo_id)?)?;
-    let mut removed = Vec::new();
-    for item in to_remove {
-        match delete_if_not_in_flight(&tx, &item.id)? {
-            Deletion::Deleted => removed.push(item),
-            Deletion::InFlight(now) => kept.push(*now),
-            Deletion::Missing => {}
-        }
-    }
-    tx.commit()?;
-    kept.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
-    Ok(ClearReport {
-        dry_run: false,
-        removed,
-        in_flight: kept,
-    })
 }
 
 /// Which side of an anchor item ([`QueueAnchor`]) a placed add or a move puts its items.
@@ -1071,237 +642,13 @@ pub fn resolve_place(
         .transpose()
 }
 
-/// Take `ids` out of the queue order and put them back, as one block in the order given, at
-/// `place` (see [`QueuePlace`]); then renumber every position `0..n`. The caller guarantees
-/// `ids` has no duplicates and doesn't contain the anchor.
-fn reorder_block(conn: &Connection, ids: &[String], place: &QueuePlace) -> Result<()> {
-    let mut order: Vec<(String, String)> = query_collect(
-        conn,
-        "SELECT id, state FROM queue_items ORDER BY position, id",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    for id in ids {
-        if !order.iter().any(|(i, _)| i == id) {
-            return Err(ConductorError::InvalidInput(format!(
-                "queue item {id} not found"
-            )));
-        }
-    }
-    order.retain(|(i, _)| !ids.contains(i));
-    let at = match place {
-        QueuePlace::Anchor(a) => {
-            let found = order
-                .iter()
-                .position(|(i, _)| i == &a.item_id)
-                .ok_or_else(|| {
-                    ConductorError::InvalidInput(format!("queue item {} not found", a.item_id))
-                })?;
-            match a.placement {
-                Placement::Before => found,
-                Placement::After => found + 1,
-            }
-        }
-        QueuePlace::First => order
-            .iter()
-            .position(|(_, s)| s == QueueState::Pending.as_str() || s == QueueState::Ready.as_str())
-            .unwrap_or(order.len()),
-        QueuePlace::Last => order.len(),
-    };
-    let mut order: Vec<String> = order.into_iter().map(|(i, _)| i).collect();
-    order.splice(at..at, ids.iter().cloned());
-    for (pos, id) in order.iter().enumerate() {
-        conn.execute(
-            "UPDATE queue_items SET position = :p WHERE id = :id",
-            named_params! { ":p": pos as i64, ":id": id },
-        )?;
-    }
-    Ok(())
-}
-
-/// Move `item_ids`, as one block in the order given, to `place` ([`QueuePlace`]), and
-/// renumber every position `0..n`. A repeated id counts once. Refused when the anchor is one
-/// of the moved items or an id isn't queued. Order matters only for items not yet started.
-pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace) -> Result<()> {
-    let mut block: Vec<String> = Vec::with_capacity(item_ids.len());
-    for id in item_ids {
-        if !block.contains(id) {
-            block.push(id.clone());
-        }
-    }
-    if block.is_empty() {
-        return Err(ConductorError::InvalidInput(
-            "name at least one queue item to move".into(),
-        ));
-    }
-    if let QueuePlace::Anchor(a) = place {
-        if block.contains(&a.item_id) {
-            return Err(ConductorError::InvalidInput(
-                "cannot move a queue item relative to itself".into(),
-            ));
-        }
-    }
-    let tx = conn.unchecked_transaction()?;
-    reorder_block(&tx, &block, place)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// The one spelling of the being-fixed columns' reset, for `concat!` and for the constants.
-macro_rules! clear_fixing_sql {
-    () => {
-        "fixing_note = NULL, fixing_since = NULL, fixing_until = NULL"
-    };
-}
-
-/// The assignments that clear everything a park records, the being-fixed mark included (#3877).
-/// Interpolated into the `UPDATE`s that leave `parked`, so a new park column is added in one
-/// place. ([`set_state`] clears the lane and root conditionally, so it spells them out.) The
-/// wait of a `retry --after` isn't part of a park: only its release and a new park clear it.
-const CLEAR_PARK_SQL: &str = concat!(
-    "parked_reason = NULL, parked_from = NULL, parked_on = NULL, ",
-    clear_fixing_sql!()
-);
-
-/// The assignments that end a being-fixed mark; part of [`CLEAR_PARK_SQL`].
-const CLEAR_FIXING_SQL: &str = clear_fixing_sql!();
-
-/// The assignments that end a merge hold (#3933), and any reason a hold ended with. Not part of
-/// [`CLEAR_PARK_SQL`] or [`park_item`]: a park and its retry keep the hold, and only the hold
-/// pass and `queue hold --clear` remove it.
-const CLEAR_HOLD_SQL: &str = "hold_item_id = NULL, hold_ticket_id = NULL, hold_ended = NULL";
-
-/// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
-/// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
-/// through [`park_item`].
-pub fn set_state(
-    conn: &Connection,
-    item_id: &str,
-    state: QueueState,
-    parked_reason: Option<&str>,
-) -> Result<()> {
-    let n = conn.execute(
-        "UPDATE queue_items SET state = :s, parked_reason = :r, updated_at = :now, \
-         parked_from = CASE WHEN :s = 'parked' THEN parked_from ELSE NULL END, \
-         parked_on = CASE WHEN :s = 'parked' THEN parked_on ELSE NULL END \
-         WHERE id = :id",
-        named_params! {
-            ":s": state, ":r": parked_reason, ":now": Utc::now().to_rfc3339(), ":id": item_id,
-        },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "queue item {item_id} not found"
-        )));
-    }
-    Ok(())
-}
-
-/// Park an item in one statement: its reason, the lane that parked it, the root a dependency
-/// park waits on, whether it waits for a sign-off (any other park clears a sign-off left
-/// from an earlier approval) and what its run found when it found the ticket already fixed
-/// (any other park clears it). A park is a new failure, so it also ends a `retry --after` wait
-/// and a being-fixed mark (#3877).
-pub(crate) fn park_item(
-    conn: &Connection,
-    item_id: &str,
-    reason: &str,
-    from: ParkedFrom,
-    parked_on: Option<&str>,
-    sign_off: Option<SignOff>,
-    already_fixed: Option<&AlreadyFixed>,
-) -> Result<()> {
-    let n = conn.execute(
-        concat!(
-            "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
-         parked_on = :on, sign_off = :so, already_fixed = :af, after_item_id = NULL, \
-         after_ticket_id = NULL, after_action = NULL, ",
-            clear_fixing_sql!(),
-            ", \
-         updated_at = :now WHERE id = :id"
-        ),
-        named_params! {
-            ":r": reason, ":f": from, ":on": parked_on, ":so": sign_off,
-            ":af": already_fixed.map(AlreadyFixed::to_json),
-            ":now": Utc::now().to_rfc3339(), ":id": item_id,
-        },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "queue item {item_id} not found"
-        )));
-    }
-    Ok(())
-}
-
-/// Record (or, with `None`, clear) the step a retry resumes the item's run from.
-pub(crate) fn set_resume_from_step(
-    conn: &Connection,
-    item_id: &str,
-    step: Option<&str>,
-) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET resume_from_step = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &step,
-    )
-}
-
-/// Record the worktree an item's run executes in.
-pub(crate) fn set_worktree(conn: &Connection, item_id: &str, worktree_id: &str) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET worktree_id = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &worktree_id,
-    )
-}
-
-/// Record the workflow run an item started.
-pub(crate) fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET workflow_run_id = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &run_id,
-    )
-}
-
-/// Forget the workflow run an item started (a retry starts a new one).
-pub(crate) fn clear_run(conn: &Connection, item_id: &str) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET workflow_run_id = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &None::<&str>,
-    )
-}
-
-/// Record the `verify-and-merge` run an item's merge started (`None` clears it).
-pub(crate) fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET merge_run_id = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &run_id,
-    )
-}
-
-/// Record that an item waits for a person's sign-off (`None` clears it). Tests set up a
-/// parked item with it; the runner parks through [`park_item`].
-#[cfg(test)]
-pub(crate) fn set_sign_off(
-    conn: &Connection,
-    item_id: &str,
-    sign_off: Option<SignOff>,
-) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET sign_off = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &sign_off,
-    )
+/// Clear everything a park records, the being-fixed mark included (#3877), as an item leaves it. A
+/// `retry --after` wait and a merge hold aren't part of a park.
+pub(crate) fn clear_park(item: &mut QueueItem) {
+    item.parked_reason = None;
+    item.parked_from = None;
+    item.parked_on = None;
+    item.being_fixed = None;
 }
 
 /// The item's recorded worktree: `None` when it has none or the row is gone. Any other lookup
@@ -1350,121 +697,17 @@ fn merge_def(
     crate::workflow::load_def_by_name(&worktree_path, &repo.local_path, runner::MERGE_WORKFLOW)
 }
 
-/// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
-/// runner reruns `verify-and-merge` with the sign-off. Refused unless the item is parked
-/// waiting for sign-off, and when the item's `verify-and-merge` has no `sign_off` input (a
-/// copy older than template 1.5.0): the rerun would fail on the unknown input. The one path
-/// `queue approve` and `conductor_queue_approve` share.
-///
-/// Only for a `verify-and-merge` older than the `ask_sign_off` input (#3846); a newer one asks at
-/// its own gate. `docs/queue.md` says when this can be removed.
-///
-/// An item its check held as not ready (#3872) is started anyway instead: its check becomes
-/// `overridden`, it goes back to `pending` and its dependents are released. The returned item is
-/// then `pending`, not `approved`.
-pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
-    let item = resolve_item(conn, spec)?;
-    if park_kind(&item) == Some(ParkKind::NotReady) {
-        if !check::override_hold(conn, &item.id)? {
-            return Err(ConductorError::InvalidInput(format!(
-                "{} changed while it was being approved; check `conductor queue status`",
-                item.label()
-            )));
-        }
-        return get_item(conn, &item.id);
-    }
-    if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
-        let reason = item.parked_reason.as_deref().unwrap_or("no reason given");
-        let why = match park_kind(&item) {
-            Some(ParkKind::Failed) => format!("it failed for another reason ({reason})"),
-            Some(ParkKind::Waiting) => format!("it is held back by another item ({reason})"),
-            Some(ParkKind::BeingFixed) => format!(
-                "it failed ({reason}) and is marked as being fixed; retry it once it is fixed"
-            ),
-            Some(ParkKind::AlreadyFixed) => format!(
-                "its run found it already fixed; run `conductor queue retry {} --close-as-fixed` \
-                 to close it",
-                item.label()
-            ),
-            Some(ParkKind::Held) => format!(
-                "it is held for a person to merge its PR ({}); it leaves the queue when the PR \
-                 merges or closes",
-                hold_reason(&item).unwrap_or("no reason given")
-            ),
-            _ if check::awaits_check(&item) => {
-                "it is waiting for its check that the ticket is ready".to_string()
-            }
-            _ => format!("it is {}, not waiting for a sign-off", item.state),
-        };
-        return Err(ConductorError::InvalidInput(format!(
-            "{} can't be approved: {why}",
-            item.label()
-        )));
-    }
-    let def = merge_def(conn, config, &item)?;
-    if !def.inputs.iter().any(|i| i.name == "sign_off") {
-        return Err(ConductorError::InvalidInput(format!(
-            "{}'s {} workflow has no `sign_off` input, so the queue can't pass the sign-off to \
-             it: update it from the template (v1.5.0 or later), or approve the PR on GitHub and \
-             run it by hand with confirm=true",
-            item.repo_slug,
-            runner::MERGE_WORKFLOW
-        )));
-    }
-    // One statement that rechecks the state, so a runner moving the item meanwhile wins.
-    let n = conn.execute(
-        &format!(
-            "UPDATE queue_items SET state = 'approved', sign_off = 'given', {CLEAR_PARK_SQL}, \
-             updated_at = :now WHERE id = :id AND state = 'parked' AND sign_off = 'needed'"
-        ),
-        named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "{} changed while it was being approved; check `conductor queue status`",
-            item.label()
-        )));
-    }
-    // Its dependents were parked behind the sign-off; they wait on the merge now.
-    parking::reconcile_parked(conn)?;
-    get_item(conn, &item.id)
-}
-
-/// Record the PR number of an item whose run opened one.
-pub(crate) fn set_pr_number(conn: &Connection, item_id: &str, pr_number: i64) -> Result<()> {
-    update_one(
-        conn,
-        "UPDATE queue_items SET pr_number = :v, updated_at = :now WHERE id = :id",
-        item_id,
-        &pr_number,
-    )
-}
-
-fn update_one(
-    conn: &Connection,
-    sql: &str,
-    item_id: &str,
-    value: &dyn rusqlite::ToSql,
-) -> Result<()> {
-    let n = conn.execute(
-        sql,
-        named_params! { ":v": value, ":now": Utc::now().to_rfc3339(), ":id": item_id },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "queue item {item_id} not found"
-        )));
-    }
-    Ok(())
-}
-
 /// Find the queue item a user means. `spec` is an item id, a ticket id (both 26-character
 /// ULIDs), `<repo-slug>#<n>`, or a bare `<n>` / `#<n>`. A bare number that matches items in
 /// more than one repo is an error that lists the `<repo>#<n>` forms. A cancelled item is
 /// only matched when no live item fits.
 pub fn resolve_item(conn: &Connection, spec: &str) -> Result<QueueItem> {
+    pick_item(&list_items(conn)?, spec)
+}
+
+/// [`resolve_item`] among `items`.
+fn pick_item(items: &[QueueItem], spec: &str) -> Result<QueueItem> {
     let spec = spec.trim();
-    let items = list_items(conn)?;
     if spec.len() == 26 {
         if let Some(i) = items.iter().find(|i| i.id == spec) {
             return Ok(i.clone());

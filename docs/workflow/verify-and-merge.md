@@ -12,7 +12,7 @@ conductor workflow run verify-and-merge <repo> <worktree> --input ask_sign_off=t
 conductor workflow run verify-and-merge <repo> <worktree> --input auto_fix=false   # stop after a failed verification without a fix attempt, as before
 ```
 
-The [milestone queue](../queue.md) runs it for each approved item, one at a time. It passes `ask_sign_off=true` when the workflow has that input, and `sign_off=true` after `conductor queue approve`.
+The [milestone queue](../queue.md) runs it for each approved item, one at a time per repo and base. It passes `ask_sign_off=true` when the workflow has that input, and `sign_off=true` after `conductor queue approve`.
 
 It ships as the embedded template `verify-and-merge` (`conductor_instantiate_template`); conductor-ai's own copy is `.conductor/workflows/verify-and-merge.wf`.
 
@@ -72,7 +72,7 @@ A criterion that only a person can check should say so in the issue, for example
 
 **The gate.** When a criterion needs a person, when a withheld review has to be signed off (see [Sign-off](#sign-off)), or with `confirm=true`, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt has everything that applies: the changed pipeline files, and each `needs_person` criterion with what to check, so it can be answered from a phone. With none of these, the run merges without a gate.
 
-- **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge is running.
+- **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge into the same repo and base is running.
 - **Reject** (`conductor workflow gate-reject <run_id> --step-id <step_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item fails with that reason.
 
 Either answer is posted on the PR with its note. An approval that can't be posted fails the run before the merge, and a resume tries again. A rejection that can't be posted only warns, and still stops the run.
@@ -94,7 +94,7 @@ While the gate waits, the [milestone queue](../queue.md#a-merge-that-waits-at-a-
 - **The answer stands after a base merge,** with or without conflicts, for the criteria the gate showed: one that still reports `needs_person` in the second check doesn't ask twice. A criterion that needs a person and was not shown (also one that passed the first time, and every one when nobody was asked) stops the run after the second report is posted: `not merged: N of the criteria that need a person after the base merge had not been shown at human_review`. Run verify-and-merge again (`conductor queue retry` in the queue) to be asked. Criteria are matched by their text, ignoring ASCII case, spacing, backticks, asterisks and trailing full stops. Underscores still count, and a reworded one counts as new. A criterion that fails refuses.
 - **A sign-off stands too,** unless the conflict resolution, or a hand edit in the base merge, changed a review-pipeline file: that is new pipeline content nobody saw. The run then stops, and running verify-and-merge again asks again (see [Sign-off](#sign-off)).
 - **A gate inside `iterate-pr`** (after a base merge at the start of the run) also lets other merges pass. `recheck-pr-ready` then leaves a moved or conflicting base to `sync-base`, also when the run never reaches `human_review`.
-- **One round.** If somebody merges into the base by hand while the checks run, the PR merges without that commit, or refuses when it is in the conflict path. The queue itself merges nothing meanwhile.
+- **One round.** If somebody merges into the base by hand while the checks run, the PR merges without that commit, or refuses when it is in the conflict path. The queue itself merges nothing into that base meanwhile.
 - **Clean merges are recognized with git 2.38 or later.** An older git treats a base merge it finds on the branch as edited.
 - **Known gap:** GitHub runs no PR checks on a branch that conflicts with its base. When `iterate-pr` pushes a fix after its gate and the base conflicts by then, `wait-for-pr-checks` times out after 45 minutes and the run stops.
 

@@ -5109,26 +5109,16 @@ fn workflow_gate_commands_refuse_an_answer_that_names_no_waiting_gate() {
 /// `--json` behave as documented (#3838).
 #[test]
 fn queue_status_color_and_finished_items() {
-    use conductor_core::test_helpers as th;
+    use conductor_core::{queue, test_helpers as th};
     const HIDDEN: &str = "1 finished item hidden (use --all to show it)";
     let home = tempfile::tempdir().unwrap();
     let conn = th::open_test_db_file(&home.path().join("conductor.db"));
     th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-status-alpha");
     th::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "failed", None);
     let (parked, merged) = th::seed_full_queue(&conn, "r1", "run1");
-    for (id, assignments) in [
-        (
-            &parked,
-            "state = 'parked', parked_reason = 'failed at verify: boom', parked_from = 'run'",
-        ),
-        (&merged, "state = 'merged'"),
-    ] {
-        conn.execute(
-            &format!("UPDATE queue_items SET {assignments} WHERE id = ?1"),
-            [id],
-        )
-        .unwrap();
-    }
+    let (reason, from) = ("failed at verify: boom", queue::ParkedFrom::Run);
+    queue::park_item(&conn, &parked, reason, from, None, None, None).unwrap();
+    queue::set_state(&conn, &merged, queue::QueueState::Merged, None).unwrap();
     let status = |args: &[&str], envs: &[(&str, &str)]| -> String {
         let out = conductor_cmd(home.path())
             .args(["queue", "status"])
@@ -5191,7 +5181,7 @@ fn queue_status_color_and_finished_items() {
 /// behind it (#3794).
 #[test]
 fn queue_wait_exit_codes_and_json() {
-    use conductor_core::test_helpers as th;
+    use conductor_core::{queue, test_helpers as th};
     let home = tempfile::tempdir().unwrap();
     let conn = th::open_test_db_file(&home.path().join("conductor.db"));
     th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-wait-alpha");
@@ -5217,13 +5207,6 @@ fn queue_wait_exit_codes_and_json() {
     );
     // alpha: a gated item and a running one, with this process as the live runner.
     let (gated, busy) = th::seed_full_queue(&conn, "r1", "run1");
-    let set = |id: &str, assignments: &str| {
-        conn.execute(
-            &format!("UPDATE queue_items SET {assignments} WHERE id = ?1"),
-            [id],
-        )
-        .unwrap();
-    };
     let wait = |repo: &str, code: i32| -> serde_json::Value {
         let out = conductor_cmd(home.path())
             .args(["queue", "wait", "--json"])
@@ -5250,10 +5233,8 @@ fn queue_wait_exit_codes_and_json() {
     assert_eq!(json["outcome"], "nothing_to_run");
     assert_eq!(json["repos"], serde_json::json!(["beta"]));
 
-    set(
-        &gated,
-        "state = 'parked', parked_reason = 'failed at verify: boom', parked_from = 'run'",
-    );
+    let (reason, from) = ("failed at verify: boom", queue::ParkedFrom::Run);
+    queue::park_item(&conn, &gated, reason, from, None, None, None).unwrap();
     let json = wait("alpha", 5);
     assert_eq!(json["outcome"], "parked");
     let item = &json["items"][0];
@@ -5271,16 +5252,12 @@ fn queue_wait_exit_codes_and_json() {
         ))
         .stdout(predicate::str::contains("conductor queue retry alpha#901"));
 
-    set(
-        &gated,
-        "state = 'merged', parked_reason = NULL, parked_from = NULL",
-    );
+    queue::set_state(&conn, &gated, queue::QueueState::Merged, None).unwrap();
     let json = wait("alpha", 2);
     assert_eq!(json["outcome"], "timeout");
     assert_eq!(json["remaining"], 1);
 
-    conn.execute("UPDATE queue_runner SET pid = NULL", [])
-        .unwrap();
+    queue::stop_seeded_runner(&conn);
     let json = wait("alpha", 6);
     assert_eq!(json["outcome"], "runner_gone");
     assert_eq!(json["items"][0]["id"], busy.as_str());
@@ -5607,21 +5584,16 @@ fn needs_you_lists_every_open_request() {
     let t7 = syncer.get_by_source_id(&repo.id, "7").unwrap();
     let t8 = syncer.get_by_source_id(&repo.id, "8").unwrap();
 
-    // Ticket 8 is queued, failed and being fixed. `queue::park_item` is crate-private, so
-    // park it with SQL.
+    // Ticket 8 is queued, failed and being fixed, last changed at 10:00.
     queue::add_items(&conn, &repo, &[t8], "main", "ticket-to-pr").unwrap();
     let item = queue::resolve_item(&conn, "r#8").unwrap();
-    conn.execute(
-        "UPDATE queue_items SET state = 'parked', parked_from = 'run', \
-         parked_reason = 'verify failed', updated_at = '2026-12-16T09:00:00Z' WHERE id = ?1",
-        [&item.id],
-    )
-    .unwrap();
-    queue::mark_fixing(&conn, "r#8", "lint", Some(2), chrono::Utc::now()).unwrap();
-    conn.execute(
-        "UPDATE queue_items SET updated_at = '2026-12-16T10:00:00Z' WHERE id = ?1",
-        [&item.id],
-    )
+    let (reason, from) = ("verify failed", queue::ParkedFrom::Run);
+    queue::park_item(&conn, &item.id, reason, from, None, None, None).unwrap();
+    queue::mark_fixing(&conn, "r#8", "to be named", Some(2), chrono::Utc::now()).unwrap();
+    let at = "2026-12-16T10:00:00Z".parse().unwrap();
+    queue::edit_item_at(&conn, &item.id, at, |item| {
+        item.being_fixed.as_mut().unwrap().note = "lint".into();
+    })
     .unwrap();
 
     // An agent on ticket 7's worktree asks a question, after the item failed.

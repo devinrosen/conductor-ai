@@ -1,24 +1,28 @@
 //! One queue database with an item in every state the queue shows (#4017), for the golden tests
 //! of its outward shapes in `conductor-core`, `conductor-cli` and `conductor-web`.
 //!
-//! [`seed`] is the only thing that writes the rows. A change of how the queue stores its items
-//! changes it, never the golden files.
+//! [`seed_old`] writes the rows, as conductor 0.34 stored them, and [`seed`] moves them to the queue
+//! that runs, as the upgrade does. A change of how the queue stores its items changes those two,
+//! never the golden files.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use runkon_pool::PoolKey;
 use rusqlite::{Connection, ToSql};
 use serde_json::Value;
 
 use super::golden::IdNames;
+use super::old_queue;
 use super::{
     insert_blocks_edge, insert_test_pushback_gate, insert_test_repo, insert_test_step_output,
     insert_test_wf_run, insert_test_wf_step, insert_test_worktree, make_ticket,
 };
 use crate::config::{Config, HookConfig};
-use crate::queue::check::{upsert_verdict, StoredVerdict, Verdict};
+use crate::queue::check::{StoredVerdict, Verdict};
+use crate::queue::runkon::item::AGENT_POOL;
 use crate::queue::runner::{ParkedBuckets, QueueEmptySummary};
 use crate::queue::{self, QueueItem, MERGE_HOLD_PREFIX};
 use crate::repo::{Repo, RepoManager};
@@ -152,23 +156,9 @@ impl Seeder<'_> {
     fn item(&mut self, repo: &Repo, n: &str, base: &str, columns: &[(&str, &dyn ToSql)]) -> String {
         let ticket = self.ticket(repo, "github", n);
         let label = format!("{}#{n}", repo.slug);
-        let added = queue::add_items(self.conn, repo, &[ticket], base, "ticket-to-pr")
-            .unwrap()
-            .added;
-        let id = added[0].id.clone();
+        let id = old_queue::insert(self.conn, &repo.id, &ticket.id, base, columns);
         self.names.insert(id.clone(), format!("<item {label}>"));
         self.items.insert(label, id.clone());
-        if !columns.is_empty() {
-            let set: Vec<String> = columns.iter().map(|(c, _)| format!("{c} = ?")).collect();
-            let mut values: Vec<&dyn ToSql> = columns.iter().map(|(_, v)| *v).collect();
-            values.push(&id);
-            self.conn
-                .execute(
-                    &format!("UPDATE queue_items SET {} WHERE id = ?", set.join(", ")),
-                    values.as_slice(),
-                )
-                .unwrap();
-        }
         id
     }
 
@@ -244,13 +234,36 @@ impl Seeder<'_> {
 
     /// The ticket ID of the item `item_id`.
     fn ticket_of(&self, item_id: &str) -> String {
-        queue::get_item(self.conn, item_id).unwrap().ticket_id
+        self.conn
+            .query_row(
+                "SELECT ticket_id FROM queue_items WHERE id = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 }
 
 /// Fill the empty database `conn` with the fixture. Like [`insert_test_wf_run`], it leaves
 /// foreign keys off on `conn`.
 pub fn seed(conn: &Connection) -> QueueFixture {
+    let fixture = seed_old(conn);
+    old_queue::copy(conn);
+
+    let answered = queue::get_item(conn, fixture.item(ANSWERED)).unwrap();
+    let run = answered.workflow_run_id.unwrap();
+    queue::suspend_for_place(conn, &run, &PoolKey::new(AGENT_POOL), "implement");
+
+    // PID 1 is always alive, and the lease outlasts a slow test.
+    let ahead = chrono::Duration::hours(AHEAD_HOURS);
+    queue::seed_runner(conn, 1, "test-build", ahead);
+    queue::seed_usage_hold(conn, Utc::now() + ahead, "the 5-hour window is at 93%");
+    queue::seed_runner_error(conn, "could not list merged PRs");
+    fixture
+}
+
+/// [`seed`], as 0.34 left the database. No runner is live.
+pub fn seed_old(conn: &Connection) -> QueueFixture {
     let mut s = Seeder {
         conn,
         names: IdNames::new(),
@@ -259,17 +272,6 @@ pub fn seed(conn: &Connection) -> QueueFixture {
     let failed = seed_alpha(&mut s);
     seed_others(&mut s, &failed);
 
-    let now = Utc::now();
-    let ahead = (now + chrono::Duration::hours(AHEAD_HOURS)).to_rfc3339();
-    // PID 1 is always alive. A heartbeat ahead of the clock never gets too old during a slow test.
-    conn.execute(
-        "INSERT OR REPLACE INTO queue_runner (id, pid, started_at, heartbeat_at, build, \
-         admission_hold_until, admission_message, last_error) \
-         VALUES (1, 1, ?1, ?2, 'test-build', ?2, 'the 5-hour window is at 93%', \
-         'could not list merged PRs')",
-        [&now.to_rfc3339(), &ahead],
-    )
-    .unwrap();
     QueueFixture {
         names: s.names,
         items: s.items,
@@ -494,14 +496,14 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
         &[
             ("state", &"parked"),
             ("parked_from", &"run"),
-            ("parked_reason", &"Which repos does this cover?"),
+            ("parked_reason", &"not ready: Which repos does this cover?"),
             ("check_state", &"held"),
             ("check_run_id", &check_run),
             ("check_note", &"the ticket couldn't be read again"),
             ("check_fingerprint", &fingerprint),
         ],
     );
-    upsert_verdict(
+    old_queue::store_verdict(
         conn,
         &s.ticket_of(&not_ready),
         &StoredVerdict {
@@ -511,8 +513,7 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
             run_id: Some(check_run),
             checked_at: now_text.clone(),
         },
-    )
-    .unwrap();
+    );
 
     s.item(
         &alpha,
@@ -631,10 +632,9 @@ fn already_fixed(run_id: &str) -> String {
     .to_string()
 }
 
-/// Leave the runner row as a runner that exited does: no process holds the claim.
+/// Leave the runner record as a runner that exited does: no process holds the claim.
 pub fn stop_runner(conn: &Connection) {
-    conn.execute("UPDATE queue_runner SET pid = NULL", [])
-        .unwrap();
+    queue::stop_seeded_runner(conn);
 }
 
 /// The fixture's paused variant: a queue pause with a reason and an end, and a runner asked to
@@ -646,11 +646,7 @@ pub fn pause(conn: &Connection) {
         let_merges_finish: false,
     };
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
-    conn.execute(
-        "UPDATE queue_runner SET stop_requested_at = ?1",
-        [Utc::now().to_rfc3339()],
-    )
-    .unwrap();
+    queue::runner::request_stop(conn).unwrap();
 }
 
 /// One `queue.item_parked` notification, as the runner asks its host for it.

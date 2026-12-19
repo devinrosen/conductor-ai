@@ -12,6 +12,7 @@ pub(crate) mod constants;
 pub(crate) mod coordinator;
 mod declared_reviewers;
 pub(crate) mod engine_error;
+pub(crate) mod engine_store;
 pub mod estimation;
 pub(crate) mod executors;
 pub(crate) mod gate_refusal;
@@ -25,7 +26,6 @@ pub(crate) mod item_provider;
 pub(crate) mod manager;
 pub(crate) mod output;
 mod output_excerpt;
-pub(crate) mod panic_db_sink;
 pub(crate) mod placeholder_scan;
 // `pub(crate)` so binary crates (CLI, TUI, web) cannot construct
 // `SqliteWorkflowPersistence` directly. They must use the higher-level
@@ -40,7 +40,6 @@ pub(crate) mod prompt_builder;
 pub(crate) mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
-mod slot_hold;
 mod smoke;
 mod step_attempts;
 pub(crate) mod step_log;
@@ -67,8 +66,8 @@ pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
     drive_pending_run, execute_workflow_standalone, fill_ticket_id_input, final_run_refusal,
     missing_required_workflow_inputs, refuse_mismatched_ticket_input, resolve_ticket_input,
-    resume_run_in_pools, resume_workflow, resume_workflow_standalone, spawn_claimed_runs,
-    spawn_heartbeat_resume, spawn_workflow_resume, validate_resume_preconditions,
+    resume_run_in_pools, resume_workflow, resume_workflow_standalone,
+    validate_resume_preconditions,
 };
 pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
@@ -121,21 +120,19 @@ pub use manager::queries::{
     resolve_run_context, ticket_search_text, RunListFlags, WorkflowRunListFilter,
 };
 pub use manager::recovery::{
-    claim_and_resume_expired_leases, claim_expired_lease_runs, claim_needs_resume_runs,
-    claim_stuck_workflows, classify_resumable_workflows, delete_orphaned_pending_steps, delete_run,
-    detect_stale_workflow_runs, detect_stuck_workflow_run_ids, find_resumable_child_run,
-    get_completed_step_keys, mark_interrupted_steps_failed, purge, purge_count,
-    reap_finalization_stuck_workflow_runs, reap_orphaned_script_steps, reap_orphaned_workflow_runs,
-    reap_stale_workflow_runs, recover_stuck_steps_from_db, run_workflow_maintenance,
-    supersede_steps_from_position, superseded_from_step_msg, ReapedStaleRun, StaleWorkflowRun,
-    INTERRUPTED_STEP_MSG, SUPERSEDED_ON_RESTART_MSG,
+    delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs,
+    find_resumable_child_run, get_completed_step_keys, mark_interrupted_steps_failed, purge,
+    purge_count, reap_finalization_stuck_workflow_runs, reap_orphaned_script_steps,
+    reap_orphaned_workflow_runs, reap_stale_workflow_runs, recover_stuck_steps_from_db,
+    run_workflow_maintenance, supersede_steps_from_position, superseded_from_step_msg,
+    ReapedStaleRun, StaleWorkflowRun, INTERRUPTED_STEP_MSG, SUPERSEDED_ON_RESTART_MSG,
 };
-// `count_live_subprocess_steps` is `pub(crate)` (internal-only), so it isn't
-// part of the public re-export above. Re-export it at crate-internal visibility
-// so internal callers (coordinator, etc.) can address it via the standard
+// These two are `pub(crate)` (internal-only), so they aren't
+// part of the public re-export above. Re-export them at crate-internal visibility
+// so internal callers (coordinator, etc.) can address them via the standard
 // `crate::workflow::` path instead of reaching into `manager::recovery::`.
-pub(crate) use manager::recovery::count_live_subprocess_steps;
 pub use manager::recovery::terminate_subprocesses;
+pub(crate) use manager::recovery::{clear_recycled_pids, count_live_subprocess_steps};
 pub use manager::steps::{
     active_step_exists, add_step_metrics_from_agent_run, approve_gate, get_gate_approval_state,
     insert_step, insert_step_running, mark_step_pending, mark_step_running, mark_step_terminal,
@@ -178,7 +175,6 @@ pub use step_log::{
     StepLogTarget,
 };
 pub use types::FailedOrStopped;
-pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,

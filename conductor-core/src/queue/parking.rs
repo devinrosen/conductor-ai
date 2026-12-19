@@ -6,6 +6,9 @@
 //! the database each time ([`reconcile_parked`]) instead of pushed when an item parks: a retry,
 //! an approval, a removal, a second parked root and a runner restart then all come out right
 //! without a case of their own.
+//!
+//! Such an item isn't parked in runkon-queue, where every park asks for a person: it keeps its
+//! place and notes which item it waits behind. Its open blocker is what keeps it from starting.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -13,7 +16,10 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use super::check::CheckState;
-use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
+use super::runkon::item::WaitsBehind;
+use super::runkon::mapping::RunkonItem;
+use super::store::{Row, Stores};
+use super::{ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
 
@@ -151,68 +157,6 @@ pub(crate) fn waiting_reason(root: &QueueItem) -> String {
     format!("waiting on {}", root.label())
 }
 
-/// Park every `pending` or `ready` item downstream of a root and release every dependency
-/// park no root reaches. Reads only the database and is idempotent; one transaction. An item
-/// that waits for another to merge after `queue retry --after` (#3877) is left alone: it keeps
-/// its wait, and the runner retries or parks it ([`super::after::release_waits`]).
-///
-/// Downstream follows `blocks` edges across repos and through tickets that aren't queued (a
-/// ticket in between still can't merge before its blocker). An item reached by several roots
-/// waits on the first in queue order. An item that is running, gated, approved, merging or
-/// merged is never parked: its blockers already merged.
-pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
-    let tx = conn.unchecked_transaction()?;
-    let items = list_items(&tx)?;
-    let mut report = ReconcileReport::default();
-    let reached = reached_from_roots(&tx, &items)?;
-
-    for item in &items {
-        let root = reached.get(&item.ticket_id).copied();
-        match (item.state, root) {
-            (state, Some(root))
-                if (matches!(state, QueueState::Pending | QueueState::Ready)
-                    && item.after.is_none())
-                    || (state == QueueState::Parked
-                        && item.parked_from == Some(ParkedFrom::Dependency)
-                        && item.parked_on.as_deref() != Some(root.id.as_str())) =>
-            {
-                park_item(
-                    &tx,
-                    &item.id,
-                    &waiting_reason(root),
-                    ParkedFrom::Dependency,
-                    Some(&root.id),
-                    None,
-                    None,
-                )?;
-                report.parked.push((item.id.clone(), root.id.clone()));
-            }
-            // The same park with an older version's wording: not a new one, so not reported.
-            (QueueState::Parked, Some(root))
-                if item.parked_from == Some(ParkedFrom::Dependency)
-                    && item.parked_reason.as_deref() != Some(waiting_reason(root).as_str()) =>
-            {
-                park_item(
-                    &tx,
-                    &item.id,
-                    &waiting_reason(root),
-                    ParkedFrom::Dependency,
-                    Some(&root.id),
-                    None,
-                    None,
-                )?;
-            }
-            (QueueState::Parked, None) if item.parked_from == Some(ParkedFrom::Dependency) => {
-                set_state(&tx, &item.id, QueueState::Pending, None)?;
-                report.unparked.push(item.id.clone());
-            }
-            _ => {}
-        }
-    }
-    tx.commit()?;
-    Ok(report)
-}
-
 /// The tickets downstream of the [roots](is_root) among `items`, which are in queue order, each
 /// with the first root that reaches it. A root's own ticket isn't in it.
 pub(super) fn reached_from_roots<'a>(
@@ -238,6 +182,88 @@ pub(super) fn reached_from_roots<'a>(
         }
     }
     Ok(reached)
+}
+
+/// What [`reconcile_waits`] changes on one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WaitChange {
+    /// It doesn't wait behind a parked item any more.
+    Clear,
+    /// It waits as given. `new` when it didn't before, or waited behind another item.
+    Set { waits: WaitsBehind, new: bool },
+}
+
+/// What has to change on `item`, shown as `view`, for it to wait behind `root`, the parked item
+/// that reaches it, or behind nothing. `None` when it already says so.
+pub(super) fn wait_change(
+    item: &RunkonItem,
+    view: &QueueItem,
+    root: Option<&QueueItem>,
+) -> Option<WaitChange> {
+    let behind = item.payload.waits_behind.as_ref();
+    let Some(root) = root.filter(|_| !item.is_parked() && !item.is_done()) else {
+        return behind.map(|_| WaitChange::Clear);
+    };
+    let waits = WaitsBehind {
+        item_id: Some(root.id.clone()),
+        reason: Some(waiting_reason(root)),
+    };
+    let new = match behind {
+        // One that waits after `retry --after` keeps that wait.
+        None => {
+            matches!(view.state, QueueState::Pending | QueueState::Ready) && item.after.is_none()
+        }
+        Some(behind) => behind.item_id != waits.item_id,
+    };
+    if !new && behind.is_none_or(|b| *b == waits) {
+        return None;
+    }
+    Some(WaitChange::Set { waits, new })
+}
+
+/// Apply `change` to `item`, unless it parked or finished since the change was worked out.
+pub(super) fn apply_wait_change(item: &mut RunkonItem, change: &WaitChange) {
+    match change {
+        WaitChange::Clear => item.payload.waits_behind = None,
+        WaitChange::Set { waits, .. } if !item.is_parked() && !item.is_done() => {
+            item.payload.waits_behind = Some(waits.clone());
+        }
+        WaitChange::Set { .. } => {}
+    }
+}
+
+/// Note on every item downstream of a root which one it waits behind, and clear that on every
+/// item no root reaches any more. Only a `pending` or `ready` item starts to wait: one already
+/// running goes on. The runner does this on every poll, and each command that changes a root
+/// does it at once.
+pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
+    let stores = Stores::on(conn)?;
+    let (items, views): (Vec<RunkonItem>, Vec<QueueItem>) = stores
+        .open_rows(conn)?
+        .into_iter()
+        .map(|Row { item, view }| (item, view))
+        .unzip();
+    let reached = reached_from_roots(conn, &views)?;
+    let mut report = ReconcileReport::default();
+    let now = Utc::now();
+    for (item, view) in items.iter().zip(&views) {
+        let root = reached.get(&view.ticket_id).copied();
+        let Some(change) = wait_change(item, view, root) else {
+            continue;
+        };
+        stores.update(&view.id, now, |item| {
+            apply_wait_change(item, &change);
+            Ok(())
+        })?;
+        match (change, root) {
+            (WaitChange::Clear, _) if !item.is_parked() => report.unparked.push(view.id.clone()),
+            (WaitChange::Set { new: true, .. }, Some(root)) => {
+                report.parked.push((view.id.clone(), root.id.clone()));
+            }
+            _ => {}
+        }
+    }
+    Ok(report)
 }
 
 /// Every `blocks` edge as `blocker ticket id -> the tickets it blocks`.

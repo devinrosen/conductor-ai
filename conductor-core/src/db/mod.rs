@@ -82,6 +82,11 @@ pub fn open_current_database_read_only(path: &Path, busy_timeout: Duration) -> R
             migrations::LATEST_SCHEMA_VERSION
         )));
     }
+    if !crate::queue::runkon::already_ran(&conn)? {
+        return Err(ConductorError::Schema(
+            "The queue hasn't been moved to this version's tables yet".to_string(),
+        ));
+    }
     Ok(conn)
 }
 
@@ -465,6 +470,18 @@ mod read_only_tests {
         assert!(conn.execute("DELETE FROM _conductor_meta", []).is_err());
     }
 
+    /// `conductor statusline` shows nothing rather than an empty queue.
+    #[test]
+    fn a_queue_that_was_not_moved_is_an_error_for_the_current_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = crate::test_helpers::open_test_db_file(&path);
+        crate::test_helpers::old_queue::not_copied_yet(&conn);
+        let err = open_current_database_read_only(&path, Duration::ZERO).unwrap_err();
+        assert!(matches!(err, ConductorError::Schema(_)), "{err}");
+        assert!(!crate::queue::runkon::already_ran(&conn).unwrap());
+    }
+
     #[test]
     fn a_missing_file_is_an_error_for_the_current_schema_and_not_created() {
         let dir = tempfile::tempdir().unwrap();
@@ -567,6 +584,94 @@ mod runkon_schema_tests {
             let path = database(&dir);
             make_newer(&path, table);
             open_database_compat(&path).unwrap_or_else(|e| panic!("{table}: {e}"));
+        }
+    }
+}
+
+/// The first start on a database that 0.34 last used (#4021).
+#[cfg(test)]
+mod queue_switch_tests {
+    use super::*;
+    use crate::queue::runkon::already_ran;
+    use crate::test_helpers::{insert_test_repo, make_ticket, old_queue, open_test_db_file};
+    use crate::tickets::TicketSyncer;
+
+    /// The schema version of 0.34.
+    const OLD_VERSION: i64 = 103;
+
+    type Open = fn(&Path) -> Result<Connection>;
+    const OPENS: [(&str, Open); 2] = [("strict", open_database), ("compat", open_database_compat)];
+
+    /// A database of 0.34 with one queued item, whose runner is process `pid`.
+    fn old_database(dir: &tempfile::TempDir, pid: u32) -> std::path::PathBuf {
+        let path = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&path);
+        insert_test_repo(&conn, "r1", "alpha", "/nonexistent/alpha");
+        let syncer = TicketSyncer::new(&conn);
+        syncer
+            .upsert_tickets("r1", &[make_ticket("1", "One")])
+            .unwrap();
+        let ticket = syncer.get_by_source_id("r1", "1").unwrap();
+        old_queue::insert(&conn, "r1", &ticket.id, "main", &[]);
+        old_queue::set_runner(&conn, pid);
+        old_queue::not_copied_yet(&conn);
+        conn.execute(
+            "UPDATE _conductor_meta SET value = ?1 WHERE key = 'schema_version'",
+            [OLD_VERSION.to_string()],
+        )
+        .unwrap();
+        path
+    }
+
+    /// What is in the file, read without migrating it: its schema version and whether the queue
+    /// was copied.
+    fn state_of(path: &Path) -> (i64, bool) {
+        let conn = Connection::open(path).unwrap();
+        (
+            migrations::read_schema_version(&conn).unwrap(),
+            already_ran(&conn).unwrap(),
+        )
+    }
+
+    /// Nothing is migrated, or the old `conductor queue stop` couldn't open the database.
+    #[test]
+    fn nothing_is_migrated_while_an_old_runner_is_alive() {
+        for (how, open) in OPENS {
+            let dir = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let path = old_database(&dir, pid);
+            let err = open(&path).expect_err(how).to_string();
+            assert!(err.contains(&format!("PID {pid}")), "{how}: {err}");
+            assert!(err.contains("conductor queue stop"), "{how}: {err}");
+            assert_eq!(state_of(&path), (OLD_VERSION, false), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_dead_old_runner_does_not_stop_the_move() {
+        for (how, open) in OPENS {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = old_database(&dir, pid);
+            let conn = open(&path).unwrap_or_else(|e| panic!("{how}: {e}"));
+            assert_eq!(crate::queue::list_items(&conn).unwrap().len(), 1, "{how}");
+            let latest = i64::from(migrations::LATEST_SCHEMA_VERSION);
+            assert_eq!(state_of(&path), (latest, true), "{how}");
+        }
+    }
+
+    /// The old runner's row stays after the move and must not matter any more.
+    #[test]
+    fn a_moved_queue_opens_whatever_the_old_runner_row_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&path);
+        old_queue::set_runner(&conn, std::process::id());
+        for (how, open) in OPENS {
+            open(&path).unwrap_or_else(|e| panic!("{how}: {e}"));
         }
     }
 }

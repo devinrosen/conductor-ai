@@ -1,8 +1,7 @@
 //! The real [`QueueLauncher`] of the queue on runkon-queue (#4020): usage admission, and runs
-//! created in this process and driven by the installed binary in their own.
-//!
-//! Nothing uses it yet: the live queue runs on [`CliQueueHost`](crate::queue_host::CliQueueHost)
-//! until #4021.
+//! created in this process and driven by the installed binary in their own. They go through the
+//! same `workflow launch-detached` path `conductor_run_workflow` uses, so they keep going when
+//! the runner stops.
 
 use rusqlite::Connection;
 
@@ -132,6 +131,7 @@ mod tests {
             pool_priority: 4,
             agent_pool: None,
             start_place: None,
+            gate_place: None,
         }
     }
 

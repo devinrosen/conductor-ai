@@ -3,7 +3,8 @@
 use super::*;
 use crate::agent::AgentManager;
 use crate::workflow::manager::lease::test_support::{
-    get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+    assert_reaps_only_what_is_its_own, get_run_status, just_woke, long_awake, set_lease,
+    SLEPT_LEASE,
 };
 use rusqlite::{named_params, Connection};
 use std::collections::HashMap;
@@ -1731,6 +1732,16 @@ fn test_find_resumable_child_run_returns_stopped() {
     );
 }
 
+/// The queue runner marks a dead run and its unfinished children `needs_resume`.
+#[test]
+fn test_find_resumable_child_run_returns_needs_resume() {
+    let conn = setup_db();
+    insert_workflow_run(&conn, "parent1", "parent-wf", "needs_resume", None);
+    insert_workflow_run(&conn, "child1", "child-wf", "needs_resume", Some("parent1"));
+    let result = crate::workflow::find_resumable_child_run(&conn, "parent1", "child-wf").unwrap();
+    assert_eq!(result.map(|r| r.id).as_deref(), Some("child1"));
+}
+
 #[test]
 fn test_find_resumable_child_run_ignores_completed() {
     let conn = setup_db();
@@ -3057,7 +3068,7 @@ fn test_get_active_steps_for_runs_empty_ids() {
 }
 
 // ---------------------------------------------------------------------------
-// detect_stuck_workflow_run_ids — detection logic tests
+// reap_finalization_stuck_workflow_runs — which runs it flags
 // ---------------------------------------------------------------------------
 /// Insert a workflow run in 'running' status with no parent_workflow_run_id.
 fn insert_running_root_run(conn: &Connection, run_id: &str) {
@@ -3086,34 +3097,9 @@ fn insert_non_terminal_step(conn: &Connection, step_id: &str, run_id: &str, stat
 }
 
 #[test]
-#[allow(deprecated)]
-fn test_reap_stuck_workflow_runs_detects_stale_run() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "stuck-run");
-    // Step completed with an old ended_at — well past any reasonable threshold.
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "stuck-run",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-    // threshold_secs = 60: elapsed >> 60 → detected
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 60).unwrap();
-    assert_eq!(ids.len(), 1, "stale run should be detected");
-}
-
-#[test]
-fn test_reap_stuck_workflow_runs_skips_fresh_run() {
+fn test_reap_finalization_skips_fresh_run() {
     let conn = setup_db();
     insert_running_root_run(&conn, "fresh-run");
-    // Update heartbeat to now so the run appears fresh.
-    conn.execute(
-        "UPDATE workflow_runs SET last_heartbeat = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
-         WHERE id = 'fresh-run'",
-        [],
-    )
-    .unwrap();
     // Step completed just now — store ended_at as the current UTC time.
     conn.execute(
         "INSERT INTO workflow_run_steps \
@@ -3123,67 +3109,42 @@ fn test_reap_stuck_workflow_runs_skips_fresh_run() {
         [],
     )
     .unwrap();
-    // Very large threshold — a run with recent heartbeat should not be detected.
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 999_999).unwrap();
-    assert_eq!(ids.len(), 0, "fresh run must not be detected");
+    // Very large threshold — a step that just ended leaves the run alone.
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 999_999).unwrap();
+    assert_eq!(reaped, 0, "fresh run must not be flagged");
 }
 
 #[test]
-fn test_detect_stuck_workflow_run_ids_detects_stale_heartbeat() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "stale-heartbeat-run");
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "stale-heartbeat-run",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-    // Set heartbeat to 200 seconds ago — stale with threshold=60.
-    let stale_time = chrono::Utc::now() - chrono::Duration::seconds(200);
-    let stale_str = stale_time.to_rfc3339();
-    conn.execute(
-        "UPDATE workflow_runs SET last_heartbeat = :ts WHERE id = 'stale-heartbeat-run'",
-        named_params! { ":ts": stale_str },
-    )
-    .unwrap();
-    // threshold_secs = 60: heartbeat 200s ago >> 60 → detected
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 60).unwrap();
-    assert_eq!(ids.len(), 1, "stale heartbeat run should be detected");
-    assert_eq!(ids[0], "stale-heartbeat-run");
-}
-
-#[test]
-fn test_reap_stuck_workflow_runs_skips_pending_step() {
+fn test_reap_finalization_skips_pending_step() {
     let conn = setup_db();
     insert_running_root_run(&conn, "pending-run");
     insert_non_terminal_step(&conn, "s1", "pending-run", "pending");
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(ids.len(), 0, "run with pending step must not be detected");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 0, "run with pending step must not be flagged");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_skips_running_step() {
+fn test_reap_finalization_skips_running_step() {
     let conn = setup_db();
     insert_running_root_run(&conn, "running-step-run");
     insert_non_terminal_step(&conn, "s1", "running-step-run", "running");
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(ids.len(), 0, "run with running step must not be detected");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 0, "run with running step must not be flagged");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_skips_waiting_step() {
+fn test_reap_finalization_skips_waiting_step() {
     let conn = setup_db();
     insert_running_root_run(&conn, "waiting-step-run");
     insert_non_terminal_step(&conn, "s1", "waiting-step-run", "waiting");
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(ids.len(), 0, "run with waiting step must not be detected");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 0, "run with waiting step must not be flagged");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_skips_sub_workflow() {
+fn test_reap_finalization_skips_sub_workflow() {
     let conn = setup_db();
-    // Insert a root run with a running step so it is NOT detected as stuck.
+    // Insert a root run with a running step so it is NOT flagged.
     insert_running_root_run(&conn, "root-run");
     conn.execute(
         "INSERT INTO workflow_run_steps \
@@ -3206,14 +3167,14 @@ fn test_reap_stuck_workflow_runs_skips_sub_workflow() {
     )
     .unwrap();
     insert_terminal_step_with_id(&conn, "s1", "sub-run", "completed", "2020-01-01T00:00:00Z");
-    // Sub-workflows (parent_workflow_run_id IS NOT NULL) are excluded from
-    // stuck detection — only root runs are checked.
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(ids.len(), 0, "sub-workflow must not be detected as stuck");
+    // Sub-workflows (parent_workflow_run_id IS NOT NULL) are never
+    // flagged: only root runs are checked.
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 0, "sub-workflow must not be flagged");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_skips_non_running_status() {
+fn test_reap_finalization_skips_non_running_status() {
     let conn = setup_db();
     insert_workflow_run(&conn, "completed-run", "test-wf", "completed", None);
     insert_workflow_run(&conn, "failed-run", "test-wf", "failed", None);
@@ -3239,28 +3200,22 @@ fn test_reap_stuck_workflow_runs_skips_non_running_status() {
         "completed",
         "2020-01-01T00:00:00Z",
     );
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(ids.len(), 0, "non-running status runs must not be detected");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 0, "non-running status runs must not be flagged");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_detects_zero_step_runs() {
+fn test_reap_finalization_flags_a_run_with_no_steps() {
     let conn = setup_db();
     insert_running_root_run(&conn, "no-steps-run");
     // No steps inserted — the executor may have died before creating any steps.
-    // detect_stuck_workflow_run_ids now matches reap_heartbeat_stuck_runs behavior:
-    // zero-step runs ARE detected as stuck.
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 0).unwrap();
-    assert_eq!(
-        ids.len(),
-        1,
-        "run with no steps should be detected as stuck"
-    );
-    assert_eq!(ids[0], "no-steps-run");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 0).unwrap();
+    assert_eq!(reaped, 1, "run with no steps should be flagged");
+    assert_eq!(get_run_status(&conn, "no-steps-run"), "needs_resume");
 }
 
 #[test]
-fn test_reap_stuck_workflow_runs_multiple_stuck_runs() {
+fn test_reap_finalization_flags_every_stuck_run() {
     let conn = setup_db();
     insert_running_root_run(&conn, "stuck-1");
     insert_running_root_run(&conn, "stuck-2");
@@ -3268,8 +3223,8 @@ fn test_reap_stuck_workflow_runs_multiple_stuck_runs() {
     insert_terminal_step_with_id(&conn, "s1", "stuck-1", "completed", "2020-01-01T00:00:00Z");
     insert_terminal_step_with_id(&conn, "s2", "stuck-2", "failed", "2020-01-01T00:00:00Z");
     insert_terminal_step_with_id(&conn, "s3", "stuck-3", "completed", "2020-01-01T00:00:00Z");
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 60).unwrap();
-    assert_eq!(ids.len(), 3, "all 3 stuck runs should be detected");
+    let reaped = crate::workflow::reap_finalization_stuck_workflow_runs(&conn, 60).unwrap();
+    assert_eq!(reaped, 3, "all 3 stuck runs should be flagged");
 }
 
 // ---------------------------------------------------------------------------
@@ -3629,64 +3584,6 @@ fn test_reap_stale_reaps_step_with_no_pid() {
 }
 
 // ---------------------------------------------------------------------------
-// detect_stuck_workflow_run_ids — stuck run detection tests
-// (Tests the refactored API that replaced detect_stale_workflow_runs)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_detect_stuck_finds_run_with_only_terminal_steps() {
-    let conn = setup_db();
-    // Insert a running root run whose only step is completed (old ended_at).
-    let agent_mgr = AgentManager::new(&conn);
-    let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id) \
-         VALUES ('stuck-run', 'deploy', NULL, :parent_run_id, 'running', 0, 'manual', \
-                 '2025-01-01T00:00:00Z', NULL)",
-        named_params! { ":parent_run_id": parent.id },
-    )
-    .unwrap();
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "stuck-run",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 60).unwrap();
-    assert_eq!(ids.len(), 1);
-    assert_eq!(ids[0], "stuck-run");
-}
-
-#[test]
-fn test_detect_stuck_skips_run_with_active_steps() {
-    let conn = setup_db();
-    let agent_mgr = AgentManager::new(&conn);
-    let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id) \
-         VALUES ('active-run', 'deploy', NULL, :parent_run_id, 'running', 0, 'manual', \
-                 '2025-01-01T00:00:00Z', NULL)",
-        named_params! { ":parent_run_id": parent.id },
-    )
-    .unwrap();
-    // Step is still running — run is not stuck.
-    conn.execute(
-        "INSERT INTO workflow_run_steps \
-         (id, workflow_run_id, step_name, role, position, status, iteration, started_at) \
-         VALUES ('s1', 'active-run', 'code-review', 'actor', 0, 'running', 0, '2020-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let ids = crate::workflow::detect_stuck_workflow_run_ids(&conn, 60).unwrap();
-    assert!(ids.is_empty(), "run with active steps should not be stuck");
-}
-
-// ---------------------------------------------------------------------------
 // recover_stuck_steps — step recovery tests
 // ---------------------------------------------------------------------------
 
@@ -3893,29 +3790,8 @@ fn test_supersede_steps_from_position_leaves_running_agent_steps() {
 }
 
 // ---------------------------------------------------------------------------
-// claim_expired_lease_runs tests
+// terminate_subprocesses
 // ---------------------------------------------------------------------------
-
-/// Helper: insert a minimal running root workflow_run with explicit started_at
-/// and optional lease_until. Returns the run's id.
-fn insert_orphaned_root_run(
-    conn: &Connection,
-    started_at: &str,
-    lease_until: Option<&str>,
-) -> String {
-    let agent_mgr = AgentManager::new(conn);
-    let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
-    let id = crate::new_id();
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id, lease_until) \
-         VALUES (:id, 'test-wf', NULL, :parent_run_id, 'running', 0, 'manual', :started_at, NULL, :lease_until)",
-        named_params! { ":id": id, ":parent_run_id": parent.id, ":started_at": started_at, ":lease_until": lease_until },
-    )
-    .unwrap();
-    id
-}
 
 fn get_step_status(conn: &Connection, step_id: &str) -> String {
     conn.query_row(
@@ -3926,214 +3802,24 @@ fn get_step_status(conn: &Connection, step_id: &str) -> String {
     .unwrap()
 }
 
-/// Expired lease_until (in the past) must be reaped by the watchdog.
-#[test]
-fn test_claim_expired_lease_runs_expired_lease() {
-    let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    // Use SQLite datetime format — production acquire_lease also uses datetime('now', '+N seconds').
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-    let run_id = insert_orphaned_root_run(&conn, &expired_sqlite, Some(&expired_sqlite));
-    let config = crate::config::Config::default();
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-
-    assert_eq!(claimed.len(), 1, "expected 1 run reaped");
-    assert_eq!(
-        get_run_status(&conn, &run_id),
-        "failed",
-        "run status must be failed after CAS flip"
-    );
-}
-
-/// A lease_until in the future must NOT be reaped.
-#[test]
-fn test_claim_expired_lease_runs_fresh_lease() {
-    let conn = setup_db();
-    let now = chrono::Utc::now();
-    let fresh_lease = now + chrono::Duration::seconds(300);
-    // Use SQLite datetime format — production acquire_lease also uses datetime('now', '+N seconds').
-    let now_sqlite = now.format("%Y-%m-%d %H:%M:%S").to_string();
-    let fresh_sqlite = fresh_lease.format("%Y-%m-%d %H:%M:%S").to_string();
-    let run_id = insert_orphaned_root_run(&conn, &now_sqlite, Some(&fresh_sqlite));
-    let config = crate::config::Config::default();
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-
-    assert_eq!(claimed.len(), 0, "run with future lease must not be reaped");
-    assert_eq!(
-        get_run_status(&conn, &run_id),
-        "running",
-        "run status must still be running"
-    );
-}
-
-/// NULL lease_until (pre-migration row or unset) must be reaped — treated as expired.
-#[test]
-fn test_claim_expired_lease_runs_null_lease_until() {
-    let conn = setup_db();
-    let now = chrono::Utc::now();
-    let run_id = insert_orphaned_root_run(&conn, &now.to_rfc3339(), None);
-    let config = crate::config::Config::default();
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-
-    assert_eq!(claimed.len(), 1, "run with NULL lease_until must be reaped");
-    assert_eq!(get_run_status(&conn, &run_id), "failed");
-}
-
-/// A run with an active child step (status='pending') must NOT be reaped, even
-/// when the lease is expired — the NOT EXISTS guard blocks it.
-#[test]
-fn test_claim_expired_lease_runs_active_step_blocks_reap() {
-    let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-    let run_id = insert_orphaned_root_run(&conn, &expired_sqlite, Some(&expired_sqlite));
-
-    // Insert a pending step — makes the NOT EXISTS guard fire.
-    conn.execute(
-        "INSERT INTO workflow_run_steps \
-         (id, workflow_run_id, step_name, role, position, status, iteration) \
-         VALUES ('step-1', :run_id, 'step-a', 'actor', 0, 'pending', 0)",
-        named_params! { ":run_id": run_id },
-    )
-    .unwrap();
-    let config = crate::config::Config::default();
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-
-    assert_eq!(claimed.len(), 0, "run with active step must not be reaped");
-    assert_eq!(get_run_status(&conn, &run_id), "running");
-}
-
-/// Two sequential calls on the same orphan: first wins the CAS (count=1),
-/// second sees changes()=0 (count=0).
-#[test]
-fn test_claim_expired_lease_runs_cas_race() {
-    let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-    let _run_id = insert_orphaned_root_run(&conn, &expired_sqlite, Some(&expired_sqlite));
-    let config = crate::config::Config::default();
-
-    // First call wins the CAS.
-    let claimed1 = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-    assert_eq!(claimed1.len(), 1, "first call should win the CAS");
-
-    // Second call sees status='failed' — detection query excludes it, count=0.
-    let claimed2 = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-    assert_eq!(claimed2.len(), 0, "second call must see no orphaned runs");
-}
-
-/// Sub-workflow runs (parent_workflow_run_id IS NOT NULL) must never be reaped.
-#[test]
-fn test_claim_expired_lease_runs_sub_workflow_excluded() {
-    let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    // Use SQLite datetime format for lease_until comparison.
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-
-    // First create a parent run (to satisfy FK).
-    let parent_agent = AgentManager::new(&conn)
-        .create_run(None, "workflow", None)
-        .unwrap();
-    let parent_run_id = crate::new_id();
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id, lease_until) \
-         VALUES (:parent_run_id, 'parent-wf', NULL, :parent_agent_id, 'running', 0, 'manual', :ts, NULL, :expired)",
-        named_params! {
-            ":parent_run_id": parent_run_id,
-            ":parent_agent_id": parent_agent.id,
-            ":ts": expired_sqlite,
-            ":expired": expired_sqlite,
-        },
-    )
-    .unwrap();
-
-    // Now create a sub-workflow run with parent_workflow_run_id set.
-    let child_agent = AgentManager::new(&conn)
-        .create_run(None, "workflow", None)
-        .unwrap();
-    let child_run_id = crate::new_id();
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id, lease_until) \
-         VALUES (:child_run_id, 'child-wf', NULL, :child_agent_id, 'running', 0, 'manual', :ts, :parent_run_id, :expired)",
-        named_params! {
-            ":child_run_id": child_run_id,
-            ":child_agent_id": child_agent.id,
-            ":ts": expired_sqlite,
-            ":parent_run_id": parent_run_id,
-            ":expired": expired_sqlite,
-        },
-    )
-    .unwrap();
-    let config = crate::config::Config::default();
-    // Only the parent root run should be reaped; the child is excluded.
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-    assert_eq!(claimed.len(), 1, "only root run should be reaped");
-
-    assert_eq!(
-        get_run_status(&conn, &child_run_id),
-        "running",
-        "sub-workflow run must not be reaped"
-    );
-}
-
-/// A completed run must not be reclaimed by the watchdog, even if its lease is expired.
-#[test]
-fn test_claim_expired_lease_runs_completed_run_not_reclaimed() {
-    let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-    let agent_mgr = AgentManager::new(&conn);
-    let parent = agent_mgr.create_run(None, "workflow", None).unwrap();
-    let run_id = crate::new_id();
-    // Insert with status='completed' — the query only picks up status='running' rows.
-    conn.execute(
-        "INSERT INTO workflow_runs \
-         (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-          started_at, parent_workflow_run_id, lease_until) \
-         VALUES (:id, 'test-wf', NULL, :parent_run_id, 'completed', 0, 'manual', :ts, NULL, :expired)",
-        named_params! {
-            ":id": run_id,
-            ":parent_run_id": parent.id,
-            ":ts": expired_sqlite,
-            ":expired": expired_sqlite,
-        },
-    )
-    .unwrap();
-    let config = crate::config::Config::default();
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &config).unwrap();
-    assert_eq!(claimed.len(), 0, "completed run must not be reclaimed");
-    assert_eq!(get_run_status(&conn, &run_id), "completed");
-}
-
 /// terminate_subprocesses tolerates a nonexistent PID (ESRCH) without panicking.
-/// This is the same ESRCH-tolerance pattern verified by the recovery.rs unit test —
-/// exercise it here against the watchdog claim path.
 #[cfg(unix)]
 #[test]
-fn test_claim_expired_lease_runs_terminate_subprocess_esrch_tolerated() {
+fn test_terminate_subprocesses_esrch_tolerated() {
     let conn = setup_db();
-    let expired = chrono::Utc::now() - chrono::Duration::seconds(300);
-    let expired_sqlite = expired.format("%Y-%m-%d %H:%M:%S").to_string();
-
-    // Insert a running root workflow run with expired lease and no active steps.
-    let run_id = insert_orphaned_root_run(&conn, &expired_sqlite, Some(&expired_sqlite));
+    insert_running_root_run(&conn, "esrch-run");
 
     // Insert a running step with a nonexistent subprocess PID — terminate_subprocesses
     // spawns a cancel thread for PID 99999 and must not panic on ESRCH.
     conn.execute(
         "INSERT INTO workflow_run_steps \
          (id, workflow_run_id, step_name, role, position, status, iteration, subprocess_pid) \
-         VALUES ('step-esrch', :run_id, 'script', 'script', 0, 'running', 0, 99999)",
-        named_params! { ":run_id": run_id },
+         VALUES ('step-esrch', 'esrch-run', 'script', 'script', 0, 'running', 0, 99999)",
+        [],
     )
     .unwrap();
 
-    // Call terminate_subprocesses directly — must return Ok even with a dead PID.
-    let result = crate::workflow::terminate_subprocesses(&conn, &run_id, None);
+    let result = crate::workflow::terminate_subprocesses(&conn, "esrch-run", None);
     assert!(
         result.is_ok(),
         "terminate_subprocesses must tolerate ESRCH: {result:?}"
@@ -4206,169 +3892,6 @@ fn test_step_error_persisted_on_schema_validation_failure() {
         Some("raw agent output text"),
         "raw result_text must still be stored even on validation failure"
     );
-}
-
-// ────────────────────────────────────────────────────────────────────────────
-// claim_stuck_workflows
-// ────────────────────────────────────────────────────────────────────────────
-
-/// #3435: a live engine's unexpired lease keeps a between-steps run from being claimed.
-#[test]
-fn test_claim_stuck_workflows_skips_run_with_unexpired_lease() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "live-lease");
-    set_lease(&conn, "live-lease", "datetime('now', '+30 seconds')");
-    assert!(crate::workflow::detect_stuck_workflow_run_ids(&conn, 60)
-        .unwrap()
-        .is_empty());
-    let claimed = crate::workflow::claim_stuck_workflows(&conn, &Config::default(), None).unwrap();
-    assert!(claimed.is_empty());
-    assert_eq!(get_run_status(&conn, "live-lease"), "running");
-    let error: Option<String> = conn
-        .query_row(
-            "SELECT error FROM workflow_runs WHERE id = 'live-lease'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(error.is_none());
-}
-
-/// An RFC 3339 lease is normalised, so it still counts as unexpired.
-#[test]
-fn test_detect_stuck_workflow_run_ids_skips_rfc3339_unexpired_lease() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "live-rfc");
-    set_lease(
-        &conn,
-        "live-rfc",
-        "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+30 seconds')",
-    );
-    assert!(crate::workflow::detect_stuck_workflow_run_ids(&conn, 60)
-        .unwrap()
-        .is_empty());
-}
-
-/// claim_expired_lease_runs normalises RFC 3339 leases before comparing.
-#[test]
-fn test_claim_expired_lease_runs_rfc3339_expired_and_unexpired() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "rfc-dead");
-    insert_running_root_run(&conn, "rfc-live");
-    set_lease(
-        &conn,
-        "rfc-dead",
-        "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 seconds')",
-    );
-    set_lease(
-        &conn,
-        "rfc-live",
-        "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+30 seconds')",
-    );
-    let claimed = crate::workflow::claim_expired_lease_runs(&conn, &Config::default()).unwrap();
-    let ids: Vec<&str> = claimed.iter().map(|(id, _, _)| id.as_str()).collect();
-    assert_eq!(ids, vec!["rfc-dead"]);
-}
-
-/// Regression guard: an expired lease is still recovered.
-#[test]
-fn test_claim_stuck_workflows_claims_run_with_expired_lease() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "dead-lease");
-    set_lease(&conn, "dead-lease", "datetime('now', '-5 seconds')");
-    let claimed = crate::workflow::claim_stuck_workflows(&conn, &Config::default(), None).unwrap();
-    assert_eq!(claimed, vec!["dead-lease".to_string()]);
-}
-
-/// A stuck run (running, all steps terminal, old ended_at) should be detected,
-/// CAS-flipped to failed, and counted as resumed.
-#[test]
-fn test_auto_resume_stuck_workflows_detects_and_flips() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "stuck-auto");
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "stuck-auto",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-    let config = Config::default();
-    let claimed = crate::workflow::claim_stuck_workflows(&conn, &config, None).unwrap();
-    assert_eq!(
-        claimed.len(),
-        1,
-        "one stuck run should be detected and flipped"
-    );
-
-    // After CAS flip the run must be in 'failed' status.
-    assert_eq!(
-        get_run_status(&conn, "stuck-auto"),
-        "failed",
-        "CAS flip should transition run from running to failed"
-    );
-}
-
-/// A second concurrent call should see 0 runs because the first call already
-/// CAS-flipped the status to failed (detection query only finds running runs).
-#[test]
-fn test_auto_resume_stuck_workflows_concurrent_race() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "race-auto");
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "race-auto",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-    let config = Config::default();
-
-    let claimed1 = crate::workflow::claim_stuck_workflows(&conn, &config, None).unwrap();
-    assert_eq!(claimed1.len(), 1, "first call should win the CAS");
-
-    let claimed2 = crate::workflow::claim_stuck_workflows(&conn, &config, None).unwrap();
-    assert_eq!(claimed2.len(), 0, "second call must see no stuck runs");
-}
-
-/// Fresh runs (recent heartbeat) must not be detected.
-#[test]
-fn test_auto_resume_stuck_workflows_skips_fresh_run() {
-    let conn = setup_db();
-    // Use insert_orphaned_root_run with a fresh heartbeat so the detection
-    // query (COALESCE(last_heartbeat, started_at)) sees a recent timestamp.
-    let now = chrono::Utc::now().to_rfc3339();
-    let run_id = insert_orphaned_root_run(&conn, &now, Some(&now));
-    let config = Config::default();
-    let claimed = crate::workflow::claim_stuck_workflows(&conn, &config, None).unwrap();
-    assert_eq!(claimed.len(), 0, "fresh run must not be resumed");
-
-    // Status must remain running.
-    assert_eq!(get_run_status(&conn, &run_id), "running");
-}
-
-/// When a configurable threshold is supplied, the function should use the
-/// minimum of 60s and the configurable value.
-#[test]
-fn test_auto_resume_stuck_workflows_uses_min_threshold() {
-    let conn = setup_db();
-    insert_running_root_run(&conn, "thresh-auto");
-    insert_terminal_step_with_id(
-        &conn,
-        "s1",
-        "thresh-auto",
-        "completed",
-        "2020-01-01T00:00:00Z",
-    );
-
-    let config = Config::default();
-
-    // Even with a very large configurable threshold, min(60, 9999) = 60 and
-    // the 2020 ended_at is well past 60s.
-    let claimed = crate::workflow::claim_stuck_workflows(&conn, &config, Some(9999)).unwrap();
-    assert_eq!(claimed.len(), 1);
-
-    assert_eq!(get_run_status(&conn, "thresh-auto"), "failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -5129,62 +4652,39 @@ fn test_reap_orphaned_workflow_runs_defers_stale_lease_right_after_wake() {
 }
 
 #[test]
-fn test_claim_stuck_workflows_defers_stale_lease_right_after_wake() {
-    use crate::workflow::manager::recovery::{
-        claim_stuck_workflows_gated, detect_stuck_workflow_run_ids_gated,
-    };
-
-    let conn = setup_db();
-    insert_running_root_run(&conn, "woke-stuck");
-    set_lease(&conn, "woke-stuck", SLEPT_LEASE);
-
-    assert!(detect_stuck_workflow_run_ids_gated(&conn, 60, just_woke())
-        .unwrap()
-        .is_empty());
-    let claimed =
-        claim_stuck_workflows_gated(&conn, &Config::default(), None, just_woke()).unwrap();
-    assert!(claimed.is_empty(), "a live run must not be claimed on wake");
-    assert_eq!(get_run_status(&conn, "woke-stuck"), "running");
-
-    let claimed =
-        claim_stuck_workflows_gated(&conn, &Config::default(), None, long_awake()).unwrap();
-    assert_eq!(claimed, vec!["woke-stuck".to_string()]);
-    assert_eq!(get_run_status(&conn, "woke-stuck"), "failed");
-}
-
-#[test]
-fn test_claim_expired_lease_runs_defers_stale_lease_right_after_wake() {
-    use crate::workflow::manager::recovery::claim_expired_lease_runs_gated;
-
-    let conn = setup_db();
-    insert_running_root_run(&conn, "woke-expired");
-    set_lease(&conn, "woke-expired", SLEPT_LEASE);
-
-    // No CAS flip, so claim_and_resume_expired_leases neither terminates the live
-    // run's subprocesses nor resumes a duplicate.
-    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), just_woke()).unwrap();
-    assert!(claimed.is_empty(), "a live run must not be claimed on wake");
-    assert_eq!(get_run_status(&conn, "woke-expired"), "running");
-
-    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), long_awake()).unwrap();
-    let ids: Vec<&str> = claimed.iter().map(|(id, _, _)| id.as_str()).collect();
-    assert_eq!(ids, vec!["woke-expired"]);
-    assert_eq!(get_run_status(&conn, "woke-expired"), "failed");
-}
-
-#[test]
-fn test_claim_expired_lease_runs_claims_null_lease_right_after_wake() {
-    use crate::workflow::manager::recovery::claim_expired_lease_runs_gated;
+fn test_reap_finalization_flags_a_never_leased_run_right_after_wake() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
 
     let conn = setup_db();
     insert_running_root_run(&conn, "never-leased");
 
-    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), just_woke()).unwrap();
-    assert_eq!(
-        claimed.len(),
-        1,
-        "a run that never held a lease stays eligible"
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
+    assert_eq!(reaped, 1, "a run that never held a lease stays eligible");
+}
+
+/// RFC 3339 leases are normalised before they are compared.
+#[test]
+fn test_reap_finalization_reads_rfc3339_leases() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_running_root_run(&conn, "rfc-dead");
+    insert_running_root_run(&conn, "rfc-live");
+    set_lease(
+        &conn,
+        "rfc-dead",
+        "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 seconds')",
     );
+    set_lease(
+        &conn,
+        "rfc-live",
+        "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+30 seconds')",
+    );
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 1);
+    assert_eq!(get_run_status(&conn, "rfc-dead"), "needs_resume");
+    assert_eq!(get_run_status(&conn, "rfc-live"), "running");
 }
 
 #[test]
@@ -5286,6 +4786,55 @@ fn test_reap_stale_skips_run_with_fresh_lease() {
         "a run whose engine holds its lease is alive"
     );
     assert_eq!(get_run_status(&conn, "live-stale"), "running");
+}
+
+// ---------------------------------------------------------------------------
+// #4021: a reaper leaves the runs that are the queue runner's, or a live engine's
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_reap_orphaned_ends_only_runs_nobody_owns() {
+    use crate::workflow::manager::recovery::reap_orphaned_workflow_runs_gated;
+
+    assert_reaps_only_what_is_its_own(
+        |conn| {
+            insert_waiting_run_with_gate(conn, "run", "failed", Some("1s"), None);
+            "run".to_string()
+        },
+        |conn| reap_orphaned_workflow_runs_gated(conn, long_awake()).unwrap(),
+    );
+}
+
+#[test]
+fn test_reap_stale_ends_only_runs_nobody_owns() {
+    use crate::workflow::manager::recovery::reap_stale_workflow_runs_gated;
+
+    assert_reaps_only_what_is_its_own(
+        |conn| {
+            insert_running_root_run_with_label(conn, "run", "deploy", None);
+            insert_running_step_with_started_at(conn, "s1", "run", "a", "2020-01-01T00:00:00Z");
+            "run".to_string()
+        },
+        |conn| {
+            reap_stale_workflow_runs_gated(conn, 60, long_awake())
+                .unwrap()
+                .len()
+        },
+    );
+}
+
+#[test]
+fn test_reap_finalization_flags_only_runs_nobody_owns() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    assert_reaps_only_what_is_its_own(
+        |conn| {
+            let ended = "2020-01-01T00:00:00Z";
+            insert_root_run_with_actor_step(conn, "run", "s1", "completed", ended);
+            "run".to_string()
+        },
+        |conn| reap_finalization_stuck_workflow_runs_gated(conn, 60, long_awake()).unwrap(),
+    );
 }
 
 /// A run's stored status and `ended_at`.
@@ -5494,6 +5043,31 @@ fn test_mark_run_resuming_refuses_a_final_run() {
         assert!(err.to_string().contains("which is final"), "got: {err}");
         assert_eq!(status_and_ended_at(&conn, &run.id), before, "{status}");
     }
+}
+
+/// The resumed engine reads from the wait that its gate was rejected while no engine ran.
+#[test]
+fn test_mark_run_resuming_keeps_the_gate_and_forgets_the_pool() {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    let after = |wait: &str| -> Option<String> {
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+            [run.id.as_str(), wait],
+        )
+        .unwrap();
+        crate::workflow::mark_run_resuming(&conn, &run.id).unwrap();
+        conn.query_row(
+            "SELECT blocked_on FROM workflow_runs WHERE id = ?1",
+            [&run.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let gate = r#"{"type":"person","run_id":"r","gate_name":"g"}"#;
+    assert_eq!(after(gate).as_deref(), Some(gate));
+    let place = r#"{"type":"resource","run_id":"r","pool":"agent","step":"s"}"#;
+    assert_eq!(after(place), None);
 }
 
 #[test]

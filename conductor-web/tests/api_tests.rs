@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use chrono::SubsecRound as _;
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
 use conductor_core::config::Config;
 use conductor_core::queue::{self, QueueState};
@@ -1286,6 +1287,10 @@ async fn contract_gate_answer_is_refused_when_it_is_late_or_names_no_gate() {
 
 // ── The milestone queue ──────────────────────────────────────────────
 
+fn utc(time: &str) -> chrono::DateTime<chrono::Utc> {
+    time.parse().unwrap()
+}
+
 /// Queue new tickets `numbers` of `r1` against `main`, in that order; returns the item ids.
 fn queue_tickets(conn: &Connection, numbers: &[&str]) -> Vec<String> {
     let repo = queue::find_repo(conn, &Config::default(), "test-repo").unwrap();
@@ -1317,20 +1322,14 @@ async fn contract_queue_empty_without_a_runner() {
 #[tokio::test]
 async fn contract_queue_shows_a_stopped_runners_hold() {
     let server = TestServer::spawn(|conn| {
-        conn.execute(
-            "INSERT OR REPLACE INTO queue_runner \
-             (id, heartbeat_at, admission_hold_until, admission_message) \
-             VALUES (1, '2026-01-01T00:00:00Z', '2026-01-01T05:00:00Z', 'the window is full')",
-            [],
-        )
-        .unwrap();
+        queue::seed_usage_hold(conn, utc("2026-01-01T05:00:00Z"), "the window is full");
     })
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
     let runner = &body["runner"];
     assert_eq!(runner["running"], false);
-    assert_eq!(runner["admission_hold_until"], "2026-01-01T05:00:00Z");
+    assert_eq!(runner["admission_hold_until"], "2026-01-01T05:00:00+00:00");
     assert_eq!(runner["admission_message"], "the window is full");
 }
 
@@ -1349,11 +1348,7 @@ async fn contract_queue_lists_unfinished_items() {
         queue::set_state(conn, &ids[0], QueueState::Merged, None).unwrap();
         queue::set_state(conn, &ids[1], QueueState::Parked, Some("failed at verify")).unwrap();
         queue::set_state(conn, &ids[2], QueueState::Running, None).unwrap();
-        conn.execute(
-            "UPDATE queue_items SET workflow_run_id = ?1 WHERE id = ?2",
-            [&run_id, &ids[2]],
-        )
-        .unwrap();
+        queue::set_run(conn, &ids[2], &run_id).unwrap();
     })
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
@@ -1400,7 +1395,7 @@ async fn contract_queue_lists_unfinished_items() {
     // The same JSON as `conductor queue status --json` gives for these entries.
     let (conn, config) = (server.conn(), Config::default());
     let entries = queue::snapshot(&conn, &config).unwrap();
-    let runner = queue::runner::runner_status(&conn, &config).unwrap();
+    let runner = queue::runner::runner_status(&conn).unwrap();
     assert_eq!(body, queue::status_json(&entries, &runner));
 }
 
@@ -1417,12 +1412,7 @@ async fn contract_needs_you_is_empty_with_nothing_to_answer() {
 #[tokio::test]
 async fn contract_needs_you_lists_what_collect_waits_lists() {
     let server = TestServer::spawn(|conn| {
-        let (failed, _waiting) = seed_failed_item(conn);
-        conn.execute(
-            "UPDATE queue_items SET updated_at = '2026-01-01T12:00:00Z' WHERE id = ?1",
-            [&failed],
-        )
-        .unwrap();
+        seed_failed_item(conn);
 
         // A hand-started run on w1 (no ticket), waiting at a person gate.
         conn.execute(
@@ -1446,12 +1436,20 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
 
         // Ticket 3, held by its check as not ready.
         let held = queue_tickets(conn, &["3"]);
-        conn.execute(
-            "UPDATE queue_items SET state = 'parked', parked_from = 'run', \
-             parked_reason = 'not ready', check_state = 'held', \
-             updated_at = '2026-01-02T00:00:00Z' WHERE id = ?1",
-            [&held[0]],
-        )
+        queue::edit_item_at(conn, &held[0], utc("2026-01-02T00:00:00Z"), |item| {
+            item.state = QueueState::Parked;
+            item.parked_from = Some(queue::ParkedFrom::Run);
+            item.parked_reason = Some("not ready".to_string());
+            item.check = Some(queue::ItemCheck {
+                state: queue::CheckState::Held,
+                note: None,
+                run_id: None,
+                fingerprint: None,
+                verdict: None,
+                questions: None,
+                checked_at: None,
+            });
+        })
         .unwrap();
 
         // An agent outside a workflow asks a question.
@@ -1532,8 +1530,8 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     );
 }
 
-/// Ticket 1 failed at step `check` of its run, with ticket 2 waiting behind it; returns the IDs
-/// of both items.
+/// Ticket 1 failed at step `check` of its run on 2026-01-01, with ticket 2 waiting behind it;
+/// returns the IDs of both items.
 fn seed_failed_item(conn: &Connection) -> (String, String) {
     let run_id = seed_check_run(conn, "failed");
     seed_check_step(conn, &run_id, "failed");
@@ -1544,11 +1542,13 @@ fn seed_failed_item(conn: &Connection) -> (String, String) {
         &ticket_id(&ids[0]),
         &ticket_id(&ids[1]),
     );
-    conn.execute(
-        "UPDATE queue_items SET state = 'parked', parked_reason = 'failed at check: boom', \
-         parked_from = 'run', workflow_run_id = ?1, worktree_id = 'w1' WHERE id = ?2",
-        [&run_id, &ids[0]],
-    )
+    queue::edit_item_at(conn, &ids[0], utc("2026-01-01T12:00:00Z"), |item| {
+        item.state = QueueState::Parked;
+        item.parked_reason = Some("failed at check: boom".to_string());
+        item.parked_from = Some(queue::ParkedFrom::Run);
+        item.workflow_run_id = Some(run_id.clone());
+        item.worktree_id = Some("w1".to_string());
+    })
     .unwrap();
     queue::parking::reconcile_parked(conn).unwrap();
     (ids[0].clone(), ids[1].clone())
@@ -1556,10 +1556,9 @@ fn seed_failed_item(conn: &Connection) -> (String, String) {
 
 /// Move the item of [`seed_failed_item`] to the merge lane.
 fn fail_in_the_merge(conn: &Connection, item_id: &str) {
-    conn.execute(
-        "UPDATE queue_items SET parked_from = 'merge' WHERE id = ?1",
-        [item_id],
-    )
+    queue::edit_item(conn, item_id, |item| {
+        item.parked_from = Some(queue::ParkedFrom::Merge);
+    })
     .unwrap();
 }
 
@@ -1787,17 +1786,16 @@ async fn contract_refused_queue_retry_has_a_code_and_changes_nothing() {
         refused(failed, body, 422, None).await;
     }
 
-    conn.execute(
-        "UPDATE queue_items SET sign_off = 'needed' WHERE id = ?1",
-        [failed],
-    )
-    .unwrap();
+    queue::set_sign_off(&conn, failed, Some(queue::SignOff::Needed)).unwrap();
     refused(failed, "", 409, Some("queue_item_needs_sign_off")).await;
-    conn.execute("UPDATE queue_items SET sign_off = NULL", [])
-        .unwrap();
+    queue::set_sign_off(&conn, failed, None).unwrap();
 
     for state in QueueState::ALL {
-        if matches!(state, QueueState::Parked | QueueState::Failed) {
+        // The store has no `cancelled` item.
+        if matches!(
+            state,
+            QueueState::Parked | QueueState::Failed | QueueState::Cancelled
+        ) {
             continue;
         }
         queue::set_state(&conn, failed, state, None).unwrap();
@@ -2058,56 +2056,43 @@ async fn post_queue(base: &str, what: &str, body: &str) -> (u16, Value) {
     (resp.status().as_u16(), resp.json().await.unwrap())
 }
 
-/// Store `value` as the queue pause, as `conductor queue pause` does.
-fn store_pause(conn: &Connection, value: Value) {
-    conn.execute(
-        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES ('queue_pause', ?1)",
-        [value.to_string()],
-    )
-    .unwrap();
-}
-
 #[tokio::test]
 async fn contract_queue_shows_a_pause() {
+    let since = chrono::Utc::now();
+    let request = queue::PauseRequest {
+        reason: Some("cutting 0.34.2".into()),
+        for_: Some("30d".into()),
+        let_merges_finish: true,
+    };
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);
-        store_pause(
-            conn,
-            json!({
-                "reason": "cutting 0.34.2",
-                "since": "2026-12-17T10:00:00+00:00",
-                "until": "2999-01-01T00:00:00+00:00",
-                "let_merges_finish": true,
-            }),
-        );
+        queue::pause_queue(conn, &request, since).unwrap();
     })
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
+    let since = since.trunc_subsecs(6);
+    let until = (since + chrono::Duration::days(30)).to_rfc3339();
     assert_eq!(
         body["runner"]["pause"],
         json!({
             "reason": "cutting 0.34.2",
-            "since": "2026-12-17T10:00:00+00:00",
-            "until": "2999-01-01T00:00:00+00:00",
+            "since": since.to_rfc3339(),
+            "until": until,
             "let_merges_finish": true,
         })
     );
     let wait = &body["items"][0]["wait"]["resource"];
     assert_eq!(wait["kind"], "queue_paused", "{body}");
     assert_eq!(wait["reason"], "cutting 0.34.2");
-    assert_eq!(wait["until"], "2999-01-01T00:00:00+00:00");
+    assert_eq!(wait["until"], until.as_str());
 
     // A pause whose `until` has passed is over.
-    store_pause(
-        &server.conn(),
-        json!({
-            "reason": null,
-            "since": "2026-01-01T00:00:00+00:00",
-            "until": "2026-01-01T01:00:00+00:00",
-            "let_merges_finish": false,
-        }),
-    );
+    let short = queue::PauseRequest {
+        for_: Some("1h".into()),
+        ..Default::default()
+    };
+    queue::pause_queue(&server.conn(), &short, utc("2026-01-01T00:00:00Z")).unwrap();
     let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert!(body["runner"]["pause"].is_null(), "{body}");
 }
