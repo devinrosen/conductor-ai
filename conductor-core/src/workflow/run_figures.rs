@@ -56,7 +56,7 @@ pub(crate) fn current_figures_sql() -> String {
 /// A wait that no step row shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitKind {
-    /// For a `[queue] max_concurrent` slot, after a person answered the run's gate.
+    /// For a place in a pool: a free `[queue] max_concurrent` slot, or the merge lane.
     Slot,
     /// From the moment a usage limit ended the run until its resume.
     UsageLimit,

@@ -13,12 +13,15 @@ flowchart TD
     end
 
     subgraph WM["WorkflowManager · recovery.rs"]
-        ROR["reap_orphaned_workflow_runs()\n─────────────────────\nReads: workflow_runs WHERE status=waiting\n(no parent workflow run)\nChecks: parent agent run terminal\nor gate timeout elapsed\nWrites: workflow_run_steps → timed_out\nworkflow_runs → cancelled"]
+        ROR["reap_orphaned_workflow_runs()\n─────────────────────\nReads: workflow_runs WHERE status=waiting\n(no parent workflow run, never had an owner,\nnot waiting for a pool place)\nChecks: parent agent run terminal\nor gate timeout elapsed\nWrites: workflow_run_steps → timed_out\nworkflow_runs → cancelled"]
         RSS["reap_orphaned_script_steps()\n─────────────────────\nReads: workflow_run_steps WHERE\nstatus=running, child_run_id IS NULL,\nsubprocess_pid IS NOT NULL\nChecks: PID liveness + recycling\nWrites: workflow_run_steps → failed"]
         RCS["recover_stuck_steps()\n─────────────────────\nReads: workflow_run_steps WHERE\nstatus=running, child_run_id IS NOT NULL\nChecks: child agent_run terminal?\nWrites: workflow_run_steps\n→ completed / failed"]
         RFS["reap_finalization_stuck_workflow_runs(60s)\n─────────────────────\nReads: workflow_runs WHERE status=running,\nno active steps, last step ended >60s ago\nWrites: workflow_runs → completed / failed\nagent_runs (parent) → completed / failed"]
         RSW["reap_stale_workflow_runs(threshold_min)\n─────────────────────\nReads: workflow_runs WHERE running\nAND a step started > threshold ago\nChecks: child agent PID alive?\nWrites: agent_runs → failed\nworkflow_run_steps → failed\nworkflow_runs → failed\n[Web: startup only, if configured]"]
-        RHS["reap_heartbeat_stuck_runs(60s) [Web]\nauto_resume_stuck_workflows() [TUI]\n─────────────────────\nReads: workflow_runs WHERE status=running,\nno active steps, last_heartbeat stale >60s\nWrites: workflow_runs: running → failed (CAS)\nThen: spawns thread → resume_workflow_standalone()"]
+    end
+
+    subgraph QR["Queue runner · runkon-queue (conductor queue run)"]
+        RDR["resume dead runs, at each poll\n─────────────────────\nReads: workflow_runs with an owner\nwhose lease ran out (the whole run tree)\nWrites: workflow_runs → needs_resume, then\nresumes the root in its own process,\nat most auto_resume_limit times\nThen: workflow_runs → failed, its item parked"]
     end
 
     subgraph DB["DB Tables Written"]
@@ -27,11 +30,11 @@ flowchart TD
         WRS[("workflow_run_steps\nrunning\n→ failed / timed_out / completed")]
     end
 
-    WS -->|"1. reap_orphaned_runs\n2. reap_orphaned_workflow_runs\n3. reap_orphaned_script_steps\n4. reap_finalization_stuck\n5. reap_stale (if configured)\n6. reap_heartbeat_stuck"| AM
+    WS -->|"1. reap_orphaned_runs\n2. reap_orphaned_workflow_runs\n3. reap_orphaned_script_steps\n4. reap_finalization_stuck\n5. reap_stale (if configured)"| AM
     WS --> WM
-    WP -->|"same 6 methods"| AM
+    WP -->|"same methods"| AM
     WP --> WM
-    TP -->|"reap_orphaned_runs\nrecover_stuck_steps\nreap_orphaned_workflow_runs\nreap_orphaned_script_steps\nreap_finalization_stuck\nauto_resume_stuck_workflows"| AM
+    TP -->|"reap_orphaned_runs\nrecover_stuck_steps\nreap_orphaned_workflow_runs\nreap_orphaned_script_steps\nreap_finalization_stuck"| AM
     TP --> WM
     CC -->|"reap_orphaned_runs only"| AM
 
@@ -49,5 +52,4 @@ flowchart TD
     RSW --> AR
     RSW --> WR
     RSW --> WRS
-    RHS -->|"CAS: running → failed\nthen spawns resume thread"| WR
-    RHS --> WRS
+    RDR --> WR

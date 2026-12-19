@@ -3772,3 +3772,41 @@ fn test_heal_github_rename_or_keep_keeps_url_when_check_fails() {
 
     assert_eq!(got, url);
 }
+
+/// The queue has its own tables, so nothing of it goes with the ticket's row by itself.
+#[test]
+fn deleting_a_ticket_takes_it_out_of_the_queue_and_forgets_its_check() {
+    use crate::queue::check::{get_verdict, upsert_verdict, StoredVerdict, Verdict};
+    use runkon_queue::QueueStore as _;
+
+    let conn = setup_db();
+    crate::queue::insert_item(&conn, "r1", "1");
+    let kept = crate::queue::insert_item(&conn, "r1", "2");
+    let syncer = TicketSyncer::new(&conn);
+    let ids = ["1", "2"].map(|n| syncer.get_by_source_id("r1", n).unwrap().id);
+    for id in &ids {
+        let verdict = StoredVerdict {
+            fingerprint: "f1".into(),
+            verdict: Verdict::Ready,
+            questions: None,
+            run_id: None,
+            checked_at: "2026-12-18T10:00:00+00:00".into(),
+        };
+        upsert_verdict(&conn, id, &verdict).unwrap();
+    }
+
+    syncer.delete_ticket("r1", "github", "1").unwrap();
+
+    assert_eq!(get_verdict(&conn, &ids[0]).unwrap(), None);
+    assert!(get_verdict(&conn, &ids[1]).unwrap().is_some());
+    // From the store: the queue leaves out an item whose ticket is gone.
+    let stores = crate::queue::store::Stores::on(&conn).unwrap();
+    let items: Vec<String> = stores
+        .queue
+        .list()
+        .unwrap()
+        .iter()
+        .map(|i| i.id.to_string())
+        .collect();
+    assert_eq!(items, [kept]);
+}

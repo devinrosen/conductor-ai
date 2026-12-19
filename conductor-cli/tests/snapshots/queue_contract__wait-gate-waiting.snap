@@ -195,7 +195,7 @@
       "id": "<item alpha#19>",
       "merge_run_id": null,
       "parked_from": "run",
-      "parked_reason": "Which repos does this cover?",
+      "parked_reason": "not ready: Which repos does this cover?",
       "pr_number": null,
       "repo": "alpha",
       "retry": {

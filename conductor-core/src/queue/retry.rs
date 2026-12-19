@@ -18,12 +18,13 @@ use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use super::check::CheckState;
 use super::parking::{self, park_kind, ParkKind};
+use super::store::Stores;
 use super::{
-    find_item, get_item, resolve_item, row_to_item, ParkedFrom, QueueItem, QueueState,
-    CLEAR_PARK_SQL, ITEM_SELECT,
+    clear_park, find_item, get_item, list_live_items, resolve_item, ParkedFrom, QueueItem,
+    QueueState,
 };
-use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
 use crate::workflow::WorkflowStepStatus;
@@ -722,57 +723,44 @@ fn choose_action(
     }
 }
 
-/// Retry `item` as it was read. Refused when it changed since.
-///
-/// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
-/// nothing; the item is then closed by the same guarded `UPDATE` as any retry.
-pub(super) fn retry_loaded(
-    conn: &Connection,
-    item: &QueueItem,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-) -> Result<RetryOutcome> {
-    check_failed(conn, item)?;
-    let (action, step) = choose_action(conn, item, request)?;
-    retry_chosen(conn, item, action, step, closer)
-}
-
-/// The labels of the items parked behind `item`, which go back to `pending` when it is retried.
-pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec<String>> {
-    Ok(query_collect(
-        conn,
-        &format!("{ITEM_SELECT} WHERE q.parked_on = :id AND q.state = 'parked'"),
-        named_params! { ":id": item.id },
-        row_to_item,
-    )?
-    .iter()
-    .map(QueueItem::label)
-    .collect())
-}
-
-/// The assignments that apply `action` to an item: the state it goes to and the runs it
-/// forgets. A resume binds `:step`. Shared by a retry and by the release of a retry that waited
-/// for another item (#3877), so the two can't drift apart.
-pub(super) fn action_assignments(action: RetryAction) -> String {
+/// Apply `action` to `item`: the state it goes to and the runs it forgets. `step` is what a
+/// resume resumes from.
+fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
     match action {
-        RetryAction::MergeAgain => "state = 'approved', merge_run_id = NULL".into(),
+        RetryAction::MergeAgain => {
+            item.state = QueueState::Approved;
+            item.merge_run_id = None;
+        }
         RetryAction::StartOver => {
-            "state = 'pending', workflow_run_id = NULL, resume_from_step = NULL, \
-             already_fixed = NULL"
-                .into()
+            item.state = QueueState::Pending;
+            item.workflow_run_id = None;
+            item.resume_from_step = None;
+            item.already_fixed = None;
         }
         RetryAction::Resume => {
-            "state = 'ready', resume_from_step = :step, already_fixed = NULL".into()
+            item.state = QueueState::Ready;
+            item.resume_from_step = step.map(str::to_string);
+            item.already_fixed = None;
         }
         // `already_fixed` stays: it is the closed item's record of why.
-        RetryAction::CloseAsFixed => "state = 'closed'".into(),
+        RetryAction::CloseAsFixed => item.state = QueueState::Closed,
         RetryAction::CheckAgain => {
-            format!(
-                "state = 'pending', check_state = '{}', check_run_id = NULL, check_note = NULL",
-                super::check::CheckState::Due.as_str()
-            )
+            item.state = QueueState::Pending;
+            if let Some(check) = &mut item.check {
+                check.state = CheckState::Due;
+                check.run_id = None;
+                check.note = None;
+            }
         }
     }
+    clear_park(item);
+}
+
+/// Whether `item` is still the parked one that was read as `seen`. `updated_at` also tells apart
+/// an item that was retried and failed again.
+pub(super) fn still_parked(item: &QueueItem, seen: &QueueItem) -> bool {
+    matches!(item.state, QueueState::Parked | QueueState::Failed)
+        && item.updated_at == seen.updated_at
 }
 
 /// Do the retry `action` (from [`choose_action`]) on `item` as it was read.
@@ -793,38 +781,26 @@ fn retry_chosen(
     if action == RetryAction::CheckAgain {
         super::check::delete_verdict(conn, &item.ticket_id)?;
     }
-
-    let assignments = action_assignments(action);
-    // The UPDATE rechecks the item, so of two retries, or a retry and the runner, only the first
-    // takes effect. `updated_at` also tells apart an item that was retried and failed again.
-    let sql = format!(
-        "UPDATE queue_items SET {assignments}, {CLEAR_PARK_SQL}, updated_at = :now \
-         WHERE id = :id AND state IN ('parked', 'failed') AND updated_at = :seen"
-    );
-    let now = Utc::now().to_rfc3339();
-    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
-        (":now", &now),
-        (":id", &item.id),
-        (":seen", &item.updated_at),
-    ];
-    if action == RetryAction::Resume {
-        params.push((":step", &step));
-    }
-    if conn.execute(&sql, params.as_slice())? == 0 {
-        let closed = if issue_closed {
-            " Its issue was closed on GitHub, but the item wasn't; remove it with \
-             `conductor queue remove` if it is done."
-        } else {
-            ""
-        };
-        return Err(refusal(
-            RetryRefusalReason::Changed,
-            format!(
-                "{} changed while it was being retried; check the queue again.{closed}",
-                item.label()
-            ),
-        ));
-    }
+    // Of two retries, or a retry and the runner, only the first takes effect.
+    Stores::on(conn)?.update_view(conn, &item.id, Utc::now(), |now| {
+        if !still_parked(now, item) {
+            let closed = if issue_closed {
+                " Its issue was closed on GitHub, but the item wasn't; remove it with \
+                 `conductor queue remove` if it is done."
+            } else {
+                ""
+            };
+            return Err(refusal(
+                RetryRefusalReason::Changed,
+                format!(
+                    "{} changed while it was being retried; check the queue again.{closed}",
+                    item.label()
+                ),
+            ));
+        }
+        apply_action(now, action, step.as_deref());
+        Ok(())
+    })?;
     // The retry is recorded. The runner reconciles on every poll too, so a busy database here
     // must not report it as failed.
     if let Err(e) = parking::reconcile_parked(conn) {
@@ -839,6 +815,32 @@ fn retry_chosen(
         after: None,
         after_done: false,
     })
+}
+
+/// The labels of the items parked behind `item`, which go back to `pending` when it is retried.
+pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec<String>> {
+    Ok(list_live_items(conn)?
+        .iter()
+        .filter(|i| {
+            i.state == QueueState::Parked && i.parked_on.as_deref() == Some(item.id.as_str())
+        })
+        .map(QueueItem::label)
+        .collect())
+}
+
+/// Retry `item` as it was read. Refused when it changed since.
+///
+/// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
+/// nothing; the item is then closed by the same guarded write as any retry.
+pub(super) fn retry_loaded(
+    conn: &Connection,
+    item: &QueueItem,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+) -> Result<RetryOutcome> {
+    check_failed(conn, item)?;
+    let (action, step) = choose_action(conn, item, request)?;
+    retry_chosen(conn, item, action, step, closer)
 }
 
 /// Close the item's GitHub issue as completed, with a comment linking the evidence. True when

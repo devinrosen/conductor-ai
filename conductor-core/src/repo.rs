@@ -368,6 +368,7 @@ impl<'a> RepoManager<'a> {
             });
         }
         tx.commit()?;
+        crate::queue::forget_deleted_tickets(self.conn, &format!("unregistering {slug}"));
         Ok(())
     }
 
@@ -912,7 +913,6 @@ fn rewrite_path_prefix(path: &str, prefixes: &[(&str, &str)]) -> Option<String> 
 
 /// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
 fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
-    use crate::queue::QueueState;
     use crate::workflow::WorkflowRunStatus;
 
     let numbered = |n: usize| {
@@ -945,35 +945,12 @@ fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>>
         },
     )?;
 
-    let item_states: Vec<&str> = QueueState::ALL
-        .iter()
-        .filter(|s| s.is_active())
-        .map(|s| s.as_str())
-        .collect();
-    let mut params: Vec<String> = vec![repo_id.to_string()];
-    params.extend(item_states.iter().map(|s| s.to_string()));
-    let sql = format!(
-        "SELECT q.id, q.state, t.source_id, r.slug FROM queue_items q \
-         JOIN repos r ON r.id = q.repo_id \
-         LEFT JOIN tickets t ON t.id = q.ticket_id \
-         WHERE q.repo_id = ?1 AND q.state IN ({}) ORDER BY q.position",
-        numbered(item_states.len())
+    out.extend(
+        crate::queue::list_live_items(conn)?
+            .iter()
+            .filter(|item| item.repo_id == repo_id && item.state.is_active())
+            .map(|item| format!("queue item {} ({})", item.label(), item.state)),
     );
-    out.extend(query_collect(
-        conn,
-        &sql,
-        rusqlite::params_from_iter(params.iter()),
-        |row| {
-            let id: String = row.get(0)?;
-            let state: String = row.get(1)?;
-            let source_id: Option<String> = row.get(2)?;
-            let slug: String = row.get(3)?;
-            Ok(match source_id {
-                Some(n) => format!("queue item {slug}#{n} ({state})"),
-                None => format!("queue item {id} ({state})"),
-            })
-        },
-    )?);
     Ok(out)
 }
 
@@ -1407,6 +1384,51 @@ mod tests {
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
     }
 
+    /// The queue has its own tables, so the repo's items don't go with its tickets by themselves.
+    #[test]
+    fn unregistering_a_repo_takes_its_tickets_out_of_the_queue() {
+        use runkon_queue::QueueStore as _;
+
+        let conn = crate::test_helpers::create_test_conn();
+        crate::queue::insert_item(&conn, "r1", "1");
+        let kept = crate::queue::insert_item(&conn, "r2", "2");
+
+        RepoManager::new(&conn, &Config::default())
+            .unregister("repo-r1")
+            .unwrap();
+
+        // From the store: the queue leaves out an item whose ticket is gone.
+        let stores = crate::queue::store::Stores::on(&conn).unwrap();
+        let ids: Vec<String> = stores
+            .queue
+            .list()
+            .unwrap()
+            .iter()
+            .map(|i| i.id.to_string())
+            .collect();
+        assert_eq!(ids, [kept]);
+    }
+
+    #[test]
+    fn a_failed_queue_cleanup_does_not_fail_the_unregister() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::queue::insert_item(&conn, "r1", "1");
+        conn.execute_batch(
+            "CREATE TRIGGER keep_items BEFORE DELETE ON runkon_queue_items \
+             BEGIN SELECT RAISE(ABORT, 'kept'); END",
+        )
+        .unwrap();
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+
+        mgr.unregister("repo-r1").unwrap();
+
+        assert!(matches!(
+            mgr.get_by_slug("repo-r1"),
+            Err(ConductorError::RepoNotFound { .. })
+        ));
+    }
+
     #[test]
     fn test_unregister_not_found() {
         let conn = setup_db();
@@ -1747,9 +1769,11 @@ mod tests {
         assert_eq!(report.old_slug, "test-repo");
         assert_eq!(mgr.get_by_slug("renamed").unwrap().id, "r1");
         assert!(mgr.get_by_slug("test-repo").is_err());
-        for table in ["tickets", "worktrees", "workflow_runs", "queue_items"] {
+        for table in ["tickets", "worktrees", "workflow_runs"] {
             assert_eq!(count_for_repo(&conn, table, "r1"), 1, "{table}");
         }
+        let items = crate::queue::list_items(&conn).unwrap();
+        assert_eq!(items.iter().filter(|i| i.repo_id == "r1").count(), 1);
         let lines = report.lines().join("\n");
         assert!(lines.contains("test-repo → renamed"), "{lines}");
         assert!(lines.contains("workspace directory stays"), "{lines}");

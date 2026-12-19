@@ -53,17 +53,14 @@ fn seed(home: &Path) -> Connection {
     let added = queue::add_items(&conn, &repo, &tickets, "main", "ticket-to-pr")
         .unwrap()
         .added;
-    conn.execute(
-        "UPDATE queue_items SET state = 'parked', parked_from = 'run', parked_reason = 'boom' \
-         WHERE id = ?1",
-        [&added[0].id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) VALUES (1, ?1, ?2)",
-        rusqlite::params![std::process::id(), Utc::now().to_rfc3339()],
-    )
-    .unwrap();
+    let from = queue::ParkedFrom::Run;
+    queue::park_item(&conn, &added[0].id, "boom", from, None, None, None).unwrap();
+    queue::seed_runner(
+        &conn,
+        std::process::id(),
+        "test",
+        chrono::Duration::hours(1),
+    );
 
     insert_test_wf_run(&conn, "running", "my-flow", "running", None);
     insert_test_wf_run(&conn, "gated", "my-flow", "waiting", None);
@@ -155,7 +152,9 @@ fn a_change_shows_once_the_cache_is_ten_seconds_old() {
     };
     assert_eq!(line(), format!("{FULL}\n"));
 
-    conn.execute("DELETE FROM queue_items", []).unwrap();
+    for item in queue::list_items(&conn).unwrap() {
+        queue::remove_item(&conn, &item.id).unwrap();
+    }
     date_cache(0);
     assert_eq!(line(), format!("{FULL}\n"), "from the cache");
 

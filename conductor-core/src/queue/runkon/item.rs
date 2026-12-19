@@ -19,9 +19,63 @@ pub const RUN_PHASE: &str = "run";
 /// The phase that merges the PR.
 pub const MERGE_PHASE: &str = "merge";
 
-const CHECK_POOL: &str = "check";
-const AGENT_POOL: &str = "agent";
+/// The pool of the ready checks.
+pub const CHECK_POOL: &str = "check";
+/// The pool of the ticket runs' agent steps. Its size is `[queue] max_concurrent`.
+pub const AGENT_POOL: &str = "agent";
 const MERGE_POOL: &str = "merge";
+
+/// The kinds of run the queue starts, one per phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    Check,
+    Ticket,
+    Merge,
+}
+
+/// Where a run of the queue takes its places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunPool {
+    /// The pool's name, or the first part of it when there is one pool per repo and base.
+    pub name: &'static str,
+    /// The place is for one agent step at a time, and given back in between. Otherwise the run
+    /// has its place from its start to its end.
+    pub per_agent_step: bool,
+    /// There is one pool per repo and base branch ([`merge_pool`]).
+    pub per_base: bool,
+}
+
+/// Which pool the queue's runs of `kind` use. Everything that decides it asks here. A run
+/// started outside the queue takes no place at all.
+pub fn pool_of(kind: RunKind) -> RunPool {
+    match kind {
+        RunKind::Check => RunPool {
+            name: CHECK_POOL,
+            per_agent_step: true,
+            per_base: false,
+        },
+        RunKind::Ticket => RunPool {
+            name: AGENT_POOL,
+            per_agent_step: true,
+            per_base: false,
+        },
+        // Its agent steps take no `agent` place, so one can run beside a ticket run's.
+        RunKind::Merge => RunPool {
+            name: MERGE_POOL,
+            per_agent_step: false,
+            per_base: true,
+        },
+    }
+}
+
+/// The kind of run `phase` starts.
+pub fn run_kind(phase: &PhaseName) -> RunKind {
+    match phase.as_str() {
+        CHECK_PHASE => RunKind::Check,
+        MERGE_PHASE => RunKind::Merge,
+        _ => RunKind::Ticket,
+    }
+}
 
 /// How many failed or expired claims park an item for a person.
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -117,6 +171,40 @@ pub struct ConductorItem {
     /// [`ResumeFrom`](runkon_queue::ResumeFrom) of the item carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_from_step: Option<String>,
+    /// What blocks the ticket was done when it was last looked at. GitHub has to be asked for
+    /// that, so a reader that may not wait for it goes by this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unblocked: bool,
+}
+
+impl ConductorItem {
+    /// A ticket that is only queued: no run, worktree or PR yet.
+    pub fn new(
+        repo_id: impl Into<String>,
+        ticket_id: impl Into<String>,
+        base_branch: impl Into<String>,
+        workflow: impl Into<String>,
+    ) -> Self {
+        ConductorItem {
+            repo_id: repo_id.into(),
+            ticket_id: ticket_id.into(),
+            base_branch: base_branch.into(),
+            workflow: workflow.into(),
+            worktree_id: None,
+            pr_number: None,
+            already_fixed: None,
+            sign_off: None,
+            runs: PhaseRuns::default(),
+            check: None,
+            waits_behind: None,
+            hold_merge: None,
+            after_ticket_id: None,
+            hold: None,
+            hold_ended: None,
+            resume_from_step: None,
+            unblocked: false,
+        }
+    }
 }
 
 /// Conductor's phases, the same for every item.
@@ -126,14 +214,27 @@ pub struct ConductorItem {
 /// [`pool_specs`] sizes the default, so a host that forgets to gets an unknown-pool error
 /// instead of one merge at a time across all repos.
 pub fn phases() -> Phases {
+    let phase = |name: &str, workflow: &str| {
+        let pool = pool_of(run_kind(&name.into()));
+        let def = PhaseDef::new(name, workflow, pool.name);
+        if pool.per_agent_step {
+            def.running_agents()
+        } else {
+            def
+        }
+    };
     Phases::new(vec![
-        PhaseDef::new(CHECK_PHASE, CHECK_WORKFLOW, CHECK_POOL)
-            .running_agents()
+        // Preparatory: a ticket that was only checked hasn't started, for `queue move --first`.
+        phase(CHECK_PHASE, CHECK_WORKFLOW)
             .optional()
-            .remembered(),
-        PhaseDef::new(RUN_PHASE, DEFAULT_WORKFLOW, AGENT_POOL).running_agents(),
-        // Not `running_agents`: it keeps its place for the whole run, gates included.
-        PhaseDef::new(MERGE_PHASE, MERGE_WORKFLOW, MERGE_POOL).finishing(),
+            .remembered()
+            .preparatory(),
+        phase(RUN_PHASE, DEFAULT_WORKFLOW),
+        // It has its place for the whole run, except while a person is asked something: other
+        // merges pass it then (#3855).
+        phase(MERGE_PHASE, MERGE_WORKFLOW)
+            .finishing()
+            .yielding_at_gates(),
     ])
     .expect("the phases are named, unique and have workflows")
 }

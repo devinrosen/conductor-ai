@@ -8,7 +8,7 @@ const FIXED_BY: &str = "d0e341df (#3624)";
 const EVIDENCE: &str = "https://github.com/test/repo/issues/1#issuecomment-9";
 
 /// alpha#1 failed at `verify`, with alpha#2 and beta#1 behind it.
-fn parked_chain() -> Fixture {
+pub(super) fn parked_chain() -> Fixture {
     let f = Fixture::new(2);
     f.add_beta();
     f.block("alpha#1", "alpha#2");
@@ -206,7 +206,7 @@ fn the_empty_notice_fires_once_each_time_the_queue_runs_out() {
 // ---------------------------------------------------------------------------------------
 
 /// alpha#1 failed at `verify` and alpha#2 runs.
-fn first_run_failed() -> Fixture {
+pub(super) fn first_run_failed() -> Fixture {
     let f = Fixture::new(2);
     f.settle();
     f.run_fails(1, "boom");
@@ -281,19 +281,13 @@ fn a_base_that_does_not_merge_into_the_worktree_fails_the_retry() {
     assert_eq!(f.runs(), 2);
 }
 
-/// Not as the live queue says it, which names the other item and why it failed: "alpha#2, which
-/// it waited on, failed: failed at verify: tests failed".
-///
-/// runkon ends the wait itself, and its `ParkReason::AfterEnded` holds the other item's id and
-/// only the kind of its end. To say why, runkon needs the other item's park reason in
-/// `AfterEnded` (or a question to the host about the text).
 #[test]
-fn gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why() {
+fn a_waiting_retry_fails_with_the_other_item_and_says_why() {
     type End = fn(&Fixture);
     let cases: [(End, &str); 3] = [
         (
             |f| f.run_fails(2, "tests failed"),
-            "the item it waited for failed",
+            "alpha#2, which it waited on, failed: failed at verify: tests failed",
         ),
         (
             |f| {
@@ -301,9 +295,12 @@ fn gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why() {
                 let text = "not merged: review pipeline changed; a person must approve the PR";
                 f.stop_run(&merge, "check-pr-ready", text);
             },
-            "the item it waited for needs a person",
+            "alpha#2, which it waited on, needs a sign-off",
         ),
-        (|f| f.remove(2), "the item it waited for left the queue"),
+        (
+            |f| f.remove(2),
+            "alpha#2 left the queue before it merged; retry this one again",
+        ),
     ];
     for (end, want) in cases {
         let f = first_run_failed();
@@ -414,7 +411,7 @@ impl Fixture {
 }
 
 /// alpha#1's run found it already fixed, with alpha#2 waiting on it. Also the run.
-fn already_fixed_with_a_dependent() -> (Fixture, String) {
+pub(super) fn already_fixed_with_a_dependent() -> (Fixture, String) {
     let f = Fixture::new(2);
     f.block("alpha#1", "alpha#2");
     f.settle();

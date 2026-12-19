@@ -3,20 +3,20 @@
 //!
 //! When the queue sees a merge into a base (its own `verify-and-merge` completing, or an item's
 //! PR merged outside the queue), every other `approved` item on that repo and base gets a base
-//! check before its turn ([`on_merged`]). The check ([`check_base`]) merges the new
+//! check before its turn ([`queue_checks_of`]). The check ([`check_base`]) merges the new
 //! `origin/<base>` into the item's PR branch, runs the build `verify.toml` chooses
 //! ([`build_plan`]) and pushes a clean result. A conflict or a failed build resets the merge and
 //! parks the item from the merge lane with the conflicting files or the compiler errors, so its
 //! `verify-and-merge` never starts.
 //!
-//! The checks make no agent calls and take no usage admission or `max_concurrent` slot. They run
-//! one at a time on a thread ([`ThreadCheck`]), only while no merge uses the lane, and the base's
-//! next merge waits for them ([`super::runner`]'s `start_merge`).
+//! The checks make no agent calls and take no usage admission and no pool place. They run one at
+//! a time on a thread ([`ThreadCheck`]), only while no merge is going on that base, and the base's
+//! next merge waits for them ([`super::runkon::passes`]).
 //!
-//! The check's hold on the lane is the runner's alone: [`Lanes`] reads the database and doesn't
-//! see it. So a merge whose gate a person answers while a check runs continues alongside it.
-//! They work in different worktrees, and when that merge completes, the items on its base are
-//! checked again, the one in flight included, so none is left judged against the old base.
+//! The check's hold on the base is the runner's alone: the pools don't show it. So a merge whose
+//! gate a person answers while a check runs continues alongside it. They work in different
+//! worktrees, and when that merge completes, the items on its base are checked again, the one in
+//! flight included, so none is left judged against the old base.
 //!
 //! A check that couldn't be carried out (a fetch, the build's launch or the push failed) parks
 //! nothing and is reported as the runner's error.
@@ -29,17 +29,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
-use rusqlite::Connection;
-
 use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
-use super::follow_up::{CheckOutcome, FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
-use super::lane::Lanes;
-use super::runner::{merge_hold, note_error, park, ParkSpec, QueueHost, RunnerState, TickReport};
-use super::{
-    find_item, get_item, item_worktree, list_items, set_merge_run, ParkedFrom, QueueItem,
-    QueueState,
-};
-use crate::config::Config;
+use super::follow_up::{CheckOutcome, FollowUps, PendingCheck};
+use super::{QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::pipeline::verify_config::{
     load_verify_config, shell_quote, PrebuildSettings, VerifyConfig, VERIFY_CONFIG_PATH,
@@ -59,30 +51,6 @@ const TAIL_LINES: usize = 30;
 /// the same lane.
 pub(crate) fn lane_key(item: &QueueItem) -> String {
     format!("{}\0{}", item.repo_id, item.base_branch)
-}
-
-/// `merged` just merged into its base: queue a base check for every other `approved` item on the
-/// same repo and base, in queue order. A failure is noted in `report`.
-pub(super) fn on_merged(
-    conn: &Connection,
-    state: &mut RunnerState,
-    merged: &QueueItem,
-    report: &mut TickReport,
-) {
-    if let Err(e) = queue_checks(conn, state, merged) {
-        note_error(
-            report,
-            format!(
-                "queueing the base checks after {} merged: {e}",
-                merged.label()
-            ),
-        );
-    }
-}
-
-fn queue_checks(conn: &Connection, state: &mut RunnerState, merged: &QueueItem) -> Result<()> {
-    queue_checks_of(&mut state.follow_ups, list_items(conn)?, merged);
-    Ok(())
 }
 
 /// Queue a base check in `follow_ups` for each of `items` that is `approved` on the base `merged`
@@ -117,224 +85,9 @@ pub(super) fn queue_checks_of(
     follow_ups.on_finished(&lane_key(merged), later.into_iter().map(|i| i.id));
 }
 
-/// The tick's step: act on the check in flight, then start the next one when the lane is free.
-pub(super) fn run_base_checks(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    state: &mut RunnerState,
-    report: &mut TickReport,
-) {
-    if state.follow_ups.is_idle() {
-        return;
-    }
-    let mut db = DbHost {
-        conn,
-        config,
-        host,
-        errors: Vec::new(),
-    };
-    let events = state.follow_ups.step(&mut db);
-    record(conn, report, events, db.errors);
-}
-
-/// Act on the check in flight once it is done, starting no other: a runner that stops waits
-/// through this so it leaves no half-done merge in a worktree.
-pub(super) fn finish_in_flight(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    state: &mut RunnerState,
-    report: &mut TickReport,
-) {
-    let mut db = DbHost {
-        conn,
-        config,
-        host,
-        errors: Vec::new(),
-    };
-    let events = state.follow_ups.poll_in_flight(&mut db);
-    record(conn, report, events, db.errors);
-}
-
-fn record(
-    conn: &Connection,
-    report: &mut TickReport,
-    events: Vec<FollowUpEvent>,
-    errors: Vec<String>,
-) {
-    let label = |id: &str| {
-        find_item(conn, id)
-            .ok()
-            .flatten()
-            .map_or_else(|| id.to_string(), |i| i.label())
-    };
-    for event in events {
-        match event {
-            FollowUpEvent::Started { item } => {
-                tracing::info!("queue runner: {}: base check started", label(&item));
-                report.base_checks.push(item);
-            }
-            FollowUpEvent::Passed { item, note } => tracing::info!(
-                "queue runner: {}: base check passed{}",
-                label(&item),
-                note.map(|n| format!(" ({n})")).unwrap_or_default()
-            ),
-            FollowUpEvent::Skipped { item, reason } => {
-                tracing::info!(
-                    "queue runner: {}: base check skipped: {reason}",
-                    label(&item)
-                )
-            }
-            FollowUpEvent::Errored { item, reason } => note_error(
-                report,
-                format!("the base check of {}: {reason}", label(&item)),
-            ),
-            FollowUpEvent::Dropped { item } => tracing::info!(
-                "queue runner: {}: no base check: it is no longer approved, is held or has a \
-                 live run",
-                label(&item)
-            ),
-            FollowUpEvent::Failed {
-                item,
-                reason,
-                park_error: None,
-            } => {
-                tracing::info!(
-                    "queue runner: {}: base check failed: {reason}",
-                    label(&item)
-                );
-                report.moved.push(item);
-            }
-            FollowUpEvent::Failed {
-                item,
-                reason,
-                park_error: Some(e),
-            } => note_error(
-                report,
-                format!(
-                    "parking {} after its base check failed ({reason}): {e}",
-                    label(&item)
-                ),
-            ),
-        }
-    }
-    for e in errors {
-        note_error(report, e);
-    }
-}
-
 /// The reason an item parks with whose check failed with `reason`.
 pub(super) fn park_reason(base: &str, reason: &str) -> String {
     format!("after a merge into {base}: {reason}")
-}
-
-/// The follow-up host over the queue's database.
-struct DbHost<'a> {
-    conn: &'a Connection,
-    config: &'a Config,
-    host: &'a dyn QueueHost,
-    errors: Vec<String>,
-}
-
-impl DbHost<'_> {
-    /// Still `approved`, with a worktree, no live `verify-and-merge` run and no
-    /// `[[queue.hold_merge]]` rule that holds it for a person to merge.
-    fn needs_check(&self, item_id: &str) -> Result<bool> {
-        use crate::workflow::{classify_run, RunClass};
-
-        let Some(item) = find_item(self.conn, item_id)? else {
-            return Ok(false);
-        };
-        if item.state != QueueState::Approved || item.worktree_id.is_none() {
-            return Ok(false);
-        }
-        if let Some(run_id) = item.merge_run_id.as_deref() {
-            if matches!(classify_run(self.conn, run_id)?, RunClass::Live { .. }) {
-                return Ok(false);
-            }
-        }
-        // Rules that can't be read are `start_merge`'s to report: it parks the item.
-        Ok(matches!(
-            merge_hold(self.conn, self.config, &item),
-            Ok(None)
-        ))
-    }
-
-    fn park_item(&self, item_id: &str, reason: &str) -> Result<()> {
-        let item = get_item(self.conn, item_id)?;
-        // Something else moved it while the check ran: its new state decides.
-        if item.state != QueueState::Approved {
-            tracing::info!(
-                "queue runner: {}: not parked after its base check failed: it is {} now",
-                item.label(),
-                item.state
-            );
-            return Ok(());
-        }
-        // After `queue approve` the item still has the refused run's id; this park has none.
-        if item.merge_run_id.is_some() {
-            set_merge_run(self.conn, item_id, None)?;
-        }
-        let item = get_item(self.conn, item_id)?;
-        let reason = park_reason(&item.base_branch, reason);
-        park(
-            self.conn,
-            self.config,
-            self.host,
-            &item,
-            &ParkSpec {
-                reason: &reason,
-                from: ParkedFrom::Merge,
-                sign_off_needed: false,
-                run_id: None,
-                failed_step: None,
-                already_fixed: None,
-            },
-        )
-    }
-}
-
-impl FollowUpHost for DbHost<'_> {
-    fn eligible(&mut self, _lane: &str, item: &str) -> bool {
-        self.needs_check(item).unwrap_or_else(|e| {
-            self.errors
-                .push(format!("deciding whether {item} needs a base check: {e}"));
-            false
-        })
-    }
-
-    /// The merge lane is machine-wide: free when no merge uses it or waits to continue in it.
-    fn lane_free(&mut self, _lane: &str) -> bool {
-        let read = list_items(self.conn).and_then(|items| Lanes::read(self.conn, &items, false));
-        match read {
-            // No `merging` item has the empty id, so this asks about every merge.
-            Ok(lanes) => lanes.blocker("").is_none(),
-            Err(e) => {
-                self.errors
-                    .push(format!("reading the merge lane for a base check: {e}"));
-                false
-            }
-        }
-    }
-
-    fn start(
-        &mut self,
-        _lane: &str,
-        item_id: &str,
-    ) -> std::result::Result<Box<dyn PendingCheck>, String> {
-        let item = get_item(self.conn, item_id).map_err(|e| e.to_string())?;
-        let worktree = item_worktree(self.conn, self.config, &item)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no worktree recorded for {}", item.label()))?;
-        self.host
-            .start_base_check(self.conn, self.config, &item, &worktree)
-            .map_err(|e| format!("starting the base check of {}: {e}", item.label()))
-    }
-
-    fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String> {
-        self.park_item(item, reason).map_err(|e| e.to_string())
-    }
 }
 
 /// A base check running on its own thread, which touches no database.

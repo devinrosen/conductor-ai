@@ -18,8 +18,7 @@ use crate::worktree::WorktreeManager;
 use runkon_flow::dsl::WorkflowDef;
 
 use super::types::{
-    PendingRunStart, SpawnHeartbeatResumeParams, WorkflowExecStandalone, WorkflowResumeInput,
-    WorkflowResumeStandalone,
+    PendingRunStart, WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone,
 };
 use super::WorkflowResult;
 use super::{WorkflowRunStatus, WorkflowStepStatus};
@@ -1085,20 +1084,68 @@ fn finalize_driver(
 }
 
 /// The pool store of a run started by a queue, or `None` for any other run, whose steps then take
-/// no places. A queue's run says which pool its agent steps use or brings a place; a child run
-/// copies the pool from its parent's config.
+/// no places. A queue's run says which pool its agent steps use, brings a place, or names the
+/// place to give back at its gates. A child run uses its parent's store ([`ParentRun`]).
 ///
 /// Opened with no capacities of its own: the queue's runner recorded them in the database.
 fn run_pool_store(
     db: &std::path::Path,
     exec_config: &runkon_flow::types::WorkflowExecConfig,
 ) -> Result<Option<Arc<dyn runkon_pool::PoolStore>>> {
-    if exec_config.agent_pool.is_none() && exec_config.start_place.is_none() {
+    if exec_config.agent_pool.is_none()
+        && exec_config.start_place.is_none()
+        && exec_config.gate_place.is_none()
+    {
         return Ok(None);
     }
     let store = runkon_pool::SqlitePoolStore::open(db, Vec::new())
         .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))?;
     Ok(Some(Arc::new(store)))
+}
+
+/// The run that starts or resumes a child run, in the same process.
+pub(crate) struct ParentRun<'a> {
+    /// The engine's context for the child. It carries the places the run tree holds and its
+    /// share of the root's gate place.
+    pub ctx: &'a runkon_flow::engine::ChildWorkflowContext,
+    /// The parent's pool store ([`run_pool_store`]).
+    pub pools: Option<Arc<dyn runkon_pool::PoolStore>>,
+}
+
+/// Run `state` as a child of `parent`. `FlowEngine::run` would lose the places the parent's run
+/// tree holds: the child could wait for a pool its parent holds, and keep the root's gate place
+/// while it waits for a person (#4085).
+fn run_as_child(
+    engine: &runkon_flow::FlowEngine,
+    def: &WorkflowDef,
+    state: runkon_flow::engine::ExecutionState,
+    parent: &runkon_flow::engine::ChildWorkflowContext,
+) -> runkon_flow::engine_error::Result<WorkflowResult> {
+    // `run_child` takes these from the context. The child's own differ from the parent's.
+    let mut ctx = parent.clone();
+    ctx.run_ctx = state.run_ctx;
+    ctx.extra_plugin_dirs = state.extra_plugin_dirs;
+    ctx.model = state.model;
+    ctx.exec_config = state.exec_config;
+    // The engine was built with the child's sinks, and adds these to them.
+    ctx.event_sinks = Arc::from(Vec::new());
+
+    let mut input = runkon_flow::ChildRunInput::new(
+        state.workflow_run_id,
+        state.persistence,
+        state.action_registry,
+        state.registry,
+        state.script_env_provider,
+        state.depth,
+        state.cancellation,
+    );
+    input.child_runner = state.child_runner;
+    input.schema_resolver = state.schema_resolver;
+    input.as_identity = state.default_as_identity;
+    input.target_label = state.target_label;
+    input.triggered_by_hook = state.triggered_by_hook;
+    input.inputs_override = Some(state.inputs);
+    engine.run_child(def, input, &ctx)
 }
 
 /// Build a [`runkon_flow::FlowEngine`] with all gate resolvers registered.
@@ -1249,9 +1296,10 @@ fn build_rk_engine_components(
     fresh_children: super::runkon_bridge::FreshChildren,
     smoke: Option<&super::SmokeStop>,
     follower: Arc<crate::pipeline::PinFollower>,
+    pools: Option<Arc<dyn runkon_pool::PoolStore>>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
-        super::slot_hold::SlotHoldPersistence::new(Arc::clone(shared_conn), config.clone()),
+        super::engine_store::ConductorPersistence::new(Arc::clone(shared_conn)),
     );
     let action_registry = Arc::new(match smoke {
         Some(s) => super::runkon_bridge::build_rk_smoke_action_registry(s.clone()),
@@ -1272,7 +1320,8 @@ fn build_rk_engine_components(
         )
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
-        .with_pin_follower(Some(follower)),
+        .with_pin_follower(Some(follower))
+        .with_pools(pools),
     );
     RkEngineComponents {
         persistence,
@@ -1440,6 +1489,21 @@ fn exec_pipeline(params: &WorkflowExecStandalone) -> Result<crate::pipeline::Run
 /// caller does not need to share a `&Connection` or know about internal engine
 /// types.  Designed for use in background threads (TUI, web, CLI sub-commands).
 pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<WorkflowResult> {
+    execute_workflow(params, None)
+}
+
+/// [`execute_workflow_standalone`] for a child run of `parent`.
+pub(crate) fn execute_child_workflow(
+    params: &WorkflowExecStandalone,
+    parent: &ParentRun<'_>,
+) -> Result<WorkflowResult> {
+    execute_workflow(params, Some(parent))
+}
+
+fn execute_workflow(
+    params: &WorkflowExecStandalone,
+    parent: Option<&ParentRun<'_>>,
+) -> Result<WorkflowResult> {
     let db = exec_db_path(params);
     let shared_conn = Arc::new(std::sync::Mutex::new(crate::db::open_database(&db)?));
     let pipeline = exec_pipeline(params)?;
@@ -1457,7 +1521,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         )?;
         setup
     };
-    run_engine(params, None, &db, &shared_conn, pipeline, setup)
+    run_engine(params, None, parent, &db, &shared_conn, pipeline, setup)
 }
 
 /// Create the run `params` describes and leave it `pending`, with no engine (#4020): a queue
@@ -1527,6 +1591,7 @@ pub fn drive_pending_run(pending: &PendingRunStart) -> Result<Option<WorkflowRes
     run_engine(
         &params,
         Some(&pending.start),
+        None,
         &db,
         &shared_conn,
         pipeline,
@@ -1870,6 +1935,7 @@ fn create_run(
 fn run_engine(
     params: &WorkflowExecStandalone,
     start: Option<&runkon_queue::RunStart>,
+    parent: Option<&ParentRun<'_>>,
     db: &std::path::Path,
     shared_conn: &Arc<std::sync::Mutex<Connection>>,
     pipeline: crate::pipeline::RunPipeline,
@@ -1894,6 +1960,15 @@ fn run_engine(
     // Reuse the snapshot JSON already computed during setup to avoid a second serialization.
     let rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
 
+    let mut rk_exec_config = params.exec_config.clone();
+    if let Some(start) = start {
+        start.apply(&mut rk_exec_config);
+    }
+    let pools = match parent {
+        Some(parent) => parent.pools.clone(),
+        None => run_pool_store(db, &rk_exec_config)?,
+    };
+
     let follower = new_pin_follower(
         &pipeline,
         &params.working_dir,
@@ -1915,6 +1990,7 @@ fn run_engine(
         super::runkon_bridge::FreshChildren::None,
         params.smoke.as_ref(),
         follower.clone(),
+        pools.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -1954,11 +2030,6 @@ fn run_engine(
         follower,
     );
 
-    let mut rk_exec_config = params.exec_config.clone();
-    if let Some(start) = start {
-        start.apply(&mut rk_exec_config);
-    }
-    let pools = run_pool_store(db, &rk_exec_config)?;
     if params.smoke.is_some() {
         // A smoke run is an engine dry run: runkon skips every script step
         // ("dry-run: script not executed") and auto-approves gates, so nothing
@@ -2018,7 +2089,11 @@ fn run_engine(
         enabled: params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run,
     };
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
-    let rk_result = match engine.run(&rk_def, &mut rk_state) {
+    let ran = match parent {
+        Some(parent) => run_as_child(&engine, &rk_def, rk_state, parent.ctx),
+        None => engine.run(&rk_def, &mut rk_state),
+    };
+    let rk_result = match ran {
         Ok(r) => r,
         Err(e) => {
             usage_watch.on_engine_error(&e);
@@ -2115,7 +2190,9 @@ pub fn validate_resume_preconditions(
     }
     if matches!(status, WorkflowRunStatus::Running) {
         return Err(ConductorError::Workflow(
-            "Cannot resume a workflow run that is already running.".to_string(),
+            "Cannot resume a workflow run that is already running. If its process died, start the \
+             queue runner (`conductor queue run`): it resumes dead runs."
+                .to_string(),
         ));
     }
     if restart && from_step.is_some() {
@@ -2168,151 +2245,7 @@ fn resume_standalone(
         usage_admission: params.usage_admission.clone(),
     };
 
-    resume_workflow_with(&input, pools)
-}
-
-/// Build the standard [`WorkflowResumeStandalone`] for a watchdog-spawned resume.
-///
-/// Centralises the five constant fields so `spawn_workflow_resume` and
-/// `spawn_heartbeat_resume` share one construction path.
-fn make_resume_params(
-    config: Config,
-    run_id: String,
-    conductor_bin_dir: Option<std::path::PathBuf>,
-    db_path: Option<std::path::PathBuf>,
-) -> WorkflowResumeStandalone {
-    WorkflowResumeStandalone {
-        config,
-        workflow_run_id: run_id,
-        model: None,
-        runtime: None,
-        from_step: None,
-        restart: false,
-        db_path,
-        conductor_bin_dir,
-        shutdown: None,
-        event_sinks: vec![],
-        usage_admission: crate::workflow::UsageAdmission::Skip,
-    }
-}
-
-fn make_panic_sinks(db_path: std::path::PathBuf) -> Vec<Arc<dyn runkon_flow::EventSink>> {
-    vec![Arc::new(super::panic_db_sink::PanicDbSink::new(db_path))]
-}
-
-/// Spawn a background thread to resume a workflow run.
-///
-/// Designed for the TUI/CLI watchdog callers so they are not blocked and the
-/// WorkflowManager (data-access layer) does not need to call engine-layer code.
-///
-/// `db_path` is the database the run lives in; `None` means the default conductor
-/// database. Callers holding a connection should pass
-/// [`crate::db::connection_db_path`] so a temp database is never swapped for the
-/// real one.
-///
-/// Returns the thread `JoinHandle` so callers can optionally join for testing;
-/// production callers may drop it to detach.
-pub fn spawn_workflow_resume(
-    run_id: String,
-    config: Arc<Config>,
-    conductor_bin_dir: Option<std::path::PathBuf>,
-    db_path: Option<std::path::PathBuf>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let db_path = db_path.unwrap_or_else(crate::config::db_path);
-        let params = make_resume_params(
-            (*config).clone(),
-            run_id.clone(),
-            conductor_bin_dir,
-            Some(db_path.clone()),
-        );
-        let run_id_inner = run_id.clone();
-        let sinks = make_panic_sinks(db_path.clone());
-        runkon_flow::run_with_per_run_log(
-            &run_id,
-            crate::config::workflow_log_dir(),
-            sinks,
-            std::panic::AssertUnwindSafe(move || {
-                if let Err(e) = resume_workflow_standalone(&params) {
-                    tracing::warn!(run_id = %run_id_inner, "spawn_workflow_resume: auto-resume failed: {e}");
-                }
-            }),
-        );
-    })
-}
-
-/// Spawn a background thread to resume a heartbeat-stuck workflow run.
-///
-/// Fires `fire_heartbeat_stuck_failed_notification` on failure so callers do
-/// not need to inline this notification logic.
-///
-/// Returns the thread `JoinHandle` so callers can optionally wait for
-/// completion (production callers may drop it to detach).
-pub fn spawn_heartbeat_resume(p: SpawnHeartbeatResumeParams) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let effective_db = p.db_path.clone().unwrap_or_else(crate::config::db_path);
-        let params = make_resume_params(
-            p.config.clone(),
-            p.run_id.clone(),
-            p.conductor_bin_dir,
-            Some(effective_db.clone()),
-        );
-        let run_id = p.run_id.clone();
-        let db_path = effective_db.clone();
-        let sinks = make_panic_sinks(db_path.clone());
-        runkon_flow::run_with_per_run_log(
-            &run_id,
-            crate::config::workflow_log_dir(),
-            sinks,
-            std::panic::AssertUnwindSafe(move || {
-                if let Err(e) = resume_workflow_standalone(&params) {
-                    tracing::warn!(run_id = %p.run_id, "spawn_heartbeat_resume: auto-resume failed: {e}");
-                    match crate::db::open_database(&effective_db) {
-                        Ok(db) => {
-                            crate::notify::fire_heartbeat_stuck_failed_notification(
-                                &db,
-                                &p.config.notifications,
-                                p.config.notify_hooks(),
-                                std::sync::Arc::new(crate::notify::SqliteDedupStore::default_db()),
-                                &p.run_id,
-                                &p.workflow_name,
-                                p.target_label.as_deref(),
-                                &e.to_string(),
-                            );
-                        }
-                        Err(db_err) => {
-                            tracing::warn!(
-                                run_id = %p.run_id,
-                                error = %db_err,
-                                "spawn_heartbeat_resume: could not open DB to fire stuck-run notification"
-                            );
-                        }
-                    }
-                }
-            }),
-        );
-    })
-}
-
-/// Spawn a resume thread for each claimed run ID.
-///
-/// Consolidates the claim-then-spawn loop used by TUI and CLI watchdogs so
-/// the pattern lives in one place. `db_path` is passed to each
-/// [`spawn_workflow_resume`]; `None` means the default conductor database.
-pub fn spawn_claimed_runs(
-    claimed: Vec<String>,
-    config: Arc<Config>,
-    conductor_bin_dir: Option<std::path::PathBuf>,
-    db_path: Option<std::path::PathBuf>,
-) {
-    for run_id in claimed {
-        spawn_workflow_resume(
-            run_id,
-            Arc::clone(&config),
-            conductor_bin_dir.clone(),
-            db_path.clone(),
-        );
-    }
+    resume_workflow_with(&input, pools, None)
 }
 
 /// Resume a failed or stalled workflow run from the point of failure.
@@ -2321,14 +2254,23 @@ pub fn spawn_claimed_runs(
 /// the skip set from completed steps, resets failed steps to pending, and
 /// re-enters the execution loop.
 pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult> {
-    resume_workflow_with(input, &Default::default())
+    resume_workflow_with(input, &Default::default(), None)
 }
 
-/// [`resume_workflow`], taking the run's pool settings (`agent_pool`, `pool_priority` and
-/// `start_place`) from `pools`. Its other fields aren't read.
-pub(crate) fn resume_workflow_with(
+/// [`resume_workflow`] for a child run of `parent`, with the parent's pool settings.
+pub(crate) fn resume_child_workflow(
+    input: &WorkflowResumeInput<'_>,
+    parent: &ParentRun<'_>,
+) -> Result<WorkflowResult> {
+    resume_workflow_with(input, &parent.ctx.exec_config, Some(parent))
+}
+
+/// [`resume_workflow`], taking the run's pool settings (`agent_pool`, `pool_priority`,
+/// `start_place` and `gate_place`) from `pools`. Its other fields aren't read.
+fn resume_workflow_with(
     input: &WorkflowResumeInput<'_>,
     pools: &runkon_flow::types::WorkflowExecConfig,
+    parent: Option<&ParentRun<'_>>,
 ) -> Result<WorkflowResult> {
     let config = input.config;
     let db = input.db_path.clone().unwrap_or_else(crate::config::db_path);
@@ -2497,6 +2439,9 @@ pub(crate) fn resume_workflow_with(
             }
         }
 
+        // After a reboot a dead engine's PID can belong to another program (#3855).
+        crate::workflow::clear_recycled_pids(conn, &wf_run.id)?;
+
         // Warn if any running steps have live subprocesses — terminate_subprocesses
         // (called inside mark_interrupted_steps_failed below) will kill them, but the warning
         // helps diagnose concurrent executor races (see issue #2221).
@@ -2569,9 +2514,12 @@ pub(crate) fn resume_workflow_with(
             skip_count
         };
 
-        // The resumed engine opens a new gate row: the one the dead engine waited at must
-        // neither be shown nor answered any more (#3855).
-        crate::workflow::supersede_waiting_gates(conn, &wf_run.id)?;
+        // A plain resume goes on at the gate the dead engine waited at, so that its time limit
+        // and an answer given meanwhile count. One that runs earlier steps again asks again
+        // later, and until then the old gate must neither be shown nor answered (#3855).
+        if input.restart || input.from_step.is_some() {
+            crate::workflow::supersede_waiting_gates(conn, &wf_run.id)?;
+        }
 
         // Reset run status to Running, under a grace lease so the dead-parent
         // reaper can't fail it before the engine takes ownership (#3076). This conductor-owned
@@ -2632,6 +2580,10 @@ pub(crate) fn resume_workflow_with(
         crate::workflow::set_workflow_run_inputs(&guard, &wf_run.id, &resume_inputs)?;
     }
 
+    let pool_store = match parent {
+        Some(parent) => parent.pools.clone(),
+        None => run_pool_store(&db, pools)?,
+    };
     let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,
@@ -2647,6 +2599,7 @@ pub(crate) fn resume_workflow_with(
         fresh_children,
         None,
         follower.clone(),
+        pool_store.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2702,6 +2655,7 @@ pub(crate) fn resume_workflow_with(
             agent_pool: pools.agent_pool.clone(),
             pool_priority: pools.pool_priority,
             start_place: pools.start_place.clone(),
+            gate_place: pools.gate_place.clone(),
             ..runkon_flow::types::WorkflowExecConfig::default()
         },
         inputs: resume_inputs,
@@ -2726,7 +2680,7 @@ pub(crate) fn resume_workflow_with(
         &wf_run.workflow_name,
         repo_owner,
         None,
-        run_pool_store(&db, pools)?,
+        pool_store,
     )?;
 
     let exec_started = chrono::Utc::now();
@@ -2740,7 +2694,12 @@ pub(crate) fn resume_workflow_with(
         enabled: wf_run.parent_workflow_run_id.is_none() && !wf_run.dry_run,
     };
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
-    let rk_result = match engine.resume(&rk_def, &mut rk_state) {
+    let resumed = match parent {
+        // With the places the parent's run tree holds, as in [`run_as_child`].
+        Some(parent) => engine.resume_child(&rk_def, &mut rk_state, parent.ctx),
+        None => engine.resume(&rk_def, &mut rk_state),
+    };
+    let rk_result = match resumed {
         Ok(r) => r,
         Err(e) => {
             usage_watch.on_engine_error(&e);
@@ -2832,6 +2791,16 @@ mod tests {
             ..Default::default()
         };
         assert!(opens(&placed).is_some());
+        // A merge run: no agent pool, only a place to give back at its gates.
+        let merging = WorkflowExecConfig {
+            gate_place: Some(runkon_flow::types::GatePlace {
+                pool: runkon_pool::PoolKey::new("merge:r/main"),
+                holder: runkon_pool::Holder::queue_item("i", "merge"),
+                priority: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(opens(&merging).is_some());
     }
 
     #[test]
@@ -3432,106 +3401,6 @@ mod tests {
         ] {
             assert_eq!(final_run_refusal(&status), None, "{status:?}");
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // spawn_heartbeat_resume
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn spawn_heartbeat_resume_failure_with_valid_db_fires_notification_without_panic() {
-        // Branch 1: resume fails (invalid run_id), DB opens successfully → notification fires.
-        use tempfile::NamedTempFile;
-        let db_file = NamedTempFile::new().unwrap();
-        let db_path = db_file.path().to_path_buf();
-        // Initialise the schema so open_database succeeds inside the spawned thread.
-        crate::test_helpers::seed_test_db_file(&db_path);
-
-        let handle = spawn_heartbeat_resume(SpawnHeartbeatResumeParams {
-            run_id: "nonexistent-run-id".to_string(),
-            workflow_name: "test-wf".to_string(),
-            target_label: None,
-            config: crate::config::Config::default(),
-            conductor_bin_dir: None,
-            db_path: Some(db_path),
-        });
-        handle
-            .join()
-            .expect("spawn_heartbeat_resume thread panicked");
-    }
-
-    #[test]
-    fn spawn_heartbeat_resume_failure_with_invalid_db_logs_warning_without_panic() {
-        // Branch 2: resume fails, DB open also fails (non-existent dir) → warning logged, no panic.
-        let handle = spawn_heartbeat_resume(SpawnHeartbeatResumeParams {
-            run_id: "nonexistent-run-id".to_string(),
-            workflow_name: "test-wf".to_string(),
-            target_label: None,
-            config: crate::config::Config::default(),
-            conductor_bin_dir: None,
-            db_path: Some(std::path::PathBuf::from(
-                "/nonexistent/path/that/cannot/be/opened/conductor.db",
-            )),
-        });
-        handle
-            .join()
-            .expect("spawn_heartbeat_resume thread panicked");
-    }
-
-    // -------------------------------------------------------------------------
-    // spawn_workflow_resume
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn spawn_workflow_resume_does_not_panic_on_invalid_run_id() {
-        // resume_workflow_standalone fails (run not found) → warning is logged, no panic.
-        let db = tempfile::NamedTempFile::new().unwrap();
-        let handle = spawn_workflow_resume(
-            "nonexistent-run-id".to_string(),
-            Arc::new(crate::config::Config::default()),
-            None,
-            Some(db.path().to_path_buf()),
-        );
-        handle
-            .join()
-            .expect("spawn_workflow_resume thread panicked");
-    }
-
-    // -------------------------------------------------------------------------
-    // spawn_claimed_runs
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn spawn_claimed_runs_empty_vec_is_noop() {
-        // Passing an empty claimed list must not panic and must spawn no threads.
-        // There's no observable side-effect to assert on, so this test just
-        // verifies the function returns without panicking.
-        spawn_claimed_runs(
-            vec![],
-            Arc::new(crate::config::Config::default()),
-            None,
-            None,
-        );
-    }
-
-    #[test]
-    fn spawn_claimed_runs_multi_id_does_not_panic() {
-        // Two non-existent run IDs: both resume attempts will fail (run not found),
-        // log a warning, and exit cleanly.  The function must not panic.
-        // We can't join the spawned threads here because spawn_claimed_runs doesn't
-        // return handles; we give the threads a moment to finish.
-        let db = tempfile::NamedTempFile::new().unwrap();
-        spawn_claimed_runs(
-            vec![
-                "nonexistent-run-a".to_string(),
-                "nonexistent-run-b".to_string(),
-            ],
-            Arc::new(crate::config::Config::default()),
-            None,
-            Some(db.path().to_path_buf()),
-        );
-        // Brief yield so spawned threads can finish before the test process exits.
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
     // -------------------------------------------------------------------------

@@ -23,7 +23,7 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
         Ok(entries) => entries,
         Err(e) => return tool_err(e),
     };
-    let runner = match runner::runner_status(&conductor.conn, &conductor.config) {
+    let runner = match runner::runner_status(&conductor.conn) {
         Ok(r) => r,
         Err(e) => return tool_err(e),
     };
@@ -98,7 +98,7 @@ pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
 
 /// Ask the live queue runner to stop starting items and exit; started runs keep going.
 pub(super) fn tool_queue_stop(conductor: &Conductor) -> CallToolResult {
-    match runner::request_stop(&conductor.conn, &conductor.config) {
+    match runner::request_stop(&conductor.conn) {
         Ok(stopped) => tool_ok(crate::queue_host::stop_message(stopped)),
         Err(e) => tool_err(e),
     }
@@ -116,7 +116,7 @@ pub(super) fn tool_queue_pause(
             .map(str::to_string),
         let_merges_finish: get_bool_arg(args, "let_merges_finish"),
     };
-    match crate::queue_host::pause(&conductor.conn, &conductor.config, &request) {
+    match crate::queue_host::pause(&conductor.conn, &request) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -295,7 +295,7 @@ pub(super) fn tool_queue_retry(
     let after = get_arg(args, "after")
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, &request, after) {
+    match crate::queue_host::retry(&conductor.conn, ticket, &request, after) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -705,12 +705,11 @@ mod tests {
             None,
         );
         let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
-        c.conn
-            .execute(
-                "UPDATE queue_items SET state = 'running', workflow_run_id = 'run1' WHERE id = ?1",
-                [&item.id],
-            )
-            .unwrap();
+        queue::edit_item(&c.conn, &item.id, |item| {
+            item.state = queue::QueueState::Running;
+            item.workflow_run_id = Some("run1".into());
+        })
+        .unwrap();
 
         // No runner: the item stays `running`, and its run's status shows (#3951).
         let status = status_json(&c, false);
@@ -809,14 +808,12 @@ mod tests {
             &args(json!({"repo": "alpha", "tickets": "1,2,3"})),
             &NothingMerged,
         );
-        for (label, state) in [("alpha#1", "merged"), ("alpha#2", "cancelled")] {
+        for (label, state) in [
+            ("alpha#1", queue::QueueState::Merged),
+            ("alpha#2", queue::QueueState::Closed),
+        ] {
             let item = queue::resolve_item(&c.conn, label).unwrap();
-            c.conn
-                .execute(
-                    "UPDATE queue_items SET state = ?2 WHERE id = ?1",
-                    [item.id.as_str(), state],
-                )
-                .unwrap();
+            queue::set_state(&c.conn, &item.id, state, None).unwrap();
         }
 
         let status = status_json(&c, false);
@@ -863,17 +860,9 @@ mod tests {
         let (_f, c) = make_test_conductor();
         assert!(text(&tool_queue_stop(&c)).contains("No queue runner is running"));
 
-        // A runner claimed by this (live) process with a fresh heartbeat.
-        c.conn
-            .execute(
-                "INSERT INTO queue_runner (id, pid, started_at, heartbeat_at) \
-                 VALUES (1, ?1, ?2, ?2)",
-                rusqlite::params![
-                    i64::from(std::process::id()),
-                    chrono::Utc::now().to_rfc3339()
-                ],
-            )
-            .unwrap();
+        // This (live) process is the runner.
+        let lease = chrono::Duration::hours(1);
+        queue::seed_runner(&c.conn, std::process::id(), "test", lease);
         let status = status_json(&c, false);
         assert_eq!(status["runner"]["running"], true);
         assert_eq!(status["runner"]["pid"], std::process::id());
@@ -890,13 +879,8 @@ mod tests {
     /// Park the queue item of `ticket` in `repo` by hand.
     fn park(c: &Conductor, label: &str, from: queue::ParkedFrom, on: Option<&str>) -> String {
         let item = queue::resolve_item(&c.conn, label).unwrap();
-        c.conn
-            .execute(
-                "UPDATE queue_items SET state = 'parked', parked_reason = 'failed at verify', \
-                 parked_from = ?2, parked_on = ?3 WHERE id = ?1",
-                rusqlite::params![item.id, from, on],
-            )
-            .unwrap();
+        let reason = "failed at verify";
+        queue::park_item(&c.conn, &item.id, reason, from, on, None, None).unwrap();
         item.id
     }
 

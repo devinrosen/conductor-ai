@@ -8,6 +8,12 @@ use super::super::log_parsing::try_recover_from_log;
 use super::super::types::AgentRun;
 use super::AgentManager;
 
+/// How long a `pending` run may wait for its process before it counts as never started.
+const NEVER_STARTED_AFTER_MINS: i64 = 10;
+
+/// `error` of a `pending` run whose process never took it.
+const NEVER_STARTED_MSG: &str = "the run's process never started it";
+
 impl<'a> AgentManager<'a> {
     /// Reap one orphaned run.
     ///
@@ -49,17 +55,61 @@ impl<'a> AgentManager<'a> {
         Ok(())
     }
 
+    /// Fail the `pending` runs that no engine ever took and whose process must be gone by now. Such
+    /// a run has no lease that could run out, and it keeps its agent run from being reaped, so
+    /// nothing else ends it. The run of a queue item is the queue runner's, which starts it again.
+    fn fail_runs_that_never_started(&self) -> Result<usize> {
+        let leases = ExpiredLeases::from_system();
+        // Right after a wake its process may not have had the time yet.
+        if leases == ExpiredLeases::Deferred {
+            return Ok(0);
+        }
+        let queued = serde_json::json!(crate::queue::live_run_ids(self.conn)?).to_string();
+        let changed = self.conn.execute(
+            &format!(
+                "UPDATE workflow_runs \
+                 SET status = 'failed', ended_at = :now, blocked_on = NULL, error = :error \
+                 WHERE status = 'pending' \
+                   AND datetime(started_at) <= datetime('now', '-' || :mins || ' minutes') \
+                   AND id NOT IN (SELECT value FROM json_each(:queued)) \
+                   AND parent_run_id NOT IN ( \
+                       SELECT id FROM agent_runs \
+                       WHERE status IN ('failed', 'completed', 'cancelled') \
+                   ) \
+                   AND {}",
+                leases.reapable_sql("workflow_runs")
+            ),
+            rusqlite::named_params! {
+                ":now": chrono::Utc::now().to_rfc3339(),
+                ":error": NEVER_STARTED_MSG,
+                ":mins": NEVER_STARTED_AFTER_MINS,
+                ":queued": queued,
+            },
+        )?;
+        if changed > 0 {
+            tracing::warn!("failed {changed} workflow run(s) whose process never started them");
+            record_missing_best_effort(self.conn);
+        }
+        Ok(changed)
+    }
+
     /// Mark non-terminal `workflow_runs` whose `parent_run_id` matches the given
     /// agent run as `failed`. This is called after an agent run is reaped so that
     /// any associated workflow runs do not remain stuck in a non-terminal state.
+    /// A run an engine owns, or that waits for a pool place, is left alone
+    /// ([`ExpiredLeases::reapable_sql`]): the queue runner resumes it.
     fn fail_child_workflow_runs(&self, agent_run_id: &str) -> Result<usize> {
         let now = chrono::Utc::now().to_rfc3339();
         let changed = self.conn.execute(
-            "UPDATE workflow_runs \
-             SET status = 'failed', ended_at = :ended_at, blocked_on = NULL, \
-                 error = 'parent agent run was orphaned and reaped' \
-             WHERE parent_run_id = :agent_run_id \
-               AND status IN ('running', 'waiting', 'pending')",
+            &format!(
+                "UPDATE workflow_runs \
+                 SET status = 'failed', ended_at = :ended_at, blocked_on = NULL, \
+                     error = 'parent agent run was orphaned and reaped' \
+                 WHERE parent_run_id = :agent_run_id \
+                   AND status IN ('running', 'waiting', 'pending') \
+                   AND {}",
+                ExpiredLeases::from_system().reapable_sql("workflow_runs")
+            ),
             rusqlite::named_params! { ":ended_at": now, ":agent_run_id": agent_run_id },
         )?;
         if changed > 0 {
@@ -79,9 +129,11 @@ impl<'a> AgentManager<'a> {
     ///
     /// Ownership-aware: a workflow run with a fresh `lease_until` (> now) is
     /// actively held by a live engine and must not be reaped even if its original
-    /// `parent_run_id` is terminal (the run may have been auto-resumed many times
+    /// `parent_run_id` is terminal (the run may have been resumed many times
     /// without rewriting `parent_run_id`). Only runs with an expired or absent
-    /// lease are eligible. See #2828.
+    /// lease are eligible. See #2828. Of those, a run an engine owned or that waits
+    /// for a pool place is the queue runner's to resume
+    /// ([`ExpiredLeases::reapable_sql`]).
     ///
     /// The lease is compared with `datetime()` on both sides: the engine writes
     /// `lease_until` as `datetime('now', '+N seconds')` (`YYYY-MM-DD HH:MM:SS`),
@@ -116,7 +168,7 @@ impl<'a> AgentManager<'a> {
                    WHERE status IN ('failed', 'completed', 'cancelled') \
                ) \
                AND {}",
-            leases.sql()
+            leases.reapable_sql("workflow_runs")
         );
         let changed = self.conn.execute(
             &sql,
@@ -146,6 +198,8 @@ impl<'a> AgentManager<'a> {
     ///
     /// Returns the number of orphaned runs that were reaped.
     pub fn reap_orphaned_runs(&self) -> Result<usize> {
+        // First, so that their agent runs are reaped below.
+        let never_started = self.fail_runs_that_never_started()?;
         let active_runs = query_collect(
             self.conn,
             &format!(
@@ -159,7 +213,7 @@ impl<'a> AgentManager<'a> {
         if active_runs.is_empty() {
             // No active agent runs — still run the workflow sweep in case a previous
             // reap cycle left workflow_runs stuck with a now-terminal parent.
-            return self.reap_workflow_runs_with_dead_parent();
+            return Ok(never_started + self.reap_workflow_runs_with_dead_parent()?);
         }
 
         tracing::debug!(
@@ -172,7 +226,7 @@ impl<'a> AgentManager<'a> {
         // and must not be reaped while their workflow is still active.
         let active_wf_parent_ids = active_workflow_parent_run_ids(self.conn)?;
 
-        let mut reaped = 0;
+        let mut reaped = never_started;
         for run in &active_runs {
             // 1. Skip runs that are parent runs of active workflows.
             if active_wf_parent_ids.contains(&run.id) {
@@ -279,7 +333,8 @@ mod tests {
     use super::super::AgentManager;
     use crate::agent::status::AgentRunStatus;
     use crate::workflow::manager::lease::test_support::{
-        get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+        assert_reaps_only_what_is_its_own, get_run_status, just_woke, long_awake, set_lease,
+        SLEPT_LEASE,
     };
     use rusqlite::named_params;
 
@@ -961,6 +1016,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wf_status, "failed");
+    }
+
+    /// A `pending` run keeps its agent run from being reaped, so it has to be ended itself.
+    #[test]
+    fn a_run_whose_process_never_came_is_ended_with_its_agent_run() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let old = setup_dead_parent_with_wf_run(&conn, &mgr, "running", "pending");
+        let new = setup_dead_parent_with_wf_run(&conn, &mgr, "running", "pending");
+        conn.execute(
+            "UPDATE workflow_runs SET started_at = ?2 WHERE id = ?1",
+            [&new, &chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+
+        // Just after a wake nothing is ended; the machine of a test may have woken just now.
+        if super::ExpiredLeases::from_system() == super::ExpiredLeases::Deferred {
+            return;
+        }
+        assert_eq!(mgr.reap_orphaned_runs().unwrap(), 2);
+        assert_eq!(get_run_status(&conn, &old), "failed");
+        assert_eq!(get_run_status(&conn, &new), "pending");
+        let agent_of = |run: &str| -> String {
+            conn.query_row(
+                "SELECT a.status FROM agent_runs a JOIN workflow_runs w ON w.parent_run_id = a.id \
+                 WHERE w.id = ?1",
+                [run],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(agent_of(&old), "failed");
+        assert_eq!(agent_of(&new), "running");
+    }
+
+    /// The queue runner starts the run of its item again.
+    #[test]
+    fn a_queued_run_whose_process_never_came_is_left_to_the_queue_runner() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let run = setup_dead_parent_with_wf_run(&conn, &mgr, "running", "pending");
+        crate::test_helpers::insert_test_repo(&conn, "r9", "queued", "/tmp/never-started");
+        let item = crate::queue::insert_item(&conn, "r9", "1");
+        crate::queue::edit_item(&conn, &item, |item| {
+            item.state = crate::queue::QueueState::Running;
+            item.workflow_run_id = Some(run.clone());
+        })
+        .unwrap();
+        assert_eq!(mgr.reap_orphaned_runs().unwrap(), 0);
+        assert_eq!(get_run_status(&conn, &run), "pending");
+    }
+
+    /// A run with a live or dead engine, or one that waits for a person or a pool place, isn't
+    /// the dead-parent reaper's.
+    #[test]
+    fn the_dead_parent_reaper_ends_only_runs_nobody_owns() {
+        assert_reaps_only_what_is_its_own(
+            |conn| {
+                setup_dead_parent_with_wf_run(conn, &AgentManager::new(conn), "failed", "running")
+            },
+            |conn| {
+                AgentManager::new(conn)
+                    .reap_workflow_runs_with_dead_parent_gated(long_awake())
+                    .unwrap()
+            },
+        );
+    }
+
+    /// The same for the runs of an agent run that was just reaped.
+    #[test]
+    fn reaping_an_agent_run_ends_only_the_workflow_runs_nobody_owns() {
+        assert_reaps_only_what_is_its_own(
+            |conn| {
+                setup_dead_parent_with_wf_run(conn, &AgentManager::new(conn), "failed", "running")
+            },
+            |conn| {
+                let parent: String = conn
+                    .query_row("SELECT parent_run_id FROM workflow_runs", [], |r| r.get(0))
+                    .unwrap();
+                AgentManager::new(conn)
+                    .fail_child_workflow_runs(&parent)
+                    .unwrap()
+            },
+        );
     }
 
     /// A run with a subprocess_pid pointing to the current (live) process must NOT be reaped.

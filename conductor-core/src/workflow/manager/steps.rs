@@ -300,7 +300,7 @@ pub fn add_step_metrics_from_agent_run(
 /// API-layer bypass: writes a gate approval directly to SQLite.
 ///
 /// Called from conductor-core web/TUI handlers. The engine-facing path is
-/// `GateDecisionStore::approve_gate` on `SlotHoldPersistence`, which calls
+/// `GateDecisionStore::approve_gate` on `ConductorPersistence`, which calls
 /// [`approve_gate_at`] and reports a refusal as `GateAnswer::NotWaiting`.
 ///
 /// The first answer wins: a step that isn't an open gate any more is left as it is, with
@@ -316,7 +316,7 @@ pub fn approve_gate(
 }
 
 /// [`approve_gate`] at the caller's `now`, which becomes `gate_approved_at` and `ended_at`.
-/// The engine's path (`SlotHoldPersistence`) passes the time runkon gives it.
+/// The engine's path (`ConductorPersistence`) passes the time runkon gives it.
 pub(crate) fn approve_gate_at(
     conn: &Connection,
     step_id: &str,
@@ -408,12 +408,17 @@ pub(crate) fn reject_gate_at(
     Ok(())
 }
 
-/// `step_error` on a gate row that a resume or a takeover replaced.
+/// `step_error` on a gate row that a resume replaced.
 pub const SUPERSEDED_GATE_MSG: &str = "superseded: the run resumed and asks again";
 
-/// Mark the gates `workflow_run_id` still waits at as `skipped`. The engine that waited is gone
-/// and a resumed one opens its own gate row, so an answer to the old one would be lost (#3855).
+/// Mark the gates `workflow_run_id` still waits at as `skipped`, for a resume that runs earlier
+/// steps again: it opens its own gate row when it gets there, so an answer to the old one would be
+/// lost (#3855).
 pub fn supersede_waiting_gates(conn: &Connection, workflow_run_id: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE workflow_runs SET blocked_on = NULL WHERE id = :run",
+        named_params![":run": workflow_run_id],
+    )?;
     Ok(conn.execute(
         &format!(
             "UPDATE workflow_run_steps SET status = 'skipped', step_error = :msg, ended_at = :now \

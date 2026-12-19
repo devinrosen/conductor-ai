@@ -495,8 +495,8 @@ fn format_run_detail(
         out.push_str("dry_run: true\n");
     }
     push_stop_lines(&mut out, run);
-    // What holds the run when nobody has to act (#3929). During a slot or merge hold the run's
-    // `blocked_on` still names the gate a person already answered, so it is left out.
+    // What holds the run when nobody has to act (#3929). While the run waits for a place in its
+    // pool, its `waiting_on` only names that pool, so it is left out.
     let resource = resource_wait_of(conn, run);
     let queue_hold = matches!(
         resource,
@@ -935,27 +935,14 @@ workflow wf {
         assert!(!out.contains("second line"), "{out}");
     }
 
-    /// A queued run whose gate a person answered waits for a free slot, still `waiting` with
-    /// the answered gate's `blocked_on` (#3929): the resource shows the wait instead.
+    /// A queued run whose gate a person answered waits for a free slot, still `waiting` (#3929):
+    /// the resource names the answered gate, and not the pool as what blocks the run.
     #[test]
     fn test_format_run_detail_shows_the_slot_wait_instead_of_a_stale_blocked_on() {
         let (_f, conductor) = make_test_conductor();
         let conn = &conductor.conn;
         conductor_core::test_helpers::insert_test_repo(conn, "repo1", "alpha", "/tmp/alpha");
-        let syncer = conductor_core::tickets::TicketSyncer::new(conn);
-        syncer
-            .upsert_tickets(
-                "repo1",
-                &[conductor_core::test_helpers::make_ticket("1", "t")],
-            )
-            .unwrap();
-        let ticket = syncer.get_by_source_id("repo1", "1").unwrap();
         insert_test_wf_run(conn, "run1", "ticket-to-pr", "waiting", None);
-        conn.execute(
-            "UPDATE workflow_runs SET blocked_on = :b WHERE id = 'run1'",
-            rusqlite::named_params! { ":b": r#"{"type":"human_review","gate_name":"human_review","prompt":"Review it","options":[]}"# },
-        )
-        .unwrap();
         insert_test_wf_step(
             conn,
             "g1",
@@ -975,14 +962,13 @@ workflow wf {
             [],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state, \
-             workflow_run_id, created_at, updated_at) \
-             VALUES ('q1', 'repo1', ?1, 'main', 0, 'gated', 'run1', \
-             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-            [&ticket.id],
-        )
+        let item = conductor_core::queue::insert_item(conn, "repo1", "1");
+        conductor_core::queue::edit_item(conn, &item, |item| {
+            item.state = conductor_core::queue::QueueState::Gated;
+            item.workflow_run_id = Some("run1".into());
+        })
         .unwrap();
+        conductor_core::queue::suspend_for_slot(conn, "run1", "implement");
 
         let out = run_detail(conn, "run1");
         assert!(out.contains("status: waiting\n"), "{out}");

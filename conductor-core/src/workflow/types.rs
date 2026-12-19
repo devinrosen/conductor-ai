@@ -484,23 +484,6 @@ impl WorkflowExecStandalone {
     }
 }
 
-/// Parameters for [`spawn_heartbeat_resume`].
-///
-/// Groups execution parameters (`run_id`, `config`, …) together with
-/// notification-only parameters (`workflow_name`, `target_label`) so the
-/// execution API surface does not expose notification concerns as positional
-/// arguments.
-pub struct SpawnHeartbeatResumeParams {
-    pub run_id: String,
-    /// Workflow name — used only in the stuck-run failure notification.
-    pub workflow_name: String,
-    /// Target label — used only in the stuck-run failure notification.
-    pub target_label: Option<String>,
-    pub config: crate::config::Config,
-    pub conductor_bin_dir: Option<std::path::PathBuf>,
-    pub db_path: Option<std::path::PathBuf>,
-}
-
 /// What [`drive_pending_run`](crate::workflow::drive_pending_run) starts (#4020).
 pub struct PendingRunStart {
     pub config: crate::config::Config,
@@ -530,7 +513,7 @@ pub struct WorkflowResumeStandalone {
     /// Directory containing the conductor binary, injected into script step PATH.
     pub conductor_bin_dir: Option<std::path::PathBuf>,
     /// Shutdown signal for graceful cancellation. `None` means the run cannot
-    /// be aborted externally (e.g. auto-resume watchdog threads).
+    /// be aborted externally.
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Event sinks for run observability. Defaults to empty (no sinks).
     pub event_sinks: Vec<std::sync::Arc<dyn runkon_flow::events::EventSink>>,
@@ -563,7 +546,7 @@ pub struct WorkflowResumeInput<'a> {
     /// Database path. When `None`, falls back to `crate::config::db_path()`.
     pub db_path: Option<std::path::PathBuf>,
     /// Shutdown signal for graceful cancellation. `None` means the run cannot
-    /// be aborted externally (e.g. auto-resume watchdog threads).
+    /// be aborted externally.
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Usage admission check for a top-level resume (#3491).
     pub usage_admission: UsageAdmission,

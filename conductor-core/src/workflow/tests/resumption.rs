@@ -249,6 +249,10 @@ fn test_resume_rejects_running_run() {
         err.to_string().contains("already running"),
         "Expected running-run error, got: {err}"
     );
+    assert!(
+        err.to_string().contains("conductor queue run"),
+        "a run whose process died is the queue runner's to resume, got: {err}"
+    );
 }
 
 #[test]
@@ -1296,100 +1300,6 @@ fn test_resume_runs_second_occurrence_of_repeated_step_name() {
     assert_eq!(a_steps[1].status, WorkflowStepStatus::Completed);
 }
 
-/// `spawn_workflow_resume` must complete without panicking when the resume
-/// fails (e.g. missing definition snapshot) and leave the run in Failed status.
-#[test]
-fn test_spawn_workflow_resume_handles_failed_resume_gracefully() {
-    let (_tmp, db_path) = make_standalone_db();
-    let conn = crate::db::open_database(&db_path).unwrap();
-    let agent_mgr = AgentManager::new(&conn);
-    let parent = agent_mgr.create_run(Some("w1"), "workflow", None).unwrap();
-    // No definition_snapshot → resume will fail with "no definition snapshot"
-    let run = crate::workflow::create_workflow_run(
-        &conn,
-        "test-flow",
-        Some("w1"),
-        &parent.id,
-        false,
-        "manual",
-        None,
-    )
-    .unwrap();
-    crate::workflow::update_workflow_status(
-        &conn,
-        &run.id,
-        WorkflowRunStatus::Failed,
-        Some("seed error"),
-        None,
-    )
-    .unwrap();
-
-    // Pass the temp DB: with `None` the thread would open (and migrate) the
-    // real ~/.conductor database.
-    let handle = spawn_workflow_resume(
-        run.id.clone(),
-        Arc::new(Config::default()),
-        None,
-        Some(db_path.clone()),
-    );
-    handle
-        .join()
-        .expect("spawn_workflow_resume thread panicked");
-}
-
-/// `spawn_heartbeat_resume` must complete without panicking when the resume
-/// fails (e.g. missing definition snapshot) and leave the run in Failed status.
-#[test]
-fn test_spawn_heartbeat_resume_handles_failed_resume_gracefully() {
-    use crate::workflow::SpawnHeartbeatResumeParams;
-
-    let (_tmp, db_path) = make_standalone_db();
-    let conn = crate::db::open_database(&db_path).unwrap();
-    let agent_mgr = AgentManager::new(&conn);
-    let parent = agent_mgr.create_run(Some("w1"), "workflow", None).unwrap();
-    // No definition_snapshot → resume will fail with "no definition snapshot"
-    let run = crate::workflow::create_workflow_run(
-        &conn,
-        "test-flow",
-        Some("w1"),
-        &parent.id,
-        false,
-        "manual",
-        None,
-    )
-    .unwrap();
-    crate::workflow::update_workflow_status(
-        &conn,
-        &run.id,
-        WorkflowRunStatus::Failed,
-        Some("seed error"),
-        None,
-    )
-    .unwrap();
-
-    let handle = spawn_heartbeat_resume(SpawnHeartbeatResumeParams {
-        run_id: run.id.clone(),
-        workflow_name: run.workflow_name.clone(),
-        target_label: None,
-        config: Config::default(),
-        conductor_bin_dir: None,
-        db_path: Some(db_path.clone()),
-    });
-    handle
-        .join()
-        .expect("spawn_heartbeat_resume thread panicked");
-
-    // Resume failed before touching run status, so it must remain Failed.
-    let updated = crate::workflow::get_workflow_run(&conn, &run.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        updated.status,
-        WorkflowRunStatus::Failed,
-        "run should remain Failed after unsuccessful resume attempt"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // End-to-end: resuming a parent whose `call workflow` child failed (#3211).
 // runkon 0.8.2 gives an exhausted loop a fresh budget on resume (runkon#133),
@@ -1789,10 +1699,10 @@ mod stale_rows {
             .count()
     }
 
-    /// The gate a dead engine waited at must not be shown or answered once the run resumed
-    /// (#3855).
+    /// The gate a dead engine waited at must not be shown or answered once the run runs its
+    /// earlier steps again (#3855). A plain resume goes on at that gate.
     #[test]
-    fn a_resume_closes_the_gate_the_dead_engine_waited_at() {
+    fn a_restart_closes_the_gate_the_dead_engine_waited_at() {
         let f = fixture();
         let (conn, run_id) = run_first(&f);
         conn.execute(
@@ -1803,7 +1713,7 @@ mod stale_rows {
             [&run_id],
         )
         .unwrap();
-        resume(&f, &run_id, None, false);
+        resume(&f, &run_id, None, true);
 
         assert!(crate::workflow::find_waiting_gate(&conn, &run_id)
             .unwrap()

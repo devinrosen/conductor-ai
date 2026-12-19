@@ -1,12 +1,9 @@
 //! What holds a run when nobody has to act (#3929): a free queue slot, another merge, or the
 //! usage limit.
 //!
-//! The run's own `waiting_on` can't say so. After a person answers the gate of a queued run, the
-//! run blocks until the queue lets it go on (`SlotHoldPersistence::get_gate_approval`), and the
-//! engine clears `waiting_on` only after that returns: the run shows `waiting` at the answered
-//! gate for the whole hold. So the hold is read from conductor's side, from the queue lanes,
-//! with the same rules the queue item uses ([`super::slots::held_answer`] and
-//! [`super::lane::held_merge`]), so a run and its item agree.
+//! The run's own `waiting_on` names only the pool it waits for a place in. What that means, and
+//! which merge goes first, the queue knows: it is read with the same rules the queue item uses
+//! ([`super::pool_wait`]), so a run and its item agree.
 //!
 //! [`RunWaits::wait`] is the one entry point for a run's wait. The web API and the MCP server
 //! call it (or [`run_wait_for`] for one run) and assemble nothing themselves.
@@ -14,23 +11,21 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use rusqlite::Connection;
+use runkon_pool::PoolStatus;
+use rusqlite::{named_params, Connection};
 
-use super::lane::{held_merge, Lanes};
-use super::slots::held_answer;
+use super::pool_wait::{held_merge, slot_wait};
+use super::store::Stores;
 use super::{list_live_items, QueueItem, QueueState};
-use crate::db::query_collect;
 use crate::error::Result;
-use crate::waits::{
-    live_queue_item_sql, person_request_for_run, run_usage_limit, run_wait, ResourceWait, Wait,
-};
+use crate::waits::{person_request_for_run, run_usage_limit, run_wait, ResourceWait, Wait};
 use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus};
 
-/// The live queue items, their merge lanes, and the item each run in their trees belongs to.
+/// The live queue items, the pools, and the item each run in their trees belongs to.
 #[derive(Debug, Default)]
 struct QueueHolds {
     items: Vec<QueueItem>,
-    lanes: Lanes,
+    pools: Vec<PoolStatus>,
     /// Run id to `(item id, the item's run it descends from)`, for every run in the tree of a
     /// live item's ticket run or merge run. The nearest such ancestor wins, then queue order,
     /// as in [`crate::waits::person_request_for_run`].
@@ -40,38 +35,40 @@ struct QueueHolds {
 impl QueueHolds {
     fn read(conn: &Connection) -> Result<Self> {
         let items = list_live_items(conn)?;
-        let lanes = Lanes::read(conn, &items, false)?;
-        let live = live_queue_item_sql("q");
-        let sql = format!(
-            "WITH RECURSIVE roots(item_id, run_id, position) AS (
-               SELECT q.id, q.workflow_run_id, q.position FROM queue_items q
-                 WHERE q.workflow_run_id IS NOT NULL AND {live}
+        let pools = Stores::on(conn)?.pool_status()?;
+        let mut tree = conn.prepare(
+            "WITH RECURSIVE down(run_id, depth) AS (
+               SELECT :root, 0
                UNION ALL
-               SELECT q.id, q.merge_run_id, q.position FROM queue_items q
-                 WHERE q.merge_run_id IS NOT NULL AND {live}
-             ), down(item_id, item_run, run_id, depth, position) AS (
-               SELECT item_id, run_id, run_id, 0, position FROM roots
-               UNION ALL
-               SELECT d.item_id, d.item_run, r.id, d.depth + 1, d.position
+               SELECT r.id, d.depth + 1
                FROM workflow_runs r JOIN down d ON r.parent_workflow_run_id = d.run_id
                WHERE d.depth < 64
              )
-             SELECT run_id, item_id, item_run FROM down ORDER BY depth, position, item_id"
-        );
-        let rows = query_collect(conn, &sql, [], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut owners = HashMap::new();
-        for (run_id, item_id, item_run) in rows {
-            owners.entry(run_id).or_insert((item_id, item_run));
+             SELECT run_id, depth FROM down",
+        )?;
+        // The nearest ancestor wins, and on a tie the first item in queue order.
+        let mut nearest: HashMap<String, (u32, String, String)> = HashMap::new();
+        for item in &items {
+            let roots = [&item.workflow_run_id, &item.merge_run_id];
+            for root in roots.into_iter().flatten() {
+                let runs = tree.query_map(named_params! { ":root": root }, |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })?;
+                for run in runs {
+                    let (run_id, depth) = run?;
+                    if nearest.get(&run_id).is_none_or(|(d, ..)| depth < *d) {
+                        nearest.insert(run_id, (depth, item.id.clone(), root.clone()));
+                    }
+                }
+            }
         }
+        let owners = nearest
+            .into_iter()
+            .map(|(run_id, (_, item_id, root))| (run_id, (item_id, root)))
+            .collect();
         Ok(Self {
             items,
-            lanes,
+            pools,
             owners,
         })
     }
@@ -85,13 +82,13 @@ impl QueueHolds {
             return Ok(None);
         };
         match item.state {
-            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => Ok(
-                held_answer(conn, item_run)?.map(|answer| ResourceWait::Slot {
-                    after_step: answer.step_name,
-                }),
-            ),
+            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => {
+                Ok(slot_wait(conn, item_run)?.map(|wait| ResourceWait::Slot {
+                    after_step: wait.step_name,
+                }))
+            }
             QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
-                Ok(held_merge(&self.lanes, &item.id)
+                Ok(held_merge(conn, &self.items, &self.pools, item)?
                     .map(|(_, ahead)| ResourceWait::merge_of(ahead.label(), ahead.pr_number)))
             }
             _ => Ok(None),
@@ -161,8 +158,8 @@ impl RunWaits {
 /// wait shows on its ancestors (runkon 0.16+), so a parent waits on the same PR.
 ///
 /// A `Person` wait gives nothing here: the person request above comes from the gate rows,
-/// which have the step ids an answer needs. A `Resource` wait gives nothing yet: conductor
-/// doesn't use runkon's resource pools (#3915), and a new `ResourceWait` would change `/api`.
+/// which have the step ids an answer needs. A `Resource` wait is a queue hold, which
+/// is read above.
 fn automatic_wait(run: &ConductorWorkflowRun) -> Option<ResourceWait> {
     if run.status != WorkflowRunStatus::Waiting {
         return None;
@@ -184,32 +181,14 @@ pub fn run_wait_for(conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wai
 
 #[cfg(test)]
 mod tests {
+    use runkon_pool::{Holder, PoolKey};
+
     use super::*;
     use crate::config::Config;
-    use crate::test_helpers::{make_ticket, setup_db};
-    use crate::tickets::TicketSyncer;
+    use crate::queue::runkon::item::{merge_pool, AGENT_POOL};
+    use crate::queue::{fill_pool, inherit_wait, set_pr_number, suspend_for_place};
+    use crate::test_helpers::setup_db;
     use crate::waits::test_support::{gate, queue_item, run};
-
-    /// A queue item `id` for ticket `n` of `test-repo`, at `position`, with a PR.
-    fn item(
-        conn: &Connection,
-        id: &str,
-        n: &str,
-        state: &str,
-        run_id: Option<&str>,
-        merge_run_id: Option<&str>,
-        pr: Option<i64>,
-    ) {
-        let syncer = TicketSyncer::new(conn);
-        syncer.upsert_tickets("r1", &[make_ticket(n, "t")]).unwrap();
-        let ticket = syncer.get_by_source_id("r1", n).unwrap();
-        queue_item(conn, id, state, run_id, merge_run_id);
-        conn.execute(
-            "UPDATE queue_items SET ticket_id = ?2, pr_number = ?3, position = ?4 WHERE id = ?1",
-            rusqlite::params![id, ticket.id, pr, n.parse::<i64>().unwrap()],
-        )
-        .unwrap();
-    }
 
     /// Answer the gate `step_id` as a person would, leaving its run waiting.
     fn answer(conn: &Connection, step_id: &str) {
@@ -244,52 +223,37 @@ mod tests {
     #[test]
     fn a_merge_held_behind_another_merge_waits_for_it_like_its_item() {
         let conn = setup_db();
-        // A merge that uses the lane: no run recorded yet.
-        item(
-            &conn,
-            "ahead",
-            "9",
-            "merging",
-            Some("old-9"),
-            None,
-            Some(77),
-        );
-        // A merge whose gate was answered: its workflow can give the lane up.
+        // A merge that has the place in its base's pool: no run recorded yet.
+        let ahead = queue_item(&conn, "9", "merging", Some("old-9"), None);
+        set_pr_number(&conn, &ahead, 77).unwrap();
+        let pool = merge_pool("test-repo", "main");
+        fill_pool(&conn, &pool, &Holder::queue_item(&ahead, "merge"));
+        // A merge whose gate was answered: it gave its place up and waits for one.
         run(&conn, "m1", "verify-and-merge", "waiting", None);
-        conn.execute(
-            "UPDATE workflow_runs SET definition_snapshot = '{\"steps\":[\"sync-base\"]}' \
-             WHERE id = 'm1'",
-            [],
-        )
-        .unwrap();
         gate(&conn, "g1", "m1", "human_review", "waiting");
         answer(&conn, "g1");
-        item(
-            &conn,
-            "held",
-            "5",
-            "merging",
-            Some("old-5"),
-            Some("m1"),
-            Some(55),
-        );
+        suspend_for_place(&conn, "m1", &pool, "merge");
+        let held = queue_item(&conn, "5", "merging", Some("old-5"), Some("m1"));
+        set_pr_number(&conn, &held, 55).unwrap();
 
         let want = Wait::Resource(ResourceWait::Merge {
             ticket: "test-repo#9".into(),
             pr: Some(77),
         });
         assert_eq!(wait_of(&conn, "m1"), Some(want.clone()));
-        assert_eq!(item_wait(&conn, "held"), Some(want));
+        assert_eq!(item_wait(&conn, &held), Some(want));
     }
 
     #[test]
     fn an_answered_gate_waiting_for_a_slot_holds_every_run_in_the_tree() {
         let conn = setup_db();
-        run(&conn, "t1", "ticket-to-pr", "running", None);
+        run(&conn, "t1", "ticket-to-pr", "waiting", None);
         run(&conn, "t1c", "iterate-pr", "waiting", Some("t1"));
         gate(&conn, "g1", "t1c", "human_approval", "waiting");
         answer(&conn, "g1");
-        item(&conn, "gated", "1", "gated", Some("t1"), None, None);
+        suspend_for_place(&conn, "t1c", &PoolKey::new(AGENT_POOL), "implement");
+        inherit_wait(&conn, "t1", "t1c");
+        let gated = queue_item(&conn, "1", "gated", Some("t1"), None);
 
         let want = Wait::Resource(ResourceWait::Slot {
             after_step: "human_approval".into(),
@@ -297,14 +261,14 @@ mod tests {
         for id in ["t1", "t1c"] {
             assert_eq!(wait_of(&conn, id), Some(want.clone()), "{id}");
         }
-        assert_eq!(item_wait(&conn, "gated"), Some(want));
+        assert_eq!(item_wait(&conn, &gated), Some(want));
     }
 
     #[test]
     fn a_completed_ticket_run_of_a_merging_item_waits_on_nothing() {
         let conn = setup_db();
         run(&conn, "t1", "ticket-to-pr", "completed", None);
-        item(&conn, "m", "1", "merging", Some("t1"), None, None);
+        queue_item(&conn, "1", "merging", Some("t1"), None);
         assert_eq!(wait_of(&conn, "t1"), None);
     }
 
@@ -369,17 +333,17 @@ mod tests {
         run(&conn, "t1", "ticket-to-pr", "running", None);
         run(&conn, "t1c", "iterate-pr", "running", Some("t1"));
         run(&conn, "t1cc", "review-pr", "running", Some("t1c"));
-        item(&conn, "live", "1", "gated", Some("t1"), None, None);
+        queue_item(&conn, "1", "gated", Some("t1"), None);
         // A finished item's tree belongs to nothing.
         run(&conn, "old", "ticket-to-pr", "completed", None);
         run(&conn, "oldc", "iterate-pr", "completed", Some("old"));
-        item(&conn, "done", "2", "merged", Some("old"), None, None);
+        queue_item(&conn, "2", "merged", Some("old"), None);
         // A nested item run: the nearest item run above a run wins.
         run(&conn, "n1", "ticket-to-pr", "running", None);
         run(&conn, "n1c", "ticket-to-pr", "running", Some("n1"));
         run(&conn, "n1cc", "review-pr", "running", Some("n1c"));
-        item(&conn, "outer", "3", "running", Some("n1"), None, None);
-        item(&conn, "inner", "4", "running", Some("n1c"), None, None);
+        queue_item(&conn, "3", "running", Some("n1"), None);
+        let inner = queue_item(&conn, "4", "running", Some("n1c"), None);
 
         let holds = QueueHolds::read(&conn).unwrap();
         assert!(holds.items.iter().all(|i| !i.state.is_finished()));
@@ -387,7 +351,7 @@ mod tests {
             let want = live_queue_item_of(&conn, id).unwrap();
             assert_eq!(holds.owners.get(id).cloned(), want, "{id}");
         }
-        assert_eq!(holds.owners["n1cc"].0, "inner");
+        assert_eq!(holds.owners["n1cc"].0, inner);
     }
 
     #[test]
@@ -396,7 +360,8 @@ mod tests {
         run(&conn, "t1", "ticket-to-pr", "waiting", None);
         gate(&conn, "g1", "t1", "human_approval", "waiting");
         answer(&conn, "g1");
-        item(&conn, "gated", "1", "gated", Some("t1"), None, None);
+        suspend_for_place(&conn, "t1", &PoolKey::new(AGENT_POOL), "implement");
+        queue_item(&conn, "1", "gated", Some("t1"), None);
         run(&conn, "t1c", "iterate-pr", "waiting", Some("t1"));
         gate(&conn, "g2", "t1c", "human_approval", "waiting");
         assert!(matches!(wait_of(&conn, "t1c"), Some(Wait::Person(_))));

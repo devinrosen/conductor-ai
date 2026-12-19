@@ -79,7 +79,6 @@ graph LR
     FGPN["fire_gate_pending_too_long_notification()"]
     FCN["fire_cost_spike_notification()"]
     FDN["fire_duration_spike_notification()"]
-    FORN["fire_orphan_resumed_notification()"]
     FWTC["fire_worktree_created()"]
     FWTR["fire_worktree_removed()"]
 
@@ -90,7 +89,6 @@ graph LR
     TUI --> FGPN
     TUI --> FCN
     TUI --> FDN
-    TUI --> FORN
 
     WEB --> FWN
     WEB --> FAN
@@ -99,7 +97,6 @@ graph LR
     WEB --> FGPN
     WEB --> FCN
     WEB --> FDN
-    WEB --> FORN
 
     TUI --> FWTC
     TUI --> FWTR
@@ -359,7 +356,7 @@ A workflow run stopped on purpose (a script's FLOW_STOP: refusal, a stop stateme
 
 #### `workflow_run.reaped`
 
-A stuck workflow run was reaped and could not be auto-resumed.
+A stuck workflow run was reaped and could not be auto-resumed; not fired since 0.35.0.
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -372,7 +369,7 @@ A stuck workflow run was reaped and could not be auto-resumed.
 
 #### `workflow_run.orphan_resumed`
 
-Orphaned or stuck workflow runs were automatically resumed on startup.
+Orphaned or stuck workflow runs were automatically resumed on startup; not fired since 0.35.0.
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -590,7 +587,7 @@ The milestone queue checked its new tickets, and some aren't ready: each is held
 
 #### `pool.granted`
 
-A queue item or a waiting run got its place in a pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+A queue item or a waiting run got its place in a pool. (not sent to a hook with `on = "*"`)
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -603,7 +600,7 @@ A queue item or a waiting run got its place in a pool; nothing fires it until th
 
 #### `pool.waiting`
 
-A queue item or a run joined the line for a full pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+A queue item or a run joined the line for a full pool. (not sent to a hook with `on = "*"`)
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -616,7 +613,7 @@ A queue item or a run joined the line for a full pool; nothing fires it until th
 
 #### `run.suspended`
 
-A run stopped its engine to wait for a place in a pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+A run stopped its engine to wait for a place in a pool. (not sent to a hook with `on = "*"`)
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -629,7 +626,7 @@ A run stopped its engine to wait for a place in a pool; nothing fires it until t
 
 #### `run.resumed`
 
-The queue resumed a run; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+The queue resumed a run. (not sent to a hook with `on = "*"`)
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -645,13 +642,13 @@ The queue resumed a run; nothing fires it until the queue runs on runkon-queue (
 
 ### Queue events
 
-`queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). A run that found the ticket already fixed on the base (#3891) fires it with `already_fixed` `true`, the title "Already fixed, confirm" and the reason `already fixed on <base> by <commit>: confirm and close the issue (evidence: <comment url>)`; nothing failed, and `conductor queue retry <ticket> --close-as-fixed` closes the issue. The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed" (or "already fixed, confirm"); the event keeps its name, because hooks filter on it. It also fires again for an item that needs a person again without a new failure (#3877): one retried with `conductor queue retry --after <other>` whose `<other>` failed, needs a sign-off, was found already fixed or left the queue (the reason names it, such as `<repo>#<n>, which it waited on, failed: <its reason>`), and one marked as being fixed (`conductor queue fixing`) whose mark ran out, with the reason `marked as being fixed ("<note>") <N>h ago, and the mark ran out: <the failure>`. Clearing a mark with `--clear` fires nothing. The title and `kind` come from the parked item's person request, the same one `conductor needs-you` and `GET /api/needs-you` show (#3928): `failed` ("Queue ticket failed"), `merge_sign_off` ("PR needs sign-off") or `already_fixed` ("Already fixed, confirm"); `sign_off_needed` and `already_fixed` follow from it.
+`queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error), or its engine died more often than the runner resumes it (`reason` is `run <id> died after <n> resumes`); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). A run that found the ticket already fixed on the base (#3891) fires it with `already_fixed` `true`, the title "Already fixed, confirm" and the reason `already fixed on <base> by <commit>: confirm and close the issue (evidence: <comment url>)`; nothing failed, and `conductor queue retry <ticket> --close-as-fixed` closes the issue. The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed" (or "already fixed, confirm"); the event keeps its name, because hooks filter on it. It also fires again for an item that needs a person again without a new failure (#3877): one retried with `conductor queue retry --after <other>` whose `<other>` failed, needs a sign-off, was found already fixed or left the queue (the reason names it, such as `<repo>#<n>, which it waited on, failed: <its reason>`), and one marked as being fixed (`conductor queue fixing`) whose mark ran out, with the reason `marked as being fixed ("<note>") <N>h ago, and the mark ran out: <the failure>`. Clearing a mark with `--clear` fires nothing. The title and `kind` come from the parked item's person request, the same one `conductor needs-you` and `GET /api/needs-you` show (#3928): `failed` ("Queue ticket failed"), `merge_sign_off` ("PR needs sign-off") or `already_fixed` ("Already fixed, confirm"); `sign_off_needed` and `already_fixed` follow from it.
 
 `queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, closed as already fixed, failed, waiting or cancelled). The body counts the failed items, the sign-offs, the already-fixed items to confirm and the items waiting on another apart; `parked` and `parked_tickets` hold them together, and `closed` counts the items closed as already fixed. A runner started on an idle queue says nothing. An item marked as being fixed counts as left to run, so the event waits until its mark ends. Each parked item is sorted by its person request: a failure, a sign-off or an already-fixed item; a failure being fixed or a dependency park waits; a ticket held as not ready is in none of the lists. See [queue.md](queue.md).
 
 `queue.items_not_ready` fires from the queue runner once it has checked every new ticket and some are held as not ready (#3872). One event lists all the held tickets: the body gives each one's first question, `tickets` and `ticket_urls` list them. Held tickets get no `queue.item_parked` of their own. It is deduped on the held items and the version of each ticket that was checked, so a restart says nothing new, and a ticket that changed and is held again is announced again. See [Checking tickets before they start](queue.md#checking-tickets-before-they-start).
 
-`pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are runkon-queue's events about places in the queue's pools (#4020). Nothing fires them yet: the live queue doesn't run on runkon-queue until #4021. They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped.
+`pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are the queue runner's events about places in the queue's pools and resumed runs (#4020, #4021; [Gates and slots](queue.md#gates-and-slots)). They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped. `run.resumed` with the reason `died` also fires for a run outside the queue, and takes the place of `workflow_run.orphan_resumed` and `workflow_run.reaped`: only the queue runner resumes a dead run now ([After a restart](queue.md#after-a-restart)).
 
 ### Worktree events
 

@@ -44,7 +44,7 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
 // - **Can still take an answer** ([`takes_answer_sql`], [`takes_answer`]): a gate of any type
 //   that is `running` or `waiting` and has no answer. Gate approve/reject, `answer_target`,
 //   `find_waiting_gate(s)` use it, so a person can still approve a `pr_checks` gate by hand
-//   to override CI. The merge lane and takeover combine it with [`person_gate_sql`].
+//   to override CI. Callers that need a person's gate combine it with [`person_gate_sql`].
 //
 // `list_all_waiting_gate_steps` lists every `waiting` gate for `gate.pending_too_long` and
 // the web's `WorkflowGateWaiting` event.

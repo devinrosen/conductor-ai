@@ -1,0 +1,1724 @@
+//! The acceptance tests of the queue on runkon-queue (#4021): the runner `conductor queue run`
+//! starts, on a database file with the real stores, beside engines that a [`World`] plays.
+//!
+//! [`Engines`] does to the stores what the engines of a queue's runs do: it takes and renews
+//! leases and pool places, opens gates, suspends a run that finds its pool full, and dies. Only
+//! the work of the steps, git and GitHub are left out.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_flow::traits::persistence::{
+    GateStepInfo, LeaseStore as _, NewStep, RunStatusWrite, RunStore as _, StepStore as _,
+    StepUpdate,
+};
+use runkon_flow::types::GatePlace;
+use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _, SqlitePoolStore};
+use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
+use rusqlite::{named_params, Connection};
+
+use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL};
+use super::super::run_loop::{self, Started};
+use super::super::{DriverReport, QueueDriver, QueueLauncher, RunRequest};
+use super::{decision, FakeBaseCheck, FakeLookup};
+use crate::agent::AgentManager;
+use crate::config::Config;
+use crate::db::{open_database, query_collect};
+use crate::error::{ConductorError, Result};
+use crate::needs_you::needs_you;
+use crate::queue::follow_up::{CheckOutcome, PendingCheck};
+use crate::queue::runner::{clear_holds, runner_status, MERGE_WORKFLOW};
+use crate::queue::store::Stores;
+use crate::queue::{
+    add_items_checked, answer_gate, find_repo, get_item, list_items, move_items_to, run_wait_for,
+    snapshot, wait_for_queue, AfterAnswer, GateAnswer, QueueItem, QueuePlace, QueueState,
+    QueueWaitOptions, QueueWaitOutcome, StatusEntry, DEFAULT_WORKFLOW,
+};
+use crate::repo::Repo;
+use crate::test_helpers::{
+    insert_blocks_edge, insert_test_repo, insert_test_step_output, insert_test_worktree,
+    make_ticket, old_queue, open_test_db_file, seed_workflow_run_on_worktree,
+};
+use crate::tickets::{Ticket, TicketSyncer};
+use crate::usage::admission::AdmissionDecision;
+use crate::waits::{ResourceWait, Subject, Wait};
+use crate::workflow::engine_store::ConductorPersistence;
+use crate::workflow::{
+    get_workflow_run, ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus,
+    WorkflowStepStatus,
+};
+use crate::worktree::{Worktree, WorktreeManager};
+
+/// An engine's lease on its run, as in [`runkon_flow::types::WorkflowExecConfig`].
+const LEASE_SECS: i64 = 30;
+
+/// A `verify-and-merge` whose runs give their place up at a gate: it has the step that brings a
+/// moved base in afterwards.
+const MERGE_DEF: &str = r#"workflow verify-and-merge {
+  meta {
+    description = "test"
+    trigger = "manual"
+    targets = ["worktree"]
+  }
+  inputs {
+    sign_off default = "false"
+  }
+  script check {
+    run = "true.sh"
+  }
+  script sync-base {
+    run = "true.sh"
+  }
+}
+"#;
+
+// ---------------------------------------------------------------------------------------
+// The engines
+// ---------------------------------------------------------------------------------------
+
+/// What a run is started or resumed with about the pools. The default is that of a run outside
+/// the queue, which takes no place.
+#[derive(Debug, Clone, Default)]
+struct Places {
+    start: Option<Place>,
+    gate: Option<GatePlace>,
+    agent_pool: Option<PoolKey>,
+    priority: i64,
+}
+
+/// The engine that has a run.
+struct Engine {
+    token: String,
+    generation: i64,
+    parent: Option<String>,
+    places: Places,
+    /// The run's own place.
+    place: Option<Place>,
+}
+
+#[derive(Default)]
+struct EngineState {
+    now: DateTime<Utc>,
+    live: HashMap<String, Engine>,
+    tokens: u32,
+    steps: i64,
+    /// The last gate of each run.
+    gates: HashMap<String, GateWait>,
+    /// Each run created: the item, the workflow and the run.
+    created: Vec<(String, String, String)>,
+    /// Each run started.
+    started: Vec<String>,
+    resumes: Vec<(String, RunResume)>,
+    /// The process of the next start dies before it takes the run.
+    lose_start: bool,
+    /// Resumed runs get no engine until [`Engines::arrive`].
+    slow: bool,
+    on_their_way: Vec<(String, RunResume)>,
+    /// Usage refuses every start until then.
+    refused_until: Option<DateTime<Utc>>,
+    /// How often usage was asked.
+    asked: usize,
+}
+
+struct Engines {
+    store: ConductorPersistence,
+    pools: SqlitePoolStore,
+    /// [`MERGE_DEF`] as a run stores it.
+    merge_snapshot: String,
+    state: Mutex<EngineState>,
+}
+
+fn place_lease() -> Duration {
+    Duration::seconds(LEASE_SECS)
+}
+
+/// The unfinished runs below `root`, each with its parent, a parent before its children.
+fn nested_runs(conn: &Connection, root: &str) -> Vec<(String, String)> {
+    query_collect(
+        conn,
+        "WITH RECURSIVE down(id, depth) AS (
+           SELECT id, 1 FROM workflow_runs WHERE parent_workflow_run_id = :root
+           UNION ALL
+           SELECT r.id, d.depth + 1
+           FROM workflow_runs r JOIN down d ON r.parent_workflow_run_id = d.id
+         )
+         SELECT r.id, r.parent_workflow_run_id FROM workflow_runs r JOIN down d ON d.id = r.id
+         WHERE r.status NOT IN ('completed', 'failed', 'cancelled', 'stopped')
+         ORDER BY d.depth",
+        named_params! { ":root": root },
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+impl Engines {
+    fn new(db: &Path) -> Self {
+        let def = crate::workflow::parse_workflow_str(MERGE_DEF, "<test>").unwrap();
+        Engines {
+            store: ConductorPersistence::new(Arc::new(Mutex::new(open_database(db).unwrap()))),
+            // With no sizes of its own, as a run's engine opens it.
+            pools: SqlitePoolStore::open(db, Vec::new()).unwrap(),
+            merge_snapshot: serde_json::to_string(&def).unwrap(),
+            state: Mutex::new(EngineState {
+                now: Utc::now(),
+                ..EngineState::default()
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, EngineState> {
+        self.state.lock().unwrap()
+    }
+
+    /// It is `now` for the engines.
+    fn at(&self, now: DateTime<Utc>) {
+        self.state().now = now;
+    }
+
+    /// An engine takes the run `run_id`, below `parent`.
+    fn take(&self, run_id: &str, parent: Option<&str>, places: Places) {
+        let mut state = self.state();
+        state.tokens += 1;
+        let (now, token) = (state.now, format!("engine-{}", state.tokens));
+        let generation = self
+            .store
+            .acquire_lease(run_id, &token, LEASE_SECS, now)
+            .unwrap()
+            .unwrap_or_else(|| panic!("run {run_id} has an engine already"));
+        let written = self
+            .store
+            .update_run_status_fenced(
+                run_id,
+                &token,
+                generation,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(written, RunStatusWrite::Applied, "run {run_id}");
+        let place = places.start.as_ref().map(|place| {
+            self.pools
+                .transfer(place, &Holder::run(run_id, "start"), place_lease(), now)
+                .unwrap()
+                .applied()
+                .unwrap_or_else(|| panic!("run {run_id}'s place was gone"))
+        });
+        let engine = Engine {
+            token,
+            generation,
+            parent: parent.map(str::to_string),
+            places,
+            place,
+        };
+        state.live.insert(run_id.to_string(), engine);
+    }
+
+    /// Renew what the live engines hold at `now`.
+    fn renew(&self, now: DateTime<Utc>) {
+        let mut state = self.state();
+        state.now = now;
+        for (run_id, engine) in &mut state.live {
+            let renewed = self
+                .store
+                .acquire_lease(run_id, &engine.token, LEASE_SECS, now)
+                .unwrap();
+            assert_eq!(renewed, Some(engine.generation), "run {run_id}'s lease");
+            if let Some(place) = engine.place.take() {
+                let renewed = self.pools.renew(&place, place_lease(), now).unwrap();
+                engine.place = renewed.applied();
+                assert!(engine.place.is_some(), "run {run_id}'s place was reaped");
+            }
+        }
+    }
+
+    /// The process that has `runs` is killed.
+    fn kill(&self, runs: &[&str]) {
+        let mut state = self.state();
+        for run in runs {
+            assert!(state.live.remove(*run).is_some(), "run {run} has no engine");
+        }
+    }
+
+    /// The engine of `run_id` gets to an agent step. False when its pool is full: the run tree is
+    /// suspended then and has no engine left.
+    fn enter(&self, run_id: &str, step: &str) -> bool {
+        let mut state = self.state();
+        let now = state.now;
+        let engine = state
+            .live
+            .get_mut(run_id)
+            .unwrap_or_else(|| panic!("run {run_id} has no engine"));
+        let (pool, holder, priority) = match (&engine.places.gate, &engine.places.agent_pool) {
+            (Some(gate), _) => (gate.pool.clone(), gate.holder.clone(), gate.priority),
+            (None, Some(pool)) => {
+                let holder = Holder::run(run_id, step);
+                (pool.clone(), holder, engine.places.priority)
+            }
+            (None, None) => return true,
+        };
+        let place = self
+            .pools
+            .acquire(&pool, &holder, priority, place_lease(), now)
+            .unwrap();
+        if place.is_some() {
+            // The item's place is the runner's to renew.
+            if engine.places.gate.is_none() {
+                engine.place = place;
+            }
+            return true;
+        }
+        let wait = WaitingOn::Resource {
+            run_id: run_id.to_string(),
+            pool,
+            step: step.to_string(),
+            since: now.to_rfc3339(),
+        };
+        self.wait(engine, run_id, &wait);
+        let mut next = Some(run_id.to_string());
+        while let Some(id) = next {
+            let engine = state.live.remove(&id).unwrap();
+            assert!(engine.place.is_none(), "run {id} waits with a place");
+            let released = self
+                .store
+                .release_lease(&id, &engine.token, engine.generation)
+                .unwrap();
+            assert!(released, "run {id}'s lease");
+            next = engine.parent;
+        }
+        false
+    }
+
+    fn wait(&self, engine: &Engine, run_id: &str, wait: &WaitingOn) {
+        let waits = self
+            .store
+            .set_run_waiting(run_id, &engine.token, engine.generation, wait)
+            .unwrap();
+        assert!(waits, "run {run_id} couldn't wait");
+    }
+
+    /// The engine of `run_id` ends its agent step and goes on to one that needs no place.
+    fn leave(&self, run_id: &str) {
+        let mut state = self.state();
+        let engine = state.live.get_mut(run_id).unwrap();
+        if let Some(place) = engine.place.take() {
+            let released = self.pools.release(&place).unwrap();
+            assert!(released.is_applied(), "run {run_id}'s place was gone");
+        }
+    }
+
+    /// `run_id` gets to the gate `name`, which a person answers. Returns the gate's step.
+    fn open_gate(&self, run_id: &str, name: &str) -> String {
+        self.leave(run_id);
+        let mut state = self.state();
+        state.steps += 1;
+        let (now, position) = (state.now, state.steps);
+        let engine = &state.live[run_id];
+        let step = NewStep {
+            generation: engine.generation,
+            workflow_run_id: run_id.to_string(),
+            step_name: name.to_string(),
+            role: "gate".to_string(),
+            can_commit: false,
+            position,
+            iteration: 0,
+            retry_count: Some(0),
+            gate: Some(GateStepInfo {
+                gate_type: GateKind::HumanApproval,
+                prompt: None,
+                timeout_secs: None,
+                options: Vec::new(),
+            }),
+        };
+        let step_id = self.store.insert_step(step, now).unwrap();
+        let waits = StepUpdate {
+            generation: engine.generation,
+            status: WorkflowStepStatus::Waiting,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        };
+        self.store.update_step(&step_id, waits, now).unwrap();
+        let gate = GateWait {
+            run_id: run_id.to_string(),
+            step_id: Some(step_id.clone()),
+            gate_name: name.to_string(),
+            kind: GateKind::HumanApproval,
+            prompt: None,
+            options: Vec::new(),
+            approvals_needed: None,
+            since: now.to_rfc3339(),
+        };
+        self.wait(engine, run_id, &WaitingOn::Person(gate.clone()));
+        if let Some(item_place) = &engine.places.gate {
+            let held = self.places(&item_place.pool).into_iter();
+            for place in held.filter(|place| place.holder.same_as(&item_place.holder)) {
+                assert!(self.pools.release(&place).unwrap().is_applied());
+            }
+        }
+        state.gates.insert(run_id.to_string(), gate);
+        step_id
+    }
+
+    /// The engine of `run_id` sees that its gate was answered.
+    fn see_answer(&self, run_id: &str) {
+        let state = self.state();
+        let engine = &state.live[run_id];
+        let goes_on = self
+            .store
+            .clear_run_waiting(run_id, &engine.token, engine.generation)
+            .unwrap();
+        assert!(goes_on, "run {run_id} wasn't waiting");
+    }
+
+    /// `run_id`, which was just taken again, waits at its gate once more if nobody answered that.
+    fn back_at_gate(&self, run_id: &str) -> bool {
+        let state = self.state();
+        let Some(gate) = state.gates.get(run_id) else {
+            return false;
+        };
+        let steps = self.store.get_steps(run_id).unwrap();
+        let open = steps.iter().any(|step| {
+            Some(&step.id) == gate.step_id.as_ref() && step.status == WorkflowStepStatus::Waiting
+        });
+        if open {
+            let wait = WaitingOn::Person(gate.clone());
+            self.wait(&state.live[run_id], run_id, &wait);
+        }
+        open
+    }
+
+    /// The engine of `run_id` ends it as completed.
+    fn finish(&self, run_id: &str) {
+        self.leave(run_id);
+        let mut state = self.state();
+        let now = state.now;
+        let engine = state.live.remove(run_id).unwrap();
+        let (token, generation) = (&engine.token, engine.generation);
+        let written = self
+            .store
+            .update_run_status_fenced(
+                run_id,
+                token,
+                generation,
+                WorkflowRunStatus::Completed,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        assert_eq!(written, RunStatusWrite::Applied, "run {run_id}");
+        assert!(self.store.release_lease(run_id, token, generation).unwrap());
+    }
+
+    /// A new engine takes the run tree of `run_id` for `resume`, and goes on where it was.
+    fn bring_back(&self, conn: &Connection, run_id: &str, resume: &RunResume) {
+        let waited = match &run(conn, run_id).waiting_on {
+            Some(WaitingOn::Resource { run_id, step, .. }) => Some((run_id.clone(), step.clone())),
+            _ => None,
+        };
+        let places = Places {
+            start: resume.start_place.clone(),
+            gate: resume.gate_place.clone(),
+            agent_pool: resume.agent_pool.clone(),
+            priority: resume.pool_priority,
+        };
+        let mut tree = vec![run_id.to_string()];
+        self.take(run_id, None, places.clone());
+        for (nested, parent) in nested_runs(conn, run_id) {
+            let places = Places {
+                start: None,
+                ..places.clone()
+            };
+            self.take(&nested, Some(&parent), places);
+            tree.push(nested);
+        }
+        if tree.iter().any(|run| self.back_at_gate(run)) {
+            // It has no place there.
+            self.leave(run_id);
+            return;
+        }
+        let (at, step) =
+            waited.unwrap_or_else(|| (tree[tree.len() - 1].clone(), "again".to_string()));
+        let went_on = self.enter(&at, &step);
+        assert!(
+            went_on || resume.reason == ResumeReason::Died,
+            "run {run_id} was resumed without its place"
+        );
+    }
+
+    /// The engines of the runs resumed meanwhile get going.
+    fn arrive(&self, conn: &Connection) {
+        let resumed = std::mem::take(&mut self.state().on_their_way);
+        for (run_id, resume) in resumed {
+            self.bring_back(conn, &run_id, &resume);
+        }
+    }
+
+    fn is_live(&self, run_id: &str) -> bool {
+        self.state().live.contains_key(run_id)
+    }
+
+    /// Whether `run_id` is at an agent step, in a place of its own.
+    fn has_place(&self, run_id: &str) -> bool {
+        let state = self.state();
+        state.live.get(run_id).is_some_and(|e| e.place.is_some())
+    }
+
+    fn resumes_of(&self, run_id: &str) -> Vec<ResumeReason> {
+        let state = self.state();
+        let of_run = state.resumes.iter().filter(|(run, _)| run == run_id);
+        of_run.map(|(_, resume)| resume.reason.clone()).collect()
+    }
+
+    fn created_of(&self, workflow: &str) -> Vec<String> {
+        let state = self.state();
+        let of_workflow = state.created.iter().filter(|(_, w, _)| w == workflow);
+        of_workflow.map(|(item, ..)| item.clone()).collect()
+    }
+
+    fn pool(&self, pool: &PoolKey) -> Option<PoolStatus> {
+        let status = self.pools.status().unwrap();
+        status.into_iter().find(|status| status.pool == *pool)
+    }
+
+    fn places(&self, pool: &PoolKey) -> Vec<Place> {
+        let status = self.pool(pool);
+        status.map_or_else(Vec::new, |status| status.places)
+    }
+
+    /// The ids of the runs and items with a place in `pool`.
+    fn holders(&self, pool: &PoolKey) -> Vec<String> {
+        let places = self.places(pool);
+        places.iter().map(|p| p.holder.id().to_string()).collect()
+    }
+}
+
+impl QueueLauncher for Engines {
+    fn admit(
+        &self,
+        _: &Connection,
+        _: &Config,
+        workflow: &str,
+        _: &Repo,
+    ) -> Result<AdmissionDecision> {
+        let mut state = self.state();
+        state.asked += 1;
+        match state.refused_until {
+            Some(until) => Err(ConductorError::UsageAdmissionRefused(Box::new(decision(
+                workflow,
+                false,
+                Some(until),
+            )))),
+            None => Ok(decision(workflow, true, None)),
+        }
+    }
+
+    fn admit_resume(
+        &self,
+        _: &Connection,
+        _: &Config,
+        _: &ConductorWorkflowRun,
+    ) -> Result<Option<AdmissionDecision>> {
+        Ok(None)
+    }
+
+    fn create_worktree(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+    ) -> Result<Worktree> {
+        let id = worktree(conn, &item.ticket_source_id);
+        WorktreeManager::new(conn, config).get_by_id(&id)
+    }
+
+    fn create_run(
+        &self,
+        conn: &Connection,
+        _: &Config,
+        request: &RunRequest<'_>,
+    ) -> Result<String> {
+        let worktree = request.worktree.map(|w| w.id.as_str());
+        let agent = AgentManager::new(conn).create_run(worktree, "workflow", None)?;
+        let merges = request.workflow == MERGE_WORKFLOW;
+        let run = crate::workflow::create_workflow_run_with_targets(
+            conn,
+            request.workflow,
+            worktree,
+            Some(&request.item.ticket_id),
+            Some(&request.repo.id),
+            &agent.id,
+            false,
+            "manual",
+            merges.then_some(self.merge_snapshot.as_str()),
+            None,
+            None,
+        )?
+        .id
+        .clone();
+        self.state().created.push((
+            request.item.id.clone(),
+            request.workflow.to_string(),
+            run.clone(),
+        ));
+        Ok(run)
+    }
+
+    fn start_run(&self, _: &Connection, run_id: &str, start: &RunStart) -> Result<()> {
+        let lost = {
+            let mut state = self.state();
+            state.started.push(run_id.to_string());
+            std::mem::take(&mut state.lose_start)
+        };
+        if lost {
+            return Ok(());
+        }
+        let places = Places {
+            start: start.start_place.clone(),
+            gate: start.gate_place.clone(),
+            agent_pool: start.agent_pool.clone(),
+            priority: start.pool_priority,
+        };
+        self.take(run_id, None, places);
+        self.enter(run_id, "start");
+        Ok(())
+    }
+
+    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()> {
+        let slow = {
+            let mut state = self.state();
+            let resumed = (run_id.to_string(), resume.clone());
+            state.resumes.push(resumed.clone());
+            if state.slow {
+                state.on_their_way.push(resumed);
+            }
+            state.slow
+        };
+        if !slow {
+            self.bring_back(conn, run_id, resume);
+        }
+        Ok(())
+    }
+
+    fn pr_number(&self, _: &Repo, _: &str) -> Option<i64> {
+        Some(42)
+    }
+
+    fn ticket_fingerprint(&self, _: &Repo, item: &QueueItem) -> Result<String> {
+        Ok(format!("fp-{}", item.ticket_source_id))
+    }
+
+    fn fetch_base(&self, _: &Repo, _: &str) -> Option<String> {
+        None
+    }
+
+    fn sync_checkout(&self, _: &Repo) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn merge_base(&self, _: &QueueItem, _: &Worktree) -> Result<()> {
+        Ok(())
+    }
+
+    fn start_base_check(&self, _: &QueueItem, _: &Worktree) -> Result<Box<dyn PendingCheck>> {
+        let passed = CheckOutcome::Passed { note: None };
+        Ok(Box::new(FakeBaseCheck(Arc::new(Mutex::new(Some(passed))))))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The world
+// ---------------------------------------------------------------------------------------
+
+/// The queue of the repo `alpha` with its runner and the engines of its runs.
+struct World {
+    dir: tempfile::TempDir,
+    /// Alpha's checkout.
+    _alpha: tempfile::TempDir,
+    config: Config,
+    conn: Connection,
+    engines: Arc<Engines>,
+    driver: RefCell<QueueDriver>,
+    now: Cell<DateTime<Utc>>,
+}
+
+fn agent_pool() -> PoolKey {
+    PoolKey::new(AGENT_POOL)
+}
+
+fn granted(pool: PoolKey) -> ResumeReason {
+    ResumeReason::Granted { pool }
+}
+
+/// The ticket `n` of `alpha`, which is made when it doesn't exist.
+fn ticket(conn: &Connection, n: &str) -> Ticket {
+    let syncer = TicketSyncer::new(conn);
+    syncer
+        .upsert_tickets("r1", &[make_ticket(n, &format!("ticket {n}"))])
+        .unwrap();
+    syncer.get_by_source_id("r1", n).unwrap()
+}
+
+/// The worktree of ticket `n`, which is made when it doesn't exist.
+fn worktree(conn: &Connection, n: &str) -> String {
+    let id = format!("w-{n}");
+    let known: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ?1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !known {
+        let path = format!("/tmp/queue-acceptance-test/{id}");
+        insert_test_worktree(conn, &id, "r1", &format!("feat-{n}"), &path);
+    }
+    id
+}
+
+/// A run of `workflow` in ticket `n`'s worktree that no engine took yet.
+fn new_run(conn: &Connection, n: &str, workflow: &str, parent: Option<&str>) -> String {
+    let worktree = worktree(conn, n);
+    seed_workflow_run_on_worktree(
+        conn,
+        &worktree,
+        workflow,
+        WorkflowRunStatus::Pending,
+        parent,
+        None,
+    )
+}
+
+fn run(conn: &Connection, run_id: &str) -> ConductorWorkflowRun {
+    get_workflow_run(conn, run_id).unwrap().unwrap()
+}
+
+/// Give `run_id` a `review-pr` child that approved its PR.
+fn approve_review(conn: &Connection, worktree: &str, run_id: &str) {
+    let review = seed_workflow_run_on_worktree(
+        conn,
+        worktree,
+        "review-pr",
+        WorkflowRunStatus::Completed,
+        Some(run_id),
+        None,
+    );
+    insert_test_step_output(
+        conn,
+        &format!("{review}-agg"),
+        &review,
+        "review-aggregator",
+        "actor",
+        0,
+        "2026-01-01T00:00:00Z",
+        "[]",
+        r#"{"markers":[],"context":"c","overall_approved":true}"#,
+    );
+}
+
+/// Start the queue runner of `conn`'s database, as `conductor queue run` does.
+fn start_runner(conn: &Connection, config: &Config, engines: &Arc<Engines>) -> Started {
+    run_loop::start_driver(
+        conn,
+        config,
+        engines.clone(),
+        Box::new(FakeLookup(Arc::default())),
+        std::process::id(),
+        "test",
+    )
+    .unwrap()
+}
+
+impl World {
+    /// An empty queue with places for `slots` ticket runs.
+    fn new(slots: u32) -> Self {
+        let mut config = Config::default();
+        config.queue.max_concurrent = slots;
+        Self::with(config, |_, _| {})
+    }
+
+    /// A runner started on the database that `seed` filled, once it was opened again.
+    fn with(config: Config, seed: impl FnOnce(&Connection, &Engines)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conductor.db");
+        let alpha = tempfile::tempdir().unwrap();
+        let workflows = alpha.path().join(".conductor").join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("verify-and-merge.wf"), MERGE_DEF).unwrap();
+
+        let conn = open_test_db_file(&db);
+        insert_test_repo(&conn, "r1", "alpha", alpha.path().to_str().unwrap());
+        let engines = Arc::new(Engines::new(&db));
+        seed(&conn, &engines);
+        drop(conn);
+
+        let conn = open_database(&db).unwrap();
+        let Started::Runner(driver) = start_runner(&conn, &config, &engines) else {
+            panic!("no runner is live yet");
+        };
+        let now = Utc::now();
+        engines.at(now);
+        World {
+            dir,
+            _alpha: alpha,
+            config,
+            conn,
+            engines,
+            driver: RefCell::new(*driver),
+            now: Cell::new(now),
+        }
+    }
+
+    /// Queue ticket `n` into `main`. Returns its item.
+    fn add(&self, n: &str) -> String {
+        self.add_with(n, false)
+    }
+
+    /// [`Self::add`], with its ready check due when `check` says so.
+    fn add_with(&self, n: &str, check: bool) -> String {
+        let repo = find_repo(&self.conn, &self.config, "alpha").unwrap();
+        let tickets = [ticket(&self.conn, n)];
+        let workflow = DEFAULT_WORKFLOW;
+        let report =
+            add_items_checked(&self.conn, &repo, &tickets, "main", workflow, check).unwrap();
+        report.added[0].id.clone()
+    }
+
+    /// One poll, a second after the last.
+    fn poll(&self) -> DriverReport {
+        self.poll_after(1)
+    }
+
+    /// One poll, `secs` after the last. The live engines renew their leases right before it.
+    fn poll_after(&self, secs: i64) -> DriverReport {
+        let now = self.now.get() + Duration::seconds(secs);
+        self.now.set(now);
+        self.engines.renew(now);
+        let report = self.driver.borrow_mut().poll(now).unwrap();
+        assert_eq!(report.errors, Vec::<String>::new());
+        self.assert_pools_fit();
+        report
+    }
+
+    /// Let `secs` pass, with polls often enough that no live lease runs out.
+    fn wait(&self, secs: i64) {
+        let mut left = secs;
+        while left > 0 {
+            let step = left.min(20);
+            self.poll_after(step);
+            left -= step;
+        }
+    }
+
+    /// Poll until three polls in a row move nothing.
+    fn settle(&self) {
+        let mut quiet = 0;
+        for _ in 0..40 {
+            let report = self.poll();
+            let poll = &report.poll;
+            let moved = !poll.started.is_empty()
+                || !poll.resumed.is_empty()
+                || !poll.resumed_dead.is_empty()
+                || poll.advanced > 0
+                || !report.base_checks.is_empty();
+            quiet = if moved { 0 } else { quiet + 1 };
+            if quiet == 3 {
+                return;
+            }
+        }
+        panic!("the queue never settled");
+    }
+
+    /// What every `conductor` command and the app's server run now and then.
+    fn reap(&self) {
+        crate::workflow::run_workflow_maintenance(&self.conn);
+        AgentManager::new(&self.conn).reap_orphaned_runs().unwrap();
+        crate::workflow::reap_orphaned_workflow_runs(&self.conn).unwrap();
+        crate::workflow::reap_stale_workflow_runs(&self.conn, 60).unwrap();
+    }
+
+    /// No pool has more places taken than it has.
+    fn assert_pools_fit(&self) {
+        for status in self.engines.pools.status().unwrap() {
+            let capacity = usize::try_from(status.capacity).unwrap();
+            assert!(status.places.len() <= capacity, "{status:?}");
+        }
+    }
+
+    fn item(&self, id: &str) -> QueueItem {
+        get_item(&self.conn, id).unwrap()
+    }
+
+    fn run_of(&self, id: &str) -> String {
+        self.item(id).workflow_run_id.unwrap()
+    }
+
+    fn merge_run_of(&self, id: &str) -> String {
+        self.item(id).merge_run_id.unwrap()
+    }
+
+    fn status(&self, run_id: &str) -> WorkflowRunStatus {
+        run(&self.conn, run_id).status.clone()
+    }
+
+    /// The item as `queue status` shows it.
+    fn entry(&self, id: &str) -> StatusEntry {
+        let entries = snapshot(&self.conn, &self.config).unwrap();
+        entries.into_iter().find(|e| e.item.id == id).unwrap()
+    }
+
+    /// How many resumes of `run_id` count towards the cap.
+    fn counted_resumes(&self, run_id: &str) -> u32 {
+        let stores = Stores::on(&self.conn).unwrap();
+        stores.queue.run_resumes(run_id).unwrap()
+    }
+
+    /// A run `parent` starts with `call workflow`, for which it gives its own place back.
+    fn start_child(&self, n: &str, parent: &str, workflow: &str) -> String {
+        self.engines.leave(parent);
+        let child = new_run(&self.conn, n, workflow, Some(parent));
+        let places = Places {
+            start: None,
+            ..self.engines.state().live[parent].places.clone()
+        };
+        self.engines.take(&child, Some(parent), places);
+        child
+    }
+
+    /// A person approves the gate `step` of `run_id`.
+    fn answer(&self, run_id: &str, step: &str) -> AfterAnswer {
+        let answer = GateAnswer::Approve {
+            feedback: None,
+            selections: None,
+        };
+        answer_gate(&self.conn, run_id, Some(step), "me", answer)
+            .unwrap()
+            .after
+    }
+
+    /// The ticket run of `id` completes with an approved review.
+    fn finish_run(&self, id: &str) {
+        let item = self.item(id);
+        let run_id = item.workflow_run_id.unwrap();
+        approve_review(&self.conn, &item.worktree_id.unwrap(), &run_id);
+        self.engines.finish(&run_id);
+    }
+
+    /// Let the engines of `ids` finish their runs as soon as they have them, until every one of
+    /// the items is merged.
+    fn merge_all(&self, ids: &[&String]) {
+        for _ in 0..80 {
+            let items: Vec<QueueItem> = ids.iter().map(|id| self.item(id)).collect();
+            if items.iter().all(|item| item.state == QueueState::Merged) {
+                return;
+            }
+            for item in items {
+                let is_live = |run: &Option<String>| {
+                    run.as_ref().is_some_and(|run| self.engines.is_live(run))
+                };
+                match item.state {
+                    QueueState::Running if is_live(&item.workflow_run_id) => {
+                        self.finish_run(&item.id);
+                    }
+                    QueueState::Merging if is_live(&item.merge_run_id) => {
+                        self.engines.finish(&item.merge_run_id.unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            self.poll();
+        }
+        panic!("the items never merged");
+    }
+
+    /// Everything that can ask a person asks about the gate `step` of `run_id` for item `id`.
+    fn assert_asks(&self, id: &str, run_id: &str, step: &str) {
+        let entry = self.entry(id);
+        let gate = entry.waiting_gate.as_ref().expect("no gate is shown");
+        assert_eq!(
+            (gate.run_id.as_str(), gate.step_id.as_str()),
+            (run_id, step)
+        );
+        assert!(entry.needs_person());
+        assert_eq!(entry.waiting_for_slot, None);
+
+        let item = Subject::QueueItem { id: id.to_string() };
+        let asker = Some(Subject::Run {
+            id: run_id.to_string(),
+        });
+        let needs = needs_you(&self.conn, &self.config).unwrap();
+        let asked = |request: &crate::waits::PersonRequest| {
+            request.subject == item && request.asker == asker
+        };
+        assert!(
+            needs.requests.iter().any(|e| asked(&e.request)),
+            "{needs:?}"
+        );
+
+        let opts = QueueWaitOptions {
+            timeout: Some(std::time::Duration::from_secs(5)),
+            poll_interval: std::time::Duration::from_millis(10),
+            ..QueueWaitOptions::default()
+        };
+        let waited = wait_for_queue(&self.conn, &self.config, &opts, &mut |_| {}).unwrap();
+        assert_eq!(waited.outcome, QueueWaitOutcome::GateWaiting);
+        let gates = waited.items.iter().filter(|i| i.item.id == id);
+        let steps: Vec<&str> = gates
+            .filter_map(|i| i.waiting_gate.as_ref())
+            .map(|gate| gate.step_id.as_str())
+            .collect();
+        assert_eq!(steps, [step]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The upgrade
+// ---------------------------------------------------------------------------------------
+
+/// A queue that 0.34 left behind goes on: its dead run is resumed, its gate still takes an
+/// answer, its approved PR is merged, and nothing starts over.
+#[test]
+fn the_queue_of_the_release_before_goes_on_after_the_upgrade() {
+    let mut runs = Vec::new();
+    let mut items = Vec::new();
+    let mut gate = String::new();
+    let mut config = Config::default();
+    config.queue.max_concurrent = 1;
+    let w = World::with(config, |conn, engines| {
+        old_queue::not_copied_yet(conn);
+        engines.at(Utc::now() - Duration::hours(1));
+        let mut queue = |n: &str, state: &str, run: Option<&str>| {
+            let ticket = ticket(conn, n);
+            let worktree = run.map(|_| worktree(conn, n));
+            let pr = (state == "approved").then_some(42_i64);
+            let id = old_queue::insert(
+                conn,
+                "r1",
+                &ticket.id,
+                "main",
+                &[
+                    ("state", &state),
+                    ("workflow_run_id", &run),
+                    ("worktree_id", &worktree),
+                    ("pr_number", &pr),
+                ],
+            );
+            items.push(id);
+        };
+
+        let died = new_run(conn, "1", DEFAULT_WORKFLOW, None);
+        engines.take(&died, None, Places::default());
+        queue("1", "running", Some(&died));
+
+        let gated = new_run(conn, "2", DEFAULT_WORKFLOW, None);
+        engines.take(&gated, None, Places::default());
+        gate = engines.open_gate(&gated, "plan-approval");
+        queue("2", "gated", Some(&gated));
+
+        let approved = new_run(conn, "3", DEFAULT_WORKFLOW, None);
+        engines.take(&approved, None, Places::default());
+        approve_review(conn, &worktree(conn, "3"), &approved);
+        engines.finish(&approved);
+        queue("3", "approved", Some(&approved));
+
+        queue("4", "pending", None);
+        // The machine restarted for the upgrade.
+        engines.kill(&[&died, &gated]);
+        runs = vec![died, gated];
+    });
+    let [died, gated] = &runs[..] else {
+        panic!("{runs:?}");
+    };
+    let [one, two, three, four] = &items[..] else {
+        panic!("{items:?}");
+    };
+    let copied = list_items(&w.conn).unwrap().into_iter();
+    assert_eq!(copied.map(|i| i.id).collect::<Vec<_>>(), items);
+
+    w.settle();
+
+    assert_eq!(w.engines.resumes_of(died), [ResumeReason::Died]);
+    assert_eq!(w.item(one).state, QueueState::Running);
+    assert_eq!(w.engines.holders(&agent_pool()), [died.as_str()]);
+    // Back at its gate, which isn't counted as a resume.
+    assert_eq!(w.engines.resumes_of(gated), [ResumeReason::Died]);
+    assert_eq!(w.item(two).state, QueueState::Gated);
+    w.assert_asks(two, gated, &gate);
+    assert_eq!((w.counted_resumes(died), w.counted_resumes(gated)), (1, 0));
+    assert_eq!(w.item(three).state, QueueState::Merging);
+    assert_eq!(w.engines.created_of(MERGE_WORKFLOW), [three.as_str()]);
+
+    // The answered run waits for the place the first one has.
+    assert_eq!(w.answer(gated, &gate), AfterAnswer::WaitsForSlot);
+    w.engines.see_answer(gated);
+    assert!(!w.engines.enter(gated, "implement"));
+    w.settle();
+    assert!(w.entry(two).waiting_for_slot.is_some());
+    w.finish_run(one);
+    w.settle();
+    let resumes = w.engines.resumes_of(gated);
+    assert_eq!(resumes, [ResumeReason::Died, granted(agent_pool())]);
+
+    w.merge_all(&[one, two, three, four]);
+    assert_eq!(w.engines.created_of(DEFAULT_WORKFLOW), [four.as_str()]);
+    let mut merged = w.engines.created_of(MERGE_WORKFLOW);
+    assert_eq!(merged.remove(0), *three);
+    merged.sort();
+    let mut rest = vec![one.clone(), two.clone(), four.clone()];
+    rest.sort();
+    assert_eq!(merged, rest);
+}
+
+// ---------------------------------------------------------------------------------------
+// The pools
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_check_runs_beside_the_agent_step_of_a_ticket_run() {
+    let w = World::new(1);
+    let runs = w.add("1");
+    w.settle();
+    let checked = w.add_with("2", true);
+    w.settle();
+
+    let ticket_run = w.run_of(&runs);
+    let check_run = w.item(&checked).check.unwrap().run_id.unwrap();
+    assert!(w.engines.is_live(&ticket_run) && w.engines.is_live(&check_run));
+    assert_eq!(w.engines.holders(&agent_pool()), [ticket_run]);
+    assert_eq!(w.engines.holders(&PoolKey::new(CHECK_POOL)), [check_run]);
+}
+
+/// Three ticket runs take turns at their agent steps, and each gets through.
+#[test]
+fn one_slot_means_one_agent_step_at_a_time() {
+    let w = World::new(1);
+    let ids = ["1", "2", "3"].map(|n| w.add(n));
+    let mut steps: HashMap<String, u32> = HashMap::new();
+    let mut under_way = 0;
+    for _ in 0..200 {
+        w.poll();
+        let items: Vec<QueueItem> = ids.iter().map(|id| w.item(id)).collect();
+        if items.iter().all(|item| item.state == QueueState::Merged) {
+            break;
+        }
+        let started = items.iter().filter(|i| {
+            let begun = matches!(i.state, QueueState::Running | QueueState::Gated);
+            begun && i.workflow_run_id.is_some()
+        });
+        under_way = under_way.max(started.count());
+        for item in items {
+            let run = match item.state {
+                QueueState::Merging => item.merge_run_id,
+                _ => item.workflow_run_id,
+            };
+            let Some(run) = run.filter(|run| w.engines.is_live(run)) else {
+                continue;
+            };
+            if item.state == QueueState::Merging {
+                w.engines.finish(&run);
+                continue;
+            }
+            if w.engines.has_place(&run) {
+                // To a script step, say.
+                w.engines.leave(&run);
+                *steps.entry(run).or_default() += 1;
+            } else if steps.get(&run).is_some_and(|done| *done >= 3) {
+                w.finish_run(&item.id);
+            } else {
+                w.engines.enter(&run, "next");
+            }
+            assert!(w.engines.holders(&agent_pool()).len() <= 1);
+        }
+    }
+
+    for id in &ids {
+        assert_eq!(w.item(id).state, QueueState::Merged);
+    }
+    assert_eq!(steps.len(), 3);
+    assert!(under_way > 1, "no two runs were under way at once");
+    let state = w.engines.state();
+    let waited = |(_, resume): &(String, RunResume)| resume.reason == granted(agent_pool());
+    assert!(state.resumes.iter().any(waited), "no run had to wait");
+    assert!(state.resumes.iter().all(waited));
+}
+
+/// A run that finds its pool full is suspended: a hook on `run.suspended` hears of it, the run
+/// says what it waits for, and it goes on once it has the place.
+#[cfg(unix)]
+#[test]
+fn a_suspended_run_says_what_it_waits_for_and_goes_on_with_its_place() {
+    let hook = crate::test_helpers::queue_fixture::HookCapture::new();
+    let mut config = hook.config.clone();
+    config.notify.hooks[0].on = "run.suspended".into();
+    config.queue.max_concurrent = 1;
+    let w = World::with(config, |_, _| {});
+    let (first, second) = (w.add("1"), w.add("2"));
+    w.settle();
+    let waits = w.run_of(&first);
+    // A script step, during which the other ticket's run takes the place.
+    w.engines.leave(&waits);
+    w.settle();
+    let other = w.run_of(&second);
+
+    assert!(!w.engines.enter(&waits, "review"));
+    w.poll();
+
+    let event = hook.take();
+    let field = |name: &str| event[format!("RUNKON_NOTIFY_FIELD_{name}")].clone();
+    assert_eq!(event["RUNKON_NOTIFY_KIND"], "run.suspended");
+    assert_eq!(field("RUN_ID"), waits.as_str());
+    assert_eq!(field("STEP"), "review");
+    assert_eq!(field("POOL"), AGENT_POOL);
+    assert_eq!(field("TICKET"), "1");
+    let slot = Some(Wait::Resource(ResourceWait::Slot {
+        after_step: "review".into(),
+    }));
+    let suspended = run(&w.conn, &waits);
+    assert_eq!(suspended.status, WorkflowRunStatus::Waiting);
+    assert_eq!(run_wait_for(&w.conn, &suspended), slot);
+    assert_eq!(w.entry(&first).wait, slot);
+    assert_eq!(w.engines.holders(&agent_pool()), [other.as_str()]);
+
+    w.engines.leave(&other);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&waits), [granted(agent_pool())]);
+    assert_eq!(w.engines.holders(&agent_pool()), [waits.as_str()]);
+    let resumed = run(&w.conn, &waits);
+    assert_eq!(resumed.status, WorkflowRunStatus::Running);
+    assert_eq!(run_wait_for(&w.conn, &resumed), None);
+    assert_eq!(w.item(&first).state, QueueState::Running);
+}
+
+/// A run started by hand neither waits for a slot nor takes one, also when the runner resumes it.
+#[test]
+fn a_run_outside_the_queue_takes_no_place_while_the_slots_are_full() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let queued = w.run_of(&id);
+
+    let outside = new_run(&w.conn, "9", DEFAULT_WORKFLOW, None);
+    w.engines.take(&outside, None, Places::default());
+    let gate = w.engines.open_gate(&outside, "plan-approval");
+    w.settle();
+    assert_eq!(w.answer(&outside, &gate), AfterAnswer::Continues);
+    w.engines.see_answer(&outside);
+    assert!(w.engines.enter(&outside, "implement"));
+
+    w.engines.kill(&[&outside]);
+    w.wait(60);
+
+    assert_eq!(w.engines.resumes_of(&outside), [ResumeReason::Died]);
+    assert!(w.engines.is_live(&outside) && w.engines.is_live(&queued));
+    let resume = w.engines.state().resumes[0].1.clone();
+    assert_eq!(resume.agent_pool, None);
+    assert_eq!(resume.start_place, None);
+    assert_eq!(resume.gate_place, None);
+    assert_eq!(w.engines.holders(&agent_pool()), [queued]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Moves during polls
+// ---------------------------------------------------------------------------------------
+
+/// `queue move` from another process while the runner polls: the queue is always in the order
+/// before a move or after it, and the line for the slot and the next start follow the last one.
+#[test]
+fn a_move_during_polls_is_seen_whole_or_not_at_all() {
+    let w = World::new(1);
+    let running = w.add("0");
+    w.settle();
+    let ids = ["1", "2", "3", "4", "5"].map(|n| w.add(n));
+    w.settle();
+    let order = |first: &[String], then: &[String]| [first, then].concat();
+    let in_front = order(&ids[..2], &ids[2..]);
+    let behind = order(&ids[2..], &ids[..2]);
+    let waiting = || -> Vec<String> {
+        let items = list_items(&w.conn).unwrap().into_iter();
+        items.map(|i| i.id).filter(|id| *id != running).collect()
+    };
+    assert_eq!(waiting(), in_front);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mover = {
+        let (stop, block) = (stop.clone(), ids[..2].to_vec());
+        let db = w.dir.path().join("conductor.db");
+        std::thread::spawn(move || {
+            let conn = open_database(&db).unwrap();
+            let mut moves = 0;
+            // Ends with the block behind the others.
+            while !stop.load(Ordering::SeqCst) || moves % 2 == 0 {
+                let place = match moves % 2 {
+                    0 => QueuePlace::Last,
+                    _ => QueuePlace::First,
+                };
+                move_items_to(&conn, &block, &place).unwrap();
+                moves += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        })
+    };
+    for _ in 0..25 {
+        w.poll();
+        let seen = waiting();
+        assert!(seen == in_front || seen == behind, "{seen:?}");
+    }
+    stop.store(true, Ordering::SeqCst);
+    mover.join().unwrap();
+
+    w.settle();
+    assert_eq!(waiting(), behind);
+    let line = w.engines.pool(&agent_pool()).unwrap().waiters;
+    let line: Vec<&str> = line.iter().map(|waiter| waiter.holder.id()).collect();
+    assert_eq!(line, behind);
+    w.merge_all(&[&running]);
+    w.settle();
+    let started = w.engines.created_of(DEFAULT_WORKFLOW);
+    assert_eq!(started, [running.clone(), behind[0].clone()]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Dead engines
+// ---------------------------------------------------------------------------------------
+
+/// Also when the new engine takes a minute to get going, and with the reapers about.
+#[test]
+fn a_killed_engine_gives_one_resume() {
+    for slow in [false, true] {
+        let w = World::new(1);
+        let id = w.add("1");
+        w.settle();
+        let killed = w.run_of(&id);
+        w.engines.state().slow = slow;
+
+        w.engines.kill(&[&killed]);
+        for _ in 0..3 {
+            w.wait(20);
+            w.reap();
+        }
+        w.engines.arrive(&w.conn);
+        for _ in 0..15 {
+            w.wait(20);
+            w.reap();
+        }
+
+        assert_eq!(w.engines.resumes_of(&killed), [ResumeReason::Died]);
+        assert_eq!(w.counted_resumes(&killed), 1);
+        assert_eq!(w.status(&killed), WorkflowRunStatus::Running);
+        assert_eq!(w.item(&id).state, QueueState::Running);
+        assert_eq!(w.engines.holders(&agent_pool()), [killed]);
+        assert_eq!(w.engines.state().created.len(), 1);
+    }
+}
+
+/// The runs of one process renew their leases one after the other, so after its death they run
+/// out at different polls. That is still one death.
+#[test]
+fn a_killed_engine_with_nested_runs_gives_one_resume() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let root = w.run_of(&id);
+    let child = w.start_child("1", &root, "iterate-pr");
+    let grandchild = w.start_child("1", &child, "review-pr");
+    assert!(w.engines.enter(&grandchild, "review"));
+    w.poll();
+
+    // The root renewed its lease last ten seconds before the others.
+    w.engines.kill(&[&root]);
+    w.poll_after(10);
+    w.engines.kill(&[&child, &grandchild]);
+    w.poll_after(15);
+    w.poll_after(10);
+    assert!(w.engines.state().resumes.is_empty(), "two leases are live");
+    w.poll_after(10);
+    for _ in 0..15 {
+        w.wait(20);
+        w.reap();
+    }
+
+    let resumes: Vec<String> = {
+        let state = w.engines.state();
+        state.resumes.iter().map(|(run, _)| run.clone()).collect()
+    };
+    assert_eq!(resumes, [root.as_str()]);
+    assert_eq!(w.counted_resumes(&root), 1);
+    for run in [&root, &child, &grandchild] {
+        assert!(w.engines.is_live(run));
+        assert_eq!(w.status(run), WorkflowRunStatus::Running);
+    }
+    assert_eq!(w.item(&id).state, QueueState::Running);
+}
+
+/// With a runner, every run that lost its engine is resumed or ended, by it or by the reapers.
+/// The only one it has an item for goes on undisturbed.
+#[test]
+fn no_kind_of_dead_run_is_left_to_nobody() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    let queued = w.run_of(&id);
+
+    // The reapers go by the machine's clock.
+    let past = Utc::now() - Duration::hours(1);
+    w.engines.at(past);
+    let idle = |parent: Option<&str>| new_run(&w.conn, "9", DEFAULT_WORKFLOW, parent);
+    let dead = |parent: Option<&str>| {
+        let run = idle(parent);
+        w.engines.take(&run, None, Places::default());
+        w.engines.kill(&[&run]);
+        run
+    };
+    let set = |run: &str, status: WorkflowRunStatus| {
+        let store = &w.engines.store;
+        let written = store
+            .update_run_status(run, status, None, None, past)
+            .unwrap();
+        assert_eq!(written, RunStatusWrite::Applied);
+    };
+
+    let running = dead(None);
+    let flagged = idle(None);
+    set(&flagged, WorkflowRunStatus::NeedsResume);
+    let parent = dead(None);
+    let below_dead = dead(Some(&parent));
+    let at_gate = idle(None);
+    w.engines.take(&at_gate, None, Places::default());
+    w.engines.open_gate(&at_gate, "plan-approval");
+    w.engines.kill(&[&at_gate]);
+    // One nobody ever had, whose steps are over. The finalization reaper hands it to the runner.
+    let never_owned = idle(None);
+    w.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'running', started_at = ?2 WHERE id = ?1",
+            [&never_owned, &past.to_rfc3339()],
+        )
+        .unwrap();
+
+    let completed = dead(None);
+    let below_completed = dead(Some(&completed));
+    set(&completed, WorkflowRunStatus::Completed);
+    let failed = dead(None);
+    let below_failed = dead(Some(&failed));
+    set(&failed, WorkflowRunStatus::Failed);
+    let cancelling = dead(None);
+    let below_cancelling = dead(Some(&cancelling));
+    set(&cancelling, WorkflowRunStatus::Cancelling);
+    let pending = idle(None);
+    let agent = run(&w.conn, &pending).parent_run_id.clone();
+    AgentManager::new(&w.conn)
+        .update_run_failed(&agent, "its process is gone")
+        .unwrap();
+
+    w.engines.at(w.now.get());
+    for _ in 0..10 {
+        w.reap();
+        w.wait(20);
+    }
+
+    for run in [&running, &flagged, &parent, &at_gate, &never_owned] {
+        assert_eq!(w.engines.resumes_of(run), [ResumeReason::Died]);
+        assert!(w.engines.is_live(run));
+    }
+    assert!(w.engines.is_live(&below_dead), "its parent brought it back");
+    assert_eq!(w.engines.state().resumes.len(), 5);
+    for (run, ended) in [
+        (&below_completed, WorkflowRunStatus::Cancelled),
+        (&below_failed, WorkflowRunStatus::Failed),
+        (&cancelling, WorkflowRunStatus::Cancelled),
+        (&below_cancelling, WorkflowRunStatus::Cancelled),
+        (&pending, WorkflowRunStatus::Failed),
+    ] {
+        assert_eq!(w.status(run), ended);
+    }
+    assert!(w.engines.is_live(&queued));
+    assert_eq!(w.engines.holders(&agent_pool()), [queued]);
+}
+
+/// The run of an item whose process died before it took it is started again, and not created
+/// twice.
+#[test]
+fn a_queued_run_whose_process_never_came_is_started_again() {
+    let w = World::new(1);
+    w.engines.state().lose_start = true;
+    let id = w.add("1");
+    w.settle();
+    let lost = w.run_of(&id);
+    assert_eq!(w.status(&lost), WorkflowRunStatus::Pending);
+    assert!(!w.engines.is_live(&lost));
+
+    for _ in 0..8 {
+        w.reap();
+        w.wait(20);
+    }
+
+    assert_eq!(w.engines.state().started, [lost.as_str(), lost.as_str()]);
+    assert_eq!(w.engines.state().created.len(), 1);
+    assert!(w.engines.has_place(&lost));
+    assert_eq!(w.item(&id).state, QueueState::Running);
+}
+
+/// Nobody is left to use the place it waits for, so it doesn't stay in line.
+#[test]
+fn a_suspended_run_below_an_ended_root_is_ended() {
+    let w = World::new(1);
+    let id = w.add("1");
+    w.settle();
+    assert!(w.engines.enter(&w.run_of(&id), "implement"));
+
+    let root = new_run(&w.conn, "9", DEFAULT_WORKFLOW, None);
+    let below = new_run(&w.conn, "9", "iterate-pr", Some(&root));
+    crate::queue::suspend_for_place(&w.conn, &below, &agent_pool(), "fix");
+    w.engines.take(&root, None, Places::default());
+    w.engines.finish(&root);
+
+    for _ in 0..10 {
+        w.reap();
+        w.wait(20);
+    }
+
+    assert_eq!(w.status(&below), WorkflowRunStatus::Cancelled);
+}
+
+/// Outside the queue, nobody starts such a run again, so it is ended. The same for one below a
+/// root that ended.
+#[test]
+fn a_run_outside_the_queue_whose_process_never_came_is_ended() {
+    let w = World::new(1);
+    let pending = new_run(&w.conn, "8", DEFAULT_WORKFLOW, None);
+    let root = new_run(&w.conn, "9", DEFAULT_WORKFLOW, None);
+    let below = new_run(&w.conn, "9", "iterate-pr", Some(&root));
+    w.engines.take(&root, None, Places::default());
+    w.engines.finish(&root);
+    // The reapers go by the machine's clock.
+    let past = (Utc::now() - Duration::hours(1)).to_rfc3339();
+    w.conn
+        .execute(
+            "UPDATE workflow_runs SET started_at = ?1 WHERE status = 'pending'",
+            [&past],
+        )
+        .unwrap();
+
+    for _ in 0..10 {
+        w.reap();
+        w.wait(20);
+    }
+
+    assert_eq!(w.status(&pending), WorkflowRunStatus::Failed);
+    assert_eq!(w.status(&below), WorkflowRunStatus::Failed);
+}
+
+// ---------------------------------------------------------------------------------------
+// A second gate (#4085)
+// ---------------------------------------------------------------------------------------
+
+/// The second gate is in a child run, and opens before the runner has seen the first one
+/// answered.
+#[test]
+fn a_ticket_runs_second_gate_is_asked_and_its_slot_is_free() {
+    let w = World::new(1);
+    let (first, second) = (w.add("1"), w.add("2"));
+    w.settle();
+    let asks = w.run_of(&first);
+    let plan = w.engines.open_gate(&asks, "plan-approval");
+    w.settle();
+    w.assert_asks(&first, &asks, &plan);
+    let other = w.run_of(&second);
+    w.engines.leave(&other);
+
+    assert_eq!(w.answer(&asks, &plan), AfterAnswer::Continues);
+    w.engines.see_answer(&asks);
+    assert!(w.engines.enter(&asks, "implement"));
+    let child = w.start_child("1", &asks, "iterate-pr");
+    assert!(w.engines.enter(&child, "fix"));
+    let stop = w.engines.open_gate(&child, "review-stop");
+    w.poll();
+
+    assert_eq!(w.item(&first).state, QueueState::Gated);
+    w.assert_asks(&first, &child, &stop);
+    assert_eq!(w.engines.holders(&agent_pool()), Vec::<String>::new());
+    assert!(w.engines.enter(&other, "review"));
+
+    // Answered while the slot is taken, it waits for that and asks nobody.
+    let third = w.add("3");
+    w.settle();
+    assert_eq!(w.answer(&child, &stop), AfterAnswer::WaitsForSlot);
+    w.engines.see_answer(&child);
+    assert!(!w.engines.enter(&child, "fix-again"));
+    w.settle();
+    let held = w.entry(&first);
+    assert_eq!(held.item.state, QueueState::Gated);
+    assert!(held.waiting_for_slot.is_some() && held.waiting_gate.is_none());
+    assert!(!held.needs_person());
+    assert!(w.engines.resumes_of(&asks).is_empty());
+
+    // It goes on before the ticket that hasn't started.
+    w.engines.leave(&other);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&asks), [granted(agent_pool())]);
+    assert_eq!(w.engines.holders(&agent_pool()), [child]);
+    assert_eq!(w.item(&first).state, QueueState::Running);
+    assert_eq!(w.item(&third).workflow_run_id, None);
+}
+
+/// The same of a merge run, whose place is its item's.
+#[test]
+fn a_merge_runs_second_gate_is_asked_and_lets_other_merges_pass() {
+    let w = World::new(2);
+    let pool = merge_pool("alpha", "main");
+    let (first, second) = (w.add("1"), w.add("2"));
+    w.settle();
+    w.finish_run(&first);
+    w.finish_run(&second);
+    w.settle();
+    assert_eq!(w.item(&first).state, QueueState::Merging);
+    assert_eq!(w.item(&second).state, QueueState::Approved);
+    let asks = w.merge_run_of(&first);
+    assert_eq!(w.engines.holders(&pool), [first.as_str()]);
+
+    // The other PR passes it at its gate, and the answer waits for that merge.
+    let sign_off = w.engines.open_gate(&asks, "sign-off");
+    w.settle();
+    w.assert_asks(&first, &asks, &sign_off);
+    assert_eq!(w.item(&second).state, QueueState::Merging);
+    assert_eq!(w.engines.holders(&pool), [second.as_str()]);
+    assert_eq!(w.answer(&asks, &sign_off), AfterAnswer::WaitsForMerge);
+    w.engines.see_answer(&asks);
+    assert!(!w.engines.enter(&asks, "sync-base"));
+    w.settle();
+    let held = w.entry(&first);
+    let ahead = held.waiting_for_merge.as_ref().expect("no merge is ahead");
+    assert_eq!(ahead.item_id, second);
+    assert!(!held.needs_person());
+    assert!(w.engines.resumes_of(&asks).is_empty());
+    w.engines.finish(&w.merge_run_of(&second));
+    w.settle();
+    assert_eq!(w.item(&second).state, QueueState::Merged);
+    assert_eq!(w.engines.resumes_of(&asks), [granted(pool.clone())]);
+    assert_eq!(w.engines.holders(&pool), [first.as_str()]);
+
+    // Two more gates, the last one in a child run, with no poll between the answer and that.
+    let again = w.engines.open_gate(&asks, "approve-merge");
+    w.settle();
+    w.assert_asks(&first, &asks, &again);
+    assert_eq!(w.answer(&asks, &again), AfterAnswer::Continues);
+    w.engines.see_answer(&asks);
+    assert!(w.engines.enter(&asks, "fix"));
+    let child = w.start_child("1", &asks, "fix-acceptance");
+    assert!(w.engines.enter(&child, "fix"));
+    let nested = w.engines.open_gate(&child, "review-stop");
+    w.poll();
+    w.assert_asks(&first, &child, &nested);
+    assert_eq!(w.engines.holders(&pool), Vec::<String>::new());
+
+    assert_eq!(w.answer(&child, &nested), AfterAnswer::Continues);
+    w.engines.see_answer(&child);
+    assert!(w.engines.enter(&child, "fix-again"));
+    w.settle();
+    assert_eq!(w.engines.holders(&pool), [first.as_str()]);
+    w.engines.finish(&child);
+    w.merge_all(&[&first]);
+    assert_eq!(w.engines.resumes_of(&asks).len(), 1);
+    assert_eq!(w.engines.holders(&pool), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------------------
+// The runner and its notes
+// ---------------------------------------------------------------------------------------
+
+/// A usage refusal is noted for `queue status`, and usage isn't asked again until it runs out or
+/// `queue run` clears it.
+#[test]
+fn a_usage_hold_is_noted_and_usage_is_asked_again_once_it_is_cleared() {
+    let w = World::new(1);
+    let until = w.now.get() + Duration::hours(2);
+    w.engines.state().refused_until = Some(until);
+    let id = w.add("1");
+    w.settle();
+
+    let hold = || runner_status(&w.conn).unwrap().admission_hold_until;
+    let asked = || w.engines.state().asked;
+    assert_eq!(hold(), Some(until.to_rfc3339()));
+    let message = runner_status(&w.conn).unwrap().admission_message;
+    assert_eq!(message.as_deref(), Some("over the 5-hour threshold"));
+    assert!(w.engines.state().created.is_empty());
+    let before = asked();
+    w.settle();
+    assert_eq!(asked(), before, "a hold in force asks nothing");
+
+    assert!(clear_holds(&w.conn).unwrap());
+    assert_eq!(hold(), None);
+    w.poll();
+    assert!(asked() > before);
+    assert_eq!(hold(), Some(until.to_rfc3339()), "refused again");
+
+    w.engines.state().refused_until = None;
+    assert!(clear_holds(&w.conn).unwrap());
+    w.settle();
+    assert_eq!(w.item(&id).state, QueueState::Running);
+    assert_eq!(hold(), None);
+    assert!(!clear_holds(&w.conn).unwrap());
+}
+
+/// What the runner finds of a ticket's blockers is stored, for the readers that don't ask GitHub.
+#[test]
+fn the_runner_stores_whether_a_ticket_is_blocked() {
+    let w = World::new(1);
+    let blocker = w.add("1");
+    let free = w.add("2");
+    let blocked = w.add("3");
+    let ticket_of = |id: &str| w.item(id).ticket_id;
+    insert_blocks_edge(&w.conn, &ticket_of(&blocker), &ticket_of(&blocked));
+    let unblocked = |id: &str| {
+        let row = Stores::on(&w.conn).unwrap().row(&w.conn, id).unwrap();
+        row.unwrap().item.payload.unblocked
+    };
+    assert!(!unblocked(&free) && !unblocked(&blocked));
+
+    w.settle();
+    assert!(unblocked(&free) && !unblocked(&blocked));
+    assert_eq!(w.item(&free).state, QueueState::Ready);
+    assert_eq!(w.item(&blocked).state, QueueState::Pending);
+
+    // The free ticket has the slot now, so the other one is only ready.
+    w.merge_all(&[&blocker]);
+    w.settle();
+    assert_eq!(w.item(&free).state, QueueState::Running);
+    assert!(unblocked(&blocked));
+    assert_eq!(w.item(&blocked).state, QueueState::Ready);
+}
+
+#[test]
+fn a_second_runner_is_refused_until_the_first_one_stops() {
+    let w = World::new(1);
+    w.engines.state().refused_until = Some(w.now.get() + Duration::hours(2));
+    let id = w.add("1");
+    w.settle();
+
+    let Started::AlreadyRunning { pid } = start_runner(&w.conn, &w.config, &w.engines) else {
+        panic!("two runners at once");
+    };
+    assert_eq!(pid, Some(std::process::id()));
+    // The refused one changed nothing: the first goes on, and its notes stand.
+    let status = runner_status(&w.conn).unwrap();
+    assert!(status.running && status.admission_hold_until.is_some());
+    w.engines.state().refused_until = None;
+    clear_holds(&w.conn).unwrap();
+    w.settle();
+    assert_eq!(w.item(&id).state, QueueState::Running);
+
+    w.driver.borrow().runner().shutdown(w.now.get()).unwrap();
+    let next = start_runner(&w.conn, &w.config, &w.engines);
+    assert!(matches!(next, Started::Runner(_)));
+}

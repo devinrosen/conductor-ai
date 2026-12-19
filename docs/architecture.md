@@ -67,8 +67,8 @@ The runkon crates, all versioned together (conductor builds on the unreleased `r
 | `runkon-anthropic` | Claude executors: direct API calls and the headless `claude` CLI |
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
-| `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are defined for it, but nothing uses them yet (#3915) |
-| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. `conductor-core/src/queue/runkon/` maps the queue's data onto it, can copy it there, and has conductor's `QueueHost` and the driver around runkon's runner (`conductor-cli/src/queue_launcher.rs` starts their runs). Only tests use these yet: the queue still runs on `queue_items` (#3915) |
+| `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are in it: the ticket checks, the agent steps of ticket runs (`max_concurrent`), and the merges into each repo and base |
+| `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, the mapping of an item and the one-time copy of the queue of 0.34. `conductor-cli/src/queue_launcher.rs` starts the runs |
 
 ### Why the engine is a separate project
 
@@ -83,12 +83,12 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 2. `conductor-core::workflow::coordinator` loads the definition, applies input defaults and hands the run to `runkon-flow`.
 3. The engine walks the steps. Agent steps go through `RkActionExecutorAdapter` (`runkon_bridge/action_executor_adapter.rs`), which launches a headless `claude` subprocess. Script steps run `.conductor/scripts/*` with the run's variables in their env. Gates wait for a person.
 4. `SqliteWorkflowPersistence` records `workflow_runs` and `workflow_run_steps`. Agent output goes to `agent_runs` and `agent_run_events`.
-5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process (`conductor_resume_run`, or the TUI's stuck-run check).
+5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process: the [queue runner](queue.md#after-a-restart) does it by itself, also for a run outside the queue, and `conductor workflow resume` or `conductor_resume_run` by hand. A run of the queue that needs a place in a full pool ends its process and is `waiting` until the queue runner resumes it.
 6. Surfaces show progress by reading the database. Notification hooks fire on run, gate, agent-run and worktree events ([notification-hooks.md](notification-hooks.md)).
 
 ## Database
 
-SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it. Key tables by domain:
+SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it, without the `runkon_*` tables, which the runkon crates create themselves. Key tables by domain:
 
 | Domain | Tables |
 |---|---|
@@ -96,7 +96,8 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 | Tickets | `tickets`, `ticket_labels`, `ticket_dependencies` |
 | Agent runs | `agent_runs`, `agent_run_events`, `agent_created_issues` |
 | Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_run_waits` (a run's waits for a queue slot or a usage limit, which its working time leaves out) |
-| Queue | `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`), `queue_runner` (one row: the runner's PID, heartbeat, stop request, admission hold and last error) |
+| Queue ([runkon-queue](queue.md#how-it-is-built)) | `runkon_queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`, with conductor's data in `payload`), `runkon_queue_parks`, `runkon_queue_after` (`queue retry --after`), `runkon_queue_claims`, `runkon_queue_attempts` (failed starts), `runkon_queue_results` (the verdicts of the ticket checks), `runkon_queue_runner` (one row: the runner's lease, heartbeat and stop request), `runkon_queue_runner_pause`, `runkon_queue_run_resumes` and `runkon_queue_gate_deaths` (how often a dead run was resumed). The usage hold and last error that `queue status` shows are in `_conductor_meta`, under `queue_runner_notes` |
+| Pools (runkon-pool) | `runkon_pool_specs` (each pool's size), `runkon_pool_places` (who has a place), `runkon_pool_waiters` (who waits for one) |
 | Other | `notification_log`, `usage_readings` |
 
 ### Unused tables and columns that stay
@@ -108,12 +109,13 @@ Don't drop these in a cleanup:
 | `conversations`, `agent_runs.conversation_id` | Dropping the table makes every insert into `agent_runs` fail on its foreign key (#3795) |
 | `agent_run_steps`, `agent_runs.plan` | No longer written, but the TUI shows the plans of old runs from `agent_run_steps` (#3810) |
 | `push_subscriptions` | Left in place when browser push was removed (#3805) |
+| `queue_items`, `queue_runner`, `ticket_checks` | The queue as 0.34 kept it, read once when it is copied to runkon-queue (#4021). They stay through 0.35.x and are dropped in 0.36.0 |
 
 ### Schema compatibility
 
 A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the web server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
 
-runkon-queue and runkon-pool keep their own tables in the same file, each with its own schema version (`runkon_queue_schema_versions`, `runkon_pool_schema_versions`). A binary refuses a database where either is newer than it knows, too. A database without those tables is fine. Where conductor opens a newer database in compatibility mode, it logs a warning instead.
+runkon-queue and runkon-pool keep their own tables in the same file, each with its own schema version (`runkon_queue_schema_versions`, `runkon_pool_schema_versions`). A binary refuses a database where either is newer than it knows, too. A database without those tables gets them at the first open, which also copies the queue of 0.34, once. That open is refused, with nothing changed, while a 0.34 queue runner is alive ([upgrading](queue.md#upgrading-from-034)). Where conductor opens a newer database in compatibility mode, it logs a warning instead.
 
 `CONDUCTOR_DB_PATH` names the database file and wins over `CONDUCTOR_HOME`, so when it is set, a scratch `CONDUCTOR_HOME` moves everything except the database. Conductor sets the variable itself for some processes it starts, such as the queue runner. To keep it from reaching agent and script steps, each conductor binary removes it from its own environment at startup when it only repeats the default, `<its home>/conductor.db` (`config::drop_redundant_db_path_env`, #3828). A value that names any other file is kept, and everything the process starts inherits it. Unset it yourself anyway: the shell you are in may have such a value, or have been started by an older conductor.
 

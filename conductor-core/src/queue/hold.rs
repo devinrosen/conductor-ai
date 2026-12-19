@@ -17,23 +17,19 @@
 //! item may be held, what a hold's target means for it, what happens when a hold ends, whether
 //! an item may start its finish step, and the search for a chain of waits. It moves into the
 //! runkon queue library with the rest of the queue (#3915). The second section is conductor's:
-//! items are tickets with PRs, the commands resolve `<repo>#<n>`, and the runner pass parks and
-//! notifies through the [`QueueHost`].
+//! items are tickets with PRs and the commands resolve `<repo>#<n>`. The runner's pass over the
+//! holds is in [`super::runkon::passes`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{named_params, Connection};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::after::{cycle, ticket_label};
 use super::parking::{park_kind_at, ParkKind};
-use super::runner::{note_error, park, ParkSpec, QueueHost, TickReport};
-use super::{
-    find_item, get_item, list_items, resolve_item, ParkedFrom, QueueItem, QueueState,
-    CLEAR_HOLD_SQL,
-};
-use crate::config::Config;
+use super::store::Stores;
+use super::{get_item, resolve_item, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 
 // ---------------------------------------------------------------------------------------
@@ -184,7 +180,7 @@ pub fn wait_path(
 }
 
 // ---------------------------------------------------------------------------------------
-// Conductor's: tickets, the commands and the runner pass
+// Conductor's: tickets and the commands
 // ---------------------------------------------------------------------------------------
 
 /// A hold on an item's merge (`queue hold --after`).
@@ -194,14 +190,6 @@ pub struct ItemHold {
     pub item_id: String,
     /// Its ticket, which still names it once the item is removed from the queue.
     pub ticket_id: String,
-}
-
-/// The `hold_item_id` and `hold_ticket_id` columns.
-pub(super) fn parse_hold(item_id: Option<String>, ticket_id: Option<String>) -> Option<ItemHold> {
-    Some(ItemHold {
-        item_id: item_id?,
-        ticket_id: ticket_id?,
-    })
 }
 
 /// Where the queue item `target` stands for a hold at `now`; `None` when it isn't in the queue.
@@ -235,16 +223,6 @@ pub struct HoldOutcome {
     pub after_done: bool,
     /// `<repo>#<n>` of the item an earlier hold waited for, which this one replaced.
     pub replaced: Option<String>,
-}
-
-/// The `state IN (...)` list of the states [`may_hold`] allows.
-fn holdable_states_sql() -> String {
-    QueueState::ALL
-        .into_iter()
-        .filter(|s| may_hold(*s).is_ok())
-        .map(|s| format!("'{}'", s.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Hold the merge of the item `spec` names until the item `after_spec` names is done (`queue
@@ -327,23 +305,23 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
         Some(old) if old.item_id != target.id => Some(ticket_label(conn, &old.ticket_id)?),
         _ => None,
     };
-    // Guarded on the state: of a hold and the runner's claim of the merge, only one wins
-    // (`claim_merge` refuses a held item in its own transaction). `updated_at` is left alone:
-    // the runner matches an unrecorded run to a `running` item by it.
-    let n = conn.execute(
-        &format!(
-            "UPDATE queue_items SET hold_item_id = :t, hold_ticket_id = :tt, hold_ended = NULL \
-             WHERE id = :id AND state IN ({})",
-            holdable_states_sql()
-        ),
-        named_params! { ":t": target.id, ":tt": target.ticket_id, ":id": item.id },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} changed while it was being held (its merge may have started); check the \
-             queue again"
-        )));
-    }
+    Stores::on(conn)?.update_row(conn, &item.id, Utc::now(), |stored, view| {
+        // Of a hold and the runner's start of the merge, only one wins: the runner claims the
+        // item first, and reads the hold before it claims.
+        let merge_claimed = view.state == QueueState::Approved && stored.claim.is_some();
+        if merge_claimed || may_hold(view.state).is_err() {
+            return Err(ConductorError::InvalidInput(format!(
+                "{label} changed while it was being held (its merge may have started); check the \
+                 queue again"
+            )));
+        }
+        stored.payload.hold = Some(ItemHold {
+            item_id: target.id.clone(),
+            ticket_id: target.ticket_id.clone(),
+        });
+        stored.payload.hold_ended = None;
+        Ok(())
+    })?;
     Ok(HoldOutcome {
         item: get_item(conn, &item.id)?,
         after: target_label,
@@ -362,86 +340,12 @@ pub fn clear_hold(conn: &Connection, spec: &str) -> Result<QueueItem> {
             item.label()
         )));
     }
-    conn.execute(
-        &format!("UPDATE queue_items SET {CLEAR_HOLD_SQL} WHERE id = :id"),
-        named_params! { ":id": item.id },
-    )?;
+    Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
+        stored.payload.hold = None;
+        stored.payload.hold_ended = None;
+        Ok(())
+    })?;
     get_item(conn, &item.id)
-}
-
-/// Check every hold once per tick ([`judge`]). A hold whose target is done is cleared, so the
-/// merge lane takes the item at its turn. One that ended records the reason ([`on_end`]); then
-/// every `approved` item with such a reason is parked as a failed merge, with a notification.
-/// A `running` or `gated` item isn't touched: its run goes on.
-pub(super) fn release_holds(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    report: &mut TickReport,
-) -> Result<()> {
-    let now = host.now();
-    for item in list_items(conn)? {
-        let Some(hold) = item.hold.clone() else {
-            continue;
-        };
-        if item.state.is_finished() {
-            continue;
-        }
-        match judge_one(conn, &item, &hold, now) {
-            Ok(true) => report.moved.push(item.id.clone()),
-            Ok(false) => {}
-            Err(e) => note_error(
-                report,
-                format!("checking the hold on {}'s merge: {e}", item.label()),
-            ),
-        }
-    }
-    for item in list_items(conn)? {
-        let Some(reason) = item.hold_ended.clone() else {
-            continue;
-        };
-        if on_end(item.state) != EndAction::ParkNow {
-            continue;
-        }
-        match park_ended(conn, config, host, &item, &reason) {
-            Ok(()) => report.moved.push(item.id.clone()),
-            Err(e) => note_error(
-                report,
-                format!("parking {}, whose hold ended: {e}", item.label()),
-            ),
-        }
-    }
-    Ok(())
-}
-
-/// [`release_holds`] for one hold. True when it was cleared or ended. Both writes are guarded
-/// on the hold, so a `queue hold` written meanwhile wins.
-fn judge_one(
-    conn: &Connection,
-    item: &QueueItem,
-    hold: &ItemHold,
-    now: DateTime<Utc>,
-) -> Result<bool> {
-    let target = find_item(conn, &hold.item_id)?;
-    let n = match judge(target_status(target.as_ref(), now)) {
-        HoldVerdict::Wait => return Ok(false),
-        HoldVerdict::Release => conn.execute(
-            &format!(
-                "UPDATE queue_items SET {CLEAR_HOLD_SQL} WHERE id = :id AND hold_item_id = :t"
-            ),
-            named_params! { ":id": item.id, ":t": hold.item_id },
-        )?,
-        HoldVerdict::End(cause) => {
-            let target_label = ticket_label(conn, &hold.ticket_id)?;
-            let reason = end_reason(&target_label, &item.label(), &cause);
-            conn.execute(
-                "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
-                 hold_ended = :r WHERE id = :id AND hold_item_id = :t",
-                named_params! { ":r": reason, ":id": item.id, ":t": hold.item_id },
-            )?
-        }
-    };
-    Ok(n > 0)
 }
 
 /// The reason a held item parks with when its hold ended for `cause`.
@@ -462,36 +366,6 @@ pub(super) fn end_reason(target_label: &str, label: &str, cause: &EndCause) -> S
         }
         EndCause::NeedsPerson(PersonNeed::NotReady) => format!("{waited} isn't ready"),
     }
-}
-
-/// Park the `approved` `item`, whose hold ended with `reason`, as a failed merge (so `queue
-/// retry` offers `merge_again`), notify, and clear the reason.
-fn park_ended(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    item: &QueueItem,
-    reason: &str,
-) -> Result<()> {
-    park(
-        conn,
-        config,
-        host,
-        item,
-        &ParkSpec {
-            reason,
-            from: ParkedFrom::Merge,
-            sign_off_needed: false,
-            run_id: None,
-            failed_step: None,
-            already_fixed: None,
-        },
-    )?;
-    conn.execute(
-        &format!("UPDATE queue_items SET {CLEAR_HOLD_SQL} WHERE id = :id"),
-        named_params! { ":id": item.id },
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -521,10 +395,6 @@ mod tests {
         ] {
             assert_eq!(may_hold(state), Err(refusal), "{state}");
         }
-        assert_eq!(
-            holdable_states_sql(),
-            "'pending', 'ready', 'running', 'gated', 'approved'"
-        );
     }
 
     #[test]

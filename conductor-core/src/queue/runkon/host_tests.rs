@@ -1,14 +1,15 @@
-//! runkon's runner with conductor's host (#4020): the scenarios of the live queue's
-//! `runner_tests.rs`, driven through [`QueueDriver`] with runkon's in-memory queue and pools, the
-//! runs in a scratch database and a fake launcher.
+//! runkon's runner with conductor's host (#4020), driven through [`QueueDriver`] with the queue,
+//! the pools and the runs in a scratch database, and a fake launcher.
 //!
-//! [`scenarios`] lists every live scenario: the test here that ports it, or why it isn't here.
+//! [`scenarios`] lists every scenario of conductor's own runner, which this one replaced (#4021):
+//! the test that covers it, or why there is none.
 //!
-//! The clock differs from the live queue's in one way. A poll starts work before it records the
-//! runs that ended, so what follows an ending starts one poll later. [`Fixture::settle`] polls
-//! until nothing moves.
+//! A poll starts work before it records the runs that ended, so what follows an ending starts one
+//! poll later. [`Fixture::settle`] polls until nothing moves.
 
+mod acceptance;
 mod checks;
+mod commands;
 mod failures;
 mod holds;
 mod merges;
@@ -23,25 +24,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolStore};
+use runkon_flow::types::GatePlace;
+use runkon_pool::{Holder, Place, PoolKey, PoolStore, SqlitePoolStore};
 use runkon_queue::{
-    AfterTarget, InMemoryQueueStore, ItemId, NewItem, ParkReason, QueueError, QueueEvent,
-    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
-    RunnerStores,
+    AfterTarget, ItemId, NewItem, ParkReason, PhaseState, QueueError, QueueEvent, QueueStore,
+    ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerStores,
+    SqliteQueueStore,
 };
 use rusqlite::{named_params, Connection};
 
-use super::item::MAX_ATTEMPTS;
+use super::item::{AGENT_POOL, MAX_ATTEMPTS};
 use super::mapping::RunkonItem;
 use super::*;
 use crate::config::{Config, HookConfig};
 use crate::error::{ConductorError, Result};
 use crate::queue::check;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
-use crate::queue::runner::MERGE_WORKFLOW;
+use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
 use crate::queue::{
-    find_repo, park_kind, CheckState, ItemHold, MergeLookup, ParkKind, ParkedFrom, QueueItem,
-    QueueState, SignOff, CHECK_WORKFLOW, DEFAULT_WORKFLOW,
+    find_repo, merge_def, park_kind, suspend_for_place, AfterAnswer, CheckState, GateAnswer,
+    ItemHold, MergeLookup, ParkKind, ParkedFrom, QueueItem, QueueState, SignOff, CHECK_WORKFLOW,
+    DEFAULT_WORKFLOW,
 };
 use crate::repo::Repo;
 use crate::test_helpers::{
@@ -52,7 +55,7 @@ use crate::tickets::TicketSyncer;
 use crate::usage::admission::{
     AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
 };
-use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
+use crate::workflow::engine_store::ConductorPersistence;
 use crate::workflow::{ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus};
 use crate::worktree::{Worktree, WorktreeManager};
 
@@ -74,6 +77,8 @@ struct Fake {
     launches: Vec<Launch>,
     /// Each resume: the run and the step.
     resumes: Vec<(String, Option<String>)>,
+    /// What the last resume was told.
+    last_resume: Option<RunResume>,
     /// The workflows admission was asked about.
     admitted: Vec<String>,
     /// Workflows admission refuses, with the window's reset.
@@ -99,9 +104,13 @@ struct Fake {
     base_checks: Vec<String>,
 }
 
+/// What happens while a worktree is made.
+type WorktreeHook = Box<dyn FnMut(&Connection) + Send>;
+
 struct FakeLauncher {
-    pools: Arc<InMemoryPoolStore>,
+    pools: Arc<SqlitePoolStore>,
     fake: Mutex<Fake>,
+    on_worktree: Mutex<Option<WorktreeHook>>,
     /// What every base check gives when polled; `None` keeps it running.
     base_check: Arc<Mutex<Option<CheckOutcome>>>,
 }
@@ -223,6 +232,9 @@ impl QueueLauncher for FakeLauncher {
         if fails(&mut self.fake().worktree_failures) {
             return Err(ConductorError::Io(std::io::Error::other("transient")));
         }
+        if let Some(hook) = self.on_worktree.lock().unwrap().as_mut() {
+            hook(conn);
+        }
         let id = format!("w-{}-{}", item.repo_slug, item.ticket_source_id);
         let manager = WorktreeManager::new(conn, config);
         if let Ok(worktree) = manager.get_by_id(&id) {
@@ -241,7 +253,7 @@ impl QueueLauncher for FakeLauncher {
     fn create_run(
         &self,
         conn: &Connection,
-        _: &Config,
+        config: &Config,
         request: &RunRequest<'_>,
     ) -> Result<String> {
         let mut fake = self.fake();
@@ -281,6 +293,16 @@ impl QueueLauncher for FakeLauncher {
                 .clone()
             }
         };
+        // What tells a merge that gives its place up at a gate from one that keeps it.
+        let merge = (request.workflow == MERGE_WORKFLOW)
+            .then(|| merge_def(conn, config, request.item).ok())
+            .flatten();
+        if let Some(def) = merge {
+            conn.execute(
+                "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+                [&run, &serde_json::to_string(&def).unwrap()],
+            )?;
+        }
         fake.launches.push(Launch {
             item: request.item.id.clone(),
             workflow: request.workflow.into(),
@@ -304,9 +326,21 @@ impl QueueLauncher for FakeLauncher {
             ResumeReason::Retried { step } => step.clone(),
             _ => None,
         };
-        self.fake().resumes.push((run_id.into(), step));
+        {
+            let mut fake = self.fake();
+            fake.resumes.push((run_id.into(), step));
+            fake.last_resume = Some(resume.clone());
+        }
         self.take_over(resume.start_place.as_ref(), run_id);
+        conn.execute(
+            "UPDATE workflow_runs SET owner_token = NULL, lease_until = NULL WHERE id = ?1",
+            [run_id],
+        )?;
         set_status(conn, run_id, "running");
+        // The runner has the place already when it resumes a run because it got one.
+        if let (Some(gate), ResumeReason::Died) = (&resume.gate_place, &resume.reason) {
+            take_gate_place(conn, &self.pools, run_id, gate, Utc::now());
+        }
         Ok(())
     }
 
@@ -352,6 +386,24 @@ impl QueueLauncher for FakeLauncher {
         self.fake().base_checks.push(item.id.clone());
         Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
     }
+}
+
+/// Answer the gate that [`Fixture::open_gate`] opened in `run_id`.
+fn answer_open_gate(conn: &Connection, run_id: &str, approve: bool) -> AfterAnswer {
+    let answer = if approve {
+        GateAnswer::Approve {
+            feedback: None,
+            selections: None,
+        }
+    } else {
+        GateAnswer::Reject {
+            feedback: Some("not yet"),
+        }
+    };
+    let step = format!("{run_id}-gate");
+    crate::queue::answer_gate(conn, run_id, Some(&step), "test", answer)
+        .unwrap()
+        .after
 }
 
 /// What GitHub says about PRs. Nothing closes an issue.
@@ -405,11 +457,34 @@ impl MergeLookup for FakeLookup {
 
 fn set_status(conn: &Connection, run_id: &str, status: &str) {
     conn.execute(
-        "UPDATE workflow_runs SET status = :s, \
+        "UPDATE workflow_runs SET status = :s, blocked_on = NULL, \
          ended_at = CASE WHEN :s = 'running' THEN NULL ELSE ended_at END WHERE id = :id",
         named_params! { ":s": status, ":id": run_id },
     )
     .unwrap();
+}
+
+/// What the engine of `run_id` does past an answered gate: it takes the place it gave up again, or
+/// suspends until the runner grants it.
+fn take_gate_place(
+    conn: &Connection,
+    pools: &SqlitePoolStore,
+    run_id: &str,
+    gate: &GatePlace,
+    now: DateTime<Utc>,
+) {
+    let place = pools
+        .acquire(
+            &gate.pool,
+            &gate.holder,
+            gate.priority,
+            Duration::hours(4),
+            now,
+        )
+        .unwrap();
+    if place.is_none() {
+        suspend_for_place(conn, run_id, &gate.pool, "sync-base");
+    }
 }
 
 /// A hook on every `queue.*` event that does nothing. Each notification leaves a row in
@@ -430,25 +505,29 @@ struct Fixture {
     alpha_dir: tempfile::TempDir,
     config: Config,
     conn: Connection,
-    store: Arc<InMemoryQueueStore>,
-    pools: Arc<InMemoryPoolStore>,
+    store: Arc<SqliteQueueStore>,
+    pools: Arc<SqlitePoolStore>,
     launcher: Arc<FakeLauncher>,
     github: Arc<Mutex<GitHub>>,
     host: Arc<ConductorQueueHost>,
     driver: RefCell<QueueDriver>,
+    /// The settings of the next runner [`Fixture::restart`] starts.
+    runner: RunnerConfig,
     now: Cell<DateTime<Utc>>,
     /// What the passes around the polls reported as failed.
     errors: RefCell<Vec<String>>,
 }
 
 /// A host and a driver on a runner that was just started.
+#[allow(clippy::too_many_arguments)]
 fn start_driver(
     db: &Path,
     config: &Config,
-    store: &Arc<InMemoryQueueStore>,
-    pools: &Arc<InMemoryPoolStore>,
+    store: &Arc<SqliteQueueStore>,
+    pools: &Arc<SqlitePoolStore>,
     launcher: &Arc<FakeLauncher>,
     github: &Arc<Mutex<GitHub>>,
+    runner: &RunnerConfig,
     now: DateTime<Utc>,
 ) -> (Arc<ConductorQueueHost>, QueueDriver) {
     let host = Arc::new(ConductorQueueHost::new(
@@ -463,15 +542,13 @@ fn start_driver(
         queue: store.clone(),
         runner: store.clone(),
         pools: pools.clone(),
-        runs: Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
-            Mutex::new(runs),
-        ))),
+        runs: Arc::new(ConductorPersistence::new(Arc::new(Mutex::new(runs)))),
     };
     let runner = Runner::start(
         stores,
         host.clone(),
-        RunnerInfo::new("test"),
-        RunnerConfig::default(),
+        runner_info(std::process::id(), "test"),
+        runner.clone(),
         now,
     )
     .unwrap();
@@ -510,17 +587,21 @@ impl Fixture {
         write_merge_def(alpha_dir.path(), true);
         insert_test_repo(&conn, "r1", "alpha", alpha_dir.path().to_str().unwrap());
 
-        let store = Arc::new(InMemoryQueueStore::new());
-        let pools = Arc::new(InMemoryPoolStore::new(pool_specs(&config.queue)).unwrap());
+        let db = dir.path().join("conductor.db");
+        let store = Arc::new(SqliteQueueStore::open(&db).unwrap());
+        let pools = Arc::new(SqlitePoolStore::open(&db, pool_specs(&config.queue)).unwrap());
         let launcher = Arc::new(FakeLauncher {
             pools: pools.clone(),
             fake: Mutex::default(),
+            on_worktree: Mutex::default(),
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
         });
         let github = Arc::default();
         let now = Utc::now();
-        let db = dir.path().join("conductor.db");
-        let (host, driver) = start_driver(&db, &config, &store, &pools, &launcher, &github, now);
+        let runner = RunnerConfig::default();
+        let (host, driver) = start_driver(
+            &db, &config, &store, &pools, &launcher, &github, &runner, now,
+        );
         Fixture {
             dir,
             alpha_dir,
@@ -532,6 +613,7 @@ impl Fixture {
             github,
             host,
             driver: RefCell::new(driver),
+            runner,
             now: Cell::new(now),
             errors: RefCell::default(),
         }
@@ -552,6 +634,7 @@ impl Fixture {
             &self.pools,
             &self.launcher,
             &self.github,
+            &self.runner,
             now,
         );
         self.host = host;
@@ -568,27 +651,11 @@ impl Fixture {
             )
             .unwrap();
         let ticket = syncer.get_by_source_id(&repo.id, source).unwrap();
-        let payload = ConductorItem {
-            repo_id: repo.id,
-            ticket_id: ticket.id.clone(),
-            base_branch: base.into(),
-            workflow: DEFAULT_WORKFLOW.into(),
-            worktree_id: None,
-            pr_number: None,
-            already_fixed: None,
-            sign_off: None,
-            runs: Default::default(),
-            check: None,
-            waits_behind: None,
-            hold_merge: None,
-            after_ticket_id: None,
-            hold: None,
-            hold_ended: None,
-            resume_from_step: None,
-        };
+        let payload = ConductorItem::new(&repo.id, &ticket.id, base, DEFAULT_WORKFLOW);
         let item = NewItem::new(payload, plan(check))
             .depending_on(vec![ticket_blockers(&ticket.id)])
             .with_max_attempts(MAX_ATTEMPTS)
+            .with_unique_key(&ticket.id)
             .encode()
             .unwrap();
         self.store.enqueue(item, self.now.get()).unwrap();
@@ -652,7 +719,7 @@ impl Fixture {
         }
     }
 
-    /// An engine gives its places back when its run ends or waits for a person.
+    /// An engine gives its agent place back when its run ends or waits for a person.
     fn free_ended_places(&self) {
         for pool in self.pools.status().unwrap() {
             for place in &pool.places {
@@ -856,6 +923,17 @@ impl Fixture {
         fake.admitted.iter().filter(|w| *w == workflow).count()
     }
 
+    /// Do `hook` whenever a worktree is made, in the middle of a poll.
+    fn on_worktree(&self, hook: impl FnMut(&Connection) + Send + 'static) {
+        *self.launcher.on_worktree.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// The runs that were resumed, in order.
+    fn resumed(&self) -> Vec<String> {
+        let fake = self.fake();
+        fake.resumes.iter().map(|(run, _)| run.clone()).collect()
+    }
+
     fn set_base_check(&self, outcome: Option<CheckOutcome>) {
         *self.launcher.base_check.lock().unwrap() = outcome;
     }
@@ -976,7 +1054,24 @@ impl Fixture {
         assert_eq!(self.state(n), QueueState::Merged);
     }
 
-    /// The run waits for a person at a gate.
+    /// The merge place that `run_id` gives up at gates, when its item's phase says so.
+    fn gate_place(&self, run_id: &str) -> Option<GatePlace> {
+        let items = self.store.list().unwrap();
+        let item = items.iter().find(|item| {
+            matches!(&item.phase, PhaseState::InPhase { run_id: Some(id), .. } if id == run_id)
+        })?;
+        item.gate_place()
+    }
+
+    /// Whether item `n` has the place to merge in.
+    fn has_merge_place(&self, n: usize) -> bool {
+        let id = self.item(n).id;
+        let pools = self.pools.status().unwrap();
+        let mut places = pools.iter().flat_map(|pool| &pool.places);
+        places.any(|p| matches!(&p.holder, Holder::QueueItem { item_id, .. } if *item_id == id))
+    }
+
+    /// The run waits for a person at a gate. A merge that may gives its place up meanwhile.
     fn open_gate(&self, run_id: &str) {
         let step = format!("{run_id}-gate");
         self.conn
@@ -999,9 +1094,18 @@ impl Fixture {
             since: "2026-01-01T00:00:00Z".into(),
         };
         crate::workflow::set_waiting_on(&self.conn, run_id, &WaitingOn::Person(gate)).unwrap();
+        let Some(given) = self.gate_place(run_id) else {
+            return;
+        };
+        for pool in self.pools.status().unwrap() {
+            for place in pool.places.iter().filter(|p| p.holder == given.holder) {
+                assert!(self.pools.release(place).unwrap().is_applied());
+            }
+        }
     }
 
-    /// The gate is approved and the run goes on.
+    /// The gate is approved and the run goes on. A merge that gave its place up takes it again
+    /// first, or is suspended until the runner grants it.
     fn answer_gate(&self, run_id: &str) {
         self.conn
             .execute(
@@ -1010,9 +1114,34 @@ impl Fixture {
                 [format!("{run_id}-gate")],
             )
             .unwrap();
+        self.goes_on(run_id);
+    }
+
+    /// The live engine of `run_id` sees that its gate was answered.
+    fn goes_on(&self, run_id: &str) {
+        self.set_run_status(run_id, "running");
+        if let Some(gate) = self.gate_place(run_id) {
+            take_gate_place(&self.conn, &self.pools, run_id, &gate, self.now.get());
+        }
+    }
+
+    /// A person answers the gate that [`Self::open_gate`] opened, as `conductor gate-approve` and
+    /// `gate-reject` do. The run hasn't seen it yet.
+    fn answers(&self, run_id: &str, approve: bool) -> AfterAnswer {
+        answer_open_gate(&self.conn, run_id, approve)
+    }
+
+    /// The engine of the ticket run `run_id` finds no free place for its next agent step.
+    fn suspend_for_agent(&self, run_id: &str) {
+        suspend_for_place(&self.conn, run_id, &PoolKey::new(AGENT_POOL), "implement");
+    }
+
+    /// The process of `run_id` is gone, and its lease has run out.
+    fn kill_engine(&self, run_id: &str) {
         self.conn
             .execute(
-                "UPDATE workflow_runs SET status = 'running', blocked_on = NULL WHERE id = ?1",
+                "UPDATE workflow_runs SET owner_token = 'dead', \
+                 lease_until = '2020-01-01T00:00:00Z' WHERE id = ?1",
                 [run_id],
             )
             .unwrap();
@@ -1060,6 +1189,20 @@ impl Fixture {
         self.fail_step(&self.run_of(n), "verify", text, 0);
         self.settle();
         assert_eq!(self.state(n), QueueState::Parked);
+    }
+
+    /// Give alpha a `verify-and-merge` that brings a moved base in after its gate, so that its
+    /// runs give their place up while a person is asked.
+    fn merges_yield_at_gates(&self) {
+        let path = ".conductor/workflows/verify-and-merge.wf";
+        std::fs::write(
+            self.alpha_dir.path().join(path),
+            "workflow verify-and-merge {\n  meta {\n    description = \"test\"\n    \
+             trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  inputs {\n    \
+             sign_off default = \"false\"\n  }\n  script sync-base {\n    \
+             run = \"true.sh\"\n  }\n}\n",
+        )
+        .unwrap();
     }
 
     /// Write alpha's `.conductor/pipeline.toml` in its checkout.

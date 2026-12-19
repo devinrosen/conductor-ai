@@ -39,7 +39,7 @@ pub(super) fn tool_approve_gate(
         feedback,
         selections: selections.as_deref(),
     };
-    match answer_gate(conn, &conductor.config, run_id, step_id, "mcp", answer) {
+    match answer_gate(conn, run_id, step_id, "mcp", answer) {
         Ok(gate) => answered("approved", run_id, gate.after),
         Err(e) => tool_err(e),
     }
@@ -55,7 +55,7 @@ pub(super) fn tool_reject_gate(
     let conn = &conductor.conn;
     let feedback = get_arg(args, "feedback");
     let answer = GateAnswer::Reject { feedback };
-    match answer_gate(conn, &conductor.config, run_id, step_id, "mcp", answer) {
+    match answer_gate(conn, run_id, step_id, "mcp", answer) {
         Ok(gate) => answered("rejected", run_id, gate.after),
         Err(e) => tool_err(e),
     }
