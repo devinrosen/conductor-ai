@@ -674,7 +674,7 @@ hand.
 ### The self-review notice in an overriding `submit-review.sh`
 
 A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including
-`pipeline.toml`) was reviewed by its own changes, so its review carries a warning, plus the
+`pipeline.toml` and a repo's `hook-reviewers.wf`) was reviewed by its own changes, so its review carries a warning, plus the
 pin-change section on a pin bump ([below](#moving-to-a-new-base-version)), and must not
 approve. review-pr's `pipeline-notice` step (`review-notice.sh`, with the logic in
 `lib-review-notice.sh`) computes both early in the run and passes them to `submit-review` as
@@ -812,7 +812,8 @@ esac
 ```
 
 A change to a repo's `review-body-sections.sh` counts as a review-pipeline change
-(`lib-review-pipeline.sh`), like a change to `submit-review.sh`.
+(`lib-review-pipeline.sh`), like a change to `submit-review.sh`. So does a change to a repo's
+`hook-reviewers.wf` ([Hooks](#hooks)), which adds reviewers and sets when they run.
 
 ## Hooks
 
