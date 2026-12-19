@@ -317,6 +317,7 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             model,
             db_path,
             usage_admission,
+            queue,
         } => {
             let params = conductor_core::workflow::WorkflowResumeStandalone {
                 usage_admission: spec_admission(usage_admission),
@@ -331,7 +332,21 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
                 shutdown: None,
                 event_sinks: vec![],
             };
-            crate::background::resume_as_background_child(params, db_path, notify_fd)
+            crate::background::resume_as_background_child(params, queue, db_path, notify_fd)
+        }
+        LaunchSpec::Start {
+            run_id,
+            start,
+            db_path,
+        } => {
+            let pending = conductor_core::workflow::PendingRunStart {
+                config: config.clone(),
+                run_id,
+                start,
+                db_path: db_path.clone(),
+                conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+            };
+            crate::background::start_as_background_child(pending, db_path, notify_fd)
         }
     }
 }

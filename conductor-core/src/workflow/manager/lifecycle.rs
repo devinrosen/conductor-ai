@@ -297,6 +297,20 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     Ok(())
 }
 
+/// Mark the `pending` run `workflow_run_id`, which no engine has taken, `running` for the engine
+/// about to drive it, under the grace lease of [`mark_run_resuming`] (#4020). False, with nothing
+/// changed, when the run isn't pending or has an owner: of two processes told to start one run,
+/// only the first does.
+pub fn claim_pending_run(conn: &Connection, workflow_run_id: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE workflow_runs SET status = 'running', \
+             lease_until = datetime('now', '+' || :grace || ' seconds') \
+         WHERE id = :id AND status = 'pending' AND owner_token IS NULL",
+        named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// `Waiting` is only entered through [`set_waiting_on`], which also records what the run
 /// waits for.
 fn reject_waiting_status(status: &WorkflowRunStatus) -> Result<()> {

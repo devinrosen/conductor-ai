@@ -1,0 +1,641 @@
+//! Merges: their lane, how a merge run's end is read, the sign-off, usage, starts that fail,
+//! merges made outside the queue and the base checks after one.
+
+use runkon_pool::PoolKey;
+
+use super::*;
+use crate::test_helpers::write_merge_def_that_asks;
+
+const REFUSED: &str = "verify-and-merge: required checks failing: Test";
+const NEEDS_SIGN_OFF: &str =
+    "not merged: review pipeline changed; a person must approve the PR on GitHub";
+
+impl Fixture {
+    /// End the merge run as failed, with the failed step's text.
+    fn fail_merge(&self, run: &str, text: &str) {
+        self.fail_step(run, "check-pr-ready", text, 0);
+        self.settle();
+    }
+
+    /// alpha#1 merges while alpha#2, whose run ended later, is approved.
+    fn one_merging_and_one_approved(n: usize) -> Self {
+        let f = Self::with_slots(2, n);
+        f.to_merging(1);
+        f.finish_approved(2);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Merging);
+        assert_eq!(f.state(2), QueueState::Approved);
+        f
+    }
+
+    /// alpha#1's merge completes.
+    fn first_merges(&self) {
+        self.set_run_status(&self.merge_run_of(1), "completed");
+        self.settle();
+        assert_eq!(self.state(1), QueueState::Merged);
+    }
+}
+
+#[test]
+fn an_approved_item_is_merged_and_its_dependent_starts() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.to_merging(1);
+    assert_eq!(f.runs(), 1);
+    f.finish_merge(1);
+    assert_eq!(f.state(2), QueueState::Running);
+    let inputs = &f.launches_of(MERGE_WORKFLOW)[0].inputs;
+    assert_eq!(inputs.get("ticket_id"), Some(&f.item(1).ticket_id));
+}
+
+#[test]
+fn one_merge_runs_per_repo_and_base_outside_the_ticket_runs() {
+    let f = Fixture::with_slots(3, 2);
+    f.add_beta();
+    f.settle();
+    f.finish_approved(1);
+    f.finish_approved(2);
+    let beta = f.item_of("beta#1").workflow_run_id.unwrap();
+    f.set_run_status(&beta, "completed");
+    f.review(&beta, true);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Merging);
+
+    f.finish_merge(1);
+    assert_eq!(f.state(2), QueueState::Merging);
+}
+
+#[test]
+fn a_merge_holds_only_items_with_its_repo_and_base() {
+    let f = Fixture::new(2);
+    f.add("alpha", "3", "release/1.0", None);
+    f.add_beta();
+    f.settle();
+    f.pools.set_capacity(&PoolKey::from("agent"), 2).unwrap();
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Ready);
+    assert_eq!(f.state(3), QueueState::Running);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Running);
+}
+
+#[test]
+fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
+    let f = Fixture::new(3);
+    let merge = f.to_merging(1);
+    // Only a run that can take a moved base lets the next item start.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+            [
+                merge.as_str(),
+                r#"{"body":[{"Script":{"name":"sync-base"}}]}"#,
+            ],
+        )
+        .unwrap();
+    f.open_gate(&merge);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Running);
+
+    f.answer_gate(&merge);
+    f.set_run_status(&f.run_of(2), "cancelled");
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Parked);
+    assert_eq!(f.state(3), QueueState::Ready);
+}
+
+/// How each ending of a merge run that isn't a merge parks its item.
+#[test]
+fn a_merge_run_that_does_not_merge_parks_the_item_with_its_reason() {
+    type End = fn(&Fixture, &str, &str);
+    let failed: End = |f, run, text| {
+        let text = format!("Script 'check-pr-ready' exited with code 1\n{text}");
+        f.fail_step(run, "check-pr-ready", &text, 0);
+    };
+    let stopped: End = |f, run, text| f.stop_run(run, "check-pr-ready", text);
+    let rejected: End = |f, run, text| f.stop_run(run, "record-rejection", text);
+    let cancelled: End = |f, run, _| f.set_run_status(run, "cancelled");
+    let missing: End = |f, run, _| f.delete_run(run);
+    let legacy_sign_off = format!("conductor-stop: {NEEDS_SIGN_OFF}");
+    // (how the run ended, its text, the reason, whether it asks for a sign-off)
+    let cases: [(End, &str, &str, bool); 11] = [
+        (failed, REFUSED, REFUSED, false),
+        (
+            failed,
+            "acceptance not met: criterion 2",
+            "verify-and-merge: acceptance not met: criterion 2",
+            false,
+        ),
+        (
+            stopped,
+            "not merged: required checks failing: Test",
+            "verify-and-merge: not merged: required checks failing: Test",
+            false,
+        ),
+        // A run recorded before runs could stop (#3747).
+        (
+            failed,
+            "conductor-stop: not merged: required checks failing: Test",
+            "verify-and-merge: not merged: required checks failing: Test",
+            false,
+        ),
+        (
+            rejected,
+            "not merged: rejected at human_review: the button is cut off on a phone",
+            "verify-and-merge: not merged: rejected at human_review: \
+             the button is cut off on a phone",
+            false,
+        ),
+        (
+            rejected,
+            "not merged: rejected at human_review: a person must approve the new colours first",
+            "verify-and-merge: not merged: rejected at human_review: \
+             a person must approve the new colours first",
+            false,
+        ),
+        (
+            cancelled,
+            "",
+            "the verify-and-merge run was cancelled",
+            false,
+        ),
+        (
+            missing,
+            "",
+            "the verify-and-merge run no longer exists",
+            false,
+        ),
+        (
+            stopped,
+            NEEDS_SIGN_OFF,
+            "conductor queue approve alpha#1",
+            true,
+        ),
+        (
+            failed,
+            legacy_sign_off.as_str(),
+            "conductor queue approve alpha#1",
+            true,
+        ),
+        (
+            failed,
+            "verify-and-merge: review pipeline changed; a person must approve the PR on GitHub, \
+             or re-run with confirm=true",
+            "conductor queue approve alpha#1",
+            true,
+        ),
+    ];
+    for (end, text, want, sign_off) in cases {
+        let f = Fixture::new(1);
+        let run = f.to_merging(1);
+        end(&f, &run, text);
+        f.settle();
+        let reason = f.reason(1);
+        if sign_off {
+            assert!(reason.contains(want), "{reason}");
+        } else {
+            assert_eq!(reason, want);
+        }
+        let one = f.item(1);
+        assert_eq!(one.parked_from, Some(ParkedFrom::Merge), "{want}");
+        assert_eq!(one.sign_off, sign_off.then_some(SignOff::Needed), "{want}");
+        assert_eq!(f.park_notices(1), 1, "{want}");
+        assert_eq!(f.merges().len(), 1, "parked items are left alone");
+    }
+}
+
+#[test]
+fn a_merge_that_parks_stops_holding_the_next_item() {
+    let f = Fixture::new(2);
+    let run = f.to_merging(1);
+    f.fail_merge(&run, REFUSED);
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.state(2), QueueState::Running);
+}
+
+#[test]
+fn a_merge_run_with_a_usage_limit_resume_pending_stays_merging() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', error = 'usage limit', \
+             resume_after = '2099-01-01T00:00:00Z' WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn an_approved_sign_off_merges_the_item_and_says_so_to_the_workflow() {
+    for asks in [false, true] {
+        let f = Fixture::new(1);
+        if asks {
+            write_merge_def_that_asks(f.alpha_dir.path());
+        }
+        let run = f.to_merging(1);
+        let ask = asks.then(|| "true".to_string());
+        assert_eq!(f.merge_input(0, "ask_sign_off"), ask);
+        assert_eq!(f.merge_input(0, "sign_off"), None);
+
+        f.stop_run(&run, "check-pr-ready", NEEDS_SIGN_OFF);
+        f.settle();
+        assert_eq!(f.item(1).sign_off, Some(SignOff::Needed));
+        f.approve(1);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Merging);
+        assert_eq!(f.merge_input(1, "sign_off").as_deref(), Some("true"));
+        assert_eq!(f.merge_input(1, "ask_sign_off"), ask);
+        f.finish_merge(1);
+    }
+}
+
+#[test]
+fn a_sign_off_asked_at_the_merges_gate_parks_nothing_and_a_rejected_one_is_asked_again() {
+    let f = Fixture::new(1);
+    write_merge_def_that_asks(f.alpha_dir.path());
+    let run = f.to_merging(1);
+    f.open_gate(&run);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.notices(PARKED), 0);
+
+    f.answer_gate(&run);
+    f.stop_run(
+        &run,
+        "record-rejection",
+        "not merged: rejected at human_review: drop the new reviewer",
+    );
+    f.settle();
+    assert_eq!(f.item(1).sign_off, None);
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.merge_input(1, "ask_sign_off").as_deref(), Some("true"));
+}
+
+#[test]
+fn a_merge_whose_definition_cannot_be_read_still_starts_without_asking() {
+    let f = Fixture::new(1);
+    std::fs::remove_dir_all(f.alpha_dir.path().join(".conductor")).unwrap();
+    f.to_merging(1);
+    assert_eq!(f.merge_input(0, "ask_sign_off"), None);
+}
+
+// ---------------------------------------------------------------------------------------
+// Usage (#3875)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    fn refuse(&self, workflow: &str, secs: i64) {
+        let reset = self.now.get() + Duration::seconds(secs);
+        self.fake().refuse.insert(workflow.into(), Some(reset));
+    }
+}
+
+#[test]
+fn a_usage_refusal_holds_the_merge_and_leaves_the_item_approved() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.refuse(MERGE_WORKFLOW, 3600);
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Approved);
+    f.advance(3000);
+    f.settle();
+    assert_eq!(f.asked_about(MERGE_WORKFLOW), 1, "not asked while it holds");
+
+    f.fake().refuse.clear();
+    f.advance(700);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+/// A merge is smaller than a ticket run, so it has a hold of its own.
+#[test]
+fn a_refused_ticket_run_does_not_hold_a_merge_that_fits() {
+    let f = Fixture::new(1);
+    f.add_beta();
+    f.settle();
+    f.refuse(DEFAULT_WORKFLOW, 3600);
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Ready);
+    let asked = f.asked_about(DEFAULT_WORKFLOW);
+    f.settle();
+    assert_eq!(
+        f.asked_about(DEFAULT_WORKFLOW),
+        asked,
+        "not asked each poll"
+    );
+}
+
+#[test]
+fn a_refused_merge_keeps_a_later_hold_of_the_ticket_runs() {
+    let f = Fixture::new(1);
+    f.add_beta();
+    f.settle();
+    f.refuse(DEFAULT_WORKFLOW, 7200);
+    f.refuse(MERGE_WORKFLOW, 3600);
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Approved);
+
+    f.advance(3700);
+    f.fake().refuse.remove(MERGE_WORKFLOW);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    f.finish_merge(1);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Ready);
+
+    f.fake().refuse.clear();
+    f.advance(3700);
+    f.settle();
+    assert_eq!(f.item_of("beta#1").state, QueueState::Running);
+}
+
+// ---------------------------------------------------------------------------------------
+// Starts that fail
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_merge_that_keeps_failing_to_start_parks_at_the_third_attempt() {
+    let f = Fixture::new(2);
+    f.settle();
+    f.finish_approved(1);
+    f.fake().create_failures = 99;
+    for _ in 0..10 {
+        f.poll();
+        if f.state(1) == QueueState::Parked {
+            break;
+        }
+        assert_eq!(f.state(2), QueueState::Ready);
+    }
+    let reason = f.reason(1);
+    assert!(
+        reason.starts_with("couldn't start the merge after 3 attempts: "),
+        "{reason}"
+    );
+    assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(f.park_notices(1), 1);
+
+    f.fake().create_failures = 0;
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Running);
+}
+
+#[test]
+fn a_merge_that_cannot_start_parks_at_once() {
+    type Break = fn(&Fixture);
+    let cases: [(Break, &str, &str); 2] = [
+        (
+            |f| {
+                f.fake().missing_workflows.insert(MERGE_WORKFLOW.into());
+            },
+            "couldn't start the merge: ",
+            "not found",
+        ),
+        (
+            |f| f.edit(1, |p| p.worktree_id = None),
+            "no worktree recorded for the item",
+            "by hand",
+        ),
+    ];
+    for (break_it, start, part) in cases {
+        let f = Fixture::new(2);
+        f.settle();
+        f.finish_approved(1);
+        break_it(&f);
+        f.settle();
+        let reason = f.reason(1);
+        assert!(
+            reason.starts_with(start) && reason.contains(part),
+            "{reason}"
+        );
+        let one = f.item(1);
+        assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+        assert_eq!(one.merge_run_id, None, "no run to name");
+        assert_eq!(one.sign_off, None);
+        assert_eq!(f.park_notices(1), 1);
+        assert_eq!(f.state(2), QueueState::Running);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Merges made outside the queue (#3880)
+// ---------------------------------------------------------------------------------------
+
+/// alpha#1 is parked at its merge, with alpha#2 waiting behind it.
+fn merge_parked_blocker(sign_off: bool) -> Fixture {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    let run = f.to_merging(1);
+    f.fail_merge(&run, if sign_off { NEEDS_SIGN_OFF } else { REFUSED });
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.item(1).sign_off.is_some(), sign_off);
+    assert_eq!(f.item(2).parked_from, Some(ParkedFrom::Dependency));
+    f
+}
+
+#[test]
+fn a_merge_parked_item_merged_outside_the_queue_is_merged_and_releases_its_dependent() {
+    for sign_off in [false, true] {
+        let f = merge_parked_blocker(sign_off);
+        f.github().merged_prs.insert(42);
+        f.advance(61);
+        f.settle();
+        let one = f.item(1);
+        assert_eq!(one.state, QueueState::Merged, "sign_off={sign_off}");
+        assert_eq!(one.parked_from, None);
+        assert_eq!(f.state(2), QueueState::Running, "sign_off={sign_off}");
+        assert!(f.github().forgets >= 2, "GitHub is asked afresh");
+    }
+}
+
+#[test]
+fn a_merge_parked_item_is_matched_by_its_worktree_branch() {
+    let f = merge_parked_blocker(false);
+    f.edit(1, |p| p.pr_number = None);
+    f.github().merged_branches.insert("feat/test".into());
+    f.advance(61);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Merged);
+    assert_eq!(
+        one.pr_number,
+        Some(99),
+        "the merged PR's number is recorded"
+    );
+    let asked = f.github().asked.last().cloned().unwrap();
+    assert_eq!(asked, (None, Some("feat/test".into()), "main".into()));
+}
+
+#[test]
+fn only_a_github_item_parked_at_its_merge_is_asked_about() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.run_fails(1, "boom");
+    f.advance(61);
+    f.settle();
+    assert!(f.github().asked.is_empty());
+
+    let f = merge_parked_blocker(false);
+    f.conn
+        .execute("UPDATE repos SET remote_url = '/tmp/not-github'", [])
+        .unwrap();
+    f.github().asked.clear();
+    f.github().fails = true;
+    f.advance(61);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert!(f.github().asked.is_empty());
+    assert!(f.errors.borrow().is_empty(), "{:?}", f.errors);
+}
+
+#[test]
+fn a_failed_outside_merge_lookup_keeps_the_item_parked() {
+    let f = merge_parked_blocker(false);
+    f.github().fails = true;
+    f.advance(61);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.state(2), QueueState::Parked);
+    let errors = f.errors.borrow();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("checking whether alpha#1's PR merged")),
+        "{errors:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// The base check after a merge (#3934)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn after_a_merge_the_next_item_on_its_base_is_checked_before_its_merge() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.set_base_check(None);
+    f.first_merges();
+    let two = f.item(2).id;
+    assert_eq!(f.fake().base_checks, std::slice::from_ref(&two));
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.asked_about(MERGE_WORKFLOW), 1, "its merge isn't admitted");
+
+    f.set_base_check(Some(CheckOutcome::Passed { note: None }));
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Merging);
+    assert_eq!(f.fake().base_checks, [two]);
+}
+
+#[test]
+fn a_merge_checks_no_parked_gated_or_held_item() {
+    let f = Fixture::with_slots(4, 4);
+    f.to_merging(1);
+    f.run_fails(2, "boom");
+    f.open_gate(&f.run_of(3));
+    f.pipeline_toml(HOLD_MAIN);
+    f.finish_approved(4);
+    f.settle();
+    f.first_merges();
+    assert!(f.fake().base_checks.is_empty());
+    assert_eq!(f.state(2), QueueState::Parked);
+    assert_eq!(f.state(3), QueueState::Gated);
+    assert_eq!(park_kind(&f.item(4)), Some(ParkKind::Held));
+}
+
+#[test]
+fn a_failed_base_check_parks_the_item_from_the_merge_and_never_merges_it() {
+    let f = Fixture::one_merging_and_one_approved(3);
+    f.block("alpha#2", "alpha#3");
+    let cause = "the build fails after merging origin/main:\nerror[E0425]: cannot find `gone`";
+    f.set_base_check(Some(CheckOutcome::Failed(cause.into())));
+    f.first_merges();
+    assert_eq!(f.reason(2), format!("after a merge into main: {cause}"));
+    let two = f.item(2);
+    assert_eq!(two.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(two.merge_run_id, None);
+    assert_eq!(f.park_notices(2), 1);
+    assert_eq!(f.item(3).parked_from, Some(ParkedFrom::Dependency));
+    assert_eq!(f.merges(), [f.item(1).id]);
+    assert_eq!(f.fake().base_checks.len(), 1);
+}
+
+#[test]
+fn a_base_check_that_errored_is_reported_and_parks_nothing() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.set_base_check(Some(CheckOutcome::Errored("couldn't push".into())));
+    f.first_merges();
+    let errors = f.errors.borrow();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("alpha#2") && e.contains("couldn't push")),
+        "{errors:?}"
+    );
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn a_failed_base_check_does_nothing_to_an_item_that_left() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.set_base_check(None);
+    f.first_merges();
+    f.remove(2);
+    f.set_base_check(Some(CheckOutcome::Failed("conflicts in a.rs".into())));
+    f.settle();
+    assert!(f.find("alpha#2").is_none());
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn the_base_check_in_flight_is_finished_by_a_runner_that_stops() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.set_base_check(None);
+    f.first_merges();
+    assert!(f.driver.borrow_mut().finish_base_check().unwrap());
+
+    f.set_base_check(Some(CheckOutcome::Failed("conflicts in a.rs".into())));
+    assert!(!f.driver.borrow_mut().finish_base_check().unwrap());
+    assert_eq!(f.state(2), QueueState::Parked);
+    assert_eq!(f.fake().base_checks.len(), 1, "no other is started");
+}
+
+#[test]
+fn a_merge_outside_the_queue_checks_the_next_item_on_its_base() {
+    use runkon_queue::{Pause, RunnerStore as _};
+
+    let f = Fixture::with_slots(2, 2);
+    let merge = f.to_merging(1);
+    f.fail_merge(&merge, REFUSED);
+    // Paused, so that alpha#2 is approved and unmerged when the merge is seen.
+    let pause = Pause::new("test", f.now.get());
+    f.store.set_paused(Some(pause), f.now.get()).unwrap();
+    f.finish_approved(2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Approved);
+
+    f.github().merged_prs.insert(42);
+    f.set_base_check(None);
+    f.advance(61);
+    f.store.set_paused(None, f.now.get()).unwrap();
+    f.settle();
+    let two = f.item(2).id;
+    assert_eq!(f.state(1), QueueState::Merged);
+    assert_eq!(f.fake().base_checks, [two]);
+    assert_eq!(f.state(2), QueueState::Approved);
+
+    f.set_base_check(Some(CheckOutcome::Passed { note: None }));
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Merging);
+}

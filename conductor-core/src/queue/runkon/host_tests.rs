@@ -1,0 +1,1079 @@
+//! runkon's runner with conductor's host (#4020): the scenarios of the live queue's
+//! `runner_tests.rs`, driven through [`QueueDriver`] with runkon's in-memory queue and pools, the
+//! runs in a scratch database and a fake launcher.
+//!
+//! [`scenarios`] lists every live scenario: the test here that ports it, or why it isn't here.
+//!
+//! The clock differs from the live queue's in one way. A poll starts work before it records the
+//! runs that ended, so what follows an ending starts one poll later. [`Fixture::settle`] polls
+//! until nothing moves.
+
+mod checks;
+mod failures;
+mod holds;
+mod merges;
+mod notices;
+mod retries;
+mod scenarios;
+mod ticket_runs;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolStore};
+use runkon_queue::{
+    AfterTarget, InMemoryQueueStore, ItemId, NewItem, ParkReason, QueueError, QueueEvent,
+    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
+    RunnerStores,
+};
+use rusqlite::{named_params, Connection};
+
+use super::item::MAX_ATTEMPTS;
+use super::mapping::RunkonItem;
+use super::*;
+use crate::config::{Config, HookConfig};
+use crate::error::{ConductorError, Result};
+use crate::queue::check;
+use crate::queue::follow_up::{CheckOutcome, PendingCheck};
+use crate::queue::runner::MERGE_WORKFLOW;
+use crate::queue::{
+    find_repo, park_kind, CheckState, ItemHold, MergeLookup, ParkKind, ParkedFrom, QueueItem,
+    QueueState, SignOff, CHECK_WORKFLOW, DEFAULT_WORKFLOW,
+};
+use crate::repo::Repo;
+use crate::test_helpers::{
+    insert_blocks_edge, insert_test_repo, insert_test_wf_step, insert_test_worktree, make_ticket,
+    open_test_db_file, seed_workflow_run_on_worktree, write_merge_def,
+};
+use crate::tickets::TicketSyncer;
+use crate::usage::admission::{
+    AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
+};
+use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
+use crate::workflow::{ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus};
+use crate::worktree::{Worktree, WorktreeManager};
+
+/// What `refuse` is keyed by for a resume.
+const RESUME: &str = "resume";
+
+/// A run the launcher created.
+#[derive(Debug, Clone)]
+struct Launch {
+    item: String,
+    workflow: String,
+    run: String,
+    inputs: HashMap<String, String>,
+}
+
+/// What the launcher was asked, and what it answers next.
+#[derive(Default)]
+struct Fake {
+    launches: Vec<Launch>,
+    /// Each resume: the run and the step.
+    resumes: Vec<(String, Option<String>)>,
+    /// The workflows admission was asked about.
+    admitted: Vec<String>,
+    /// Workflows admission refuses, with the window's reset.
+    refuse: HashMap<String, Option<DateTime<Utc>>>,
+    missing_workflows: HashSet<String>,
+    /// How many of the next calls fail.
+    create_failures: u32,
+    busy_creates: u32,
+    start_failures: u32,
+    worktree_failures: u32,
+    fingerprints: HashMap<String, String>,
+    fingerprint_fails: bool,
+    /// How often a ticket was read.
+    reads: usize,
+    /// Each base fetch, with the reads before it.
+    base_fetches: Vec<(String, usize)>,
+    base_fetch_fails: bool,
+    /// Per checkout sync, the runs created before it.
+    checkout_syncs: Vec<usize>,
+    /// The items whose worktree got a new base before a retry.
+    base_merges: Vec<String>,
+    base_merge_fails: Option<String>,
+    base_checks: Vec<String>,
+}
+
+struct FakeLauncher {
+    pools: Arc<InMemoryPoolStore>,
+    fake: Mutex<Fake>,
+    /// What every base check gives when polled; `None` keeps it running.
+    base_check: Arc<Mutex<Option<CheckOutcome>>>,
+}
+
+struct FakeBaseCheck(Arc<Mutex<Option<CheckOutcome>>>);
+
+impl PendingCheck for FakeBaseCheck {
+    fn poll(&mut self) -> Option<CheckOutcome> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+fn decision(workflow: &str, admitted: bool, resets_at: Option<DateTime<Utc>>) -> AdmissionDecision {
+    AdmissionDecision {
+        admitted,
+        forced: false,
+        reason: AdmissionReason::FiveHourOver,
+        workflow: workflow.into(),
+        repo_id: None,
+        size: RunSize {
+            cost_usd: 1.0,
+            duration_secs: 60,
+            samples: 0,
+            source: RunSizeSource::Default,
+        },
+        five_hour: Some(WindowCheck {
+            estimated_pct: 95.0,
+            k: 1.0,
+            projected_points: 5.0,
+            projected_pct: 100.0,
+            threshold_pct: 90.0,
+            resets_at: resets_at.map(|t| t.to_rfc3339()),
+            resets_at_local: None,
+        }),
+        seven_day: None,
+        checked_at: Utc::now().to_rfc3339(),
+        probed: false,
+        probe_error: None,
+        message: "over the 5-hour threshold".into(),
+    }
+}
+
+/// Count `left` down. True while it lasts.
+fn fails(left: &mut u32) -> bool {
+    let fail = *left > 0;
+    *left = left.saturating_sub(1);
+    fail
+}
+
+impl FakeLauncher {
+    fn fake(&self) -> MutexGuard<'_, Fake> {
+        self.fake.lock().unwrap()
+    }
+
+    /// The run takes the item's place over, as its engine does.
+    fn take_over(&self, place: Option<&Place>, run_id: &str) {
+        let Some(place) = place else {
+            return;
+        };
+        let taken = self
+            .pools
+            .transfer(
+                place,
+                &Holder::run(run_id, "start"),
+                Duration::days(30),
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(taken.is_applied(), "run {run_id}'s place was gone");
+    }
+
+    fn refused(&self, key: &str) -> Result<()> {
+        match self.fake().refuse.get(key) {
+            Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(decision(
+                key, false, *resets_at,
+            )))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl QueueLauncher for FakeLauncher {
+    fn admit(
+        &self,
+        _: &Connection,
+        _: &Config,
+        workflow: &str,
+        _: &Repo,
+    ) -> Result<AdmissionDecision> {
+        {
+            let mut fake = self.fake();
+            fake.admitted.push(workflow.into());
+            if fake.missing_workflows.contains(workflow) {
+                return Err(ConductorError::Workflow(format!(
+                    "Workflow '{workflow}' not found in any of the configured workflow directories"
+                )));
+            }
+        }
+        self.refused(workflow)?;
+        Ok(decision(workflow, true, None))
+    }
+
+    fn admit_resume(
+        &self,
+        _: &Connection,
+        _: &Config,
+        _: &ConductorWorkflowRun,
+    ) -> Result<Option<AdmissionDecision>> {
+        self.refused(RESUME)?;
+        Ok(None)
+    }
+
+    fn create_worktree(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+    ) -> Result<Worktree> {
+        if fails(&mut self.fake().worktree_failures) {
+            return Err(ConductorError::Io(std::io::Error::other("transient")));
+        }
+        let id = format!("w-{}-{}", item.repo_slug, item.ticket_source_id);
+        let manager = WorktreeManager::new(conn, config);
+        if let Ok(worktree) = manager.get_by_id(&id) {
+            return Ok(worktree);
+        }
+        insert_test_worktree(
+            conn,
+            &id,
+            &item.repo_id,
+            &format!("feat-{}", item.ticket_source_id),
+            &format!("/tmp/queue-host-test/{id}"),
+        );
+        manager.get_by_id(&id)
+    }
+
+    fn create_run(
+        &self,
+        conn: &Connection,
+        _: &Config,
+        request: &RunRequest<'_>,
+    ) -> Result<String> {
+        let mut fake = self.fake();
+        if fails(&mut fake.busy_creates) {
+            let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+            return Err(rusqlite::Error::SqliteFailure(busy, None).into());
+        }
+        if fails(&mut fake.create_failures) {
+            return Err(ConductorError::Workflow("spawn failed".into()));
+        }
+        let run = match request.worktree {
+            Some(worktree) => seed_workflow_run_on_worktree(
+                conn,
+                &worktree.id,
+                request.workflow,
+                WorkflowRunStatus::Pending,
+                None,
+                None,
+            ),
+            None => {
+                let agent =
+                    crate::agent::AgentManager::new(conn).create_run(None, "workflow", None)?;
+                crate::workflow::create_workflow_run_with_targets(
+                    conn,
+                    request.workflow,
+                    None,
+                    Some(&request.item.ticket_id),
+                    Some(&request.repo.id),
+                    &agent.id,
+                    false,
+                    "manual",
+                    None,
+                    None,
+                    None,
+                )?
+                .id
+                .clone()
+            }
+        };
+        fake.launches.push(Launch {
+            item: request.item.id.clone(),
+            workflow: request.workflow.into(),
+            run: run.clone(),
+            inputs: request.inputs.clone(),
+        });
+        Ok(run)
+    }
+
+    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> Result<()> {
+        if fails(&mut self.fake().start_failures) {
+            return Err(ConductorError::Workflow("no process".into()));
+        }
+        self.take_over(start.start_place.as_ref(), run_id);
+        set_status(conn, run_id, "running");
+        Ok(())
+    }
+
+    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()> {
+        let step = match &resume.reason {
+            ResumeReason::Retried { step } => step.clone(),
+            _ => None,
+        };
+        self.fake().resumes.push((run_id.into(), step));
+        self.take_over(resume.start_place.as_ref(), run_id);
+        set_status(conn, run_id, "running");
+        Ok(())
+    }
+
+    fn pr_number(&self, _: &Repo, _: &str) -> Option<i64> {
+        Some(42)
+    }
+
+    fn ticket_fingerprint(&self, _: &Repo, item: &QueueItem) -> Result<String> {
+        let mut fake = self.fake();
+        fake.reads += 1;
+        if fake.fingerprint_fails {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        let known = fake.fingerprints.get(&item.ticket_source_id).cloned();
+        Ok(known.unwrap_or_else(|| format!("fp-{}", item.ticket_source_id)))
+    }
+
+    fn fetch_base(&self, _: &Repo, branch: &str) -> Option<String> {
+        let mut fake = self.fake();
+        let reads = fake.reads;
+        fake.base_fetches.push((branch.into(), reads));
+        fake.base_fetch_fails
+            .then(|| format!("could not fetch '{branch}' from origin: offline"))
+    }
+
+    fn sync_checkout(&self, _: &Repo) -> Vec<String> {
+        let mut fake = self.fake();
+        let launched = fake.launches.len();
+        fake.checkout_syncs.push(launched);
+        Vec::new()
+    }
+
+    fn merge_base(&self, item: &QueueItem, _: &Worktree) -> Result<()> {
+        let mut fake = self.fake();
+        if let Some(message) = fake.base_merge_fails.clone() {
+            return Err(ConductorError::InvalidInput(message));
+        }
+        fake.base_merges.push(item.id.clone());
+        Ok(())
+    }
+
+    fn start_base_check(&self, item: &QueueItem, _: &Worktree) -> Result<Box<dyn PendingCheck>> {
+        self.fake().base_checks.push(item.id.clone());
+        Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
+    }
+}
+
+/// What GitHub says about PRs. Nothing closes an issue.
+#[derive(Default)]
+struct GitHub {
+    merged_prs: HashSet<i64>,
+    merged_branches: HashSet<String>,
+    closed_prs: HashSet<i64>,
+    fails: bool,
+    /// `(pr, branch, base)` of each question whether an item's own PR merged.
+    asked: Vec<(Option<i64>, Option<String>, String)>,
+    forgets: u32,
+}
+
+struct FakeLookup(Arc<Mutex<GitHub>>);
+
+impl MergeLookup for FakeLookup {
+    fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+    fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        pr: Option<i64>,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Option<i64>> {
+        let mut github = self.0.lock().unwrap();
+        github
+            .asked
+            .push((pr, branch.map(str::to_string), base.to_string()));
+        if github.fails {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        if let Some(n) = pr.filter(|n| github.merged_prs.contains(n)) {
+            return Ok(Some(n));
+        }
+        let by_branch = branch.is_some_and(|b| github.merged_branches.contains(b));
+        Ok(by_branch.then(|| pr.unwrap_or(99)))
+    }
+    fn closed_unmerged_pr(&self, _: &Repo, pr: i64) -> Result<bool> {
+        Ok(self.0.lock().unwrap().closed_prs.contains(&pr))
+    }
+    fn forget(&self) {
+        self.0.lock().unwrap().forgets += 1;
+    }
+}
+
+fn set_status(conn: &Connection, run_id: &str, status: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = :s, \
+         ended_at = CASE WHEN :s = 'running' THEN NULL ELSE ended_at END WHERE id = :id",
+        named_params! { ":s": status, ":id": run_id },
+    )
+    .unwrap();
+}
+
+/// A hook on every `queue.*` event that does nothing. Each notification leaves a row in
+/// `notification_log`, which the tests count.
+fn counting_config() -> Config {
+    let mut config = Config::default();
+    config.notify.hooks = vec![HookConfig {
+        on: "queue.*".into(),
+        run: Some("true".into()),
+        ..Default::default()
+    }];
+    config
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    /// Alpha's checkout, with a `verify-and-merge` that has the `sign_off` input.
+    alpha_dir: tempfile::TempDir,
+    config: Config,
+    conn: Connection,
+    store: Arc<InMemoryQueueStore>,
+    pools: Arc<InMemoryPoolStore>,
+    launcher: Arc<FakeLauncher>,
+    github: Arc<Mutex<GitHub>>,
+    host: Arc<ConductorQueueHost>,
+    driver: RefCell<QueueDriver>,
+    now: Cell<DateTime<Utc>>,
+    /// What the passes around the polls reported as failed.
+    errors: RefCell<Vec<String>>,
+}
+
+/// A host and a driver on a runner that was just started.
+fn start_driver(
+    db: &Path,
+    config: &Config,
+    store: &Arc<InMemoryQueueStore>,
+    pools: &Arc<InMemoryPoolStore>,
+    launcher: &Arc<FakeLauncher>,
+    github: &Arc<Mutex<GitHub>>,
+    now: DateTime<Utc>,
+) -> (Arc<ConductorQueueHost>, QueueDriver) {
+    let host = Arc::new(ConductorQueueHost::new(
+        db.to_path_buf(),
+        config.clone(),
+        store.clone(),
+        launcher.clone(),
+        Box::new(FakeLookup(github.clone())),
+    ));
+    let runs = crate::db::open_database(db).unwrap();
+    let stores = RunnerStores {
+        queue: store.clone(),
+        runner: store.clone(),
+        pools: pools.clone(),
+        runs: Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
+            Mutex::new(runs),
+        ))),
+    };
+    let runner = Runner::start(
+        stores,
+        host.clone(),
+        RunnerInfo::new("test"),
+        RunnerConfig::default(),
+        now,
+    )
+    .unwrap();
+    let driver = QueueDriver::new(host.clone(), runner);
+    (host, driver)
+}
+
+impl Fixture {
+    /// Tickets 1 to `n` of `alpha` queued into `main`, unchecked.
+    fn new(n: usize) -> Self {
+        Self::with_slots(1, n)
+    }
+
+    /// [`Self::new`] with places for `slots` ticket runs.
+    fn with_slots(slots: u32, n: usize) -> Self {
+        let mut config = counting_config();
+        config.queue.max_concurrent = slots;
+        let f = Self::build(config);
+        for i in 1..=n {
+            f.add("alpha", &i.to_string(), "main", None);
+        }
+        f
+    }
+
+    /// `sources` of `alpha` queued with their ready check due.
+    fn checked(sources: &[&str]) -> Self {
+        let f = Self::new(0);
+        f.add_checked(sources);
+        f
+    }
+
+    fn build(config: Config) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_db_file(&dir.path().join("conductor.db"));
+        let alpha_dir = tempfile::tempdir().unwrap();
+        write_merge_def(alpha_dir.path(), true);
+        insert_test_repo(&conn, "r1", "alpha", alpha_dir.path().to_str().unwrap());
+
+        let store = Arc::new(InMemoryQueueStore::new());
+        let pools = Arc::new(InMemoryPoolStore::new(pool_specs(&config.queue)).unwrap());
+        let launcher = Arc::new(FakeLauncher {
+            pools: pools.clone(),
+            fake: Mutex::default(),
+            base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
+        });
+        let github = Arc::default();
+        let now = Utc::now();
+        let db = dir.path().join("conductor.db");
+        let (host, driver) = start_driver(&db, &config, &store, &pools, &launcher, &github, now);
+        Fixture {
+            dir,
+            alpha_dir,
+            config,
+            conn,
+            store,
+            pools,
+            launcher,
+            github,
+            host,
+            driver: RefCell::new(driver),
+            now: Cell::new(now),
+            errors: RefCell::default(),
+        }
+    }
+
+    fn db(&self) -> PathBuf {
+        self.dir.path().join("conductor.db")
+    }
+
+    /// Stop the runner and start another, which knows only what is stored.
+    fn restart(&mut self) {
+        let now = self.now.get();
+        self.driver.borrow().runner().shutdown(now).unwrap();
+        let (host, driver) = start_driver(
+            &self.db(),
+            &self.config,
+            &self.store,
+            &self.pools,
+            &self.launcher,
+            &self.github,
+            now,
+        );
+        self.host = host;
+        self.driver = RefCell::new(driver);
+    }
+
+    fn add(&self, repo: &str, source: &str, base: &str, check: Option<CheckState>) {
+        let repo = find_repo(&self.conn, &self.config, repo).unwrap();
+        let syncer = TicketSyncer::new(&self.conn);
+        syncer
+            .upsert_tickets(
+                &repo.id,
+                &[make_ticket(source, &format!("ticket {source}"))],
+            )
+            .unwrap();
+        let ticket = syncer.get_by_source_id(&repo.id, source).unwrap();
+        let payload = ConductorItem {
+            repo_id: repo.id,
+            ticket_id: ticket.id.clone(),
+            base_branch: base.into(),
+            workflow: DEFAULT_WORKFLOW.into(),
+            worktree_id: None,
+            pr_number: None,
+            already_fixed: None,
+            sign_off: None,
+            runs: Default::default(),
+            check: None,
+            waits_behind: None,
+            hold_merge: None,
+            after_ticket_id: None,
+            hold: None,
+            hold_ended: None,
+            resume_from_step: None,
+        };
+        let item = NewItem::new(payload, plan(check))
+            .depending_on(vec![ticket_blockers(&ticket.id)])
+            .with_max_attempts(MAX_ATTEMPTS)
+            .encode()
+            .unwrap();
+        self.store.enqueue(item, self.now.get()).unwrap();
+    }
+
+    fn add_checked(&self, sources: &[&str]) {
+        for source in sources {
+            self.add("alpha", source, "main", Some(CheckState::Due));
+        }
+    }
+
+    /// Queue ticket 1 of a second repo, `beta`.
+    fn add_beta(&self) {
+        insert_test_repo(&self.conn, "r2", "beta", "/tmp/queue-host-beta");
+        self.add("beta", "1", "main", None);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // The clock
+    // ---------------------------------------------------------------------------------
+
+    fn advance(&self, secs: i64) {
+        self.now.set(self.now.get() + Duration::seconds(secs));
+    }
+
+    /// One poll, a second after the last.
+    fn poll(&self) -> DriverReport {
+        self.free_ended_places();
+        self.advance(1);
+        let report = self.driver.borrow_mut().poll(self.now.get()).unwrap();
+        self.errors.borrow_mut().extend(report.errors.clone());
+        report
+    }
+
+    /// Poll until three polls in a row move nothing.
+    fn settle(&self) {
+        let mut quiet = 0;
+        for _ in 0..40 {
+            let report = self.poll();
+            let moved = !report.poll.started.is_empty()
+                || !report.poll.resumed.is_empty()
+                || report.poll.advanced > 0
+                || !report.base_checks.is_empty();
+            quiet = if moved { 0 } else { quiet + 1 };
+            if quiet == 3 {
+                return;
+            }
+        }
+        panic!("the queue never settled");
+    }
+
+    /// Let `secs` pass with polls often enough that no lease runs out, as a runner that doesn't
+    /// sleep does.
+    fn wait(&self, secs: i64) {
+        let mut left = secs;
+        while left > 0 {
+            let step = left.min(50);
+            self.advance(step - 1);
+            self.poll();
+            left -= step;
+        }
+    }
+
+    /// An engine gives its places back when its run ends or waits for a person.
+    fn free_ended_places(&self) {
+        for pool in self.pools.status().unwrap() {
+            for place in &pool.places {
+                let Holder::Run { run_id, .. } = &place.holder else {
+                    continue;
+                };
+                let working = matches!(
+                    self.run_status(run_id).as_deref(),
+                    Some("pending" | "running")
+                );
+                if !working {
+                    let _ = self.pools.release(place).unwrap();
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Items
+    // ---------------------------------------------------------------------------------
+
+    fn find(&self, label: &str) -> Option<QueueItem> {
+        self.store.list().unwrap().iter().find_map(|stored| {
+            let view = self
+                .host
+                .view(&self.conn, &stored.decode().unwrap())
+                .unwrap();
+            (view.label() == label).then_some(view)
+        })
+    }
+
+    fn item_of(&self, label: &str) -> QueueItem {
+        self.find(label)
+            .unwrap_or_else(|| panic!("{label} isn't queued"))
+    }
+
+    fn item(&self, n: usize) -> QueueItem {
+        self.item_of(&format!("alpha#{n}"))
+    }
+
+    fn state(&self, n: usize) -> QueueState {
+        self.item(n).state
+    }
+
+    fn reason(&self, n: usize) -> String {
+        let item = self.item(n);
+        assert_eq!(item.state, QueueState::Parked, "{item:?}");
+        item.parked_reason.unwrap()
+    }
+
+    fn check_state(&self, n: usize) -> Option<CheckState> {
+        self.item(n).check_state()
+    }
+
+    fn id(&self, n: usize) -> ItemId {
+        self.item(n).id.parse().unwrap()
+    }
+
+    fn raw(&self, n: usize) -> RunkonItem {
+        self.host.get(&self.id(n)).unwrap().unwrap()
+    }
+
+    /// Change item `n` as a command on the queue does.
+    fn change(
+        &self,
+        n: usize,
+        change: impl Fn(&mut RunkonItem) -> std::result::Result<Vec<QueueEvent>, QueueError>,
+    ) {
+        self.host
+            .update(&self.id(n), change)
+            .unwrap()
+            .expect("the item is queued");
+    }
+
+    fn edit(&self, n: usize, change: impl Fn(&mut ConductorItem)) {
+        self.host.edit(&self.id(n), change).unwrap();
+    }
+
+    fn retry(&self, n: usize, option: RetryOption) {
+        let now = self.now.get();
+        self.change(n, |item| item.retry(option.clone(), now));
+    }
+
+    fn resume_from(&self, n: usize, step: &str) -> RetryOption {
+        RetryOption::ResumeFrom {
+            run_id: self.run_of(n),
+            step: Some(step.into()),
+        }
+    }
+
+    /// `queue retry <n> --after <other>`.
+    fn retry_after(&self, n: usize, option: RetryOption, other: usize) {
+        let now = self.now.get();
+        let (target, ticket) = (self.id(other), self.item(other).ticket_id);
+        self.change(n, |item| {
+            let events = item.retry_after(
+                option.clone(),
+                target,
+                |id| Ok(self.host.get(id)?.map(|other| AfterTarget::of(&other))),
+                now,
+            )?;
+            item.payload.after_ticket_id = Some(ticket.clone());
+            Ok(events)
+        });
+    }
+
+    /// `queue approve <n>` of an item that needs a sign-off.
+    fn approve(&self, n: usize) {
+        let now = self.now.get();
+        self.change(n, |item| {
+            item.payload.sign_off = Some(SignOff::Given);
+            item.retry(RetryOption::RunPhaseAgain, now)
+        });
+    }
+
+    /// `queue hold <n> --after <other>`.
+    fn hold(&self, n: usize, other: usize) {
+        let other = self.item(other);
+        self.edit(n, |p| {
+            p.hold = Some(ItemHold {
+                item_id: other.id.clone(),
+                ticket_id: other.ticket_id.clone(),
+            });
+        });
+    }
+
+    /// `queue fixing <n>` for four hours.
+    fn mark_fixing(&self, n: usize, note: &str) {
+        let now = self.now.get();
+        self.change(n, |item| {
+            item.mark_being_fixed(note, None, now + Duration::hours(4), now)?;
+            Ok(Vec::new())
+        });
+    }
+
+    /// Park item `n`, which hasn't started, as failed.
+    fn fail_unstarted(&self, n: usize) {
+        let now = self.now.get();
+        self.change(n, |item| {
+            let reason = ParkReason::Failed {
+                phase: None,
+                run_id: None,
+                error: "failed at verify: boom".into(),
+            };
+            item.park(reason, now)
+        });
+    }
+
+    fn remove(&self, n: usize) {
+        assert!(self.store.remove(&self.id(n)).unwrap());
+    }
+
+    /// The item `from` blocks the item `to`.
+    fn block(&self, from: &str, to: &str) {
+        let (from, to) = (self.item_of(from), self.item_of(to));
+        insert_blocks_edge(&self.conn, &from.ticket_id, &to.ticket_id);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Launches and notices
+    // ---------------------------------------------------------------------------------
+
+    fn fake(&self) -> MutexGuard<'_, Fake> {
+        self.launcher.fake()
+    }
+
+    fn launches_of(&self, workflow: &str) -> Vec<Launch> {
+        let fake = self.fake();
+        fake.launches
+            .iter()
+            .filter(|l| l.workflow == workflow)
+            .cloned()
+            .collect()
+    }
+
+    /// How many ticket runs were created.
+    fn runs(&self) -> usize {
+        self.launches_of(DEFAULT_WORKFLOW).len()
+    }
+
+    /// The items whose merge was started, in order.
+    fn merges(&self) -> Vec<String> {
+        let launches = self.launches_of(MERGE_WORKFLOW);
+        launches.into_iter().map(|l| l.item).collect()
+    }
+
+    fn merge_input(&self, nth: usize, name: &str) -> Option<String> {
+        self.launches_of(MERGE_WORKFLOW)[nth]
+            .inputs
+            .get(name)
+            .cloned()
+    }
+
+    fn check_launches(&self) -> Vec<Launch> {
+        self.launches_of(CHECK_WORKFLOW)
+    }
+
+    /// How often admission was asked about `workflow`.
+    fn asked_about(&self, workflow: &str) -> usize {
+        let fake = self.fake();
+        fake.admitted.iter().filter(|w| *w == workflow).count()
+    }
+
+    fn set_base_check(&self, outcome: Option<CheckOutcome>) {
+        *self.launcher.base_check.lock().unwrap() = outcome;
+    }
+
+    fn github(&self) -> MutexGuard<'_, GitHub> {
+        self.github.lock().unwrap()
+    }
+
+    /// How many `event` notifications went out.
+    fn notices(&self, event: &str) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM notification_log WHERE event_type = ?1",
+                [event],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as usize
+    }
+
+    /// How many `queue.item_parked` notifications were about item `n`.
+    fn park_notices(&self, n: usize) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM notification_log \
+                 WHERE event_type = 'queue.item_parked' AND entity_id LIKE ?1 || ':%'",
+                [self.item(n).id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as usize
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Runs
+    // ---------------------------------------------------------------------------------
+
+    fn run_of(&self, n: usize) -> String {
+        self.item(n).workflow_run_id.unwrap()
+    }
+
+    fn merge_run_of(&self, n: usize) -> String {
+        self.item(n).merge_run_id.unwrap()
+    }
+
+    fn run_status(&self, run_id: &str) -> Option<String> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn set_run_status(&self, run_id: &str, status: &str) {
+        set_status(&self.conn, run_id, status);
+    }
+
+    fn delete_run(&self, run_id: &str) {
+        self.conn
+            .execute("DELETE FROM workflow_runs WHERE id = ?1", [run_id])
+            .unwrap();
+    }
+
+    /// Give `run_id` a completed `review-pr` child whose aggregator says `approved`.
+    fn review(&self, run_id: &str, approved: bool) {
+        let worktree: String = self
+            .conn
+            .query_row(
+                "SELECT worktree_id FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let review = seed_workflow_run_on_worktree(
+            &self.conn,
+            &worktree,
+            "review-pr",
+            WorkflowRunStatus::Completed,
+            Some(run_id),
+            None,
+        );
+        self.conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration, structured_output) \
+                 VALUES (?1, ?2, 'review-aggregator', 'actor', 'completed', 0, \
+                 '2026-01-01T00:00:00Z', 0, ?3)",
+                rusqlite::params![
+                    format!("{review}-agg"),
+                    review,
+                    format!(r#"{{"markers":[],"context":"c","overall_approved":{approved}}}"#)
+                ],
+            )
+            .unwrap();
+    }
+
+    /// End item `n`'s ticket run as completed with an approved review.
+    fn finish_approved(&self, n: usize) {
+        let run = self.run_of(n);
+        self.set_run_status(&run, "completed");
+        self.review(&run, true);
+    }
+
+    /// Take item `n`, whose run goes on, to its merge. Returns the merge run.
+    fn to_merging(&self, n: usize) -> String {
+        self.settle();
+        self.finish_approved(n);
+        self.settle();
+        assert_eq!(self.state(n), QueueState::Merging, "{:?}", self.item(n));
+        self.merge_run_of(n)
+    }
+
+    fn finish_merge(&self, n: usize) {
+        self.set_run_status(&self.merge_run_of(n), "completed");
+        self.settle();
+        assert_eq!(self.state(n), QueueState::Merged);
+    }
+
+    /// The run waits for a person at a gate.
+    fn open_gate(&self, run_id: &str) {
+        let step = format!("{run_id}-gate");
+        self.conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration, gate_type) \
+                 VALUES (?1, ?2, 'plan-approval', 'gate', 'waiting', 0, \
+                 '2026-01-01T00:00:00Z', 0, 'human_approval')",
+                [step.as_str(), run_id],
+            )
+            .unwrap();
+        let gate = GateWait {
+            run_id: run_id.into(),
+            step_id: Some(step),
+            gate_name: "plan-approval".into(),
+            kind: GateKind::HumanApproval,
+            prompt: None,
+            options: Vec::new(),
+            approvals_needed: None,
+            since: "2026-01-01T00:00:00Z".into(),
+        };
+        crate::workflow::set_waiting_on(&self.conn, run_id, &WaitingOn::Person(gate)).unwrap();
+    }
+
+    /// The gate is approved and the run goes on.
+    fn answer_gate(&self, run_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_run_steps SET status = 'completed', \
+                 gate_approved_at = '2026-01-01T00:05:00Z' WHERE id = ?1",
+                [format!("{run_id}-gate")],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running', blocked_on = NULL WHERE id = ?1",
+                [run_id],
+            )
+            .unwrap();
+    }
+
+    fn end_run(&self, run_id: &str, status: &str, error: &str, ago_secs: i64) {
+        let ended = Utc::now() - Duration::seconds(ago_secs);
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = ?2, error = ?3, ended_at = ?4 WHERE id = ?1",
+                rusqlite::params![run_id, status, error, ended.to_rfc3339()],
+            )
+            .unwrap();
+    }
+
+    fn ended_step(&self, run_id: &str, step: &str, status: &str, text: &str) {
+        insert_test_wf_step(
+            &self.conn,
+            &format!("{run_id}-{step}"),
+            run_id,
+            step,
+            "script",
+            status,
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some(text),
+        );
+    }
+
+    /// End `run_id` as failed at step `step` with `text`, `ago_secs` seconds ago.
+    fn fail_step(&self, run_id: &str, step: &str, text: &str, ago_secs: i64) {
+        self.end_run(run_id, "failed", "Step failed", ago_secs);
+        self.ended_step(run_id, step, "failed", text);
+    }
+
+    /// End `run_id` as stopped at step `step` for `reason`.
+    fn stop_run(&self, run_id: &str, step: &str, reason: &str) {
+        self.end_run(run_id, "stopped", reason, 0);
+        self.ended_step(run_id, step, "stopped", reason);
+    }
+
+    /// Item `n`'s run fails at `verify`.
+    fn run_fails(&self, n: usize, text: &str) {
+        self.fail_step(&self.run_of(n), "verify", text, 0);
+        self.settle();
+        assert_eq!(self.state(n), QueueState::Parked);
+    }
+
+    /// Write alpha's `.conductor/pipeline.toml` in its checkout.
+    fn pipeline_toml(&self, text: &str) {
+        let dir = self.alpha_dir.path().join(".conductor");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pipeline.toml"), text).unwrap();
+    }
+}
+
+/// `pipeline.toml` with one rule that holds every GitHub ticket's PR into `main`.
+const HOLD_MAIN: &str = "[[queue.hold_merge]]\nsource_type = \"github\"\nbase = \"ma*\"\n\
+                         reason = \"QA merges this PR\"\n";
+
+const PARKED: &str = "queue.item_parked";
+const NOT_READY: &str = "queue.items_not_ready";
+const EMPTY: &str = "queue.empty";

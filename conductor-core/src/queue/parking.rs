@@ -163,25 +163,8 @@ pub(crate) fn waiting_reason(root: &QueueItem) -> String {
 pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
     let tx = conn.unchecked_transaction()?;
     let items = list_items(&tx)?;
-    let roots: Vec<&QueueItem> = items.iter().filter(|i| is_root(i)).collect();
-
     let mut report = ReconcileReport::default();
-    let mut reached: HashMap<String, &QueueItem> = HashMap::new();
-    if !roots.is_empty() {
-        let edges = blocks_edges(&tx)?;
-        let mut visited: HashSet<&str> = roots.iter().map(|r| r.ticket_id.as_str()).collect();
-        for root in roots.iter().copied() {
-            let mut queue: VecDeque<&str> = VecDeque::from([root.ticket_id.as_str()]);
-            while let Some(ticket) = queue.pop_front() {
-                for next in edges.get(ticket).into_iter().flatten() {
-                    if visited.insert(next.as_str()) {
-                        reached.insert(next.clone(), root);
-                        queue.push_back(next.as_str());
-                    }
-                }
-            }
-        }
-    }
+    let reached = reached_from_roots(&tx, &items)?;
 
     for item in &items {
         let root = reached.get(&item.ticket_id).copied();
@@ -228,6 +211,33 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
     }
     tx.commit()?;
     Ok(report)
+}
+
+/// The tickets downstream of the [roots](is_root) among `items`, which are in queue order, each
+/// with the first root that reaches it. A root's own ticket isn't in it.
+pub(super) fn reached_from_roots<'a>(
+    conn: &Connection,
+    items: &'a [QueueItem],
+) -> Result<HashMap<String, &'a QueueItem>> {
+    let roots: Vec<&QueueItem> = items.iter().filter(|i| is_root(i)).collect();
+    let mut reached = HashMap::new();
+    if roots.is_empty() {
+        return Ok(reached);
+    }
+    let edges = blocks_edges(conn)?;
+    let mut visited: HashSet<&str> = roots.iter().map(|r| r.ticket_id.as_str()).collect();
+    for root in roots.iter().copied() {
+        let mut queue: VecDeque<&str> = VecDeque::from([root.ticket_id.as_str()]);
+        while let Some(ticket) = queue.pop_front() {
+            for next in edges.get(ticket).into_iter().flatten() {
+                if visited.insert(next.as_str()) {
+                    reached.insert(next.clone(), root);
+                    queue.push_back(next.as_str());
+                }
+            }
+        }
+    }
+    Ok(reached)
 }
 
 /// Every `blocks` edge as `blocker ticket id -> the tickets it blocks`.

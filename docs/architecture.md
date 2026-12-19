@@ -68,7 +68,7 @@ The runkon crates, all versioned together (conductor builds on the unreleased `r
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
 | `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are defined for it, but nothing uses them yet (#3915) |
-| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. `conductor-core/src/queue/runkon/` maps the queue's data onto it and can copy it there, but nothing calls that yet: the queue still runs on `queue_items` (#3915) |
+| `runkon-queue` | A work queue on top of the engine and the pools, and its SQLite store. `conductor-core/src/queue/runkon/` maps the queue's data onto it, can copy it there, and has conductor's `QueueHost` and the driver around runkon's runner (`conductor-cli/src/queue_launcher.rs` starts their runs). Only tests use these yet: the queue still runs on `queue_items` (#3915) |
 
 ### Why the engine is a separate project
 

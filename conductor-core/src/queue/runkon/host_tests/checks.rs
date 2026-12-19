@@ -1,0 +1,534 @@
+//! The ready check before a ticket's run (#3872), and its stored answer.
+
+use super::*;
+
+impl Fixture {
+    fn newest_check(&self) -> Launch {
+        self.check_launches().pop().unwrap()
+    }
+
+    fn told_blockers(&self) -> String {
+        self.newest_check().inputs[check::BLOCKERS_INPUT].clone()
+    }
+
+    /// End the newest check run as completed, its assess step with `markers` and `context`.
+    fn finish_check(&self, markers: &[&str], context: &str) {
+        let run = self.newest_check().run;
+        self.conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration, markers_out, context_out) \
+                 VALUES (?1, ?2, ?3, 'actor', 'completed', 1, '2026-01-01T00:00:00Z', 0, ?4, ?5)",
+                rusqlite::params![
+                    format!("{run}-assess"),
+                    run,
+                    check::ASSESS_STEP,
+                    serde_json::to_string(markers).unwrap(),
+                    context
+                ],
+            )
+            .unwrap();
+        self.set_run_status(&run, "completed");
+        self.settle();
+    }
+
+    fn passes_check(&self) {
+        self.finish_check(&["ticket_ready"], "Ready.");
+    }
+
+    /// The check asks `question`.
+    pub(super) fn fails_check(&self, question: &str) {
+        self.finish_check(&["has_open_questions"], question);
+    }
+
+    /// The answer of ticket `n` changes its fingerprint.
+    fn edit_ticket(&self, n: &str) {
+        self.fake()
+            .fingerprints
+            .insert(n.into(), format!("fp-{n}-edited"));
+    }
+
+    fn check_note(&self, n: usize) -> Option<String> {
+        self.item(n).check.and_then(|c| c.note)
+    }
+
+    /// Write a minimal `qualify-ticket-comment` into alpha's checkout that declares `inputs`
+    /// besides `ticket_id` (#3921, #4011).
+    fn write_check_def(&self, inputs: &[&str]) {
+        let dir = self.alpha_dir.path().join(".conductor/workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let extra: String = inputs
+            .iter()
+            .map(|name| format!("\n    {name} default = \"\""))
+            .collect();
+        let body = format!(
+            "workflow {CHECK_WORKFLOW} {{\n  meta {{\n    description = \"test\"\n    \
+             trigger = \"manual\"\n    targets = [\"ticket\"]\n  }}\n  inputs {{\n    \
+             ticket_id required{extra}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
+        );
+        std::fs::write(dir.join(format!("{CHECK_WORKFLOW}.wf")), body).unwrap();
+    }
+
+    /// Take item `n` out and queue its ticket again, for another runner.
+    fn queue_again(&mut self, n: usize) {
+        self.remove(n);
+        self.add_checked(&[n.to_string().as_str()]);
+        self.restart();
+    }
+
+    /// Hold the ticket runs, so that a checked ticket can be taken out before it starts.
+    fn hold_runs(&self) {
+        let reset = self.now.get() + Duration::days(9);
+        self.fake()
+            .refuse
+            .insert(DEFAULT_WORKFLOW.into(), Some(reset));
+    }
+}
+
+#[test]
+fn checks_run_one_at_a_time_before_their_tickets_start() {
+    let f = Fixture::checked(&["1", "2"]);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.check_state(1), Some(CheckState::Checking));
+    assert_eq!(f.check_state(2), Some(CheckState::Due));
+    assert_eq!(f.state(1), QueueState::Pending);
+    assert_eq!(f.runs(), 0);
+    assert_eq!(f.fake().admitted, [CHECK_WORKFLOW]);
+
+    f.passes_check();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.state(1), QueueState::Running);
+
+    f.passes_check();
+    assert_eq!(f.check_state(2), Some(CheckState::Passed));
+    assert_eq!(f.runs(), 1);
+    assert_eq!(f.notices(NOT_READY), 0);
+}
+
+/// A check has a place of its own, so unlike the live queue's it doesn't wait for the ticket
+/// runs.
+#[test]
+fn a_check_runs_beside_a_ticket_run() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.add_checked(&["2"]);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.check_state(2), Some(CheckState::Checking));
+}
+
+#[test]
+fn a_ticket_that_isnt_ready_is_held_and_the_others_go_on() {
+    let f = Fixture::checked(&["1", "2", "3"]);
+    f.block("alpha#1", "alpha#2");
+    f.settle();
+    f.fails_check("- Which endpoint should the export call?\n- Is CSV enough?");
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::NotReady));
+    assert_eq!(one.shown_state(), "not-ready");
+    assert_eq!(
+        one.parked_reason.as_deref(),
+        Some("not ready: Which endpoint should the export call?")
+    );
+    let questions = one.check.unwrap().questions.unwrap();
+    assert!(questions.contains("Is CSV enough?"), "{questions}");
+    // The dependent is checked even while it waits.
+    assert_eq!(f.check_state(2), Some(CheckState::Checking));
+    assert_eq!(f.notices(NOT_READY), 0, "checks are left to do");
+
+    f.passes_check();
+    f.passes_check();
+    assert_eq!(f.state(3), QueueState::Running);
+    assert_eq!(f.item(2).parked_from, Some(ParkedFrom::Dependency));
+    assert_eq!(f.notices(NOT_READY), 1);
+    f.settle();
+    assert_eq!(f.notices(NOT_READY), 1, "announced once");
+    assert_eq!(f.notices(PARKED), 0, "and together, not alone");
+}
+
+#[test]
+fn should_close_holds_the_ticket_too() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.finish_check(&["should_close", "ticket_ready"], "Already done.");
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::NotReady));
+}
+
+#[test]
+fn the_check_is_told_about_the_tickets_blockers() {
+    let f = Fixture::checked(&["1", "2"]);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
+    f.block("alpha#1", "alpha#2");
+    f.settle();
+    let first = f.told_blockers();
+    assert!(first.contains("no unmerged blocker"), "{first}");
+    f.passes_check();
+    let second = f.told_blockers();
+    assert!(
+        second.contains("alpha#1 \"ticket 1\"")
+            && second.contains("the queue waits for it to merge into main"),
+        "{second}"
+    );
+
+    // One that isn't queued.
+    let f = Fixture::checked(&["1"]);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    let syncer = TicketSyncer::new(&f.conn);
+    syncer
+        .upsert_tickets(&repo.id, &[make_ticket("9", "ticket 9")])
+        .unwrap();
+    let blocker = syncer.get_by_source_id(&repo.id, "9").unwrap().id;
+    insert_blocks_edge(&f.conn, &blocker, &f.item(1).ticket_id);
+    f.settle();
+    let blockers = f.told_blockers();
+    assert!(
+        blockers.contains("alpha#9 \"ticket 9\"")
+            && blockers.contains("the queue can't resolve it"),
+        "{blockers}"
+    );
+}
+
+#[test]
+fn the_check_gets_only_the_inputs_it_declares() {
+    let (base, blockers) = (check::BASE_BRANCH_INPUT, check::BLOCKERS_INPUT);
+    for declared in [vec![], vec![base], vec![blockers], vec![base, blockers]] {
+        let f = Fixture::new(0);
+        f.write_check_def(&declared);
+        f.add("alpha", "1", "release/1.0.0", Some(CheckState::Due));
+        f.settle();
+        let inputs = f.newest_check().inputs;
+        assert_eq!(inputs.len(), declared.len() + 1, "{declared:?}");
+        assert_eq!(inputs["ticket_id"], f.item(1).ticket_id);
+        for name in &declared {
+            assert!(inputs.contains_key(*name), "{name}");
+        }
+        if declared.contains(&base) {
+            assert_eq!(inputs[base], "release/1.0.0");
+        }
+    }
+    // Nor when the definition can't be loaded: the check still starts.
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    assert_eq!(f.newest_check().inputs.len(), 1);
+}
+
+#[test]
+fn a_check_syncs_the_checkout_first_once_a_minute() {
+    let f = Fixture::checked(&["1", "2", "3"]);
+    f.settle();
+    assert_eq!(f.fake().checkout_syncs, [0], "before the check was created");
+    f.passes_check();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.fake().checkout_syncs.len(), 1);
+
+    f.wait(61);
+    f.passes_check();
+    assert_eq!(f.check_launches().len(), 3);
+    assert_eq!(f.fake().checkout_syncs.len(), 2);
+}
+
+#[test]
+fn the_base_is_fetched_before_a_ticket_is_read_once_a_minute_per_base() {
+    let f = Fixture::checked(&["1"]);
+    f.add("alpha", "2", "release/1.0.0", Some(CheckState::Due));
+    f.add_checked(&["3"]);
+    f.settle();
+    assert_eq!(f.fake().base_fetches, [("main".to_string(), 0)]);
+    f.passes_check();
+    f.passes_check();
+    assert_eq!(f.check_launches().len(), 3);
+    let bases: Vec<String> = f
+        .fake()
+        .base_fetches
+        .iter()
+        .map(|(base, _)| base.clone())
+        .collect();
+    assert_eq!(bases, ["main", "release/1.0.0"]);
+}
+
+#[test]
+fn a_held_ticket_is_read_again_every_five_minutes_after_its_base() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    let reads = f.fake().reads;
+    f.advance(30);
+    f.settle();
+    assert_eq!(f.fake().reads, reads);
+
+    // A failed fetch leaves the ticket held: the fingerprint is read from the old ref.
+    f.fake().base_fetch_fails = true;
+    let fetches = f.fake().base_fetches.len();
+    f.advance(301);
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 1);
+    assert_eq!(
+        f.fake().base_fetches[fetches..],
+        [("main".to_string(), reads)],
+        "fetched before the read"
+    );
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.check_note(1), None);
+}
+
+#[test]
+fn a_held_ticket_that_changes_is_checked_again_and_starts_when_ready() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    assert_eq!(f.notices(NOT_READY), 1);
+    f.edit_ticket("1");
+    f.advance(301);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    f.passes_check();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.state(1), QueueState::Running);
+}
+
+#[test]
+fn a_sync_that_saw_the_held_ticket_rereads_it_at_once() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_ticket("1");
+    f.advance(20);
+    f.conn
+        .execute(
+            "UPDATE tickets SET synced_at = ?1 WHERE id = ?2",
+            [f.now.get().to_rfc3339(), f.item(1).ticket_id],
+        )
+        .unwrap();
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+#[test]
+fn held_tickets_are_reread_two_per_poll() {
+    let mut f = Fixture::checked(&["1", "2", "3"]);
+    f.settle();
+    for _ in 0..3 {
+        f.fails_check("Which API?");
+    }
+    // Another runner has read none of them.
+    f.restart();
+    let reads = f.fake().reads;
+    for want in [2, 3, 3] {
+        f.poll();
+        assert_eq!(f.fake().reads, reads + want);
+    }
+}
+
+#[test]
+fn a_held_ticket_is_checked_again_on_a_retry() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.retry(1, RetryOption::RunPhaseAgain);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2, "although nothing changed");
+}
+
+/// Each check that gives no answer lets its ticket start, with a note.
+#[test]
+fn a_failed_check_doesnt_hold_the_ticket() {
+    type Case = fn(&Fixture);
+    let cases: [(Case, Case, &str); 5] = [
+        (
+            |_| {},
+            |f| {
+                let run = f.newest_check().run;
+                f.end_run(&run, "failed", "boom", 3600);
+            },
+            "boom",
+        ),
+        (
+            |_| {},
+            |f| f.finish_check(&[], "Hmm."),
+            "ended without a verdict",
+        ),
+        (
+            |_| {},
+            |f| f.delete_run(&f.newest_check().run),
+            "no longer exists",
+        ),
+        (|f| f.fake().create_failures = 1, |_| {}, "couldn't start"),
+        (
+            |f| f.fake().fingerprint_fails = true,
+            |_| {},
+            "couldn't read the ticket",
+        ),
+    ];
+    for (before, after, want) in cases {
+        let f = Fixture::checked(&["1"]);
+        before(&f);
+        f.settle();
+        after(&f);
+        f.settle();
+        assert_eq!(f.check_state(1), Some(CheckState::Failed), "{want}");
+        let note = f.check_note(1).unwrap();
+        assert!(
+            note.starts_with("not checked:") && note.contains(want),
+            "{note}"
+        );
+        assert_eq!(f.state(1), QueueState::Running, "{want}");
+        assert_eq!(f.notices(PARKED) + f.notices(NOT_READY), 0, "{want}");
+    }
+}
+
+#[test]
+fn a_usage_refusal_holds_the_check_without_failing_it() {
+    let f = Fixture::checked(&["1"]);
+    let reset = f.now.get() + Duration::hours(1);
+    f.fake().refuse.insert(CHECK_WORKFLOW.into(), Some(reset));
+    f.settle();
+    assert!(f.check_launches().is_empty());
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    assert_eq!(f.runs(), 0);
+
+    let (asked, reads) = (f.asked_about(CHECK_WORKFLOW), f.fake().reads);
+    f.settle();
+    assert_eq!(f.asked_about(CHECK_WORKFLOW), asked);
+    assert_eq!(f.fake().reads, reads, "GitHub isn't asked at every poll");
+
+    f.fake().refuse.clear();
+    f.advance(3601);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+}
+
+#[test]
+fn a_usage_hold_rereads_a_stored_verdict_every_five_minutes() {
+    // Queued again with its stored verdict, while usage holds the runs.
+    let queued_again = || {
+        let f = Fixture::checked(&["1"]);
+        f.hold_runs();
+        f.settle();
+        f.passes_check();
+        f.remove(1);
+        // Edited since its verdict.
+        f.edit_ticket("1");
+        f.add_checked(&["1"]);
+        f
+    };
+    let f = queued_again();
+    let reads = f.fake().reads;
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 1);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    f.advance(30);
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 1);
+    f.advance(301);
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 2);
+    assert_eq!(f.check_launches().len(), 1);
+
+    // Back to the verdict's text: it applies without a run, even during the hold.
+    f.fake().fingerprints.clear();
+    f.advance(301);
+    f.settle();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.check_launches().len(), 1);
+
+    let f = queued_again();
+    f.settle();
+    f.fake().refuse.clear();
+    f.advance(10 * 24 * 3600);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2, "checked once the hold ended");
+}
+
+#[test]
+fn a_ticket_with_a_worktree_or_a_pr_or_from_another_tracker_isnt_checked() {
+    type Case = fn(&Fixture);
+    let cases: [(Case, CheckState); 3] = [
+        (
+            |f| f.edit(1, |p| p.pr_number = Some(7)),
+            CheckState::Skipped,
+        ),
+        (
+            |f| {
+                insert_test_worktree(&f.conn, "w-old", "r1", "feat-1-old", "/tmp/w-old");
+                f.edit(1, |p| p.worktree_id = Some("w-old".into()));
+            },
+            CheckState::Skipped,
+        ),
+        (
+            |f| {
+                f.conn
+                    .execute("UPDATE tickets SET source_type = 'jira'", [])
+                    .unwrap();
+            },
+            CheckState::Failed,
+        ),
+    ];
+    for (change, want) in cases {
+        let f = Fixture::checked(&["1"]);
+        change(&f);
+        // Nor does a usage hold of the checks keep it.
+        f.fake().refuse.insert(CHECK_WORKFLOW.into(), None);
+        f.settle();
+        assert_eq!(f.check_state(1), Some(want));
+        assert!(f.check_launches().is_empty());
+        assert_eq!(f.state(1), QueueState::Running);
+    }
+}
+
+#[test]
+fn a_current_verdict_is_reused_after_a_readd_and_a_restart() {
+    let mut f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.passes_check();
+    f.queue_again(1);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1, "the verdict still matches");
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+
+    // A held verdict is reused too, and holds the ticket without a run.
+    let mut f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.queue_again(1);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+    assert_eq!(f.reason(1), "not ready: Which API?");
+}
+
+#[test]
+fn a_verdict_of_an_older_text_is_not_reused() {
+    let mut f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.passes_check();
+    f.edit_ticket("1");
+    f.fake().refuse.clear();
+    f.queue_again(1);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+/// The live queue stores only a verdict, so it checks such a ticket again when it is re-added.
+///
+/// runkon stores every completed run of a remembered phase that advances, with or without a
+/// note, and reuses it. To leave a run without a verdict out, runkon needs an advance that the
+/// host says not to remember.
+#[test]
+fn gap_a_check_that_ended_without_a_verdict_is_reused_as_passed() {
+    let mut f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.finish_check(&[], "Hmm.");
+    assert_eq!(f.check_state(1), Some(CheckState::Failed));
+    f.queue_again(1);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1, "the live queue makes it 2");
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+}

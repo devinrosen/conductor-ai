@@ -501,6 +501,19 @@ pub struct SpawnHeartbeatResumeParams {
     pub db_path: Option<std::path::PathBuf>,
 }
 
+/// What [`drive_pending_run`](crate::workflow::drive_pending_run) starts (#4020).
+pub struct PendingRunStart {
+    pub config: crate::config::Config,
+    /// The run [`create_pending_run`](crate::workflow::create_pending_run) made.
+    pub run_id: String,
+    /// The place and pool the queue gives it.
+    pub start: runkon_queue::RunStart,
+    /// The database the run lives in; `None` means the default one.
+    pub db_path: Option<std::path::PathBuf>,
+    /// Directory containing the conductor binary, injected into script step PATH.
+    pub conductor_bin_dir: Option<std::path::PathBuf>,
+}
+
 /// Owned inputs for [`resume_workflow_standalone`], avoiding lifetime issues
 /// when spawning background threads.
 pub struct WorkflowResumeStandalone {
@@ -583,6 +596,7 @@ mod tests {
     fn old_shape(kind: &str, approvals_needed: Option<u32>) -> Value {
         let waiting_on = WaitingOn::for_gate(GateWait {
             run_id: "run-1".into(),
+            step_id: None,
             gate_name: "review".into(),
             kind: GateKind::parse(kind),
             prompt: Some("ok?".into()),

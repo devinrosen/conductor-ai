@@ -415,6 +415,7 @@ pub(super) fn gate_wait(
 ) -> crate::workflow::WaitingOn {
     crate::workflow::WaitingOn::for_gate(crate::workflow::GateWait {
         run_id: run_id.to_string(),
+        step_id: None,
         gate_name: gate_name.to_string(),
         kind,
         prompt: prompt.map(String::from),

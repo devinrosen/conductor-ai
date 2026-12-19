@@ -449,11 +449,7 @@ fn release_one(
                 return Ok(false);
             }
             if let Err(e) = host.sync_worktree_base(conn, config, item, &worktree) {
-                return repark(format!(
-                    "couldn't merge {} into its worktree after {target_label} merged: {e}; \
-                     resolve it in the worktree and retry",
-                    item.base_branch
-                ));
+                return repark(base_not_merged(&item.base_branch, &target_label, &e));
             }
         }
     }
@@ -470,6 +466,15 @@ fn release_one(
         params.push((":step", &item.resume_from_step));
     }
     Ok(conn.execute(&sql, params.as_slice())? > 0)
+}
+
+/// The reason an item parks with when the base can't be merged into its worktree, after the item
+/// it waited for merged.
+pub(super) fn base_not_merged(base: &str, target_label: &str, e: &ConductorError) -> String {
+    format!(
+        "couldn't merge {base} into its worktree after {target_label} merged: {e}; resolve it in \
+         the worktree and retry"
+    )
 }
 
 /// The run a park in `lane` belongs to: the merge run for the merge lane, else the workflow run.
@@ -507,6 +512,18 @@ fn park_waiter(
     )
 }
 
+/// The reason a failed item is announced with once its being-fixed `mark` ran out.
+pub(super) fn mark_ran_out(mark: &BeingFixed, reason: Option<&str>, now: DateTime<Utc>) -> String {
+    let hours = parse_time(&mark.since)
+        .map(|since| ((now - since).num_minutes() + 30) / 60)
+        .unwrap_or(0);
+    format!(
+        "marked as being fixed (\"{}\") {hours}h ago, and the mark ran out: {}",
+        mark.note,
+        reason.unwrap_or("no reason given")
+    )
+}
+
 /// End every being-fixed mark whose time ran out at the host's `now`, and announce each of
 /// those items again (`queue.item_parked`): it is failed and needs a person. The clear is
 /// guarded on the mark's time, so of two runners one announces it.
@@ -540,14 +557,7 @@ pub(super) fn expire_fixing_marks(
         if !matches!(item.state, QueueState::Parked | QueueState::Failed) {
             continue;
         }
-        let hours = parse_time(&mark.since)
-            .map(|since| ((now - since).num_minutes() + 30) / 60)
-            .unwrap_or(0);
-        let reason = format!(
-            "marked as being fixed (\"{}\") {hours}h ago, and the mark ran out: {}",
-            mark.note,
-            item.parked_reason.as_deref().unwrap_or("no reason given")
-        );
+        let reason = mark_ran_out(&mark, item.parked_reason.as_deref(), now);
         let item = get_item(conn, &item.id)?;
         let dependents = unparked_labels(conn, &item)?;
         let run_id = run_id_in_lane(&item, item.parked_from.unwrap_or(ParkedFrom::Run));

@@ -445,7 +445,7 @@ fn judge_one(
 }
 
 /// The reason a held item parks with when its hold ended for `cause`.
-fn end_reason(target_label: &str, label: &str, cause: &EndCause) -> String {
+pub(super) fn end_reason(target_label: &str, label: &str, cause: &EndCause) -> String {
     let waited = format!("{target_label}, which its merge waited on,");
     match cause {
         EndCause::Left => format!(

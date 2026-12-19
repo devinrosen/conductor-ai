@@ -51,6 +51,8 @@ flowchart TD
         QIP["queue.item_parked"]
         QE["queue.empty"]
         QNR["queue.items_not_ready"]
+        QP["pool.granted / pool.waiting"]
+        QR["run.suspended / run.resumed"]
     end
 ```
 
@@ -239,7 +241,7 @@ The `on` field accepts a comma-separated list of patterns. Each sub-pattern may 
 
 | Pattern | Matches |
 |---|---|
-| `*` | All events |
+| `*` | All events, except `pool.*` and `run.*`, which a hook must name |
 | `workflow_run.*` | Any `workflow_run.` event |
 | `agent_run.*` | Any `agent_run.` event |
 | `gate.*` | Any `gate.` event |
@@ -586,6 +588,59 @@ The milestone queue checked its new tickets, and some aren't ready: each is held
 | `RUNKON_NOTIFY_FIELD_TICKET_URLS` | yes | Space-separated URLs of the held tickets, in the order of `tickets` |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `pool.granted`
+
+A queue item or a waiting run got its place in a pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug of the queue item; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_TICKET` | yes | The queue item's ticket number; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_POOL` | yes | The pool, such as `agent` or `merge:<repo>/<base>` |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The run that takes the place; empty for a queue item that starts a phase |
+| `RUNKON_NOTIFY_FIELD_STEP` | yes | The run's step that needs the place; empty with `run_id` |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `pool.waiting`
+
+A queue item or a run joined the line for a full pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug of the queue item; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_TICKET` | yes | The queue item's ticket number; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_POOL` | yes | The pool, such as `agent` or `merge:<repo>/<base>` |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The run that takes the place; empty for a queue item that starts a phase |
+| `RUNKON_NOTIFY_FIELD_STEP` | yes | The run's step that needs the place; empty with `run_id` |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `run.suspended`
+
+A run stopped its engine to wait for a place in a pool; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug of the queue item; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_TICKET` | yes | The queue item's ticket number; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_POOL` | yes | The pool the run waits for a place in |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow run ID |
+| `RUNKON_NOTIFY_FIELD_STEP` | yes | The step that needs the place |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
+#### `run.resumed`
+
+The queue resumed a run; nothing fires it until the queue runs on runkon-queue (#4021). (not sent to a hook with `on = "*"`)
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug of the queue item; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_TICKET` | yes | The queue item's ticket number; empty when the run isn't one's |
+| `RUNKON_NOTIFY_FIELD_POOL` | yes | The pool that gave the run a place; empty for another reason |
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow run ID |
+| `RUNKON_NOTIFY_FIELD_STEP` | yes | The step a retry resumes it from; empty when none was named |
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | `granted` (it got its place), `died` (its engine had died) or `retried` (a person retried it) |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 <!-- END GENERATED: notify-events -->
 
 ### Queue events
@@ -595,6 +650,8 @@ The milestone queue checked its new tickets, and some aren't ready: each is held
 `queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, closed as already fixed, failed, waiting or cancelled). The body counts the failed items, the sign-offs, the already-fixed items to confirm and the items waiting on another apart; `parked` and `parked_tickets` hold them together, and `closed` counts the items closed as already fixed. A runner started on an idle queue says nothing. An item marked as being fixed counts as left to run, so the event waits until its mark ends. Each parked item is sorted by its person request: a failure, a sign-off or an already-fixed item; a failure being fixed or a dependency park waits; a ticket held as not ready is in none of the lists. See [queue.md](queue.md).
 
 `queue.items_not_ready` fires from the queue runner once it has checked every new ticket and some are held as not ready (#3872). One event lists all the held tickets: the body gives each one's first question, `tickets` and `ticket_urls` list them. Held tickets get no `queue.item_parked` of their own. It is deduped on the held items and the version of each ticket that was checked, so a restart says nothing new, and a ticket that changed and is held again is announced again. See [Checking tickets before they start](queue.md#checking-tickets-before-they-start).
+
+`pool.granted`, `pool.waiting`, `run.suspended` and `run.resumed` are runkon-queue's events about places in the queue's pools (#4020). Nothing fires them yet: the live queue doesn't run on runkon-queue until #4021. They are frequent and need no action, so only a hook that names one, or its prefix (`pool.*`, `run.*`), gets them; `on = "*"` doesn't. They aren't deduped.
 
 ### Worktree events
 

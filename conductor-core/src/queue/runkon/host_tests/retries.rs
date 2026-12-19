@@ -1,0 +1,571 @@
+//! Retries, the items behind a parked one, `retry --after`, being-fixed marks and tickets found
+//! already fixed.
+
+use super::*;
+use crate::queue::{AlreadyFixed, IssueCloser};
+
+const FIXED_BY: &str = "d0e341df (#3624)";
+const EVIDENCE: &str = "https://github.com/test/repo/issues/1#issuecomment-9";
+
+/// alpha#1 failed at `verify`, with alpha#2 and beta#1 behind it.
+fn parked_chain() -> Fixture {
+    let f = Fixture::new(2);
+    f.add_beta();
+    f.block("alpha#1", "alpha#2");
+    f.block("alpha#2", "beta#1");
+    f.settle();
+    f.run_fails(1, "checks failed");
+    assert_eq!(f.state(2), QueueState::Parked);
+    f
+}
+
+#[test]
+fn a_resume_from_a_step_keeps_the_run_and_the_dependents_follow_the_merge() {
+    let f = parked_chain();
+    let run = f.run_of(1);
+    f.retry(1, f.resume_from(1, "verify"));
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Ready);
+    assert_eq!(one.resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(one.parked_reason, None);
+
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run.clone(), Some("verify".into()))]);
+    assert_eq!(f.runs(), 1, "no new run");
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.run_of(1), run);
+    assert_ne!(f.state(2), QueueState::Parked);
+    assert_ne!(f.item_of("beta#1").state, QueueState::Parked);
+
+    f.to_merging(1);
+    f.finish_merge(1);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_ne!(f.item_of("beta#1").state, QueueState::Running);
+    assert_eq!(f.notices(PARKED), 1);
+}
+
+/// runkon doesn't read a resumed run's end for two minutes, as the row still shows the old one.
+#[test]
+fn a_resume_that_fails_again_parks_the_item_again() {
+    let f = parked_chain();
+    let run = f.run_of(1);
+    f.retry(1, f.resume_from(1, "verify"));
+    f.settle();
+    f.wait(130);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', ended_at = ?2 WHERE id = ?1",
+            [&run, &(Utc::now() + Duration::seconds(5)).to_rfc3339()],
+        )
+        .unwrap();
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.state(2), QueueState::Parked);
+    assert_eq!(f.park_notices(1), 2, "each park is announced");
+}
+
+#[test]
+fn a_resume_of_a_run_that_is_gone_parks_the_item() {
+    let f = parked_chain();
+    let run = f.run_of(1);
+    f.retry(1, f.resume_from(1, "verify"));
+    f.delete_run(&run);
+    f.settle();
+    let reason = f.reason(1);
+    assert!(reason.contains("no longer exists"), "{reason}");
+    assert!(f.fake().resumes.is_empty());
+}
+
+#[test]
+fn a_resume_is_held_by_usage_and_keeps_its_retry() {
+    let f = parked_chain();
+    f.retry(1, f.resume_from(1, "verify"));
+    let reset = f.now.get() + Duration::seconds(600);
+    f.fake().refuse.insert(RESUME.into(), Some(reset));
+    f.settle();
+    assert!(f.fake().resumes.is_empty());
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Ready);
+    assert_eq!(one.resume_from_step.as_deref(), Some("verify"));
+
+    f.fake().refuse.clear();
+    f.advance(601);
+    f.settle();
+    assert_eq!(f.fake().resumes.len(), 1);
+}
+
+#[test]
+fn a_resume_waits_for_the_merge_into_its_base() {
+    let f = Fixture::with_slots(2, 2);
+    f.settle();
+    let run = f.run_of(2);
+    f.run_fails(2, "checks failed");
+    f.to_merging(1);
+    f.retry(2, f.resume_from(2, "verify"));
+    f.settle();
+    assert!(f.fake().resumes.is_empty());
+    assert_eq!(f.state(2), QueueState::Ready);
+
+    f.finish_merge(1);
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+}
+
+#[test]
+fn starting_over_makes_a_new_run() {
+    let f = parked_chain();
+    let old = f.run_of(1);
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_ne!(f.run_of(1), old);
+    assert_eq!(f.runs(), 2);
+    assert!(f.fake().resumes.is_empty());
+}
+
+#[test]
+fn a_retry_of_a_merge_park_runs_only_the_merge_again() {
+    let f = Fixture::new(1);
+    let old = f.to_merging(1);
+    f.fail_step(&old, "check-pr-ready", "verify-and-merge: CI failed", 0);
+    f.settle();
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_ne!(f.merge_run_of(1), old);
+    assert_eq!(f.runs(), 1);
+}
+
+#[test]
+fn dependents_are_released_when_the_root_leaves_or_is_approved() {
+    let f = parked_chain();
+    f.remove(1);
+    f.settle();
+    for label in ["alpha#2", "beta#1"] {
+        let item = f.item_of(label);
+        assert_ne!(item.state, QueueState::Parked, "{label}");
+        assert_eq!(item.parked_on, None, "{label}");
+    }
+
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    let merge = f.to_merging(1);
+    f.stop_run(
+        &merge,
+        "check-pr-ready",
+        "not merged: review pipeline changed; a person must approve the PR on GitHub",
+    );
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Parked);
+    f.approve(1);
+    f.settle();
+    assert_ne!(f.state(2), QueueState::Parked);
+}
+
+#[test]
+fn a_dependent_of_two_parked_roots_waits_on_the_other_when_one_is_retried() {
+    let f = Fixture::with_slots(2, 3);
+    f.block("alpha#1", "alpha#3");
+    f.block("alpha#2", "alpha#3");
+    f.settle();
+    f.run_fails(1, "boom");
+    f.run_fails(2, "boom");
+    assert_eq!(f.state(3), QueueState::Parked);
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    let three = f.item(3);
+    assert_eq!(three.state, QueueState::Parked);
+    assert_eq!(three.parked_on, Some(f.item(2).id));
+    assert_eq!(three.parked_reason.as_deref(), Some("waiting on alpha#2"));
+}
+
+#[test]
+fn the_empty_notice_fires_once_each_time_the_queue_runs_out() {
+    let mut f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.to_merging(1);
+    f.finish_merge(1);
+    assert_eq!(f.notices(EMPTY), 0, "alpha#2 still runs");
+    f.run_fails(2, "boom");
+    assert_eq!(f.notices(EMPTY), 1);
+    f.settle();
+    assert_eq!(f.notices(EMPTY), 1);
+
+    // A runner started on an idle queue says nothing.
+    f.restart();
+    f.settle();
+    assert_eq!(f.notices(EMPTY), 1);
+
+    f.retry(2, RetryOption::RunPhaseAgain);
+    f.settle();
+    f.run_fails(2, "boom again");
+    assert_eq!(f.notices(EMPTY), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// `retry --after` and being-fixed marks (#3877)
+// ---------------------------------------------------------------------------------------
+
+/// alpha#1 failed at `verify` and alpha#2 runs.
+fn first_run_failed() -> Fixture {
+    let f = Fixture::new(2);
+    f.settle();
+    f.run_fails(1, "boom");
+    assert_eq!(f.state(2), QueueState::Running);
+    f
+}
+
+#[test]
+fn a_retry_after_another_item_starts_over_on_the_new_base() {
+    let f = first_run_failed();
+    f.retry_after(1, RetryOption::RunPhaseAgain, 2);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.after.unwrap().item_id, f.item(2).id);
+    f.to_merging(2);
+    assert_eq!(f.state(1), QueueState::Pending);
+    assert_eq!(f.runs(), 2);
+    assert!(f.fake().base_merges.is_empty());
+
+    f.finish_merge(2);
+    let one = f.item(1);
+    assert_eq!(f.fake().base_merges, std::slice::from_ref(&one.id));
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.after, None);
+    assert_eq!(f.runs(), 3);
+}
+
+#[test]
+fn a_retry_after_another_item_resumes_the_run_with_a_step() {
+    let f = first_run_failed();
+    let run = f.run_of(1);
+    f.retry_after(1, f.resume_from(1, "verify"), 2);
+    assert_eq!(f.item(1).resume_from_step.as_deref(), Some("verify"));
+    f.to_merging(2);
+    f.finish_merge(2);
+    assert_eq!(f.fake().base_merges, [f.item(1).id]);
+    assert_eq!(f.fake().resumes, [(run, Some("verify".into()))]);
+    assert_eq!(f.runs(), 2);
+}
+
+#[test]
+fn a_merge_retried_after_another_item_merges_after_it_without_a_base_merge() {
+    let f = Fixture::new(2);
+    let merge = f.to_merging(1);
+    f.fail_step(&merge, "check-pr-ready", "verify-and-merge: CI failed", 0);
+    f.settle();
+    f.retry_after(1, RetryOption::RunPhaseAgain, 2);
+    f.to_merging(2);
+    assert_eq!(f.state(1), QueueState::Pending);
+    assert_eq!(f.merges().len(), 2);
+
+    f.finish_merge(2);
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.merges()[2], f.item(1).id);
+    // verify-and-merge brings the new base in itself.
+    assert!(f.fake().base_merges.is_empty());
+}
+
+#[test]
+fn a_base_that_does_not_merge_into_the_worktree_fails_the_retry() {
+    let f = first_run_failed();
+    f.retry_after(1, RetryOption::RunPhaseAgain, 2);
+    f.fake().base_merge_fails = Some("merging origin/main conflicts in a.rs".into());
+    f.to_merging(2);
+    f.finish_merge(2);
+    let reason = f.reason(1);
+    assert!(
+        reason.starts_with("couldn't merge main into its worktree after alpha#2 merged: ")
+            && reason.contains("a.rs"),
+        "{reason}"
+    );
+    assert_eq!(f.runs(), 2);
+}
+
+/// Not as the live queue says it, which names the other item and why it failed: "alpha#2, which
+/// it waited on, failed: failed at verify: tests failed".
+///
+/// runkon ends the wait itself, and its `ParkReason::AfterEnded` holds the other item's id and
+/// only the kind of its end. To say why, runkon needs the other item's park reason in
+/// `AfterEnded` (or a question to the host about the text).
+#[test]
+fn gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why() {
+    type End = fn(&Fixture);
+    let cases: [(End, &str); 3] = [
+        (
+            |f| f.run_fails(2, "tests failed"),
+            "the item it waited for failed",
+        ),
+        (
+            |f| {
+                let merge = f.to_merging(2);
+                let text = "not merged: review pipeline changed; a person must approve the PR";
+                f.stop_run(&merge, "check-pr-ready", text);
+            },
+            "the item it waited for needs a person",
+        ),
+        (|f| f.remove(2), "the item it waited for left the queue"),
+    ];
+    for (end, want) in cases {
+        let f = first_run_failed();
+        f.retry_after(1, RetryOption::RunPhaseAgain, 2);
+        end(&f);
+        f.settle();
+        assert_eq!(f.reason(1), want);
+        let one = f.item(1);
+        assert_eq!(one.parked_from, Some(ParkedFrom::Run));
+        assert_eq!(one.after, None);
+        assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+        assert_eq!(f.park_notices(1), 2, "announced again: {want}");
+    }
+}
+
+#[test]
+fn an_item_being_fixed_holds_its_dependents_until_its_retry() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.fail_unstarted(1);
+    let told = f.notices(PARKED);
+    f.mark_fixing(1, "fixing the test on the PR");
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::BeingFixed));
+    assert_eq!(one.being_fixed.unwrap().note, "fixing the test on the PR");
+    assert_eq!(
+        f.item(2).parked_reason.as_deref(),
+        Some("waiting on alpha#1")
+    );
+    assert_eq!(f.runs(), 0);
+    assert_eq!(f.notices(PARKED), told);
+
+    f.retry(1, RetryOption::StartOver);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.being_fixed, None);
+}
+
+#[test]
+fn a_being_fixed_mark_that_runs_out_is_announced_once() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.run_fails(1, "boom");
+    assert_eq!((f.notices(PARKED), f.notices(EMPTY)), (1, 1));
+    f.mark_fixing(1, "fixing it");
+    f.settle();
+    assert_eq!(f.notices(PARKED), 1);
+
+    f.advance(4 * 3600 + 60);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.being_fixed, None);
+    assert!(one.parked_reason.unwrap().contains("boom"));
+    // The queue was busy while the fix was under way, and is empty again now.
+    assert_eq!((f.notices(PARKED), f.notices(EMPTY)), (2, 2));
+    f.settle();
+    assert_eq!(f.notices(PARKED), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Tickets a run found already fixed (#3891)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// End item `n`'s run as one whose plan found the ticket already fixed, with the step that
+    /// reports it when `report`. Returns the run.
+    pub(super) fn finish_already_fixed(&self, n: usize, report: bool) -> String {
+        let run = self.run_of(n);
+        let step = |name: &str, role: &str, position: i64, output: serde_json::Value| {
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, \
+                     status, position, started_at, iteration, markers_out, structured_output) \
+                     VALUES (?1, ?2, ?3, ?4, 'completed', ?5, '2026-01-01T00:00:00Z', 0, \
+                     '[\"already_fixed\"]', ?6)",
+                    rusqlite::params![
+                        format!("{run}-{name}"),
+                        run,
+                        name,
+                        role,
+                        position,
+                        output.to_string()
+                    ],
+                )
+                .unwrap();
+        };
+        let plan = serde_json::json!({
+            "tasks": [],
+            "summary": "Already fixed",
+            "already_fixed": "- Item one: `src/a.rs:12` does it",
+            "fixed_by": FIXED_BY,
+        });
+        step("plan", "actor", 0, plan);
+        if report {
+            let report = serde_json::json!({
+                "markers": ["already_fixed"],
+                "context": "No change needed",
+                "comment_url": EVIDENCE,
+            });
+            step("report-already-fixed", "script", 1, report);
+        }
+        self.set_run_status(&run, "completed");
+        run
+    }
+}
+
+/// alpha#1's run found it already fixed, with alpha#2 waiting on it. Also the run.
+fn already_fixed_with_a_dependent() -> (Fixture, String) {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.settle();
+    let run = f.finish_already_fixed(1, true);
+    f.settle();
+    (f, run)
+}
+
+#[test]
+fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm() {
+    let (f, run) = already_fixed_with_a_dependent();
+    let one = f.item(1);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(park_kind(&one), Some(ParkKind::AlreadyFixed));
+    assert_eq!(
+        f.reason(1),
+        format!(
+            "already fixed on main by {FIXED_BY}: confirm and close the issue \
+             (evidence: {EVIDENCE})"
+        )
+    );
+    assert_eq!(
+        one.already_fixed,
+        Some(AlreadyFixed {
+            run_id: run,
+            base: "main".into(),
+            fixed_by: Some(FIXED_BY.into()),
+            comment_url: Some(EVIDENCE.into()),
+        })
+    );
+    assert!(f.merges().is_empty());
+    assert_eq!(f.park_notices(1), 1);
+    assert_eq!(f.item(2).parked_on, Some(one.id));
+
+    // Without its report step, the evidence is named by the run.
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.finish_already_fixed(1, false);
+    f.settle();
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::AlreadyFixed));
+    let reason = f.reason(1);
+    assert!(
+        reason.ends_with(&format!("(evidence: run {run})")),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_already_fixed_plan_followed_by_a_later_step_parks_as_failed() {
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.finish_already_fixed(1, false);
+    f.conn
+        .execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+             position, started_at, iteration) \
+             VALUES (?1, ?2, 'implement', 'actor', 'completed', 1, '2026-01-01T00:00:00Z', 0)",
+            [&format!("{run}-implement"), &run],
+        )
+        .unwrap();
+    f.review(&run, false);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+    assert_eq!(one.already_fixed, None);
+}
+
+/// Counts the issues it closes, or fails.
+struct FakeCloser {
+    fails: bool,
+    closed: RefCell<Vec<(String, String)>>,
+}
+
+impl FakeCloser {
+    fn new(fails: bool) -> Self {
+        Self {
+            fails,
+            closed: RefCell::default(),
+        }
+    }
+}
+
+impl IssueCloser for FakeCloser {
+    fn close_issue(&self, _: &str, issue: &str, comment: &str) -> Result<()> {
+        if self.fails {
+            return Err(ConductorError::TicketSync("HTTP 403".into()));
+        }
+        self.closed
+            .borrow_mut()
+            .push((issue.into(), comment.into()));
+        Ok(())
+    }
+}
+
+#[test]
+fn closing_as_fixed_closes_the_issue_and_its_dependent_starts() {
+    let (f, _) = already_fixed_with_a_dependent();
+    let closer = FakeCloser::new(false);
+    assert!(f.host.close_as_fixed(&f.id(1), &closer).unwrap());
+    {
+        let closed = closer.closed.borrow();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].0, "1");
+        assert!(closed[0].1.contains(EVIDENCE), "{}", closed[0].1);
+    }
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Closed);
+    assert_eq!(one.parked_reason, None);
+    assert!(one.already_fixed.is_some(), "why it was closed stays");
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Running);
+}
+
+#[test]
+fn closing_as_fixed_leaves_another_trackers_ticket_to_a_person() {
+    let (f, _) = already_fixed_with_a_dependent();
+    f.conn
+        .execute(
+            "UPDATE tickets SET source_type = 'jira' WHERE id = ?1",
+            [f.item(1).ticket_id],
+        )
+        .unwrap();
+    let closer = FakeCloser::new(true);
+    assert!(!f.host.close_as_fixed(&f.id(1), &closer).unwrap());
+    assert_eq!(f.state(1), QueueState::Closed);
+}
+
+#[test]
+fn closing_as_fixed_changes_nothing_when_it_fails_or_is_refused() {
+    let (f, _) = already_fixed_with_a_dependent();
+    let before = (f.raw(1), f.raw(2));
+    let error = f
+        .host
+        .close_as_fixed(&f.id(1), &FakeCloser::new(true))
+        .unwrap_err();
+    assert!(error.to_string().contains("HTTP 403"), "{error}");
+    assert_eq!((f.raw(1), f.raw(2)), before);
+
+    let f = parked_chain();
+    let closer = FakeCloser::new(false);
+    f.host.close_as_fixed(&f.id(1), &closer).unwrap_err();
+    assert!(closer.closed.borrow().is_empty());
+    assert_eq!(f.state(1), QueueState::Parked);
+}
+
+#[test]
+fn starting_an_already_fixed_item_over_clears_its_marker() {
+    let (f, _) = already_fixed_with_a_dependent();
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.already_fixed, None);
+}

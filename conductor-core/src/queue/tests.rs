@@ -1,5 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use serde_json::json;
@@ -1409,10 +1411,10 @@ fn a_full_merged_listing_with_a_match_is_found() {
 
 #[test]
 fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
-    let calls = std::rc::Rc::new(Cell::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let lookup = GhMergeLookup::with_fetch(Box::new(move |_, _, _| {
-        seen.set(seen.get() + 1);
+        seen.fetch_add(1, Ordering::SeqCst);
         Err(ConductorError::TicketSync("gh auth expired".into()))
     }));
     for ticket in ["1", "2", "3"] {
@@ -1421,9 +1423,9 @@ fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
             .unwrap_err();
         assert!(err.to_string().contains("gh auth expired"), "{err}");
     }
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(lookup.merged_pr_into(&gh_repo(), "1", "release/1").is_err());
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 fn branch_prs() -> Vec<serde_json::Value> {
@@ -1477,19 +1479,19 @@ fn merged_pr_of_without_a_pr_or_branch_does_not_fetch() {
 
 #[test]
 fn forget_makes_the_next_lookup_fetch_again() {
-    let calls = std::rc::Rc::new(Cell::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let lookup = GhMergeLookup::with_fetch(Box::new(move |_, _, _| {
-        seen.set(seen.get() + 1);
+        seen.fetch_add(1, Ordering::SeqCst);
         Ok(branch_prs())
     }));
     let repo = gh_repo();
     lookup.merged_pr_of(&repo, Some(41), None, "main").unwrap();
     lookup.merged_pr_into(&repo, "7", "main").unwrap();
-    assert_eq!(calls.get(), 1, "one listing answers both");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one listing answers both");
     lookup.forget();
     lookup.merged_pr_of(&repo, Some(41), None, "main").unwrap();
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]

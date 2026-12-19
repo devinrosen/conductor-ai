@@ -26,6 +26,10 @@ pub const WORKTREE_REMOVED: &str = "worktree.removed";
 pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
 pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
+pub const POOL_GRANTED: &str = "pool.granted";
+pub const POOL_WAITING: &str = "pool.waiting";
+pub const RUN_SUSPENDED: &str = "run.suspended";
+pub const RUN_RESUMED: &str = "run.resumed";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +399,52 @@ const QUEUE_ITEMS_NOT_READY_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const POOL_REPO_SLUG: EventField = f(
+    "repo_slug",
+    "Repository slug of the queue item; empty when the run isn't one's",
+);
+const POOL_TICKET: EventField = f(
+    "ticket",
+    "The queue item's ticket number; empty when the run isn't one's",
+);
+
+const POOL_FIELDS: &[EventField] = &[
+    POOL_REPO_SLUG,
+    POOL_TICKET,
+    f("pool", "The pool, such as `agent` or `merge:<repo>/<base>`"),
+    f(
+        "run_id",
+        "The run that takes the place; empty for a queue item that starts a phase",
+    ),
+    f(
+        "step",
+        "The run's step that needs the place; empty with `run_id`",
+    ),
+    TIMESTAMP,
+];
+
+const RUN_SUSPENDED_FIELDS: &[EventField] = &[
+    POOL_REPO_SLUG,
+    POOL_TICKET,
+    f("pool", "The pool the run waits for a place in"),
+    RUN_ID_WORKFLOW,
+    f("step", "The step that needs the place"),
+    TIMESTAMP,
+];
+
+const RUN_RESUMED_FIELDS: &[EventField] = &[
+    POOL_REPO_SLUG,
+    POOL_TICKET,
+    f("pool", "The pool that gave the run a place; empty for another reason"),
+    RUN_ID_WORKFLOW,
+    f("step", "The step a retry resumes it from; empty when none was named"),
+    f(
+        "reason",
+        "`granted` (it got its place), `died` (its engine had died) or `retried` (a person retried it)",
+    ),
+    TIMESTAMP,
+];
+
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,
     f("worktree_slug", "Worktree slug"),
@@ -528,6 +578,30 @@ pub const EVENTS: &[EventSpec] = &[
         is_workflow: false,
         fields: QUEUE_ITEMS_NOT_READY_FIELDS,
     },
+    EventSpec {
+        name: POOL_GRANTED,
+        description: "A queue item or a waiting run got its place in a pool; nothing fires it until the queue runs on runkon-queue (#4021)",
+        is_workflow: false,
+        fields: POOL_FIELDS,
+    },
+    EventSpec {
+        name: POOL_WAITING,
+        description: "A queue item or a run joined the line for a full pool; nothing fires it until the queue runs on runkon-queue (#4021)",
+        is_workflow: false,
+        fields: POOL_FIELDS,
+    },
+    EventSpec {
+        name: RUN_SUSPENDED,
+        description: "A run stopped its engine to wait for a place in a pool; nothing fires it until the queue runs on runkon-queue (#4021)",
+        is_workflow: false,
+        fields: RUN_SUSPENDED_FIELDS,
+    },
+    EventSpec {
+        name: RUN_RESUMED,
+        description: "The queue resumed a run; nothing fires it until the queue runs on runkon-queue (#4021)",
+        is_workflow: false,
+        fields: RUN_RESUMED_FIELDS,
+    },
 ];
 
 /// Look up an event by exact name.
@@ -560,6 +634,26 @@ pub fn on_matches_kind(on: &str, kind: &str) -> bool {
         .any(|arm| arm_matches(arm, kind))
 }
 
+/// Whether events named `kind` go only to hooks that ask for them by name or prefix. They are
+/// frequent and need no action, so a hook with `on = "*"` doesn't get them.
+pub fn is_opt_in(kind: &str) -> bool {
+    matches!(
+        kind,
+        POOL_GRANTED | POOL_WAITING | RUN_SUSPENDED | RUN_RESUMED
+    )
+}
+
+/// Whether a hook with the `on` pattern gets events named `kind`, as far as [`is_opt_in`] says:
+/// for such an event, an arm other than a bare `*` must match.
+pub fn opts_in(on: &str, kind: &str) -> bool {
+    !is_opt_in(kind)
+        || on
+            .split(',')
+            .map(str::trim)
+            .filter(|arm| arm.strip_suffix(":root").unwrap_or(arm) != "*")
+            .any(|arm| arm_matches(arm, kind))
+}
+
 /// The arms of a comma-separated `on` pattern that match no registered event.
 ///
 /// Uses the matcher dispatch uses, so `*`, `prefix.*`, exact names and a `:root` suffix
@@ -579,6 +673,9 @@ fn event_notes(e: &EventSpec) -> Vec<String> {
     }
     if let Some(setting) = e.threshold_setting() {
         notes.push(format!("needs `{setting}` on the hook"));
+    }
+    if is_opt_in(e.name) {
+        notes.push("not sent to a hook with `on = \"*\"`".to_string());
     }
     notes
 }
