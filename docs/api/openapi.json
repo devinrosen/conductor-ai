@@ -2241,7 +2241,7 @@
               },
               {
                 "$ref": "#/components/schemas/QueueStatusSlot",
-                "description": "The answered gate of a `gated` item whose run waits for a free slot."
+                "description": "The place in a pool that a `gated` item's run waits for: a free slot for its agent, or\none in a pool that the repo's `[resources]` name (#4094). Also set for a `merging` item\nwhose run waits for such a pool."
               }
             ]
           },
@@ -2330,23 +2330,42 @@
         "type": "object"
       },
       "QueueStatusSlot": {
-        "description": "An answered gate whose run waits for a free slot.",
+        "description": "A run that waits for a place in a pool.",
         "properties": {
           "answered_at": {
+            "description": "When that gate was answered, or when the wait began.",
+            "type": "string"
+          },
+          "answered_gate": {
+            "description": "The gate a person answered, when the run has done nothing since. `null` when the run\nwaits with no gate involved.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool": {
+            "description": "The pool: `agent` for a free `[queue] max_concurrent` slot, or the one that the repo's\n`[resources]` name for the step.",
             "type": "string"
           },
           "run_id": {
-            "description": "The run that owns the gate (a child's, maybe).",
+            "description": "The run that waits (a child's, maybe).",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step that waits for the place.",
             "type": "string"
           },
           "step_name": {
+            "description": "The gate in `answered_gate` when there is one, else the step in `step`.",
             "type": "string"
           }
         },
         "required": [
           "run_id",
           "step_name",
-          "answered_at"
+          "answered_at",
+          "pool",
+          "step"
         ],
         "type": "object"
       },
@@ -2506,15 +2525,31 @@
             "type": "object"
           },
           {
-            "description": "A runner slot frees up after a step.",
+            "description": "A place in a pool of the queue frees up: a slot for the run's next agent step, or a place\nin a pool that the repo's `[resources]` name for a script step (#4094).",
             "properties": {
               "after_step": {
+                "description": "The gate in `answered_gate` when there is one, else the step in `step`.",
                 "type": "string"
+              },
+              "answered_gate": {
+                "description": "The gate a person answered, when the run has done nothing since.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "kind": {
                 "enum": [
                   "slot"
                 ],
+                "type": "string"
+              },
+              "pool": {
+                "description": "The pool: `agent`, or the one `[resources]` names.",
+                "type": "string"
+              },
+              "step": {
+                "description": "The step that waits for the place.",
                 "type": "string"
               }
             },
@@ -3269,7 +3304,7 @@
                   },
                   {
                     "$ref": "#/components/schemas/Wait",
-                    "description": "The one answer to what the run waits on (#3929): `{\"person\": …}`, the same request as\n`person_request`, or `{\"resource\": …}`, something that frees up without a person:\n`slot` or `merge` while the queue holds a run whose gate was answered, `usage` for a run\nthat resumes after a usage limit. `null` when it waits on nothing. `blocked_on` and\n`usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still\nname the answered gate."
+                    "description": "The one answer to what the run waits on (#3929): `{\"person\": …}`, the same request as\n`person_request`, or `{\"resource\": …}`, something that frees up without a person:\n`slot` while a queue's run waits for a place in a pool (with the `pool` and the `step`),\n`merge` while it lets another merge go first, `usage` for a run\nthat resumes after a usage limit. `null` when it waits on nothing. `blocked_on` and\n`usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still\nname the answered gate."
                   }
                 ]
               },

@@ -511,6 +511,37 @@ reason = "QA merges this PR after TestFlight testing"
 - It needs conductor 0.33.1 or later: older binaries refuse a `pipeline.toml` with a `[queue]`
   table, so upgrade every installed binary before committing one. No base script reads it.
 
+## A pool for a script step: `[resources]`
+
+Some scripts can't run twice at once on a machine: tests that need the one simulator, for example. A
+repo gives such a step a pool, and the milestone queue's runs take turns in it (#4094):
+
+```toml
+# .conductor/pipeline.toml
+[resources]
+verify = "simulator"
+```
+
+- **Matching.** The key is a step name. Every `script` step with that name, in any workflow the repo
+  runs and in child workflows, takes a place in the pool. A `resource` written in a workflow file
+  wins. Only `script` steps count: a `call workflow verify` isn't one, but the `script verify` inside
+  that workflow is.
+- **The pool** is any name without whitespace, `*` or `{{…}}`. `check` and `merge` are the queue's own
+  and are refused. `agent` is allowed, for a script that must not run beside an agent. Its size is
+  `[queue.pools]` in the user's `~/.conductor/config.toml`, one place by default
+  ([docs/queue.md](../docs/queue.md#a-pool-for-a-repos-own-step)).
+- **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for `[models]`:
+  a PR that adds the table uses it in its own run. It is read when a run is created and stored in the
+  run's definition, so a resume of a run from before the change goes on without it.
+- **Checked by `conductor workflow validate`.** A name that an agent `call` has is an error, because
+  that step would take no agent slot. A name that no `script` step of the repo's workflows has is a
+  warning.
+- **Runs outside the queue take no place,** and neither does the `verify-acceptance` agent of a merge,
+  which runs suites itself. Keep a lock in the script for those.
+- A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
+- It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
+  table, so upgrade every installed binary before committing one. No base script reads it.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,

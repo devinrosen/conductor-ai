@@ -360,14 +360,20 @@
       "wait": {
         "resource": {
           "after_step": "human_review",
-          "kind": "slot"
+          "answered_gate": "human_review",
+          "kind": "slot",
+          "pool": "agent",
+          "step": "implement"
         }
       },
       "waiting_after": null,
       "waiting_for_merge": null,
       "waiting_for_slot": {
         "answered_at": "<time>",
+        "answered_gate": "human_review",
+        "pool": "agent",
         "run_id": "<run alpha#7>",
+        "step": "implement",
         "step_name": "human_review"
       },
       "waiting_gate": null,

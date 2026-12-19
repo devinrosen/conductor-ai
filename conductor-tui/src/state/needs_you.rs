@@ -203,6 +203,9 @@ mod tests {
         let waits = vec![
             ResourceWait::Slot {
                 after_step: "plan".into(),
+                pool: "agent".into(),
+                step: "implement".into(),
+                answered_gate: Some("plan".into()),
             },
             ResourceWait::Merge {
                 ticket: "r#1".into(),

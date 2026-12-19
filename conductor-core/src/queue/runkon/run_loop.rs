@@ -12,6 +12,7 @@ use super::host::ConductorQueueHost;
 use super::item::pool_specs;
 use super::launcher::QueueLauncher;
 use super::passes::QueueDriver;
+use super::pool_store::reset_unlisted_pools;
 use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
@@ -126,6 +127,7 @@ pub(super) fn start_driver(
     let queue = Arc::new(SqliteQueueStore::open(&path)?);
     let pools: Arc<dyn PoolStore> =
         Arc::new(SqlitePoolStore::open(&path, pool_specs(&config.queue))?);
+    reset_unlisted_pools(&path, pools.as_ref(), &config.queue)?;
     let runs = Arc::new(Mutex::new(db::open_database(&path)?));
     let host = Arc::new(ConductorQueueHost::new(
         path,

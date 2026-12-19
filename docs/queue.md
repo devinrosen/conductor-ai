@@ -41,11 +41,16 @@ already fixed is `closed`: finished, with no PR merged.
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_id`, `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is
   the run to answer, a child run's when the gate is in one, and `step_id` the gate an answer has
-  to name. For a `gated` item whose answered run waits
-  for a slot (see [Gates and slots](#gates-and-slots)), WAITS ON says
-  `answered at gate <step>; waiting for a free slot`, STATE shows `ready` (the gate needs no
-  person any more), and the JSON has a `waiting_for_slot` object (`run_id`, `step_name`,
-  `answered_at`; `null` otherwise). Its JSON `state` stays `gated`. For a `ready` item held by a merge into its
+  to name. For an item whose run waits for a place in a pool (see
+  [Gates and slots](#gates-and-slots)), WAITS ON names the pool and the step:
+  `waiting for a free slot (fix-verify)` for an agent step, `waiting for simulator (verify)` for a
+  script step with a pool of its own. When a person just answered a gate of the run, it says
+  `answered at gate <gate>; waiting for a free slot` (or `…; waiting for simulator (verify)`). The
+  JSON has a `waiting_for_slot` object (`null` otherwise): `run_id`, `pool` (`agent` for a free
+  slot), `step`, `answered_gate` (`null` when no gate is involved), `step_name` (the answered gate,
+  else the step) and `answered_at` (the time of that answer, else when the wait began). STATE shows
+  `ready` for a ticket run (no person is needed), whose JSON `state` stays `gated`; a merge stays
+  `merging`. For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise). A `merging` item whose gate was answered while another PR merges has the same
@@ -285,6 +290,9 @@ max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its
                      # its agent steps and while it waits at a human gate. 0 counts as 1
 poll_secs = 10       # seconds between polls
 
+[queue.pools]        # places in the pools that repos name for their own steps
+simulator = 1        # 0 counts as 1; a pool that isn't listed has one place
+
 [general]
 auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0: never
 
@@ -292,7 +300,12 @@ auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0
 queue_check = false  # don't check this repo's tickets before they start (default: checked)
 ```
 
-The runner reads the first three when it starts: stop it and start it again after a change.
+The runner reads `[queue]`, `[queue.pools]` and `auto_resume_limit` when it starts: stop it and start
+it again after a change. A pool taken out of `[queue.pools]` has one place again from then on.
+
+`[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
+`max_concurrent`, and `check` and `merge` always have one place. Such a name is an error in the
+config, so every `conductor` command reports it until it is fixed.
 
 ## How it is built
 
@@ -316,6 +329,9 @@ An item goes through up to three **phases**, each with a workflow run of its own
 | `check` (only an item that is checked) | `qualify-ticket-comment` | `check` | 1 |
 | `run` | the item's workflow, `ticket-to-pr` by default | `agent` | `[queue] max_concurrent` |
 | `merge` | `verify-and-merge` | `merge:<repo>/<base>`, one per repo and base branch | 1 |
+
+A script step that a repo gives a pool of its own ([below](#a-pool-for-a-repos-own-step)) also takes
+a place in that one; its size is `[queue.pools]`, one place by default.
 
 The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `merging` and so
 on) are conductor's reading of the phase. The code is in `conductor-core/src/queue/runkon/`:
@@ -413,7 +429,33 @@ agents at work.
 - **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
 
 `queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
-`gated`.
+`gated`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
+run's `wait`.
+
+### A pool for a repo's own step
+
+Some scripts can't share the machine: a repo's iOS tests need the one simulator, for example. Such a
+repo gives the step a pool (#4094) in its `.conductor/pipeline.toml`:
+
+```toml
+[resources]
+verify = "simulator"
+```
+
+Its queued runs then take turns at `verify`, as they do at agent steps: a run that finds the pool full
+is suspended, with no script started and no time limit running, and goes on in queue order. It holds
+no agent slot meanwhile, so a third run's agent can work. A run has one place at a time: it gives
+`simulator` back before it takes a slot for `fix-verify`, and waits for it again at the next
+`verify`. Repos that name the same pool share it.
+
+- **The size** is `[queue.pools]` in `~/.conductor/config.toml` ([Config](#config)). A pool without one
+  has one place.
+- **Which steps** can be named, and how it is checked:
+  [pipeline/README.md](../pipeline/README.md#a-pool-for-a-script-step-resources).
+- **A merge run takes these places too,** and keeps its place among the merges while it waits.
+- **A step in an `always` block** waits inside its run's process, because such a step can't suspend.
+- **The repo still needs a lock of its own** for what takes no place: runs started outside the queue,
+  and the suites that the `verify-acceptance` agent of a merge runs itself.
 
 ## After a restart
 

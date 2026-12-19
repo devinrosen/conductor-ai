@@ -23,6 +23,7 @@ pub mod launcher;
 pub mod mapping;
 mod notices;
 pub mod passes;
+pub(crate) mod pool_store;
 mod run_loop;
 #[cfg(test)]
 mod tests;

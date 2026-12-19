@@ -23,7 +23,26 @@ pub const MERGE_PHASE: &str = "merge";
 pub const CHECK_POOL: &str = "check";
 /// The pool of the ticket runs' agent steps. Its size is `[queue] max_concurrent`.
 pub const AGENT_POOL: &str = "agent";
-const MERGE_POOL: &str = "merge";
+/// The pools of the merges, one per repo and base branch ([`merge_pool`]).
+pub(crate) const MERGE_POOL: &str = "merge";
+
+/// Whether `pool` is one of the queue's own pools, which no setting but the queue's sizes.
+pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
+    matches!(pool.name(), AGENT_POOL | CHECK_POOL | MERGE_POOL)
+}
+
+/// Why a setting can't name a pool `name`, if it can't.
+pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("is empty")
+    } else if name.chars().any(char::is_whitespace) {
+        Some("has whitespace")
+    } else if name.contains('*') {
+        Some("has a `*`: name one pool, not a pattern")
+    } else {
+        None
+    }
+}
 
 /// The kinds of run the queue starts, one per phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,14 +277,28 @@ pub fn plan(check: Option<CheckState>) -> Vec<PhaseName> {
         .expect("the check phase exists and is optional")
 }
 
-/// The size of each pool: one check at a time, `max_concurrent` ticket runs, and one merge at a
-/// time per repo and base branch.
+/// The size of each pool: one check at a time, `max_concurrent` ticket runs, one merge at a
+/// time per repo and base branch, and what `[queue.pools]` says.
 pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
-    vec![
+    let mut specs = vec![
         PoolSpec::new(CHECK_POOL, 1),
         PoolSpec::new(AGENT_POOL, config.max_concurrent.max(1)),
         PoolSpec::new(PoolKey::scoped(MERGE_POOL, "*"), 1),
-    ]
+    ];
+    specs.extend(config.pools.keys().map(|name| {
+        let pool = PoolKey::new(name.as_str());
+        let size = pool_size(config, &pool);
+        PoolSpec::new(pool, size)
+    }));
+    specs
+}
+
+/// The size of a pool that isn't the queue's own: what `[queue.pools]` says, else one place.
+pub(crate) fn pool_size(config: &QueueConfig, pool: &PoolKey) -> u32 {
+    config
+        .pools
+        .get(pool.as_str())
+        .map_or(1, |size| (*size).max(1))
 }
 
 /// The pool of the merges into `base_branch` of the repo with slug `repo_slug`:

@@ -22,7 +22,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::after::waiting_after;
 use super::item_wait::item_waits;
 use super::person::{person_request, NeedsPerson};
-use super::pool_wait::{held_merge, merge_at_gate, slot_wait, WaitingForSlot};
+use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_status;
 use super::store::{Stores, TicketItems};
@@ -357,8 +357,9 @@ pub struct StatusEntry {
     /// was answered lets go first (#3855). Derived each time, never stored: the item's state
     /// stays `ready` or `merging`.
     pub waiting_for_merge: Option<WaitingForMerge>,
-    /// The answered gate of a `gated` item whose run waits for a free slot, if any (#3801).
-    /// Read from the run each time, never stored: the item's state stays `gated`.
+    /// The place that the run of a `gated` item waits for, if any (#3801), or the one that a
+    /// `merging` item's run waits for in another pool than that of the merges (#4094). Read from
+    /// the run each time, never stored: the item's state stays `gated` or `merging`.
     pub waiting_for_slot: Option<WaitingForSlot>,
     /// What a retry can do, for an item that failed (#3848). Worked out each time, never stored.
     pub retry: Option<RetryPlan>,
@@ -405,8 +406,8 @@ impl StatusEntry {
         })
     }
 
-    /// The state in the word people read (#3867): a `gated` item whose gate was answered and
-    /// whose run only waits for a free slot shows as `ready`; anything else as
+    /// The state in the word people read (#3867): a `gated` item whose run only waits for a
+    /// place in a pool shows as `ready`; anything else as
     /// [`QueueItem::shown_state`]. The stored and JSON state stay `gated`.
     pub fn shown_state(&self) -> &'static str {
         if self.item.state == QueueState::Gated
@@ -646,15 +647,11 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
     })
 }
 
-/// The answered gate of a `gated` item whose run waits for a free slot. A failed lookup is
-/// logged and gives `None`, like [`waiting_gate`].
+/// The place that the run of `item` waits for ([`item_slot_wait`]). A failed lookup is logged and
+/// gives `None`, like [`waiting_gate`].
 fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
-    if item.state != QueueState::Gated {
-        return None;
-    }
-    let run_id = item.workflow_run_id.as_deref()?;
-    slot_wait(conn, run_id).unwrap_or_else(|e| {
-        tracing::warn!(run_id, "slot wait lookup failed: {e}");
+    item_slot_wait(conn, item).unwrap_or_else(|e| {
+        tracing::warn!("slot wait lookup failed for {}: {e}", item.label());
         None
     })
 }

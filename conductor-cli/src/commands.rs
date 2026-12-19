@@ -558,7 +558,12 @@ pub enum AgentCommands {
 #[derive(Subcommand)]
 pub enum WorkflowCommands {
     /// List active workflow runs across all repos
-    Active,
+    Active {
+        /// Print JSON: the active `runs`, each with what it waits on in `wait`, and the runs in
+        /// `pending_usage_resumes`, which go on after a usage reset
+        #[arg(long)]
+        json: bool,
+    },
     /// List workflow run history for a repository
     Runs {
         /// Repository slug

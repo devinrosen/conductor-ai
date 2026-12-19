@@ -177,7 +177,7 @@ pub struct QueueWaitItem {
     pub waiting_after: Option<QueueStatusAfter>,
     /// The status of the item's own run, as `queue status` reports it (#3951).
     pub run_status: Option<WorkflowRunStatus>,
-    /// The answered gate of a `gated` item whose run waits for a free slot (#3801).
+    /// The place that the item's run waits for, as `queue status` reports it (#3801).
     pub waiting_for_slot: Option<WaitingForSlot>,
 }
 
