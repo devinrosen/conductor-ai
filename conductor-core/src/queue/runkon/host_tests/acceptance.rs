@@ -1268,7 +1268,10 @@ fn runs_take_turns_at_the_simulator_while_another_has_the_agent_place() {
     assert_eq!(holders(&simulator), [two.as_str()]);
     assert_eq!(holders(&agent), [three.as_str()]);
     let says = waits_for(&w, &first);
-    assert_eq!(says.as_deref(), Some("waiting for a free slot (fix-verify)"));
+    assert_eq!(
+        says.as_deref(),
+        Some("waiting for a free slot (fix-verify)")
+    );
 
     w.engines.leave(&three);
     w.settle();
@@ -1327,7 +1330,9 @@ fn a_merge_that_waits_for_the_simulator_says_so_and_keeps_its_place() {
     w.finish_run(&merges);
     w.settle();
     let merge = w.merge_run_of(&merges);
-    assert!(!w.engines.enter_pool(&merge, "merged-suites", Some(&simulator)));
+    assert!(!w
+        .engines
+        .enter_pool(&merge, "merged-suites", Some(&simulator)));
     w.settle();
 
     let entry = w.entry(&merges);

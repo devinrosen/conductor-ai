@@ -714,9 +714,8 @@ fn active_json(
         value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
         Ok(value)
     };
-    let list = |runs: &[ConductorWorkflowRun]| -> Result<Vec<_>> {
-        runs.iter().map(with_wait).collect()
-    };
+    let list =
+        |runs: &[ConductorWorkflowRun]| -> Result<Vec<_>> { runs.iter().map(with_wait).collect() };
     Ok(serde_json::json!({
         "runs": list(runs)?,
         "pending_usage_resumes": list(pending)?,

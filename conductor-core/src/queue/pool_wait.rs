@@ -367,7 +367,10 @@ mod tests {
         assert_eq!(wait.run_id, run);
         assert_eq!(wait.step_name, "the-gate");
         assert_eq!(wait.answered_at, "2026-12-16T11:00:00Z");
-        assert_eq!((wait.pool.as_str(), wait.step.as_str()), ("agent", "implement"));
+        assert_eq!(
+            (wait.pool.as_str(), wait.step.as_str()),
+            ("agent", "implement")
+        );
         assert_eq!(wait.answered_gate.as_deref(), Some("the-gate"));
         assert_eq!(
             wait.describe(),

@@ -22,7 +22,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::after::waiting_after;
 use super::item_wait::item_waits;
 use super::person::{person_request, NeedsPerson};
-use super::pool_wait::{held_merge, merge_at_gate, item_slot_wait, WaitingForSlot};
+use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_status;
 use super::store::{Stores, TicketItems};

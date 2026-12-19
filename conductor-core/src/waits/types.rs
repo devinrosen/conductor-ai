@@ -866,7 +866,10 @@ mod tests {
     #[test]
     fn a_slot_wait_names_its_pool_and_step_and_an_answered_gate() {
         for (wait, want) in [
-            (slot("agent", None), "Waiting for a free queue slot (verify)"),
+            (
+                slot("agent", None),
+                "Waiting for a free queue slot (verify)",
+            ),
             (
                 slot("agent", Some("review")),
                 "Waiting for a free queue slot (answered at review)",

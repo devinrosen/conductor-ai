@@ -1349,7 +1349,13 @@ mod tests {
     #[test]
     fn status_text_names_the_pool_and_step_a_run_waits_for() {
         for (state, shown, pool, step, want) in [
-            (QueueState::Gated, "ready", "simulator", "verify", "waiting for simulator (verify)"),
+            (
+                QueueState::Gated,
+                "ready",
+                "simulator",
+                "verify",
+                "waiting for simulator (verify)",
+            ),
             (
                 QueueState::Gated,
                 "ready",

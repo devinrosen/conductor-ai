@@ -1978,7 +1978,10 @@ mod tests {
         ] {
             let e = load_text(&format!("[queue.pools]\n{name} = 2\n")).unwrap_err();
             let e = e.to_string();
-            assert!(e.contains("[queue.pools]") && e.contains(says), "{name}: {e}");
+            assert!(
+                e.contains("[queue.pools]") && e.contains(says),
+                "{name}: {e}"
+            );
         }
     }
 

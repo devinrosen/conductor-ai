@@ -251,11 +251,7 @@ mod tests {
         write_fixture(repo.path(), PIN_FILE, "[resources]\nverify = \"board\"\n");
         let verify = |wt: &Path| step_resources(wt, repo.path()).unwrap()["verify"].clone();
         assert_eq!(verify(wt.path()), "board");
-        write_fixture(
-            wt.path(),
-            PIN_FILE,
-            "[resources]\nverify = \"simulator\"\n",
-        );
+        write_fixture(wt.path(), PIN_FILE, "[resources]\nverify = \"simulator\"\n");
         assert_eq!(verify(wt.path()), "simulator");
     }
 
@@ -265,7 +261,16 @@ mod tests {
         for ok in ["simulator", "agent", "ios:simulator"] {
             check("verify", ok).unwrap();
         }
-        for bad in ["", "a b", "sim*", "{{pool}}", "check", "merge", "merge:r/main", "agent:x"] {
+        for bad in [
+            "",
+            "a b",
+            "sim*",
+            "{{pool}}",
+            "check",
+            "merge",
+            "merge:r/main",
+            "agent:x",
+        ] {
             let e = check("verify", bad).unwrap_err();
             assert!(e.contains("[resources] verify"), "{bad}: {e}");
         }

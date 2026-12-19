@@ -295,7 +295,10 @@ pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
 
 /// The size of a pool that isn't the queue's own: what `[queue.pools]` says, else one place.
 pub(crate) fn pool_size(config: &QueueConfig, pool: &PoolKey) -> u32 {
-    config.pools.get(pool.as_str()).map_or(1, |size| (*size).max(1))
+    config
+        .pools
+        .get(pool.as_str())
+        .map_or(1, |size| (*size).max(1))
 }
 
 /// The pool of the merges into `base_branch` of the repo with slug `repo_slug`:
