@@ -158,35 +158,27 @@ impl From<runkon_runtimes::RuntimeError> for ConductorError {
     }
 }
 
-impl From<runkon_queue::QueueError> for ConductorError {
-    fn from(err: runkon_queue::QueueError) -> Self {
-        use runkon_queue::QueueError;
-        match &err {
-            QueueError::NewerSchema { .. } => Self::Schema(err.to_string()),
-            // Its message doesn't include the cause.
-            QueueError::Backend {
-                source: Some(source),
-                ..
-            } => Self::Workflow(format!("{err}: {source}")),
-            _ => Self::Workflow(err.to_string()),
+/// The conversion of a runkon store's error: a newer schema is a [`ConductorError::Schema`], as
+/// conductor's own is, and a backend failure keeps its cause, which its message leaves out.
+macro_rules! from_runkon_store_error {
+    ($krate:ident, $error:ident) => {
+        impl From<$krate::$error> for ConductorError {
+            fn from(err: $krate::$error) -> Self {
+                match &err {
+                    $krate::$error::NewerSchema { .. } => Self::Schema(err.to_string()),
+                    $krate::$error::Backend {
+                        source: Some(source),
+                        ..
+                    } => Self::Workflow(format!("{err}: {source}")),
+                    _ => Self::Workflow(err.to_string()),
+                }
+            }
         }
-    }
+    };
 }
 
-impl From<runkon_pool::PoolError> for ConductorError {
-    fn from(err: runkon_pool::PoolError) -> Self {
-        use runkon_pool::PoolError;
-        match &err {
-            PoolError::NewerSchema { .. } => Self::Schema(err.to_string()),
-            // Its message doesn't include the cause.
-            PoolError::Backend {
-                source: Some(source),
-                ..
-            } => Self::Workflow(format!("{err}: {source}")),
-            _ => Self::Workflow(err.to_string()),
-        }
-    }
-}
+from_runkon_store_error!(runkon_queue, QueueError);
+from_runkon_store_error!(runkon_pool, PoolError);
 
 impl ConductorError {
     /// Semantic exit code for this error.

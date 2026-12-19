@@ -153,12 +153,21 @@ pub(crate) fn read_schema_version(conn: &Connection) -> Result<i64> {
     .map_err(Into::into)
 }
 
+/// What to say when the schema `name` is at version `stored` and this binary knows only `known`.
+fn newer_schema_message(name: &str, stored: i64, known: i64) -> String {
+    format!(
+        "{name} schema version ({stored}) is newer than this binary supports ({known}). \
+         Please rebuild: `cargo build`"
+    )
+}
+
 /// Fail when the database schema is newer than this binary supports.
 pub(crate) fn check_not_newer(version: i64) -> Result<()> {
     if version > LATEST_SCHEMA_VERSION as i64 {
-        return Err(ConductorError::Schema(format!(
-            "Database schema version ({version}) is newer than this binary supports ({LATEST_SCHEMA_VERSION}). \
-             Please rebuild: `cargo build`"
+        return Err(ConductorError::Schema(newer_schema_message(
+            "Database",
+            version,
+            LATEST_SCHEMA_VERSION as i64,
         )));
     }
     Ok(())
@@ -191,9 +200,10 @@ fn newer_runkon_schema(conn: &Connection) -> Result<Option<String>> {
                 r.get(0)
             })?;
         if let Some(stored) = stored.filter(|v| *v > known) {
-            return Ok(Some(format!(
-                "Database {name} schema version ({stored}) is newer than this binary supports \
-                 ({known}). Please rebuild: `cargo build`"
+            return Ok(Some(newer_schema_message(
+                &format!("Database {name}"),
+                stored,
+                known,
             )));
         }
     }

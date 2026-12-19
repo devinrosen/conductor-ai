@@ -2,14 +2,15 @@
 
 use runkon_pool::{PoolKey, PoolSpec};
 use runkon_queue::{ItemRef, PhaseDef, PhaseName, Phases};
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::config::QueueConfig;
-use crate::error::{ConductorError, Result};
+use crate::error::Result;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::MERGE_WORKFLOW;
 use crate::queue::{AlreadyFixed, ItemHold, SignOff, DEFAULT_WORKFLOW};
+use crate::repo::slug_by_id;
 
 /// The phase that checks the ticket is ready. Its answers are remembered by ticket.
 pub const CHECK_PHASE: &str = "check";
@@ -174,16 +175,7 @@ pub fn merge_pool(repo_slug: &str, base_branch: &str) -> PoolKey {
 
 /// [`merge_pool`] for `item`: what a host's `QueueHost::pool` answers for the `merge` phase.
 pub fn item_merge_pool(conn: &Connection, item: &ConductorItem) -> Result<PoolKey> {
-    let slug: Option<String> = conn
-        .query_row(
-            "SELECT slug FROM repos WHERE id = :id",
-            named_params! { ":id": item.repo_id },
-            |r| r.get(0),
-        )
-        .optional()?;
-    let slug = slug.ok_or_else(|| ConductorError::RepoNotFound {
-        slug: item.repo_id.clone(),
-    })?;
+    let slug = slug_by_id(conn, &item.repo_id)?;
     Ok(merge_pool(&slug, &item.base_branch))
 }
 
