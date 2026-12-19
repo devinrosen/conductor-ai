@@ -164,8 +164,59 @@ pub(crate) fn check_not_newer(version: i64) -> Result<()> {
     Ok(())
 }
 
+/// runkon's stores that keep tables of their own in conductor's database, each with its own
+/// schema version (#4019): the crate, its version table and the version this binary knows.
+const RUNKON_SCHEMAS: [(&str, &str, i64); 2] = [
+    (
+        "runkon-queue",
+        "runkon_queue_schema_versions",
+        runkon_queue::QUEUE_SCHEMA_VERSION,
+    ),
+    (
+        "runkon-pool",
+        "runkon_pool_schema_versions",
+        runkon_pool::POOL_SCHEMA_VERSION,
+    ),
+];
+
+/// What is wrong when a runkon store's schema is newer than this binary supports; `None` when
+/// none is. A database without the store's tables is fine. Writes nothing.
+fn newer_runkon_schema(conn: &Connection) -> Result<Option<String>> {
+    for (name, table, known) in RUNKON_SCHEMAS {
+        if !table_exists(conn, table)? {
+            continue;
+        }
+        let stored: Option<i64> =
+            conn.query_row(&format!("SELECT MAX(version) FROM {table}"), [], |r| {
+                r.get(0)
+            })?;
+        if let Some(stored) = stored.filter(|v| *v > known) {
+            return Ok(Some(format!(
+                "Database {name} schema version ({stored}) is newer than this binary supports \
+                 ({known}). Please rebuild: `cargo build`"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Fail when the schema of a runkon store in the database is newer than this binary supports,
+/// as [`check_not_newer`] does for conductor's own.
+pub(crate) fn check_runkon_not_newer(conn: &Connection) -> Result<()> {
+    match newer_runkon_schema(conn)? {
+        Some(message) => Err(ConductorError::Schema(message)),
+        None => Ok(()),
+    }
+}
+
 /// Run all schema migrations. Uses a simple version counter in a meta table.
 pub fn run(conn: &Connection) -> Result<()> {
+    check_runkon_not_newer(conn)?;
+    run_own(conn)
+}
+
+/// [`run`] without the check of the runkon stores' schemas, which [`run_compat`] only warns about.
+fn run_own(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _conductor_meta (
             key TEXT PRIMARY KEY,
@@ -1864,7 +1915,8 @@ fn widen_check_in(
 ///
 /// Identical to [`run`] except that a DB schema version *ahead* of this binary
 /// (`version > LATEST_SCHEMA_VERSION`) emits a [`tracing::warn!`] and returns
-/// `Ok(())` instead of a hard error.
+/// `Ok(())` instead of a hard error. A newer schema of a runkon store is a warning too, and
+/// conductor's own migrations still run.
 ///
 /// # Safety
 /// Compat mode is safe only for **additive** migrations (ADD COLUMN, CREATE
@@ -1894,8 +1946,12 @@ pub fn run_compat(conn: &Connection) -> Result<()> {
         return Ok(());
     }
 
-    // Delegate to run() for normal migration path.
-    run(conn)
+    if let Some(message) = newer_runkon_schema(conn)? {
+        tracing::warn!("{message}; running in compatibility mode");
+    }
+
+    // The normal migration path.
+    run_own(conn)
 }
 
 #[cfg(test)]

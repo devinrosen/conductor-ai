@@ -58,8 +58,8 @@ pub fn open_database(path: &Path) -> Result<Connection> {
 ///
 /// Used by static `workflow validate` (#3470), which must never create, migrate
 /// or write the database. Returns `Ok(None)` when `path` doesn't exist and
-/// `Err(ConductorError::Schema)` when the schema is newer than this binary
-/// supports. An older schema is allowed and left as it is.
+/// `Err(ConductorError::Schema)` when the schema, or that of a runkon store in
+/// the same file, is newer than this binary supports. An older schema is allowed and left as it is.
 pub fn open_database_read_only(path: &Path) -> Result<Option<Connection>> {
     if !path.exists() {
         return Ok(None);
@@ -97,6 +97,7 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
     conn.pragma_update(None, "query_only", "1")?;
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
+    migrations::check_runkon_not_newer(&conn)?;
     Ok((conn, version))
 }
 
@@ -483,6 +484,89 @@ mod read_only_tests {
             let err = open_current_database_read_only(&path, Duration::ZERO).unwrap_err();
             assert!(matches!(err, ConductorError::Schema(_)), "{err}");
             assert_eq!(version_of(&path), version);
+        }
+    }
+}
+
+#[cfg(test)]
+mod runkon_schema_tests {
+    use runkon_pool::{SchemaStore as _, SqlitePoolStore};
+    use runkon_queue::{SchemaStore as _, SqliteQueueStore};
+
+    use super::*;
+
+    const TABLES: [&str; 2] = [
+        "runkon_queue_schema_versions",
+        "runkon_pool_schema_versions",
+    ];
+
+    /// A database with both runkon stores' tables, at the versions this build knows.
+    fn database(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("conductor.db");
+        crate::test_helpers::open_test_db_file(&path);
+        SqliteQueueStore::open(&path).unwrap().migrate().unwrap();
+        SqlitePoolStore::open(&path, Vec::new())
+            .unwrap()
+            .migrate()
+            .unwrap();
+        path
+    }
+
+    /// Record in `table` the version after the latest it has, as a newer build would.
+    fn make_newer(path: &Path, table: &str) {
+        let n = Connection::open(path)
+            .unwrap()
+            .execute(
+                &format!(
+                    "INSERT INTO {table} (version, description, applied_at) \
+                     SELECT MAX(version) + 1, 'newer', '2031-01-01T00:00:00.000000Z' FROM {table}"
+                ),
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn the_current_runkon_schemas_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(&dir);
+        open_database(&path).unwrap();
+        open_database_compat(&path).unwrap();
+        open_database_read_only(&path).unwrap().unwrap();
+        open_current_database_read_only(&path, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn a_newer_runkon_schema_is_refused() {
+        for table in TABLES {
+            let dir = tempfile::tempdir().unwrap();
+            let path = database(&dir);
+            make_newer(&path, table);
+            for (how, opened) in [
+                ("strict", open_database(&path).map(drop)),
+                ("read-only", open_database_read_only(&path).map(drop)),
+                (
+                    "current read-only",
+                    open_current_database_read_only(&path, Duration::ZERO).map(drop),
+                ),
+            ] {
+                let err = opened.expect_err(&format!("{how} open with a newer {table}"));
+                assert!(
+                    matches!(&err, ConductorError::Schema(m) if m.contains("is newer than")),
+                    "{how}, {table}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_runkon_schema_still_opens_in_compat_mode() {
+        for table in TABLES {
+            let dir = tempfile::tempdir().unwrap();
+            let path = database(&dir);
+            make_newer(&path, table);
+            open_database_compat(&path).unwrap_or_else(|e| panic!("{table}: {e}"));
         }
     }
 }

@@ -224,7 +224,7 @@ impl MergeLookup for GhMergeLookup {
 
 /// [`MergeLookup`] for [`snapshot`]: no answer from GitHub, so a GitHub blocker counts as done
 /// only through its own merged queue item.
-struct StoredLookup;
+pub(super) struct StoredLookup;
 
 impl MergeLookup for StoredLookup {
     fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {

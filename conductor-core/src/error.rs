@@ -158,6 +158,36 @@ impl From<runkon_runtimes::RuntimeError> for ConductorError {
     }
 }
 
+impl From<runkon_queue::QueueError> for ConductorError {
+    fn from(err: runkon_queue::QueueError) -> Self {
+        use runkon_queue::QueueError;
+        match &err {
+            QueueError::NewerSchema { .. } => Self::Schema(err.to_string()),
+            // Its message doesn't include the cause.
+            QueueError::Backend {
+                source: Some(source),
+                ..
+            } => Self::Workflow(format!("{err}: {source}")),
+            _ => Self::Workflow(err.to_string()),
+        }
+    }
+}
+
+impl From<runkon_pool::PoolError> for ConductorError {
+    fn from(err: runkon_pool::PoolError) -> Self {
+        use runkon_pool::PoolError;
+        match &err {
+            PoolError::NewerSchema { .. } => Self::Schema(err.to_string()),
+            // Its message doesn't include the cause.
+            PoolError::Backend {
+                source: Some(source),
+                ..
+            } => Self::Workflow(format!("{err}: {source}")),
+            _ => Self::Workflow(err.to_string()),
+        }
+    }
+}
+
 impl ConductorError {
     /// Semantic exit code for this error.
     ///
