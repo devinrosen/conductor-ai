@@ -439,7 +439,9 @@ mod tests {
         if got == (wake, boot, wake + boot) {
             Ok(())
         } else {
-            Err(format!("(wake, boot, all) warnings were {got:?}: {lines:?}"))
+            Err(format!(
+                "(wake, boot, all) warnings were {got:?}: {lines:?}"
+            ))
         }
     }
 
