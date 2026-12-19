@@ -89,7 +89,7 @@ pub struct GhMergeLookup {
     closed: RefCell<HashMap<(String, String), bool>>,
 }
 
-type MergedFetch = Box<dyn Fn(&str, &str, &str) -> Result<Vec<serde_json::Value>>>;
+type MergedFetch = Box<dyn Fn(&str, &str, &str) -> Result<Vec<serde_json::Value>> + Send>;
 
 impl Default for GhMergeLookup {
     fn default() -> Self {
@@ -332,13 +332,22 @@ pub(crate) fn merge_ahead<'a>(
     item: &QueueItem,
     lanes: &Lanes,
 ) -> Option<&'a QueueItem> {
+    merge_ahead_where(items, item, |id| lanes.is_at_gate(id))
+}
+
+/// [`merge_ahead`], with `at_gate` saying whether a `merging` item's run waits for a person.
+pub(super) fn merge_ahead_where<'a>(
+    items: &'a [QueueItem],
+    item: &QueueItem,
+    at_gate: impl Fn(&str) -> bool,
+) -> Option<&'a QueueItem> {
     let in_state = |state: QueueState| {
         items.iter().find(|i| {
             i.state == state
                 && i.id != item.id
                 && i.repo_id == item.repo_id
                 && i.base_branch == item.base_branch
-                && !lanes.is_at_gate(&i.id)
+                && !at_gate(&i.id)
                 && i.may_finish()
         })
     };
@@ -454,6 +463,22 @@ pub fn evaluate(
     item: &QueueItem,
     lookup: &dyn MergeLookup,
 ) -> Result<Readiness> {
+    evaluate_with(conn, config, item, lookup, &|ticket_id| {
+        live_item_for_ticket(conn, ticket_id)
+    })
+}
+
+/// The live queue item of a ticket, from wherever the queue is kept.
+pub(super) type LiveItems<'a> = dyn Fn(&str) -> Result<Option<LiveItem>> + 'a;
+
+/// [`evaluate`], with the blockers' own queue items from `live`.
+pub(super) fn evaluate_with(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    lookup: &dyn MergeLookup,
+    live: &LiveItems<'_>,
+) -> Result<Readiness> {
     let blockers = query_collect(
         conn,
         "SELECT t.id, t.repo_id, t.source_type, t.source_id, t.title, t.state, d.origin \
@@ -476,7 +501,7 @@ pub fn evaluate(
     let repos = RepoManager::new(conn, config);
     let mut waiting_on = Vec::new();
     for blocker in &blockers {
-        let own = live_item_for_ticket(conn, &blocker.id)?;
+        let own = live(&blocker.id)?;
         // Merged, or closed as already fixed (#3891): either way it is done.
         if own.as_ref().is_some_and(|own| own.state.is_done()) {
             continue;

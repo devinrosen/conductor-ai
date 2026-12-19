@@ -55,22 +55,7 @@ impl QueueHost for CliQueueHost {
         workflow: &str,
         repo: &Repo,
     ) -> CoreResult<AdmissionDecision> {
-        // The worktree may not exist yet: the repo checkout locates the definition and any
-        // workflows it calls.
-        let def = conductor_core::workflow::load_def_by_name(
-            &repo.local_path,
-            &repo.local_path,
-            workflow,
-        )?;
-        admit_workflow(
-            conn,
-            config,
-            &def,
-            Some(&repo.id),
-            &repo.local_path,
-            &repo.local_path,
-            false,
-        )
+        admit_start(conn, config, workflow, repo)
     }
 
     fn launch(
@@ -187,6 +172,7 @@ impl QueueHost for CliQueueHost {
             model: None,
             db_path: conductor_core::db::connection_db_path(conn),
             usage_admission: admitted.cloned(),
+            queue: None,
         };
         crate::background::launch::launch(&spec)
             .map(|_| ())
@@ -261,6 +247,19 @@ impl QueueHost for CliQueueHost {
             },
         );
     }
+}
+
+/// The usage admission check for starting `workflow` in `repo`. The worktree may not exist yet:
+/// the repo checkout locates the definition and any workflows it calls.
+pub(crate) fn admit_start(
+    conn: &Connection,
+    config: &Config,
+    workflow: &str,
+    repo: &Repo,
+) -> CoreResult<AdmissionDecision> {
+    let path = &repo.local_path;
+    let def = conductor_core::workflow::load_def_by_name(path, path, workflow)?;
+    admit_workflow(conn, config, &def, Some(&repo.id), path, path, false)
 }
 
 /// The dedup claim goes through the database the runner works on, not the default.

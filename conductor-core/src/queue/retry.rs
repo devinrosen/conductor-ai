@@ -843,7 +843,11 @@ fn retry_chosen(
 
 /// Close the item's GitHub issue as completed, with a comment linking the evidence. True when
 /// it closed one; false for a ticket of another tracker, which a person closes there.
-fn close_issue(conn: &Connection, item: &QueueItem, closer: &dyn IssueCloser) -> Result<bool> {
+pub(super) fn close_issue(
+    conn: &Connection,
+    item: &QueueItem,
+    closer: &dyn IssueCloser,
+) -> Result<bool> {
     if ticket_source_type(conn, item)?.as_deref() != Some("github") {
         return Ok(false);
     }

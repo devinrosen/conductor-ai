@@ -243,6 +243,7 @@ mod tests {
     fn gate_wait(gate_name: &str, kind: GateKind) -> crate::workflow::GateWait {
         crate::workflow::GateWait {
             run_id: "run1".into(),
+            step_id: None,
             gate_name: gate_name.into(),
             kind,
             prompt: None,

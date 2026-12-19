@@ -387,6 +387,7 @@ fn gated(gate: Option<&WaitGateSummary>) -> PhaseStep {
         gate: gate.map(|g| {
             Box::new(GateWait {
                 run_id: g.run_id.clone(),
+                step_id: Some(g.step_id.clone()),
                 gate_name: g.step_name.clone(),
                 kind: GateKind::parse(&g.gate_type),
                 prompt: g.prompt.clone(),
@@ -719,7 +720,7 @@ fn park_columns(item: &RunkonItem) -> (Option<ParkedFrom>, Option<String>, Optio
 
 /// A park's reason in words. The copy makes only the first two kinds; runkon's runner makes the
 /// others.
-fn park_text(reason: &ParkReason) -> String {
+pub(super) fn park_text(reason: &ParkReason) -> String {
     match reason {
         ParkReason::Failed { error, .. } => error.clone(),
         ParkReason::NeedsPerson { message, .. } => message.clone(),

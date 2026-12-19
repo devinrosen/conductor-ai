@@ -32,7 +32,7 @@ use std::sync::mpsc;
 use rusqlite::Connection;
 
 use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
-use super::follow_up::{CheckOutcome, FollowUpEvent, FollowUpHost, PendingCheck};
+use super::follow_up::{CheckOutcome, FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use super::lane::Lanes;
 use super::runner::{merge_hold, note_error, park, ParkSpec, QueueHost, RunnerState, TickReport};
 use super::{
@@ -81,7 +81,18 @@ pub(super) fn on_merged(
 }
 
 fn queue_checks(conn: &Connection, state: &mut RunnerState, merged: &QueueItem) -> Result<()> {
-    let later: Vec<QueueItem> = list_items(conn)?
+    queue_checks_of(&mut state.follow_ups, list_items(conn)?, merged);
+    Ok(())
+}
+
+/// Queue a base check in `follow_ups` for each of `items` that is `approved` on the base `merged`
+/// just merged into.
+pub(super) fn queue_checks_of(
+    follow_ups: &mut FollowUps,
+    items: Vec<QueueItem>,
+    merged: &QueueItem,
+) {
+    let later: Vec<QueueItem> = items
         .into_iter()
         .filter(|i| {
             i.id != merged.id
@@ -91,7 +102,7 @@ fn queue_checks(conn: &Connection, state: &mut RunnerState, merged: &QueueItem) 
         })
         .collect();
     if later.is_empty() {
-        return Ok(());
+        return;
     }
     tracing::info!(
         "queue runner: {} merged into {}: bringing it into {} before their turn",
@@ -103,10 +114,7 @@ fn queue_checks(conn: &Connection, state: &mut RunnerState, merged: &QueueItem) 
             .collect::<Vec<_>>()
             .join(", ")
     );
-    state
-        .follow_ups
-        .on_finished(&lane_key(merged), later.into_iter().map(|i| i.id));
-    Ok(())
+    follow_ups.on_finished(&lane_key(merged), later.into_iter().map(|i| i.id));
 }
 
 /// The tick's step: act on the check in flight, then start the next one when the lane is free.
@@ -216,6 +224,11 @@ fn record(
     }
 }
 
+/// The reason an item parks with whose check failed with `reason`.
+pub(super) fn park_reason(base: &str, reason: &str) -> String {
+    format!("after a merge into {base}: {reason}")
+}
+
 /// The follow-up host over the queue's database.
 struct DbHost<'a> {
     conn: &'a Connection,
@@ -264,7 +277,7 @@ impl DbHost<'_> {
             set_merge_run(self.conn, item_id, None)?;
         }
         let item = get_item(self.conn, item_id)?;
-        let reason = format!("after a merge into {}: {reason}", item.base_branch);
+        let reason = park_reason(&item.base_branch, reason);
         park(
             self.conn,
             self.config,

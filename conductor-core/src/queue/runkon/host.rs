@@ -1,0 +1,1613 @@
+//! Conductor as runkon-queue's host (#4020): what each of runkon's questions answers for a
+//! ticket. The rules are the live queue's own ([`runner`](crate::queue::runner) and its
+//! siblings); this says which one answers which question.
+//!
+//! Nothing runs it yet: the live queue is still `queue_items` and its runner (#4021).
+//!
+//! What runkon doesn't ask about (merges made outside the queue, holds, base checks, the two
+//! notices about the whole queue) is in [`QueueDriver`](super::passes::QueueDriver), which polls
+//! runkon's runner. The host and the driver share [`HostState`].
+//!
+//! # Starts that fail
+//!
+//! Only a busy database answers [`QueueError::Transient`]: it passes by itself, and runkon
+//! retries it without a limit. A failure that waiting may fix (`git`, `gh`, a process that didn't
+//! start) is counted, and the item parks at its `max_attempts`th. Any other parks it at once. A
+//! ready check that can't start lets its ticket go on unchecked.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::ops::Deref;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use chrono::{DateTime, Utc};
+use runkon_flow::types::WorkflowRun;
+use runkon_queue::{
+    Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
+    PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
+    RunStart, RunVerdict, StartGate, StartVerdict,
+};
+use rusqlite::{Connection, ErrorCode};
+
+use super::item::{
+    item_merge_pool, phases, CheckRecord, ConductorItem, CHECK_PHASE, MERGE_PHASE, RUN_PHASE,
+    TICKET_BLOCKERS,
+};
+use super::launcher::{QueueLauncher, RunRequest};
+use super::mapping::{
+    from_remembered, from_runkon, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
+    KIND_NOT_READY, KIND_SIGN_OFF,
+};
+use crate::config::Config;
+use crate::db;
+use crate::error::{ConductorError, Result};
+use crate::queue::base_check::lane_key;
+use crate::queue::check::{
+    self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
+    CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
+};
+use crate::queue::lane::Lanes;
+use crate::queue::readiness::{evaluate_with, merge_ahead_where};
+use crate::queue::runner::{
+    held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
+    unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, READINESS_EVERY,
+};
+use crate::queue::{
+    park_kind, worktree_branch, CheckState, LiveItem, MergeLookup, ParkKind, QueueItem, QueueState,
+    SignOff, Verdict,
+};
+use crate::repo::{Repo, RepoManager};
+use crate::usage::admission::AdmissionDecision;
+use crate::workflow::{classify_run, RunClass};
+
+type HostResult<T> = std::result::Result<T, QueueError>;
+
+/// How often a payload write is tried again when the item changed under it.
+const EDIT_TRIES: usize = 3;
+
+/// A connection from [`ConductorQueueHost::open`], which goes back to the host when dropped.
+pub(super) struct PooledConnection<'a> {
+    /// `None` only while it is dropped.
+    conn: Option<Connection>,
+    idle: &'a Mutex<Vec<Connection>>,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("a connection is taken back only on drop")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+    }
+}
+
+/// Why an item can't be shown as conductor's.
+enum ViewError {
+    /// Its stored data can't be read, now or later.
+    Unreadable(ConductorError),
+    /// The database or the store failed, which may pass.
+    Failed(QueueError),
+}
+
+impl From<ConductorError> for ViewError {
+    fn from(e: ConductorError) -> Self {
+        use rusqlite::Error as Sql;
+        match e {
+            // A missing or malformed row stays so; any other database error may pass.
+            ConductorError::Database(
+                Sql::QueryReturnedNoRows
+                | Sql::FromSqlConversionFailure(..)
+                | Sql::InvalidColumnType(..),
+            ) => Self::Unreadable(e),
+            ConductorError::Database(_) => Self::Failed(host_error(e)),
+            _ => Self::Unreadable(e),
+        }
+    }
+}
+
+impl From<ViewError> for QueueError {
+    fn from(e: ViewError) -> Self {
+        match e {
+            ViewError::Unreadable(e) => host_error(e),
+            ViewError::Failed(e) => e,
+        }
+    }
+}
+
+/// Conductor's [`QueueHost`]. It works on the database at `db` and never falls back to the
+/// default one.
+pub struct ConductorQueueHost {
+    pub(super) db: PathBuf,
+    /// Connections to `db` not in use, so that it is opened and migrated only when every one is.
+    idle: Mutex<Vec<Connection>>,
+    pub(super) config: Config,
+    pub(super) store: Arc<dyn QueueStore>,
+    pub(super) launcher: Arc<dyn QueueLauncher>,
+    lookup: Mutex<Box<dyn MergeLookup + Send>>,
+    phases: Phases,
+    state: Mutex<HostState>,
+}
+
+/// A usage refusal that still holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsageHold {
+    until: DateTime<Utc>,
+    reason: String,
+}
+
+/// A ticket read from its tracker.
+#[derive(Debug, Clone)]
+struct TicketRead {
+    at: DateTime<Utc>,
+    /// The ticket's `synced_at` then.
+    synced: Option<String>,
+    /// Its fingerprint, or why it couldn't be read.
+    value: std::result::Result<String, String>,
+}
+
+/// The queue as the store has it, in queue order, each item also as conductor shows it.
+#[derive(Debug, Default)]
+pub(super) struct Snapshot {
+    pub(super) items: Vec<RunkonItem>,
+    /// `items`, one for one.
+    pub(super) views: Vec<QueueItem>,
+    /// The ids of the `merging` items whose run waits for a person at a gate.
+    at_gate: HashSet<String>,
+    live: OnceLock<HashMap<String, LiveItem>>,
+}
+
+impl Snapshot {
+    /// Each queued ticket's item, for the readiness rule.
+    fn live_items(&self) -> &HashMap<String, LiveItem> {
+        self.live.get_or_init(|| {
+            self.views
+                .iter()
+                .map(|view| {
+                    let live = LiveItem {
+                        base_branch: view.base_branch.clone(),
+                        state: view.state,
+                        pr_number: view.pr_number,
+                        worktree_id: view.worktree_id.clone(),
+                    };
+                    (view.ticket_id.clone(), live)
+                })
+                .collect()
+        })
+    }
+
+    /// Whether the merge run of the item `id` waits for a person at a gate. Read from the run:
+    /// runkon records a gate's answer only after that poll's starts.
+    pub(super) fn merge_at_gate(&self, id: &str) -> bool {
+        self.at_gate.contains(id)
+    }
+
+    pub(super) fn pairs(&self) -> impl Iterator<Item = (&RunkonItem, &QueueItem)> {
+        self.items.iter().zip(&self.views)
+    }
+}
+
+/// What the host keeps in memory. A restart asks again for all of it.
+#[derive(Default)]
+pub(super) struct HostState {
+    /// The time of the poll going on.
+    now: Option<DateTime<Utc>>,
+    snapshot: Option<Arc<Snapshot>>,
+    /// What a snapshot reads about each item besides the item itself, so that one rebuilt after
+    /// a write asks nothing twice. Kept until the poll ends or something happens to the item.
+    facts: HashMap<ItemId, RowFacts>,
+    labels: HashMap<ItemId, ItemLabel>,
+    /// A refused ticket run or check holds both (#3875) ...
+    run_hold: Option<UsageHold>,
+    /// ... and a refused merge holds merges too.
+    merge_hold: Option<UsageHold>,
+    /// The admission of the run an item is about to start, or why the check failed.
+    admitted: HashMap<ItemId, std::result::Result<AdmissionDecision, StartProblem>>,
+    /// This poll's merge admission, per repo id.
+    merge_admitted: HashMap<String, std::result::Result<AdmissionDecision, StartProblem>>,
+    reads: HashMap<ItemId, TicketRead>,
+    /// The parked tickets read again in this poll.
+    rereads: usize,
+    base_fetched: HashMap<(String, String), DateTime<Utc>>,
+    checkout_synced: HashMap<String, DateTime<Utc>>,
+    blockers_input_missing_logged: HashSet<String>,
+    lookup_forgotten: Option<DateTime<Utc>>,
+    /// An item moved since the lookups were last forgotten.
+    moved: bool,
+    /// The step an item's run failed at, for the notice of its park.
+    failed_steps: HashMap<ItemId, String>,
+    /// A base check runs (#3934), and the lanes ([`lane_key`]) whose merges wait for one.
+    pub(super) base_check_busy: bool,
+    pub(super) base_check_lanes: HashSet<String>,
+    /// Items whose merge run completed since the driver last asked.
+    pub(super) merged: Vec<QueueItem>,
+}
+
+/// Why a phase couldn't start, for [`QueueHost::start_failed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartProblem {
+    /// The ticket needs no check, or can't have one: it goes on with this record.
+    Unchecked(CheckRecord),
+    /// The item parks at once with this reason.
+    Park(String),
+    /// The start failed. `may_pass` when waiting could fix it.
+    Failed { message: String, may_pass: bool },
+}
+
+impl fmt::Display for StartProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchecked(record) => f.write_str(
+                record
+                    .note
+                    .as_deref()
+                    .unwrap_or("the ticket needs no check"),
+            ),
+            Self::Park(reason) => f.write_str(reason),
+            Self::Failed { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StartProblem {}
+
+impl StartProblem {
+    fn failed(message: String, e: &ConductorError) -> Self {
+        Self::Failed {
+            message,
+            may_pass: start_failure_is_transient(e),
+        }
+    }
+
+    fn into_error(self) -> QueueError {
+        QueueError::host_source("the phase can't start", self)
+    }
+
+    /// The problem `error` carries, if the host raised it.
+    fn of(error: &QueueError) -> Option<&Self> {
+        std::error::Error::source(error)?.downcast_ref()
+    }
+}
+
+/// A busy database passes by itself; nothing else is known to.
+fn is_busy(e: &ConductorError) -> bool {
+    matches!(
+        e,
+        ConductorError::Database(rusqlite::Error::SqliteFailure(f, _))
+            if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// `e`, which stopped a start, for runkon: `message` says it to a person.
+fn start_error(message: String, e: &ConductorError) -> QueueError {
+    if is_busy(e) {
+        QueueError::transient(message)
+    } else {
+        StartProblem::failed(message, e).into_error()
+    }
+}
+
+pub(super) fn host_error(e: ConductorError) -> QueueError {
+    QueueError::host(e.to_string())
+}
+
+fn unchecked(note: impl Into<String>) -> CheckRecord {
+    CheckRecord {
+        state: Some(CheckState::Failed),
+        note: Some(note.into()),
+        fingerprint: None,
+    }
+}
+
+/// Whether another failure of `item`'s phase parks it.
+fn is_last_try(item: &RunkonItem) -> bool {
+    tries(item) >= item.max_attempts
+}
+
+/// Which failure of `item` the next one is: of its attempts, or of the starts of its run.
+fn tries(item: &RunkonItem) -> u32 {
+    let starts = match &item.phase {
+        PhaseState::InPhase { memo, .. } => memo.starts.as_ref().map_or(0, |s| s.failed),
+        _ => 0,
+    };
+    let attempts = u32::try_from(item.attempts.len()).unwrap_or(u32::MAX);
+    attempts.max(starts).saturating_add(1)
+}
+
+fn view_from(item: &RunkonItem, facts: RowFacts) -> std::result::Result<QueueItem, ViewError> {
+    let questions = facts.answer.as_ref().and_then(|a| a.questions.clone());
+    let mut view = from_runkon(item, facts)?;
+    // runkon's park holds every question; the live queue shows the first.
+    if park_kind(&view) == Some(ParkKind::NotReady) {
+        view.parked_reason = Some(check::not_ready_reason(&questions.unwrap_or_default()));
+    }
+    Ok(view)
+}
+
+fn person_merges(reason: &str) -> String {
+    format!("a person merges it: {reason}")
+}
+
+/// The run a retry resumes, when `item`'s next start is one.
+fn resumed_run(item: &RunkonItem) -> Option<&str> {
+    match &item.phase {
+        PhaseState::InPhase { resume, .. } => resume.as_ref().map(|r| r.run_id.as_str()),
+        _ => None,
+    }
+}
+
+impl ConductorQueueHost {
+    /// A host over the queue in `store` and conductor's database at `db`. The two may be one
+    /// file.
+    pub fn new(
+        db: PathBuf,
+        config: Config,
+        store: Arc<dyn QueueStore>,
+        launcher: Arc<dyn QueueLauncher>,
+        lookup: Box<dyn MergeLookup + Send>,
+    ) -> Self {
+        Self {
+            db,
+            idle: Mutex::default(),
+            config,
+            store,
+            launcher,
+            lookup: Mutex::new(lookup),
+            phases: phases(),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn state(&self) -> MutexGuard<'_, HostState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask `question` of the GitHub lookup. Nothing else may be asked meanwhile.
+    pub(super) fn with_lookup<T>(&self, question: impl FnOnce(&dyn MergeLookup) -> T) -> T {
+        let lookup = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+        question(&**lookup)
+    }
+
+    pub(super) fn open(&self) -> Result<PooledConnection<'_>> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => db::open_database(&self.db)?,
+        };
+        Ok(PooledConnection {
+            conn: Some(conn),
+            idle: &self.idle,
+        })
+    }
+
+    fn conn(&self) -> HostResult<PooledConnection<'_>> {
+        self.open().map_err(host_error)
+    }
+
+    /// [`Self::conn`] for a start, which a busy database only puts off.
+    fn conn_to_start(&self) -> HostResult<PooledConnection<'_>> {
+        self.open()
+            .map_err(|e| start_error(format!("opening the database: {e}"), &e))
+    }
+
+    pub(super) fn now(&self) -> DateTime<Utc> {
+        self.state().now.unwrap_or_else(Utc::now)
+    }
+
+    /// Start a poll at `now`: forget what holds for one poll only, and read the names
+    /// [`QueueHost::describe`] shows, which may not read anything itself.
+    pub(super) fn begin_poll(&self, conn: &Connection, now: DateTime<Utc>) -> HostResult<()> {
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        let forget = {
+            let mut state = self.state();
+            state.now = Some(now);
+            state.snapshot = None;
+            state.facts.clear();
+            state.merge_admitted.clear();
+            state.admitted.clear();
+            state.rereads = 0;
+            let due = state.moved || state.lookup_forgotten.is_none_or(|at| now - at >= every);
+            if due {
+                state.moved = false;
+                state.lookup_forgotten = Some(now);
+            }
+            due
+        };
+        // GitHub is asked afresh, or a merge made outside the queue would never show (#3880).
+        if forget {
+            self.with_lookup(|l| l.forget());
+        }
+        let snapshot = self.snapshot(conn)?;
+        let labels = snapshot
+            .pairs()
+            .map(|(item, view)| {
+                let label = ItemLabel {
+                    title: view.ticket_title.clone(),
+                    reference: Some(view.label()),
+                };
+                (item.id, label)
+            })
+            .collect();
+        let mut state = self.state();
+        state.labels = labels;
+        let known: HashSet<ItemId> = snapshot.items.iter().map(|i| i.id).collect();
+        state.reads.retain(|id, _| known.contains(id));
+        state.failed_steps.retain(|id, _| known.contains(id));
+        Ok(())
+    }
+
+    /// The whole queue, read once and again after a change the host makes or hears of. An item
+    /// whose stored data can't be read is left out. A database or store failure is an error: a
+    /// part of the queue is never taken for all of it.
+    pub(super) fn snapshot(&self, conn: &Connection) -> HostResult<Arc<Snapshot>> {
+        if let Some(snapshot) = self.state().snapshot.clone() {
+            return Ok(snapshot);
+        }
+        let mut snapshot = Snapshot::default();
+        for stored in self.store.list()? {
+            let item = match stored.decode::<ConductorItem>() {
+                Ok(item) => item,
+                Err(e) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", stored.id);
+                    continue;
+                }
+            };
+            let known = self.state().facts.get(&item.id).cloned();
+            let read = known
+                .map_or_else(|| self.facts(conn, &item), Ok)
+                .and_then(|facts| Ok((view_from(&item, facts.clone())?, facts)));
+            match read {
+                Ok((view, facts)) => {
+                    self.state().facts.insert(item.id, facts);
+                    snapshot.items.push(item);
+                    snapshot.views.push(view);
+                }
+                Err(ViewError::Unreadable(e)) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", item.id);
+                }
+                Err(ViewError::Failed(e)) => {
+                    return Err(QueueError::backend(format!(
+                        "reading item {}: {e}",
+                        item.id
+                    )))
+                }
+            }
+        }
+        let lanes = Lanes::read(conn, &snapshot.views, false).map_err(host_error)?;
+        snapshot.at_gate = snapshot
+            .views
+            .iter()
+            .filter(|v| lanes.is_at_gate(&v.id))
+            .map(|v| v.id.clone())
+            .collect();
+        let snapshot = Arc::new(snapshot);
+        self.state().snapshot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
+    /// to run is `ready`.
+    pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
+        Ok(view_from(item, self.facts(conn, item)?)?)
+    }
+
+    /// What [`view_from`] needs that `item` doesn't hold.
+    fn facts(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+    ) -> std::result::Result<RowFacts, ViewError> {
+        let names = TicketNames::read(conn, &item.payload)?;
+        let answer = self
+            .store
+            .remembered(&item.payload.ticket_id, &CHECK_PHASE.into())
+            .map_err(ViewError::Failed)?
+            .map(|r| from_remembered(&r))
+            .transpose()?;
+        Ok(RowFacts {
+            names,
+            blocked: false,
+            waiting_for_slot: false,
+            answer,
+        })
+    }
+
+    pub(super) fn get(&self, id: &ItemId) -> HostResult<Option<RunkonItem>> {
+        self.store.get(id)?.map(|s| s.decode()).transpose()
+    }
+
+    /// Change the stored item `id`, again on its newer state when something else changed it
+    /// meanwhile, and deliver the events of the change. A change that changes nothing writes
+    /// nothing. `None` when the item is gone.
+    pub(super) fn update(
+        &self,
+        id: &ItemId,
+        change: impl Fn(&mut RunkonItem) -> HostResult<Vec<QueueEvent>>,
+    ) -> HostResult<Option<RunkonItem>> {
+        for _ in 0..EDIT_TRIES {
+            let Some(before) = self.get(id)? else {
+                return Ok(None);
+            };
+            let mut item = before.clone();
+            let events = change(&mut item)?;
+            if item == before {
+                return Ok(Some(item));
+            }
+            if let Fenced::Applied(stored) = self.store.update(&item.encode()?, self.now())? {
+                self.state().snapshot = None;
+                for event in &events {
+                    self.deliver(event)?;
+                }
+                return Ok(Some(stored.decode()?));
+            }
+        }
+        Err(QueueError::backend(format!(
+            "item {id} kept changing while the host wrote it"
+        )))
+    }
+
+    /// [`Self::update`] for conductor's own data only.
+    pub(super) fn edit(&self, id: &ItemId, change: impl Fn(&mut ConductorItem)) -> HostResult<()> {
+        self.update(id, |item| {
+            change(&mut item.payload);
+            Ok(Vec::new())
+        })
+        .map(|_| ())
+    }
+
+    pub(super) fn repo(&self, conn: &Connection, repo_id: &str) -> Result<Repo> {
+        RepoManager::new(conn, &self.config).get_by_id(repo_id)
+    }
+
+    /// Something happened to the queue: what was read of it is old.
+    pub(super) fn saw(&self, event: &QueueEvent) {
+        let moved = matches!(
+            event,
+            QueueEvent::PhaseDone { .. }
+                | QueueEvent::PhaseSkipped { .. }
+                | QueueEvent::PhaseReused { .. }
+                | QueueEvent::ItemParked { .. }
+                | QueueEvent::ItemRetried { .. }
+                | QueueEvent::ItemDone { .. }
+                | QueueEvent::ItemRemoved { .. }
+        );
+        let mut state = self.state();
+        state.snapshot = None;
+        if let Some(id) = event.item() {
+            state.facts.remove(id);
+        }
+        state.moved |= moved;
+    }
+
+    /// The step the last failed run of `id` failed at.
+    pub(super) fn take_failed_step(&self, id: &ItemId) -> Option<String> {
+        self.state().failed_steps.remove(id)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Usage
+    // -----------------------------------------------------------------------------------
+
+    fn run_hold(&self, now: DateTime<Utc>) -> Option<UsageHold> {
+        self.state().run_hold.clone().filter(|h| h.until > now)
+    }
+
+    /// A refused ticket run or check holds those until `until`.
+    fn hold_runs(&self, until: DateTime<Utc>, reason: String) {
+        self.state().run_hold = Some(UsageHold { until, reason });
+    }
+
+    /// Admission for `item`'s next check or ticket run. A check that fails for another reason
+    /// than usage is kept for [`QueueHost::prepare`], which can say why.
+    fn admit_item(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        workflow: &str,
+        now: DateTime<Utc>,
+    ) -> HostResult<Admission> {
+        if let Some(hold) = self.run_hold(now) {
+            return Ok(Admission::Held {
+                until: Some(hold.until),
+                reason: hold.reason,
+            });
+        }
+        let asked = (|| -> Result<Option<AdmissionDecision>> {
+            if let Some(run_id) = resumed_run(item) {
+                // One that is gone is `prepare`'s to report.
+                return match crate::workflow::get_workflow_run(conn, run_id)? {
+                    Some(run) => self.launcher.admit_resume(conn, &self.config, &run),
+                    None => Ok(None),
+                };
+            }
+            let repo = self.repo(conn, &item.payload.repo_id)?;
+            self.launcher
+                .admit(conn, &self.config, workflow, &repo)
+                .map(Some)
+        })();
+        let admitted = match asked {
+            Err(ConductorError::UsageAdmissionRefused(refused)) => {
+                let until = held_until(&refused, now);
+                self.hold_runs(until, refused.message.clone());
+                return Ok(Admission::Held {
+                    until: Some(until),
+                    reason: refused.message,
+                });
+            }
+            Err(e) if is_busy(&e) => return Err(host_error(e)),
+            Err(e) => Some(Err(StartProblem::failed(
+                format!("admission check for {}: {e}", self.label(conn, item)),
+                &e,
+            ))),
+            Ok(decision) => decision.map(Ok),
+        };
+        let mut state = self.state();
+        if !matches!(admitted, Some(Err(_))) {
+            // A merge is smaller than a ticket run, so it would be admitted too.
+            state.run_hold = None;
+            state.merge_hold = None;
+        }
+        match admitted {
+            Some(admitted) => state.admitted.insert(item.id, admitted),
+            None => state.admitted.remove(&item.id),
+        };
+        Ok(Admission::Admitted)
+    }
+
+    /// Why a merge in repo `repo_id` can't start now for usage, or `None`. Asked of the admission
+    /// check once per poll and repo. runkon asks it only for phases that run agents, and a merge
+    /// has a hold of its own (#3875).
+    fn merge_refused(
+        &self,
+        conn: &Connection,
+        repo_id: &str,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        {
+            let state = self.state();
+            if let Some(hold) = state.merge_hold.as_ref().filter(|h| h.until > now) {
+                return Ok(Some(hold.reason.clone()));
+            }
+            if state.merge_admitted.contains_key(repo_id) {
+                return Ok(None);
+            }
+        }
+        let asked = self.repo(conn, repo_id).and_then(|repo| {
+            self.launcher
+                .admit(conn, &self.config, MERGE_WORKFLOW, &repo)
+        });
+        let admitted = match asked {
+            Err(ConductorError::UsageAdmissionRefused(refused)) => {
+                let until = held_until(&refused, now);
+                let hold = |until| UsageHold {
+                    until,
+                    reason: refused.message.clone(),
+                };
+                let mut state = self.state();
+                // A ticket run is bigger than a merge, so it is held as well.
+                let runs = state
+                    .run_hold
+                    .as_ref()
+                    .map_or(until, |h| h.until.max(until));
+                state.run_hold = Some(hold(runs));
+                state.merge_hold = Some(hold(until));
+                return Ok(Some(refused.message));
+            }
+            Err(e) if is_busy(&e) => return Err(host_error(e)),
+            Err(e) => Err(StartProblem::failed(
+                format!("admission check for a merge: {e}"),
+                &e,
+            )),
+            Ok(decision) => Ok(decision),
+        };
+        let mut state = self.state();
+        if admitted.is_ok() {
+            state.merge_hold = None;
+            // A refused ticket run still waits for its own reset.
+            state.run_hold = state.run_hold.take().filter(|h| h.until > now);
+        }
+        state.merge_admitted.insert(repo_id.to_string(), admitted);
+        Ok(None)
+    }
+
+    /// The admission `item`'s start passed, or why the check of it failed.
+    fn admission(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+    ) -> std::result::Result<Option<AdmissionDecision>, StartProblem> {
+        let state = self.state();
+        match phase.name.as_str() {
+            MERGE_PHASE => state.merge_admitted.get(&item.payload.repo_id),
+            _ => state.admitted.get(&item.id),
+        }
+        .cloned()
+        .transpose()
+    }
+
+    fn label(&self, conn: &Connection, item: &RunkonItem) -> String {
+        TicketNames::read(conn, &item.payload)
+            .map(|n| format!("{}#{}", n.repo_slug, n.ticket_source_id))
+            .unwrap_or_else(|_| item.payload.ticket_id.clone())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The ready check
+    // -----------------------------------------------------------------------------------
+
+    /// Why `item` isn't checked at all: work on it exists already, or its tracker isn't GitHub.
+    fn needs_no_check(&self, conn: &Connection, item: &QueueItem) -> Result<Option<CheckRecord>> {
+        if item.worktree_id.is_some() || item.pr_number.is_some() {
+            return Ok(Some(CheckRecord {
+                state: Some(CheckState::Skipped),
+                note: None,
+                fingerprint: None,
+            }));
+        }
+        let source = crate::queue::retry::ticket_source_type(conn, item)?;
+        Ok((source.as_deref() != Some("github")).then(|| unchecked(ONLY_GITHUB)))
+    }
+
+    /// Read `item`'s ticket from its tracker now, after fetching its base, and keep the answer.
+    fn read_ticket(
+        &self,
+        conn: &Connection,
+        id: ItemId,
+        item: &QueueItem,
+        synced: Option<String>,
+        note: impl Fn(&ConductorError) -> String,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<String, String> {
+        let value = self
+            .repo(conn, &item.repo_id)
+            .and_then(|repo| {
+                let key = (repo.id.clone(), item.base_branch.clone());
+                let fetch = check::throttle_due(&mut self.state().base_fetched, key, now);
+                if let Some(w) = fetch
+                    .then(|| self.launcher.fetch_base(&repo, &item.base_branch))
+                    .flatten()
+                {
+                    tracing::warn!(
+                        "queue: {RULES_FILE} of {} may be out of date: {w}",
+                        repo.slug
+                    );
+                }
+                self.launcher.ticket_fingerprint(&repo, item)
+            })
+            .map_err(|e| note(&e));
+        self.state().reads.insert(
+            id,
+            TicketRead {
+                at: now,
+                synced,
+                value: value.clone(),
+            },
+        );
+        value
+    }
+
+    /// The fingerprint of a ticket that waits for its check. `None` when the check won't run, or
+    /// the ticket can't be read: [`QueueHost::prepare`] then says why. The phase waits many polls
+    /// for a place or a usage hold, so GitHub isn't asked in each.
+    fn due_fingerprint(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
+        if item.payload.worktree_id.is_some() || item.payload.pr_number.is_some() {
+            return Ok(None);
+        }
+        let held = self.run_hold(now).is_some();
+        let every = if held {
+            CHECK_REFRESH_EVERY
+        } else {
+            READINESS_EVERY
+        };
+        let every = chrono::Duration::seconds(every.as_secs() as i64);
+        let known = self.state().reads.get(&item.id).cloned();
+        match known {
+            // A failed read counts for the poll that made it.
+            Some(TicketRead {
+                at, value: Err(_), ..
+            }) if at == now => return Ok(None),
+            Some(TicketRead {
+                at, value: Ok(f), ..
+            }) if now - at < every => return Ok(Some(f)),
+            _ => {}
+        }
+        // Only now, as a ticket with a fresh read needs nothing from the database.
+        let Ok(view) = self.view(conn, item) else {
+            return Ok(None);
+        };
+        if self.needs_no_check(conn, &view)?.is_some() {
+            return Ok(None);
+        }
+        // While usage holds the check, only a stored answer could let the ticket go on.
+        if held && view.check.as_ref().is_none_or(|c| c.verdict.is_none()) {
+            return Ok(None);
+        }
+        let synced = check::ticket_synced_at(conn, &view.ticket_id)?;
+        Ok(self
+            .read_ticket(conn, item.id, &view, synced, check::unreadable_ticket, now)
+            .ok())
+    }
+
+    /// The fingerprint of a ticket held as not ready, which runkon checks again once it differs.
+    /// It is read when a sync saw the ticket since the last read, and otherwise every
+    /// [`CHECK_REFRESH_EVERY`], at most [`MAX_REREADS_PER_TICK`] tickets per poll. `None`, which
+    /// keeps it held, when it wasn't read or couldn't be.
+    fn held_fingerprint(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
+        let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
+        let synced = check::ticket_synced_at(conn, &item.payload.ticket_id)?;
+        {
+            let mut state = self.state();
+            if let Some(read) = state.reads.get(&item.id) {
+                if read.synced == synced && now - read.at < every {
+                    return Ok(read.value.clone().ok());
+                }
+            }
+            if state.rereads >= MAX_REREADS_PER_TICK {
+                return Ok(None);
+            }
+            state.rereads += 1;
+        }
+        let Ok(view) = self.view(conn, item) else {
+            return Ok(None);
+        };
+        let read = self.read_ticket(conn, item.id, &view, synced, check::unread_change, now);
+        let note = read.as_ref().err().cloned();
+        if view.check.as_ref().and_then(|c| c.note.clone()) != note {
+            self.edit(&item.id, |p| {
+                let mut record = p.check.take().unwrap_or_default();
+                record.note = note.clone();
+                p.check = Some(record).filter(|r| *r != CheckRecord::default());
+            })?;
+        }
+        Ok(read.ok())
+    }
+
+    /// Record that `item`'s ticket goes on without an answer, and let it.
+    fn go_on_unchecked(
+        &self,
+        item: &RunkonItem,
+        record: CheckRecord,
+    ) -> HostResult<Option<String>> {
+        if let Some(note) = &record.note {
+            tracing::warn!("queue: ticket {}: {note}", item.payload.ticket_id);
+        }
+        self.edit(&item.id, |p| p.check = Some(record.clone()))?;
+        Ok(record.note)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Starts
+    // -----------------------------------------------------------------------------------
+
+    fn prepare_check(&self, conn: &Connection, item: &RunkonItem) -> HostResult<()> {
+        let view = self.view(conn, item)?;
+        let record = self
+            .needs_no_check(conn, &view)
+            .map_err(|e| start_error(e.to_string(), &e))?;
+        if let Some(record) = record {
+            return Err(StartProblem::Unchecked(record).into_error());
+        }
+        let now = self.now();
+        let unread = match self.state().reads.get(&item.id) {
+            Some(TicketRead {
+                at,
+                value: Err(note),
+                ..
+            }) if *at == now => Some(note.clone()),
+            _ => None,
+        };
+        if let Some(note) = unread {
+            return Err(StartProblem::Unchecked(unchecked(note)).into_error());
+        }
+        let repo = self
+            .repo(conn, &view.repo_id)
+            .map_err(|e| start_error(e.to_string(), &e))?;
+        // The check runs from the checkout, so a lagging one would load an old base (#3979).
+        if check::throttle_due(&mut self.state().checkout_synced, repo.id.clone(), now) {
+            for w in self.launcher.sync_checkout(&repo) {
+                tracing::warn!("queue: checkout of {}: {w}", repo.slug);
+            }
+            if let Some(msg) = check::pin_lag_warning(&repo) {
+                tracing::warn!("queue: {msg}");
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_run(&self, conn: &Connection, item: &RunkonItem) -> HostResult<()> {
+        let view = self.view(conn, item)?;
+        if let Some(run_id) = resumed_run(item) {
+            let run = crate::workflow::get_workflow_run(conn, run_id)
+                .map_err(|e| start_error(e.to_string(), &e))?;
+            if run.is_none() {
+                return Err(StartProblem::Park(format!(
+                    "the run {run_id} to resume no longer exists"
+                ))
+                .into_error());
+            }
+            return self
+                .needs_worktree(conn, &view, "resume its run by hand")
+                .map(|_| ());
+        }
+        let worktree = self
+            .launcher
+            .create_worktree(conn, &self.config, &view)
+            .map_err(|e| {
+                start_error(
+                    format!("creating the worktree for {}: {e}", view.label()),
+                    &e,
+                )
+            })?;
+        self.edit(&item.id, |p| p.worktree_id = Some(worktree.id.clone()))
+    }
+
+    /// The item's worktree, or a park that says to do `by_hand`.
+    fn needs_worktree(
+        &self,
+        conn: &Connection,
+        item: &QueueItem,
+        by_hand: &str,
+    ) -> HostResult<crate::worktree::Worktree> {
+        crate::queue::item_worktree(conn, &self.config, item)
+            .map_err(|e| start_error(e.to_string(), &e))?
+            .ok_or_else(|| {
+                StartProblem::Park(format!("no worktree recorded for the item; {by_hand}"))
+                    .into_error()
+            })
+    }
+
+    /// The inputs of `item`'s run in `phase`.
+    fn inputs(
+        &self,
+        conn: &Connection,
+        item: &QueueItem,
+        phase: &PhaseDef,
+    ) -> Result<HashMap<String, String>> {
+        let mut inputs = match phase.name.as_str() {
+            CHECK_PHASE => {
+                let repo = self.repo(conn, &item.repo_id)?;
+                let snapshot = self.snapshot(conn)?;
+                let live = snapshot.live_items();
+                // Taken out, so that neither lock waits for the other.
+                let mut logged = std::mem::take(&mut self.state().blockers_input_missing_logged);
+                let inputs = self.with_lookup(|lookup| {
+                    check::check_inputs(
+                        conn,
+                        &self.config,
+                        lookup,
+                        &|ticket| Ok(live.get(ticket).cloned()),
+                        &mut logged,
+                        item,
+                        &repo,
+                    )
+                });
+                self.state().blockers_input_missing_logged = logged;
+                inputs
+            }
+            MERGE_PHASE => merge_inputs(conn, &self.config, item),
+            _ => HashMap::new(),
+        };
+        inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
+        Ok(inputs)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Ends
+    // -----------------------------------------------------------------------------------
+
+    fn run_is_over(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        run_id: &str,
+    ) -> HostResult<RunVerdict> {
+        let conn = self.conn()?;
+        let class = classify_run(&conn, run_id).map_err(host_error)?;
+        match phase.name.as_str() {
+            CHECK_PHASE => self.check_is_over(&conn, item, run_id, class),
+            MERGE_PHASE => self.merge_is_over(&conn, item, run_id, class),
+            _ => self.ticket_run_is_over(&conn, item, run_id, class),
+        }
+    }
+
+    fn check_is_over(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        class: RunClass,
+    ) -> HostResult<RunVerdict> {
+        if matches!(class, RunClass::Missing) {
+            let note = self.go_on_unchecked(item, unchecked(CHECK_RUN_GONE))?;
+            return Ok(RunVerdict::Advance { note });
+        }
+        let end = check_end(conn, run_id, class).map_err(host_error)?;
+        Ok(match end {
+            CheckEnd::GoesOn => RunVerdict::Wait,
+            CheckEnd::Answered {
+                verdict: Verdict::Ready,
+                questions,
+            } => RunVerdict::Advance { note: questions },
+            CheckEnd::Answered {
+                verdict: Verdict::NotReady,
+                questions,
+            } => RunVerdict::Park {
+                kind: KIND_NOT_READY.to_string(),
+                reason: questions.unwrap_or_default(),
+            },
+            // No verdict and no failure of the check: it runs again once the window resets.
+            CheckEnd::UsageLimit { reset, message } => {
+                let until = reset
+                    .unwrap_or_else(|| self.now() + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
+                self.hold_runs(until, message.clone());
+                if !is_last_try(item) {
+                    return Ok(RunVerdict::Default);
+                }
+                let note = format!("not checked: the check run failed: {message}");
+                let note = self.go_on_unchecked(item, unchecked(note))?;
+                RunVerdict::Advance { note }
+            }
+            CheckEnd::NotChecked(note) => {
+                self.go_on_unchecked(item, unchecked(note))?;
+                // runkon remembers the note of a completed run as its answer (see `host_tests`),
+                // so the words stay in the item's record.
+                RunVerdict::Advance { note: None }
+            }
+        })
+    }
+
+    fn ticket_run_is_over(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        class: RunClass,
+    ) -> HostResult<RunVerdict> {
+        let end = run_end(conn, run_id, &item.payload.base_branch, class).map_err(host_error)?;
+        Ok(match end {
+            RunEnd::GoesOn => RunVerdict::Wait,
+            RunEnd::Approved => {
+                self.record_pr_number(conn, item)?;
+                RunVerdict::Advance { note: None }
+            }
+            RunEnd::AlreadyFixed(found) => {
+                let url = TicketNames::read(conn, &item.payload)
+                    .map_err(host_error)?
+                    .ticket_url;
+                let reason = found.reason(&url);
+                self.edit(&item.id, |p| p.already_fixed = Some(found.clone()))?;
+                RunVerdict::Park {
+                    kind: KIND_ALREADY_FIXED.to_string(),
+                    reason,
+                }
+            }
+            RunEnd::Failed {
+                reason,
+                failed_step,
+            } => {
+                // The notification names the PR, when the run got as far as opening one.
+                if let Err(e) = self.record_pr_number(conn, item) {
+                    tracing::warn!("queue: PR number for {}: {e}", self.label(conn, item));
+                }
+                if let Some(step) = failed_step {
+                    self.state().failed_steps.insert(item.id, step);
+                }
+                RunVerdict::Fail { error: reason }
+            }
+        })
+    }
+
+    fn merge_is_over(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        class: RunClass,
+    ) -> HostResult<RunVerdict> {
+        let view = self.view(conn, item)?;
+        Ok(match merge_end(conn, run_id, &view.label(), class) {
+            MergeEnd::GoesOn => RunVerdict::Wait,
+            MergeEnd::Merged => {
+                let mut state = self.state();
+                if !state.merged.iter().any(|m| m.id == view.id) {
+                    state.merged.push(view);
+                }
+                RunVerdict::Advance { note: None }
+            }
+            MergeEnd::NeedsSignOff(reason) => {
+                self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
+                RunVerdict::Park {
+                    kind: KIND_SIGN_OFF.to_string(),
+                    reason,
+                }
+            }
+            MergeEnd::Failed(error) => {
+                self.edit(&item.id, |p| p.sign_off = None)?;
+                RunVerdict::Fail { error }
+            }
+        })
+    }
+
+    /// Record the PR the item's branch has, when GitHub can say.
+    fn record_pr_number(&self, conn: &Connection, item: &RunkonItem) -> HostResult<()> {
+        // Afresh: the worktree may have been recorded since runkon read the item.
+        let Some(worktree) = self.get(&item.id)?.and_then(|i| i.payload.worktree_id) else {
+            return Ok(());
+        };
+        if let Some(pr) = self
+            .find_pr(conn, &item.payload.repo_id, &worktree)
+            .map_err(host_error)?
+        {
+            self.edit(&item.id, |p| p.pr_number = Some(pr))?;
+        }
+        Ok(())
+    }
+
+    /// The PR of the branch of worktree `worktree_id`.
+    pub(super) fn find_pr(
+        &self,
+        conn: &Connection,
+        repo_id: &str,
+        worktree_id: &str,
+    ) -> Result<Option<i64>> {
+        let repo = self.repo(conn, repo_id)?;
+        Ok(worktree_branch(conn, worktree_id)?.and_then(|b| self.launcher.pr_number(&repo, &b)))
+    }
+
+    // -----------------------------------------------------------------------------------
+    // May a phase start
+    // -----------------------------------------------------------------------------------
+
+    /// One check is considered at a time, the first in queue order, so only its ticket is read.
+    fn check_waits(&self, snapshot: &Snapshot, item: &QueueItem) -> Option<String> {
+        for other in &snapshot.views {
+            if other.id != item.id && check::is_checking(other) {
+                return Some(format!("{} is being checked", other.label()));
+            }
+        }
+        snapshot
+            .views
+            .iter()
+            .take_while(|other| other.id != item.id)
+            .find(|other| check::is_due(other) && other.after.is_none())
+            .map(|other| format!("{} is checked first", other.label()))
+    }
+
+    /// Another item on `item`'s base whose ticket run completed, which the runner records only
+    /// after this poll's starts. Its place is free already, and its PR may be the next to merge.
+    fn run_just_ended(
+        &self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        item: &QueueItem,
+    ) -> HostResult<Option<String>> {
+        for other in &snapshot.views {
+            if other.id == item.id
+                || lane_key(other) != lane_key(item)
+                || !matches!(other.state, QueueState::Running | QueueState::Gated)
+                || !other.may_finish()
+            {
+                continue;
+            }
+            let Some(run_id) = other.workflow_run_id.as_deref() else {
+                continue;
+            };
+            if classify_run(conn, run_id).map_err(host_error)? == RunClass::Completed {
+                return Ok(Some(format!("{}'s run just ended", other.label())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn merge_waits(
+        &self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        item: &RunkonItem,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        if let Some(hold) = &item.payload.hold {
+            let other =
+                crate::queue::after::ticket_label(conn, &hold.ticket_id).map_err(host_error)?;
+            return Ok(Some(format!("its merge is held until {other} is done")));
+        }
+        if let Some(reason) = &item.payload.hold_ended {
+            return Ok(Some(reason.clone()));
+        }
+        if let Some(reason) = &item.payload.hold_merge {
+            return Ok(Some(person_merges(reason)));
+        }
+        // The driver records the flag, but the rules decide here, where a merge starts. Rules
+        // that can't be read let it through to `prepare`, which parks it.
+        if let Ok(Some(reason)) = merge_hold(conn, &self.config, view) {
+            return Ok(Some(person_merges(&reason)));
+        }
+        {
+            let state = self.state();
+            if state.base_check_busy || state.base_check_lanes.contains(&lane_key(view)) {
+                return Ok(Some(format!(
+                    "the new {} is being brought into the approved PRs",
+                    view.base_branch
+                )));
+            }
+        }
+        // Its pool makes it wait, so usage isn't asked for it yet.
+        let merging = snapshot.views.iter().any(|other| {
+            other.id != view.id
+                && other.state == QueueState::Merging
+                && lane_key(other) == lane_key(view)
+        });
+        if merging {
+            return Ok(None);
+        }
+        self.merge_refused(conn, &view.repo_id, now)
+    }
+}
+
+impl QueueHost<ConductorItem> for ConductorQueueHost {
+    fn describe(&self, item: &RunkonItem) -> ItemLabel {
+        self.state()
+            .labels
+            .get(&item.id)
+            .cloned()
+            .unwrap_or_else(|| ItemLabel {
+                title: format!("ticket {}", item.payload.ticket_id),
+                reference: None,
+            })
+    }
+
+    fn phases(&self) -> &Phases {
+        &self.phases
+    }
+
+    fn launch(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<PhaseLaunch> {
+        let conn = self.conn_to_start()?;
+        let item = self.get(&item.id)?.unwrap_or_else(|| item.clone());
+        let view = self.view(&conn, &item)?;
+        let workflow = match phase.name.as_str() {
+            RUN_PHASE => view.workflow.clone(),
+            _ => phase.workflow.clone(),
+        };
+        let inputs = self
+            .inputs(&conn, &view, phase)
+            .map_err(|e| start_error(e.to_string(), &e))?;
+        Ok(PhaseLaunch { workflow, inputs })
+    }
+
+    fn pool(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<PoolKey> {
+        if phase.name.as_str() != MERGE_PHASE {
+            return Ok(phase.pool.clone());
+        }
+        let conn = self.conn()?;
+        item_merge_pool(&conn, &item.payload).map_err(host_error)
+    }
+
+    /// A ticket is checked before its blockers are done, and nothing unblocked can block its
+    /// merge, so only its run waits for them.
+    fn blocker(&self, item: &RunkonItem, blocker: &ItemRef) -> HostResult<BlockerStatus> {
+        let ItemRef::External { kind, .. } = blocker else {
+            return Ok(BlockerStatus::Unknown);
+        };
+        if kind != TICKET_BLOCKERS {
+            return Ok(BlockerStatus::Unknown);
+        }
+        if item.next_phase().is_none_or(|p| p.as_str() != RUN_PHASE) {
+            return Ok(BlockerStatus::Done);
+        }
+        let conn = self.conn()?;
+        let view = self.view(&conn, item)?;
+        let snapshot = self.snapshot(&conn)?;
+        let live = snapshot.live_items();
+        let readiness = self
+            .with_lookup(|lookup| {
+                evaluate_with(&conn, &self.config, &view, lookup, &|ticket| {
+                    Ok(live.get(ticket).cloned())
+                })
+            })
+            .map_err(host_error)?;
+        if readiness.ready {
+            return Ok(BlockerStatus::Done);
+        }
+        let open: Vec<String> = readiness
+            .waiting_on
+            .iter()
+            .filter(|w| w.is_not_merged())
+            .map(|w| format!("{}#{}", w.repo_slug, w.source_id))
+            .collect();
+        Ok(if open.is_empty() {
+            BlockerStatus::Unknown
+        } else {
+            BlockerStatus::Open {
+                label: open.join(", "),
+            }
+        })
+    }
+
+    fn may_start(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        now: DateTime<Utc>,
+    ) -> HostResult<StartGate> {
+        let conn = self.conn()?;
+        let snapshot = self.snapshot(&conn)?;
+        let view = self.view(&conn, item)?;
+        let wait = match phase.name.as_str() {
+            CHECK_PHASE => self.check_waits(&snapshot, &view),
+            // Its worktree would be cut from a base that lacks that PR (#3806).
+            RUN_PHASE => {
+                match merge_ahead_where(&snapshot.views, &view, |id| snapshot.merge_at_gate(id)) {
+                    Some(ahead) => Some(format!(
+                        "{} merges into {} first",
+                        ahead.label(),
+                        ahead.base_branch
+                    )),
+                    None => self.run_just_ended(&conn, &snapshot, &view)?,
+                }
+            }
+            _ => self.merge_waits(&conn, &snapshot, item, &view, now)?,
+        };
+        Ok(match wait {
+            Some(reason) => StartGate::NotYet { reason },
+            None => StartGate::Go,
+        })
+    }
+
+    fn subject(&self, item: &RunkonItem) -> String {
+        item.payload.ticket_id.clone()
+    }
+
+    fn fingerprint(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<Option<String>> {
+        if phase.name.as_str() != CHECK_PHASE {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        let now = self.now();
+        if item.is_parked() {
+            self.held_fingerprint(&conn, item, now)
+        } else {
+            self.due_fingerprint(&conn, item, now)
+        }
+        .map_err(host_error)
+    }
+
+    fn admit(
+        &self,
+        item: &RunkonItem,
+        _pool: &PoolKey,
+        now: DateTime<Utc>,
+    ) -> HostResult<Admission> {
+        let conn = self.conn()?;
+        let checking = item.next_phase().is_some_and(|p| p.as_str() == CHECK_PHASE);
+        if !checking {
+            return self.admit_item(&conn, item, &item.payload.workflow, now);
+        }
+        // It won't run, so a usage hold must not keep the ticket here.
+        let view = self.view(&conn, item)?;
+        if self
+            .needs_no_check(&conn, &view)
+            .map_err(host_error)?
+            .is_some()
+        {
+            return Ok(Admission::Admitted);
+        }
+        self.admit_item(&conn, item, CHECK_WORKFLOW, now)
+    }
+
+    fn notify(&self, event: &QueueEvent) -> HostResult<()> {
+        self.deliver(event)
+    }
+
+    fn prepare(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<HashMap<String, String>> {
+        let conn = self.conn_to_start()?;
+        let admission = self.admission(item, phase);
+        match phase.name.as_str() {
+            CHECK_PHASE => {
+                if let Err(problem) = admission {
+                    let note = format!("not checked: {problem}; it starts unchecked");
+                    return Err(StartProblem::Unchecked(unchecked(note)).into_error());
+                }
+                self.prepare_check(&conn, item)?;
+            }
+            RUN_PHASE => {
+                admission.map_err(StartProblem::into_error)?;
+                self.prepare_run(&conn, item)?;
+            }
+            _ => {
+                admission.map_err(StartProblem::into_error)?;
+                let view = self.view(&conn, item)?;
+                self.needs_worktree(&conn, &view, "verify and merge its PR by hand")?;
+                // For rules that broke or changed since `may_start`. A hold found here puts
+                // the start off, and the next `may_start` holds it.
+                let held = merge_hold(&conn, &self.config, &view)
+                    .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
+                if let Some(reason) = held {
+                    return Err(QueueError::transient(person_merges(&reason)));
+                }
+            }
+        }
+        Ok(HashMap::new())
+    }
+
+    fn create_run(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        launch: &PhaseLaunch,
+    ) -> HostResult<String> {
+        let conn = self.conn_to_start()?;
+        // Afresh, with the worktree `prepare` made.
+        let item = self.get(&item.id)?.ok_or(QueueError::NotFound(item.id))?;
+        let view = self.view(&conn, &item)?;
+        let repo = self
+            .repo(&conn, &view.repo_id)
+            .map_err(|e| start_error(e.to_string(), &e))?;
+        let worktree = match phase.name.as_str() {
+            CHECK_PHASE => None,
+            _ => Some(self.needs_worktree(&conn, &view, "start it over")?),
+        };
+        let admitted = self
+            .admission(&item, phase)
+            .map_err(StartProblem::into_error)?;
+        let request = RunRequest {
+            item: &view,
+            repo: &repo,
+            worktree: worktree.as_ref(),
+            workflow: &launch.workflow,
+            inputs: &launch.inputs,
+            admitted: admitted.as_ref(),
+        };
+        let run_id = self
+            .launcher
+            .create_run(&conn, &self.config, &request)
+            .map_err(|e| {
+                let what = match phase.name.as_str() {
+                    CHECK_PHASE => return start_error(e.to_string(), &e),
+                    MERGE_PHASE => "merge",
+                    _ => "run",
+                };
+                let message = format!("starting the {what} for {}: {e}", view.label());
+                if is_busy(&e) {
+                    return QueueError::transient(message);
+                }
+                // As the live queue does: any failed launch is tried again.
+                StartProblem::Failed {
+                    message,
+                    may_pass: true,
+                }
+                .into_error()
+            })?;
+        // The run exists now, so nothing below may fail the start. runkon keeps the id in the
+        // phase; this copy outlives it.
+        let recorded = self.edit(&item.id, |p| match phase.name.as_str() {
+            CHECK_PHASE => {
+                p.runs.check = Some(run_id.clone());
+                p.check = None;
+            }
+            RUN_PHASE => {
+                p.runs.run = Some(run_id.clone());
+                p.already_fixed = None;
+                p.sign_off = None;
+                p.resume_from_step = None;
+                p.hold_merge = None;
+            }
+            _ => p.runs.merge = Some(run_id.clone()),
+        });
+        if let Err(e) = recorded {
+            tracing::warn!(
+                "queue: couldn't record run {run_id} of {}: {e}",
+                view.label()
+            );
+        }
+        Ok(run_id)
+    }
+
+    fn start_run(
+        &self,
+        _item: &RunkonItem,
+        _phase: &PhaseDef,
+        run_id: &str,
+        start: &RunStart,
+    ) -> HostResult<()> {
+        let conn = self.conn_to_start()?;
+        self.launcher.start_run(&conn, run_id, start).map_err(|e| {
+            StartProblem::Failed {
+                message: format!("starting run {run_id}: {e}"),
+                may_pass: true,
+            }
+            .into_error()
+        })
+    }
+
+    fn resume_run(&self, run_id: &str, resume: &RunResume) -> HostResult<()> {
+        let conn = self.conn()?;
+        self.launcher
+            .resume_run(&conn, run_id, resume)
+            .map_err(host_error)
+    }
+
+    fn run_ended(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        run: &WorkflowRun,
+    ) -> HostResult<RunVerdict> {
+        self.run_is_over(item, phase, &run.id)
+    }
+
+    fn run_missing(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        run_id: &str,
+    ) -> HostResult<RunVerdict> {
+        self.run_is_over(item, phase, run_id)
+    }
+
+    fn start_failed(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        error: &QueueError,
+    ) -> HostResult<StartVerdict> {
+        let problem = StartProblem::of(error);
+        if phase.name.as_str() == CHECK_PHASE {
+            let record = match problem {
+                Some(StartProblem::Unchecked(record)) => record.clone(),
+                Some(problem) => unchecked(check_not_started(&problem.to_string())),
+                None => unchecked(check_not_started(&error.to_string())),
+            };
+            let note = self.go_on_unchecked(item, record)?;
+            return Ok(StartVerdict::Skip { note });
+        }
+        let merging = phase.name.as_str() == MERGE_PHASE;
+        let what = if merging {
+            "couldn't start the merge"
+        } else {
+            "couldn't start"
+        };
+        let reason = match problem {
+            Some(StartProblem::Park(reason)) => reason.clone(),
+            Some(StartProblem::Failed {
+                message,
+                may_pass: false,
+            }) => format!("{what}: {message}"),
+            _ if !is_last_try(item) => return Ok(StartVerdict::Default),
+            _ => {
+                let message = problem.map_or_else(|| error.to_string(), ToString::to_string);
+                format!("{what} after {} attempts: {message}", tries(item))
+            }
+        };
+        if merging {
+            // After a sign-off the item still names the refused run; this merge has none.
+            self.edit(&item.id, |p| {
+                p.runs.merge = None;
+                p.sign_off = None;
+            })?;
+        }
+        Ok(StartVerdict::Fail { error: reason })
+    }
+}

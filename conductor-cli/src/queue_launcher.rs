@@ -1,0 +1,178 @@
+//! The real [`QueueLauncher`] of the queue on runkon-queue (#4020): usage admission, and runs
+//! created in this process and driven by the installed binary in their own.
+//!
+//! Nothing uses it yet: the live queue runs on [`CliQueueHost`](crate::queue_host::CliQueueHost)
+//! until #4021.
+
+use rusqlite::Connection;
+
+use conductor_core::config::Config;
+use conductor_core::error::{ConductorError, Result as CoreResult};
+use conductor_core::queue::runkon::launcher::{ResumeReason, RunResume, RunStart};
+use conductor_core::queue::runkon::{QueueLauncher, RunRequest};
+use conductor_core::queue::{self, QueueItem};
+use conductor_core::repo::Repo;
+use conductor_core::usage::admission::{admit_run_resume, AdmissionDecision};
+use conductor_core::workflow::{
+    create_pending_run, load_def_for_run, ConductorWorkflowRun, UsageAdmission,
+    WorkflowExecStandalone,
+};
+
+use crate::background::LaunchSpec;
+
+/// [`QueueLauncher`] over the real `gh`, git, usage probe and detached workflow launches.
+#[derive(Debug, Default)]
+pub struct CliQueueLauncher;
+
+impl QueueLauncher for CliQueueLauncher {
+    fn admit(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        workflow: &str,
+        repo: &Repo,
+    ) -> CoreResult<AdmissionDecision> {
+        crate::queue_host::admit_start(conn, config, workflow, repo)
+    }
+
+    fn admit_resume(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        run: &ConductorWorkflowRun,
+    ) -> CoreResult<Option<AdmissionDecision>> {
+        admit_run_resume(conn, config, run, false)
+    }
+
+    fn create_run(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        request: &RunRequest<'_>,
+    ) -> CoreResult<String> {
+        let repo = request.repo;
+        // The ready check has no worktree: it runs from the repo's checkout.
+        let working_dir = request
+            .worktree
+            .map_or(&repo.local_path, |worktree| &worktree.path);
+        let workflow = load_def_for_run(working_dir, &repo.local_path, request.workflow)?;
+        create_pending_run(&WorkflowExecStandalone {
+            worktree_id: request.worktree.map(|worktree| worktree.id.clone()),
+            ticket_id: Some(request.item.ticket_id.clone()),
+            repo_id: Some(repo.id.clone()),
+            inputs: request.inputs.clone(),
+            target_label: Some(repo.slug.clone()),
+            db_path: conductor_core::db::connection_db_path(conn),
+            usage_admission: match request.admitted {
+                Some(decision) => UsageAdmission::Admitted(Box::new(decision.clone())),
+                None => UsageAdmission::Check { force: false },
+            },
+            ..WorkflowExecStandalone::new(
+                config.clone(),
+                workflow,
+                working_dir.clone(),
+                repo.local_path.clone(),
+                Default::default(),
+            )
+        })
+    }
+
+    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> CoreResult<()> {
+        launch(&LaunchSpec::Start {
+            run_id: run_id.to_string(),
+            start: start.clone(),
+            db_path: conductor_core::db::connection_db_path(conn),
+        })
+    }
+
+    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> CoreResult<()> {
+        launch(&resume_spec(conn, run_id, resume))
+    }
+
+    fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64> {
+        conductor_core::github::detect_pr_number(&repo.remote_url, branch)
+    }
+
+    fn ticket_fingerprint(&self, repo: &Repo, item: &QueueItem) -> CoreResult<String> {
+        queue::check::github_fingerprint(repo, &item.ticket_source_id, &item.base_branch)
+    }
+}
+
+fn launch(spec: &LaunchSpec) -> CoreResult<()> {
+    crate::background::launch::launch(spec)
+        .map(|_| ())
+        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+}
+
+/// What the resumed run's process is told. Admission was checked by the runner, so none is made
+/// there.
+fn resume_spec(conn: &Connection, run_id: &str, resume: &RunResume) -> LaunchSpec {
+    let from_step = match &resume.reason {
+        ResumeReason::Retried { step } => step.clone(),
+        ResumeReason::Granted { .. } | ResumeReason::Died => None,
+    };
+    LaunchSpec::Resume {
+        run_id: run_id.to_string(),
+        from_step,
+        model: None,
+        db_path: conductor_core::db::connection_db_path(conn),
+        usage_admission: None,
+        queue: Some(resume.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conductor_core::test_helpers::open_test_db_file;
+
+    fn resume(reason: ResumeReason) -> RunResume {
+        RunResume {
+            reason,
+            pool_priority: 4,
+            agent_pool: None,
+            start_place: None,
+        }
+    }
+
+    #[test]
+    fn a_resume_names_the_step_of_a_retry_and_the_callers_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&db);
+        let step = Some("implement".to_string());
+        for (reason, want) in [
+            (ResumeReason::Retried { step: step.clone() }, step),
+            (ResumeReason::Retried { step: None }, None),
+            (ResumeReason::Died, None),
+        ] {
+            let resume = resume(reason);
+            let LaunchSpec::Resume {
+                run_id,
+                from_step,
+                db_path,
+                queue,
+                ..
+            } = resume_spec(&conn, "run-1", &resume)
+            else {
+                panic!("not a resume");
+            };
+            assert_eq!(run_id, "run-1");
+            assert_eq!(from_step, want);
+            assert_eq!(queue, Some(resume));
+            let path = db_path.expect("the caller's database");
+            assert_eq!(path.canonicalize().unwrap(), db.canonicalize().unwrap());
+        }
+    }
+
+    /// Under test no `conductor` binary is started, so a launch that gets that far fails.
+    #[test]
+    fn a_process_that_does_not_start_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_db_file(&dir.path().join("conductor.db"));
+        let resume = resume(ResumeReason::Died);
+        assert!(CliQueueLauncher
+            .resume_run(&conn, "run-1", &resume)
+            .is_err());
+    }
+}

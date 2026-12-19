@@ -18,7 +18,7 @@ use crate::worktree::WorktreeManager;
 use runkon_flow::dsl::WorkflowDef;
 
 use super::types::{
-    SpawnHeartbeatResumeParams, WorkflowExecStandalone, WorkflowResumeInput,
+    PendingRunStart, SpawnHeartbeatResumeParams, WorkflowExecStandalone, WorkflowResumeInput,
     WorkflowResumeStandalone,
 };
 use super::WorkflowResult;
@@ -907,7 +907,7 @@ fn build_rk_execution_state(args: RkStateArgs) -> runkon_flow::engine::Execution
         lease_generation: None,
         // The engine replaces this with its own gate resolver registry.
         gate_resolvers: Default::default(),
-        // conductor gives the engine no pool store, so a run takes no places and never suspends.
+        // The engine fills in its pool store, which only a queue's run has ([`run_pool_store`]).
         pools: Default::default(),
     }
 }
@@ -1084,6 +1084,23 @@ fn finalize_driver(
     }
 }
 
+/// The pool store of a run started by a queue, or `None` for any other run, whose steps then take
+/// no places. A queue's run says which pool its agent steps use or brings a place; a child run
+/// copies the pool from its parent's config.
+///
+/// Opened with no capacities of its own: the queue's runner recorded them in the database.
+fn run_pool_store(
+    db: &std::path::Path,
+    exec_config: &runkon_flow::types::WorkflowExecConfig,
+) -> Result<Option<Arc<dyn runkon_pool::PoolStore>>> {
+    if exec_config.agent_pool.is_none() && exec_config.start_place.is_none() {
+        return Ok(None);
+    }
+    let store = runkon_pool::SqlitePoolStore::open(db, Vec::new())
+        .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))?;
+    Ok(Some(Arc::new(store)))
+}
+
 /// Build a [`runkon_flow::FlowEngine`] with all gate resolvers registered.
 #[allow(clippy::too_many_arguments)]
 fn build_flow_engine(
@@ -1096,8 +1113,9 @@ fn build_flow_engine(
     workflow_name: &str,
     owner: String,
     smoke: Option<&super::SmokeStop>,
+    pools: Option<Arc<dyn runkon_pool::PoolStore>>,
 ) -> Result<runkon_flow::FlowEngine> {
-    flow_engine_builder_with_gates(
+    let builder = flow_engine_builder_with_gates(
         persistence,
         event_sinks,
         working_dir,
@@ -1106,7 +1124,11 @@ fn build_flow_engine(
         db,
         owner,
         smoke,
-    )
+    );
+    match pools {
+        Some(store) => builder.pool_store(store),
+        None => builder,
+    }
     .build()
     .map_err(|e| {
         ConductorError::Workflow(format!("failed to build engine for '{workflow_name}': {e}"))
@@ -1377,331 +1399,493 @@ fn usage_admission_for(
     }
 }
 
+/// What a run needs once its row exists, before its engine is built: the part
+/// [`execute_workflow_standalone`] and [`drive_pending_run`] share.
+struct RunSetup {
+    wf_run_id: String,
+    parent_run_id: String,
+    /// The run's inputs, with the ticket, repo and worktree variables.
+    inputs: HashMap<String, String>,
+    repo_id: Option<String>,
+    snapshot_json: String,
+    repo_owner: String,
+    ticket_id: Option<String>,
+}
+
+/// The database a run started with `params` lives in.
+fn exec_db_path(params: &WorkflowExecStandalone) -> std::path::PathBuf {
+    params
+        .db_path
+        .clone()
+        .unwrap_or_else(crate::config::db_path)
+}
+
+/// Resolve the pipeline once for the whole run: the pinned base its files come from, fetched on
+/// first use. A child run gets its parent's. Done before the database lock is taken, so a
+/// download never holds the shared connection.
+fn exec_pipeline(params: &WorkflowExecStandalone) -> Result<crate::pipeline::RunPipeline> {
+    match &params.pipeline {
+        Some(p) => Ok(p.clone()),
+        None => crate::pipeline::RunPipeline::resolve(
+            std::path::Path::new(&params.working_dir),
+            std::path::Path::new(&params.repo_path),
+            crate::pipeline::FetchPolicy::FetchIfMissing,
+        ),
+    }
+}
+
 /// Execute a workflow in a self-contained manner using `runkon_flow::FlowEngine::run()`.
 ///
 /// Opens its own database connection and builds all bridge adapters so the
 /// caller does not need to share a `&Connection` or know about internal engine
 /// types.  Designed for use in background threads (TUI, web, CLI sub-commands).
 pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<WorkflowResult> {
-    let db = params
-        .db_path
-        .clone()
-        .unwrap_or_else(crate::config::db_path);
+    let db = exec_db_path(params);
+    let shared_conn = Arc::new(std::sync::Mutex::new(crate::db::open_database(&db)?));
+    let pipeline = exec_pipeline(params)?;
 
-    let raw_conn = crate::db::open_database(&db)?;
-    let shared_conn = Arc::new(std::sync::Mutex::new(raw_conn));
-
-    let config = &params.config;
-    let workflow = &params.workflow;
-
-    // Resolve the pipeline once for the whole run: the pinned base its files come from,
-    // fetched on first use. A child run gets its parent's. Done before the database lock is
-    // taken, so a download never holds the shared connection.
-    let pipeline = match &params.pipeline {
-        Some(p) => p.clone(),
-        None => crate::pipeline::RunPipeline::resolve(
-            std::path::Path::new(&params.working_dir),
-            std::path::Path::new(&params.repo_path),
-            crate::pipeline::FetchPolicy::FetchIfMissing,
-        )?,
-    };
-
-    // -----------------------------------------------------------------------
     // Setup phase — acquire lock once, do all pre-run work, release.
-    // -----------------------------------------------------------------------
-    let (
-        wf_run_id,
-        parent_run_id,
-        merged_inputs,
-        effective_repo_id_owned,
-        snapshot_json,
-        repo_owner,
-        run_ticket_id,
-    ) = {
+    let setup = {
         let guard = lock_shared(&shared_conn)?;
-        let conn: &Connection = &guard;
-
-        let agent_mgr = AgentManager::new(conn);
-
-        // Validate agents, snippets, and schemas referenced by this workflow.
-        validate_workflow_resources(
-            workflow,
-            &params.working_dir,
-            &params.repo_path,
-            &params.extra_plugin_dirs,
-            &pipeline.fallback,
-        )?;
-
-        // The worktree the run targets, fetched once and reused for the ticket
-        // fill, the ticket resolution and the variable injection below.
-        let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
-            Some(wt_id) => {
-                Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
-            }
-            None => None,
-        };
-
-        // Fill the run's ticket, declared defaults and check required inputs
-        // before any DB row exists, so every launcher (MCP, CLI, web, TUI) gets
-        // the same inputs.
-        let mut defaulted_inputs = params.inputs.clone();
-        fill_ticket_id_input(
-            workflow,
-            &mut defaulted_inputs,
-            bound_ticket_id(params.ticket_id.as_deref(), fetched_worktree.as_ref()),
-        );
-        apply_workflow_input_defaults(workflow, &mut defaulted_inputs)?;
-        check_declared_inputs_resolved(workflow, &defaulted_inputs)?;
-
-        // Snapshot the definition.
-        let snapshot_json = serde_json::to_string(workflow).map_err(|e| {
-            ConductorError::Workflow(format!("Failed to serialize workflow definition: {e}"))
-        })?;
-
-        // Guard active runs at depth 0 only — child workflows (depth > 0) run
-        // concurrently with their parent and must not trigger this check.
-        // A smoke run never runs an agent and cancels only itself, so it is
-        // allowed beside the worktree's active run.
-        if params.depth == 0 && params.smoke.is_none() {
-            if let Some(ref wt_id) = params.worktree_id {
-                guard_active_run(conn, wt_id, params.force)?;
-            }
-        }
-
-        // The repo the run targets: derived from the worktree when not
-        // explicitly provided.
-        let effective_repo_id: Option<String> = params
-            .repo_id
-            .clone()
-            .or_else(|| fetched_worktree.as_ref().map(|wt| wt.repo_id.clone()));
-        let fetched_repo = match effective_repo_id {
-            Some(ref rid) => Some(crate::repo::RepoManager::new(conn, config).get_by_id(rid)?),
-            None => None,
-        };
-
-        // The run's ticket (#3711): the caller's, else the worktree's linked one,
-        // else the `ticket_id` input. Before admission and before any row exists,
-        // so an unknown ticket fails the run at start with nothing left behind.
-        let run_ticket = resolve_run_ticket(
-            conn,
-            params.ticket_id.as_deref(),
-            fetched_worktree.as_ref(),
-            fetched_repo.as_ref(),
-            &defaulted_inputs,
-            params.exec_config.dry_run || params.smoke.is_some(),
-        )?;
-        let run_ticket_id: Option<String> = run_ticket.as_ref().map(|rt| rt.ticket.id.clone());
-
-        let top_level_real_run =
-            params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run;
-
-        // Another repo's ticket (#3781). Child runs are exempt, so a `foreach` over
-        // another repo's tickets keeps working.
-        if top_level_real_run {
-            if let Some(ref repo) = fetched_repo {
-                refuse_foreign_ticket(
-                    conn,
-                    workflow,
-                    repo,
-                    run_ticket.as_ref(),
-                    &defaulted_inputs,
-                )?;
-            }
-            // An input naming another ticket than the one the run is bound to (#3953).
-            if let Some(rt) = run_ticket.as_ref().filter(|rt| !rt.from_input) {
-                refuse_mismatched_ticket_input(
-                    conn,
-                    fetched_repo.as_ref(),
-                    &rt.ticket,
-                    fetched_worktree.as_ref(),
-                    &defaulted_inputs,
-                )?;
-            }
-        }
-
-        // Usage admission (#3491): before any row exists, so a refusal leaves
-        // nothing behind. Top-level, non-smoke, non-dry runs only.
-        let usage_decision: Option<crate::usage::admission::AdmissionDecision> =
-            if top_level_real_run {
-                usage_admission_for(
-                    conn,
-                    config,
-                    &params.usage_admission,
-                    workflow,
-                    effective_repo_id.as_deref(),
-                    &params.repo_path,
-                    &params.working_dir,
-                )?
-            } else {
-                None
-            };
-
-        // Link an unlinked worktree to the run's ticket (#3711), so later runs and
-        // `conductor` commands see it too. Top-level real runs only, after admission
-        // passed; a failure only warns, since the run gets its ticket variables anyway.
-        if top_level_real_run {
-            if let (Some(rt), Some(wt)) = (run_ticket.as_ref(), fetched_worktree.as_ref()) {
-                if wt.ticket_id.is_none() && rt.ticket.repo_id == wt.repo_id {
-                    match crate::tickets::TicketSyncer::new(conn)
-                        .link_to_worktree(&rt.ticket.id, &wt.id)
-                    {
-                        Ok(()) => tracing::info!(
-                            "Linked worktree '{}' to ticket {} ({} #{})",
-                            wt.slug,
-                            rt.ticket.id,
-                            rt.ticket.source_type,
-                            rt.ticket.source_id
-                        ),
-                        Err(e) => tracing::warn!(
-                            "Could not link worktree '{}' to ticket {}: {e}; the run continues \
-                             with the ticket's variables",
-                            wt.slug,
-                            rt.ticket.id
-                        ),
-                    }
-                }
-            }
-        }
-
-        // Refresh the run's ticket from its source (#3883), so a run started after the
-        // issue was edited gets the edited text in its `ticket_*` inputs. Top-level real
-        // runs only, after admission passed; children read the row this updates. A
-        // failure keeps the stored copy and warns.
-        let run_ticket = if top_level_real_run {
-            run_ticket.map(|rt| RunTicket {
-                ticket: refresh_and_log_run_ticket(conn, rt.ticket, |ts, id| ts.fetch_one(id)),
-                from_input: rt.from_input,
-            })
-        } else {
-            run_ticket
-        };
-
-        // Create parent agent run.
-        let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
-        let parent_run = agent_mgr.create_run(
-            params.worktree_id.as_deref(),
-            &parent_prompt,
-            params.model.as_deref(),
-        )?;
-
-        let trigger_str = if params.triggered_by_hook {
-            "hook".to_string()
-        } else {
-            workflow.trigger.to_string()
-        };
-
-        let wf_run = crate::workflow::create_workflow_run_with_targets(
-            conn,
-            &workflow.name,
-            params.worktree_id.as_deref(),
-            run_ticket_id.as_deref(),
-            effective_repo_id.as_deref(),
-            &parent_run.id,
-            params.exec_config.dry_run || params.smoke.is_some(),
-            &trigger_str,
-            Some(&snapshot_json),
-            params.parent_workflow_run_id.as_deref(),
-            params.target_label.as_deref(),
-        )?;
-
-        // Record the pipeline base the run resolved; children and resumes rebuild from it.
-        crate::workflow::set_workflow_run_pipeline(conn, &wf_run.id, &pipeline)?;
-
-        // Write child run ID back to parent step immediately so TUI can drill in while running.
-        if let Some(ref step_id) = params.parent_step_id {
-            crate::workflow::update_step_child_run_id(conn, step_id, &wf_run.id)?;
-        }
-
-        // Notify any waiting caller of the freshly-created run ID.
-        if let Some(pair) = &params.run_id_notify {
-            let (lock, cvar) = pair.as_ref();
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(wf_run.id.clone());
-            cvar.notify_one();
-        }
-
-        // Persist default_bot_name so it can be restored on resume.
-        if let Some(ref bot_name) = params.default_bot_name {
-            crate::workflow::set_workflow_run_default_bot_name(conn, &wf_run.id, bot_name)?;
-        }
-
-        if let Some(ref d) = usage_decision {
-            crate::usage::admission::set_run_admission(conn, &wf_run.id, d)?;
-        }
-
-        // Persist loop iteration number for sub-workflow runs.
-        if params.iteration > 0 {
-            crate::workflow::set_workflow_run_iteration(conn, &wf_run.id, params.iteration as i64)?;
-        }
-
-        // Build merged inputs, injecting ticket/repo/worktree variables.
-        let mut merged_inputs = defaulted_inputs;
-        if let Some(ref rt) = run_ticket {
-            // A `ticket_id` input that names the run's ticket by issue number or `#N`
-            // becomes its ULID, as on a linked worktree, so `{{ticket_id}}` (and the
-            // child runs it is passed to) see the same value either way. An input
-            // naming a different ticket than the caller's or the link refuses a top-level
-            // real run (#3953); a child run, dry run or smoke leaves it as is.
-            if let Some(v) = merged_inputs.get_mut("ticket_id") {
-                if rt.from_input || input_names_ticket(v, &rt.ticket, fetched_repo.as_ref()) {
-                    *v = rt.ticket.id.clone();
-                }
-            }
-            inject_ticket_variables(&rt.ticket, &mut merged_inputs);
-        }
-        if let Some(ref repo) = fetched_repo {
-            inject_repo_variables(repo, &mut merged_inputs);
-        }
-        let repo_owner: String = fetched_repo
-            .as_ref()
-            .and_then(|r| crate::github::parse_github_remote(&r.remote_url))
-            .map(|(o, _)| o)
-            .unwrap_or_default();
-        if let Some(ref wt) = fetched_worktree {
-            let repo_for_wt = match fetched_repo.as_ref() {
-                Some(r) => std::borrow::Cow::Borrowed(r),
-                None => std::borrow::Cow::Owned(
-                    crate::repo::RepoManager::new(conn, config).get_by_id(&wt.repo_id)?,
-                ),
-            };
-            // Resolve the PR number once at workflow start (cwd-independent
-            // `gh pr list --repo <slug> --head <branch>`), so downstream
-            // scripts see `{{pr_number}}` deterministically — even on resume,
-            // when the engine's worktree-path resolution may have fallen back
-            // to the repo root and broken cwd-dependent `gh pr view`.
-            let pr_number = crate::github::detect_pr_number(&repo_for_wt.remote_url, &wt.branch);
-            inject_worktree_variables(
-                wt,
-                &repo_for_wt.default_branch,
-                pr_number,
-                &mut merged_inputs,
-            );
-        }
-
-        // Persist inputs.
-        if !merged_inputs.is_empty() {
-            crate::workflow::set_workflow_run_inputs(conn, &wf_run.id, &merged_inputs)?;
-        }
-
-        // Mark as running.
+        let setup = create_run(&guard, params, &pipeline, &mut None)?;
         crate::workflow::update_workflow_status(
-            conn,
-            &wf_run.id,
+            &guard,
+            &setup.wf_run_id,
             WorkflowRunStatus::Running,
             None,
             None,
         )?;
-
-        (
-            wf_run.id.clone(),
-            parent_run.id.clone(),
-            merged_inputs,
-            effective_repo_id,
-            snapshot_json,
-            repo_owner,
-            run_ticket_id,
-        )
-        // guard drops here — connection lock released
+        setup
     };
+    run_engine(params, None, &db, &shared_conn, pipeline, setup)
+}
+
+/// Create the run `params` describes and leave it `pending`, with no engine (#4020): a queue
+/// records the run's id before the process that drives it exists, so a crash in between leaves a
+/// run that can still be started and never a second one. [`drive_pending_run`] starts it.
+///
+/// Every check of a start is made here, usage admission included. A failure leaves no run
+/// behind that could still start: one whose row was already written is marked failed.
+pub fn create_pending_run(params: &WorkflowExecStandalone) -> Result<String> {
+    let conn = crate::db::open_database(&exec_db_path(params))?;
+    let pipeline = exec_pipeline(params)?;
+    let mut created = None;
+    create_run(&conn, params, &pipeline, &mut created)
+        .map(|setup| setup.wf_run_id)
+        .inspect_err(|e| {
+            let Some(run_id) = created else { return };
+            if let Err(e) = crate::workflow::fail_workflow_run(&conn, &run_id, &e.to_string()) {
+                tracing::warn!("failed to end the half-created run {run_id}: {e}");
+            }
+        })
+}
+
+/// Drive the run that [`create_pending_run`] made, in this process, with the place and pool
+/// `pending.start` carries. `None`, with nothing done, when the run isn't waiting for an engine
+/// any more: another process started it, or it was cancelled. So starting one run twice is
+/// harmless.
+///
+/// Everything else comes from the run's row, as for a resume. Admission and the active-run guard
+/// aren't repeated: the run passed them when it was created.
+pub fn drive_pending_run(pending: &PendingRunStart) -> Result<Option<WorkflowResult>> {
+    let run_id = pending.run_id.as_str();
+    let config = &pending.config;
+    let db = pending
+        .db_path
+        .clone()
+        .unwrap_or_else(crate::config::db_path);
+    let shared_conn = Arc::new(std::sync::Mutex::new(crate::db::open_database(&db)?));
+    let (params, setup, recorded) = {
+        let guard = lock_shared(&shared_conn)?;
+        let run = crate::workflow::get_workflow_run(&guard, run_id)?.ok_or_else(|| {
+            ConductorError::WorkflowRunNotFound {
+                id: run_id.to_string(),
+            }
+        })?;
+        let recorded = crate::workflow::get_workflow_run_pipeline(&guard, run_id)?;
+        let (mut params, setup) = pending_run_setup(&guard, config, &run)?;
+        params.db_path = Some(db.clone());
+        params.conductor_bin_dir = pending.conductor_bin_dir.clone();
+        (params, setup, recorded)
+    };
+    // The base the run recorded when it was created, not what `pipeline.toml` pins by now.
+    let pipeline = crate::pipeline::RunPipeline::from_recorded_row(
+        recorded.as_ref(),
+        std::path::Path::new(&params.working_dir),
+        std::path::Path::new(&params.repo_path),
+        crate::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+    // Last, so a failure before it leaves the run pending and startable.
+    let claimed = {
+        let guard = lock_shared(&shared_conn)?;
+        crate::workflow::claim_pending_run(&guard, run_id)?
+    };
+    if !claimed {
+        tracing::info!("run {run_id} is no longer pending; leaving it to its owner");
+        return Ok(None);
+    }
+    run_engine(
+        &params,
+        Some(&pending.start),
+        &db,
+        &shared_conn,
+        pipeline,
+        setup,
+    )
+    .map(Some)
+}
+
+/// The parameters and [`RunSetup`] of a run whose row was written earlier.
+fn pending_run_setup(
+    conn: &Connection,
+    config: &Config,
+    run: &crate::workflow::ConductorWorkflowRun,
+) -> Result<(WorkflowExecStandalone, RunSetup)> {
+    let cant_start = |why: &str| {
+        ConductorError::Workflow(format!("workflow run '{}' can't be started: {why}", run.id))
+    };
+    let snapshot_json = run
+        .definition_snapshot
+        .clone()
+        .ok_or_else(|| cant_start("it has no definition snapshot"))?;
+    let repo_id = run
+        .repo_id
+        .as_deref()
+        .ok_or_else(|| cant_start("it has no registered repo"))?;
+    let repo = crate::repo::RepoManager::new(conn, config).get_by_id(repo_id)?;
+    let working_dir = match run.worktree_id.as_deref() {
+        Some(id) => WorktreeManager::new(conn, config).get_by_id(id)?.path,
+        None => repo.local_path.clone(),
+    };
+    let params = WorkflowExecStandalone {
+        worktree_id: run.worktree_id.clone(),
+        ticket_id: run.ticket_id.clone(),
+        repo_id: run.repo_id.clone(),
+        target_label: run.target_label.clone(),
+        default_bot_name: run.default_bot_name.clone(),
+        ..WorkflowExecStandalone::new(
+            config.clone(),
+            deserialize_workflow_snapshot(&snapshot_json)?,
+            working_dir,
+            repo.local_path.clone(),
+            runkon_flow::types::WorkflowExecConfig {
+                dry_run: run.dry_run,
+                ..Default::default()
+            },
+        )
+    };
+    let setup = RunSetup {
+        wf_run_id: run.id.clone(),
+        parent_run_id: run.parent_run_id.clone(),
+        inputs: run.inputs.clone(),
+        repo_id: run.repo_id.clone(),
+        snapshot_json,
+        repo_owner: crate::github::parse_github_remote(&repo.remote_url)
+            .map(|(owner, _)| owner)
+            .unwrap_or_default(),
+        ticket_id: run.ticket_id.clone(),
+    };
+    Ok((params, setup))
+}
+
+/// Check that the run `params` describes may start, and write its row and everything recorded
+/// on it. The run is left `pending`. `created` gets its id as soon as the row exists, for a
+/// caller that cleans up after an error.
+fn create_run(
+    conn: &Connection,
+    params: &WorkflowExecStandalone,
+    pipeline: &crate::pipeline::RunPipeline,
+    created: &mut Option<String>,
+) -> Result<RunSetup> {
+    let config = &params.config;
+    let workflow = &params.workflow;
+
+    let agent_mgr = AgentManager::new(conn);
+
+    // Validate agents, snippets, and schemas referenced by this workflow.
+    validate_workflow_resources(
+        workflow,
+        &params.working_dir,
+        &params.repo_path,
+        &params.extra_plugin_dirs,
+        &pipeline.fallback,
+    )?;
+
+    // The worktree the run targets, fetched once and reused for the ticket
+    // fill, the ticket resolution and the variable injection below.
+    let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
+        Some(wt_id) => Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?),
+        None => None,
+    };
+
+    // Fill the run's ticket, declared defaults and check required inputs
+    // before any DB row exists, so every launcher (MCP, CLI, web, TUI) gets
+    // the same inputs.
+    let mut defaulted_inputs = params.inputs.clone();
+    fill_ticket_id_input(
+        workflow,
+        &mut defaulted_inputs,
+        bound_ticket_id(params.ticket_id.as_deref(), fetched_worktree.as_ref()),
+    );
+    apply_workflow_input_defaults(workflow, &mut defaulted_inputs)?;
+    check_declared_inputs_resolved(workflow, &defaulted_inputs)?;
+
+    // Snapshot the definition.
+    let snapshot_json = serde_json::to_string(workflow).map_err(|e| {
+        ConductorError::Workflow(format!("Failed to serialize workflow definition: {e}"))
+    })?;
+
+    // Guard active runs at depth 0 only — child workflows (depth > 0) run
+    // concurrently with their parent and must not trigger this check.
+    // A smoke run never runs an agent and cancels only itself, so it is
+    // allowed beside the worktree's active run.
+    if params.depth == 0 && params.smoke.is_none() {
+        if let Some(ref wt_id) = params.worktree_id {
+            guard_active_run(conn, wt_id, params.force)?;
+        }
+    }
+
+    // The repo the run targets: derived from the worktree when not
+    // explicitly provided.
+    let effective_repo_id: Option<String> = params
+        .repo_id
+        .clone()
+        .or_else(|| fetched_worktree.as_ref().map(|wt| wt.repo_id.clone()));
+    let fetched_repo = match effective_repo_id {
+        Some(ref rid) => Some(crate::repo::RepoManager::new(conn, config).get_by_id(rid)?),
+        None => None,
+    };
+
+    // The run's ticket (#3711): the caller's, else the worktree's linked one,
+    // else the `ticket_id` input. Before admission and before any row exists,
+    // so an unknown ticket fails the run at start with nothing left behind.
+    let run_ticket = resolve_run_ticket(
+        conn,
+        params.ticket_id.as_deref(),
+        fetched_worktree.as_ref(),
+        fetched_repo.as_ref(),
+        &defaulted_inputs,
+        params.exec_config.dry_run || params.smoke.is_some(),
+    )?;
+    let run_ticket_id: Option<String> = run_ticket.as_ref().map(|rt| rt.ticket.id.clone());
+
+    let top_level_real_run =
+        params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run;
+
+    // Another repo's ticket (#3781). Child runs are exempt, so a `foreach` over
+    // another repo's tickets keeps working.
+    if top_level_real_run {
+        if let Some(ref repo) = fetched_repo {
+            refuse_foreign_ticket(conn, workflow, repo, run_ticket.as_ref(), &defaulted_inputs)?;
+        }
+        // An input naming another ticket than the one the run is bound to (#3953).
+        if let Some(rt) = run_ticket.as_ref().filter(|rt| !rt.from_input) {
+            refuse_mismatched_ticket_input(
+                conn,
+                fetched_repo.as_ref(),
+                &rt.ticket,
+                fetched_worktree.as_ref(),
+                &defaulted_inputs,
+            )?;
+        }
+    }
+
+    // Usage admission (#3491): before any row exists, so a refusal leaves
+    // nothing behind. Top-level, non-smoke, non-dry runs only.
+    let usage_decision: Option<crate::usage::admission::AdmissionDecision> = if top_level_real_run {
+        usage_admission_for(
+            conn,
+            config,
+            &params.usage_admission,
+            workflow,
+            effective_repo_id.as_deref(),
+            &params.repo_path,
+            &params.working_dir,
+        )?
+    } else {
+        None
+    };
+
+    // Link an unlinked worktree to the run's ticket (#3711), so later runs and
+    // `conductor` commands see it too. Top-level real runs only, after admission
+    // passed; a failure only warns, since the run gets its ticket variables anyway.
+    if top_level_real_run {
+        if let (Some(rt), Some(wt)) = (run_ticket.as_ref(), fetched_worktree.as_ref()) {
+            if wt.ticket_id.is_none() && rt.ticket.repo_id == wt.repo_id {
+                match crate::tickets::TicketSyncer::new(conn)
+                    .link_to_worktree(&rt.ticket.id, &wt.id)
+                {
+                    Ok(()) => tracing::info!(
+                        "Linked worktree '{}' to ticket {} ({} #{})",
+                        wt.slug,
+                        rt.ticket.id,
+                        rt.ticket.source_type,
+                        rt.ticket.source_id
+                    ),
+                    Err(e) => tracing::warn!(
+                        "Could not link worktree '{}' to ticket {}: {e}; the run continues \
+                         with the ticket's variables",
+                        wt.slug,
+                        rt.ticket.id
+                    ),
+                }
+            }
+        }
+    }
+
+    // Refresh the run's ticket from its source (#3883), so a run started after the
+    // issue was edited gets the edited text in its `ticket_*` inputs. Top-level real
+    // runs only, after admission passed; children read the row this updates. A
+    // failure keeps the stored copy and warns.
+    let run_ticket = if top_level_real_run {
+        run_ticket.map(|rt| RunTicket {
+            ticket: refresh_and_log_run_ticket(conn, rt.ticket, |ts, id| ts.fetch_one(id)),
+            from_input: rt.from_input,
+        })
+    } else {
+        run_ticket
+    };
+
+    // Create parent agent run.
+    let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
+    let parent_run = agent_mgr.create_run(
+        params.worktree_id.as_deref(),
+        &parent_prompt,
+        params.model.as_deref(),
+    )?;
+
+    let trigger_str = if params.triggered_by_hook {
+        "hook".to_string()
+    } else {
+        workflow.trigger.to_string()
+    };
+
+    let wf_run = crate::workflow::create_workflow_run_with_targets(
+        conn,
+        &workflow.name,
+        params.worktree_id.as_deref(),
+        run_ticket_id.as_deref(),
+        effective_repo_id.as_deref(),
+        &parent_run.id,
+        params.exec_config.dry_run || params.smoke.is_some(),
+        &trigger_str,
+        Some(&snapshot_json),
+        params.parent_workflow_run_id.as_deref(),
+        params.target_label.as_deref(),
+    )?;
+
+    *created = Some(wf_run.id.clone());
+
+    // Record the pipeline base the run resolved; children and resumes rebuild from it.
+    crate::workflow::set_workflow_run_pipeline(conn, &wf_run.id, pipeline)?;
+
+    // Write child run ID back to parent step immediately so TUI can drill in while running.
+    if let Some(ref step_id) = params.parent_step_id {
+        crate::workflow::update_step_child_run_id(conn, step_id, &wf_run.id)?;
+    }
+
+    // Notify any waiting caller of the freshly-created run ID.
+    if let Some(pair) = &params.run_id_notify {
+        let (lock, cvar) = pair.as_ref();
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(wf_run.id.clone());
+        cvar.notify_one();
+    }
+
+    // Persist default_bot_name so it can be restored on resume.
+    if let Some(ref bot_name) = params.default_bot_name {
+        crate::workflow::set_workflow_run_default_bot_name(conn, &wf_run.id, bot_name)?;
+    }
+
+    if let Some(ref d) = usage_decision {
+        crate::usage::admission::set_run_admission(conn, &wf_run.id, d)?;
+    }
+
+    // Persist loop iteration number for sub-workflow runs.
+    if params.iteration > 0 {
+        crate::workflow::set_workflow_run_iteration(conn, &wf_run.id, params.iteration as i64)?;
+    }
+
+    // Build merged inputs, injecting ticket/repo/worktree variables.
+    let mut merged_inputs = defaulted_inputs;
+    if let Some(ref rt) = run_ticket {
+        // A `ticket_id` input that names the run's ticket by issue number or `#N`
+        // becomes its ULID, as on a linked worktree, so `{{ticket_id}}` (and the
+        // child runs it is passed to) see the same value either way. An input
+        // naming a different ticket than the caller's or the link refuses a top-level
+        // real run (#3953); a child run, dry run or smoke leaves it as is.
+        if let Some(v) = merged_inputs.get_mut("ticket_id") {
+            if rt.from_input || input_names_ticket(v, &rt.ticket, fetched_repo.as_ref()) {
+                *v = rt.ticket.id.clone();
+            }
+        }
+        inject_ticket_variables(&rt.ticket, &mut merged_inputs);
+    }
+    if let Some(ref repo) = fetched_repo {
+        inject_repo_variables(repo, &mut merged_inputs);
+    }
+    let repo_owner: String = fetched_repo
+        .as_ref()
+        .and_then(|r| crate::github::parse_github_remote(&r.remote_url))
+        .map(|(o, _)| o)
+        .unwrap_or_default();
+    if let Some(ref wt) = fetched_worktree {
+        let repo_for_wt = match fetched_repo.as_ref() {
+            Some(r) => std::borrow::Cow::Borrowed(r),
+            None => std::borrow::Cow::Owned(
+                crate::repo::RepoManager::new(conn, config).get_by_id(&wt.repo_id)?,
+            ),
+        };
+        // Resolve the PR number once at workflow start (cwd-independent
+        // `gh pr list --repo <slug> --head <branch>`), so downstream
+        // scripts see `{{pr_number}}` deterministically — even on resume,
+        // when the engine's worktree-path resolution may have fallen back
+        // to the repo root and broken cwd-dependent `gh pr view`.
+        let pr_number = crate::github::detect_pr_number(&repo_for_wt.remote_url, &wt.branch);
+        inject_worktree_variables(
+            wt,
+            &repo_for_wt.default_branch,
+            pr_number,
+            &mut merged_inputs,
+        );
+    }
+
+    // Persist inputs.
+    if !merged_inputs.is_empty() {
+        crate::workflow::set_workflow_run_inputs(conn, &wf_run.id, &merged_inputs)?;
+    }
+
+    Ok(RunSetup {
+        wf_run_id: wf_run.id.clone(),
+        parent_run_id: parent_run.id.clone(),
+        inputs: merged_inputs,
+        repo_id: effective_repo_id,
+        snapshot_json,
+        repo_owner,
+        ticket_id: run_ticket_id,
+    })
+}
+
+/// Build the engine of the run in `setup` and drive it to its end. `start` is what a queue
+/// hands over with the run (#4020); without it the run takes no places.
+fn run_engine(
+    params: &WorkflowExecStandalone,
+    start: Option<&runkon_queue::RunStart>,
+    db: &std::path::Path,
+    shared_conn: &Arc<std::sync::Mutex<Connection>>,
+    pipeline: crate::pipeline::RunPipeline,
+    setup: RunSetup,
+) -> Result<WorkflowResult> {
+    let RunSetup {
+        wf_run_id,
+        parent_run_id,
+        inputs: merged_inputs,
+        repo_id: effective_repo_id_owned,
+        snapshot_json,
+        repo_owner,
+        ticket_id: run_ticket_id,
+    } = setup;
+    let config = &params.config;
+    let workflow = &params.workflow;
 
     // -----------------------------------------------------------------------
     // Build the runkon-flow engine and execution state.
@@ -1714,7 +1898,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         &pipeline,
         &params.working_dir,
         &params.repo_path,
-        &db,
+        db,
         &wf_run_id,
     );
     let RkEngineComponents {
@@ -1723,8 +1907,8 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         child_runner,
     } = build_rk_engine_components(
         config,
-        &shared_conn,
-        &db,
+        shared_conn,
+        db,
         params.target_label.clone(),
         params.triggered_by_hook,
         params.runtime.clone(),
@@ -1734,7 +1918,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
-        Arc::clone(&shared_conn),
+        Arc::clone(shared_conn),
         config,
         effective_repo_id_owned.clone(),
     ));
@@ -1771,6 +1955,10 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     );
 
     let mut rk_exec_config = params.exec_config.clone();
+    if let Some(start) = start {
+        start.apply(&mut rk_exec_config);
+    }
+    let pools = run_pool_store(db, &rk_exec_config)?;
     if params.smoke.is_some() {
         // A smoke run is an engine dry run: runkon skips every script step
         // ("dry-run: script not executed") and auto-approves gates, so nothing
@@ -1811,21 +1999,22 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         params.working_dir.clone(),
         params.default_bot_name.clone(),
         config.clone(),
-        &db,
+        db,
         &workflow.name,
         repo_owner,
         params.smoke.as_ref(),
+        pools,
     )?;
 
     let smoke_stop = params.smoke.as_ref().and_then(|s| s.stopped_at());
     let exec_started = chrono::Utc::now();
     let usage_watch = UsageLimitWatch {
-        shared_conn: &shared_conn,
+        shared_conn,
         config,
         run_id: &wf_run_id,
         since: exec_started,
         conductor_bin_dir: params.conductor_bin_dir.clone(),
-        db_path: db.clone(),
+        db_path: db.to_path_buf(),
         enabled: params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run,
     };
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
@@ -1842,7 +2031,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
                 // Belt-and-braces: kill any subprocess PIDs the dead engine left
                 // behind. signal_lease_abort fires registry.cancel, but this
                 // ensures termination even if the cancel path had no PID.
-                terminate_subprocesses_on_lease_lost(&shared_conn, &wf_run_id, "run");
+                terminate_subprocesses_on_lease_lost(shared_conn, &wf_run_id, "run");
             }
             if matches!(
                 &e,
@@ -1851,7 +2040,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
                 )
             ) {
                 if let Some(point) = &smoke_stop {
-                    match lock_shared(&shared_conn) {
+                    match lock_shared(shared_conn) {
                         Ok(guard) => cancel_smoke_driver(
                             &AgentManager::new(&guard),
                             &parent_run_id,
@@ -1867,11 +2056,16 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         }
     };
 
+    // Waiting for a pool place isn't an ending: the queue's runner resumes the run.
+    if rk_result.suspended.is_some() {
+        return Ok(rk_result);
+    }
+
     // Close the parent agent run. It was created without a subprocess_pid (workflow
     // parent runs never spawn a subprocess), so the orphan reaper would sweep it the
     // moment the workflow_run becomes terminal unless we explicitly mark it done here.
     {
-        let guard = lock_shared(&shared_conn)?;
+        let guard = lock_shared(shared_conn)?;
         finalize_driver(
             &AgentManager::new(&guard),
             &parent_run_id,
@@ -1937,6 +2131,24 @@ pub fn validate_resume_preconditions(
 /// Resume a workflow in a self-contained manner: opens its own database
 /// connection. Designed for use in background threads.
 pub fn resume_workflow_standalone(params: &WorkflowResumeStandalone) -> Result<WorkflowResult> {
+    resume_standalone(params, &Default::default())
+}
+
+/// [`resume_workflow_standalone`] with the place and pool the queue's runner resumes the run
+/// with (#4020).
+pub fn resume_run_in_pools(
+    params: &WorkflowResumeStandalone,
+    resume: &runkon_queue::RunResume,
+) -> Result<WorkflowResult> {
+    let mut pools = runkon_flow::types::WorkflowExecConfig::default();
+    resume.apply(&mut pools);
+    resume_standalone(params, &pools)
+}
+
+fn resume_standalone(
+    params: &WorkflowResumeStandalone,
+    pools: &runkon_flow::types::WorkflowExecConfig,
+) -> Result<WorkflowResult> {
     let db = params
         .db_path
         .clone()
@@ -1956,7 +2168,7 @@ pub fn resume_workflow_standalone(params: &WorkflowResumeStandalone) -> Result<W
         usage_admission: params.usage_admission.clone(),
     };
 
-    resume_workflow(&input)
+    resume_workflow_with(&input, pools)
 }
 
 /// Build the standard [`WorkflowResumeStandalone`] for a watchdog-spawned resume.
@@ -2109,6 +2321,15 @@ pub fn spawn_claimed_runs(
 /// the skip set from completed steps, resets failed steps to pending, and
 /// re-enters the execution loop.
 pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult> {
+    resume_workflow_with(input, &Default::default())
+}
+
+/// [`resume_workflow`], taking the run's pool settings (`agent_pool`, `pool_priority` and
+/// `start_place`) from `pools`. Its other fields aren't read.
+pub(crate) fn resume_workflow_with(
+    input: &WorkflowResumeInput<'_>,
+    pools: &runkon_flow::types::WorkflowExecConfig,
+) -> Result<WorkflowResult> {
     let config = input.config;
     let db = input.db_path.clone().unwrap_or_else(crate::config::db_path);
     let raw_conn = crate::db::open_database(&db)?;
@@ -2478,6 +2699,9 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         model: input.model.map(String::from),
         exec_config: runkon_flow::types::WorkflowExecConfig {
             shutdown: input.shutdown.clone(),
+            agent_pool: pools.agent_pool.clone(),
+            pool_priority: pools.pool_priority,
+            start_place: pools.start_place.clone(),
             ..runkon_flow::types::WorkflowExecConfig::default()
         },
         inputs: resume_inputs,
@@ -2502,6 +2726,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         &wf_run.workflow_name,
         repo_owner,
         None,
+        run_pool_store(&db, pools)?,
     )?;
 
     let exec_started = chrono::Utc::now();
@@ -2534,7 +2759,10 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         }
     };
 
-    usage_watch.on_result(rk_result.all_succeeded);
+    // Waiting for a pool place isn't a failure: the queue's runner resumes the run again.
+    if rk_result.suspended.is_none() {
+        usage_watch.on_result(rk_result.all_succeeded);
+    }
 
     Ok(rk_result)
 }
@@ -2578,6 +2806,32 @@ mod tests {
             extensions,
             suspended: None,
         }
+    }
+
+    #[test]
+    fn only_a_run_with_a_pool_or_a_place_opens_a_pool_store() {
+        use runkon_flow::types::WorkflowExecConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pools.db");
+        let opens = |config: &WorkflowExecConfig| super::run_pool_store(&db, config).unwrap();
+
+        assert!(opens(&WorkflowExecConfig::default()).is_none());
+        let pooled = WorkflowExecConfig {
+            agent_pool: Some(runkon_pool::PoolKey::new("agent")),
+            ..Default::default()
+        };
+        assert!(opens(&pooled).is_some());
+        let placed = WorkflowExecConfig {
+            start_place: Some(runkon_pool::Place {
+                pool: runkon_pool::PoolKey::new("agent"),
+                holder: runkon_pool::Holder::run("r", "start"),
+                token: "t".into(),
+                generation: 1,
+                lease_until: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+        assert!(opens(&placed).is_some());
     }
 
     #[test]

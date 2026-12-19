@@ -1411,6 +1411,25 @@ fn every_produced_event_matches_registry() {
         }),
         "queue_not_ready_event",
     );
+    for name in [
+        "pool.granted",
+        "pool.waiting",
+        "run.suspended",
+        "run.resumed",
+    ] {
+        check(
+            crate::notify::queue::pool_or_run_event(&crate::notify::PoolOrRunEvent {
+                name,
+                repo_slug: "",
+                ticket: "",
+                pool: "agent",
+                run_id: "r",
+                step: "",
+                reason: "died",
+            }),
+            "pool_or_run_event",
+        );
+    }
 
     for spec in EVENTS {
         assert!(
@@ -1419,6 +1438,40 @@ fn every_produced_event_matches_registry() {
             spec.name
         );
     }
+}
+
+#[test]
+fn a_bare_star_does_not_ask_for_pool_and_run_events() {
+    use crate::notify::catalog::opts_in;
+
+    for (on, kind, gets) in [
+        ("*", "pool.granted", false),
+        ("*:root", "run.resumed", false),
+        ("*, queue.*", "run.suspended", false),
+        ("pool.*", "pool.waiting", true),
+        ("*, run.resumed", "run.resumed", true),
+        ("*", "queue.empty", true),
+        ("*", "workflow_run.failed", true),
+    ] {
+        assert_eq!(opts_in(on, kind), gets, "{on} for {kind}");
+    }
+
+    let conn = crate::test_helpers::create_test_conn();
+    let hooks = ["*", "pool.*"].map(|on| HookConfig {
+        on: on.into(),
+        run: Some("true".into()),
+        ..Default::default()
+    });
+    let hooks = NotifyHooks::user_only(&hooks);
+    let names = |kind: &str| -> Vec<String> {
+        hooks
+            .effective(&conn, "", kind)
+            .into_iter()
+            .map(|h| h.on)
+            .collect()
+    };
+    assert_eq!(names("pool.granted"), ["pool.*"]);
+    assert_eq!(names("queue.empty"), ["*", "pool.*"]);
 }
 
 #[test]

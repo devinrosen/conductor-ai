@@ -8,6 +8,8 @@ mod hooks;
 mod manager;
 mod output;
 #[cfg(unix)]
+mod pending_runs;
+#[cfg(unix)]
 mod pipeline_base;
 #[cfg(unix)]
 mod pipeline_markers;

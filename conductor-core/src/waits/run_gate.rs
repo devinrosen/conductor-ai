@@ -331,6 +331,7 @@ mod tests {
         gate(&conn, "stop", "child", "human_approval", "waiting");
         let wait = crate::workflow::WaitingOn::Person(crate::workflow::GateWait {
             run_id: "child".into(),
+            step_id: None,
             gate_name: "human_approval".into(),
             kind: crate::workflow::GateKind::HumanApproval,
             prompt: None,
