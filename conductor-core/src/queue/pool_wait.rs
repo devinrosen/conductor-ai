@@ -51,7 +51,7 @@ pub(crate) fn pool_wait(conn: &Connection, root_run_id: &str) -> Result<Option<P
     if run.status != WorkflowRunStatus::Waiting {
         return Ok(None);
     }
-    Ok(match run.waiting_on {
+    Ok(match run.waiting_on.clone() {
         Some(WaitingOn::Resource {
             run_id,
             pool,

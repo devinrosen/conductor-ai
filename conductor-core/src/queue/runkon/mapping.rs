@@ -777,7 +777,7 @@ fn after_ended_text(other: &str, end: AfterEnd, reason: Option<&ParkReason>) -> 
         (AfterEnd::OtherNeedsPerson, _) => {
             format!("{other}, which it waited on, needs a person")
         }
-        (AfterEnd::OtherFailed, reason) => {
+        (AfterEnd::OtherFailed, _) => {
             let why = reason
                 .map(|r| park_text(r, None))
                 .filter(|r| !r.trim().is_empty())
