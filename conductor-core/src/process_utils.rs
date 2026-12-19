@@ -224,13 +224,15 @@ pub fn pid_was_recycled(_pid: u32, _recorded_started_at: &str) -> bool {
     false
 }
 
-/// Reads a `struct timeval` sysctl by name. `None` on any error, a short read or a
-/// zero time (the kernel reports `kern.waketime` as zero when the machine has never
-/// slept).
-#[cfg(target_os = "macos")]
-fn sysctl_timeval(name: &std::ffi::CStr) -> Option<std::time::SystemTime> {
-    use std::time::{Duration, SystemTime};
+/// What a `struct timeval` sysctl read gave: the value and how many bytes the kernel
+/// wrote, or the OS error.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+type TimevalRead = std::io::Result<(libc::timeval, usize)>;
 
+/// Reads a `struct timeval` sysctl by name. [`parse_timeval`] decides whether the
+/// answer is usable.
+#[cfg(target_os = "macos")]
+fn read_timeval(name: &std::ffi::CStr) -> TimevalRead {
     let mut tv = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -248,34 +250,91 @@ fn sysctl_timeval(name: &std::ffi::CStr) -> Option<std::time::SystemTime> {
         )
     };
     if ret != 0 {
-        tracing::warn!(
-            sysctl = %name.to_string_lossy(),
-            error = %std::io::Error::last_os_error(),
-            "sysctlbyname failed; the wake-time lease guard (#3551) may be disabled"
-        );
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
-    if size != std::mem::size_of::<libc::timeval>() || tv.tv_sec <= 0 {
-        tracing::warn!(
-            sysctl = %name.to_string_lossy(),
-            size,
-            tv_sec = tv.tv_sec,
-            "sysctl returned an unusable timeval; the wake-time lease guard (#3551) may be disabled"
-        );
-        return None;
+    Ok((tv, size))
+}
+
+/// Classifies a [`TimevalRead`]: a time, `Ok(None)` for a zero time, or `Err` with the
+/// reason when the read failed or its answer is malformed.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn parse_timeval(read: TimevalRead) -> Result<Option<std::time::SystemTime>, String> {
+    let (tv, size) = read.map_err(|e| format!("read failed: {e}"))?;
+    // Checked before the zero time: the buffer starts zeroed, so a short read would
+    // otherwise pass for one.
+    if size != std::mem::size_of::<libc::timeval>() {
+        return Err(format!("unexpected size: size={size}"));
+    }
+    if tv.tv_sec == 0 && tv.tv_usec == 0 {
+        return Ok(None);
+    }
+    if tv.tv_sec <= 0 {
+        return Err(format!(
+            "unusable time: size={size} tv_sec={} tv_usec={}",
+            tv.tv_sec, tv.tv_usec
+        ));
     }
     let nanos = (tv.tv_usec.max(0) as u32).saturating_mul(1_000);
-    Some(SystemTime::UNIX_EPOCH + Duration::new(tv.tv_sec as u64, nanos))
+    Ok(Some(
+        std::time::SystemTime::UNIX_EPOCH + Duration::new(tv.tv_sec as u64, nanos),
+    ))
+}
+
+/// When the machine last woke, or when it booted if it hasn't slept since (the kernel
+/// then reports a zero wake time) or the wake time is unusable. `None` when the boot
+/// time is needed and unusable too; a zero boot time is never normal.
+///
+/// The queue runner asks at every poll, so each sysctl's fault is logged once per
+/// `Once`. They are separate so that a wake-time fault, which still leaves the boot
+/// time, can't hide a boot-time fault, which disables the lease guard.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn awake_since(
+    wake: TimevalRead,
+    boot: impl FnOnce() -> TimevalRead,
+    wake_logged: &std::sync::Once,
+    boot_logged: &std::sync::Once,
+) -> Option<std::time::SystemTime> {
+    match parse_timeval(wake) {
+        Ok(Some(woke)) => return Some(woke),
+        Ok(None) => {}
+        Err(reason) => wake_logged.call_once(|| {
+            tracing::warn!(
+                %reason,
+                "kern.waketime is unusable; the wake-time lease guard (#3551) counts from the boot time instead"
+            );
+        }),
+    }
+    let reason = match parse_timeval(boot()) {
+        Ok(Some(booted)) => return Some(booted),
+        Ok(None) => "zero time".to_string(),
+        Err(reason) => reason,
+    };
+    boot_logged.call_once(|| {
+        tracing::warn!(
+            %reason,
+            "kern.boottime is unusable; the wake-time lease guard (#3551) is disabled"
+        );
+    });
+    None
 }
 
 /// How long the machine has been awake since it last woke from sleep (or since boot
-/// when it has never slept), from the kernel's `kern.waketime` / `kern.boottime`.
+/// when it hasn't slept since), from the kernel's `kern.waketime` / `kern.boottime`.
 ///
 /// Lease readers use it to tell a lease that went stale because the machine slept
-/// from one whose engine died (#3551). `None` when the time is unavailable.
+/// from one whose engine died (#3551). `None` when the time is unavailable. A fault in
+/// either sysctl is logged once per process.
 #[cfg(target_os = "macos")]
 pub fn awake_for() -> Option<std::time::Duration> {
-    let since = sysctl_timeval(c"kern.waketime").or_else(|| sysctl_timeval(c"kern.boottime"))?;
+    static WAKE_LOGGED: std::sync::Once = std::sync::Once::new();
+    static BOOT_LOGGED: std::sync::Once = std::sync::Once::new();
+
+    let since = awake_since(
+        read_timeval(c"kern.waketime"),
+        || read_timeval(c"kern.boottime"),
+        &WAKE_LOGGED,
+        &BOOT_LOGGED,
+    )?;
     std::time::SystemTime::now().duration_since(since).ok()
 }
 
@@ -332,12 +391,167 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn awake_for_is_within_time_since_boot() {
         let awake = super::awake_for().expect("awake time unavailable");
-        let boot = super::sysctl_timeval(c"kern.boottime").expect("boot time unavailable");
+        let boot = super::parse_timeval(super::read_timeval(c"kern.boottime"))
+            .expect("boot time unusable")
+            .expect("boot time is zero");
         let since_boot = std::time::SystemTime::now()
             .duration_since(boot)
             .expect("boot time is in the past");
         // Allow a second of slack between the two clock reads.
         assert!(awake <= since_boot + std::time::Duration::from_secs(1));
+    }
+
+    /// A full-size sysctl answer holding this time.
+    #[cfg(unix)]
+    fn timeval_read(tv_sec: libc::time_t, tv_usec: libc::suseconds_t) -> super::TimevalRead {
+        Ok((
+            libc::timeval { tv_sec, tv_usec },
+            std::mem::size_of::<libc::timeval>(),
+        ))
+    }
+
+    /// An answer shorter than a `timeval`, which leaves the zeroed buffer as it was.
+    #[cfg(unix)]
+    fn short_read() -> super::TimevalRead {
+        timeval_read(0, 0).map(|(tv, _)| (tv, 4))
+    }
+
+    #[cfg(unix)]
+    fn failed_read() -> super::TimevalRead {
+        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+    }
+
+    #[cfg(unix)]
+    fn epoch_plus(secs: u64) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    /// For `logs_assert`: exactly `wake` and `boot` warnings about each sysctl, and no
+    /// other warning.
+    #[cfg(unix)]
+    fn expect_warnings(lines: &[&str], wake: usize, boot: usize) -> Result<(), String> {
+        let count = |text: &str| lines.iter().filter(|l| l.contains(text)).count();
+        let got = (
+            count("kern.waketime is unusable"),
+            count("kern.boottime is unusable"),
+            count("WARN"),
+        );
+        if got == (wake, boot, wake + boot) {
+            Ok(())
+        } else {
+            Err(format!(
+                "(wake, boot, all) warnings were {got:?}: {lines:?}"
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_timeval_converts_a_normal_time() {
+        assert_eq!(
+            super::parse_timeval(timeval_read(1_700_000_000, 250_000)),
+            Ok(Some(
+                epoch_plus(1_700_000_000) + std::time::Duration::from_micros(250_000)
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_timeval_takes_zero_as_no_time() {
+        assert_eq!(super::parse_timeval(timeval_read(0, 0)), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_timeval_rejects_malformed_and_failed_reads() {
+        let reason = |read| super::parse_timeval(read).unwrap_err();
+        assert!(reason(timeval_read(-5, 0)).contains("tv_sec=-5"));
+        assert!(reason(short_read()).contains("size=4"));
+        assert!(reason(failed_read()).contains("read failed"));
+    }
+
+    #[cfg(unix)]
+    #[tracing_test::traced_test]
+    #[test]
+    fn awake_since_uses_a_normal_wake_time() {
+        let (wake_logged, boot_logged) = (std::sync::Once::new(), std::sync::Once::new());
+        let since = super::awake_since(
+            timeval_read(2_000, 0),
+            || panic!("the boot time isn't needed"),
+            &wake_logged,
+            &boot_logged,
+        );
+        assert_eq!(since, Some(epoch_plus(2_000)));
+        logs_assert(|lines: &[&str]| expect_warnings(lines, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[tracing_test::traced_test]
+    #[test]
+    fn awake_since_counts_from_boot_silently_when_never_slept() {
+        let (wake_logged, boot_logged) = (std::sync::Once::new(), std::sync::Once::new());
+        for _ in 0..3 {
+            let since = super::awake_since(
+                timeval_read(0, 0),
+                || timeval_read(1_000, 0),
+                &wake_logged,
+                &boot_logged,
+            );
+            assert_eq!(since, Some(epoch_plus(1_000)));
+        }
+        logs_assert(|lines: &[&str]| expect_warnings(lines, 0, 0));
+    }
+
+    #[cfg(unix)]
+    #[tracing_test::traced_test]
+    #[test]
+    fn awake_since_logs_a_malformed_wake_time_once() {
+        let (wake_logged, boot_logged) = (std::sync::Once::new(), std::sync::Once::new());
+        for _ in 0..3 {
+            let since = super::awake_since(
+                short_read(),
+                || timeval_read(1_000, 0),
+                &wake_logged,
+                &boot_logged,
+            );
+            assert_eq!(since, Some(epoch_plus(1_000)));
+        }
+        logs_assert(|lines: &[&str]| expect_warnings(lines, 1, 0));
+    }
+
+    #[cfg(unix)]
+    #[tracing_test::traced_test]
+    #[test]
+    fn awake_since_logs_a_failed_wake_read_once() {
+        let (wake_logged, boot_logged) = (std::sync::Once::new(), std::sync::Once::new());
+        for _ in 0..3 {
+            let since = super::awake_since(
+                failed_read(),
+                || timeval_read(1_000, 0),
+                &wake_logged,
+                &boot_logged,
+            );
+            assert_eq!(since, Some(epoch_plus(1_000)));
+        }
+        logs_assert(|lines: &[&str]| expect_warnings(lines, 1, 0));
+    }
+
+    #[cfg(unix)]
+    #[tracing_test::traced_test]
+    #[test]
+    fn awake_since_logs_each_sysctl_fault_once() {
+        let (wake_logged, boot_logged) = (std::sync::Once::new(), std::sync::Once::new());
+        for _ in 0..3 {
+            let since = super::awake_since(
+                failed_read(),
+                || timeval_read(0, 0),
+                &wake_logged,
+                &boot_logged,
+            );
+            assert_eq!(since, None);
+        }
+        logs_assert(|lines: &[&str]| expect_warnings(lines, 1, 1));
     }
 
     #[test]
