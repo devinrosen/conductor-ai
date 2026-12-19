@@ -1,11 +1,18 @@
 //! Ticket runs: what starts when, how a run's end is read, and starts that fail.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use runkon_queue::{RunnerClaim, RunnerStore as _};
+
 use super::*;
+use crate::queue::{move_items_to, pause_queue, resume_queue, PauseRequest, QueuePlace};
 use crate::test_helpers::{
     insert_test_acceptance_record, insert_test_agent_run_with, insert_test_approval_gate,
     insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop,
     insert_test_review_stop, test_review_stop_output, TestAgentRun,
 };
+use crate::workflow::{resume_run_in_pools, WorkflowResumeStandalone};
 
 #[test]
 fn one_run_at_a_time_and_the_next_starts_when_it_has_merged() {
@@ -523,16 +530,10 @@ fn a_failed_run_parks_its_dependents_while_an_independent_item_starts() {
 
 #[test]
 fn a_paused_queue_records_ended_runs_and_merges_only_when_allowed() {
-    use runkon_queue::{Pause, PauseAllow, RunnerStore as _};
-
     for finish in [false, true] {
         let f = Fixture::new(2);
         f.settle();
-        let mut pause = Pause::new("cutting a release", f.now.get());
-        if finish {
-            pause = pause.allowing(PauseAllow::FinishPhases);
-        }
-        f.store.set_paused(Some(pause), f.now.get()).unwrap();
+        f.pause(finish);
         f.add_checked(&["9"]);
         f.finish_approved(1);
         f.settle();
@@ -546,9 +547,284 @@ fn a_paused_queue_records_ended_runs_and_merges_only_when_allowed() {
         }
         assert_eq!(f.runs(), 1);
 
-        f.store.set_paused(None, f.now.get()).unwrap();
+        resume_queue(&f.conn, f.now.get()).unwrap();
         f.settle();
         assert_eq!(f.merges(), [f.item(1).id]);
         assert_eq!(f.check_launches().len(), 1);
     }
+}
+
+impl Fixture {
+    /// `queue pause`, with `--let-merges-finish` when `let_merges_finish`.
+    fn pause(&self, let_merges_finish: bool) {
+        let request = PauseRequest {
+            reason: Some("cutting a release".into()),
+            for_: None,
+            let_merges_finish,
+        };
+        pause_queue(&self.conn, &request, self.now.get()).unwrap();
+    }
+
+    /// alpha#1 waits at a gate while alpha#2 has the one slot. Returns alpha#1's run.
+    fn one_gated_and_one_running(n: usize) -> (Self, String) {
+        let f = Self::new(n);
+        f.settle();
+        let run = f.run_of(1);
+        f.open_gate(&run);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Gated);
+        assert_eq!(f.state(2), QueueState::Running);
+        (f, run)
+    }
+
+    /// The same, after the gate was answered and the run found the slot taken.
+    fn one_answered_and_one_running(n: usize) -> (Self, String) {
+        let (f, run) = Self::one_gated_and_one_running(n);
+        assert_eq!(f.answers(&run, true), AfterAnswer::WaitsForSlot);
+        f.suspend_for_agent(&run);
+        f.settle();
+        assert!(f.resumed().is_empty());
+        (f, run)
+    }
+
+    /// Item `n`'s run is cancelled, which frees its slot.
+    fn cancel(&self, n: usize) {
+        self.set_run_status(&self.run_of(n), "cancelled");
+        self.settle();
+        assert_eq!(self.state(n), QueueState::Parked);
+    }
+}
+
+#[test]
+fn a_pause_starts_nothing_new_and_lets_started_runs_go_on() {
+    let (f, run) = Fixture::one_answered_and_one_running(3);
+    f.pause(false);
+    f.cancel(2);
+    assert_eq!(f.resumed(), [run]);
+    assert_eq!(f.state(1), QueueState::Running);
+
+    f.cancel(1);
+    assert_eq!(f.state(3), QueueState::Ready);
+    assert_eq!(f.runs(), 2);
+    resume_queue(&f.conn, f.now.get()).unwrap();
+    f.settle();
+    assert_eq!(f.state(3), QueueState::Running);
+}
+
+#[test]
+fn a_usage_hold_does_not_stop_an_answered_run() {
+    let (f, run) = Fixture::one_answered_and_one_running(3);
+    let reset = f.now.get() + Duration::hours(1);
+    for workflow in [DEFAULT_WORKFLOW, RESUME] {
+        f.fake().refuse.insert(workflow.into(), Some(reset));
+    }
+    f.cancel(2);
+    assert_eq!(f.resumed(), [run]);
+    assert_eq!(f.state(1), QueueState::Running);
+
+    f.cancel(1);
+    assert_eq!(f.state(3), QueueState::Ready, "a new start is held");
+    assert_eq!(f.runs(), 2);
+}
+
+/// Each restart of the machine resumes the run, which then waits for the same person again.
+#[test]
+fn restarts_while_a_run_waits_for_a_person_never_use_up_its_resumes() {
+    let mut f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    let sql = "SELECT blocked_on FROM workflow_runs WHERE id = ?1";
+    let wait: String = f.conn.query_row(sql, [&run], |r| r.get(0)).unwrap();
+    f.settle();
+    for restarts in 1..=5 {
+        f.kill_engine(&run);
+        f.restart();
+        f.settle();
+        assert_eq!(f.resumed().len(), restarts);
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 WHERE id = ?1",
+                [&run, &wait],
+            )
+            .unwrap();
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Gated);
+    }
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn a_night_without_polls_costs_a_running_item_nothing() {
+    let mut f = Fixture::new(2);
+    f.settle();
+    for restart in [false, true] {
+        f.advance(8 * 3600);
+        if restart {
+            f.restart();
+        }
+        f.settle();
+        let one = f.raw(1);
+        assert!(one.claim.is_some() && one.attempts.is_empty(), "{one:?}");
+        assert_eq!(f.state(1), QueueState::Running);
+        assert_eq!(f.runs(), 1);
+    }
+}
+
+/// An answer that comes while the next ticket's worktree is made waits for that ticket, which has
+/// the slot already, and for no other: not for one that `queue move --first` puts ahead either.
+#[test]
+fn an_answered_run_goes_before_every_ticket_not_yet_started() {
+    let f = Fixture::new(4);
+    f.settle();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    let after = Arc::new(Mutex::new(None));
+    let (told, answered) = (after.clone(), run.clone());
+    f.on_worktree(move |conn| {
+        let mut told = told.lock().unwrap();
+        if told.is_none() {
+            *told = Some(answer_open_gate(conn, &answered, true));
+            suspend_for_place(conn, &answered, &PoolKey::new(AGENT_POOL), "implement");
+        }
+    });
+    f.settle();
+    assert_eq!(*after.lock().unwrap(), Some(AfterAnswer::WaitsForSlot));
+    assert_eq!(f.state(2), QueueState::Running);
+    assert!(f.resumed().is_empty());
+
+    move_items_to(&f.conn, &[f.item(4).id], &QueuePlace::First).unwrap();
+    f.cancel(2);
+    assert_eq!(f.resumed(), [run]);
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.runs(), 2);
+
+    f.cancel(1);
+    assert_eq!(f.state(4), QueueState::Running);
+    assert_eq!(f.state(3), QueueState::Ready);
+}
+
+#[test]
+fn an_answered_run_outside_the_queue_takes_no_slot() {
+    let (f, _) = Fixture::one_gated_and_one_running(2);
+    let other = seed_workflow_run_on_worktree(
+        &f.conn,
+        "w-alpha-1",
+        "iterate-pr",
+        WorkflowRunStatus::Running,
+        None,
+        None,
+    );
+    f.open_gate(&other);
+    assert_eq!(f.answers(&other, true), AfterAnswer::Continues);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Gated);
+}
+
+#[test]
+fn a_new_runner_asks_again_whatever_the_last_one_was_refused() {
+    let mut f = Fixture::new(1);
+    let reset = f.now.get() + Duration::hours(1);
+    f.fake().refuse.insert(DEFAULT_WORKFLOW.into(), Some(reset));
+    f.settle();
+    f.fake().refuse.clear();
+    f.settle();
+    assert_eq!(f.runs(), 0);
+
+    f.restart();
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+}
+
+/// Each setup takes longer than the runner's lease.
+#[test]
+fn a_slow_worktree_setup_lets_no_second_runner_in() {
+    let mut f = Fixture::with_slots(2, 2);
+    f.runner.runner_lease = Duration::milliseconds(1500);
+    f.restart();
+
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let (seen, store) = (refused.clone(), f.store.clone());
+    // The poll below is a second after the last.
+    let (from, started) = (f.now.get() + Duration::seconds(1), Instant::now());
+    f.on_worktree(move |_| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let now = from + Duration::from_std(started.elapsed()).unwrap();
+        let claim = store
+            .acquire_runner(&runner_info(1, "other"), Duration::seconds(60), now)
+            .unwrap();
+        let held = matches!(claim, RunnerClaim::Held(_));
+        seen.lock().unwrap().push(held);
+    });
+    f.poll();
+    assert_eq!(*refused.lock().unwrap(), [true, true]);
+    assert_eq!(f.runs(), 2);
+}
+
+/// With a real engine, as the time limit is its own: the resumed one goes on waiting at the gate
+/// that the dead one opened.
+#[test]
+fn a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again() {
+    let f = Fixture::new(1);
+    f.settle();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    let def = crate::workflow::parse_workflow_str(
+        "workflow ticket-to-pr {\n  meta {\n    trigger = \"manual\"\n    \
+         targets = [\"worktree\"]\n  }\n  gate human_approval {\n    prompt = \"Go?\"\n    \
+         timeout = \"72h\"\n  }\n}\n",
+        "<test>",
+    )
+    .unwrap();
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+            [&run, &serde_json::to_string(&def).unwrap()],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET step_name = 'human_approval', gate_timeout = '72h', \
+             started_at = '2020-01-01T00:00:00Z' WHERE workflow_run_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.kill_engine(&run);
+    f.poll();
+    let resume = f.fake().last_resume.clone().expect("the runner resumes it");
+    f.set_run_status(&run, "needs_resume");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let params = WorkflowResumeStandalone {
+        config: f.config.clone(),
+        workflow_run_id: run.clone(),
+        model: None,
+        runtime: None,
+        from_step: None,
+        restart: false,
+        db_path: Some(f.db()),
+        conductor_bin_dir: None,
+        shutdown: Some(stop.clone()),
+        event_sinks: Vec::new(),
+        usage_admission: Default::default(),
+    };
+    let engine = std::thread::spawn(move || {
+        if let Err(e) = resume_run_in_pools(&params, &resume) {
+            eprintln!("the resumed run: {e}");
+        }
+    });
+    // A gate that is asked again would wait for three days.
+    let started = Instant::now();
+    while !engine.is_finished() && started.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::SeqCst);
+    engine.join().unwrap();
+
+    let steps = crate::workflow::get_workflow_steps(&f.conn, &run).unwrap();
+    assert_eq!(steps.len(), 1, "the gate is asked once: {steps:?}");
+    assert_eq!(f.run_status(&run).as_deref(), Some("failed"));
+    f.settle();
+    let reason = f.reason(1);
+    assert!(reason.contains("timed out"), "{reason}");
 }

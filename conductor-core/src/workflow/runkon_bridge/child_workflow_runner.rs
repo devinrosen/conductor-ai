@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
+use crate::workflow::coordinator::{execute_child_workflow, resume_child_workflow, ParentRun};
 use crate::workflow::manager::definitions::load_layered;
 
 /// Load `workflow_name` through the parent run's layers (worktree, repo, pinned base): the
@@ -238,6 +239,9 @@ pub(crate) struct ConductorChildWorkflowRunner {
     /// The parent run's pin follower: the runner follows the worktree's pin explicitly
     /// before it resolves a child, and names a failed adoption in a miss (#3618, #3663).
     follower: Option<Arc<crate::pipeline::PinFollower>>,
+    /// The parent run's pool store, which its children take their places in. `None` outside a
+    /// queue.
+    pools: Option<Arc<dyn runkon_pool::PoolStore>>,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -257,6 +261,21 @@ impl ConductorChildWorkflowRunner {
             fresh_children: FreshChildren::None,
             smoke: None,
             follower: None,
+            pools: None,
+        }
+    }
+
+    /// The parent run's pool store.
+    pub(crate) fn with_pools(mut self, pools: Option<Arc<dyn runkon_pool::PoolStore>>) -> Self {
+        self.pools = pools;
+        self
+    }
+
+    /// What a child of the run `ctx` belongs to takes over from it.
+    fn parent_run<'a>(&self, ctx: &'a runkon_flow::engine::ChildWorkflowContext) -> ParentRun<'a> {
+        ParentRun {
+            ctx,
+            pools: self.pools.clone(),
         }
     }
 
@@ -389,7 +408,7 @@ impl ConductorChildWorkflowRunner {
     }
 
     /// Project a parent's `ChildWorkflowContext` into the `WorkflowResumeInput`
-    /// that `super::coordinator::resume_workflow` consumes.
+    /// that `super::coordinator::resume_child_workflow` consumes.
     ///
     /// Extracted so the `event_sinks` propagation is unit-testable without
     /// spinning up a real workflow run — see the regression test in
@@ -483,18 +502,17 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             target
         };
 
-        // Route child workflows through execute_workflow_standalone so they use
-        // FlowEngine::run() — keeping event emission and step tracking consistent
-        // between parent and child runs.
+        // Route child workflows through the same path as execute_workflow_standalone — keeping
+        // event emission and step tracking consistent between parent and child runs.
         let child_pipeline = self.child_pipeline(parent_ctx, &parent_repo_path, &target)?;
         let mut standalone_params =
             self.build_child_standalone_params(core_def, parent_ctx, params, target);
         standalone_params.pipeline = Some(child_pipeline);
 
-        let core_result =
-            super::super::coordinator::execute_workflow_standalone(&standalone_params).map_err(
-                |e| wrap_child_workflow_err(e, format!("child workflow '{workflow_name}' failed")),
-            )?;
+        let core_result = execute_child_workflow(&standalone_params, &self.parent_run(parent_ctx))
+            .map_err(|e| {
+                wrap_child_workflow_err(e, format!("child workflow '{workflow_name}' failed"))
+            })?;
 
         Ok(core_result)
     }
@@ -507,15 +525,12 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
     ) -> runkon_flow::engine_error::Result<runkon_flow::types::WorkflowResult> {
         let input = self.build_resume_input(workflow_run_id, model, parent_ctx);
 
-        // The parent's pool settings, so a child of a queue's run takes its places too (#4020).
-        let core_result =
-            super::super::coordinator::resume_workflow_with(&input, &parent_ctx.exec_config)
-                .map_err(|e| {
-                    wrap_child_workflow_err(
-                        e,
-                        format!("failed to resume child workflow run '{workflow_run_id}'"),
-                    )
-                })?;
+        let core_result = resume_child_workflow(&input, &self.parent_run(parent_ctx)).map_err(|e| {
+            wrap_child_workflow_err(
+                e,
+                format!("failed to resume child workflow run '{workflow_run_id}'"),
+            )
+        })?;
 
         Ok(core_result)
     }

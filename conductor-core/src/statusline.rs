@@ -1,8 +1,8 @@
 //! The counts `conductor statusline` shows (#4012): what needs a person, what runs, and the
 //! queue's size and state, across all repos.
 //!
-//! Everything is read from the database in one read transaction, so the counts agree with each
-//! other. Unlike the lists they come from, a read that fails is an error: a status line shows
+//! Everything is read from the database, each part at one moment, so a count can be one poll ahead
+//! of another. Unlike the lists they come from, a read that fails is an error: a status line shows
 //! nothing rather than a count that is too low.
 
 use chrono::{DateTime, Utc};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::error::Result;
 use crate::needs_you::open_request_kinds;
-use crate::queue::runner::{runner_status_with, stale_after_secs};
+use crate::queue::runner::runner_status_with;
 use crate::queue::{list_live_items, QueueState, RunnerStatus};
 use crate::waits::{admission_hold, PersonRequestGroup};
 use crate::workflow::count_running_root_runs;
@@ -84,9 +84,7 @@ impl RunnerWord {
 
 /// Read the counts now. Reads the database only, and fails when any part can't be read.
 pub fn read_counts(conn: &Connection, config: &Config) -> Result<StatuslineCounts> {
-    // Deferred, so it only ever takes a read lock; dropping it ends it.
-    let tx = conn.unchecked_transaction()?;
-    read_counts_at(&tx, config, Utc::now(), &crate::process_utils::pid_is_alive)
+    read_counts_at(conn, config, Utc::now(), &crate::process_utils::pid_is_alive)
 }
 
 /// [`read_counts`] at `now`, with `alive` deciding whether the runner's PID is a live process.
@@ -98,7 +96,7 @@ fn read_counts_at(
 ) -> Result<StatuslineCounts> {
     let mut counts = StatuslineCounts {
         running: count_running_root_runs(conn)?,
-        queue: queue_counts(conn, config, now, alive)?,
+        queue: queue_counts(conn, now, alive)?,
         ..StatuslineCounts::default()
     };
     for kind in open_request_kinds(conn, config)? {
@@ -113,7 +111,6 @@ fn read_counts_at(
 
 fn queue_counts(
     conn: &Connection,
-    config: &Config,
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<Option<QueueCounts>> {
@@ -121,7 +118,7 @@ fn queue_counts(
     if items.is_empty() {
         return Ok(None);
     }
-    let runner = runner_status_with(conn, now, stale_after_secs(config), alive)?;
+    let runner = runner_status_with(conn, now, alive)?;
     Ok(Some(QueueCounts {
         items: items.len(),
         parked: items
@@ -166,29 +163,17 @@ mod tests {
         let id = queue::resolve_item(conn, &format!("test-repo#{n}"))
             .unwrap()
             .id;
-        conn.execute(
-            "UPDATE queue_items SET state = ?2 WHERE id = ?1",
-            [id.as_str(), state.as_str()],
-        )
-        .unwrap();
+        queue::edit_item(conn, &id, |item| item.state = state).unwrap();
         id
     }
 
     /// A runner that heartbeated just now, with process `pid`.
     fn runner(conn: &Connection, pid: u32) {
-        conn.execute(
-            "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) VALUES (1, ?1, ?2)",
-            rusqlite::params![pid, Utc::now().to_rfc3339()],
-        )
-        .unwrap();
+        queue::seed_runner(conn, pid, "test", chrono::Duration::hours(1));
     }
 
     fn hold(conn: &Connection, until: DateTime<Utc>) {
-        conn.execute(
-            "UPDATE queue_runner SET admission_hold_until = ?1 WHERE id = 1",
-            [until.to_rfc3339()],
-        )
-        .unwrap();
+        queue::seed_usage_hold(conn, until, "the window is full");
     }
 
     fn pause(conn: &Connection) {
@@ -252,14 +237,13 @@ mod tests {
         let conn = setup_db();
         item(&conn, "1", QueueState::Merged);
         item(&conn, "2", QueueState::Closed);
-        item(&conn, "3", QueueState::Cancelled);
         runner(&conn, RUNNER_PID);
         assert_eq!(counts(&conn).queue, None, "only finished items");
 
         item(&conn, "4", QueueState::Pending);
         item(&conn, "5", QueueState::Running);
         item(&conn, "6", QueueState::Parked);
-        item(&conn, "7", QueueState::Failed);
+        item(&conn, "7", QueueState::Parked);
         assert_eq!(
             counts(&conn).queue,
             Some(QueueCounts {
@@ -287,8 +271,7 @@ mod tests {
         pause(&conn);
         assert_eq!(word(&conn), RunnerWord::Paused, "paused before held");
 
-        conn.execute("UPDATE queue_runner SET pid = 1 WHERE id = 1", [])
-            .unwrap();
+        runner(&conn, 1);
         assert_eq!(word(&conn), RunnerWord::Stopped, "stopped before paused");
     }
 

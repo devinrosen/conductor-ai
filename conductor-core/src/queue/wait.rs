@@ -43,7 +43,7 @@ use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
-use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
+use super::runner::{runner_status_with, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
     QueueStatusGate, RunnerStatus, WaitingForSlot,
@@ -240,13 +240,13 @@ struct Evaluation {
     remaining: usize,
 }
 
-/// Classify the queue as it is now, over the items of `scope` (repo ids; `None` is every repo).
+/// Classify the queue's `items`, over the ones of `scope` (repo ids; `None` is every repo).
 fn evaluate(
     conn: &Connection,
+    mut items: Vec<QueueItem>,
     scope: Option<&HashSet<String>>,
     runner: &RunnerStatus,
 ) -> Result<Evaluation> {
-    let mut items = list_items(conn)?;
     if let Some(ids) = scope {
         items.retain(|i| ids.contains(&i.repo_id));
     }
@@ -378,13 +378,11 @@ fn wait_with(
     // runner could have written a heartbeat.
     let mut silent_since: Option<Instant> = None;
     loop {
-        let (runner, evaluation) = {
-            // One read transaction, so the items, their gates and the runner agree.
-            let tx = conn.unchecked_transaction()?;
-            let runner = runner_status_with(&tx, Utc::now(), stale_after_secs(config), alive)?;
-            let evaluation = evaluate(&tx, scope.as_ref(), &runner)?;
-            (runner, evaluation)
-        };
+        // The items are read before the runner. A runner that ends between the two reads leaves
+        // them as they are here, or the next poll sees them.
+        let items = list_items(conn)?;
+        let runner = runner_status_with(conn, Utc::now(), alive)?;
+        let evaluation = evaluate(conn, items, scope.as_ref(), &runner)?;
         let silent = !runner.running && runner.pid.is_some_and(alive);
         let held = if silent {
             silent_since.get_or_insert_with(Instant::now).elapsed() < opts.silent_grace
@@ -599,11 +597,15 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
 
 #[cfg(test)]
 mod tests {
+    use runkon_pool::PoolKey;
+
     use super::*;
     use crate::error::ConductorError;
+    use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
-        add_items, park_item, resolve_item, set_merge_run, set_run, set_state, SignOff,
-        DEFAULT_WORKFLOW,
+        add_items, edit_item, inherit_wait, park_item, remove_item, resolve_item, seed_runner_at,
+        set_merge_run, set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState,
+        ItemCheck, ItemHold, SignOff, DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
@@ -644,20 +646,18 @@ mod tests {
             f
         }
 
-        /// The runner holds the claim, with a heartbeat `age_secs` old.
+        /// The runner took its lease, of a minute, `age_secs` ago, and hasn't renewed it since.
         fn runner(&self, age_secs: i64) {
+            self.runner_of(RUNNER_PID, age_secs);
+        }
+
+        fn runner_of(&self, pid: u32, age_secs: i64) {
             let at = Utc::now() - chrono::Duration::seconds(age_secs);
-            self.conn
-                .execute(
-                    "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) \
-                     VALUES (1, ?1, ?2)",
-                    rusqlite::params![RUNNER_PID, at.to_rfc3339()],
-                )
-                .unwrap();
+            seed_runner_at(&self.conn, pid, "test", chrono::Duration::minutes(1), at);
         }
 
         fn no_runner(&self) {
-            self.conn.execute("DELETE FROM queue_runner", []).unwrap();
+            stop_seeded_runner(&self.conn);
         }
 
         fn id(&self, spec: &str) -> String {
@@ -770,12 +770,14 @@ mod tests {
         let f = Fixture::new();
         f.no_runner();
         f.set(QueueState::Merged, &["alpha#1", "alpha#2", "beta#9"]);
-        f.set(QueueState::Cancelled, &["alpha#3"]);
+        f.set(QueueState::Closed, &["alpha#3"]);
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
         assert!(s.items.is_empty());
 
-        f.conn.execute("DELETE FROM queue_items", []).unwrap();
+        for item in list_items(&f.conn).unwrap() {
+            remove_item(&f.conn, &item.id).unwrap();
+        }
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::NothingToRun);
     }
 
@@ -818,6 +820,80 @@ mod tests {
             text.contains("conductor workflow gate-approve merge2 --step-id merge2-gate"),
             "{text}"
         );
+    }
+
+    /// The run goes on to a child run that stops at a gate of its own (#4085). `queue status`,
+    /// the needs-you list and `queue wait` all show that gate, for a ticket run and a merge.
+    #[test]
+    fn a_gate_in_a_child_run_after_an_answered_gate_needs_a_person() {
+        for (merging, state) in [(false, "gated"), (true, "merging")] {
+            let f = Fixture::new();
+            f.gate("alpha#1", "run1", "human_approval", merging);
+            answer(&f, "run1");
+            assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout, "{state}");
+
+            insert_test_wf_run(&f.conn, "child1", "iterate-pr", "waiting", None);
+            f.conn
+                .execute(
+                    "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child1'",
+                    [],
+                )
+                .unwrap();
+            insert_test_wf_step(
+                &f.conn,
+                "child1-gate",
+                "child1",
+                "nested-gate",
+                "gate",
+                "waiting",
+                0,
+                "2026-01-01T00:02:00Z",
+                None,
+                None,
+            );
+            f.conn
+                .execute(
+                    "UPDATE workflow_run_steps SET gate_type = 'human_approval' \
+                     WHERE id = 'child1-gate'",
+                    [],
+                )
+                .unwrap();
+
+            let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+            let json = crate::queue::status_json(&entries, &RunnerStatus::default());
+            let item = json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["repo"] == "alpha" && i["ticket"] == "1")
+                .unwrap();
+            assert_eq!(item["state"], state);
+            assert_eq!(item["needs_person"], true, "{state}");
+            assert_eq!(item["waiting_gate"]["run_id"], "child1", "{state}");
+            assert_eq!(item["waiting_gate"]["step_id"], "child1-gate", "{state}");
+            assert_eq!(item["waiting_gate"]["step_name"], "nested-gate", "{state}");
+
+            let needs = crate::needs_you::needs_you(&f.conn, &f.config).unwrap();
+            assert_eq!(needs.requests.len(), 1, "{state}: {needs:?}");
+            let request = &needs.requests[0].request;
+            assert_eq!(
+                request.subject,
+                crate::waits::Subject::QueueItem {
+                    id: f.id("alpha#1")
+                }
+            );
+            assert_eq!(
+                request.asker,
+                Some(crate::waits::Subject::Run {
+                    id: "child1".into()
+                })
+            );
+
+            let s = f.wait(&[]);
+            assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting, "{state}");
+            assert_eq!(causes(&s), [("alpha#1".to_string(), QueueWaitCause::Gate)]);
+            assert_eq!(s.items[0].run_id(), Some("child1"), "{state}");
+        }
     }
 
     #[test]
@@ -932,12 +1008,11 @@ mod tests {
         let claim = request.claim.clone().unwrap();
         assert_eq!(claim.note.as_deref(), Some("fixing it"));
         assert_eq!(claim.by, crate::waits::Claimant::Person { name: None });
-        f.conn
-            .execute(
-                "UPDATE queue_items SET fixing_until = '2000-01-01T00:00:00Z' WHERE id = ?1",
-                [f.id("alpha#1")],
-            )
-            .unwrap();
+        edit_item(&f.conn, &f.id("alpha#1"), |item| {
+            let mark = item.being_fixed.as_mut().unwrap();
+            mark.until = "2000-01-01T00:00:00Z".into();
+        })
+        .unwrap();
         assert!(needs(&f, "alpha#1"));
         assert_eq!(person_request_of(&f, "alpha#1").unwrap().claim, None);
 
@@ -947,7 +1022,7 @@ mod tests {
             QueueState::Running,
             QueueState::Approved,
             QueueState::Merged,
-            QueueState::Cancelled,
+            QueueState::Closed,
         ] {
             f.set(state, &["beta#9"]);
             assert!(!needs(&f, "beta#9"), "{state:?}");
@@ -968,6 +1043,7 @@ mod tests {
         assert_eq!(open.shown_state(), "gated");
 
         answer(&f, "run1");
+        suspend_for_place(&f.conn, "run1", &PoolKey::new(AGENT_POOL), "implement");
         let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
         let (pos, held) = entries
             .iter()
@@ -1078,13 +1154,18 @@ mod tests {
     #[test]
     fn a_paused_queue_waits_for_a_ticket_check_in_flight() {
         let f = Fixture::new();
-        f.conn
-            .execute(
-                "UPDATE queue_items SET check_state = 'checking' WHERE ticket_id IN \
-                 (SELECT id FROM tickets WHERE source_id = '1')",
-                [],
-            )
-            .unwrap();
+        edit_item(&f.conn, &f.id("alpha#1"), |item| {
+            item.check = Some(ItemCheck {
+                state: CheckState::Checking,
+                note: None,
+                run_id: Some("check1".into()),
+                fingerprint: None,
+                verdict: None,
+                questions: None,
+                checked_at: None,
+            });
+        })
+        .unwrap();
         pause(&f, false);
         let s = f.wait(&["alpha"]);
         assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
@@ -1095,13 +1176,13 @@ mod tests {
     fn a_paused_queue_does_not_wait_for_a_held_merge() {
         let f = Fixture::new();
         f.set(QueueState::Approved, &["alpha#1"]);
-        f.conn
-            .execute(
-                "UPDATE queue_items SET hold_item_id = 'other', hold_ticket_id = ticket_id \
-                 WHERE state = 'approved'",
-                [],
-            )
-            .unwrap();
+        edit_item(&f.conn, &f.id("alpha#1"), |item| {
+            item.hold = Some(ItemHold {
+                item_id: "other".into(),
+                ticket_id: item.ticket_id.clone(),
+            });
+        })
+        .unwrap();
         pause(&f, true);
         let s = f.wait(&["alpha"]);
         assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
@@ -1182,9 +1263,7 @@ mod tests {
     fn a_dead_runner_is_reported_at_once() {
         let f = Fixture::new();
         // A fresh heartbeat, but the process is gone.
-        f.conn
-            .execute("UPDATE queue_runner SET pid = 1", [])
-            .unwrap();
+        f.runner_of(1, 0);
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
         assert_eq!(s.items.len(), 4);
@@ -1398,9 +1477,10 @@ mod tests {
     fn a_gone_runner_reports_no_lag_for_an_answer_held_for_a_slot() {
         let f = Fixture::new();
         f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
-        // A child run's answered gate, held while the item's own run is `running`.
+        // A child run that waits for a place after an answer, which the item's own run shows.
         f.gate("alpha#1", "child1", "human_approval", false);
         answer(&f, "child1");
+        suspend_for_place(&f.conn, "child1", &PoolKey::new(AGENT_POOL), "implement");
         insert_test_wf_run(&f.conn, "run1", "ticket-to-pr", "running", None);
         f.conn
             .execute(
@@ -1408,12 +1488,13 @@ mod tests {
                 [],
             )
             .unwrap();
+        inherit_wait(&f.conn, "run1", "child1");
         set_run(&f.conn, &f.id("alpha#1"), "run1").unwrap();
         f.no_runner();
 
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
-        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Running));
+        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Waiting));
         assert!(s.items[0].waiting_for_slot.is_some());
         assert_eq!(s.items[0].run_lag(), None);
         assert_eq!(status_lag(&f, "alpha#1"), None);

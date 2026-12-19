@@ -1,11 +1,10 @@
-//! The milestone queue runner's real host (#3495): admission, worktrees and detached run
-//! launches for [`conductor_core::queue::runner`], plus starting the runner process itself.
+//! What `conductor queue` and the MCP queue tools share: the commands' messages, the usage check of
+//! a start, and starting the runner process itself (#3495).
 //!
-//! Runs start through the same `workflow launch-detached` path `conductor_run_workflow`
-//! uses, so each run is its own process on the installed binary and keeps going when the
-//! runner stops.
+//! The runner is `conductor queue run --foreground`, detached
+//! ([`run_loop`](conductor_core::queue::runkon::run_loop)), and starts its runs with the
+//! [`CliQueueLauncher`](crate::queue_launcher::CliQueueLauncher).
 
-use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,238 +15,11 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
-use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::runner::{
-    self, LaunchRequest, ParkNotice, QueueEmptySummary, QueueHost,
-};
-use conductor_core::queue::{self, GhMergeLookup, MergeLookup, QueueItem};
+use conductor_core::error::Result as CoreResult;
+use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
+use conductor_core::queue::{self, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
-use conductor_core::worktree::Worktree;
-
-use crate::background::LaunchSpec;
-
-/// The queue runner's [`QueueHost`] over the real `gh`, git, usage probe and detached
-/// workflow launches.
-#[derive(Default)]
-pub struct CliQueueHost {
-    lookup: GhMergeLookup,
-}
-
-impl QueueHost for CliQueueHost {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
-
-    fn sleep(&self, d: Duration) {
-        std::thread::sleep(d);
-    }
-
-    fn lookup(&self) -> &dyn MergeLookup {
-        &self.lookup
-    }
-
-    fn admit(
-        &self,
-        conn: &Connection,
-        config: &Config,
-        _item: &QueueItem,
-        workflow: &str,
-        repo: &Repo,
-    ) -> CoreResult<AdmissionDecision> {
-        admit_start(conn, config, workflow, repo)
-    }
-
-    fn launch(
-        &self,
-        conn: &Connection,
-        _config: &Config,
-        request: &LaunchRequest<'_>,
-        repo: &Repo,
-        worktree: &Worktree,
-        admitted: &AdmissionDecision,
-    ) -> CoreResult<String> {
-        let item = request.item;
-        let mut inputs = HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]);
-        inputs.extend(request.inputs.clone());
-        launch_run(
-            conn,
-            request.workflow,
-            Some(worktree),
-            &worktree.path,
-            repo,
-            item,
-            inputs,
-            admitted,
-        )
-    }
-
-    fn ticket_fingerprint(
-        &self,
-        _conn: &Connection,
-        repo: &Repo,
-        item: &QueueItem,
-    ) -> CoreResult<String> {
-        queue::check::github_fingerprint(repo, &item.ticket_source_id, &item.base_branch)
-    }
-
-    fn launch_check(
-        &self,
-        conn: &Connection,
-        _config: &Config,
-        item: &QueueItem,
-        repo: &Repo,
-        admitted: &AdmissionDecision,
-        inputs: &HashMap<String, String>,
-    ) -> CoreResult<String> {
-        let mut inputs = inputs.clone();
-        inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
-        // The check targets the ticket: it runs from the repo's checkout, with no worktree.
-        launch_run(
-            conn,
-            queue::CHECK_WORKFLOW,
-            None,
-            &repo.local_path,
-            repo,
-            item,
-            inputs,
-            admitted,
-        )
-    }
-
-    fn notify_not_ready(
-        &self,
-        conn: &Connection,
-        config: &Config,
-        held: &[QueueItem],
-        dedup_key: &str,
-    ) {
-        use conductor_core::notify::{
-            fire_queue_items_not_ready, NotReadyTicket, QueueNotReadyArgs,
-        };
-
-        let tickets: Vec<NotReadyTicket> = queue::check::held_questions(held)
-            .into_iter()
-            .map(|(label, url, questions)| NotReadyTicket {
-                label,
-                url,
-                questions,
-            })
-            .collect();
-        fire_queue_items_not_ready(
-            conn,
-            &config.notifications,
-            config.notify_hooks(),
-            dedup_store(conn),
-            dedup_key,
-            &QueueNotReadyArgs { tickets: &tickets },
-        );
-    }
-
-    fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64> {
-        conductor_core::github::detect_pr_number(&repo.remote_url, branch)
-    }
-
-    fn admit_resume(
-        &self,
-        conn: &Connection,
-        config: &Config,
-        _item: &QueueItem,
-        run: &conductor_core::workflow::ConductorWorkflowRun,
-    ) -> CoreResult<Option<AdmissionDecision>> {
-        conductor_core::usage::admission::admit_run_resume(conn, config, run, false)
-    }
-
-    fn resume(
-        &self,
-        conn: &Connection,
-        _config: &Config,
-        run_id: &str,
-        from_step: Option<&str>,
-        admitted: Option<&AdmissionDecision>,
-    ) -> CoreResult<()> {
-        let spec = LaunchSpec::Resume {
-            run_id: run_id.to_string(),
-            from_step: from_step.map(str::to_string),
-            model: None,
-            db_path: conductor_core::db::connection_db_path(conn),
-            usage_admission: admitted.cloned(),
-            queue: None,
-        };
-        crate::background::launch::launch(&spec)
-            .map(|_| ())
-            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
-    }
-
-    fn notify_parked(
-        &self,
-        conn: &Connection,
-        config: &Config,
-        item: &QueueItem,
-        notice: &ParkNotice<'_>,
-    ) {
-        use conductor_core::notify::{fire_queue_item_parked, QueueParkedArgs};
-
-        let pr_url = queue::item_pr_url(conn, config, item).unwrap_or_else(|e| {
-            eprintln!(
-                "warning: couldn't build the PR URL for {}: {e}",
-                item.label()
-            );
-            None
-        });
-        // One park is announced once, whichever runner process sees it. A retried run that
-        // parks again on the same run id parks at a later time, so it still notifies.
-        let dedup_key = format!(
-            "{}:{}:{}",
-            item.id,
-            notice.run_id.unwrap_or(""),
-            item.updated_at
-        );
-        fire_queue_item_parked(
-            conn,
-            &config.notifications,
-            config.notify_hooks(),
-            dedup_store(conn),
-            &dedup_key,
-            &QueueParkedArgs {
-                repo_slug: &item.repo_slug,
-                ticket: &item.ticket_source_id,
-                ticket_url: &item.ticket_url,
-                pr_number: item.pr_number,
-                pr_url: pr_url.as_deref(),
-                reason: notice.reason,
-                kind: &notice.kind,
-                merge_run_id: item.merge_run_id.as_deref(),
-                run_id: notice.run_id,
-                failed_step: notice.failed_step,
-                dependents: notice.dependents,
-            },
-        );
-    }
-
-    fn notify_queue_empty(&self, conn: &Connection, config: &Config, summary: &QueueEmptySummary) {
-        use conductor_core::notify::{fire_queue_empty, QueueEmptyArgs};
-
-        fire_queue_empty(
-            conn,
-            &config.notifications,
-            config.notify_hooks(),
-            dedup_store(conn),
-            &summary.dedup_key,
-            &QueueEmptyArgs {
-                merged: summary.merged,
-                closed: summary.closed,
-                parked: summary.parked,
-                cancelled: summary.cancelled,
-                parked_tickets: &summary.parked_tickets,
-                failed: &summary.buckets.failed,
-                needs_sign_off: &summary.buckets.needs_sign_off,
-                waiting: &summary.buckets.waiting,
-                already_fixed: &summary.buckets.already_fixed,
-            },
-        );
-    }
-}
 
 /// The usage admission check for starting `workflow` in `repo`. The worktree may not exist yet:
 /// the repo checkout locates the definition and any workflows it calls.
@@ -262,28 +34,17 @@ pub(crate) fn admit_start(
     admit_workflow(conn, config, &def, Some(&repo.id), path, path, false)
 }
 
-/// The dedup claim goes through the database the runner works on, not the default.
-fn dedup_store(conn: &Connection) -> std::sync::Arc<conductor_core::notify::SqliteDedupStore> {
-    use conductor_core::notify::SqliteDedupStore;
-
-    std::sync::Arc::new(match conductor_core::db::connection_db_path(conn) {
-        Some(path) => SqliteDedupStore::new(path),
-        None => SqliteDedupStore::default_db(),
-    })
-}
-
 /// `queue retry`: re-queue a failed item, or with `after` make it wait for that queued ticket
 /// to merge first (the checks live in [`queue::retry_item_after`]). The one path the CLI and
 /// `conductor_queue_retry` share. Returns the message to print.
 pub fn retry(
     conn: &Connection,
-    config: &Config,
     spec: &str,
     request: &queue::RetryRequest,
     after: Option<&str>,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
-    let runner = runner::runner_status(conn, config)?;
+    let runner = runner::runner_status(conn)?;
     let outcome = queue::retry_item_after(conn, spec, request, &queue::GhIssueCloser, after)?;
     Ok(outcome.message(runner.running))
 }
@@ -412,7 +173,7 @@ pub fn move_tickets(
 /// the message to print.
 pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
     let approved = queue::approve_item(conn, config, spec)?;
-    let runner = runner::runner_status(conn, config)?;
+    let runner = runner::runner_status(conn)?;
     if approved.check_state() == Some(queue::CheckState::Overridden)
         && approved.state != queue::QueueState::Approved
     {
@@ -450,6 +211,11 @@ pub enum StartOutcome {
         heartbeat_at: Option<String>,
         cleared_hold: bool,
     },
+    /// The live runner was told to stop already and hasn't exited in time, so no other started.
+    StillExiting { pid: u32 },
+    /// The process started, and claims the queue once the lease of the runner that died ends,
+    /// in at most `secs` seconds.
+    TakesOver { pid: u32, died: u32, secs: i64 },
     /// The process started but hadn't claimed the queue in time; see the log.
     NoClaim { pid: u32, log: std::path::PathBuf },
 }
@@ -472,6 +238,20 @@ impl StartOutcome {
                     } else {
                         ""
                     }
+                ),
+                false,
+            ),
+            StartOutcome::StillExiting { pid } => (
+                format!(
+                    "The queue runner (pid {pid}) was told to stop and is still exiting; it may \
+                     wait for a base check to end. Run this again once it has stopped"
+                ),
+                true,
+            ),
+            StartOutcome::TakesOver { pid, died, secs } => (
+                format!(
+                    "Queue runner started (pid {pid}); it takes over from the runner that died \
+                     (pid {died}) within {secs}s"
                 ),
                 false,
             ),
@@ -512,11 +292,7 @@ pub fn describe_pause(pause: &queue::QueuePause) -> String {
 
 /// `queue pause` (#4040): store the pause and say what it does. The one path the CLI and
 /// `conductor_queue_pause` share. Returns the message to print.
-pub fn pause(
-    conn: &Connection,
-    config: &Config,
-    request: &queue::PauseRequest,
-) -> anyhow::Result<String> {
+pub fn pause(conn: &Connection, request: &queue::PauseRequest) -> anyhow::Result<String> {
     let pause = queue::pause_queue(conn, request, Utc::now())?;
     let merges = if pause.let_merges_finish {
         "approved items still merge"
@@ -532,7 +308,7 @@ pub fn pause(
             ""
         }
     );
-    if !runner::runner_status(conn, config)?.running {
+    if !runner::runner_status(conn)?.running {
         message.push_str(" No queue runner is running; the pause applies when one starts.");
     }
     Ok(message)
@@ -561,41 +337,90 @@ pub fn paused_note(conn: &Connection) -> anyhow::Result<Option<String>> {
     }))
 }
 
-/// How long to wait for a started runner to claim the queue.
+/// How long to wait for a started runner to claim the queue, and for one that was told to stop
+/// to exit.
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
 
-/// Start the detached runner with `exe`, unless one is live (then clear a pending stop and
-/// the usage hold, and report it). A new runner clears the hold when it claims the queue. The one path `conductor queue run` and `conductor_queue_run` share.
+/// How often [`start_runner`] looks while it waits.
+const CLAIM_POLL: Duration = Duration::from_millis(200);
+
+/// Start the detached runner with `exe`, unless one is live: then withdraw a pending stop, clear
+/// the usage hold and report it. A live one that was told to stop already exits whatever is
+/// withdrawn, so a new one starts once it has. A new runner clears the hold when it claims the
+/// queue. The one path `conductor queue run` and `conductor_queue_run` share.
 pub fn start_runner(
     conn: &Connection,
     config: &Config,
     exe: &Path,
 ) -> anyhow::Result<StartOutcome> {
-    let status = runner::runner_status(conn, config)?;
+    let mut status = runner::runner_status(conn)?;
     if let (true, Some(pid)) = (status.running, status.pid) {
-        runner::clear_stop(conn)?;
-        let cleared_hold = runner::clear_holds(conn)?;
-        return Ok(StartOutcome::AlreadyRunning {
-            pid,
-            heartbeat_at: status.heartbeat_at,
-            cleared_hold,
-        });
+        match runner::withdraw_stop(conn)? {
+            StopWithdrawn::GoesOn => {
+                let cleared_hold = runner::clear_holds(conn)?;
+                return Ok(StartOutcome::AlreadyRunning {
+                    pid,
+                    heartbeat_at: status.heartbeat_at,
+                    cleared_hold,
+                });
+            }
+            StopWithdrawn::Exiting => match wait_for_exit(conn, pid, CLAIM_WAIT)? {
+                Some(stopped) => status = stopped,
+                None => return Ok(StartOutcome::StillExiting { pid }),
+            },
+        }
     }
+    let dead = dead_runner(&status, config, Utc::now());
     let db_path = conductor_core::db::connection_db_path(conn);
     let log = conductor_core::config::conductor_dir()
         .join("logs")
         .join("queue-runner.log");
     let pid = spawn_queue_runner(exe, db_path.as_deref(), &log)?;
+    if let Some((died, secs)) = dead {
+        return Ok(StartOutcome::TakesOver { pid, died, secs });
+    }
 
     let started = Instant::now();
     while started.elapsed() < CLAIM_WAIT {
-        let status = runner::runner_status(conn, config)?;
+        let status = runner::runner_status(conn)?;
         if status.running && status.pid == Some(pid) {
             return Ok(StartOutcome::Started { pid });
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(CLAIM_POLL);
     }
     Ok(StartOutcome::NoClaim { pid, log })
+}
+
+/// Wait up to `limit` for the runner `pid` to give the queue up. Its state then, or `None` when it
+/// still has it.
+fn wait_for_exit(
+    conn: &Connection,
+    pid: u32,
+    limit: Duration,
+) -> anyhow::Result<Option<RunnerStatus>> {
+    let started = Instant::now();
+    loop {
+        let status = runner::runner_status(conn)?;
+        if !status.running || status.pid != Some(pid) {
+            return Ok(Some(status));
+        }
+        if started.elapsed() >= limit {
+            return Ok(None);
+        }
+        std::thread::sleep(CLAIM_POLL);
+    }
+}
+
+/// The process ID of a runner that died without giving its lease up, and how many seconds that
+/// lease may still last at `now`. Nobody else can be the runner before it ends.
+fn dead_runner(status: &RunnerStatus, config: &Config, now: DateTime<Utc>) -> Option<(u32, i64)> {
+    if status.running {
+        return None;
+    }
+    let heartbeat = DateTime::parse_from_rfc3339(status.heartbeat_at.as_deref()?).ok()?;
+    let lease = i64::try_from(runner::runner_lease_secs(config)).ok()?;
+    let left = lease - (now - heartbeat.with_timezone(&Utc)).num_seconds();
+    Some((status.pid?, left)).filter(|(_, left)| *left > 0)
 }
 
 /// Exec `exe queue run --foreground` in a new session, with its output appended to `log`,
@@ -640,43 +465,12 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
     Ok(pid)
 }
 
-/// Launch `workflow` for `item`'s ticket as a background run: the one place the queue's run
-/// spec and the mapping of a launch error live.
-#[allow(clippy::too_many_arguments)]
-fn launch_run(
-    conn: &Connection,
-    workflow: &str,
-    worktree: Option<&Worktree>,
-    working_dir: &str,
-    repo: &Repo,
-    item: &QueueItem,
-    inputs: HashMap<String, String>,
-    admitted: &AdmissionDecision,
-) -> CoreResult<String> {
-    let spec = LaunchSpec::Run {
-        workflow_name: workflow.to_string(),
-        worktree_id: worktree.map(|w| w.id.clone()),
-        working_dir: working_dir.to_string(),
-        repo_path: repo.local_path.clone(),
-        ticket_id: Some(item.ticket_id.clone()),
-        repo_id: Some(repo.id.clone()),
-        inputs,
-        dry_run: false,
-        target_label: Some(repo.slug.clone()),
-        db_path: conductor_core::db::connection_db_path(conn),
-        usage_admission: Some(admitted.clone()),
-    };
-    crate::background::launch::launch(&spec)
-        .map(|launched| launched.run_id)
-        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn describe_reports_each_outcome_and_only_no_claim_fails() {
+    fn describe_reports_each_outcome_and_which_ones_fail() {
         let (msg, failed) = StartOutcome::Started { pid: 7 }.describe();
         assert_eq!(
             (msg.as_str(), failed),
@@ -716,6 +510,92 @@ mod tests {
         .describe();
         assert!(msg.contains("pid 9") && msg.contains("/tmp/q.log"), "{msg}");
         assert!(failed);
+
+        let (msg, failed) = StartOutcome::StillExiting { pid: 10 }.describe();
+        assert!(msg.contains("pid 10") && msg.contains("exiting"), "{msg}");
+        assert!(failed);
+
+        let takes_over = StartOutcome::TakesOver {
+            pid: 12,
+            died: 11,
+            secs: 40,
+        };
+        assert_eq!(
+            takes_over.describe(),
+            (
+                "Queue runner started (pid 12); it takes over from the runner that died (pid 11) \
+                 within 40s"
+                    .to_string(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_runner_is_reported_with_its_stop_and_hold_withdrawn() {
+        use conductor_core::test_helpers::create_test_conn;
+
+        let conn = create_test_conn();
+        let pid = std::process::id();
+        queue::seed_runner(&conn, pid, "0.35.0 abc1234", chrono::Duration::hours(1));
+        let until = Utc::now() + chrono::Duration::hours(1);
+        queue::seed_usage_hold(&conn, until, "the window is full");
+        assert_eq!(runner::request_stop(&conn).unwrap(), Some(pid));
+
+        // Never started: a live runner is there.
+        let exe = Path::new("/nonexistent/conductor-under-test");
+        let outcome = start_runner(&conn, &Config::default(), exe).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                StartOutcome::AlreadyRunning {
+                    pid: live,
+                    cleared_hold: true,
+                    ..
+                } if live == pid
+            ),
+            "{outcome:?}"
+        );
+        let status = runner::runner_status(&conn).unwrap();
+        assert!(status.running);
+        assert_eq!(status.build.as_deref(), Some("0.35.0 abc1234"));
+        assert_eq!(status.stop_requested_at, None);
+        assert_eq!(status.admission_hold_until, None);
+    }
+
+    #[test]
+    fn waiting_for_an_exit_ends_with_it_or_at_the_limit() {
+        use conductor_core::test_helpers::create_test_conn;
+
+        let conn = create_test_conn();
+        let pid = std::process::id();
+        queue::seed_runner(&conn, pid, "test", chrono::Duration::hours(1));
+        assert!(wait_for_exit(&conn, pid, Duration::ZERO).unwrap().is_none());
+        queue::stop_seeded_runner(&conn);
+        let stopped = wait_for_exit(&conn, pid, Duration::ZERO).unwrap().unwrap();
+        assert!(!stopped.running);
+    }
+
+    #[test]
+    fn only_a_dead_runner_with_time_left_on_its_lease_is_waited_for() {
+        let now = Utc::now();
+        let config = Config::default();
+        let lease = i64::try_from(runner::runner_lease_secs(&config)).unwrap();
+        let at = |ago: i64, running: bool, pid: Option<u32>| RunnerStatus {
+            running,
+            pid,
+            heartbeat_at: Some((now - chrono::Duration::seconds(ago)).to_rfc3339()),
+            ..RunnerStatus::default()
+        };
+        assert_eq!(
+            dead_runner(&at(5, false, Some(7)), &config, now),
+            Some((7, lease - 5))
+        );
+        assert_eq!(dead_runner(&at(lease, false, Some(7)), &config, now), None);
+        assert_eq!(dead_runner(&at(5, true, Some(7)), &config, now), None);
+        // It stopped, and gave its process ID up.
+        assert_eq!(dead_runner(&at(5, false, None), &config, now), None);
+        assert_eq!(dead_runner(&RunnerStatus::default(), &config, now), None);
     }
 
     #[test]
@@ -760,53 +640,5 @@ mod tests {
             got = std::fs::read_to_string(&log).unwrap();
         }
         assert_eq!(got, want);
-    }
-
-    /// The host turns a queue item into the same `queue.*` payloads as `conductor-core`'s
-    /// `tests/queue_contract.rs` records, so both compare with that crate's golden files (#4017).
-    #[test]
-    fn notifications_match_the_queue_contract() {
-        use conductor_core::test_helpers::golden::Goldens;
-        use conductor_core::test_helpers::open_test_db_file;
-        use conductor_core::test_helpers::queue_fixture::{
-            empty_summary, park_scenarios, seed, HookCapture, NOT_READY,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let conn = open_test_db_file(&dir.path().join("conductor.db"));
-        let fixture = seed(&conn);
-        let hook = HookCapture::new();
-        let host = CliQueueHost::default();
-        let core = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("conductor-core");
-        let mut goldens = Goldens::compare_only(core, "queue_contract");
-        goldens.know(&fixture.names);
-
-        for s in park_scenarios(&conn, &fixture) {
-            let notice = ParkNotice {
-                reason: s.reason(),
-                kind: s.kind.clone(),
-                run_id: s.run_id.as_deref(),
-                failed_step: s.failed_step,
-                dependents: &s.dependents,
-            };
-            host.notify_parked(&conn, &hook.config, &s.item, &notice);
-            let surface = format!("CliQueueHost::notify_parked ({})", s.golden);
-            goldens.check(s.golden, &surface, &hook.take());
-        }
-
-        let held = [queue::get_item(&conn, fixture.item(NOT_READY)).unwrap()];
-        host.notify_not_ready(&conn, &hook.config, &held, "not-ready");
-        goldens.check(
-            "items-not-ready",
-            "CliQueueHost::notify_not_ready",
-            &hook.take(),
-        );
-
-        host.notify_queue_empty(&conn, &hook.config, &empty_summary());
-        goldens.check("empty", "CliQueueHost::notify_queue_empty", &hook.take());
-        goldens.finish();
     }
 }

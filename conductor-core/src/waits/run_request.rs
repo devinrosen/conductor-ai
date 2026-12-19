@@ -1,12 +1,13 @@
 //! [`person_request_for_run`]: what a person is asked about a run, if anything (#3925).
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::{named_params, Connection};
 
 use crate::error::Result;
+use crate::queue::list_live_items;
 use crate::workflow::{person_gates_in_tree, ANCESTORS_CTE};
 
 use super::agent_question::pending_questions;
-use super::run_gate::{gate_request, live_queue_item_sql, root_run_id};
+use super::run_gate::{gate_request, root_run_id};
 use super::types::{PersonRequest, Subject};
 
 /// The person request for `run_id`, found from the root of its run tree:
@@ -54,20 +55,24 @@ pub(crate) fn live_queue_item_of(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Option<(String, String)>> {
-    let sql = format!(
-        "{ANCESTORS_CTE}
-         SELECT q.id, up.id FROM queue_items q
-         JOIN up ON q.workflow_run_id = up.id OR q.merge_run_id = up.id
-         WHERE {live}
-         ORDER BY up.depth, q.position, q.id
-         LIMIT 1",
-        live = live_queue_item_sql("q"),
-    );
-    Ok(conn
-        .query_row(&sql, named_params! { ":id": run_id }, |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?)
+    let items = list_live_items(conn)?;
+    let mut up = conn.prepare(&format!(
+        "{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"
+    ))?;
+    let ancestors = up.query_map(named_params! { ":id": run_id }, |r| r.get::<_, String>(0))?;
+    for ancestor in ancestors {
+        let ancestor = ancestor?;
+        let item = items.iter().find(|item| {
+            [&item.workflow_run_id, &item.merge_run_id]
+                .into_iter()
+                .flatten()
+                .any(|run| *run == ancestor)
+        });
+        if let Some(item) = item {
+            return Ok(Some((item.id.clone(), ancestor)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -122,27 +127,24 @@ mod tests {
             Some("queued"),
         );
         gate(&conn, "stop", "queued-child", "human_approval", "waiting");
-        queue_item(&conn, "item1", "gated", Some("queued"), None);
+        let item1 = queue_item(&conn, "item1", "gated", Some("queued"), None);
         for id in ["queued", "queued-child"] {
             let got = person_request_for_run(&conn, id).unwrap().unwrap();
-            assert_eq!(got.subject, Subject::QueueItem { id: "item1".into() });
+            assert_eq!(got.subject, Subject::QueueItem { id: item1.clone() });
             assert_eq!(got.asker, Some(run_subject("queued-child")));
         }
 
         // A merging item's merge run.
         run(&conn, "merge", "verify-and-merge", "waiting", None);
         gate(&conn, "m-gate", "merge", "human_review", "waiting");
-        queue_item(&conn, "item2", "merging", Some("old-run"), Some("merge"));
+        let item2 = queue_item(&conn, "item2", "merging", Some("old-run"), Some("merge"));
         let got = person_request_for_run(&conn, "merge").unwrap().unwrap();
-        assert_eq!(got.subject, Subject::QueueItem { id: "item2".into() });
+        assert_eq!(got.subject, Subject::QueueItem { id: item2.clone() });
         assert_eq!(got.asker, Some(run_subject("merge")));
 
         // Once the item is finished, the run's gate is the run's own.
-        conn.execute(
-            "UPDATE queue_items SET state = 'merged' WHERE id = 'item2'",
-            [],
-        )
-        .unwrap();
+        let state = crate::queue::QueueState::Merged;
+        crate::queue::set_state(&conn, &item2, state, None).unwrap();
         let got = person_request_for_run(&conn, "merge").unwrap().unwrap();
         assert_eq!(got.subject, run_subject("merge"));
         assert_eq!(got.asker, None);

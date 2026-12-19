@@ -14,8 +14,9 @@
 //! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
 //! 7. The base checks after a merge go on (#3934).
 //!
-//! After it: base checks are queued for the merges it recorded, and the two notices about the
-//! whole queue go out.
+//! After it: base checks are queued for the merges it recorded, what the poll found of each item's
+//! blockers is stored for the readers that may not ask GitHub, and the two notices about the whole
+//! queue go out. The runner's notes for `queue status` are written last.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,11 +37,11 @@ use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
-use crate::queue::parking::{reached_from_roots, waiting_reason};
+use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
-    closed_unmerged, empty_summary, merge_hold, outside_end, unreadable_merge_holds, Outside,
-    READINESS_EVERY,
+    closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
+    write_notes, Outside, RunnerNotes, READINESS_EVERY,
 };
 use crate::queue::{
     item_left_to_run, item_worktree, park_kind_at, IssueCloser, ItemHold, ParkKind, ParkedFrom,
@@ -74,49 +75,22 @@ impl WaitsReport {
 
 impl ConductorQueueHost {
     /// Record on each item downstream of a parked one which item it waits behind, and clear that
-    /// on every other: [`reconcile_parked`](crate::queue::parking::reconcile_parked) on runkon's
-    /// items. Nothing is parked; its open blocker is what keeps such an item from starting.
+    /// on every other, as [`reconcile_parked`](crate::queue::parking::reconcile_parked) does for
+    /// a command. Nothing is parked; its open blocker is what keeps such an item from starting.
     pub(super) fn reconcile_waits(&self, conn: &Connection) -> HostResult<WaitsReport> {
         let snapshot = self.snapshot(conn)?;
         let reached = reached_from_roots(conn, &snapshot.views).map_err(host_error)?;
         let mut report = WaitsReport::default();
         for (item, view) in snapshot.pairs() {
-            let behind = item.payload.waits_behind.as_ref();
-            if item.is_parked() || item.is_done() {
-                if behind.is_some() {
-                    self.edit(&item.id, |p| p.waits_behind = None)?;
-                }
-                continue;
-            }
-            let Some(root) = reached.get(&view.ticket_id) else {
-                if behind.is_some() {
-                    self.edit(&item.id, |p| p.waits_behind = None)?;
-                }
+            let root = reached.get(&view.ticket_id).copied();
+            let Some(change) = wait_change(item, view, root) else {
                 continue;
             };
-            let waits = WaitsBehind {
-                item_id: Some(root.id.clone()),
-                reason: Some(waiting_reason(root)),
-            };
-            let new = match behind {
-                // One that waits after `retry --after` keeps that wait.
-                None => {
-                    matches!(view.state, QueueState::Pending | QueueState::Ready)
-                        && item.after.is_none()
-                }
-                Some(behind) => behind.item_id != waits.item_id,
-            };
-            if !new && behind.is_none_or(|b| *b == waits) {
-                continue;
-            }
             self.update(&item.id, |item| {
-                // It parked or finished meanwhile.
-                if !item.is_parked() && !item.is_done() {
-                    item.payload.waits_behind = Some(waits.clone());
-                }
+                apply_wait_change(item, &change);
                 Ok(Vec::new())
             })?;
-            if new {
+            if let (WaitChange::Set { new: true, .. }, Some(root)) = (&change, root) {
                 report.parked.push((view.label(), root.id.clone()));
             }
         }
@@ -225,6 +199,8 @@ pub struct QueueDriver {
     not_ready_announced: Option<String>,
     /// Whether the last poll left something to run; `None` before the first.
     was_busy: Option<bool>,
+    /// The notes this runner wrote last.
+    notes: RunnerNotes,
 }
 
 impl QueueDriver {
@@ -238,6 +214,7 @@ impl QueueDriver {
             base_merged: HashSet::new(),
             not_ready_announced: None,
             was_busy: None,
+            notes: RunnerNotes::default(),
         }
     }
 
@@ -252,6 +229,7 @@ impl QueueDriver {
         let host = self.host.clone();
         let conn = host.open().map_err(host_error)?;
         host.begin_poll(&conn, now)?;
+        self.drop_cleared_hold(&conn)?;
 
         let before: [(&str, Pass); 7] = [
             (
@@ -282,8 +260,9 @@ impl QueueDriver {
 
         report.poll = self.runner.poll_once(now)?;
 
-        let after: [(&str, Pass); 3] = [
+        let after: [(&str, Pass); 4] = [
             ("queueing base checks", Self::queue_base_checks),
+            ("storing which items are ready", Self::store_unblocked),
             (
                 "announcing the tickets that aren't ready",
                 Self::notify_held,
@@ -295,7 +274,55 @@ impl QueueDriver {
                 report.note(format!("{what}: {e}"));
             }
         }
+        self.write_notes(&conn, now, report.errors.first().cloned())?;
         Ok(report)
+    }
+
+    /// Forget the usage refusals when someone cleared the noted one (`queue run` on a live
+    /// runner), so that the next start asks again.
+    fn drop_cleared_hold(&mut self, conn: &Connection) -> HostResult<()> {
+        if self.notes.hold_until.is_some() {
+            let stored = read_notes(conn).map_err(host_error)?;
+            if stored.hold_until.is_none() {
+                self.host.clear_usage_holds();
+                self.notes = stored;
+            }
+        }
+        Ok(())
+    }
+
+    /// Note the usage hold in force and the first error of the poll, for `queue status`.
+    fn write_notes(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        last_error: Option<String>,
+    ) -> HostResult<()> {
+        // Cleared during the poll.
+        self.drop_cleared_hold(conn)?;
+        let (until, message) = self.host.usage_hold(now).unzip();
+        let notes = RunnerNotes {
+            hold_until: until.map(|t| t.to_rfc3339()),
+            hold_message: message,
+            last_error,
+        };
+        if notes != self.notes {
+            write_notes(conn, &notes).map_err(host_error)?;
+            self.notes = notes;
+        }
+        Ok(())
+    }
+
+    /// Note that the last poll failed with `error`, as far as the database lets it.
+    pub(super) fn note_failed_poll(&mut self, error: &QueueError) {
+        let host = self.host.clone();
+        let noted = host
+            .open()
+            .map_err(host_error)
+            .and_then(|conn| self.write_notes(&conn, Utc::now(), Some(error.to_string())));
+        if let Err(e) = noted {
+            tracing::warn!("queue: noting the failed poll: {e}");
+        }
     }
 
     /// Act on the base check in flight, if any, and start no other. False once there is none: a
@@ -711,6 +738,25 @@ impl QueueDriver {
         let merged = std::mem::take(&mut self.host.state().merged);
         for item in &merged {
             queue_checks_of(&mut self.follow_ups, snapshot.views.clone(), item);
+        }
+        Ok(())
+    }
+
+    fn store_unblocked(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let found = self.host.take_unblocked();
+        let snapshot = self.host.snapshot(conn)?;
+        for item in &snapshot.items {
+            match found.get(&item.id) {
+                Some(unblocked) if *unblocked != item.payload.unblocked => {
+                    self.host.edit(&item.id, |p| p.unblocked = *unblocked)?;
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

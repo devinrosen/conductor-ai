@@ -347,6 +347,10 @@ fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<Liveness> {
     Ok(liveness)
 }
 
+/// Why a run that waits for a pool place counts as stalled.
+const NO_RUNNER_REASON: &str = "the run waits for a free place in the queue, and only the queue \
+     runner resumes it; start it with `conductor queue run`";
+
 /// One sentence saying why a run counts as stalled, from the signal breakdown.
 fn stall_reason(l: &Liveness, stall_after: Duration) -> String {
     let lease = match l.lease_age_secs {
@@ -416,8 +420,13 @@ fn build_summary(
 ) -> Result<WaitSummary> {
     let run_id = run.id.as_str();
     let liveness = run_tree_liveness(conn, run_id)?;
-    let stall_reason =
-        (outcome == WaitOutcome::Stalled).then(|| stall_reason(&liveness, opts.stall_after));
+    let stall_reason = if outcome != WaitOutcome::Stalled {
+        None
+    } else if crate::queue::waits_for_place(conn, run_id)? {
+        Some(NO_RUNNER_REASON.to_string())
+    } else {
+        Some(stall_reason(&liveness, opts.stall_after))
+    };
     Ok(WaitSummary {
         run_id: run.id.clone(),
         workflow_name: run.workflow_name.clone(),
@@ -561,24 +570,20 @@ pub(crate) fn person_gates_in_tree(
 }
 
 /// Every gate step that waits for a person ([`waits_for_person_sql`]), in any run outside the
-/// trees rooted at the run IDs that `skip_roots_sql` selects (a `SELECT` of one column; NULLs
-/// are ignored). Each comes with its run's workflow name. Oldest first. One statement, so the
-/// skipped runs and the gates are read together.
+/// trees rooted at the runs `skip_roots`. Each comes with its run's workflow name. Oldest first.
 pub(crate) fn person_gates_outside(
     conn: &Connection,
-    skip_roots_sql: &str,
+    skip_roots: &[String],
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
-    let cte = format!(
-        "WITH RECURSIVE
-           seed(id) AS ({skip_roots_sql}),
+    let cte = "WITH RECURSIVE
            skipped(id) AS (
-             SELECT id FROM seed WHERE id IS NOT NULL
+             SELECT value FROM json_each(:roots)
              UNION
              SELECT c.id FROM workflow_runs c JOIN skipped k ON c.parent_workflow_run_id = k.id
-           )"
-    );
-    let sql = person_gates_query(&cte, "s.workflow_run_id NOT IN (SELECT id FROM skipped)");
-    query_person_gates(conn, &sql, rusqlite::params![])
+           )";
+    let roots = serde_json::json!(skip_roots).to_string();
+    let sql = person_gates_query(cte, "s.workflow_run_id NOT IN (SELECT id FROM skipped)");
+    query_person_gates(conn, &sql, named_params! { ":roots": roots })
 }
 
 /// Every gate that waits for a person ([`waits_for_person_sql`]), in any run, queue runs
@@ -719,7 +724,12 @@ fn evaluate(
         return Ok(Some(build_summary(conn, &run, outcome, opts, started)?));
     }
 
-    if age.is_some_and(|a| a > opts.stall_after.as_secs() as i64) {
+    // A run suspended for a pool place has no engine. It goes on while a queue runner runs.
+    let in_line = || -> Result<bool> {
+        Ok(crate::queue::waits_for_place(conn, run_id)?
+            && crate::queue::runner::runner_status(conn)?.running)
+    };
+    if age.is_some_and(|a| a > opts.stall_after.as_secs() as i64) && !in_line()? {
         return Ok(Some(build_summary(
             conn,
             &run,
@@ -778,12 +788,7 @@ pub enum RunClass {
 const USAGE_RECORD_SETTLE_SECS: i64 = 30;
 
 /// Whether a usage-limit resume is coming for the failed `run`: see [`RunClass::Failed`].
-/// A run that a process claimed after its engine died counts too, until the claim's grace lease
-/// ends (#3855).
 fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool> {
-    if super::takeover::takeover_in_progress(conn, &run.id)? {
-        return Ok(true);
-    }
     let state = super::usage_resume::get_usage_resume_state(conn, &run.id)?;
     if let Some(st) = &state {
         if st.resume_after.is_some() {
@@ -1224,6 +1229,23 @@ mod tests {
         let s = eval(&conn, "r").unwrap();
         assert_eq!(s.outcome, WaitOutcome::Stalled);
         assert!(s.last_signal_age_secs.unwrap() >= 299);
+    }
+
+    /// A run suspended for a pool place has no engine, but the queue runner resumes it.
+    #[test]
+    fn a_run_waiting_for_a_place_stalls_only_without_a_queue_runner() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "running", None, "-1 hours");
+        let pool = runkon_pool::PoolKey::new("agent");
+        crate::queue::suspend_for_place(&conn, "r", &pool, "implement");
+
+        let s = eval(&conn, "r").unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Stalled);
+        assert!(s.stall_reason.unwrap().contains("conductor queue run"));
+
+        let lease = chrono::Duration::minutes(1);
+        crate::queue::seed_runner(&conn, std::process::id(), "test", lease);
+        assert!(eval(&conn, "r").is_none());
     }
 
     #[test]

@@ -2824,7 +2824,7 @@
         "type": "string"
       },
       "RunnerStatus": {
-        "description": "The `queue_runner` row and whether its process is live, as `queue status` shows it.",
+        "description": "The queue runner's lease and whether its process is live, as `queue status` shows it.",
         "properties": {
           "admission_hold_until": {
             "type": [

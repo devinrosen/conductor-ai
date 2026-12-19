@@ -1,4 +1,4 @@
-//! The readiness rule, shared by `conductor queue status` and the future runner.
+//! The readiness rule, shared by `conductor queue status` and the runner.
 //!
 //! An item is ready when every ticket that blocks it (a `blocks` edge, from any repo) is
 //! done: the blocker's own queue item is `merged` (or `closed` as already fixed, #3891), or a PR
@@ -14,20 +14,20 @@
 //! database, for a caller that asks too often to wait for GitHub (#3817).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
 use super::item_wait::item_waits;
-use super::lane::{held_merge, Lanes};
 use super::person::{person_request, NeedsPerson};
+use super::pool_wait::{held_merge, merge_at_gate, slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_status;
-use super::slots::{held_answer, WaitingForSlot};
+use super::store::Stores;
 use super::{
-    list_items, live_item_for_ticket, set_state, worktree_branch, LiveItem, QueueItem, QueueState,
+    list_items, live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState,
     QueueStatusAfter,
 };
 use crate::config::Config;
@@ -291,7 +291,7 @@ pub struct Readiness {
     pub waiting_on: Vec<WaitingOn>,
 }
 
-/// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead`]), or a
+/// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead_where`]), or a
 /// `merging` one whose gate was answered before it continues (#3855).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingForMerge {
@@ -323,19 +323,10 @@ impl From<&QueueItem> for WaitingForMerge {
 /// The item whose PR has to merge before `item` may start: another one with the same repo and
 /// base branch that is `merging`, else the first `approved` one in queue order (#3806). A
 /// worktree cut before that merge would lack its changes. Where the two are in the queue
-/// doesn't matter. A merge that waits for a person (in `lanes`) holds nothing: that can take
-/// days (#3855). Nor does an `approved` item whose merge is held (`queue hold`, #3933): it
+/// doesn't matter. A merge that waits for a person (`at_gate`, given its item's ID) holds
+/// nothing: that can take days (#3855). Nor does an `approved` item whose merge is held (`queue hold`, #3933): it
 /// merges only after another item, which may be the one held here. The runner and `queue
 /// status` both ask this, so they agree.
-pub(crate) fn merge_ahead<'a>(
-    items: &'a [QueueItem],
-    item: &QueueItem,
-    lanes: &Lanes,
-) -> Option<&'a QueueItem> {
-    merge_ahead_where(items, item, |id| lanes.is_at_gate(id))
-}
-
-/// [`merge_ahead`], with `at_gate` saying whether a `merging` item's run waits for a person.
 pub(super) fn merge_ahead_where<'a>(
     items: &'a [QueueItem],
     item: &QueueItem,
@@ -662,8 +653,8 @@ fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlo
         return None;
     }
     let run_id = item.workflow_run_id.as_deref()?;
-    held_answer(conn, run_id).unwrap_or_else(|e| {
-        tracing::warn!(run_id, "answered gate lookup failed: {e}");
+    slot_wait(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!(run_id, "slot wait lookup failed: {e}");
         None
     })
 }
@@ -860,13 +851,14 @@ fn is_held(item: &QueueItem) -> bool {
 /// are few), and its state still isn't changed (#3979). A `gated` or
 /// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
 /// gate whose run waits for a slot), and a `ready` or answered `merging` one the merge that
-/// holds it ([`merge_ahead`], [`super::lane`]). An item whose check is due or in flight stays
+/// holds it ([`merge_ahead_where`], [`held_merge`]). An item whose check is due or in flight stays
 /// `pending` until it passes ([`super::check`], #3872).
 pub fn refresh(
     conn: &Connection,
     config: &Config,
     lookup: &dyn MergeLookup,
 ) -> Result<Vec<StatusEntry>> {
+    let stores = Stores::on(conn)?;
     let mut items = list_items(conn)?;
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
@@ -884,14 +876,22 @@ pub fn refresh(
                 QueueState::Pending
             };
             if want != item.state {
-                set_state(conn, &item.id, want, None)?;
+                note_unblocked(&stores, &item.id, readiness.ready)?;
                 item.state = want;
             }
             waiting_on = readiness.waiting_on;
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, config, items, blockers))
+    Ok(status_entries(conn, items, blockers))
+}
+
+/// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
+pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool) -> Result<()> {
+    stores.update(item_id, Utc::now(), |item| {
+        item.payload.unblocked = unblocked;
+        Ok(())
+    })
 }
 
 /// The unfinished items in queue order, as [`refresh`] returns them but from the database alone:
@@ -922,7 +922,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, config, items, blockers))
+    Ok(status_entries(conn, items, blockers))
 }
 
 /// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
@@ -931,28 +931,44 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
 /// read once; a failed lookup is logged, and the waits that depend on it are left out.
 fn status_entries(
     conn: &Connection,
-    config: &Config,
     items: Vec<QueueItem>,
     blockers: Vec<Vec<WaitingOn>>,
 ) -> Vec<StatusEntry> {
-    let lanes = Lanes::read(conn, &items, false).unwrap_or_else(|e| {
-        tracing::warn!("merge lane lookup failed: {e}");
-        Lanes::default()
-    });
-    let runner = runner_status(conn, config)
+    let pools = Stores::on(conn)
+        .and_then(|stores| stores.pool_status())
+        .unwrap_or_else(|e| {
+            tracing::warn!("queue pool lookup failed: {e}");
+            Vec::new()
+        });
+    let runner = runner_status(conn)
         .map_err(|e| tracing::warn!("queue runner lookup failed: {e}"))
         .ok();
+    let at_gate: HashSet<&str> = items
+        .iter()
+        .filter(|item| {
+            merge_at_gate(conn, item).unwrap_or_else(|e| {
+                tracing::warn!("{e}");
+                false
+            })
+        })
+        .map(|item| item.id.as_str())
+        .collect();
     let merges: Vec<Option<WaitingForMerge>> = items
         .iter()
-        .map(|item| match held_merge(&lanes, &item.id) {
-            Some((answer, ahead)) => Some(WaitingForMerge {
-                answered_step: Some(answer.step_name.clone()),
-                ..WaitingForMerge::from(ahead)
-            }),
-            None if item.state == QueueState::Ready => {
-                merge_ahead(&items, item, &lanes).map(WaitingForMerge::from)
+        .map(|item| match item.state {
+            QueueState::Merging => held_merge(conn, &items, &pools, item)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("merge wait lookup failed for {}: {e}", item.label());
+                    None
+                })
+                .map(|(step, ahead)| WaitingForMerge {
+                    answered_step: Some(step),
+                    ..WaitingForMerge::from(ahead)
+                }),
+            QueueState::Ready => {
+                merge_ahead_where(&items, item, |id| at_gate.contains(id)).map(WaitingForMerge::from)
             }
-            None => None,
+            _ => None,
         })
         .collect();
     let now = Utc::now();

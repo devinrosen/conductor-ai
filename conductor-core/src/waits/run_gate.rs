@@ -3,15 +3,13 @@
 //! A gate that waits for a person is the shared predicate `waits_for_person_sql`: a person
 //! gate (`human_approval`, `human_review`), `waiting`, not answered, in a run that hasn't ended.
 //! A run's gate counts once: a gate in the tree of a live queue item's run (its
-//! `workflow_run_id` or `merge_run_id`) belongs to the queue item, whose own source reports it
+//! ticket run or its merge run) belongs to the queue item, whose own source reports it
 //! (#3924), so this source skips it.
-
-use std::sync::LazyLock;
 
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
-use crate::queue::QueueState;
+use crate::queue::live_run_ids;
 use crate::workflow::{person_gates_outside, WorkflowRunStep, ANCESTORS_CTE};
 
 use super::gate_kind::person_kind_of_gate;
@@ -25,7 +23,7 @@ pub struct GateSource;
 impl WaitSource for GateSource {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
         let mut out = Vec::new();
-        for (step, workflow_name) in person_gates_outside(conn, &LIVE_QUEUE_RUNS_SQL)? {
+        for (step, workflow_name) in person_gates_outside(conn, &live_run_ids(conn)?)? {
             let subject = Subject::Run {
                 id: root_run_id(conn, &step.workflow_run_id)?,
             };
@@ -36,38 +34,6 @@ impl WaitSource for GateSource {
         Ok(out)
     }
 }
-
-/// SQL list of the queue states of a finished item. Interpolate inside `IN ( … )`.
-static FINISHED_QUEUE_STATES_SQL: LazyLock<String> = LazyLock::new(|| {
-    QueueState::ALL
-        .iter()
-        .filter(|s| s.is_finished())
-        .map(|s| format!("'{}'", s.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ")
-});
-
-/// The condition that a `queue_items` row (aliased `alias`) is live: not finished. The one
-/// definition of a live queue item; [`LIVE_QUEUE_RUNS_SQL`] and the run-to-item lookup both use it.
-pub(crate) fn live_queue_item_sql(alias: &str) -> String {
-    format!(
-        "{alias}.state NOT IN ({})",
-        FINISHED_QUEUE_STATES_SQL.as_str()
-    )
-}
-
-/// A `SELECT` of the runs of live (not finished) queue items: each item's ticket run and its
-/// merge run.
-pub(super) static LIVE_QUEUE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    let live = live_queue_item_sql("q");
-    format!(
-        "SELECT q.workflow_run_id FROM queue_items q \
-           WHERE q.workflow_run_id IS NOT NULL AND {live} \
-         UNION \
-         SELECT q.merge_run_id FROM queue_items q \
-           WHERE q.merge_run_id IS NOT NULL AND {live}"
-    )
-});
 
 /// The root of `run_id`'s tree: the run reached by following `parent_workflow_run_id` up. A run
 /// that isn't found is its own root.
@@ -239,23 +205,23 @@ pub(crate) mod test_support {
         );
     }
 
-    /// A queue item in `state` whose ticket run is `run_id` and merge run `merge_run_id`.
+    /// A queue item in `state` whose ticket run is `run_id` and merge run `merge_run_id`. Its ID
+    /// is [`item_id`](crate::queue::item_id)`(label)`, and its ticket's number `label`.
     pub fn queue_item(
         conn: &Connection,
-        id: &str,
+        label: &str,
         state: &str,
         run_id: Option<&str>,
         merge_run_id: Option<&str>,
-    ) {
-        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-        conn.execute(
-            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state, \
-             workflow_run_id, merge_run_id, created_at, updated_at) \
-             VALUES (?1, 'r1', ?1, 'main', 0, ?2, ?3, ?4, '2026-12-16T09:00:00Z', \
-             '2026-12-16T09:00:00Z')",
-            rusqlite::params![id, state, run_id, merge_run_id],
-        )
+    ) -> String {
+        let id = crate::queue::insert_item(conn, "r1", label);
+        crate::queue::edit_item(conn, &id, |item| {
+            item.state = state.parse().unwrap();
+            item.workflow_run_id = run_id.map(str::to_string);
+            item.merge_run_id = merge_run_id.map(str::to_string);
+        })
         .unwrap();
+        id
     }
 }
 
@@ -384,7 +350,7 @@ mod tests {
         assert!(requests(&conn).is_empty());
 
         // A finished item's run isn't the queue's any more.
-        for (i, state) in ["merged", "cancelled", "closed"].iter().enumerate() {
+        for (i, state) in ["merged", "closed"].iter().enumerate() {
             let run_id = format!("done-{i}");
             run(&conn, &run_id, "ticket-to-pr", "waiting", None);
             gate(
@@ -404,7 +370,7 @@ mod tests {
             })
             .collect();
         subjects.sort();
-        assert_eq!(subjects, ["done-0", "done-1", "done-2"]);
+        assert_eq!(subjects, ["done-0", "done-1"]);
     }
 
     #[test]
@@ -438,13 +404,5 @@ mod tests {
         assert_eq!(root_run_id(&conn, "c").unwrap(), "a");
         assert_eq!(root_run_id(&conn, "a").unwrap(), "a");
         assert_eq!(root_run_id(&conn, "missing").unwrap(), "missing");
-    }
-
-    #[test]
-    fn finished_queue_states_are_the_finished_ones() {
-        assert_eq!(
-            FINISHED_QUEUE_STATES_SQL.as_str(),
-            "'merged', 'closed', 'cancelled'"
-        );
     }
 }

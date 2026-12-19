@@ -1,32 +1,22 @@
-//! Every scenario of the live queue's `runner_tests.rs`, and where it went. The tests below fail
-//! when one is added there without an entry here.
-//!
-//! What runkon doesn't do yet, beside the [`Fate::Unmet`] scenarios:
-//!
-//! - Two gaps these tests confirm: `gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why`
-//!   and `gap_a_check_that_ended_without_a_verdict_is_reused_as_passed`.
-//! - runkon/runkon#329: places and claims are lost after the machine slept. No live scenario has
-//!   it; the fixture's clock therefore goes in steps while a merge runs.
-//! - runkon/runkon#330 (runs whose root ended), #331 (batch removal and unique keys) and #332
-//!   (the pause and stop controls) are about the commands and the copy, which #4021 moves.
+//! Every scenario that conductor's own queue runner was tested with before runkon-queue's replaced
+//! it (#4021), and where it went: the test that covers it now, or why there is none. The list is
+//! closed. The tests below fail when an entry is lost or names a test that isn't there.
 
-/// Where a live scenario went.
+/// Where a scenario went.
 #[derive(Debug, PartialEq)]
 enum Fate {
-    /// The test here that drives runkon's runner through it.
+    /// The test here that covers it.
     Ported(&'static str),
-    /// runkon's own rule: the test of it in `runkon-queue/tests/runner.rs`.
+    /// runkon's own rule: the test of it in `runkon-queue/tests`.
     Runkon(&'static str),
-    /// About a `queue` command or what `queue status` shows, which still use `queue_items`.
-    /// They move with the live queue (#4021).
-    Command,
-    /// Not how the new queue works, or not a scenario of the runner: why.
+    /// Not how the queue works any more: why.
     Dropped(&'static str),
-    /// runkon/runkon's issue, and what runkon does today.
-    Unmet(u32, &'static str),
 }
 
-use Fate::{Command, Dropped, Ported, Runkon, Unmet};
+use Fate::{Dropped, Ported, Runkon};
+
+/// How many scenarios there were.
+const COUNT: usize = 224;
 
 #[rustfmt::skip]
 const SCENARIOS: &[(Fate, &[&str])] = &[
@@ -138,19 +128,17 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["a_start_that_succeeds_resets_the_failure_count"],
     ),
     (
-        Dropped(
-            "a unit test of the live rule, which the host calls",
-        ),
-        &[
-            "start_failures_are_classified",
-            "reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_started_items",
-        ],
+        Ported("start_failures_are_classified"),
+        &["start_failures_are_classified"],
     ),
     (
-        Unmet(
-            333,
-            "runkon doesn't renew its lease while the host makes a worktree",
+        Ported(
+            "reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_started_items",
         ),
+        &["reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_started_items"],
+    ),
+    (
+        Ported("a_slow_worktree_setup_lets_no_second_runner_in"),
         &["heartbeat_advances_between_starts_within_one_tick"],
     ),
     (
@@ -171,9 +159,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Dropped(
-            "answered runs take places in queue order, not in the order of their answers",
-        ),
+        Dropped("answered runs take places in queue order, not in the order of their answers"),
         &[
             "of_two_answered_runs_the_one_answered_first_goes_first",
             "an_answer_does_not_overtake_a_run_answered_earlier",
@@ -182,25 +168,26 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
     ),
     (
         Dropped(
-            "an answered run waits for a place from its pool with or without a runner",
+            "an answered run takes a place from its pool with or without a runner, and waits while the pool is full",
         ),
-        &[
-            "an_answered_run_continues_at_once_without_a_runner",
-            "gates_of_runs_outside_the_queue_are_not_held",
-            "without_a_runner_a_merge_with_no_run_holds_the_lane_only_for_a_moment",
-        ],
+        &["an_answered_run_continues_at_once_without_a_runner"],
     ),
     (
-        Unmet(
-            336,
-            "an answered run waits behind the items that wait in line already",
-        ),
-        &["an_answer_during_a_worktree_setup_takes_the_slot"],
+        Ported("an_answered_run_outside_the_queue_takes_no_slot"),
+        &["gates_of_runs_outside_the_queue_are_not_held"],
     ),
     (
         Dropped(
-            "a suspended run is admitted again like a new one, so a usage hold keeps it waiting",
+            "a merge holds others by its place in the pool, which it has before its run is recorded and for as long as it lasts, with or without a runner",
         ),
+        &["without_a_runner_a_merge_with_no_run_holds_the_lane_only_for_a_moment"],
+    ),
+    (
+        Ported("an_answered_run_goes_before_every_ticket_not_yet_started"),
+        &["an_answer_during_a_worktree_setup_takes_the_slot"],
+    ),
+    (
+        Ported("a_usage_hold_does_not_stop_an_answered_run"),
         &["an_admission_hold_does_not_stop_an_answered_run"],
     ),
     (
@@ -228,7 +215,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["only_one_merge_runs_at_a_time_and_it_is_outside_max_concurrent"],
     ),
     (
-        Runkon("a_gated_items_place_keeps_its_key_until_the_phase_ends"),
+        Ported("a_merge_whose_workflow_does_not_sync_the_base_keeps_its_place_at_a_gate"),
         &["a_merge_whose_workflow_does_not_sync_the_base_keeps_the_lane_at_a_gate"],
     ),
     (
@@ -252,7 +239,9 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Ported("a_sign_off_asked_at_the_merges_gate_parks_nothing_and_a_rejected_one_is_asked_again"),
+        Ported(
+            "a_sign_off_asked_at_the_merges_gate_parks_nothing_and_a_rejected_one_is_asked_again",
+        ),
         &[
             "a_merge_asks_for_the_sign_off_at_its_gate_when_the_workflow_can",
             "a_rejected_sign_off_fails_the_item_and_a_retry_asks_again",
@@ -285,40 +274,104 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Command,
+        Ported("clearing_the_holds_makes_the_next_launch_checked_again"),
+        &["clearing_the_holds_makes_the_next_launch_checked_again"],
+    ),
+    (
+        Ported("clearing_the_holds_ends_a_live_runners_merge_hold"),
+        &["clearing_the_holds_ends_a_live_runners_merge_hold"],
+    ),
+    (
+        Ported("retry_refuses_what_it_cannot_retry"),
+        &["retry_refuses_what_it_cannot_retry"],
+    ),
+    (
+        Ported("an_answer_to_a_replaced_gate_is_refused"),
+        &["an_answer_to_a_replaced_gate_is_refused"],
+    ),
+    (
+        Ported("a_retry_recommends_resuming_at_the_failed_step"),
+        &["a_retry_recommends_resuming_at_the_failed_step"],
+    ),
+    (
+        Ported("a_failure_in_a_child_run_resumes_at_the_step_that_called_it"),
+        &["a_failure_in_a_child_run_resumes_at_the_step_that_called_it"],
+    ),
+    (
+        Ported("a_run_that_died_without_a_failed_step_resumes_at_its_newest_unfinished_one"),
+        &["a_run_that_died_without_a_failed_step_resumes_at_its_newest_unfinished_one"],
+    ),
+    (
+        Ported("a_run_that_cannot_be_resumed_only_starts_over"),
+        &["a_run_that_cannot_be_resumed_only_starts_over"],
+    ),
+    (
+        Ported("a_retry_is_refused_with_a_code_in_every_other_state"),
+        &["a_retry_is_refused_with_a_code_in_every_other_state"],
+    ),
+    (
+        Ported("a_retry_request_refuses_a_step_that_does_not_fit_the_action"),
+        &["a_retry_request_refuses_a_step_that_does_not_fit_the_action"],
+    ),
+    (
+        Ported("a_retry_of_an_item_that_failed_again_since_is_refused"),
+        &["a_retry_of_an_item_that_failed_again_since_is_refused"],
+    ),
+    (
+        Ported("two_retries_at_once_start_one_run"),
+        &["two_retries_at_once_start_one_run"],
+    ),
+    (
+        Ported("retry_after_an_item_that_already_merged_retries_at_the_next_poll"),
+        &["retry_after_an_item_that_already_merged_retries_at_the_next_poll"],
+    ),
+    (
+        Ported("retry_after_refuses_what_it_cannot_wait_for"),
+        &["retry_after_refuses_what_it_cannot_wait_for"],
+    ),
+    (
+        Ported("retry_after_refuses_a_cycle_through_blocks_and_close_as_fixed"),
+        &["retry_after_refuses_a_cycle_through_blocks_and_close_as_fixed"],
+    ),
+    (
+        Ported("a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge"),
+        &["a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge"],
+    ),
+    (
+        Ported("a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed"),
+        &["a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed"],
+    ),
+    (
+        Ported("a_ticket_held_as_not_ready_shows_the_blockers_it_will_wait_for"),
+        &["a_held_item_shows_the_blockers_it_will_wait_for"],
+    ),
+    (
+        Ported("approve_starts_a_held_ticket_anyway"),
+        &["approve_starts_a_held_ticket_anyway"],
+    ),
+    (
+        Ported("each_request_recommends_the_command_that_answers_it"),
         &[
-            "clearing_the_holds_makes_the_next_launch_checked_again",
-            "clearing_the_holds_ends_a_live_runners_merge_hold",
-            "retry_refuses_what_it_cannot_retry",
-            "an_answer_to_a_replaced_gate_is_refused",
-            "a_retry_recommends_resuming_at_the_failed_step",
-            "a_failure_in_a_child_run_resumes_at_the_step_that_called_it",
-            "a_run_that_died_without_a_failed_step_resumes_at_its_newest_unfinished_one",
-            "a_run_that_cannot_be_resumed_only_starts_over",
-            "a_retry_is_refused_with_a_code_in_every_other_state",
-            "a_retry_request_refuses_a_step_that_does_not_fit_the_action",
-            "a_retry_of_an_item_that_failed_again_since_is_refused",
-            "two_retries_at_once_start_one_run",
-            "retry_after_an_item_that_already_merged_retries_at_the_next_poll",
-            "retry_after_refuses_what_it_cannot_wait_for",
-            "retry_after_refuses_a_cycle_through_blocks_and_close_as_fixed",
-            "a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge",
-            "a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed",
-            "a_held_item_shows_the_blockers_it_will_wait_for",
-            "approve_starts_a_held_ticket_anyway",
             "a_sign_off_recommends_approving_the_item",
             "an_already_fixed_item_recommends_closing_it_as_fixed",
             "a_failed_item_recommends_resuming_at_the_failed_step",
             "a_kind_the_queue_has_no_command_for_and_a_missing_item_give_none",
-            "hold_refuses_what_it_cannot_hold_and_changes_nothing",
-            "remove_takes_out_a_held_approved_item_but_not_an_unheld_or_merging_one",
-            "a_held_item_shows_its_hold_and_needs_no_person",
         ],
     ),
     (
-        Dropped(
-            "the holds are in the host's memory, so a new runner asks again",
-        ),
+        Ported("hold_refuses_what_it_cannot_hold_and_changes_nothing"),
+        &["hold_refuses_what_it_cannot_hold_and_changes_nothing"],
+    ),
+    (
+        Ported("remove_takes_out_a_held_approved_item_but_not_an_unheld_or_merging_one"),
+        &["remove_takes_out_a_held_approved_item_but_not_an_unheld_or_merging_one"],
+    ),
+    (
+        Ported("a_held_item_shows_its_hold_and_needs_no_person"),
+        &["a_held_item_shows_its_hold_and_needs_no_person"],
+    ),
+    (
+        Ported("a_new_runner_asks_again_whatever_the_last_one_was_refused"),
         &["a_new_claim_clears_the_hold"],
     ),
     (
@@ -409,17 +462,24 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["queue_empty_fires_once_when_the_last_item_is_done"],
     ),
     (
-        Unmet(
-            335,
-            "a merge at a gate keeps its place, so the next merge into its base waits for the answer",
-        ),
-        &[
-            "another_approved_item_merges_while_a_merge_waits_at_a_gate",
-            "an_answered_merge_is_held_while_another_one_runs",
-            "a_rejected_merge_waits_for_its_turn_like_an_approved_one",
-            "an_answered_merge_goes_before_a_new_one",
-            "a_dead_answered_merge_waits_for_its_turn_before_it_is_resumed",
-        ],
+        Ported("another_approved_item_merges_while_a_merge_waits_at_a_gate"),
+        &["another_approved_item_merges_while_a_merge_waits_at_a_gate"],
+    ),
+    (
+        Ported("an_answered_merge_waits_while_another_one_runs"),
+        &["an_answered_merge_is_held_while_another_one_runs"],
+    ),
+    (
+        Ported("a_rejected_merge_waits_for_its_turn_like_an_approved_one"),
+        &["a_rejected_merge_waits_for_its_turn_like_an_approved_one"],
+    ),
+    (
+        Ported("an_answered_merge_goes_before_a_new_one"),
+        &["an_answered_merge_goes_before_a_new_one"],
+    ),
+    (
+        Ported("a_dead_answered_merge_waits_for_its_turn"),
+        &["a_dead_answered_merge_waits_for_its_turn_before_it_is_resumed"],
     ),
     (
         Runkon("the_host_is_asked_again_just_before_the_claim"),
@@ -445,10 +505,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["a_resume_that_never_starts_is_tried_again_and_then_parks_the_item"],
     ),
     (
-        Unmet(
-            334,
-            "a resumed run opens its gate again with a new time limit",
-        ),
+        Ported("a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again"),
         &["a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again"],
     ),
     (
@@ -461,7 +518,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
     ),
     (
         Dropped(
-            "rewrites rows of an older version of the live queue, which the copy reads",
+            "rewrote rows of an older version, and nothing writes the old table any more; the copy reads them as they are",
         ),
         &["an_older_versions_waiting_reason_is_rewritten_without_a_new_park"],
     ),
@@ -496,13 +553,12 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["starting_an_already_fixed_item_over_clears_its_marker"],
     ),
     (
-        Dropped(
-            "a unit test of the summary, which the driver calls; the_notices_match_the_golden_payloads has its notice",
-        ),
-        &[
-            "the_queue_empty_summary_counts_closed_and_lists_already_fixed_items",
-            "the_queue_empty_buckets_come_from_each_items_person_request",
-        ],
+        Ported("the_queue_empty_summary_counts_closed_and_lists_already_fixed_items"),
+        &["the_queue_empty_summary_counts_closed_and_lists_already_fixed_items"],
+    ),
+    (
+        Ported("the_queue_empty_buckets_come_from_each_items_person_request"),
+        &["the_queue_empty_buckets_come_from_each_items_person_request"],
     ),
     (
         Ported("a_retry_after_another_item_starts_over_on_the_new_base"),
@@ -517,7 +573,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["retry_after_of_a_failed_merge_runs_the_merge_only_after_the_other_item_merged"],
     ),
     (
-        Ported("gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why"),
+        Ported("a_waiting_retry_fails_with_the_other_item_and_says_why"),
         &[
             "a_waiting_retry_is_failed_again_when_the_other_item_fails",
             "a_waiting_retry_is_failed_again_when_the_other_item_needs_a_sign_off_or_leaves",
@@ -537,9 +593,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
     ),
     (
         Ported("a_merge_parked_item_merged_outside_the_queue_is_merged_and_releases_its_dependent"),
-        &[
-            "a_merge_parked_item_merged_outside_the_queue_becomes_merged_and_releases_its_dependent",
-        ],
+        &["a_merge_parked_item_merged_outside_the_queue_becomes_merged_and_releases_its_dependent"],
     ),
     (
         Ported("a_merge_parked_item_is_matched_by_its_worktree_branch"),
@@ -601,9 +655,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Dropped(
-            "a unit test of a log line, which the host writes through the same function",
-        ),
+        Ported("a_check_without_the_blockers_input_is_noted_once_per_repo"),
         &[
             "a_check_without_the_blockers_input_is_noted_once_per_repo",
             "a_check_with_the_blockers_input_isnt_noted",
@@ -656,9 +708,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Dropped(
-            "breaks the live queue's own table with a trigger",
-        ),
+        Ported("a_merge_a_rule_holds_never_starts_without_the_driver_flagging_it"),
         &[
             "an_approved_item_whose_hold_check_fails_is_not_merged",
             "an_item_approved_after_the_hold_check_waits_for_the_next_one",
@@ -707,9 +757,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         ],
     ),
     (
-        Dropped(
-            "an approved item has no live merge run in runkon: a retry refuses one",
-        ),
+        Dropped("an approved item has no live merge run in runkon: a retry refuses one"),
         &["an_item_whose_merge_run_is_live_gets_no_base_check"],
     ),
     (
@@ -790,22 +838,24 @@ fn tests_in(source: &str) -> Vec<&str> {
 }
 
 #[test]
-fn every_live_scenario_is_listed_once() {
-    let mut live = tests_in(include_str!("../../runner_tests.rs"));
+fn every_scenario_is_listed_once() {
     let mut listed: Vec<&str> = SCENARIOS
         .iter()
         .flat_map(|(_, names)| *names)
         .copied()
         .collect();
-    live.sort_unstable();
+    assert_eq!(listed.len(), COUNT);
     listed.sort_unstable();
-    assert_eq!(listed, live);
+    listed.dedup();
+    assert_eq!(listed.len(), COUNT, "a scenario is listed twice");
 }
 
 #[test]
 fn every_ported_scenario_names_a_test_here() {
     let here: Vec<&str> = [
         include_str!("checks.rs"),
+        include_str!("commands.rs"),
+        include_str!("failures.rs"),
         include_str!("holds.rs"),
         include_str!("merges.rs"),
         include_str!("retries.rs"),
@@ -818,8 +868,6 @@ fn every_ported_scenario_names_a_test_here() {
         match fate {
             Ported(test) => assert!(here.contains(test), "{names:?}: no test {test}"),
             Runkon(why) | Dropped(why) => assert!(!why.is_empty(), "{names:?}"),
-            Unmet(issue, why) => assert!(*issue > 0 && !why.is_empty(), "{names:?}"),
-            Command => {}
         }
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! Two rules, shared by the queue and the run code:
 //!
-//! - [`admission_hold`]: the queue runner's admission hold (`queue_runner.admission_hold_until`)
-//!   holds the items it would start.
+//! - [`admission_hold`]: the queue runner's admission hold
+//!   ([`RunnerStatus::admission_hold_until`](crate::queue::RunnerStatus)) holds the items it would start.
 //! - [`run_usage_limit`]: a run that failed on a usage limit and can resume later (#3492).
 //!
 //! Both are read where the wait is built: [`crate::queue::QueueItemSource`] for an item and

@@ -1028,7 +1028,6 @@ pub async fn approve_gate(
     Json(req): Json<GateActionRequest>,
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
     super::ensure_loopback(peer, "gate approval")?;
-    let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
     let approved_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
@@ -1036,14 +1035,7 @@ pub async fn approve_gate(
         feedback: req.feedback.as_deref(),
         selections: req.selections.as_deref(),
     };
-    let gate = answer_gate(
-        &db,
-        &config,
-        &id,
-        req.step_id.as_deref(),
-        &approved_by,
-        answer,
-    )?;
+    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &approved_by, answer)?;
 
     state
         .events
@@ -1101,21 +1093,13 @@ pub async fn reject_gate(
             .map_err(|e| ApiError::UnprocessableEntity(format!("invalid request body: {e}")))?
             .unwrap_or_default()
     };
-    let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
     let rejected_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let answer = GateAnswer::Reject {
         feedback: req.feedback.as_deref(),
     };
-    let gate = answer_gate(
-        &db,
-        &config,
-        &id,
-        req.step_id.as_deref(),
-        &rejected_by,
-        answer,
-    )?;
+    let gate = answer_gate(&db, &id, req.step_id.as_deref(), &rejected_by, answer)?;
 
     state
         .events

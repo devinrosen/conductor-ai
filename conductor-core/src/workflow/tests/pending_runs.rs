@@ -2,9 +2,10 @@
 //! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
 
 use chrono::Utc;
+use runkon_flow::types::GatePlace;
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
 use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::*;
 use crate::workflow::types::{PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone};
@@ -79,9 +80,26 @@ fn pending(e: &Env, run_id: &str, agent_pool: Option<PoolKey>) -> PendingRunStar
             start_place: None,
             agent_pool,
             pool_priority: 0,
+            gate_place: None,
         },
         db_path: Some(e.db_path.clone()),
         conductor_bin_dir: None,
+    }
+}
+
+fn resume_params(e: &Env, run_id: &str) -> WorkflowResumeStandalone {
+    WorkflowResumeStandalone {
+        config: Config::default(),
+        workflow_run_id: run_id.to_string(),
+        model: None,
+        runtime: None,
+        from_step: None,
+        restart: false,
+        db_path: Some(e.db_path.clone()),
+        conductor_bin_dir: None,
+        shutdown: None,
+        event_sinks: Vec::new(),
+        usage_admission: Default::default(),
     }
 }
 
@@ -211,27 +229,138 @@ fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
     assert_eq!(parent_status(&conn(&e)), "running");
 
     let resumed = resume_run_in_pools(
-        &WorkflowResumeStandalone {
-            config: Config::default(),
-            workflow_run_id: run_id.clone(),
-            model: None,
-            runtime: None,
-            from_step: None,
-            restart: false,
-            db_path: Some(e.db_path.clone()),
-            conductor_bin_dir: None,
-            shutdown: None,
-            event_sinks: Vec::new(),
-            usage_admission: Default::default(),
-        },
+        &resume_params(&e, &run_id),
         &RunResume {
             reason: ResumeReason::Granted { pool: pool.clone() },
             pool_priority: 0,
             agent_pool: Some(pool),
             start_place: None,
+            gate_place: None,
         },
     )
     .unwrap();
     assert!(resumed.suspended.is_some());
     assert_eq!(parent_status(&conn(&e)), "running");
+}
+
+/// A merge run whose child asks a person, and the item's place in the merge pool.
+fn run_that_asks_in_a_child(e: &Env, before_the_gate: &str) -> (String, SqlitePoolStore, GatePlace) {
+    write(
+        e,
+        "workflows/child.wf",
+        &format!(
+            "workflow child {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n \
+             {before_the_gate}\n gate human_approval {{ prompt = \"Go?\" timeout = \"1h\" }}\n}}\n"
+        ),
+    );
+    let run_id = create_pending_run(&params(e, "call workflow child")).unwrap();
+    let gate_place = GatePlace {
+        pool: PoolKey::new("merge:r/main"),
+        holder: Holder::queue_item("i1", "merge"),
+        priority: 0,
+    };
+    let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("merge:*", 1)]).unwrap();
+    store.migrate().unwrap();
+    store
+        .acquire(
+            &gate_place.pool,
+            &gate_place.holder,
+            0,
+            chrono::Duration::days(1),
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("the only place");
+    (run_id, store, gate_place)
+}
+
+/// Run `drive`, which reaches a person's gate, and approve the gate once the merge place is
+/// free. Returns whether the place was given back, and what `drive` returned.
+fn approve_at_gate(
+    e: &Env,
+    store: &SqlitePoolStore,
+    drive: impl FnOnce() -> bool + Send,
+) -> (bool, bool) {
+    use std::time::{Duration, Instant};
+    std::thread::scope(|scope| {
+        let run = scope.spawn(drive);
+        let c = conn(e);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut gate: Option<String> = None;
+        let mut given_back = false;
+        while !given_back && !run.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            gate = c
+                .query_row(
+                    "SELECT id FROM workflow_run_steps WHERE role = 'gate' AND status = 'waiting'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            given_back =
+                gate.is_some() && store.status().unwrap().iter().all(|p| p.places.is_empty());
+        }
+        // Answered also when the place was kept, so that the run ends.
+        if let Some(gate) = gate {
+            crate::workflow::approve_gate(&c, &gate, "tester", None, None).unwrap();
+        }
+        (given_back, run.join().unwrap())
+    })
+}
+
+/// A gate in a child run gives back the place of the item whose run the root is (#4085).
+#[test]
+fn a_child_run_at_a_gate_gives_the_items_place_back() {
+    let e = env();
+    let (run_id, store, gate_place) = run_that_asks_in_a_child(&e, "");
+    let mut start = pending(&e, &run_id, None);
+    start.start.gate_place = Some(gate_place);
+
+    let (given_back, succeeded) = approve_at_gate(&e, &store, move || {
+        let result = drive_pending_run(&start).unwrap();
+        result.expect("the run is driven").all_succeeded
+    });
+
+    assert!(given_back, "the place must be free while the child waits");
+    assert!(succeeded);
+}
+
+/// The same when a resume reaches the gate, in the child run it resumes.
+#[test]
+fn a_resumed_child_run_at_a_gate_gives_the_items_place_back() {
+    let e = env();
+    let ready = e.ws.path().join("ready");
+    let (run_id, store, gate_place) = run_that_asks_in_a_child(
+        &e,
+        &format!("script ready {{ run = \"test -e '{}'\" }}", ready.display()),
+    );
+    let mut start = pending(&e, &run_id, None);
+    start.start.gate_place = Some(gate_place.clone());
+    let failed = drive_pending_run(&start).unwrap();
+    assert!(!failed.expect("the run is driven").all_succeeded);
+
+    std::fs::write(&ready, "").unwrap();
+    let resume = resume_params(&e, &run_id);
+    let pools = RunResume {
+        reason: ResumeReason::Died,
+        pool_priority: 0,
+        agent_pool: None,
+        start_place: None,
+        gate_place: Some(gate_place),
+    };
+    let (given_back, succeeded) = approve_at_gate(&e, &store, move || {
+        resume_run_in_pools(&resume, &pools).unwrap().all_succeeded
+    });
+
+    assert!(given_back, "the place must be free while the child waits");
+    assert!(succeeded);
+    let children: i64 = conn(&e)
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_runs WHERE parent_workflow_run_id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(children, 1, "the child run is resumed, not started again");
 }

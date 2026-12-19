@@ -1,0 +1,285 @@
+//! Putting a queue item in any state, for tests. Nothing else moves an item like this: the runner
+//! and the commands go through runkon's transitions.
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::Connection;
+
+use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore as _, SqlitePoolStore};
+use runkon_queue::{NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerStore as _};
+
+use super::runner::{read_notes, runner_info, write_notes};
+use super::runkon::item::{
+    plan, ticket_blockers, ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
+};
+use super::store::Stores;
+use super::{
+    clear_park, AlreadyFixed, ParkedFrom, QueueItem, QueueState, SignOff, DEFAULT_WORKFLOW,
+};
+use crate::error::Result;
+use crate::test_helpers::{insert_test_repo, make_ticket};
+use crate::tickets::TicketSyncer;
+use crate::workflow::{set_waiting_on, WaitingOn};
+
+/// The ID of the item that [`insert_item`] makes for `label`.
+pub fn item_id(label: &str) -> String {
+    let n = label.bytes().fold(0u128, |n, b| {
+        n.wrapping_mul(257).wrapping_add(u128::from(b))
+    });
+    ulid::Ulid::from(n).to_string()
+}
+
+/// Queue a `pending` item for ticket number `label` of the repo `repo_id`, which are made when
+/// they don't exist, at the end of the queue. Returns its ID, [`item_id`]`(label)`.
+pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
+    let known: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM repos WHERE id = ?1)",
+            [repo_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !known {
+        insert_test_repo(conn, repo_id, &format!("repo-{repo_id}"), "/nonexistent");
+    }
+    let syncer = TicketSyncer::new(conn);
+    let ticket = syncer.get_by_source_id(repo_id, label).unwrap_or_else(|_| {
+        syncer
+            .upsert_tickets(repo_id, &[make_ticket(label, label)])
+            .unwrap();
+        syncer.get_by_source_id(repo_id, label).unwrap()
+    });
+    let id = item_id(label);
+    let payload = ConductorItem::new(repo_id, &ticket.id, "main", DEFAULT_WORKFLOW);
+    let item = NewItem::new(payload, plan(None))
+        .with_id(id.parse().unwrap())
+        .depending_on(vec![ticket_blockers(&ticket.id)])
+        .with_max_attempts(MAX_ATTEMPTS)
+        .with_unique_key(&ticket.id)
+        .encode()
+        .unwrap();
+    Stores::on(conn)
+        .unwrap()
+        .queue
+        .enqueue(item, Utc::now())
+        .unwrap();
+    id
+}
+
+/// Change the item `item_id` as it is shown, and store it where its new state is kept.
+pub fn edit_item(
+    conn: &Connection,
+    item_id: &str,
+    change: impl Fn(&mut QueueItem),
+) -> Result<()> {
+    edit_item_at(conn, item_id, Utc::now(), change)
+}
+
+/// [`edit_item`], as a change made at `now`.
+pub fn edit_item_at(
+    conn: &Connection,
+    item_id: &str,
+    now: DateTime<Utc>,
+    change: impl Fn(&mut QueueItem),
+) -> Result<()> {
+    let stores = Stores::on(conn)?;
+    let edited = stores.update_view(conn, item_id, now, |item| {
+        change(item);
+        Ok(item.clone())
+    })?;
+    // The mapping starts the phase of an item with no run again. A test may want it as it is in
+    // the moment before its run is recorded.
+    let phase = match edited.state {
+        QueueState::Running | QueueState::Gated if edited.workflow_run_id.is_none() => RUN_PHASE,
+        QueueState::Merging if edited.merge_run_id.is_none() => MERGE_PHASE,
+        _ => return Ok(()),
+    };
+    let step = match edited.state {
+        QueueState::Gated => PhaseStep::Gated { gate: None },
+        _ => PhaseStep::Running,
+    };
+    stores.update(item_id, now, |item| {
+        item.phase = PhaseState::in_phase(phase, step.clone());
+        Ok(())
+    })
+}
+
+/// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
+/// also clears the rest of the park.
+pub fn set_state(
+    conn: &Connection,
+    item_id: &str,
+    state: QueueState,
+    parked_reason: Option<&str>,
+) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.state = state;
+        if state != QueueState::Parked {
+            clear_park(item);
+        }
+        item.parked_reason = parked_reason.map(str::to_string);
+    })
+}
+
+/// Park an item: its reason, the lane that parked it, the root a dependency park waits on,
+/// whether it waits for a sign-off and what its run found when it found the ticket already fixed.
+pub fn park_item(
+    conn: &Connection,
+    item_id: &str,
+    reason: &str,
+    from: ParkedFrom,
+    parked_on: Option<&str>,
+    sign_off: Option<SignOff>,
+    already_fixed: Option<&AlreadyFixed>,
+) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        clear_park(item);
+        item.state = QueueState::Parked;
+        item.parked_reason = Some(reason.to_string());
+        item.parked_from = Some(from);
+        item.parked_on = parked_on.map(str::to_string);
+        item.sign_off = sign_off;
+        item.already_fixed = already_fixed.cloned();
+        item.after = None;
+    })
+}
+
+/// Record (or, with `None`, clear) the step a retry resumes the item's run from.
+pub fn set_resume_from_step(conn: &Connection, item_id: &str, step: Option<&str>) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.resume_from_step = step.map(str::to_string);
+    })
+}
+
+/// Record the worktree an item's run executes in.
+pub fn set_worktree(conn: &Connection, item_id: &str, worktree_id: &str) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.worktree_id = Some(worktree_id.to_string());
+    })
+}
+
+/// Record the workflow run an item started.
+pub fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.workflow_run_id = Some(run_id.to_string());
+    })
+}
+
+/// Record the `verify-and-merge` run an item's merge started (`None` clears it).
+pub fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.merge_run_id = run_id.map(str::to_string);
+    })
+}
+
+/// Record that an item waits for a person's sign-off (`None` clears it).
+pub fn set_sign_off(conn: &Connection, item_id: &str, sign_off: Option<SignOff>) -> Result<()> {
+    edit_item(conn, item_id, |item| item.sign_off = sign_off)
+}
+
+/// Record the PR number of an item whose run opened one.
+pub fn set_pr_number(conn: &Connection, item_id: &str, pr_number: i64) -> Result<()> {
+    edit_item(conn, item_id, |item| item.pr_number = Some(pr_number))
+}
+
+/// The process `pid` of conductor `build` is the live queue runner from now, for `lease`. A live
+/// one before it ends.
+pub fn seed_runner(conn: &Connection, pid: u32, build: &str, lease: Duration) {
+    seed_runner_at(conn, pid, build, lease, Utc::now());
+}
+
+/// [`seed_runner`], with its start and only heartbeat at `at`. Its lease may have run out since.
+pub fn seed_runner_at(
+    conn: &Connection,
+    pid: u32,
+    build: &str,
+    lease: Duration,
+    at: DateTime<Utc>,
+) {
+    stop_seeded_runner(conn);
+    Stores::on(conn)
+        .unwrap()
+        .queue
+        .acquire_runner(&runner_info(pid, build), lease, at)
+        .unwrap();
+}
+
+/// The queue runner exits, if one is live.
+pub fn stop_seeded_runner(conn: &Connection) {
+    let stores = Stores::on(conn).unwrap();
+    let Some(record) = stores.queue.runner().unwrap() else {
+        return;
+    };
+    // Only the runner itself has its token, and the store doesn't give it.
+    let token = conn
+        .query_row("SELECT token FROM runkon_queue_runner", [], |r| r.get(0))
+        .unwrap();
+    let lease = RunnerLease {
+        runner_id: record.runner_id,
+        token,
+        generation: record.generation,
+        lease_until: record.lease_until,
+    };
+    let _stale_when_it_exited_before = stores.queue.release_runner(&lease, Utc::now()).unwrap();
+}
+
+/// The runner holds new runs for the usage limit until `until`, with `message`.
+pub fn seed_usage_hold(conn: &Connection, until: DateTime<Utc>, message: &str) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.hold_until = Some(until.to_rfc3339());
+    notes.hold_message = Some(message.to_string());
+    write_notes(conn, &notes).unwrap();
+}
+
+/// The runner's last poll failed with `error`.
+pub fn seed_runner_error(conn: &Connection, error: &str) {
+    let mut notes = read_notes(conn).unwrap();
+    notes.last_error = Some(error.to_string());
+    write_notes(conn, &notes).unwrap();
+}
+
+/// `holder` has a place in `pool`, which has room for one.
+pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
+    // SAFETY: as in `Stores::on`.
+    let shared = unsafe { Connection::from_handle(conn.handle()) }.unwrap();
+    let spec = PoolSpec::new(pool.clone(), 1);
+    let place = SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), vec![spec])
+        .unwrap()
+        .acquire(pool, holder, 0, Duration::hours(4), Utc::now())
+        .unwrap();
+    assert!(place.is_some(), "the pool {pool} is full");
+}
+
+/// The run `run_id` is suspended before `step` until `pool` has a free place, and stands in its
+/// line.
+pub fn suspend_for_place(conn: &Connection, run_id: &str, pool: &PoolKey, step: &str) {
+    let wait = WaitingOn::Resource {
+        run_id: run_id.to_string(),
+        pool: pool.clone(),
+        step: step.to_string(),
+        since: Utc::now().to_rfc3339(),
+    };
+    set_waiting_on(conn, run_id, &wait).unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'waiting' WHERE id = ?1",
+        [run_id],
+    )
+    .unwrap();
+}
+
+/// The run `parent` shows the wait of its child run `child`, as the engine makes it.
+pub fn inherit_wait(conn: &Connection, parent: &str, child: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'waiting', \
+         blocked_on = (SELECT blocked_on FROM workflow_runs WHERE id = ?2) WHERE id = ?1",
+        [parent, child],
+    )
+    .unwrap();
+}
+
+/// [`suspend_for_place`] in the line of the `agent` pool, for crates without `runkon-pool`.
+pub fn suspend_for_slot(conn: &Connection, run_id: &str, step: &str) {
+    let pool = PoolKey::new(super::runkon::item::AGENT_POOL);
+    suspend_for_place(conn, run_id, &pool, step);
+}

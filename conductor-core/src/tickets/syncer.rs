@@ -870,7 +870,7 @@ impl<'a> TicketSyncer<'a> {
 
     /// Delete a ticket by its `(repo_id, source_type, source_id)` key.
     /// NULLs out `workflow_runs.ticket_id` first (that FK lacks ON DELETE SET NULL),
-    /// then deletes the ticket row. Returns an error if no matching ticket exists.
+    /// then deletes the ticket row, and takes the ticket out of the queue. Returns an error if no matching ticket exists.
     pub fn delete_ticket(&self, repo_id: &str, source_type: &str, source_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
 
@@ -897,6 +897,7 @@ impl<'a> TicketSyncer<'a> {
         )?;
 
         tx.commit()?;
+        crate::queue::forget_deleted_tickets(self.conn)?;
         Ok(())
     }
 

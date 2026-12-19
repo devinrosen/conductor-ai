@@ -1,8 +1,6 @@
 //! Conductor as runkon-queue's host (#4020): what each of runkon's questions answers for a
-//! ticket. The rules are the live queue's own ([`runner`](crate::queue::runner) and its
-//! siblings); this says which one answers which question.
-//!
-//! Nothing runs it yet: the live queue is still `queue_items` and its runner (#4021).
+//! ticket. The rules are the queue's own ([`runner`](crate::queue::runner) and its siblings);
+//! this says which one answers which question.
 //!
 //! What runkon doesn't ask about (merges made outside the queue, holds, base checks, the two
 //! notices about the whole queue) is in [`QueueDriver`](super::passes::QueueDriver), which polls
@@ -23,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
+use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
     PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
@@ -31,12 +30,12 @@ use runkon_queue::{
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
-    item_merge_pool, phases, CheckRecord, ConductorItem, CHECK_PHASE, MERGE_PHASE, RUN_PHASE,
-    TICKET_BLOCKERS,
+    item_merge_pool, phases, pool_of, run_kind, CheckRecord, ConductorItem, CHECK_PHASE,
+    MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    from_remembered, from_runkon, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
+    from_remembered, to_view, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
     KIND_NOT_READY, KIND_SIGN_OFF,
 };
 use crate::config::Config;
@@ -47,15 +46,16 @@ use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
-use crate::queue::lane::Lanes;
+use crate::queue::pool_wait::{merge_at_gate, syncs_base};
 use crate::queue::readiness::{evaluate_with, merge_ahead_where};
 use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
     unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, READINESS_EVERY,
 };
+use crate::queue::store::{after_label, is_unreadable, Stores};
 use crate::queue::{
-    park_kind, worktree_branch, CheckState, LiveItem, MergeLookup, ParkKind, QueueItem, QueueState,
-    SignOff, Verdict,
+    merge_def, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem, QueueState, SignOff,
+    Verdict,
 };
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
@@ -104,16 +104,10 @@ enum ViewError {
 
 impl From<ConductorError> for ViewError {
     fn from(e: ConductorError) -> Self {
-        use rusqlite::Error as Sql;
-        match e {
-            // A missing or malformed row stays so; any other database error may pass.
-            ConductorError::Database(
-                Sql::QueryReturnedNoRows
-                | Sql::FromSqlConversionFailure(..)
-                | Sql::InvalidColumnType(..),
-            ) => Self::Unreadable(e),
-            ConductorError::Database(_) => Self::Failed(host_error(e)),
-            _ => Self::Unreadable(e),
+        if is_unreadable(&e) {
+            Self::Unreadable(e)
+        } else {
+            Self::Failed(host_error(e))
         }
     }
 }
@@ -175,15 +169,7 @@ impl Snapshot {
         self.live.get_or_init(|| {
             self.views
                 .iter()
-                .map(|view| {
-                    let live = LiveItem {
-                        base_branch: view.base_branch.clone(),
-                        state: view.state,
-                        pr_number: view.pr_number,
-                        worktree_id: view.worktree_id.clone(),
-                    };
-                    (view.ticket_id.clone(), live)
-                })
+                .map(|view| (view.ticket_id.clone(), LiveItem::from(view)))
                 .collect()
         })
     }
@@ -231,6 +217,8 @@ pub(super) struct HostState {
     /// A base check runs (#3934), and the lanes ([`lane_key`]) whose merges wait for one.
     pub(super) base_check_busy: bool,
     pub(super) base_check_lanes: HashSet<String>,
+    /// Whether the tickets that block an item waiting to run are done, as this poll found.
+    unblocked: HashMap<ItemId, bool>,
     /// Items whose merge run completed since the driver last asked.
     pub(super) merged: Vec<QueueItem>,
 }
@@ -324,16 +312,6 @@ fn tries(item: &RunkonItem) -> u32 {
     };
     let attempts = u32::try_from(item.attempts.len()).unwrap_or(u32::MAX);
     attempts.max(starts).saturating_add(1)
-}
-
-fn view_from(item: &RunkonItem, facts: RowFacts) -> std::result::Result<QueueItem, ViewError> {
-    let questions = facts.answer.as_ref().and_then(|a| a.questions.clone());
-    let mut view = from_runkon(item, facts)?;
-    // runkon's park holds every question; the live queue shows the first.
-    if park_kind(&view) == Some(ParkKind::NotReady) {
-        view.parked_reason = Some(check::not_ready_reason(&questions.unwrap_or_default()));
-    }
-    Ok(view)
 }
 
 fn person_merges(reason: &str) -> String {
@@ -467,7 +445,7 @@ impl ConductorQueueHost {
             let known = self.state().facts.get(&item.id).cloned();
             let read = known
                 .map_or_else(|| self.facts(conn, &item), Ok)
-                .and_then(|facts| Ok((view_from(&item, facts.clone())?, facts)));
+                .and_then(|facts| Ok((to_view(&item, facts.clone())?, facts)));
             match read {
                 Ok((view, facts)) => {
                     self.state().facts.insert(item.id, facts);
@@ -485,13 +463,11 @@ impl ConductorQueueHost {
                 }
             }
         }
-        let lanes = Lanes::read(conn, &snapshot.views, false).map_err(host_error)?;
-        snapshot.at_gate = snapshot
-            .views
-            .iter()
-            .filter(|v| lanes.is_at_gate(&v.id))
-            .map(|v| v.id.clone())
-            .collect();
+        for view in &snapshot.views {
+            if merge_at_gate(conn, view).map_err(host_error)? {
+                snapshot.at_gate.insert(view.id.clone());
+            }
+        }
         let snapshot = Arc::new(snapshot);
         self.state().snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -500,10 +476,11 @@ impl ConductorQueueHost {
     /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
     /// to run is `ready`.
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
-        Ok(view_from(item, self.facts(conn, item)?)?)
+        let facts = self.facts(conn, item)?;
+        Ok(to_view(item, facts).map_err(ViewError::from)?)
     }
 
-    /// What [`view_from`] needs that `item` doesn't hold.
+    /// What [`to_view`] needs that `item` doesn't hold.
     fn facts(
         &self,
         conn: &Connection,
@@ -520,6 +497,7 @@ impl ConductorQueueHost {
             names,
             blocked: false,
             waiting_for_slot: false,
+            after_label: after_label(conn, item)?,
             answer,
         })
     }
@@ -591,6 +569,11 @@ impl ConductorQueueHost {
         state.moved |= moved;
     }
 
+    /// What [`QueueHost::blocker`] found since the last call, per item.
+    pub(super) fn take_unblocked(&self) -> HashMap<ItemId, bool> {
+        std::mem::take(&mut self.state().unblocked)
+    }
+
     /// The step the last failed run of `id` failed at.
     pub(super) fn take_failed_step(&self, id: &ItemId) -> Option<String> {
         self.state().failed_steps.remove(id)
@@ -609,20 +592,19 @@ impl ConductorQueueHost {
         self.state().run_hold = Some(UsageHold { until, reason });
     }
 
-    /// Admission for `item`'s next check or ticket run. A check that fails for another reason
-    /// than usage is kept for [`QueueHost::prepare`], which can say why.
-    fn admit_item(
+    /// Why `item`'s next check or ticket run can't start now for usage, or `None`. Asked when
+    /// it starts and not for its pool: a started run whose gate was answered goes on whatever
+    /// the usage. An admission check that fails for another reason is kept for
+    /// [`QueueHost::prepare`], which can say why.
+    fn run_refused(
         &self,
         conn: &Connection,
         item: &RunkonItem,
         workflow: &str,
         now: DateTime<Utc>,
-    ) -> HostResult<Admission> {
+    ) -> HostResult<Option<String>> {
         if let Some(hold) = self.run_hold(now) {
-            return Ok(Admission::Held {
-                until: Some(hold.until),
-                reason: hold.reason,
-            });
+            return Ok(Some(hold.reason));
         }
         let asked = (|| -> Result<Option<AdmissionDecision>> {
             if let Some(run_id) = resumed_run(item) {
@@ -641,10 +623,7 @@ impl ConductorQueueHost {
             Err(ConductorError::UsageAdmissionRefused(refused)) => {
                 let until = held_until(&refused, now);
                 self.hold_runs(until, refused.message.clone());
-                return Ok(Admission::Held {
-                    until: Some(until),
-                    reason: refused.message,
-                });
+                return Ok(Some(refused.message));
             }
             Err(e) if is_busy(&e) => return Err(host_error(e)),
             Err(e) => Some(Err(StartProblem::failed(
@@ -663,12 +642,39 @@ impl ConductorQueueHost {
             Some(admitted) => state.admitted.insert(item.id, admitted),
             None => state.admitted.remove(&item.id),
         };
-        Ok(Admission::Admitted)
+        Ok(None)
+    }
+
+    /// [`Self::run_refused`] for the ready check of `item`. A ticket that needs no check isn't
+    /// held: no run starts for it.
+    fn check_refused(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        if self.needs_no_check(conn, view).map_err(host_error)?.is_some() {
+            return Ok(None);
+        }
+        self.run_refused(conn, item, CHECK_WORKFLOW, now)
+    }
+
+    /// The usage hold in force at `now` for ticket runs and checks: until when, and why.
+    pub(super) fn usage_hold(&self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, String)> {
+        self.run_hold(now).map(|h| (h.until, h.reason))
+    }
+
+    /// Forget every usage refusal, so the next start asks again (`queue run` on a live runner).
+    pub(super) fn clear_usage_holds(&self) {
+        let mut state = self.state();
+        state.run_hold = None;
+        state.merge_hold = None;
+        state.merge_admitted.clear();
     }
 
     /// Why a merge in repo `repo_id` can't start now for usage, or `None`. Asked of the admission
-    /// check once per poll and repo. runkon asks it only for phases that run agents, and a merge
-    /// has a hold of its own (#3875).
+    /// check once per poll and repo. A merge has a hold of its own (#3875).
     fn merge_refused(
         &self,
         conn: &Connection,
@@ -1040,8 +1046,8 @@ impl ConductorQueueHost {
         class: RunClass,
     ) -> HostResult<RunVerdict> {
         if matches!(class, RunClass::Missing) {
-            let note = self.go_on_unchecked(item, unchecked(CHECK_RUN_GONE))?;
-            return Ok(RunVerdict::Advance { note });
+            self.go_on_unchecked(item, unchecked(CHECK_RUN_GONE))?;
+            return Ok(RunVerdict::advance_unremembered());
         }
         let end = check_end(conn, run_id, class).map_err(host_error)?;
         Ok(match end {
@@ -1049,7 +1055,10 @@ impl ConductorQueueHost {
             CheckEnd::Answered {
                 verdict: Verdict::Ready,
                 questions,
-            } => RunVerdict::Advance { note: questions },
+            } => RunVerdict::Advance {
+                note: questions,
+                remember: true,
+            },
             CheckEnd::Answered {
                 verdict: Verdict::NotReady,
                 questions,
@@ -1066,14 +1075,13 @@ impl ConductorQueueHost {
                     return Ok(RunVerdict::Default);
                 }
                 let note = format!("not checked: the check run failed: {message}");
-                let note = self.go_on_unchecked(item, unchecked(note))?;
-                RunVerdict::Advance { note }
+                self.go_on_unchecked(item, unchecked(note))?;
+                RunVerdict::advance_unremembered()
             }
             CheckEnd::NotChecked(note) => {
+                // No answer, so it isn't kept: the ticket is checked again when it is queued again.
                 self.go_on_unchecked(item, unchecked(note))?;
-                // runkon remembers the note of a completed run as its answer (see `host_tests`),
-                // so the words stay in the item's record.
-                RunVerdict::Advance { note: None }
+                RunVerdict::advance_unremembered()
             }
         })
     }
@@ -1090,7 +1098,7 @@ impl ConductorQueueHost {
             RunEnd::GoesOn => RunVerdict::Wait,
             RunEnd::Approved => {
                 self.record_pr_number(conn, item)?;
-                RunVerdict::Advance { note: None }
+                RunVerdict::advance()
             }
             RunEnd::AlreadyFixed(found) => {
                 let url = TicketNames::read(conn, &item.payload)
@@ -1134,7 +1142,7 @@ impl ConductorQueueHost {
                 if !state.merged.iter().any(|m| m.id == view.id) {
                     state.merged.push(view);
                 }
-                RunVerdict::Advance { note: None }
+                RunVerdict::advance()
             }
             MergeEnd::NeedsSignOff(reason) => {
                 self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
@@ -1221,6 +1229,17 @@ impl ConductorQueueHost {
         Ok(None)
     }
 
+    /// Whether the merging item `id` has its place. One that was in flight when the queue moved to
+    /// runkon gets it only once the runner has seen its run.
+    fn has_merge_place(&self, conn: &Connection, id: &str) -> HostResult<bool> {
+        let pools = Stores::on(conn)
+            .and_then(|stores| stores.pool_status())
+            .map_err(host_error)?;
+        Ok(pools.iter().flat_map(|pool| &pool.places).any(|place| {
+            matches!(&place.holder, Holder::QueueItem { item_id, .. } if item_id == id)
+        }))
+    }
+
     fn merge_waits(
         &self,
         conn: &Connection,
@@ -1254,13 +1273,18 @@ impl ConductorQueueHost {
                 )));
             }
         }
-        // Its pool makes it wait, so usage isn't asked for it yet.
-        let merging = snapshot.views.iter().any(|other| {
+        // One at a gate gave its place up, so this merge can start beside it.
+        let merging = snapshot.views.iter().find(|other| {
             other.id != view.id
                 && other.state == QueueState::Merging
                 && lane_key(other) == lane_key(view)
+                && !snapshot.merge_at_gate(&other.id)
         });
-        if merging {
+        if let Some(other) = merging {
+            if !self.has_merge_place(conn, &other.id)? {
+                return Ok(Some(format!("{} is merging", other.label())));
+            }
+            // Its pool makes it wait, so usage isn't asked for it yet.
             return Ok(None);
         }
         self.merge_refused(conn, &view.repo_id, now)
@@ -1298,7 +1322,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
     }
 
     fn pool(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<PoolKey> {
-        if phase.name.as_str() != MERGE_PHASE {
+        if !pool_of(run_kind(&phase.name)).per_base {
             return Ok(phase.pool.clone());
         }
         let conn = self.conn()?;
@@ -1328,6 +1352,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 })
             })
             .map_err(host_error)?;
+        self.state().unblocked.insert(item.id, readiness.ready);
         if readiness.ready {
             return Ok(BlockerStatus::Done);
         }
@@ -1356,16 +1381,25 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let snapshot = self.snapshot(&conn)?;
         let view = self.view(&conn, item)?;
         let wait = match phase.name.as_str() {
-            CHECK_PHASE => self.check_waits(&snapshot, &view),
+            CHECK_PHASE => match self.check_waits(&snapshot, &view) {
+                None => self.check_refused(&conn, item, &view, now)?,
+                waits => waits,
+            },
             // Its worktree would be cut from a base that lacks that PR (#3806).
             RUN_PHASE => {
-                match merge_ahead_where(&snapshot.views, &view, |id| snapshot.merge_at_gate(id)) {
+                let ahead =
+                    merge_ahead_where(&snapshot.views, &view, |id| snapshot.merge_at_gate(id));
+                let waits = match ahead {
                     Some(ahead) => Some(format!(
                         "{} merges into {} first",
                         ahead.label(),
                         ahead.base_branch
                     )),
                     None => self.run_just_ended(&conn, &snapshot, &view)?,
+                };
+                match waits {
+                    None => self.run_refused(&conn, item, &item.payload.workflow, now)?,
+                    waits => waits,
                 }
             }
             _ => self.merge_waits(&conn, &snapshot, item, &view, now)?,
@@ -1394,27 +1428,33 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         .map_err(host_error)
     }
 
+    /// Usage holds only what starts ([`QueueHost::may_start`]). Asked here, it would also keep a
+    /// started run from its next place.
     fn admit(
         &self,
-        item: &RunkonItem,
+        _item: &RunkonItem,
         _pool: &PoolKey,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> HostResult<Admission> {
+        Ok(Admission::Admitted)
+    }
+
+    /// A merge gives its place up at a gate only when its workflow brings a moved base in
+    /// afterwards: without that step it would merge on a base it never saw. One whose workflow
+    /// can't be read keeps its place too.
+    fn keeps_place_at_gates(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<bool> {
+        if phase.name.as_str() != MERGE_PHASE {
+            return Ok(false);
+        }
         let conn = self.conn()?;
-        let checking = item.next_phase().is_some_and(|p| p.as_str() == CHECK_PHASE);
-        if !checking {
-            return self.admit_item(&conn, item, &item.payload.workflow, now);
-        }
-        // It won't run, so a usage hold must not keep the ticket here.
         let view = self.view(&conn, item)?;
-        if self
-            .needs_no_check(&conn, &view)
-            .map_err(host_error)?
-            .is_some()
-        {
-            return Ok(Admission::Admitted);
-        }
-        self.admit_item(&conn, item, CHECK_WORKFLOW, now)
+        Ok(match merge_def(&conn, &self.config, &view) {
+            Ok(def) => !syncs_base(&def),
+            Err(e) => {
+                tracing::warn!("queue: reading {}'s {MERGE_WORKFLOW}: {e}", view.label());
+                true
+            }
+        })
     }
 
     fn notify(&self, event: &QueueEvent) -> HostResult<()> {

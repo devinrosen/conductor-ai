@@ -1,26 +1,24 @@
 //! The queue pause (#4040): hold the queue without stopping its runner.
 //!
-//! `conductor queue pause` stores one JSON value under [`PAUSE_KEY`] in `_conductor_meta`
-//! (no migration): its reason, since when, until when (`--for`) and whether approved items
-//! still merge (`--let-merges-finish`). While it is in force the runner keeps watching its runs,
-//! recording the ones that end, recovering dead engines, giving answered runs a slot and running
-//! the base checks after a merge, but starts no ticket run and no ticket check, and no merge
-//! unless `let_merges_finish` is set. `conductor queue resume` deletes it.
+//! `conductor queue pause` stores runkon's pause: its reason, since when, until when (`--for`)
+//! and whether approved items still merge (`--let-merges-finish`). While it is in force the
+//! runner keeps watching its runs, recording the ones that end, resuming dead ones, giving
+//! answered runs a place and running the base checks after a merge, but starts no ticket run and
+//! no ticket check, and no merge unless `let_merges_finish` is set. `conductor queue resume`
+//! deletes it.
 //!
-//! The value is kept apart from the `queue_runner` row, so it holds with no runner running and
-//! survives `queue stop` + `queue run`. A pause with an `until` that has passed reads as no
-//! pause, so `--for` ends it by itself; the runner also deletes it then ([`clear_expired`]).
-//! A value that can't be read holds the queue: someone meant to hold it.
+//! The pause is kept apart from the runner's own record, so it holds with no runner running and
+//! survives `queue stop` + `queue run`. One with an `until` that has passed reads as no pause, so
+//! `--for` ends it by itself.
 
-use chrono::{DateTime, Duration, Utc};
-use rusqlite::{named_params, Connection, OptionalExtension};
+use chrono::{DateTime, Duration, SubsecRound as _, Utc};
+use runkon_queue::{Pause, PauseAllow, RunnerStore as _};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use super::store::Stores;
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
-
-/// The `_conductor_meta` key the pause is stored under.
-pub const PAUSE_KEY: &str = "queue_pause";
 
 /// The longest reason a pause may have.
 pub const PAUSE_REASON_MAX_CHARS: usize = 200;
@@ -28,8 +26,8 @@ pub const PAUSE_REASON_MAX_CHARS: usize = 200;
 /// The longest `--for` a pause may have: 30 days.
 pub const PAUSE_MAX_SECS: i64 = 30 * 24 * 3600;
 
-/// The `since` of a stored pause that can't be read.
-const UNREADABLE_SINCE: &str = "1970-01-01T00:00:00+00:00";
+/// The reason runkon stores for a pause without one, which it requires.
+const NO_REASON: &str = "paused by `conductor queue pause`";
 
 /// A pause in force: `conductor queue pause`, `conductor_queue_pause` or `POST /api/queue/pause`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +49,35 @@ impl QueuePause {
         !self.let_merges_finish
     }
 
-    /// Whether the pause has ended by itself at `now`.
-    fn expired_at(&self, now: DateTime<Utc>) -> bool {
-        self.until
-            .as_deref()
-            .and_then(parse_time)
-            .is_some_and(|until| until <= now)
+    /// This pause as runkon stores it.
+    pub(super) fn to_runkon(&self) -> Result<Pause> {
+        let time = |text: &str| {
+            parse_time(text).ok_or_else(|| {
+                ConductorError::InvalidInput(format!("the pause has an unreadable time: {text:?}"))
+            })
+        };
+        let pause = Pause::new(self.reason.as_deref().unwrap_or(NO_REASON), time(&self.since)?)
+            .allowing(if self.let_merges_finish {
+                PauseAllow::StartedRunsAndFinishPhases
+            } else {
+                PauseAllow::StartedRuns
+            });
+        Ok(match &self.until {
+            Some(until) => pause.until(time(until)?),
+            None => pause,
+        })
+    }
+
+    fn from_runkon(pause: &Pause) -> Self {
+        QueuePause {
+            reason: Some(pause.reason.clone()).filter(|r| r != NO_REASON),
+            since: pause.since.to_rfc3339(),
+            until: pause.until.map(|u| u.to_rfc3339()),
+            let_merges_finish: matches!(
+                pause.allow,
+                PauseAllow::FinishPhases | PauseAllow::StartedRunsAndFinishPhases
+            ),
+        }
     }
 }
 
@@ -100,37 +121,12 @@ pub fn parse_pause_for(s: &str) -> Result<i64> {
     Ok(secs)
 }
 
-/// The stored value, read as is: `None` when absent. A value that can't be parsed reads as a
-/// pause with no length and a reason that says so.
-fn read_stored(conn: &Connection) -> Result<Option<QueuePause>> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM _conductor_meta WHERE key = :key",
-            named_params! { ":key": PAUSE_KEY },
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(raw) = raw else { return Ok(None) };
-    match serde_json::from_str::<QueuePause>(&raw) {
-        Ok(p) => Ok(Some(p)),
-        Err(e) => {
-            tracing::warn!("queue: the stored queue pause can't be read ({e}); holding the queue");
-            Ok(Some(QueuePause {
-                reason: Some(
-                    "the stored pause can't be read; `conductor queue resume` clears it"
-                        .to_string(),
-                ),
-                since: UNREADABLE_SINCE.to_string(),
-                until: None,
-                let_merges_finish: false,
-            }))
-        }
-    }
-}
-
 /// The pause in force at `now`: `None` when there is none or its `until` has passed.
 pub fn read_pause_at(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
-    Ok(read_stored(conn)?.filter(|p| !p.expired_at(now)))
+    let stored = Stores::on(conn)?.queue.pause()?;
+    Ok(stored
+        .filter(|p| p.is_active(now))
+        .map(|p| QueuePause::from_runkon(&p)))
 }
 
 /// The pause in force now.
@@ -159,6 +155,8 @@ pub fn pause_queue(
             "the reason is longer than {PAUSE_REASON_MAX_CHARS} characters"
         )));
     }
+    // The stored precision, so that the answer is what a later read gives.
+    let now = now.trunc_subsecs(6);
     let until = match request.for_.as_deref() {
         Some(s) => Some((now + Duration::seconds(parse_pause_for(s)?)).to_rfc3339()),
         None => None,
@@ -169,12 +167,9 @@ pub fn pause_queue(
         until,
         let_merges_finish: request.let_merges_finish,
     };
-    let value = serde_json::to_string(&pause)
-        .map_err(|e| ConductorError::InvalidInput(format!("storing the pause: {e}")))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO _conductor_meta (key, value) VALUES (:key, :value)",
-        named_params! { ":key": PAUSE_KEY, ":value": value },
-    )?;
+    Stores::on(conn)?
+        .queue
+        .set_paused(Some(pause.to_runkon()?), now)?;
     Ok(pause)
 }
 
@@ -182,26 +177,8 @@ pub fn pause_queue(
 /// expired one is deleted too).
 pub fn resume_queue(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
     let in_force = read_pause_at(conn, now)?;
-    conn.execute(
-        "DELETE FROM _conductor_meta WHERE key = :key",
-        named_params! { ":key": PAUSE_KEY },
-    )?;
+    Stores::on(conn)?.queue.set_paused(None, now)?;
     Ok(in_force)
-}
-
-/// Delete a pause whose `until` has passed at `now`. True when one was deleted.
-pub(super) fn clear_expired(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
-    let Some(stored) = read_stored(conn)? else {
-        return Ok(false);
-    };
-    if !stored.expired_at(now) {
-        return Ok(false);
-    }
-    conn.execute(
-        "DELETE FROM _conductor_meta WHERE key = :key",
-        named_params! { ":key": PAUSE_KEY },
-    )?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -305,27 +282,7 @@ mod tests {
         let after = at("2026-12-17T10:30:00Z");
         assert!(read_pause_at(&conn, before).unwrap().is_some());
         assert_eq!(read_pause_at(&conn, after).unwrap(), None);
-        assert!(!clear_expired(&conn, before).unwrap());
-        assert!(clear_expired(&conn, after).unwrap());
-        assert!(read_stored(&conn).unwrap().is_none());
-        assert!(!clear_expired(&conn, after).unwrap());
-    }
-
-    #[test]
-    fn an_unreadable_pause_holds_the_queue_until_resumed() {
-        let conn = create_test_conn();
-        conn.execute(
-            "INSERT INTO _conductor_meta (key, value) VALUES ('queue_pause', 'not json')",
-            [],
-        )
-        .unwrap();
-        let now = at("2026-12-17T10:00:00Z");
-        let pause = read_pause_at(&conn, now).unwrap().expect("reads as paused");
-        assert!(pause.holds_merges());
-        assert!(pause.until.is_none());
-        assert!(!clear_expired(&conn, now).unwrap());
-        assert!(resume_queue(&conn, now).unwrap().is_some());
-        assert_eq!(read_pause_at(&conn, now).unwrap(), None);
+        assert_eq!(resume_queue(&conn, after).unwrap(), None, "already over");
     }
 
     #[test]

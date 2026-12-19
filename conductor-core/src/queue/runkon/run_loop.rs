@@ -1,0 +1,214 @@
+//! The queue runner's loop: the one process per database that polls the [`QueueDriver`].
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use runkon_pool::{PoolStore, SqlitePoolStore};
+use runkon_queue::{QueueError, Runner, RunnerConfig, RunnerStores, SqliteQueueStore};
+use rusqlite::Connection;
+
+use super::host::ConductorQueueHost;
+use super::item::pool_specs;
+use super::launcher::QueueLauncher;
+use super::passes::QueueDriver;
+use crate::config::Config;
+use crate::db;
+use crate::error::{ConductorError, Result};
+use crate::process_utils::awake_for;
+use crate::queue::readiness::{GhMergeLookup, MergeLookup};
+use crate::queue::runner::{
+    runner_info, runner_lease_secs, runner_of_label, write_notes, RunnerNotes,
+};
+use crate::queue::store::forget_deleted_tickets;
+use crate::workflow::engine_store::ConductorPersistence;
+use crate::workflow::manager::lease::lease_confirm_window;
+
+/// How often a runner that was told to stop looks at the base check it waits for.
+const BASE_CHECK_POLL: Duration = Duration::from_secs(1);
+
+/// How the runner's loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEnd {
+    /// It was asked to stop.
+    Stopped,
+    /// Another runner took over.
+    LostClaim,
+    /// Another runner is live, so this one didn't start.
+    AlreadyRunning { pid: Option<u32> },
+}
+
+/// Be the queue runner of `conn`'s database, as process `pid` of conductor `build`, until
+/// `conductor queue stop` or another runner takes over. Runs go on after it.
+///
+/// The runner opens connections of its own on that file, so an in-memory database is refused.
+pub fn run_loop(
+    conn: &Connection,
+    config: &Config,
+    launcher: Arc<dyn QueueLauncher>,
+    pid: u32,
+    build: &str,
+) -> Result<LoopEnd> {
+    let lookup = Box::new(GhMergeLookup::new());
+    let mut driver = match start_driver(conn, config, launcher, lookup, pid, build)? {
+        Started::Runner(driver) => driver,
+        Started::AlreadyRunning { pid } => return Ok(LoopEnd::AlreadyRunning { pid }),
+    };
+    let poll = Duration::from_secs(config.queue.poll_secs.max(1));
+    let end = loop {
+        if settled(awake_for()) {
+            match driver.poll(Utc::now()) {
+                Ok(report) if report.poll.stop => break LoopEnd::Stopped,
+                Ok(_) => {}
+                Err(QueueError::RunnerHeld { .. }) => break LoopEnd::LostClaim,
+                // A busy database, say: tried again at the next poll.
+                Err(e) => {
+                    tracing::warn!("queue runner: a poll failed: {e}");
+                    driver.note_failed_poll(&e);
+                }
+            }
+        }
+        std::thread::sleep(poll);
+    };
+    finish(&mut driver);
+    if let Err(e) = driver.runner().shutdown(Utc::now()) {
+        tracing::warn!("queue runner: giving its lease up: {e}");
+    }
+    Ok(end)
+}
+
+/// Wait for the base check in flight, so that no half-done merge is left in a worktree (#3934). A
+/// build outlasts the runner's lease: each look renews it, unless another runner has it.
+fn finish(driver: &mut QueueDriver) {
+    let mut said = false;
+    loop {
+        match driver.finish_base_check() {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => tracing::warn!("queue runner: waiting for a base check: {e}"),
+        }
+        if !said {
+            tracing::info!("queue runner: waiting for the base check in flight before exiting");
+            said = true;
+        }
+        std::thread::sleep(BASE_CHECK_POLL);
+        if let Err(e) = driver.runner().poll_once(Utc::now()) {
+            tracing::debug!("queue runner: renewing its lease while it waits: {e}");
+        }
+    }
+}
+
+/// Whether the machine is awake for long enough that an expired lease means a dead engine. Right
+/// after it wakes from sleep every lease has run out, and a live engine renews its own within
+/// [`lease_confirm_window`] (#3551). A poll before that would resume runs that go on.
+fn settled(awake: Option<Duration>) -> bool {
+    awake.is_none_or(|awake| awake >= lease_confirm_window())
+}
+
+/// A started runner, or the one that is live.
+pub(super) enum Started {
+    Runner(QueueDriver),
+    AlreadyRunning { pid: Option<u32> },
+}
+
+/// Become the runner of `conn`'s database and record the size of each pool.
+pub(super) fn start_driver(
+    conn: &Connection,
+    config: &Config,
+    launcher: Arc<dyn QueueLauncher>,
+    lookup: Box<dyn MergeLookup + Send>,
+    pid: u32,
+    build: &str,
+) -> Result<Started> {
+    let path = db::connection_db_path(conn).ok_or_else(|| {
+        ConductorError::InvalidInput("the queue runner needs a database file".into())
+    })?;
+    let queue = Arc::new(SqliteQueueStore::open(&path)?);
+    let pools: Arc<dyn PoolStore> =
+        Arc::new(SqlitePoolStore::open(&path, pool_specs(&config.queue))?);
+    let runs = Arc::new(Mutex::new(db::open_database(&path)?));
+    let host = Arc::new(ConductorQueueHost::new(
+        path,
+        config.clone(),
+        queue.clone(),
+        launcher,
+        lookup,
+    ));
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue,
+        pools,
+        runs: Arc::new(ConductorPersistence::new(runs)),
+    };
+    let started = Runner::start(
+        stores,
+        host.clone(),
+        runner_info(pid, build),
+        runner_config(config),
+        Utc::now(),
+    );
+    let runner = match started {
+        Ok(runner) => runner,
+        Err(QueueError::RunnerHeld { runner }) => {
+            let (pid, _) = runner_of_label(&runner.label);
+            return Ok(Started::AlreadyRunning { pid });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // A new runner holds nothing: it asks the usage check again.
+    write_notes(conn, &RunnerNotes::default())?;
+    // An item that was in flight when its ticket was deleted is still there.
+    if let Err(e) = forget_deleted_tickets(conn) {
+        tracing::warn!("queue runner: removing the items of deleted tickets: {e}");
+    }
+    Ok(Started::Runner(QueueDriver::new(host, runner)))
+}
+
+/// The runner's settings: the leases outlast a few polls, and `[general] auto_resume_limit` says
+/// how often a dead run is resumed before its item parks.
+fn runner_config(config: &Config) -> RunnerConfig {
+    let default = RunnerConfig::default();
+    let poll_secs = config.queue.poll_secs.max(1);
+    let lease = runner_lease_secs(config);
+    let lease = chrono::Duration::seconds(i64::try_from(lease).unwrap_or(i64::from(u32::MAX)));
+    RunnerConfig {
+        poll_interval: Duration::from_secs(poll_secs),
+        runner_lease: lease,
+        claim_lease: default.claim_lease.max(lease),
+        place_lease: default.place_lease.max(lease),
+        max_resumes: config.general.auto_resume_limit,
+        ..default
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_poll_until_live_engines_had_time_to_renew_after_a_wake() {
+        let window = lease_confirm_window();
+        assert!(!settled(Some(Duration::ZERO)));
+        assert!(!settled(Some(window - Duration::from_millis(1))));
+        assert!(settled(Some(window)));
+        // A platform that can't say goes on.
+        assert!(settled(None));
+    }
+
+    #[test]
+    fn the_config_sets_the_resumes_and_leases_that_outlast_the_polls() {
+        let mut config = Config::default();
+        config.general.auto_resume_limit = 0;
+        let runner = runner_config(&config);
+        assert_eq!(runner.max_resumes, 0);
+        assert_eq!(runner.runner_lease, chrono::Duration::seconds(60));
+
+        config.general.auto_resume_limit = 5;
+        config.queue.poll_secs = 3600;
+        let runner = runner_config(&config);
+        assert_eq!(runner.max_resumes, 5);
+        let three_polls = chrono::Duration::hours(3);
+        assert_eq!(runner.runner_lease, three_polls);
+        assert!(runner.claim_lease >= three_polls && runner.place_lease >= three_polls);
+    }
+}

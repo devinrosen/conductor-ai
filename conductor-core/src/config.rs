@@ -490,8 +490,9 @@ impl Config {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    /// Most queue items running at once. A run waiting at a human gate doesn't count, and
-    /// waits for a free slot once the gate is answered. `0` is treated as `1`.
+    /// Most agent steps of queued ticket runs going at once. A run gives its slot back between its
+    /// agent steps and while it waits at a human gate, and waits for a free one when it needs it
+    /// again. `0` is treated as `1`. The runner reads it when it starts.
     #[serde(default = "default_queue_max_concurrent")]
     pub max_concurrent: u32,
     /// Seconds between the runner's polls.
@@ -746,8 +747,10 @@ pub struct GeneralConfig {
     /// `CLAUDE_CONFIG_DIR` to agent runs. Defaults to `~/.claude` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_config_dir: Option<String>,
-    /// Maximum number of times a workflow run will be automatically resumed
-    /// after orphan detection. Set to 0 to disable automatic resume. Defaults to 3.
+    /// How often the queue runner resumes a workflow run whose engine died, one started outside
+    /// the queue included. After that the run fails, and its queue item is parked. Set to 0 to
+    /// fail a dead run at once. Nothing resumes dead runs while no queue runner is running.
+    /// Defaults to 3.
     #[serde(default = "default_auto_resume_limit")]
     pub auto_resume_limit: u32,
     /// macOS only: hold an idle-sleep assertion (`caffeinate -i`) while a top-level

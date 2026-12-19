@@ -26,6 +26,7 @@ use crate::notify::{
 use crate::queue::check::held_questions;
 use crate::queue::person::park_notice_kind;
 use crate::queue::runner::QueueEmptySummary;
+use crate::queue::store::after_label;
 use crate::queue::{item_pr_url, QueueItem};
 
 type HostResult<T> = std::result::Result<T, runkon_queue::QueueError>;
@@ -57,10 +58,11 @@ impl ConductorQueueHost {
             return Ok(());
         };
         let view = self.view(&conn, &item)?;
+        let after = after_label(&conn, &item).map_err(host_error)?;
         self.announce_park(
             &conn,
             &view,
-            &park_text(reason),
+            &park_text(reason, after.as_deref()),
             reason.run_id(),
             failed_step.as_deref(),
             &dependents,

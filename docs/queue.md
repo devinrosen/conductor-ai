@@ -1,9 +1,11 @@
 # The milestone queue runner
 
 Part of the milestone queue ([#3146](https://github.com/devinrosen/conductor-ai/issues/3146)).
-`conductor queue add|status|remove|move|clear` manage the queue (`queue_items`); this page covers the
-runner (#3495) that works through it, the merge lane (#3496) that merges what it approves, and
-the retry (#3497) of what fails.
+`conductor queue add|status|remove|move|clear` manage the queue; this page covers the runner
+(#3495) that works through it, the merges (#3496) of what it approves, and the retry (#3497) of
+what fails. [How it is built](#how-it-is-built) says which parts are runkon's and which are
+conductor's, and [Upgrading from 0.34](#upgrading-from-034) what to do before the first start of
+0.35.0.
 
 **Words and stored values.** An item that stopped is shown as *failed* (something broke or didn't
 pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `verify-and-merge`
@@ -104,7 +106,8 @@ already fixed is `closed`: finished, with no PR merged.
   `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
   order given (a milestone in issue order), directly before or after a queued ticket instead of at
   the end. It is refused, adding nothing, when that ticket isn't queued or both are given; the
-  move happens in the add's own transaction, so an anchor removed during the add fails it too.
+  tickets are added in their place in one transaction, so an anchor removed during the add fails
+  it too.
   The report's `placed` (`placement` `before` or `after`, and `anchor`, `<repo>#<n>`) says where
   the tickets went; it is `null` when they went at the end or nothing was added.
   `conductor queue move <ticket>... --before|--after <ticket>` (MCP `conductor_queue_move`, with
@@ -179,21 +182,18 @@ already fixed is `closed`: finished, with no PR merged.
 going; the queue stops starting new work.
 
 - **What keeps going.** Each poll still records the runs that end and moves their items on
-  (`running` to `gated`, `approved` or failed), resumes runs after a usage limit or a dead engine,
-  gives answered runs a slot, runs the base checks after a merge, retries the items whose
-  `retry --after` wait is over, and heartbeats, so the runner keeps its claim.
+  (`running` to `gated`, `approved` or failed), resumes runs whose engine died, gives the runs that
+  wait for a free slot their place, runs the base checks after a merge, retries the items whose
+  `retry --after` wait is over, and heartbeats, so the runner keeps its claim. A run that waits for
+  a usage limit to reset is resumed by its own waiter, as always.
 - **What waits.** No ticket run starts, and no ticket check. Approved items wait too, unless the
-  pause was given `--let-merges-finish`: then they still merge, one at a time, so the queue
-  drains.
+  pause was given `--let-merges-finish`: then they still merge, so the queue drains.
 - **`--reason <text>`** (at most 200 characters) is shown with the pause. **`--for <duration>`**
   (`30m`, `2h`, `1d`, at most 30 days) ends the pause by itself; without it the pause lasts until
   `conductor queue resume`. Pausing a paused queue replaces the pause.
-- **Stored, not in the runner.** The pause is one JSON value under the key `queue_pause` in the
-  `_conductor_meta` table (`reason`, `since`, `until`, `let_merges_finish`); no migration. So it
-  holds with no runner running, `queue run` leaves it in place, and it outlasts `queue stop` +
-  `queue run`. A pause whose `until` has passed reads as no pause, with or without a runner; the
-  runner also deletes it. A value that can't be read holds the queue until `queue resume`
-  deletes it.
+- **Stored, not in the runner.** The pause has a table of its own, apart from the runner's lease.
+  So it holds with no runner running, `queue run` leaves it in place, and it outlasts `queue stop`
+  + `queue run`. A pause whose `until` has passed reads as no pause, with or without a runner.
 - **Where it shows.** `queue status` prints `Queue paused since <since> [until <until>][:
   <reason>]` under the runner line, and each item it holds (a `pending` or `ready` item, and an
   `approved` one while merges wait) says `the queue pause (`conductor queue resume`)` in WAITS ON.
@@ -221,7 +221,7 @@ going; the queue stops starting new work.
 | Approved items | wait, or merge with `--let-merges-finish` | wait for a runner |
 | New ticket runs and checks | none | none |
 | Ends with | `queue resume`, or `--for` running out | `queue run` |
-| Stored | in `_conductor_meta`; outlasts a runner restart | as a stop request on the runner row |
+| Stored | yes; outlasts a runner restart | as a request to the live runner only |
 
 The pause holds the queue, not its runs: a run in flight goes on to its end.
 
@@ -281,24 +281,78 @@ default and caps are those of `conductor_wait_run`; a `note` says when a cap app
 
 ```toml
 [queue]
-max_concurrent = 1   # items running at once; a run waiting at a human gate doesn't count,
-                     # and waits for a free slot once the gate is answered
+max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its slot back between
+                     # its agent steps and while it waits at a human gate. 0 counts as 1
 poll_secs = 10       # seconds between polls
+
+[general]
+auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0: never
 
 [repos.my-repo]
 queue_check = false  # don't check this repo's tickets before they start (default: checked)
 ```
 
+The runner reads the first three when it starts: stop it and start it again after a change.
+
+## How it is built
+
+The queue runs on two crates of [runkon](https://github.com/runkon/runkon) (#3915): `runkon-queue`,
+a work queue with phases, and `runkon-pool`, resource pools with limited places. Conductor is the
+host that answers their questions about tickets.
+
+| runkon | conductor |
+|---|---|
+| the items, their order, and the phase and park each is in | what a ticket is, its repo, worktree, PR, sign-off and holds (the item's payload) |
+| the runner's lease, the pause and the stop request | `conductor queue ...`, the MCP tools, the API, and what `queue status` shows |
+| the pools: who has a place, who waits, in which order | which pool a run uses and how big it is |
+| starting a phase's run once, counting failed starts, resuming a suspended or dead run | whether an item may start (blockers, usage, the base), its worktree and its inputs |
+| moving an item on when its run ends | what the end of a run means: approved, already fixed, failed, needs a sign-off |
+| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks |
+
+An item goes through up to three **phases**, each with a workflow run of its own:
+
+| Phase | Run | Pool | Size |
+|---|---|---|---|
+| `check` (only an item that is checked) | `qualify-ticket-comment` | `check` | 1 |
+| `run` | the item's workflow, `ticket-to-pr` by default | `agent` | `[queue] max_concurrent` |
+| `merge` | `verify-and-merge` | `merge:<repo>/<base>`, one per repo and base branch | 1 |
+
+The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `merging` and so
+on) are conductor's reading of the phase. The code is in `conductor-core/src/queue/runkon/`:
+`host.rs` answers runkon's questions, `passes.rs` does what it has no question for, `mapping.rs`
+translates an item, and `run_loop.rs` is the runner's process.
+
+The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` tables in
+`conductor.db` ([tables](architecture.md#database)).
+
 ## What the runner does each poll
 
-1. Heartbeats on the `queue_runner` row. A runner whose process is gone, or whose heartbeat is
-   older than 3 polls (at least 60 s), is replaced by the next `queue run`.
-2. Watches `running`, `gated` and `merging` items through the database, as `conductor workflow wait` does:
+Right after the machine wakes from sleep every lease looks expired, so the runner skips its polls
+until live engines had time to renew theirs. Then, at each poll:
+
+1. **Merges made outside the queue.** Marks `merged` an item parked at merge (`verify-and-merge`
+   refused it, it needs a sign-off, or it is held for a person to merge) whose PR a person merged
+   into its base (#3880). A held item whose PR was closed without merging is parked as failed
+   instead (#3920). The PR is the item's `pr_number`, else the PR from its worktree branch, looked
+   up in the base's merged PRs. A failed run isn't asked about: its PR was never reviewed. This asks
+   GitHub, so it runs at most once a minute.
+2. **Dependents.** Re-derives which queued items depend on one that failed, needs a sign-off or is
+   already fixed, and makes them wait behind it (see [Failures and retry](#failures-and-retry)).
+3. **Waits that are over.** Brings the new base into the worktree of an item whose
+   `queue retry --after` is due, releases or ends the merge holds
+   ([Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)),
+   ends the being-fixed marks that ran out, with a notification each, and holds the PRs a person
+   merges ([Merges held for a person](#merges-held-for-a-person)).
+4. **Base checks.** Acts on the one in flight and starts the next
+   ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
+5. **runkon's poll.** Renews the runner's lease and the places of the items in flight, resumes the
+   runs whose engine died ([After a restart](#after-a-restart)), gives each free place to the next
+   run or item in line, in queue order, and then looks at the runs of the items:
 
    | The run | The item becomes |
    |---|---|
-   | live, a human gate waiting | `gated` (frees its slot) |
-   | live, the gate answered, no slot yet | stays `gated` until step 5 gives it a slot |
+   | live, a human gate waiting | `gated` |
+   | waiting for a free slot | stays, or is, `gated`, shown as `ready` |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
@@ -310,112 +364,80 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
 
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
-3. Marks `merged` an item parked at merge (`verify-and-merge` refused it, it needs a sign-off, or
-   it is held for a person to merge) whose PR a person merged into its base outside the queue
-   (#3880). A held item whose PR was closed without merging is parked as failed instead (#3920). The PR is the item's
-   `pr_number`, else the PR from its worktree branch, looked up in the base's merged PRs. The
-   item stops being a failure, so step 4 releases its dependents in the same poll. A failed run
-   isn't asked about: its PR was never reviewed. This asks GitHub, so it runs at most once a
-   minute, and runs even when a stop is pending, since it only records what already happened.
-4. Re-derives which queued items depend on one that failed, needs a sign-off or is already
-   fixed, and makes them
-   wait behind it (see [Failures and retry](#failures-and-retry)). It reads only the database, so it also covers a
-   retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
-   Then, unless a stop is pending, it retries each item whose `queue retry --after` wait is
-   over, or fails it again when the item it waited for can't merge, and ends the being-fixed
-   marks that ran out, with a notification each (see
-   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
-   Between the two it checks every merge hold: it clears a hold whose other ticket is done, and
-   ends one whose other ticket failed, needs a person or left the queue, parking the held item
-   as a failed merge if it is `approved` (see
-   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
-5. Watches the ticket checks in flight, and re-reads the tickets held as not ready for a change
-   (see [Checking tickets before they start](#checking-tickets-before-they-start)).
-   Then gives free slots to the answered runs that wait for one, first answered first (see
-   [Gates and slots](#gates-and-slots)), unless a check is in flight.
-6. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
-   Then acts on the base check in flight, and starts the next one when no merge uses the lane
-   (see [Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
-7. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
-   unblocks its dependents. Not while a ticket check or a base check is in flight, and not for an
-   item whose base still has base checks pending or whose merge is held.
-8. Starts the next ticket check, when one is due and no item is `running` or `merging`. Once no
-   check is due or in flight and some tickets are held, announces them all in one
-   `queue.items_not_ready`.
-9. Unless a check is due or in flight, starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
-   usage admission check (#3491), a worktree cut from the freshly fetched `origin/<base>`, then the item's
-   workflow through `workflow launch-detached`. An item is skipped while another one with the
-   same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
-   ticket runs (starts and resumes), not merges, until the window resets (15 minutes when the
-   refusal names no reset time); the hold shows in `queue status`. See
-   [Admission holds](#admission-holds). An item readied by `queue retry --from-step` resumes its run
-   instead (see below), through the same checks. A start that fails before its run exists
-   fails the item when the failure is permanent (a missing workflow or checkout, an invalid
-   input, a deleted repo). A transient one (database busy, a `git`, `gh` or I/O error, a
-   launch error) leaves it `ready` and fails it after 5 consecutive failures. Either way the
-   runner moves on to the next ready item. The count is kept in memory and restarts with the
-   runner.
-10. When the queue goes from something to run to nothing, fires `queue.empty`.
+6. **Notices.** Announces the tickets held as not ready together (`queue.items_not_ready`), and,
+   when the queue goes from something to run to nothing, fires `queue.empty`.
 
-The item is marked `running` with its worktree before the run is launched. After a crash the
-new runner matches an item that has no recorded run to the run started in its worktree, so
-nothing starts twice. An item with neither a run nor a recent start goes back to `ready`.
+**Starting a `ready` item** takes the usage admission check (#3491), a place in the `agent` pool, and
+a worktree cut from the freshly fetched `origin/<base>`. An item is skipped while another one with the
+same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A
+usage refusal leaves the item `ready` and holds ticket runs and checks, not merges, until the window
+resets (15 minutes when the refusal names no reset time); see [Admission holds](#admission-holds). An
+item readied by `queue retry --from-step` resumes its run instead, through the same checks.
+
+**A start that fails** fails the item at once when waiting can't help (a missing workflow or
+checkout, an invalid input, a deleted repo). A failure that may pass (a `git`, `gh` or I/O error, a
+launch error) is tried again at the next poll and fails the item after **3 attempts**. The count is
+stored with the item, so a restart of the runner doesn't start it over. A busy database doesn't
+count: the runner tries again until it isn't.
+
+**Nothing starts twice.** The run is created and recorded on the item before its process starts. A
+new runner goes on with it, and starts a run again that still has no engine after 2 minutes, which
+counts as a failed start.
+
+**One runner.** The runner holds a lease of 3 polls, at least 60 seconds. `queue run` replaces a
+runner whose lease ran out.
 
 ## Gates and slots
 
-An unanswered gate doesn't block the queue: the item is `gated`, and its slot goes to the next
-ready item. Once a person approves or rejects the gate the run needs a slot again (#3801):
+`max_concurrent` counts **agent steps**, not items. A ticket run takes a slot (a place in the `agent`
+pool) before each agent step and gives it back after it, so while it runs a script or waits at a gate,
+another run's agent step or the next `ready` item can have it. A run that needs a slot when none is
+free is **suspended**: its process ends, the run is `waiting`, and the queue runner resumes it once it
+has its place. So more than `max_concurrent` items can be `running` or `gated`, with at most that many
+agents at work.
 
-- **The answer and its note are recorded straight away.** If a slot is free, the run continues
-  at once. If not, it waits, and the reply to the answer (CLI, MCP, API and TUI) says so. It
-  continues when another item finishes, fails or reaches a gate, before any other ready item
-  starts. If several answered runs wait, the one answered first goes first.
-- **Waiting for a slot is free of side effects.** The run's engine holds it: the gate's timeout
-  isn't checked any more, and the lease keeps being renewed, so `workflow wait` doesn't report
-  a stall and nothing reaps the run. Cancelling the run works as usual.
-- **Without a runner the run continues straight away,** also when the runner is stopping or dies
-  during the wait, because nothing else would give it a slot. If the runner's process is alive
-  but its heartbeat is old, the run waits another minute of awake time first: every heartbeat
-  looks old right after the machine wakes from sleep. Runs that went on this way can leave more
-  than `max_concurrent` items running when a runner starts again.
+- **Places go by queue order.** When one is free, the waiting run or `ready` item that comes first in
+  the queue gets it, and a `queue move` meanwhile counts. The order in which gates were answered
+  doesn't matter.
+- **The answer to a gate and its note are recorded straight away** (#3801). If a slot is free, the run
+  continues at once. If not, it waits for one, and the reply to the answer (CLI, MCP, API and TUI)
+  says so.
+- **A suspended run needs a runner.** Without one it stays `waiting`; start it with
+  `conductor queue run`. A run that finds a free place goes on without a runner.
+- **Waiting for a slot is free of side effects.** No process runs, nothing reaps the run, and the
+  gate's timeout isn't checked any more. Cancelling the run works as usual.
 - **A usage admission hold doesn't apply:** the run was admitted when it started.
-- **It covers the item's own run and its child runs.** A gate in a run started outside the queue
-  continues as soon as it is answered. So does a gate conductor decides itself, such as
-  `pr_checks`. A merge run needs no slot, but waits for other merges (see
-  [A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).
+- **Child runs** take their places as part of the item's run.
+- **A run started outside the queue takes no place,** and neither waits for the queue nor holds it
+  up. The queue doesn't see it, except through the usage check.
+- **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
 
-A start takes its slot only once its worktree exists. If an answered run took the slot during
-the setup, the item goes back to waiting as `ready` (its worktree is reused), and that doesn't
-count as a failed start.
-
-Nothing stores the wait: the item stays `gated`, and `queue status` derives it from the run.
+`queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
+`gated`.
 
 ## After a restart
 
-A run whose engine died, in a reboot or a crash, is resumed by the queue runner when it belongs to
-an item (#3855). Start the runner again after a reboot (`conductor queue run`): nothing else
-resumes a run that died at a gate. The runner takes a run over when no engine holds its lease or a
-child run's. Right after the machine wakes from sleep it waits a little, because every lease looks
-old then.
+A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing
+else: the TUI and the web server don't resume runs any more (#4021). Start the runner after a reboot
+(`conductor queue run`). Until then a dead run stays as it is, `running` or `waiting`;
+`conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand.
 
-- **A run that waited at a gate asks again,** at a new gate with its whole timeout (72 hours for
-  `verify-and-merge`). The old gate is closed: it isn't listed any more, and an answer to it is
-  refused. The item stays `gated` (or `merging`) and takes no slot meanwhile.
-- **A gate whose time ran out while no engine was running isn't asked again.** The run is cancelled
-  and the item parked.
-- **An answer given while the engine was dead counts.** After an approval the resumed run skips the
-  gate. It first waits for a free slot, or for a merge for its turn, like any answered run. A
-  rejection is asked again, for a merge too.
-- **A run that died at a step** continues there, at most `[general] auto_resume_limit` times. After
-  that its item is parked. Restarts while a run waits for a person don't count.
-- **A resume that doesn't start** is tried again after a minute, and parks the item after 5 tries.
-- **A ticket check** in flight is watched as before. One marked as checking whose run was never
-  recorded (the runner died while launching it) is due again, so at worst it runs twice. A
-  ticket's verdict is in the database, so a restart never checks a ticket again that didn't
-  change.
-- **Not taken over:** a run that failed, stopped or was cancelled, one that waits for a usage-limit
-  reset (its waiter resumes it), one that `queue retry --from-step` is resuming, and any run that
-  isn't a queue item's.
+- **Runs started outside the queue** are resumed too, while the runner runs. They take no place.
+- **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
+- **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
+  failed and its item parked with `run <id> died after <n> resumes`. With `0` a run that died at a
+  step is failed at once. A resume whose process doesn't start counts as well.
+- **A run that waited for a person is resumed at the same gate,** which keeps its step ID, so an
+  answer still fits. Such a restart doesn't count towards the limit. The item stays `gated` (or
+  `merging`) and takes no slot meanwhile.
+- **The gate's timeout goes on** while no engine runs (72 hours for `verify-and-merge`). A gate whose
+  time ran out meanwhile isn't asked again: the resumed run ends by the gate's `on_timeout` rule, and
+  the item fails.
+- **An answer given while the engine was dead counts,** an approval and a rejection alike.
+- **A ticket check** is resumed like any run. A ticket's verdict is stored, so a restart never checks
+  a ticket again that didn't change.
+- **Not resumed:** a run that failed, stopped or was cancelled, one that a person is asked to retry,
+  and one that waits for a usage-limit reset (its own waiter resumes it).
 
 There is no new admission check: the run was admitted when it started.
 
@@ -424,10 +446,11 @@ There is no new admission check: the run was admitted when it started.
 An `approved` item is merged by `verify-and-merge` ([docs](workflow/verify-and-merge.md)), so
 nobody merges PRs by hand and the dependents that waited on the merge get going.
 
-- **One at a time.** The runner starts the first `approved` item in queue order whose merge
-  isn't held (`queue hold`) only when no other merge is running, so each merge sees the base the previous one left. The lane is outside
-  `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge that
-  waits for a person lets others pass: see
+- **One at a time per repo and base.** The runner starts the first `approved` item in queue order of
+  each repo and base whose merge isn't held (`queue hold`), and the next one once it ended, so each
+  merge sees the base the previous one left. Merges into different repos or bases run side by side.
+  Merges are outside `max_concurrent`: one neither counts toward it nor waits for a free slot. A merge
+  that waits for a person lets others pass: see
   [A merge that waits at a gate](#a-merge-that-waits-at-a-gate).
 - **Ready items for the same base wait.** A `ready` item doesn't start while another item with
   the same repo and base is `approved` or `merging`, wherever the two are in the queue: its
@@ -480,11 +503,10 @@ the runner checks the other PRs on that base before their turn (#3934).
   sees a head that differs from the review only by a base merge, and `verify-and-merge`
   re-reviews it as for any base merge. A sign-off given before the pushed merge still covers it.
 - **Limits.** One check at a time, on a thread of the runner. No agent call, no usage
-  admission, no `max_concurrent` slot. A check starts only while no merge uses the merge lane,
-  and holds the lane while it runs; the base's next merge waits until its checks are done. Merges
-  into other bases go on while none is in flight. The hold is the runner's own: a merge whose
-  gate a person answers during a check continues alongside it. When that merge completes, its
-  base's items are checked again, including the one being checked.
+  admission, no `max_concurrent` slot. A check starts only while no merge into its repo and base
+  runs, and no new merge starts anywhere while a check runs; the base's next merge also waits until
+  all its checks are done. A merge whose gate a person answers during a check continues alongside it.
+  When that merge completes, its base's items are checked again, including the one being checked.
 - **A check that can't run** (the fetch, the build's launch or the push fails) parks nothing.
   The runner reports it as its error (`queue status`), and `verify-and-merge` brings the base in
   at the item's turn. A dirty worktree, or a head that differs from the PR's, is skipped
@@ -518,9 +540,10 @@ before its merge launches.
 ### Admission holds
 
 A usage refusal holds only launches at least as big as the refused one, until the window resets.
-A held kind isn't checked again before then.
+A held kind isn't checked again before then. A hold keeps runs from starting; a run that was started
+goes on, also from a gate or a wait for a slot. Ticket checks are held with the ticket runs.
 
-| Event | Ticket runs (starts, resumes) | Merges |
+| Event | Ticket runs (starts, `--from-step` resumes) and checks | Merges |
 |---|---|---|
 | A ticket start or resume is refused | held until the reset | still checked |
 | A merge is refused | held until the later of their hold and the reset | held until the reset |
@@ -536,13 +559,12 @@ next launch goes through the check as usual.
 After a switch of Claude account, or once a fresh `conductor usage --json` reading fits
 (`conductor usage check <workflow> --repo <slug> --json` says `admitted`), `conductor queue run`
 (or `conductor_queue_run`) is the way to clear a hold. Never edit the database.
-- **Launch.** The item is marked `merging` before `verify-and-merge` starts in the item's
-  worktree; its run is recorded as `merge_run_id` (the ticket run stays in `workflow_run_id`).
-  An item with no recorded merge run is matched to the run started in its worktree, or goes
-  back to `approved` after a minute.
+
+- **Launch.** `verify-and-merge` starts in the item's worktree; its run is recorded as `merge_run_id`
+  (the ticket run stays in `workflow_run_id`) before its process starts.
 - **A merge that can't start** fails its item by the same rule as a start: at once when the
-  failure is permanent (the repo has no `verify-and-merge`, say), after 5 consecutive failures
-  when it is transient. Otherwise it would hold its base forever.
+  failure is permanent (the repo has no `verify-and-merge`, say), after 3 attempts
+  when it may pass. Otherwise it would hold its base forever.
 
 | The `verify-and-merge` run | The item becomes |
 |---|---|
@@ -567,14 +589,14 @@ pushback or its review limit after a base merge. That can take days, so the othe
 
 - **Other approved items merge, and `ready` items for the same base start.** The waiting item stays
   `merging`, and `queue status` shows its gate.
-- **The answer is recorded at once, and the merge waits for its turn.** If another merge is
-  running, the reply to the answer says so (`waiting_for_merge` in the API), and the run continues
-  when that merge ends. The merge answered first goes first, and answered merges go before new
-  ones. This doesn't need a live runner.
+- **The answer is recorded at once, and the merge waits for its turn.** If another merge into the
+  same repo and base is running, the reply to the answer says so (`waiting_for_merge` in the API). The
+  run is suspended, and the runner resumes it when that merge ends. Answered merges go before new
+  ones, in queue order. Without a live runner it waits until one runs.
 - **Then it brings in the moved base** and merges:
   [When the base moved while the gate waited](workflow/verify-and-merge.md#when-the-base-moved-while-the-gate-waited).
 
-A merge keeps the lane at its gate, as before, when its `verify-and-merge` has no `sync-base` step
+A merge keeps its place at its gate when its `verify-and-merge` has no `sync-base` step
 (template older than 1.9.0, also a run that started before the upgrade): it would merge on a base it
 never saw. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
@@ -593,7 +615,7 @@ so a dependent that starts after a merge through `verify-and-merge` starts from 
 contains it, even when the local base branch is stale or checked out in another worktree
 (#3886). The local base branch is still fast-forwarded where git allows it. A fetch that fails,
 or a base that isn't on `origin`, is a transient start failure: the item stays `ready`, is
-retried, and fails after 5 attempts.
+retried, and fails after 3 attempts.
 
 **A failed item blocks its dependents** (it isn't `merged`), and they wait behind it: see
 [Failures and retry](#failures-and-retry).
@@ -653,8 +675,7 @@ both of these are true:
   with the scripts of that version
 - no queue item shows as `sign-off`
 
-Removing them breaks a command, an MCP tool and a workflow input, so it needs its own issue. The
-`queue_items.sign_off` column stays even then.
+Removing them breaks a command, an MCP tool and a workflow input, so it needs its own issue.
 
 ## Failures and retry
 
@@ -664,8 +685,8 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
-| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
+| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), couldn't start (`couldn't start: <error>`), or its engine died too often (`run <id> died after <n> resumes`) |
+| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; an error that may pass fails it after 3 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
 An item its check found not ready is parked from the `run` lane with `check.state` `held` and
@@ -702,9 +723,8 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   `ready` at its next poll) and a new run starts in the same worktree.
 - `--from-step <step>` resumes the failed run from that step instead (`conductor workflow
   resume --from-step`). The item goes to `ready` with `resume_from_step` set, and the runner
-  resumes it through the usage admission check and `max_concurrent`, like any start. A resume
-  that doesn't take effect within a minute, or can't launch, fails the item again with the
-  reason.
+  resumes it through the usage admission check and `max_concurrent`, like any start. One that
+  can't be started fails the item again with the reason, after the same 3 attempts.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
 - An already-fixed item is closed with `--close-as-fixed` (see [Already fixed](#already-fixed)).
@@ -759,7 +779,7 @@ runner, at each poll:
 | merged, or closed as already fixed | is retried as asked. A ticket run first gets the new base: the runner fetches `origin/<base>` and merges it into the item's worktree (and pushes it when the item has a PR). A merge that conflicts, or a worktree with uncommitted changes, fails the item with `couldn't merge <base> into its worktree after <other> merged: <error>` |
 | failed | is failed again: `<other>, which it waited on, failed: <its reason>` |
 | needs a sign-off, or was found already fixed | is failed again: `<other>, which it waited on, needs a sign-off` (or `was found already fixed`) |
-| removed from the queue, or cancelled | is failed again: `<other> left the queue before it merged; retry <ticket> again` |
+| removed from the queue | is failed again: `<other> left the queue before it merged; retry <ticket> again` |
 | anything else, being fixed included | keeps waiting |
 
 A failed-again item fires `queue.item_parked` and offers the retries it had before. A merge retry
@@ -767,7 +787,7 @@ gets no base merge from the runner: `verify-and-merge` fetches `origin/<base>`, 
 PR when the branch lacks it, pushes and has the new head reviewed (`check-pr-ready.sh`), and the
 runner starts it only once `<other>` merged, so the base has that change.
 
-`--after` is refused, changing nothing, for a ticket that isn't queued (or was cancelled), the
+`--after` is refused, changing nothing, for a ticket that isn't queued, the
 item itself, a ticket that can't merge before the item (a cycle: it waits on the item through
 other `--after` waits or `blocks` edges, which the message lists), a ticket that needs a person
 now (retry it, approve it or mark it as being fixed first) and together with `--close-as-fixed`.
@@ -868,18 +888,17 @@ any work on them (#3872). It runs `qualify-ticket-comment` on the ticket: the sa
 `ticket-to-pr`'s `qualify=true`, which posts (or updates) one marked comment on the issue with the
 verdict.
 
-- **When.** Every item a `queue add` creates gets a check that is *due*. The runner starts no
-  `ready` item while any check is due or in flight, so a milestone's checks all come first and
-  its questions come together, before any work starts and not one by one in the middle of the
-  night. Items added before this existed aren't checked.
-- **One at a time,** and never next to another agent workflow of the queue: a check starts only
-  when no item is `running` or `merging`, and no merge launches and no answered run gets a slot
-  while one is in flight. A run started by hand outside the queue is seen only by the usage
-  check.
+- **When.** Every item a `queue add` creates gets a check that is *due*, and its own work starts only
+  after it. Checks run beside ticket runs and merges, so the queue goes on with the tickets that are
+  ready while later ones are checked. A ticket is checked before its blockers are done, so its
+  questions come early. Items added before this existed aren't checked.
+- **One at a time,** in queue order. A check has a pool of its own and takes none of the
+  `max_concurrent` slots, so one check's agent can work beside them.
 - **Usage.** A check goes through the usage admission check like any ticket run, and a refusal
   holds it, and ticket runs, until the window resets (see [Admission holds](#admission-holds)). A
   check run that hits the usage limit isn't a failure: its waiter resumes it, or, when no resume
-  is coming, the check is due again after the reset.
+  is coming, the check runs again after the reset. After the third such end the ticket starts
+  unchecked.
 - **A current base.** The check runs from the repo's registered checkout, so it loads the
   pipeline base that checkout pins. Before a check, the runner fetches `origin` and fast-forwards
   the checkout's default branch to `origin/<default>`, as `worktree create` does, at most once a
@@ -933,7 +952,8 @@ verdict.
   refused for a held ticket.
 - **A check that fails** (an error, not a verdict: the run failed, was cancelled, couldn't start
   or gave no verdict; the ticket couldn't be read; a ticket outside GitHub) doesn't hold the
-  ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. A repo
+  ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. That isn't a
+  verdict, so a ticket that is queued again later is checked again. A repo
   on a pipeline base without `qualify-ticket-comment` gets that note on every ticket.
 - **Skipped.** A ticket that already has an active worktree or a PR isn't checked: its check
   shows as `skipped`.
@@ -943,7 +963,7 @@ verdict.
 - **What it costs.** Measured on 545 agent steps of past `qualify-ticket-comment` runs: about
   $0.18 and 66 seconds a step, and a check has two (fetching the ticket's context and assessing
   it). So a check costs about **$0.36 and 2 minutes**, roughly 1 point of the 5-hour window, and
-  a ten-ticket milestone about 10 points before its first ticket starts.
+  a ten-ticket milestone about 10 points.
 
 `queue status --json`, `conductor_queue_status` and `GET /api/queue` show each item's `check`
 (`null` when it isn't checked): `state` (`due`, `checking`, `passed`, `held`, `failed`,
@@ -986,12 +1006,53 @@ For example, a repo whose screens need a design sign-off before work starts:
 ## Usage limits
 
 A run that failed on a Claude usage limit isn't a failure: the #3492 waiter resumes it after the
-reset, and the item stays `running` (or `merging`) and keeps its slot. Two short windows used to
+reset, and the item stays `running` (or `merging`). A merge keeps its place meanwhile, so no other
+merge into its base starts. Two short windows used to
 look like failures and are closed in `classify_run`: the seconds between the engine marking the
 run failed and recording the reset time (a failure with a usage-limit message and a known reset
 that ended less than 30 seconds ago still counts as pending), and the moment the waiter hands
 the run to the resume (the waiter's pid stays on the run until the resume marks it `running`
 again).
+
+## Upgrading from 0.34
+
+0.35.0 moves the queue to new tables (#4021). The first 0.35.0 binary that opens `conductor.db`
+migrates it and copies the queue once. Before that:
+
+1. **Let the queue drain.** `conductor queue pause --let-merges-finish`, and wait until `in_flight` in
+   `conductor queue status --json` is false. Then see that no workflow run is live at all
+   (`conductor workflow active`): a `gated` item doesn't count as in flight, but its run has an engine
+   too. A 0.34 engine that is still alive at the switch keeps asking the old tables for a slot, and may
+   wait forever after its gate is answered. Answer the gate first, or stop the run's process: the new
+   runner then resumes the run at its gate.
+2. **Stop the runner** with the old `conductor queue stop`.
+3. **Back up the database,** with nothing running:
+   `sqlite3 ~/.conductor/conductor.db ".backup '$HOME/.conductor/conductor-0.34.db'"`. A plain copy of
+   the file misses what is still in `conductor.db-wal`.
+4. **Upgrade all binaries together,** as for any migration
+   ([schema compatibility](architecture.md#schema-compatibility)), restart `conductor-web` and the TUI,
+   and reconnect the MCP server.
+5. **Start the runner:** `conductor queue run`, then `conductor queue resume`.
+
+**The refusal.** While a 0.34 runner is alive, every 0.35.0 command that opens the database says
+`the queue runner of an earlier conductor still runs (PID …)` and changes nothing. Stop that runner
+with the conductor it was started with (`conductor queue stop`) or, when that binary is already
+replaced, with `kill <pid>`. Runs that were started go on.
+
+**What is copied.** Every item with its order, state, runs, PR, holds, marks and retries, the stored
+verdicts of the ticket checks, and a pause in force. `cancelled` items are not: the queue has no such
+state any more. An item that said a run was going but had none recorded starts that phase again. A
+usage hold isn't copied; the next start asks again.
+
+**The old tables stay.** `queue_items`, `queue_runner` and `ticket_checks` are only read for the copy.
+They are kept, unused, through 0.35.x and dropped in 0.36.0. They don't follow what the queue does
+after the copy.
+
+**Going back to 0.34** needs the backup: a 0.34 binary refuses the migrated database. Stop the runner
+(`conductor queue stop`) and everything else that uses the database, move `conductor.db`,
+`conductor.db-wal` and `conductor.db-shm` away, put the backup in place as `conductor.db`, and install
+the old binaries. What happened since the backup isn't in it, so check by hand: PRs that merged or
+were opened, worktrees that were made, and tickets that were queued.
 
 ## Running a build from a branch with a new migration
 

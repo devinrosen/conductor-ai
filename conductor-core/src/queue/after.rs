@@ -4,7 +4,7 @@
 //! - **Retry after another item** (`queue retry <ticket> --after <other>`, [`retry_after`]). The
 //!   item becomes `pending` and waits for the other one. Once that one is done (`merged`, or
 //!   `closed` as already fixed) the runner applies the retry that was asked for: start over,
-//!   resume from a step, or run the merge again ([`release_waits`]). A run retry first merges the
+//!   resume from a step, or run the merge again. A run retry first merges the
 //!   new `origin/<base>` into the item's worktree ([`merge_remote_base`]). A merge retry needs no
 //!   such step: `verify-and-merge` brings the base in itself and has the new head reviewed. If
 //!   the other item fails, needs a sign-off, is found already fixed or leaves the queue, the
@@ -12,8 +12,7 @@
 //! - **Being fixed** (`queue fixing <ticket> --note <text>`, [`mark_fixing`]). A failed item is
 //!   marked for a few hours. It shows as `waiting` with the note, the runner doesn't start it (it
 //!   never starts a parked item) and its dependents stay held. A retry, `--clear` or the time
-//!   limit ends the mark; when the time runs out the runner announces the item again
-//!   ([`expire_fixing_marks`]).
+//!   limit ends the mark; when the time runs out the runner announces the item again.
 //!
 //! Neither needs a person while it waits, and neither adds a state: the items are `pending` and
 //! `parked`.
@@ -29,14 +28,12 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::parking::{self, park_kind, park_kind_at, ParkKind};
-use super::person::park_notice_kind;
-use super::retry::{action_assignments, unavailable, unparked_labels, RetryAction, RetryOutcome};
-use super::runner::{beat, note_error, park, ParkNotice, ParkSpec, QueueHost, TickReport};
+use super::retry::{still_parked, unavailable, unparked_labels, RetryAction, RetryOutcome};
+use super::store::Stores;
 use super::{
-    find_item, get_item, list_items, resolve_item, ParkedFrom, QueueItem, QueueState,
-    QueueStatusAfter, CLEAR_FIXING_SQL, CLEAR_PARK_SQL,
+    clear_park, find_item, get_item, list_items, resolve_item, QueueItem, QueueState,
+    QueueStatusAfter,
 };
-use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
 use crate::worktree::Worktree;
@@ -105,38 +102,6 @@ impl QueueStatusAfter {
             (RetryAction::CheckAgain, _) => "check again".to_string(),
         }
     }
-}
-
-/// The `after_*` columns; an action that doesn't parse is logged and read as no wait.
-pub(super) fn parse_after(
-    id: String,
-    item_id: Option<String>,
-    ticket_id: Option<String>,
-    action: Option<String>,
-) -> Option<RetryAfter> {
-    let (item_id, ticket_id, action) = (item_id?, ticket_id?, action?);
-    let action = action
-        .parse()
-        .map_err(|e| tracing::warn!("queue item {id}: unreadable after_action: {e}"))
-        .ok()?;
-    Some(RetryAfter {
-        item_id,
-        ticket_id,
-        action,
-    })
-}
-
-/// The `fixing_*` columns.
-pub(super) fn parse_being_fixed(
-    note: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-) -> Option<BeingFixed> {
-    Some(BeingFixed {
-        note: note?,
-        since: since?,
-        until: until?,
-    })
 }
 
 /// `(repo slug, source id)` of a ticket, `None` when its row is gone.
@@ -281,25 +246,25 @@ pub(super) fn retry_after(
 
     let unparked = unparked_labels(conn, item)?;
     // Guarded like a retry: of two retries, or a retry and the runner, only the first counts.
-    let n = conn.execute(
-        &format!(
-            "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, after_item_id = :t, \
-             after_ticket_id = :tt, after_action = :a, \
-             resume_from_step = CASE WHEN :a = 'resume' THEN :step ELSE resume_from_step END, \
-             updated_at = :now \
-             WHERE id = :id AND state IN ('parked', 'failed') AND updated_at = :seen"
-        ),
-        named_params! {
-            ":t": target.id, ":tt": target.ticket_id, ":a": action.as_str(), ":step": step,
-            ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": item.updated_at,
-        },
-    )?;
-    if n == 0 {
-        return Err(super::retry::refusal(
-            super::retry::RetryRefusalReason::Changed,
-            format!("{label} changed while it was being retried; check the queue again."),
-        ));
-    }
+    Stores::on(conn)?.update_view(conn, &item.id, Utc::now(), |now| {
+        if !still_parked(now, item) {
+            return Err(super::retry::refusal(
+                super::retry::RetryRefusalReason::Changed,
+                format!("{label} changed while it was being retried; check the queue again."),
+            ));
+        }
+        now.state = QueueState::Pending;
+        clear_park(now);
+        now.after = Some(RetryAfter {
+            item_id: target.id.clone(),
+            ticket_id: target.ticket_id.clone(),
+            action,
+        });
+        if action == RetryAction::Resume {
+            now.resume_from_step = step.clone();
+        }
+        Ok(())
+    })?;
     // It waits now instead of failing, so its dependents wait on its merge. The runner
     // reconciles on every poll too.
     if let Err(e) = parking::reconcile_parked(conn) {
@@ -348,167 +313,12 @@ pub(super) fn cycle(
         .transpose()
 }
 
-// ---------------------------------------------------------------------------------------
-// The runner's passes
-// ---------------------------------------------------------------------------------------
-
-/// Release or fail every item that waits after `queue retry --after`, once per tick: when the
-/// item waited for is done, apply the retry (a run retry merges the new base into the worktree
-/// first); when it failed, needs a sign-off, was found already fixed or left the queue, park the
-/// waiting item again with a reason that names it. Anything else keeps it waiting.
-pub(super) fn release_waits(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    pid: u32,
-    report: &mut TickReport,
-) -> Result<()> {
-    for item in list_items(conn)? {
-        let Some(after) = item.after.clone() else {
-            continue;
-        };
-        if item.state != QueueState::Pending {
-            continue;
-        }
-        match release_one(conn, config, host, pid, report, &item, &after) {
-            Ok(true) => report.moved.push(item.id.clone()),
-            Ok(false) => {}
-            Err(e) => note_error(
-                report,
-                format!("retrying {} after the item it waits for: {e}", item.label()),
-            ),
-        }
-        if report.lost {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// [`release_waits`] for one item. True when it was released or parked.
-fn release_one(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    pid: u32,
-    report: &mut TickReport,
-    item: &QueueItem,
-    after: &RetryAfter,
-) -> Result<bool> {
-    let label = item.label();
-    let target_label = ticket_label(conn, &after.ticket_id)?;
-    // A merge retry fails in the merge lane, the others in the run's, so a person is offered
-    // the same retries as before.
-    let lane = if after.action == RetryAction::MergeAgain {
-        ParkedFrom::Merge
-    } else {
-        ParkedFrom::Run
-    };
-    let repark = |reason: String| -> Result<bool> {
-        park_waiter(conn, config, host, item, lane, &reason)?;
-        Ok(true)
-    };
-    let target = match find_item(conn, &after.item_id)? {
-        Some(t) if t.state != QueueState::Cancelled => t,
-        _ => {
-            return repark(format!(
-                "{target_label} left the queue before it merged; retry {label} again"
-            ))
-        }
-    };
-    match park_kind(&target) {
-        Some(ParkKind::Failed) => {
-            return repark(format!(
-                "{target_label}, which it waited on, failed: {}",
-                target.parked_reason.as_deref().unwrap_or("no reason given")
-            ))
-        }
-        Some(ParkKind::SignOff) => {
-            return repark(format!(
-                "{target_label}, which it waited on, needs a sign-off"
-            ))
-        }
-        Some(ParkKind::AlreadyFixed) => {
-            return repark(format!(
-                "{target_label}, which it waited on, was found already fixed"
-            ))
-        }
-        Some(ParkKind::NotReady) => {
-            return repark(format!("{target_label}, which it waited on, isn't ready"))
-        }
-        _ => {}
-    }
-    if !target.state.is_done() {
-        return Ok(false);
-    }
-    // The base now has the other item's change. A merge retry gets it from verify-and-merge,
-    // which merges the base into the PR and has the new head reviewed.
-    if after.action != RetryAction::MergeAgain {
-        if let Some(worktree) = super::item_worktree(conn, config, item)? {
-            if !beat(conn, host, pid, report)? {
-                return Ok(false);
-            }
-            if let Err(e) = host.sync_worktree_base(conn, config, item, &worktree) {
-                return repark(base_not_merged(&item.base_branch, &target_label, &e));
-            }
-        }
-    }
-    let sql = format!(
-        "UPDATE queue_items SET {}, after_item_id = NULL, after_ticket_id = NULL, \
-         after_action = NULL, updated_at = :now \
-         WHERE id = :id AND state = 'pending' AND after_item_id = :t",
-        action_assignments(after.action)
-    );
-    let now = Utc::now().to_rfc3339();
-    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> =
-        vec![(":now", &now), (":id", &item.id), (":t", &after.item_id)];
-    if after.action == RetryAction::Resume {
-        params.push((":step", &item.resume_from_step));
-    }
-    Ok(conn.execute(&sql, params.as_slice())? > 0)
-}
-
 /// The reason an item parks with when the base can't be merged into its worktree, after the item
 /// it waited for merged.
 pub(super) fn base_not_merged(base: &str, target_label: &str, e: &ConductorError) -> String {
     format!(
         "couldn't merge {base} into its worktree after {target_label} merged: {e}; resolve it in \
          the worktree and retry"
-    )
-}
-
-/// The run a park in `lane` belongs to: the merge run for the merge lane, else the workflow run.
-fn run_id_in_lane(item: &QueueItem, lane: ParkedFrom) -> Option<&str> {
-    match lane {
-        ParkedFrom::Merge => item.merge_run_id.as_deref(),
-        _ => item.workflow_run_id.as_deref(),
-    }
-}
-
-/// Park a waiting item again (failed, in `lane`), with a notification.
-fn park_waiter(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    item: &QueueItem,
-    lane: ParkedFrom,
-    reason: &str,
-) -> Result<()> {
-    let item = get_item(conn, &item.id)?;
-    let run_id = run_id_in_lane(&item, lane);
-    park(
-        conn,
-        config,
-        host,
-        &item,
-        &ParkSpec {
-            reason,
-            from: lane,
-            sign_off_needed: false,
-            run_id,
-            failed_step: None,
-            already_fixed: None,
-        },
     )
 }
 
@@ -522,60 +332,6 @@ pub(super) fn mark_ran_out(mark: &BeingFixed, reason: Option<&str>, now: DateTim
         mark.note,
         reason.unwrap_or("no reason given")
     )
-}
-
-/// End every being-fixed mark whose time ran out at the host's `now`, and announce each of
-/// those items again (`queue.item_parked`): it is failed and needs a person. The clear is
-/// guarded on the mark's time, so of two runners one announces it.
-pub(super) fn expire_fixing_marks(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    report: &mut TickReport,
-) -> Result<()> {
-    let now = host.now();
-    for item in list_items(conn)? {
-        let Some(mark) = item.being_fixed.clone() else {
-            continue;
-        };
-        if mark.counts_at(now) {
-            continue;
-        }
-        let n = conn.execute(
-            &format!(
-                "UPDATE queue_items SET {CLEAR_FIXING_SQL}, updated_at = :now \
-                 WHERE id = :id AND fixing_until = :seen"
-            ),
-            named_params! {
-                ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": mark.until,
-            },
-        )?;
-        if n == 0 {
-            continue;
-        }
-        report.moved.push(item.id.clone());
-        if !matches!(item.state, QueueState::Parked | QueueState::Failed) {
-            continue;
-        }
-        let reason = mark_ran_out(&mark, item.parked_reason.as_deref(), now);
-        let item = get_item(conn, &item.id)?;
-        let dependents = unparked_labels(conn, &item)?;
-        let run_id = run_id_in_lane(&item, item.parked_from.unwrap_or(ParkedFrom::Run));
-        host.notify_parked(
-            conn,
-            config,
-            &item,
-            &ParkNotice {
-                reason: &reason,
-                // The mark has run out, so the item is failed again with no claim.
-                kind: park_notice_kind(&item, now),
-                run_id,
-                failed_step: None,
-                dependents: &dependents,
-            },
-        );
-    }
-    Ok(())
 }
 
 /// Merge the freshly fetched `origin/<base>` into the item's worktree, before a run retry that
@@ -722,20 +478,14 @@ pub fn mark_fixing(
         return Err(ConductorError::InvalidInput(message));
     }
     let until = now + chrono::Duration::hours(i64::from(hours));
-    let n = conn.execute(
-        "UPDATE queue_items SET fixing_note = :note, fixing_since = :since, \
-         fixing_until = :until, updated_at = :now \
-         WHERE id = :id AND state IN ('parked', 'failed') AND updated_at = :seen",
-        named_params! {
-            ":note": note, ":since": now.to_rfc3339(), ":until": until.to_rfc3339(),
-            ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": item.updated_at,
-        },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} changed while it was being marked; check the queue again"
-        )));
-    }
+    Stores::on(conn)?.update_row(conn, &item.id, now, |stored, view| {
+        if !still_parked(view, &item) {
+            return Err(ConductorError::InvalidInput(format!(
+                "{label} changed while it was being marked; check the queue again"
+            )));
+        }
+        Ok(stored.mark_being_fixed(note, None, until, now)?)
+    })?;
     get_item(conn, &item.id)
 }
 
@@ -743,18 +493,15 @@ pub fn mark_fixing(
 /// failed again and needs a person; no notification is sent, since a person did it.
 pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
-    let Some(mark) = &item.being_fixed else {
+    if item.being_fixed.is_none() {
         return Err(ConductorError::InvalidInput(format!(
             "{} isn't marked as being fixed",
             item.label()
         )));
-    };
-    conn.execute(
-        &format!(
-            "UPDATE queue_items SET {CLEAR_FIXING_SQL}, updated_at = :now \
-             WHERE id = :id AND fixing_until = :seen"
-        ),
-        named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": mark.until },
-    )?;
+    }
+    Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
+        stored.clear_being_fixed();
+        Ok(())
+    })?;
     get_item(conn, &item.id)
 }

@@ -1416,7 +1416,6 @@ impl App {
             // The thread opens its own connection on the caller's database, never the real home's.
             let db_path = conductor_core::db::connection_db_path(&self.conn)
                 .unwrap_or_else(conductor_core::config::db_path);
-            let config = self.config.clone();
 
             std::thread::spawn(move || {
                 let result = (|| {
@@ -1425,7 +1424,7 @@ impl App {
                         feedback: fb.as_deref(),
                         selections: selections.as_deref(),
                     };
-                    answer_gate(&conn, &config, &run_id, Some(&step_id), "tui-user", answer)
+                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer)
                         .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();
@@ -1501,7 +1500,6 @@ impl App {
             // The thread opens its own connection on the caller's database, never the real home's.
             let db_path = conductor_core::db::connection_db_path(&self.conn)
                 .unwrap_or_else(conductor_core::config::db_path);
-            let config = self.config.clone();
 
             std::thread::spawn(move || {
                 let result = (|| {
@@ -1509,7 +1507,7 @@ impl App {
                     let answer = GateAnswer::Reject {
                         feedback: fb.as_deref(),
                     };
-                    answer_gate(&conn, &config, &run_id, Some(&step_id), "tui-user", answer)
+                    answer_gate(&conn, &run_id, Some(&step_id), "tui-user", answer)
                         .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();

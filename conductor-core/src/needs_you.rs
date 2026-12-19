@@ -462,11 +462,11 @@ mod tests {
         let failed = queue(&conn, &config, "8");
         run(&conn, "qrun", "ticket-to-pr", "failed", None);
         queue::park_item(&conn, &failed, "boom", ParkedFrom::Run, None, None, None).unwrap();
-        conn.execute(
-            "UPDATE queue_items SET workflow_run_id = 'qrun', pr_number = 12, \
-             updated_at = '2026-12-16T11:00:00Z' WHERE id = ?1",
-            [&failed],
-        )
+        let at = "2026-12-16T11:00:00Z".parse().unwrap();
+        queue::edit_item_at(&conn, &failed, at, |item| {
+            item.workflow_run_id = Some("qrun".into());
+            item.pr_number = Some(12);
+        })
         .unwrap();
         queue(&conn, &config, "9");
 
@@ -611,11 +611,7 @@ mod tests {
         let (conn, config) = seeded();
         let item = queue::resolve_item(&conn, "test-repo#8").unwrap().id;
         run(&conn, "m1", "verify-and-merge", "waiting", None);
-        conn.execute(
-            "UPDATE queue_items SET merge_run_id = 'm1' WHERE id = ?1",
-            [&item],
-        )
-        .unwrap();
+        queue::set_merge_run(&conn, &item, Some("m1")).unwrap();
         let subject = || Subject::QueueItem { id: item.clone() };
 
         // The gate's run asks.
@@ -634,11 +630,7 @@ mod tests {
         assert_eq!(got.ticket.as_deref(), Some("8"));
 
         // A run that isn't there falls back to the item's workflow.
-        conn.execute(
-            "UPDATE queue_items SET merge_run_id = 'gone' WHERE id = ?1",
-            [&item],
-        )
-        .unwrap();
+        queue::set_merge_run(&conn, &item, Some("gone")).unwrap();
         let got = about(&conn, &config, &request(subject(), None));
         assert_eq!(got.run_id.as_deref(), Some("gone"));
         assert_eq!(got.workflow.as_deref(), Some("ticket-to-pr"));

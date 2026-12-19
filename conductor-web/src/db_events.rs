@@ -205,15 +205,16 @@ pub struct QueueWatcher {
 
 impl QueueWatcher {
     /// The event to emit when the queue changed, whatever changed and however often. The first
-    /// poll only records the queue, and a failed one keeps the last record. Reads the database
-    /// only.
+    /// poll only records the queue, and a failed one keeps the last record. Nothing is stored.
     pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
         let mut status = QueueStatus::new(
             &queue::snapshot(conn, config)?,
-            &runner::runner_status(conn, config)?,
+            &runner::runner_status(conn)?,
         );
         // It moves on every poll of a live runner; `running` says when it gets too old.
         status.runner.heartbeat_at = None;
+        // So does the time of a pending stop, which is the runner's last heartbeat.
+        status.runner.stop_requested_at = status.runner.stop_requested_at.map(|_| String::new());
         let changed = self.last.as_ref().is_some_and(|last| *last != status);
         self.last = Some(status);
         Ok(changed.then_some(ConductorEvent::QueueChanged {}))
@@ -580,16 +581,19 @@ mod tests {
         assert!(changed(), "an item's state");
         assert!(!changed());
 
-        run(
-            "INSERT OR REPLACE INTO queue_runner (id, admission_hold_until, admission_message) \
-             VALUES (1, '2026-12-13T12:00:00Z', 'the window is full')",
-        );
+        queue::seed_usage_hold(&conn, Utc::now(), "the window is full");
         assert!(changed(), "a hold set");
-        run("UPDATE queue_runner SET admission_hold_until = NULL, admission_message = NULL");
+        assert!(runner::clear_holds(&conn).unwrap());
         assert!(changed(), "a hold cleared");
 
-        run("UPDATE queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
+        queue::seed_runner(&conn, std::process::id(), "test", chrono::Duration::hours(1));
+        assert!(changed(), "a runner started");
+        run("UPDATE runkon_queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
         assert!(!changed(), "a heartbeat alone");
+        assert!(runner::request_stop(&conn).unwrap().is_some());
+        assert!(changed(), "a stop asked for");
+        run("UPDATE runkon_queue_runner SET heartbeat_at = '2026-01-01T00:00:10Z'");
+        assert!(!changed(), "a heartbeat while the stop is pending");
 
         queue::remove_item(&conn, &item).unwrap();
         assert!(changed(), "an item removed");
@@ -604,11 +608,11 @@ mod tests {
         let mut watcher = QueueWatcher::default();
         assert!(watcher.poll(&conn, &cfg).unwrap().is_none());
 
-        conn.execute_batch("ALTER TABLE queue_runner RENAME TO hidden")
+        conn.execute_batch("ALTER TABLE runkon_queue_runner RENAME TO hidden")
             .unwrap();
         queue::set_state(&conn, &item, queue::QueueState::Parked, None).unwrap();
         assert!(watcher.poll(&conn, &cfg).is_err());
-        conn.execute_batch("ALTER TABLE hidden RENAME TO queue_runner")
+        conn.execute_batch("ALTER TABLE hidden RENAME TO runkon_queue_runner")
             .unwrap();
         assert!(watcher.poll(&conn, &cfg).unwrap().is_some());
     }

@@ -1,14 +1,13 @@
-//! The payload of each `queue.*` notification, compared with part 1's golden files (#4017),
-//! which the live queue's are compared with too.
+//! The payload of each `queue.*` notification, compared with the golden files (#4017).
 #![cfg(unix)]
 
-use runkon_queue::{PoolKey, QueueHost, SqliteQueueStore};
+use runkon_queue::{PoolKey, QueueHost};
 
 use super::*;
 use crate::test_helpers::golden::Goldens;
 use crate::test_helpers::queue_fixture as fx;
 
-/// Part 1's fixture, copied into runkon's tables and announced by the host.
+/// The fixture's parked items, announced by the host.
 #[test]
 fn the_notices_match_the_golden_payloads() {
     let dir = tempfile::tempdir().unwrap();
@@ -17,10 +16,9 @@ fn the_notices_match_the_golden_payloads() {
     // The rows name runs and worktrees that don't exist.
     conn.pragma_update(None, "foreign_keys", "off").unwrap();
     let fixture = fx::seed(&conn);
-    migrate_queue_to_runkon(&conn).unwrap();
 
     let hook = fx::HookCapture::new();
-    let pools = InMemoryPoolStore::new(pool_specs(&hook.config.queue)).unwrap();
+    let pools = SqlitePoolStore::open(&path, pool_specs(&hook.config.queue)).unwrap();
     let host = ConductorQueueHost::new(
         path.clone(),
         hook.config.clone(),

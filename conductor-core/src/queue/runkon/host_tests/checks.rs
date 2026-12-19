@@ -32,7 +32,7 @@ impl Fixture {
         self.settle();
     }
 
-    fn passes_check(&self) {
+    pub(super) fn passes_check(&self) {
         self.finish_check(&["ticket_ready"], "Ready.");
     }
 
@@ -189,6 +189,37 @@ fn the_check_is_told_about_the_tickets_blockers() {
             && blockers.contains("the queue can't resolve it"),
         "{blockers}"
     );
+}
+
+#[test]
+fn a_check_without_the_blockers_input_is_noted_once_per_repo() {
+    let f = Fixture::checked(&["1"]);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    let (lookup, item) = (FakeLookup(f.github.clone()), f.item(1));
+    let mut noted = HashSet::new();
+    let mut inputs = |declared: &[&str]| {
+        f.write_check_def(declared);
+        check::check_inputs(
+            &f.conn,
+            &f.config,
+            &lookup,
+            &|_| Ok(None),
+            &mut noted,
+            &item,
+            &repo,
+        );
+        noted.len()
+    };
+    assert_eq!(inputs(&[check::BLOCKERS_INPUT]), 0);
+    assert_eq!(inputs(&[]), 1);
+
+    assert!(!check::note_blockers_input_missing(&mut noted, &repo));
+    let other = Repo {
+        id: "other".into(),
+        ..repo
+    };
+    assert!(check::note_blockers_input_missing(&mut noted, &other));
+    assert!(!check::note_blockers_input_missing(&mut noted, &other));
 }
 
 #[test]
@@ -515,13 +546,9 @@ fn a_verdict_of_an_older_text_is_not_reused() {
     assert_eq!(f.check_launches().len(), 2);
 }
 
-/// The live queue stores only a verdict, so it checks such a ticket again when it is re-added.
-///
-/// runkon stores every completed run of a remembered phase that advances, with or without a
-/// note, and reuses it. To leave a run without a verdict out, runkon needs an advance that the
-/// host says not to remember.
+/// Such a check lets the ticket go on, but its end isn't kept as an answer.
 #[test]
-fn gap_a_check_that_ended_without_a_verdict_is_reused_as_passed() {
+fn a_check_that_ended_without_a_verdict_is_made_again_when_readded() {
     let mut f = Fixture::checked(&["1"]);
     f.hold_runs();
     f.settle();
@@ -529,6 +556,6 @@ fn gap_a_check_that_ended_without_a_verdict_is_reused_as_passed() {
     assert_eq!(f.check_state(1), Some(CheckState::Failed));
     f.queue_again(1);
     f.settle();
-    assert_eq!(f.check_launches().len(), 1, "the live queue makes it 2");
-    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.check_state(1), Some(CheckState::Checking));
 }

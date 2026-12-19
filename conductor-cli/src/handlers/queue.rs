@@ -1,10 +1,13 @@
+use std::sync::Arc;
+
 use anstyle::Style;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
-use conductor_core::queue::runner::{self, LoopEnd};
+use conductor_core::queue::runkon::{run_loop, LoopEnd};
+use conductor_core::queue::runner;
 use conductor_core::queue::{
     self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
     RunnerStatus, StatusEntry,
@@ -14,7 +17,8 @@ use conductor_core::waits::{ResourceWait, Wait};
 use crate::color::{self, Painter};
 use crate::commands::QueueCommands;
 use crate::helpers::truncate_str;
-use crate::queue_host::{start_runner, stop_message, CliQueueHost};
+use crate::queue_host::{start_runner, stop_message};
+use crate::queue_launcher::CliQueueLauncher;
 
 pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) -> Result<()> {
     match command {
@@ -54,7 +58,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         }
         QueueCommands::Status { json, all, color } => {
             let entries = queue::refresh(conn, config, &GhMergeLookup::new())?;
-            let runner = runner::runner_status(conn, config)?;
+            let runner = runner::runner_status(conn)?;
             if json {
                 println!(
                     "{}",
@@ -145,7 +149,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
-                crate::queue_host::retry(conn, config, &ticket, &request, after.as_deref())?
+                crate::queue_host::retry(conn, &ticket, &request, after.as_deref())?
             )
         }
         QueueCommands::Fixing {
@@ -176,7 +180,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 println!("{note}");
             }
         }
-        QueueCommands::Stop => println!("{}", stop_message(runner::request_stop(conn, config)?)),
+        QueueCommands::Stop => println!("{}", stop_message(runner::request_stop(conn)?)),
         QueueCommands::Pause {
             reason,
             for_,
@@ -185,7 +189,6 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             "{}",
             crate::queue_host::pause(
                 conn,
-                config,
                 &queue::PauseRequest {
                     reason,
                     for_,
@@ -231,6 +234,9 @@ fn render_clear_report(report: &queue::ClearReport, repo: Option<&str>) -> Strin
     lines.join("\n")
 }
 
+/// How often a new runner tries again while a dead one's lease lasts.
+const DEAD_RUNNER_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `queue run --foreground`: the runner loop, in this process.
 fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
     let _guard = conductor_core::process_registry::register_or_warn(
@@ -245,14 +251,33 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
         conductor_core::build_info::get().git_sha
     );
     println!("Queue runner starting (pid {pid}, conductor {build})");
-    match runner::run_loop(conn, config, &CliQueueHost::default(), pid, &build)? {
-        LoopEnd::Stopped => println!("Queue runner stopped."),
-        LoopEnd::LostClaim => println!("Another queue runner took over; exiting."),
-        LoopEnd::AlreadyRunning { pid } => {
-            println!("Queue runner already running (pid {pid}); exiting.")
+    let mut said = false;
+    loop {
+        match run_loop(conn, config, Arc::new(CliQueueLauncher), pid, &build)? {
+            LoopEnd::Stopped => println!("Queue runner stopped."),
+            LoopEnd::LostClaim => println!("Another queue runner took over; exiting."),
+            // A runner that died (a crash, a reboot) keeps the claim until its lease ends.
+            LoopEnd::AlreadyRunning { pid: Some(dead) }
+                if !conductor_core::process_utils::pid_is_alive(dead) =>
+            {
+                if !said {
+                    println!(
+                        "The queue runner with pid {dead} died; waiting for its lease to end."
+                    );
+                    said = true;
+                }
+                std::thread::sleep(DEAD_RUNNER_POLL);
+                continue;
+            }
+            LoopEnd::AlreadyRunning { pid: Some(live) } => {
+                println!("Queue runner already running (pid {live}); exiting.")
+            }
+            LoopEnd::AlreadyRunning { pid: None } => {
+                println!("Queue runner already running; exiting.")
+            }
         }
+        return Ok(());
     }
-    Ok(())
 }
 
 /// The runner's lines above the status table.
@@ -342,8 +367,8 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
                 .to_string(),
         ),
         n => lines.push(format!(
-            "The queue runner checks that the {n} tickets are ready, one at a time, before it \
-             starts any of them (see `conductor queue status`)."
+            "The queue runner checks that each of the {n} tickets is ready before it starts it, \
+             one check at a time (see `conductor queue status`)."
         )),
     }
     if lines.is_empty() {
@@ -595,8 +620,7 @@ mod tests {
         BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
         SignOff, WaitingForMerge, WaitingForSlot,
     };
-    use conductor_core::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
-    use conductor_core::tickets::TicketSyncer;
+    use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
 
     #[test]
@@ -604,16 +628,7 @@ mod tests {
         let conn = create_test_conn();
         let config = Config::default();
         insert_test_repo(&conn, "r1", "alpha", "/tmp/cli-queue-alpha");
-        TicketSyncer::new(&conn)
-            .upsert_tickets("r1", &[make_ticket("1", "one")])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, workflow, position, \
-             state, created_at, updated_at) \
-             SELECT 'q1', repo_id, id, 'main', 'ticket-to-pr', 0, 'pending', '', '' FROM tickets",
-            [],
-        )
-        .unwrap();
+        queue::insert_item(&conn, "r1", "1");
         let clear = |yes, json| {
             let command = QueueCommands::Clear {
                 repo: Some("alpha".into()),
@@ -764,10 +779,8 @@ mod tests {
     #[test]
     fn pause_and_resume_store_and_clear_the_pause() {
         let conn = create_test_conn();
-        let config = Config::default();
         let message = crate::queue_host::pause(
             &conn,
-            &config,
             &queue::PauseRequest {
                 reason: Some("release".into()),
                 for_: None,
@@ -792,7 +805,6 @@ mod tests {
 
         let refused = crate::queue_host::pause(
             &conn,
-            &config,
             &queue::PauseRequest {
                 for_: Some("soon".into()),
                 ..Default::default()

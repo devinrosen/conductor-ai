@@ -6,15 +6,11 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::agent::status::AgentRunStatus;
-use crate::config::Config;
 use crate::db::{open_database, query_collect, sql_placeholders};
 use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
 use super::lease::ExpiredLeases;
-use super::takeover::{
-    DEAD_PARENT_MSG, ORPHAN_BETWEEN_STEPS_MSG, ORPHAN_NEEDS_RESUME_MSG, TAKEOVER_GRACE_SECS,
-};
 
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, FAILED_OR_STOPPED_SQL, FAILING_STEP_STATUSES_SQL, RUN_COLUMNS,
@@ -25,7 +21,7 @@ use crate::workflow::WorkflowRun;
 use crate::workflow::{WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
 
 /// `result_summary` of a run cancelled because its engine died at a gate.
-pub(super) const ORPHANED_AT_GATE_MSG: &str =
+const ORPHANED_AT_GATE_MSG: &str =
     "Orphaned: executor died while waiting for gate \u{2014} run was automatically cancelled";
 
 /// A workflow run whose active step has been running longer than the
@@ -262,7 +258,7 @@ pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Re
 ///
 /// A `NULL` `gate_timeout` is a gate with no time limit (`timeout = none` on a human gate,
 /// runkon 0.17): it is never up, and nothing is logged for it.
-pub(super) fn gate_time_is_up(
+fn gate_time_is_up(
     run_id: &str,
     step: &crate::workflow::WorkflowRunStep,
     now: DateTime<Utc>,
@@ -300,13 +296,11 @@ pub(super) fn gate_time_is_up(
 
 /// Cancel root runs left `waiting` at a gate by an executor that died.
 ///
-/// Since runkon 0.11 the engine sets a run `waiting` while it polls a gate. A
-/// live engine refreshes `lease_until` every ~10s, so the lease is the liveness
-/// signal (same reasoning as #3435 in [`detect_stuck_workflow_run_ids`]): only a
-/// waiting run whose lease is expired or unset is considered. A live engine owns
-/// its gate timeout, including `on_timeout = continue`, so the reaper must never
-/// cancel it. For a run with a dead engine, a dead parent agent run or an elapsed
-/// gate timeout marks it orphaned.
+/// Since runkon 0.11 the engine sets a run `waiting` while it polls a gate. A run an
+/// engine owns is never cancelled here: a live engine owns its gate timeout, including
+/// `on_timeout = continue`, and the queue runner resumes the run of a dead one. Nor is a
+/// run that waits for a pool place ([`ExpiredLeases::reapable_sql`]). For any other
+/// waiting run, a dead parent agent run or an elapsed gate timeout marks it orphaned.
 ///
 /// Right after the machine wakes from sleep every lease looks expired until the
 /// engine's refresh thread runs, so an expired lease counts only once the machine
@@ -320,14 +314,14 @@ pub(crate) fn reap_orphaned_workflow_runs_gated(
     conn: &Connection,
     leases: ExpiredLeases,
 ) -> Result<usize> {
-    // Query root runs in 'waiting' status whose engine no longer holds a lease.
+    // Query root runs in 'waiting' status that no engine owns.
     let waiting_runs: Vec<(String, String)> = query_collect(
         conn,
         &format!(
             "SELECT id, parent_run_id FROM workflow_runs \
              WHERE status = 'waiting' AND parent_workflow_run_id IS NULL \
                AND {}",
-            leases.sql()
+            leases.reapable_sql("workflow_runs")
         ),
         [],
         |row| Ok((row.get("id")?, row.get("parent_run_id")?)),
@@ -374,7 +368,7 @@ pub(crate) fn reap_orphaned_workflow_runs_gated(
 
 /// End a run orphaned at a gate: its waiting `gate` step, if it has one, timed out, and the run
 /// is cancelled.
-pub(super) fn time_out_and_cancel(
+fn time_out_and_cancel(
     conn: &Connection,
     run_id: &str,
     gate: Option<&WorkflowRunStep>,
@@ -400,59 +394,6 @@ pub(super) fn time_out_and_cancel(
     )
 }
 
-/// SQL condition: the run is a root `running` run with no active step (it
-/// includes zero-step runs). Shared by the stuck-run and expired-lease claims so
-/// the definition of "idle" can't drift between them. Unqualified columns refer
-/// to `workflow_runs`.
-const ROOT_RUN_IDLE_SQL: &str = "status = 'running' \
-     AND parent_workflow_run_id IS NULL \
-     AND NOT EXISTS ( \
-       SELECT 1 FROM workflow_run_steps wrs \
-       WHERE wrs.workflow_run_id = workflow_runs.id \
-         AND wrs.status IN ('running', 'pending', 'waiting') \
-     )";
-
-/// Root `running` runs with no active step whose age exceeds `threshold_secs`
-/// and whose lease is expired or unset.
-///
-/// A live engine's `lease_until` (refreshed every 10s by runkon's refresh
-/// thread, through long steps and between steps) is the ownership signal.
-/// Conductor never writes `last_heartbeat`, so the age falls back to
-/// `started_at`. Without the lease check, any run older than the threshold was
-/// claimable in the gap between two steps, and a second process executed it
-/// alongside the live one (#3435). Right after a wake from sleep an expired
-/// lease counts only once the machine has been awake for the confirmation
-/// window ([`ExpiredLeases`], #3551).
-pub fn detect_stuck_workflow_run_ids(
-    conn: &Connection,
-    threshold_secs: i64,
-) -> Result<Vec<String>> {
-    detect_stuck_workflow_run_ids_gated(conn, threshold_secs, ExpiredLeases::from_system())
-}
-
-/// [`detect_stuck_workflow_run_ids`] with an explicit wake gate.
-pub(crate) fn detect_stuck_workflow_run_ids_gated(
-    conn: &Connection,
-    threshold_secs: i64,
-    leases: ExpiredLeases,
-) -> Result<Vec<String>> {
-    query_collect(
-        conn,
-        &format!(
-            "SELECT id FROM workflow_runs \
-             WHERE {ROOT_RUN_IDLE_SQL} \
-               AND {} \
-               AND ( \
-                 CAST(strftime('%s', 'now') AS INTEGER) - \
-                 CAST(strftime('%s', COALESCE(last_heartbeat, started_at)) AS INTEGER) \
-               ) > :threshold_secs",
-            leases.sql()
-        ),
-        named_params![":threshold_secs": threshold_secs],
-        |row| row.get("id"),
-    )
-}
-
 pub fn detect_stale_workflow_runs(
     conn: &Connection,
     threshold_minutes: i64,
@@ -460,8 +401,8 @@ pub fn detect_stale_workflow_runs(
     detect_stale_workflow_runs_impl(conn, threshold_minutes, None)
 }
 
-/// [`detect_stale_workflow_runs`] that also skips runs whose lease is still held,
-/// with expired leases counted per the wake gate (#3551).
+/// [`detect_stale_workflow_runs`] with only the runs a reaper may touch
+/// ([`ExpiredLeases::reapable_sql`]).
 pub(crate) fn detect_stale_workflow_runs_gated(
     conn: &Connection,
     threshold_minutes: i64,
@@ -479,7 +420,7 @@ fn detect_stale_workflow_runs_impl(
         return Ok(vec![]);
     }
     let lease_clause = leases
-        .map(|l| format!("AND {} ", l.sql_for("wr")))
+        .map(|l| format!("AND {} ", l.reapable_sql("wr")))
         .unwrap_or_default();
     query_collect(
         conn,
@@ -525,10 +466,10 @@ fn detect_stale_workflow_runs_impl(
 /// Fail root runs whose running step is older than `threshold_minutes` and whose
 /// agent process is dead or unknown.
 ///
-/// A run whose lease is still held belongs to a live engine (its step's child may
-/// have just exited, or recorded no pid), so it is skipped. Right after a wake from
-/// sleep an expired lease counts only once the machine has been awake for the
-/// confirmation window ([`ExpiredLeases`], #3551).
+/// A run an engine owns is skipped ([`ExpiredLeases::reapable_sql`]): the step's child may
+/// have just exited, or recorded no pid, and the queue runner resumes the run of a dead
+/// engine. Right after a wake from sleep an expired lease counts only once the machine has
+/// been awake for the confirmation window ([`ExpiredLeases`], #3551).
 pub fn reap_stale_workflow_runs(
     conn: &Connection,
     threshold_minutes: i64,
@@ -612,190 +553,13 @@ pub(crate) fn reap_stale_workflow_runs_gated(
     })
 }
 
-/// Claim `run_id` for a resume by marking it failed. The unowned grace lease tells watchers
-/// (`classify_run`) and other claimers that the resume is on its way (#3855).
-fn cas_flip_run_to_failed_from(
-    conn: &Connection,
-    run_id: &str,
-    from_status: &str,
-    error_msg: &str,
-    bump_iteration: bool,
-) -> Result<bool> {
-    let iter_clause = if bump_iteration {
-        ", iteration = iteration + 1"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "UPDATE workflow_runs \
-         SET status = 'failed', error = :error, owner_token = NULL, \
-             lease_until = datetime('now', '+{TAKEOVER_GRACE_SECS} seconds'){iter_clause} \
-         WHERE id = :id AND status = :from"
-    );
-    let changed = conn.execute(
-        &sql,
-        named_params![":id": run_id, ":from": from_status, ":error": error_msg],
-    )?;
-    Ok(changed == 1)
-}
-
-fn cas_claim_ids_and_notify(
-    conn: &Connection,
-    config: &Config,
-    candidates: &[String],
-    from_status: &str,
-    error_msg: &str,
-    caller_name: &str,
-    bump_iteration: bool,
-) -> Result<Vec<String>> {
-    let mut claimed: Vec<String> = Vec::new();
-    for run_id in candidates {
-        if !cas_flip_run_to_failed_from(conn, run_id, from_status, error_msg, bump_iteration)? {
-            tracing::debug!(
-                run_id = %run_id,
-                "{caller_name}: CAS lost race (already claimed)"
-            );
-            continue;
-        }
-        tracing::info!(run_id = %run_id, "{caller_name}: claimed orphaned run for resumption");
-        claimed.push(run_id.clone());
-    }
-    if !claimed.is_empty() {
-        crate::notify::fire_orphan_resumed_notification(
-            conn,
-            &config.notifications,
-            config.notify_hooks(),
-            std::sync::Arc::new(crate::notify::SqliteDedupStore::default_db()),
-            &claimed,
-        );
-    }
-    Ok(claimed)
-}
-
-/// Claim root runs that look stuck between steps (see
-/// [`detect_stuck_workflow_run_ids`]). A run whose lease is still valid is
-/// owned by a live engine and is never claimed (#3435), and right after a wake
-/// from sleep an expired lease counts only once the machine has been awake for
-/// the confirmation window ([`ExpiredLeases`], #3551).
-pub fn claim_stuck_workflows(
-    conn: &Connection,
-    config: &Config,
-    configurable_threshold_secs: Option<i64>,
-) -> Result<Vec<String>> {
-    claim_stuck_workflows_gated(
-        conn,
-        config,
-        configurable_threshold_secs,
-        ExpiredLeases::from_system(),
-    )
-}
-
-/// [`claim_stuck_workflows`] with an explicit wake gate.
-pub(crate) fn claim_stuck_workflows_gated(
-    conn: &Connection,
-    config: &Config,
-    configurable_threshold_secs: Option<i64>,
-    leases: ExpiredLeases,
-) -> Result<Vec<String>> {
-    // Use the smallest threshold so we catch all stuck runs in a single query.
-    let threshold = configurable_threshold_secs.map(|t| t.min(60)).unwrap_or(60);
-
-    let stuck_ids = detect_stuck_workflow_run_ids_gated(conn, threshold, leases)?;
-    if stuck_ids.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let flipped_ids = cas_claim_ids_and_notify(
-        conn,
-        config,
-        &stuck_ids,
-        "running",
-        ORPHAN_BETWEEN_STEPS_MSG,
-        "claim_stuck_workflows",
-        false,
-    )?;
-
-    if !flipped_ids.is_empty() {
-        let n = flipped_ids.len();
-        tracing::info!("Auto-resuming {n} stuck workflow run(s) (threshold={threshold}s)");
-    }
-
-    Ok(flipped_ids)
-}
-
-/// CAS-claim idle root runs whose lease has expired (or was never set), so the
-/// caller can terminate their subprocesses and resume them.
-///
-/// Every `conductor workflow` command runs this at startup. Right after a wake
-/// from sleep a live engine's lease looks expired until its refresh thread runs,
-/// and claiming it would kill the live run's subprocesses and start a duplicate,
-/// so an expired lease counts only once the machine has been awake for the
-/// confirmation window ([`ExpiredLeases`], #3551).
-pub fn claim_expired_lease_runs(
-    conn: &Connection,
-    config: &Config,
-) -> Result<Vec<(String, String, Option<String>)>> {
-    claim_expired_lease_runs_gated(conn, config, ExpiredLeases::from_system())
-}
-
-/// [`claim_expired_lease_runs`] with an explicit wake gate.
-pub(crate) fn claim_expired_lease_runs_gated(
-    conn: &Connection,
-    config: &Config,
-    leases: ExpiredLeases,
-) -> Result<Vec<(String, String, Option<String>)>> {
-    // Find orphaned root runs whose lease has expired (or was never set, which
-    // covers runs created before migration 084). Includes zero-step runs where
-    // the executor died before creating any steps.
-    let orphaned: Vec<(String, String, Option<String>)> = query_collect(
-        conn,
-        &format!(
-            "SELECT id, workflow_name, target_label FROM workflow_runs \
-             WHERE {ROOT_RUN_IDLE_SQL} \
-               AND {}",
-            leases.sql()
-        ),
-        [],
-        |row| {
-            Ok((
-                row.get("id")?,
-                row.get("workflow_name")?,
-                row.get("target_label")?,
-            ))
-        },
-    )?;
-
-    if orphaned.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // CAS-flip each candidate, fire the batch notification, collect winner IDs.
-    let orphaned_ids: Vec<String> = orphaned.iter().map(|(id, _, _)| id.clone()).collect();
-    let claimed_id_set: std::collections::HashSet<String> = cas_claim_ids_and_notify(
-        conn,
-        config,
-        &orphaned_ids,
-        "running",
-        ORPHAN_BETWEEN_STEPS_MSG,
-        "claim_expired_lease_runs",
-        false,
-    )?
-    .into_iter()
-    .collect();
-
-    Ok(orphaned
-        .into_iter()
-        .filter(|(id, _, _)| claimed_id_set.contains(id))
-        .collect())
-}
-
 /// Flag root runs whose steps are all terminal and whose last activity is older
 /// than `threshold_secs` as `needs_resume` (or `failed` when a step failed).
 ///
-/// Only runs whose lease is expired or unset are considered: a live engine holds a
-/// fresh lease between steps, and the wall-clock age includes any time the machine
-/// slept. Right after a wake an expired lease counts only once the machine has been
-/// awake for the confirmation window ([`ExpiredLeases`], #3551).
+/// Only runs no engine owns are considered ([`ExpiredLeases::reapable_sql`]): a live engine
+/// is between steps, and the queue runner resumes the run of a dead one. Right after a wake
+/// an expired lease counts only once the machine has been awake for the confirmation window
+/// ([`ExpiredLeases`], #3551).
 pub fn reap_finalization_stuck_workflow_runs(
     conn: &Connection,
     threshold_secs: i64,
@@ -821,8 +585,8 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
     // Skip parents whose latest actor step still has a `running`
     // `agent_run` — see issue #2787.
     //
-    // A run whose engine still holds its lease is live, however old its last step
-    // is, so only expired or unset leases qualify (#3551).
+    // A run an engine owns is live, or the queue runner's to resume, however old its last
+    // step is (#3551).
     let stuck: Vec<(String, String, bool)> = query_collect(
         conn,
         &format!(
@@ -841,7 +605,7 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
                FROM workflow_runs wr \
                WHERE wr.status = 'running' \
                  AND wr.parent_workflow_run_id IS NULL \
-                 AND {lease} \
+                 AND {reapable} \
                  AND NOT EXISTS ( \
                    SELECT 1 FROM workflow_run_steps wrs \
                    WHERE wrs.workflow_run_id = wr.id \
@@ -857,7 +621,7 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
              WHERE age_ref IS NOT NULL \
                AND (CAST(strftime('%s', 'now') AS INTEGER) \
                     - CAST(strftime('%s', age_ref) AS INTEGER)) > :threshold_secs",
-            lease = leases.sql_for("wr")
+            reapable = leases.reapable_sql("wr")
         ),
         named_params![":threshold_secs": threshold_secs],
         |row| {
@@ -928,10 +692,12 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
 }
 
 /// Find the newest child run of `parent_workflow_run_id` named
-/// `child_workflow_name` that can be resumed (`failed`, `stopped`, `pending`, `waiting`).
+/// `child_workflow_name` that can be resumed (`failed`, `stopped`, `pending`, `waiting`,
+/// `needs_resume`).
 ///
 /// A `stopped` child counts (#3747), so resuming a parent that a child stopped reaches the
-/// child's stopping step and re-runs it, instead of starting the child over.
+/// child's stopping step and re-runs it, instead of starting the child over. So does a
+/// `needs_resume` one: the queue runner marks every run of a dead tree so, then resumes the root.
 ///
 /// This is a pure query; `ConductorChildWorkflowRunner` decides whether to use it.
 pub fn find_resumable_child_run(
@@ -945,7 +711,8 @@ pub fn find_resumable_child_run(
                 "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS} FROM workflow_runs \
                      WHERE parent_workflow_run_id = :parent_workflow_run_id \
                        AND workflow_name = :child_workflow_name \
-                       AND status IN ({FAILED_OR_STOPPED_SQL}, 'pending', 'waiting') \
+                       AND status IN ({FAILED_OR_STOPPED_SQL}, 'pending', 'waiting', \
+                                      'needs_resume') \
                      ORDER BY started_at DESC \
                      LIMIT 1"
             ),
@@ -965,6 +732,44 @@ pub const SUPERSEDED_ON_RESTART_MSG: &str = "superseded: run restarted";
 /// `step_error` on the completed rows a `from_step` resume supersedes.
 pub fn superseded_from_step_msg(from_step: &str) -> String {
     format!("superseded: run resumed from step '{from_step}'")
+}
+
+/// Forget the PIDs of `run_id`'s running steps that now belong to another program, as they can
+/// after a reboot. The resume signals every PID it finds on such a step.
+pub(crate) fn clear_recycled_pids(conn: &Connection, run_id: &str) -> Result<()> {
+    let recycled = |pid: i64, started: Option<&str>| {
+        u32::try_from(pid).is_ok_and(|pid| {
+            started.is_some_and(|at| crate::process_utils::pid_was_recycled(pid, at))
+        })
+    };
+    // The PIDs a script step records itself, and those of the agent runs of the other steps.
+    let candidates: Vec<(bool, String, i64, Option<String>)> = query_collect(
+        conn,
+        "SELECT 0, id, subprocess_pid, started_at FROM workflow_run_steps \
+         WHERE workflow_run_id = :id AND status = 'running' AND subprocess_pid IS NOT NULL \
+         UNION ALL \
+         SELECT 1, a.id, a.subprocess_pid, COALESCE(a.subprocess_started_at, a.started_at) \
+         FROM workflow_run_steps s JOIN agent_runs a ON a.id = s.child_run_id \
+         WHERE s.workflow_run_id = :id AND s.status = 'running' \
+           AND a.subprocess_pid IS NOT NULL",
+        named_params! { ":id": run_id },
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    for (is_agent, row_id, pid, started) in candidates {
+        if !recycled(pid, started.as_deref()) {
+            continue;
+        }
+        tracing::info!(run_id, pid, is_agent, "PID recycled; not signalling it");
+        if is_agent {
+            conn.execute(
+                "UPDATE agent_runs SET subprocess_pid = NULL WHERE id = :id",
+                named_params! { ":id": row_id },
+            )?;
+        } else {
+            super::steps::set_step_subprocess_pid(conn, &row_id, None)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn terminate_subprocesses(
@@ -1211,186 +1016,13 @@ pub fn purge_count(conn: &Connection, repo_id: Option<&str>, statuses: &[&str]) 
     Ok(count as usize)
 }
 
-/// Mark the runs that the dead-parent reaper failed, and that can continue, `needs_resume`. A
-/// queue item's merge run is left to the queue runner, which resumes it only when no other merge
-/// runs (#3855).
-pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -> Result<usize> {
-    let count = conn.execute(
-        &format!(
-            "UPDATE workflow_runs \
-             SET status = 'needs_resume' \
-             WHERE status = 'failed' \
-               AND error = :dead_parent \
-               AND iteration < :limit \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM workflow_run_steps \
-                 WHERE workflow_run_id = workflow_runs.id \
-                   AND status IN ({FAILING_STEP_STATUSES_SQL}) \
-               ) \
-               AND NOT EXISTS ( \
-                 SELECT 1 FROM queue_items q \
-                 WHERE q.state = 'merging' AND q.merge_run_id = workflow_runs.id \
-               )"
-        ),
-        named_params![":limit": auto_resume_limit, ":dead_parent": DEAD_PARENT_MSG],
-    )?;
-
-    if count > 0 {
-        tracing::info!(
-            "classify_resumable_workflows: flagged {count} workflow run(s) for auto-resume"
-        );
-    }
-
-    Ok(count)
-}
-
-/// `error` of a run that was resumed automatically as often as it may be.
-pub(super) fn auto_resume_limit_msg(limit: u32) -> String {
-    format!("exceeded auto_resume_limit ({limit})")
-}
-
-pub fn claim_needs_resume_runs(conn: &Connection, config: &Config) -> Result<Vec<String>> {
-    let limit = config.general.auto_resume_limit;
-
-    // Phase 1: Escalate any needs_resume runs that have hit or exceeded the cap.
-    let escalated = conn.execute(
-        "UPDATE workflow_runs \
-         SET status = 'failed', \
-             error  = :error \
-         WHERE status = 'needs_resume' \
-           AND parent_workflow_run_id IS NULL \
-           AND iteration >= :limit",
-        named_params![
-            ":limit": limit,
-            ":error": auto_resume_limit_msg(limit),
-        ],
-    )?;
-    if escalated > 0 {
-        tracing::warn!(
-            "claim_needs_resume_runs: escalated {escalated} over-limit needs_resume run(s) to failed"
-        );
-    }
-
-    // Phase 2: Select only runs still under the cap.
-    let candidates: Vec<String> = query_collect(
-        conn,
-        "SELECT id FROM workflow_runs \
-         WHERE status = 'needs_resume' \
-           AND parent_workflow_run_id IS NULL \
-           AND iteration < :limit",
-        named_params![":limit": limit],
-        |row| row.get("id"),
-    )?;
-
-    if candidates.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // Phase 3: CAS-claim; iteration bump is included in the same UPDATE so the
-    // cap advances even if the process crashes before the engine starts.
-    let claimed = cas_claim_ids_and_notify(
-        conn,
-        config,
-        &candidates,
-        "needs_resume",
-        ORPHAN_NEEDS_RESUME_MSG,
-        "claim_needs_resume_runs",
-        true,
-    )?;
-
-    Ok(claimed)
-}
-
-/// Database path for a resume thread spawned on behalf of `conn`.
-///
-/// `None` (with a warning) for an in-memory connection: another thread can't
-/// reach that database, and falling back to the default path would resume, and
-/// migrate, the real `~/.conductor` database instead.
-fn resume_db_path(conn: &Connection) -> Option<std::path::PathBuf> {
-    let path = crate::db::connection_db_path(conn);
-    if path.is_none() {
-        tracing::warn!("not spawning workflow resume: connection has no database file");
-    }
-    path
-}
-
-/// Claim any expired-lease workflow runs, kill their stale subprocesses, and
-/// spawn a heartbeat-resume thread for each one.
-pub fn claim_and_resume_expired_leases(
-    conn: &Connection,
-    config: &Config,
-    conductor_bin_dir: Option<std::path::PathBuf>,
-) {
-    match claim_expired_lease_runs(conn, config) {
-        Ok(claimed) if !claimed.is_empty() => {
-            tracing::info!(
-                "auto-resuming {} expired-lease workflow run(s)",
-                claimed.len()
-            );
-            for (run_id, _, _) in &claimed {
-                // Kill any zombie subprocesses from the dead engine before
-                // spawning a fresh resume — prevents duplicate side effects.
-                if let Err(e) = terminate_subprocesses(conn, run_id, None) {
-                    tracing::warn!(
-                        "terminate_subprocesses before watchdog resume failed for {run_id}: {e}"
-                    );
-                }
-            }
-            let Some(db_path) = resume_db_path(conn) else {
-                return;
-            };
-            for (run_id, wf_name, label) in claimed {
-                crate::workflow::spawn_heartbeat_resume(
-                    crate::workflow::SpawnHeartbeatResumeParams {
-                        run_id,
-                        workflow_name: wf_name,
-                        target_label: label,
-                        config: config.clone(),
-                        conductor_bin_dir: conductor_bin_dir.clone(),
-                        db_path: Some(db_path.clone()),
-                    },
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("claim_expired_lease_runs failed: {e}"),
-    }
-}
-
-pub fn run_workflow_maintenance(
-    conn: &Connection,
-    config: &Config,
-    conductor_bin_dir: Option<std::path::PathBuf>,
-) {
+/// The reapers every `conductor workflow` command runs first. They resume nothing: a run whose
+/// engine died is the queue runner's.
+pub fn run_workflow_maintenance(conn: &Connection) {
     match reap_finalization_stuck_workflow_runs(conn, 60) {
         Ok(n) if n > 0 => tracing::info!("reaper finalized {n} stuck workflow run(s)"),
         Ok(_) => {}
         Err(e) => tracing::warn!("reap_finalization_stuck_workflow_runs failed: {e}"),
-    }
-    claim_and_resume_expired_leases(conn, config, conductor_bin_dir.clone());
-    let auto_resume_limit = config.general.auto_resume_limit;
-    if auto_resume_limit > 0 {
-        match classify_resumable_workflows(conn, auto_resume_limit) {
-            Ok(n) if n > 0 => {
-                tracing::info!("classifier flagged {n} workflow run(s) for auto-resume")
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("classify_resumable_workflows failed: {e}"),
-        }
-        match claim_needs_resume_runs(conn, config) {
-            Ok(claimed) if !claimed.is_empty() => {
-                if let Some(db_path) = resume_db_path(conn) {
-                    crate::workflow::spawn_claimed_runs(
-                        claimed,
-                        std::sync::Arc::new(config.clone()),
-                        conductor_bin_dir.clone(),
-                        Some(db_path),
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("claim_needs_resume_runs failed: {e}"),
-        }
     }
     // Last, so that it also sees the runs ended above.
     crate::workflow::run_figures::record_missing_best_effort(conn);
@@ -1403,10 +1035,7 @@ mod tests {
     use rusqlite::named_params;
 
     use crate::config::Config;
-
-    /// Constant error string produced by the reaper — must match the classifier SQL.
-    const ORPHAN_ERROR: &str =
-        "parent agent run reached terminal state without completing the workflow";
+    use crate::workflow::manager::takeover::DEAD_PARENT_MSG;
 
     /// A gate with `timeout = none` is stored with a `NULL` `gate_timeout`: its time is never
     /// up, however long it waited (#3982).
@@ -1426,19 +1055,6 @@ mod tests {
         };
         assert!(!super::gate_time_is_up("run1", &gate(None), now));
         assert!(super::gate_time_is_up("run1", &gate(Some("60s")), now));
-    }
-
-    #[test]
-    fn resume_db_path_skips_in_memory_connection() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        assert_eq!(super::resume_db_path(&conn), None);
-    }
-
-    #[test]
-    fn resume_db_path_returns_file_path() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let conn = rusqlite::Connection::open(tmp.path()).unwrap();
-        assert!(super::resume_db_path(&conn).is_some());
     }
 
     /// Create a test DB with a repo, worktree, and parent agent run.
@@ -1473,64 +1089,12 @@ mod tests {
         .unwrap();
     }
 
-    /// Insert a workflow_run with the given status and lease_until (None → NULL).
-    /// Uses `datetime('now')` for started_at so the finalization-stuck reaper
-    /// (60s threshold) won't claim the run before the watchdog does.
-    fn insert_run_with_lease(
-        conn: &rusqlite::Connection,
-        id: &str,
-        parent_id: &str,
-        status: &str,
-        lease_until: Option<&str>,
-    ) {
-        conn.execute(
-            "INSERT INTO workflow_runs \
-             (id, workflow_name, worktree_id, parent_run_id, status, dry_run, trigger, \
-              started_at, iteration, lease_until) \
-             VALUES (:id, 'test-wf', 'w1', :parent_id, :status, 0, 'manual', \
-                     datetime('now'), 0, :lease_until)",
-            named_params![":id": id, ":parent_id": parent_id, ":status": status, ":lease_until": lease_until],
-        )
-        .unwrap();
-    }
-
-    /// Insert a workflow_run_step with the given status for the given run.
-    fn insert_step(conn: &rusqlite::Connection, run_id: &str, step_id: &str, status: &str) {
-        conn.execute(
-            "INSERT INTO workflow_run_steps \
-             (id, workflow_run_id, step_name, role, position, status) \
-             VALUES (:id, :run_id, 'step1', 'actor', 0, :status)",
-            named_params![":id": step_id, ":run_id": run_id, ":status": status],
-        )
-        .unwrap();
-    }
-
     /// Read the `status` of a workflow_run by ID.
     fn run_status(conn: &rusqlite::Connection, run_id: &str) -> String {
         conn.query_row(
             "SELECT status FROM workflow_runs WHERE id = :id",
             named_params![":id": run_id],
             |row| row.get("status"),
-        )
-        .unwrap()
-    }
-
-    /// Read the `iteration` of a workflow_run by ID.
-    fn run_iteration(conn: &rusqlite::Connection, run_id: &str) -> i64 {
-        conn.query_row(
-            "SELECT iteration FROM workflow_runs WHERE id = :id",
-            named_params![":id": run_id],
-            |row| row.get("iteration"),
-        )
-        .unwrap()
-    }
-
-    /// Read the `error` of a workflow_run by ID.
-    fn run_error(conn: &rusqlite::Connection, run_id: &str) -> Option<String> {
-        conn.query_row(
-            "SELECT error FROM workflow_runs WHERE id = :id",
-            named_params![":id": run_id],
-            |row| row.get("error"),
         )
         .unwrap()
     }
@@ -1580,273 +1144,6 @@ mod tests {
         assert!(runkon_flow::dsl::parse_duration_str(&huge).is_err());
     }
 
-    // ── classify_resumable_workflows ──────────────────────────────────────────
-
-    #[test]
-    fn test_classifier_eligible_run_transitions_to_needs_resume() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        // Add a completed step (not failed/timed_out) — should not block classifier.
-        insert_step(&conn, "run1", "step1", "completed");
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(count, 1, "eligible run should be classified");
-        assert_eq!(
-            run_status(&conn, "run1"),
-            "needs_resume",
-            "status should be needs_resume after classification"
-        );
-    }
-
-    #[test]
-    fn test_classifier_skips_run_with_failed_step() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        insert_step(&conn, "run1", "step1", "failed");
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(count, 0, "run with failed step must not be classified");
-        assert_eq!(
-            run_status(&conn, "run1"),
-            "failed",
-            "status should remain failed"
-        );
-    }
-
-    #[test]
-    fn test_classifier_skips_run_with_timed_out_step() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        insert_step(&conn, "run1", "step1", "timed_out");
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(count, 0, "run with timed_out step must not be classified");
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_classifier_respects_retry_cap() {
-        let (conn, parent_id) = setup();
-        // iteration == limit → should NOT be classified.
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 3);
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(count, 0, "run at retry cap must not be classified");
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_classifier_wrong_error_message_stays_failed() {
-        let (conn, parent_id) = setup();
-        insert_run(
-            &conn,
-            "run1",
-            &parent_id,
-            "failed",
-            Some("some other error"),
-            0,
-        );
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(
-            count, 0,
-            "run with wrong error string must not be classified"
-        );
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_classifier_skips_non_failed_statuses() {
-        let (conn, parent_id) = setup();
-        // A running run should not be touched even if the error string matches somehow.
-        insert_run(&conn, "run1", &parent_id, "running", Some(ORPHAN_ERROR), 0);
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-
-        assert_eq!(count, 0);
-        assert_eq!(run_status(&conn, "run1"), "running");
-    }
-
-    // ── claim_needs_resume_runs ───────────────────────────────────────────────
-
-    #[test]
-    fn test_watchdog_cas_flip_needs_resume_to_failed() {
-        let (conn, parent_id) = setup();
-        // Seed a needs_resume run directly (as if the classifier already ran).
-        insert_run(
-            &conn,
-            "run1",
-            &parent_id,
-            "needs_resume",
-            Some(ORPHAN_ERROR),
-            0,
-        );
-        let config = Config::default();
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-
-        // Watchdog should have claimed the run (CAS flip to failed).
-        assert_eq!(
-            claimed.len(),
-            1,
-            "watchdog should claim the needs_resume run"
-        );
-        // Status is flipped to 'failed' so resume_workflow_standalone can validate it.
-        assert_eq!(
-            run_status(&conn, "run1"),
-            "failed",
-            "status should be failed after watchdog CAS flip"
-        );
-    }
-
-    #[test]
-    fn test_watchdog_ignores_non_needs_resume_runs() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        let config = Config::default();
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-
-        assert!(
-            claimed.is_empty(),
-            "watchdog should not touch non-needs_resume runs"
-        );
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_watchdog_bumps_iteration_on_claim() {
-        let (conn, parent_id) = setup();
-        insert_run(
-            &conn,
-            "run1",
-            &parent_id,
-            "needs_resume",
-            Some(ORPHAN_ERROR),
-            0,
-        );
-        let config = Config::default(); // auto_resume_limit = 3
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-
-        assert_eq!(claimed.len(), 1, "watchdog should claim the run");
-        assert_eq!(
-            run_iteration(&conn, "run1"),
-            1,
-            "iteration should be bumped to 1 after claim"
-        );
-        crate::workflow::manager::lease::test_support::assert_lease_lasts(
-            &conn,
-            "run1",
-            super::TAKEOVER_GRACE_SECS,
-        );
-    }
-
-    #[test]
-    fn test_watchdog_terminalizes_over_cap_run() {
-        let (conn, parent_id) = setup();
-        // iteration == limit (3) → at cap, must be escalated
-        insert_run(
-            &conn,
-            "run1",
-            &parent_id,
-            "needs_resume",
-            Some(ORPHAN_ERROR),
-            3,
-        );
-        let config = Config::default(); // auto_resume_limit = 3
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-
-        assert!(claimed.is_empty(), "over-cap run must not be claimed");
-        assert_eq!(
-            run_status(&conn, "run1"),
-            "failed",
-            "over-cap run must be escalated to failed"
-        );
-        let err = run_error(&conn, "run1").unwrap_or_default();
-        assert!(
-            err.contains("exceeded auto_resume_limit"),
-            "error must mention the limit, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_watchdog_caps_multi_cycle() {
-        let (conn, parent_id) = setup();
-        insert_run(
-            &conn,
-            "run1",
-            &parent_id,
-            "needs_resume",
-            Some(ORPHAN_ERROR),
-            0,
-        );
-        let config = Config::default(); // auto_resume_limit = 3
-        let limit = config.general.auto_resume_limit as i64;
-
-        // Simulate `limit` reap→claim cycles; iteration should advance each time.
-        for i in 0..limit {
-            let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-            assert_eq!(claimed.len(), 1, "cycle {i}: should claim the run");
-            assert_eq!(
-                run_iteration(&conn, "run1"),
-                i + 1,
-                "cycle {i}: iteration should be {}",
-                i + 1
-            );
-            // Simulate the reaper writing needs_resume again (status only, not iteration).
-            conn.execute(
-                "UPDATE workflow_runs SET status = 'needs_resume' WHERE id = 'run1'",
-                [],
-            )
-            .unwrap();
-        }
-
-        // On the (limit+1)th call, iteration == limit → Phase 1 escalates to failed.
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-        assert!(claimed.is_empty(), "must not claim over-cap run");
-        assert_eq!(
-            run_status(&conn, "run1"),
-            "failed",
-            "over-cap run must be failed after multi-cycle test"
-        );
-    }
-
-    #[test]
-    fn test_classifier_then_watchdog_pipeline() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        // Add only a completed step (no failed/timed_out).
-        insert_step(&conn, "run1", "s1", "completed");
-        let config = Config::default();
-
-        // Phase 1: classifier transitions to needs_resume.
-        let classified = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-        assert_eq!(classified, 1);
-        assert_eq!(run_status(&conn, "run1"), "needs_resume");
-
-        // Phase 2: watchdog CAS-flips to failed.
-        let claimed = crate::workflow::claim_needs_resume_runs(&conn, &config).unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_classifier_zero_limit_disables_classification() {
-        let (conn, parent_id) = setup();
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        // limit=0 means no run passes the `iteration < 0` guard.
-        let count = crate::workflow::classify_resumable_workflows(&conn, 0).unwrap();
-        assert_eq!(count, 0, "limit=0 should classify nothing");
-        assert_eq!(run_status(&conn, "run1"), "failed");
-    }
-
-    #[test]
-    fn test_classifier_iteration_below_limit_qualifies() {
-        let (conn, parent_id) = setup();
-        // iteration=2, limit=3 → 2 < 3 → eligible.
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 2);
-        let count = crate::workflow::classify_resumable_workflows(&conn, 3).unwrap();
-        assert_eq!(count, 1, "run with iteration below limit should qualify");
-        assert_eq!(run_status(&conn, "run1"), "needs_resume");
-    }
-
     // ── auto_resume_limit config default ──────────────────────────────────────
 
     #[test]
@@ -1857,163 +1154,41 @@ mod tests {
 
     // ── run_workflow_maintenance ───────────────────────────────────────────────
 
-    /// When `auto_resume_limit = 0` the maintenance path must not attempt any
-    /// auto-resume: `classify_resumable_workflows` is never called because
-    /// `run_workflow_maintenance` gates it behind `auto_resume_limit > 0`.
+    /// A command's maintenance resumes no dead run, whatever `auto_resume_limit` says: the queue
+    /// runner does.
     #[test]
-    fn test_run_workflow_maintenance_skips_resume_when_limit_zero() {
+    fn test_run_workflow_maintenance_resumes_nothing() {
         let (conn, parent_id) = setup();
-        // Seed a run that *would* qualify for auto-resume if the limit were > 0.
-        insert_run(&conn, "run1", &parent_id, "failed", Some(ORPHAN_ERROR), 0);
-        let mut config = Config::default();
-        config.general.auto_resume_limit = 0;
-
-        // Must not panic or error.
-        crate::workflow::run_workflow_maintenance(&conn, &config, None);
-
-        // The run must remain `failed` — no classification occurred.
-        assert_eq!(
-            run_status(&conn, "run1"),
+        insert_run(
+            &conn,
+            "reaped",
+            &parent_id,
             "failed",
-            "status must stay 'failed' when auto_resume_limit = 0"
+            Some(DEAD_PARENT_MSG),
+            0,
         );
+        insert_run(&conn, "flagged", &parent_id, "needs_resume", None, 0);
+        insert_run(&conn, "dead", &parent_id, "running", None, 0);
+        conn.execute(
+            "UPDATE workflow_runs SET owner_token = 'gone', lease_until = '1970-01-01T00:00:00Z' \
+             WHERE id = 'dead'",
+            [],
+        )
+        .unwrap();
+
+        crate::workflow::run_workflow_maintenance(&conn);
+
+        assert_eq!(run_status(&conn, "reaped"), "failed");
+        assert_eq!(run_status(&conn, "flagged"), "needs_resume");
+        assert_eq!(run_status(&conn, "dead"), "running");
     }
 
-    /// Smoke test: `run_workflow_maintenance` with a positive limit and an empty
-    /// database completes without panicking or returning an error.
+    /// Smoke test: `run_workflow_maintenance` on a database with no workflow runs completes
+    /// without panicking.
     #[test]
     fn test_run_workflow_maintenance_completes_without_error_no_stuck_runs() {
-        // Use a fresh database with no workflow runs at all.
         let conn = crate::test_helpers::setup_db_with_agent_run();
-        let config = Config::default(); // auto_resume_limit = 3
-
-        // Must not panic — there are no stuck/stale/needs_resume runs to process.
-        crate::workflow::run_workflow_maintenance(&conn, &config, None);
-    }
-
-    /// `run_workflow_maintenance` calls `terminate_subprocesses` for each claimed
-    /// expired-lease run before spawning a fresh resume. Verify that the function
-    /// completes without panic and the run is transitioned out of 'running'.
-    #[test]
-    fn test_run_workflow_maintenance_terminates_before_resume() {
-        let (conn, parent_id) = setup();
-        // Insert a running root run with expired lease and no active steps.
-        // claim_expired_lease_runs picks it up; started_at = now() prevents the
-        // finalization-stuck reaper (60s threshold) from claiming it first.
-        insert_run_with_lease(
-            &conn,
-            "maint-run-1",
-            &parent_id,
-            "running",
-            Some("1970-01-01T00:00:00Z"),
-        );
-
-        let config = Config::default();
-        // Must not panic — terminate_subprocesses is called for each claimed run
-        // (lines 1073-1078 in run_workflow_maintenance) before spawn_heartbeat_resume.
-        crate::workflow::run_workflow_maintenance(&conn, &config, None);
-
-        // The CAS flip in claim_expired_lease_runs transitions the run to 'failed'.
-        assert_eq!(
-            run_status(&conn, "maint-run-1"),
-            "failed",
-            "watchdog must claim expired-lease run"
-        );
-    }
-
-    // ── claim_and_resume_expired_leases ──────────────────────────────────────────
-
-    /// No expired-lease runs → function is a no-op and returns without panicking.
-    #[test]
-    fn test_claim_and_resume_empty_is_noop() {
-        let conn = crate::test_helpers::setup_db_with_agent_run();
-        let config = Config::default();
-        // Must not panic; DB has no running workflow runs at all.
-        crate::workflow::claim_and_resume_expired_leases(&conn, &config, None);
-    }
-
-    /// Multiple running root runs with expired leases and no active steps are all
-    /// claimed (status → 'failed') before any resume thread is spawned.
-    #[test]
-    fn test_claim_and_resume_multiple_expired_leases_all_claimed() {
-        let (conn, parent_id) = setup();
-        for id in &["exp-run-1", "exp-run-2", "exp-run-3"] {
-            insert_run_with_lease(
-                &conn,
-                id,
-                &parent_id,
-                "running",
-                Some("1970-01-01T00:00:00Z"),
-            );
-        }
-        let config = Config::default();
-        crate::workflow::claim_and_resume_expired_leases(&conn, &config, None);
-        // All three runs must be transitioned to 'failed' by the CAS flip that
-        // happens inside claim_expired_lease_runs before resume threads are spawned.
-        for id in &["exp-run-1", "exp-run-2", "exp-run-3"] {
-            assert_eq!(
-                run_status(&conn, id),
-                "failed",
-                "run {id} must be claimed (status = 'failed') before resume"
-            );
-        }
-    }
-
-    /// A run with a valid (future) lease must not be reclaimed, even when it has
-    /// no active steps — the watchdog only targets expired leases.
-    #[test]
-    fn test_claim_and_resume_skips_run_with_valid_lease() {
-        let (conn, parent_id) = setup();
-        insert_run_with_lease(
-            &conn,
-            "live-run",
-            &parent_id,
-            "running",
-            Some("3000-01-01T00:00:00Z"),
-        );
-        let config = Config::default();
-        crate::workflow::claim_and_resume_expired_leases(&conn, &config, None);
-        assert_eq!(
-            run_status(&conn, "live-run"),
-            "running",
-            "run with valid lease must not be reclaimed"
-        );
-    }
-
-    /// A non-running (e.g. completed) run with an expired lease must not be
-    /// reclaimed — claim_expired_lease_runs requires status = 'running'.
-    #[test]
-    fn test_claim_and_resume_ignores_non_running_runs() {
-        let (conn, parent_id) = setup();
-        insert_run_with_lease(
-            &conn,
-            "done-run",
-            &parent_id,
-            "completed",
-            Some("1970-01-01T00:00:00Z"),
-        );
-        let config = Config::default();
-        crate::workflow::claim_and_resume_expired_leases(&conn, &config, None);
-        assert_eq!(
-            run_status(&conn, "done-run"),
-            "completed",
-            "completed run must not be reclaimed even if its lease expired"
-        );
-    }
-
-    /// A running run with NULL lease_until (pre-migration, backward-compat path) must
-    /// be claimed — the watchdog query includes `OR lease_until IS NULL` for this case.
-    #[test]
-    fn test_claim_and_resume_claims_null_lease() {
-        let (conn, parent_id) = setup();
-        insert_run_with_lease(&conn, "null-lease-run", &parent_id, "running", None);
-        let config = Config::default();
-        crate::workflow::claim_and_resume_expired_leases(&conn, &config, None);
-        assert_eq!(
-            run_status(&conn, "null-lease-run"),
-            "failed",
-            "run with NULL lease_until must be claimed by watchdog (pre-migration backward compat)"
-        );
+        crate::workflow::run_workflow_maintenance(&conn);
     }
 
     // ── delete_run_recursive: multi-level CTE deletion ────────────────────────
@@ -2380,25 +1555,55 @@ mod tests {
         );
     }
 
-    /// A queue item's merge run waits for the queue runner, which knows whether another merge
-    /// runs (#3855).
+    // ── clear_recycled_pids ───────────────────────────────────────────────────
+
+    /// After a reboot the PID a step recorded can belong to another program: this test.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn classify_resumable_workflows_leaves_a_merging_items_run_to_the_queue() {
-        let (conn, parent) = setup();
-        for id in ["merge", "other"] {
-            insert_run(&conn, id, &parent, "failed", Some(ORPHAN_ERROR), 0);
-        }
-        crate::test_helpers::seed_busy_merge_lane(&conn, "r1", "merge");
-        assert_eq!(super::classify_resumable_workflows(&conn, 3).unwrap(), 1);
-        let status = |id: &str| -> String {
-            conn.query_row(
-                "SELECT status FROM workflow_runs WHERE id = :id",
-                named_params![":id": id],
+    fn a_recycled_pid_is_forgotten() {
+        let (conn, parent_id) = setup();
+        insert_workflow_run(&conn, "run", &parent_id);
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, iteration, \
+              subprocess_pid, started_at) \
+             VALUES ('script', 'run', 'script', 'script', 0, 'running', 0, ?1, \
+                     '2020-01-01T00:00:00Z')",
+            [std::process::id()],
+        )
+        .unwrap();
+        super::clear_recycled_pids(&conn, "run").unwrap();
+        let pid: Option<i64> = conn
+            .query_row(
+                "SELECT subprocess_pid FROM workflow_run_steps WHERE id = 'script'",
+                [],
                 |r| r.get(0),
             )
-            .unwrap()
-        };
-        assert_eq!(status("merge"), "failed");
-        assert_eq!(status("other"), "needs_resume");
+            .unwrap();
+        assert_eq!(pid, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_recycled_agent_pid_is_forgotten() {
+        let (conn, parent_id) = setup();
+        insert_workflow_run(&conn, "run", &parent_id);
+        let agent = insert_agent_run_with_pid(&conn, Some(i64::from(std::process::id())));
+        conn.execute(
+            "UPDATE agent_runs SET subprocess_started_at = NULL, \
+             started_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&agent],
+        )
+        .unwrap();
+        insert_running_agent_step(&conn, "run", "actor", &agent, 0);
+        super::clear_recycled_pids(&conn, "run").unwrap();
+        let pid: Option<i64> = conn
+            .query_row(
+                "SELECT subprocess_pid FROM agent_runs WHERE id = ?1",
+                [&agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid, None);
     }
 }

@@ -13,24 +13,26 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ToSql};
 
 use super::copy::new_item;
-use super::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
+use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
 use super::mapping::{retry_actions, to_runkon, RunkonItem};
 use super::*;
 use crate::config::{Config, QueueConfig};
 use crate::error::ConductorError;
-use crate::queue::check::{get_verdict, upsert_verdict, StoredVerdict};
+use crate::queue::check::StoredVerdict;
 use crate::queue::readiness::{evaluate, item_facts, GateLookup, StoredLookup};
+use crate::queue::store::after_label;
 use crate::queue::{
-    self, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom, QueueItem,
-    QueueState, RetryAfter, Verdict,
+    self, old_tables, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom,
+    QueueItem, QueuePause, QueueState, RetryAfter, Verdict,
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
-    self, create_test_conn, insert_test_repo, make_ticket, open_test_db_file, queue_fixture as fx,
+    self, create_test_conn, insert_test_repo, make_ticket, old_queue, open_test_db_file,
+    queue_fixture as fx,
 };
 use crate::tickets::TicketSyncer;
 
-/// A database file, and the connection the test writes it with.
+/// A database file that 0.34 last used, and the connection the test writes it with.
 struct Db {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -44,6 +46,7 @@ impl Db {
         let conn = open_test_db_file(&path);
         // The rows name runs and worktrees that don't exist.
         conn.pragma_update(None, "foreign_keys", "off").unwrap();
+        old_queue::not_copied_yet(&conn);
         Db {
             _dir: dir,
             path,
@@ -53,8 +56,24 @@ impl Db {
 
     fn with_fixture() -> (Self, fx::QueueFixture) {
         let db = Db::new();
-        let fixture = fx::seed(&db.conn);
+        let fixture = fx::seed_old(&db.conn);
+        // The answered run, as an engine of this version leaves it while its pool is full.
+        let answered = db.old(fixture.item(fx::ANSWERED));
+        let run = answered.workflow_run_id.unwrap();
+        let pool = runkon_queue::PoolKey::new(AGENT_POOL);
+        queue::suspend_for_place(&db.conn, &run, &pool, "implement");
         (db, fixture)
+    }
+
+    /// Every item as 0.34 stored it, in queue order.
+    fn rows(&self) -> Vec<QueueItem> {
+        old_tables::list_items(&self.conn).unwrap()
+    }
+
+    /// The item `id` as 0.34 stored it.
+    fn old(&self, id: &str) -> QueueItem {
+        let mut rows = self.rows().into_iter();
+        rows.find(|row| row.id == id).unwrap()
     }
 
     fn copy(&self) -> QueueCopyReport {
@@ -90,6 +109,7 @@ impl Db {
             names: TicketNames::read(&self.conn, &item.payload).unwrap(),
             blocked,
             waiting_for_slot: facts.waiting_for_slot.is_some(),
+            after_label: after_label(&self.conn, &item).unwrap(),
             answer,
         };
         from_runkon(&item, facts).unwrap()
@@ -117,19 +137,8 @@ impl Db {
             .upsert_tickets(&repo.id, &[make_ticket(n, &format!("ticket {n}"))])
             .unwrap();
         let ticket = syncer.get_by_source_id(&repo.id, n).unwrap();
-        let added = queue::add_items(&self.conn, &repo, &[ticket], "main", "ticket-to-pr")
-            .unwrap()
-            .added;
-        let id = added[0].id.clone();
-        for (column, value) in columns {
-            self.conn
-                .execute(
-                    &format!("UPDATE queue_items SET {column} = ?1 WHERE id = ?2"),
-                    rusqlite::params![value, id],
-                )
-                .unwrap();
-        }
-        queue::get_item(&self.conn, &id).unwrap()
+        let id = old_queue::insert(&self.conn, &repo.id, &ticket.id, "main", columns);
+        self.old(&id)
     }
 
     fn with_matrix_repo() -> Self {
@@ -271,7 +280,7 @@ fn dump(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
     rows.collect::<rusqlite::Result<_>>().unwrap()
 }
 
-fn old_tables(conn: &Connection) -> Vec<Vec<Vec<Value>>> {
+fn dump_old_tables(conn: &Connection) -> Vec<Vec<Vec<Value>>> {
     ["queue_items", "queue_runner", "ticket_checks"]
         .map(|t| dump(conn, t))
         .into()
@@ -305,7 +314,7 @@ fn runkon_tables(conn: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
 #[test]
 fn every_fixture_item_round_trips_with_every_field() {
     let (db, _) = Db::with_fixture();
-    let rows = queue::list_items(&db.conn).unwrap();
+    let rows = db.rows();
     let report = db.copy();
     assert_eq!(report.items_copied, rows.len());
     assert_eq!(report.items_restarted, 0);
@@ -327,11 +336,7 @@ fn the_copy_keeps_the_queue_order() {
         .iter()
         .map(|i| i.id.to_string())
         .collect();
-    let rows: Vec<String> = queue::list_items(&db.conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
+    let rows: Vec<String> = db.rows().into_iter().map(|i| i.id).collect();
     assert_eq!(copied, rows);
 }
 
@@ -632,9 +637,9 @@ fn every_state_and_check_state_round_trips() {
                     run_id: Some("check-run".into()),
                     checked_at: now.clone(),
                 };
-                upsert_verdict(&db.conn, &row.ticket_id, &verdict).unwrap();
+                old_queue::store_verdict(&db.conn, &row.ticket_id, &verdict);
             }
-            rows.push(queue::get_item(&db.conn, &row.id).unwrap());
+            rows.push(db.old(&row.id));
         }
     }
     let report = db.copy();
@@ -752,21 +757,16 @@ fn every_ticket_check_reads_back_the_same() {
         ),
         ("204", verdict(Verdict::NotReady, None, None)),
     ] {
-        upsert_verdict(&db.conn, &ticket(n), &v).unwrap();
+        old_queue::store_verdict(&db.conn, &ticket(n), &v);
     }
 
-    let tickets: Vec<String> =
-        crate::db::query_collect(&db.conn, "SELECT ticket_id FROM ticket_checks", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(tickets.len(), 5);
-    assert_eq!(db.copy().answers_copied, tickets.len());
+    let verdicts = old_tables::list_verdicts(&db.conn).unwrap();
+    assert_eq!(verdicts.len(), 5);
+    assert_eq!(db.copy().answers_copied, verdicts.len());
     let store = db.store();
-    for id in &tickets {
-        let mut old = get_verdict(&db.conn, id).unwrap().unwrap();
+    for (id, mut old) in verdicts {
         old.checked_at = micros(&old.checked_at);
-        let result = store.remembered(id, &CHECK_PHASE.into()).unwrap().unwrap();
+        let result = store.remembered(&id, &CHECK_PHASE.into()).unwrap().unwrap();
         assert_eq!(from_remembered(&result).unwrap(), old);
     }
 }
@@ -799,7 +799,7 @@ fn a_held_item_is_parked_on_its_remembered_answer() {
 #[test]
 fn a_second_run_changes_nothing_and_the_old_tables_stay() {
     let (db, _) = Db::with_fixture();
-    let before = old_tables(&db.conn);
+    let before = dump_old_tables(&db.conn);
     let first = db.copy();
     assert!(!first.already_ran);
     let copied = runkon_tables(&db.conn);
@@ -812,7 +812,7 @@ fn a_second_run_changes_nothing_and_the_old_tables_stay() {
         }
     );
     assert_eq!(runkon_tables(&db.conn), copied);
-    assert_eq!(old_tables(&db.conn), before);
+    assert_eq!(dump_old_tables(&db.conn), before);
 }
 
 #[test]
@@ -820,14 +820,7 @@ fn a_copy_that_stopped_before_its_marker_finishes() {
     let (db, _) = Db::with_fixture();
     let first = db.copy();
     let copied = runkon_tables(&db.conn);
-    let removed = db
-        .conn
-        .execute(
-            "DELETE FROM _conductor_meta WHERE key = 'queue_copied_to_runkon'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(removed, 1);
+    old_queue::not_copied_yet(&db.conn);
 
     let second = db.copy();
     assert_eq!(
@@ -845,7 +838,7 @@ fn a_copy_that_stopped_before_its_marker_finishes() {
 #[test]
 fn a_copy_that_stopped_between_an_items_two_writes_finishes_it() {
     let (db, fixture) = Db::with_fixture();
-    let row = queue::get_item(&db.conn, fixture.item(fx::FAILED)).unwrap();
+    let row = db.old(fixture.item(fx::FAILED));
     let facts = item_facts(&db.conn, &row, GateLookup::Strict, Utc::now()).unwrap();
     let mapped = to_runkon(&row, &facts).unwrap().item;
     let store = db.store();
@@ -856,10 +849,7 @@ fn a_copy_that_stopped_between_an_items_two_writes_finishes_it() {
     assert_eq!(db.copied(&row.id).phase, PhaseState::Pending);
 
     let report = db.copy();
-    assert_eq!(
-        report.items_copied,
-        queue::list_items(&db.conn).unwrap().len()
-    );
+    assert_eq!(report.items_copied, db.rows().len());
     assert_eq!(report.items_already_there, 0);
     assert_eq!(
         fields(&db.back(&row, false)),
@@ -869,16 +859,104 @@ fn a_copy_that_stopped_between_an_items_two_writes_finishes_it() {
 }
 
 #[test]
-fn a_database_the_stores_cant_open_is_refused() {
-    let err = migrate_queue_to_runkon(&create_test_conn()).unwrap_err();
-    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
-
+fn a_copy_inside_a_transaction_is_refused() {
     let (db, _) = Db::with_fixture();
     let tx = db.conn.unchecked_transaction().unwrap();
     let err = migrate_queue_to_runkon(&tx).unwrap_err();
     assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
     drop(tx);
     assert!(!db.copy().already_ran);
+}
+
+/// The copy works on the caller's connection, so it needs no file.
+#[test]
+fn an_in_memory_queue_is_copied() {
+    let conn = create_test_conn();
+    insert_test_repo(&conn, "r1", "matrix", "/nonexistent/matrix");
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets("r1", &[make_ticket("1", "One")])
+        .unwrap();
+    let ticket = syncer.get_by_source_id("r1", "1").unwrap();
+    let id = old_queue::insert(&conn, "r1", &ticket.id, "main", &[("state", &"approved")]);
+
+    assert_eq!(old_queue::copy(&conn).items_copied, 1);
+    let items = queue::list_items(&conn).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        (items[0].id.as_str(), items[0].state),
+        (id.as_str(), QueueState::Approved)
+    );
+}
+
+/// After the copy the old rows are only a record: an item that left the queue stays out of it,
+/// and one that was added stays in.
+#[test]
+fn opening_the_database_again_copies_nothing_again() {
+    let db = Db::with_matrix_repo();
+    let removed = db.row("1", &[]);
+    let kept = db.row("2", &[]);
+    db.copy();
+    queue::remove_item(&db.conn, &removed.id).unwrap();
+
+    let conn = crate::db::open_database(&db.path).unwrap();
+    let ids: Vec<String> = queue::list_items(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ids, [kept.id]);
+    assert_eq!(db.rows().len(), 2);
+}
+
+fn old_pause(until: Option<&str>, let_merges_finish: bool) -> QueuePause {
+    QueuePause {
+        reason: Some("release day".into()),
+        since: "2026-12-18T10:00:00+00:00".into(),
+        until: until.map(str::to_string),
+        let_merges_finish,
+    }
+}
+
+#[test]
+fn a_pause_in_force_is_carried_over() {
+    let no_reason = QueuePause {
+        reason: None,
+        ..old_pause(None, false)
+    };
+    for pause in [
+        old_pause(None, false),
+        old_pause(Some("2099-01-01T00:00:00+00:00"), true),
+        no_reason,
+    ] {
+        let db = Db::new();
+        old_queue::set_pause(&db.conn, &pause);
+        assert!(db.copy().pause_copied);
+        assert_eq!(queue::read_pause(&db.conn).unwrap(), Some(pause));
+    }
+}
+
+#[test]
+fn a_pause_that_ended_is_not_carried_over() {
+    let db = Db::new();
+    old_queue::set_pause(
+        &db.conn,
+        &old_pause(Some("2026-12-18T12:00:00+00:00"), false),
+    );
+    assert!(!db.copy().pause_copied);
+    assert_eq!(queue::read_pause(&db.conn).unwrap(), None);
+}
+
+/// `queue resume` ends a pause that came from the old queue for good.
+#[test]
+fn a_pause_resumed_after_the_copy_does_not_come_back() {
+    let db = Db::new();
+    old_queue::set_pause(&db.conn, &old_pause(None, false));
+    db.copy();
+    queue::resume_queue(&db.conn, Utc::now()).unwrap();
+
+    let conn = crate::db::open_database(&db.path).unwrap();
+    assert_eq!(queue::read_pause(&conn).unwrap(), None);
 }
 
 #[test]

@@ -38,7 +38,7 @@ use super::item::{
     MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
 };
 use crate::error::{ConductorError, Result};
-use crate::queue::check::StoredVerdict;
+use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
 use crate::queue::{
@@ -139,6 +139,7 @@ pub(super) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
             .resume_from_step
             .clone()
             .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
+        unblocked: item.state == QueueState::Ready,
     };
     let mut mapped = RunkonItem {
         id,
@@ -154,6 +155,7 @@ pub(super) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
         max_attempts: MAX_ATTEMPTS,
         claim_generation: 0,
         revision: 0,
+        unique_key: Some(item.ticket_id.clone()),
         created_at: time(&item.id, "created_at", &item.created_at)?,
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
     };
@@ -580,8 +582,10 @@ pub struct RowFacts {
     pub names: TicketNames,
     /// A ticket that blocks it isn't done: it is `pending` and not `ready`.
     pub blocked: bool,
-    /// Its ticket run's gate is answered and the run waits for a slot: it is still `gated`.
+    /// Its ticket run stopped until its pool has a free place: it is `gated`.
     pub waiting_for_slot: bool,
+    /// `<repo>#<n>` of the ticket that a failed `queue retry --after` waited for.
+    pub after_label: Option<String>,
     /// The remembered answer of its ticket's check ([`from_remembered`]).
     pub answer: Option<StoredVerdict>,
 }
@@ -593,7 +597,7 @@ pub struct RowFacts {
 pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
     let payload = &item.payload;
     let state = state_of(item, &facts)?;
-    let (parked_from, parked_reason, parked_on) = park_columns(item);
+    let (parked_from, parked_reason, parked_on) = park_columns(item, facts.after_label.as_deref());
     let held_run = run_in_phase(&item.phase, item.after.as_ref());
     let run_of = |phase: &str, stored: &Option<String>| {
         held_run
@@ -647,6 +651,23 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
     })
 }
 
+/// [`from_runkon`] as every surface shows it: the park of a ticket that isn't ready holds all its
+/// questions, and shows the first.
+pub(in crate::queue) fn to_view(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
+    let questions = facts.answer.as_ref().and_then(|a| a.questions.clone());
+    let mut view = from_runkon(item, facts)?;
+    if stored_park_kind(&view) == Some(ParkKind::NotReady) {
+        let reason = view.parked_reason.or(questions).unwrap_or_default();
+        // A copied item has the old queue's reason, which is made already.
+        view.parked_reason = Some(if reason.starts_with(NOT_READY_PREFIX) {
+            reason
+        } else {
+            not_ready_reason(&reason)
+        });
+    }
+    Ok(view)
+}
+
 /// The stored state of `item`. An error for a phase conductor doesn't have.
 fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
     let payload = &item.payload;
@@ -692,13 +713,16 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
 }
 
 /// The `parked_from`, `parked_reason` and `parked_on` columns.
-fn park_columns(item: &RunkonItem) -> (Option<ParkedFrom>, Option<String>, Option<String>) {
+fn park_columns(
+    item: &RunkonItem,
+    after: Option<&str>,
+) -> (Option<ParkedFrom>, Option<String>, Option<String>) {
     if let Some(park) = &item.park {
         let from = match &item.phase {
             PhaseState::InPhase { name, .. } if name.as_str() == MERGE_PHASE => ParkedFrom::Merge,
             _ => ParkedFrom::Run,
         };
-        let reason = Some(park_text(&park.reason)).filter(|r| !r.is_empty());
+        let reason = Some(park_text(&park.reason, after)).filter(|r| !r.is_empty());
         return (Some(from), reason, None);
     }
     if let Some(behind) = &item.payload.waits_behind {
@@ -718,26 +742,48 @@ fn park_columns(item: &RunkonItem) -> (Option<ParkedFrom>, Option<String>, Optio
     (None, None, None)
 }
 
-/// A park's reason in words. The copy makes only the first two kinds; runkon's runner makes the
-/// others.
-pub(super) fn park_text(reason: &ParkReason) -> String {
+/// A park's reason in words. `after` is `<repo>#<n>` of the ticket the item waited for, when it
+/// did. The copy makes only the first two kinds; runkon's runner makes the others.
+pub(super) fn park_text(reason: &ParkReason, after: Option<&str>) -> String {
     match reason {
         ParkReason::Failed { error, .. } => error.clone(),
         ParkReason::NeedsPerson { message, .. } => message.clone(),
         ParkReason::AttemptsExhausted { attempts } => {
             format!("it failed to start {} times", attempts.len())
         }
-        ParkReason::AfterEnded { end, .. } => match end {
-            AfterEnd::OtherFailed => "the item it waited for failed",
-            AfterEnd::OtherLeft => "the item it waited for left the queue",
-            AfterEnd::OtherNeedsPerson => "the item it waited for needs a person",
+        ParkReason::AfterEnded { end, reason, .. } => {
+            after_ended_text(after.unwrap_or("the item"), *end, reason.as_deref())
         }
-        .to_string(),
         ParkReason::Held { note } => note.clone(),
         ParkReason::RunDied {
             run_id, resumes, ..
         } => format!("run {run_id} died after {resumes} resumes"),
         _ => "parked for a reason this build doesn't know".to_string(),
+    }
+}
+
+/// Why a `queue retry --after` ended without its retry: `other`, the ticket it waited for, and
+/// what happened to it.
+fn after_ended_text(other: &str, end: AfterEnd, reason: Option<&ParkReason>) -> String {
+    match (end, reason.and_then(park_kind_of)) {
+        (AfterEnd::OtherLeft, _) => {
+            format!("{other} left the queue before it merged; retry this one again")
+        }
+        (_, Some(KIND_SIGN_OFF)) => format!("{other}, which it waited on, needs a sign-off"),
+        (_, Some(KIND_ALREADY_FIXED)) => {
+            format!("{other}, which it waited on, was found already fixed")
+        }
+        (_, Some(KIND_NOT_READY)) => format!("{other}, which it waited on, isn't ready"),
+        (AfterEnd::OtherNeedsPerson, _) => {
+            format!("{other}, which it waited on, needs a person")
+        }
+        (AfterEnd::OtherFailed, reason) => {
+            let why = reason
+                .map(|r| park_text(r, None))
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "no reason given".to_string());
+            format!("{other}, which it waited on, failed: {why}")
+        }
     }
 }
 
