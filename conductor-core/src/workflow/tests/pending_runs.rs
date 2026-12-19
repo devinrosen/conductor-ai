@@ -2,7 +2,7 @@
 //! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
 
 use chrono::Utc;
-use runkon_flow::types::GatePlace;
+use runkon_flow::types::{GatePlace, NO_AGENT_POOL};
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
 use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
 use rusqlite::{Connection, OptionalExtension};
@@ -317,7 +317,7 @@ fn approve_at_gate(
 fn a_child_run_at_a_gate_gives_the_items_place_back() {
     let e = env();
     let (run_id, store, gate_place) = run_that_asks_in_a_child(&e, "");
-    let mut start = pending(&e, &run_id, None);
+    let mut start = pending(&e, &run_id, Some(PoolKey::new(NO_AGENT_POOL)));
     start.start.gate_place = Some(gate_place);
 
     let (given_back, succeeded) = approve_at_gate(&e, &store, move || {
@@ -338,7 +338,7 @@ fn a_resumed_child_run_at_a_gate_gives_the_items_place_back() {
         &e,
         &format!("script ready {{ run = \"test -e '{}'\" }}", ready.display()),
     );
-    let mut start = pending(&e, &run_id, None);
+    let mut start = pending(&e, &run_id, Some(PoolKey::new(NO_AGENT_POOL)));
     start.start.gate_place = Some(gate_place.clone());
     let failed = drive_pending_run(&start).unwrap();
     assert!(!failed.expect("the run is driven").all_succeeded);
@@ -348,7 +348,7 @@ fn a_resumed_child_run_at_a_gate_gives_the_items_place_back() {
     let pools = RunResume {
         reason: ResumeReason::Died,
         pool_priority: 0,
-        agent_pool: None,
+        agent_pool: Some(PoolKey::new(NO_AGENT_POOL)),
         start_place: None,
         gate_place: Some(gate_place),
     };
