@@ -76,6 +76,9 @@ jobs:
               - 'conductor-cli/src/handlers/workflow.rs'
             migrations:
               - 'conductor-core/src/db/migrations/**'
+              # The diagram is generated: a hand edit must fail too, not only a new migration.
+              - 'docs/diagrams/database-schema.mmd'
+              - 'conductor-cli/src/bin/gen_schema_diagram.rs'
             pipeline_scripts:
               - '.conductor/scripts/**'
               - '.conductor/tests/**'
