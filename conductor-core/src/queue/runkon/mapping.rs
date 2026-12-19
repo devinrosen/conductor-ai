@@ -63,12 +63,12 @@ pub type RunkonItem = runkon_queue::QueueItem<ConductorItem>;
 
 /// A queue item mapped onto runkon's.
 #[derive(Debug, Clone)]
-pub(super) struct Mapped {
+pub(in crate::queue) struct Mapped {
     /// `claim`, `claim_generation` and `revision` belong to the store and are empty.
-    pub(super) item: RunkonItem,
+    pub(in crate::queue) item: RunkonItem,
     /// The row said a run was going but had none recorded, because the runner died in between.
     /// runkon never moves a running item without a run, so its phase starts again.
-    pub(super) restarted: bool,
+    pub(in crate::queue) restarted: bool,
 }
 
 /// Where an item is: everything of runkon's item that follows from the row's state.
@@ -94,7 +94,7 @@ impl Place {
 /// one thing that isn't in the row and is kept in runkon.
 ///
 /// Not for a `cancelled` row, which has no place there.
-pub(super) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
+pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
     let id = item_id(&item.id)?;
     let Place {
         phase,
