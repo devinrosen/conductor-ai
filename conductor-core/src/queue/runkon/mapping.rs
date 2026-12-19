@@ -574,7 +574,8 @@ impl TicketNames {
              JOIN tickets t ON t.id = json_extract(p.value, '$[0]') \
              JOIN repos r ON r.id = json_extract(p.value, '$[1]')",
         )?;
-        let mut rows = stmt.query(named_params! { ":pairs": serde_json::json!(pairs).to_string() })?;
+        let mut rows =
+            stmt.query(named_params! { ":pairs": serde_json::json!(pairs).to_string() })?;
         let mut names = HashMap::new();
         while let Some(row) = rows.next()? {
             let read = || -> rusqlite::Result<_> {

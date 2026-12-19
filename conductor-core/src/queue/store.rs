@@ -250,10 +250,7 @@ fn read_rows(
     let mut rows = Vec::with_capacity(items.len());
     for (id, item) in items {
         let row = item.and_then(|item| {
-            let key = (
-                item.payload.ticket_id.clone(),
-                item.payload.repo_id.clone(),
-            );
+            let key = (item.payload.ticket_id.clone(), item.payload.repo_id.clone());
             read_row(conn, store, item, names.get(&key))
         });
         match row {
@@ -586,7 +583,13 @@ mod tests {
 
         let shown: Vec<_> = items
             .iter()
-            .map(|i| (i.id.as_str(), i.repo_slug.as_str(), i.ticket_source_id.as_str()))
+            .map(|i| {
+                (
+                    i.id.as_str(),
+                    i.repo_slug.as_str(),
+                    i.ticket_source_id.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             shown,
