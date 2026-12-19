@@ -1301,7 +1301,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         if phase.name.as_str() != MERGE_PHASE {
             return Ok(phase.pool.clone());
         }
-        item_merge_pool(&self.conn()?, &item.payload).map_err(host_error)
+        let conn = self.conn()?;
+        item_merge_pool(&conn, &item.payload).map_err(host_error)
     }
 
     /// A ticket is checked before its blockers are done, and nothing unblocked can block its
@@ -1542,8 +1543,9 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
     }
 
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> HostResult<()> {
+        let conn = self.conn()?;
         self.launcher
-            .resume_run(&self.conn()?, run_id, resume)
+            .resume_run(&conn, run_id, resume)
             .map_err(host_error)
     }
 
