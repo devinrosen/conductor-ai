@@ -131,8 +131,8 @@ pub use manager::recovery::{
 // part of the public re-export above. Re-export them at crate-internal visibility
 // so internal callers (coordinator, etc.) can address them via the standard
 // `crate::workflow::` path instead of reaching into `manager::recovery::`.
-pub(crate) use manager::recovery::{clear_recycled_pids, count_live_subprocess_steps};
 pub use manager::recovery::terminate_subprocesses;
+pub(crate) use manager::recovery::{clear_recycled_pids, count_live_subprocess_steps};
 pub use manager::steps::{
     active_step_exists, add_step_metrics_from_agent_run, approve_gate, get_gate_approval_state,
     insert_step, insert_step_running, mark_step_pending, mark_step_running, mark_step_terminal,

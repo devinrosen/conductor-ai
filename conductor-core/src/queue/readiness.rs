@@ -965,9 +965,8 @@ fn status_entries(
                     answered_step: Some(step),
                     ..WaitingForMerge::from(ahead)
                 }),
-            QueueState::Ready => {
-                merge_ahead_where(&items, item, |id| at_gate.contains(id)).map(WaitingForMerge::from)
-            }
+            QueueState::Ready => merge_ahead_where(&items, item, |id| at_gate.contains(id))
+                .map(WaitingForMerge::from),
             _ => None,
         })
         .collect();

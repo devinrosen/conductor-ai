@@ -84,7 +84,12 @@ impl RunnerWord {
 
 /// Read the counts now. Reads the database only, and fails when any part can't be read.
 pub fn read_counts(conn: &Connection, config: &Config) -> Result<StatuslineCounts> {
-    read_counts_at(conn, config, Utc::now(), &crate::process_utils::pid_is_alive)
+    read_counts_at(
+        conn,
+        config,
+        Utc::now(),
+        &crate::process_utils::pid_is_alive,
+    )
 }
 
 /// [`read_counts`] at `now`, with `alive` deciding whether the runner's PID is a live process.

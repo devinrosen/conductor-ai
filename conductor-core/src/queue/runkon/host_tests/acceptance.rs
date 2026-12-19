@@ -946,7 +946,10 @@ impl World {
     fn assert_asks(&self, id: &str, run_id: &str, step: &str) {
         let entry = self.entry(id);
         let gate = entry.waiting_gate.as_ref().expect("no gate is shown");
-        assert_eq!((gate.run_id.as_str(), gate.step_id.as_str()), (run_id, step));
+        assert_eq!(
+            (gate.run_id.as_str(), gate.step_id.as_str()),
+            (run_id, step)
+        );
         assert!(entry.needs_person());
         assert_eq!(entry.waiting_for_slot, None);
 

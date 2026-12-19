@@ -7,12 +7,14 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore as _, SqlitePoolStore};
-use runkon_queue::{NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerStore as _};
+use runkon_queue::{
+    NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerStore as _,
+};
 
-use super::runner::{read_notes, runner_info, write_notes};
 use super::runkon::item::{
     plan, ticket_blockers, ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
 };
+use super::runner::{read_notes, runner_info, write_notes};
 use super::store::Stores;
 use super::{
     clear_park, AlreadyFixed, ParkedFrom, QueueItem, QueueState, SignOff, DEFAULT_WORKFLOW,
@@ -68,11 +70,7 @@ pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
 }
 
 /// Change the item `item_id` as it is shown, and store it where its new state is kept.
-pub fn edit_item(
-    conn: &Connection,
-    item_id: &str,
-    change: impl Fn(&mut QueueItem),
-) -> Result<()> {
+pub fn edit_item(conn: &Connection, item_id: &str, change: impl Fn(&mut QueueItem)) -> Result<()> {
     edit_item_at(conn, item_id, Utc::now(), change)
 }
 

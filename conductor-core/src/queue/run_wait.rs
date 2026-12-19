@@ -82,11 +82,11 @@ impl QueueHolds {
             return Ok(None);
         };
         match item.state {
-            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => Ok(
-                slot_wait(conn, item_run)?.map(|wait| ResourceWait::Slot {
+            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => {
+                Ok(slot_wait(conn, item_run)?.map(|wait| ResourceWait::Slot {
                     after_step: wait.step_name,
-                }),
-            ),
+                }))
+            }
             QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
                 Ok(held_merge(conn, &self.items, &self.pools, item)?
                     .map(|(_, ahead)| ResourceWait::merge_of(ahead.label(), ahead.pr_number)))

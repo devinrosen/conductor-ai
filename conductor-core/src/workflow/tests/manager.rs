@@ -1737,13 +1737,7 @@ fn test_find_resumable_child_run_returns_stopped() {
 fn test_find_resumable_child_run_returns_needs_resume() {
     let conn = setup_db();
     insert_workflow_run(&conn, "parent1", "parent-wf", "needs_resume", None);
-    insert_workflow_run(
-        &conn,
-        "child1",
-        "child-wf",
-        "needs_resume",
-        Some("parent1"),
-    );
+    insert_workflow_run(&conn, "child1", "child-wf", "needs_resume", Some("parent1"));
     let result = crate::workflow::find_resumable_child_run(&conn, "parent1", "child-wf").unwrap();
     assert_eq!(result.map(|r| r.id).as_deref(), Some("child1"));
 }

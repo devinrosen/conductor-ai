@@ -56,12 +56,15 @@ impl QueuePause {
                 ConductorError::InvalidInput(format!("the pause has an unreadable time: {text:?}"))
             })
         };
-        let pause = Pause::new(self.reason.as_deref().unwrap_or(NO_REASON), time(&self.since)?)
-            .allowing(if self.let_merges_finish {
-                PauseAllow::StartedRunsAndFinishPhases
-            } else {
-                PauseAllow::StartedRuns
-            });
+        let pause = Pause::new(
+            self.reason.as_deref().unwrap_or(NO_REASON),
+            time(&self.since)?,
+        )
+        .allowing(if self.let_merges_finish {
+            PauseAllow::StartedRunsAndFinishPhases
+        } else {
+            PauseAllow::StartedRuns
+        });
         Ok(match &self.until {
             Some(until) => pause.until(time(until)?),
             None => pause,

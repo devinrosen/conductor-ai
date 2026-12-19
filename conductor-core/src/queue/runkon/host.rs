@@ -654,7 +654,11 @@ impl ConductorQueueHost {
         view: &QueueItem,
         now: DateTime<Utc>,
     ) -> HostResult<Option<String>> {
-        if self.needs_no_check(conn, view).map_err(host_error)?.is_some() {
+        if self
+            .needs_no_check(conn, view)
+            .map_err(host_error)?
+            .is_some()
+        {
             return Ok(None);
         }
         self.run_refused(conn, item, CHECK_WORKFLOW, now)
@@ -1235,9 +1239,9 @@ impl ConductorQueueHost {
         let pools = Stores::on(conn)
             .and_then(|stores| stores.pool_status())
             .map_err(host_error)?;
-        Ok(pools.iter().flat_map(|pool| &pool.places).any(|place| {
-            matches!(&place.holder, Holder::QueueItem { item_id, .. } if item_id == id)
-        }))
+        Ok(pools.iter().flat_map(|pool| &pool.places).any(
+            |place| matches!(&place.holder, Holder::QueueItem { item_id, .. } if item_id == id),
+        ))
     }
 
     fn merge_waits(

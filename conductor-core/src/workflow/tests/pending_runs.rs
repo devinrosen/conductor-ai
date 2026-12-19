@@ -244,7 +244,10 @@ fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
 }
 
 /// A merge run whose child asks a person, and the item's place in the merge pool.
-fn run_that_asks_in_a_child(e: &Env, before_the_gate: &str) -> (String, SqlitePoolStore, GatePlace) {
+fn run_that_asks_in_a_child(
+    e: &Env,
+    before_the_gate: &str,
+) -> (String, SqlitePoolStore, GatePlace) {
     write(
         e,
         "workflows/child.wf",

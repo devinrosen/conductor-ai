@@ -600,14 +600,7 @@ impl Fixture {
         let now = Utc::now();
         let runner = RunnerConfig::default();
         let (host, driver) = start_driver(
-            &db,
-            &config,
-            &store,
-            &pools,
-            &launcher,
-            &github,
-            &runner,
-            now,
+            &db, &config, &store, &pools, &launcher, &github, &runner, now,
         );
         Fixture {
             dir,

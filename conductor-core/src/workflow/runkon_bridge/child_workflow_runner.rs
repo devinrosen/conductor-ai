@@ -525,12 +525,13 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
     ) -> runkon_flow::engine_error::Result<runkon_flow::types::WorkflowResult> {
         let input = self.build_resume_input(workflow_run_id, model, parent_ctx);
 
-        let core_result = resume_child_workflow(&input, &self.parent_run(parent_ctx)).map_err(|e| {
-            wrap_child_workflow_err(
-                e,
-                format!("failed to resume child workflow run '{workflow_run_id}'"),
-            )
-        })?;
+        let core_result =
+            resume_child_workflow(&input, &self.parent_run(parent_ctx)).map_err(|e| {
+                wrap_child_workflow_err(
+                    e,
+                    format!("failed to resume child workflow run '{workflow_run_id}'"),
+                )
+            })?;
 
         Ok(core_result)
     }

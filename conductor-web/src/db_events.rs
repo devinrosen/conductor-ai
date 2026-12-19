@@ -586,7 +586,12 @@ mod tests {
         assert!(runner::clear_holds(&conn).unwrap());
         assert!(changed(), "a hold cleared");
 
-        queue::seed_runner(&conn, std::process::id(), "test", chrono::Duration::hours(1));
+        queue::seed_runner(
+            &conn,
+            std::process::id(),
+            "test",
+            chrono::Duration::hours(1),
+        );
         assert!(changed(), "a runner started");
         run("UPDATE runkon_queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
         assert!(!changed(), "a heartbeat alone");

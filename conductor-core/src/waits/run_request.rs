@@ -56,9 +56,7 @@ pub(crate) fn live_queue_item_of(
     run_id: &str,
 ) -> Result<Option<(String, String)>> {
     let items = list_live_items(conn)?;
-    let mut up = conn.prepare(&format!(
-        "{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"
-    ))?;
+    let mut up = conn.prepare(&format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"))?;
     let ancestors = up.query_map(named_params! { ":id": run_id }, |r| r.get::<_, String>(0))?;
     for ancestor in ancestors {
         let ancestor = ancestor?;

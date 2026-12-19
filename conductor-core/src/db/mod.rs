@@ -600,10 +600,7 @@ mod queue_switch_tests {
     const OLD_VERSION: i64 = 103;
 
     type Open = fn(&Path) -> Result<Connection>;
-    const OPENS: [(&str, Open); 2] = [
-        ("strict", open_database),
-        ("compat", open_database_compat),
-    ];
+    const OPENS: [(&str, Open); 2] = [("strict", open_database), ("compat", open_database_compat)];
 
     /// A database of 0.34 with one queued item, whose runner is process `pid`.
     fn old_database(dir: &tempfile::TempDir, pid: u32) -> std::path::PathBuf {
