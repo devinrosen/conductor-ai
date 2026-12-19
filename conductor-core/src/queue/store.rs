@@ -60,8 +60,8 @@ impl<'c> Stores<'c> {
         })
     }
 
-    /// The pools, to read them. They get no sizes, so the stored ones stay. runkon-pool takes the
-    /// database's write lock for a moment to open them, so only for what asks about a pool.
+    /// The pools, to read them. They get no sizes, so the stored ones stay and opening them writes
+    /// nothing.
     pub(crate) fn pools(&self) -> Result<SqlitePoolStore> {
         Ok(SqlitePoolStore::open_checked(
             Arc::clone(&self.shared),
@@ -371,10 +371,9 @@ mod tests {
         assert!(super::super::read_pause(&conn).unwrap().is_none());
     }
 
-    /// runkon-pool records the sizes it is opened with, also when it is given none.
     #[test]
-    fn gap_reading_the_pools_waits_for_a_writer() {
+    fn reading_the_pools_needs_no_write_lock() {
         let (_dir, conn, _writer) = held_by_a_writer();
-        assert!(Stores::on(&conn).unwrap().pool_status().is_err());
+        Stores::on(&conn).unwrap().pool_status().unwrap();
     }
 }
