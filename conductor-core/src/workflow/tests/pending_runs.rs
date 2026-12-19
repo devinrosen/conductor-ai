@@ -2,9 +2,9 @@
 //! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
 
 use chrono::Utc;
-use rusqlite::Connection;
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
+use rusqlite::Connection;
 
 use super::*;
 use crate::workflow::types::{PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone};
@@ -138,7 +138,10 @@ fn a_created_run_waits_with_its_inputs_and_is_driven_once() {
     let run = crate::workflow::get_workflow_run(&conn(&e), &run_id)
         .unwrap()
         .unwrap();
-    assert_eq!(run_status_of(&conn(&e), &run_id).as_deref(), Some("pending"));
+    assert_eq!(
+        run_status_of(&conn(&e), &run_id).as_deref(),
+        Some("pending")
+    );
     assert_eq!(run.inputs.get("who").map(String::as_str), Some("queue"));
     assert!(!e.ws.path().join("ran").exists());
 

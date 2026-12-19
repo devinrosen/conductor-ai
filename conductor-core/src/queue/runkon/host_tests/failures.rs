@@ -63,11 +63,7 @@ fn a_merge_a_rule_holds_never_starts_without_the_driver_flagging_it() {
     for _ in 0..5 {
         f.free_ended_places();
         f.advance(1);
-        f.driver
-            .borrow()
-            .runner()
-            .poll_once(f.now.get())
-            .unwrap();
+        f.driver.borrow().runner().poll_once(f.now.get()).unwrap();
     }
 
     assert_eq!(f.raw(1).payload.hold_merge, None);
