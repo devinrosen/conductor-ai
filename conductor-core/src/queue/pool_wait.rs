@@ -14,7 +14,7 @@ use super::readiness::try_waiting_gate;
 use super::runkon::item::{AGENT_POOL, MERGE_POOL};
 use super::{QueueItem, QueueState};
 use crate::error::Result;
-use crate::waits::ResourceWait;
+use crate::waits::{named_pool, ResourceWait};
 use crate::workflow::helpers::person_gate_sql;
 use crate::workflow::{get_workflow_run, WaitingOn, WorkflowRunStatus};
 
@@ -46,12 +46,13 @@ impl WaitingForSlot {
     /// `answered at gate <gate>; waiting for a free slot` when a gate was answered.
     pub fn describe(&self) -> String {
         let WaitingForSlot { pool, step, .. } = self;
-        let agent = pool == AGENT_POOL;
-        match &self.answered_gate {
-            Some(gate) if agent => format!("answered at gate {gate}; waiting for a free slot"),
-            Some(gate) => format!("answered at gate {gate}; waiting for {pool} ({step})"),
-            None if agent => format!("waiting for a free slot ({step})"),
-            None => format!("waiting for {pool} ({step})"),
+        match (&self.answered_gate, named_pool(pool)) {
+            (Some(gate), None) => format!("answered at gate {gate}; waiting for a free slot"),
+            (Some(gate), Some(pool)) => {
+                format!("answered at gate {gate}; waiting for {pool} ({step})")
+            }
+            (None, None) => format!("waiting for a free slot ({step})"),
+            (None, Some(pool)) => format!("waiting for {pool} ({step})"),
         }
     }
 }
@@ -311,6 +312,24 @@ mod tests {
         for name in ["sign_off", super::super::runner::ASK_SIGN_OFF_INPUT] {
             assert!(def.inputs.iter().any(|i| i.name == name), "{name}");
         }
+    }
+
+    /// A wait that names no pool is the agent's, in `queue status` as in the waits API.
+    #[test]
+    fn a_wait_with_no_pool_reads_as_a_wait_for_a_slot() {
+        let wait = WaitingForSlot {
+            run_id: "run".to_string(),
+            step_name: "review".to_string(),
+            answered_at: "2026-12-16T12:00:00Z".to_string(),
+            pool: String::new(),
+            step: "review".to_string(),
+            answered_gate: None,
+        };
+        assert_eq!(wait.describe(), "waiting for a free slot (review)");
+        assert_eq!(
+            ResourceWait::from(&wait).describe(),
+            "Waiting for a free queue slot (review)"
+        );
     }
 
     fn suspend(conn: &Connection, run: &str, step: &str) {

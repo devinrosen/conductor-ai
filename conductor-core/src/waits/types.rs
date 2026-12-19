@@ -341,6 +341,12 @@ pub fn run_wait(person: Option<PersonRequest>, resource: Option<ResourceWait>) -
     }
 }
 
+/// The pool of a slot wait when it isn't the agent's: `None` for `agent`, and for a wait that
+/// names no pool. Both wordings of the wait ask here, here and in `queue status`.
+pub(crate) fn named_pool(pool: &str) -> Option<&str> {
+    (!pool.is_empty() && pool != AGENT_POOL).then_some(pool)
+}
+
 /// `n` with its English ordinal suffix: 1st, 2nd, 3rd, 4th, 11th, 21st.
 fn ordinal(n: u32) -> String {
     let suffix = match (n % 10, n % 100) {
@@ -364,17 +370,16 @@ impl ResourceWait {
                 pool,
                 step,
                 answered_gate,
-            } => {
-                let agent = pool == AGENT_POOL || pool.is_empty();
-                match answered_gate {
-                    Some(gate) if agent => {
-                        format!("Waiting for a free queue slot (answered at {gate})")
-                    }
-                    Some(gate) => format!("Waiting for {pool} ({step}; answered at {gate})"),
-                    None if agent => format!("Waiting for a free queue slot ({after_step})"),
-                    None => format!("Waiting for {pool} ({step})"),
+            } => match (answered_gate, named_pool(pool)) {
+                (Some(gate), None) => {
+                    format!("Waiting for a free queue slot (answered at {gate})")
                 }
-            }
+                (Some(gate), Some(pool)) => {
+                    format!("Waiting for {pool} ({step}; answered at {gate})")
+                }
+                (None, None) => format!("Waiting for a free queue slot ({after_step})"),
+                (None, Some(pool)) => format!("Waiting for {pool} ({step})"),
+            },
             Self::Merge {
                 ticket,
                 pr: Some(pr),

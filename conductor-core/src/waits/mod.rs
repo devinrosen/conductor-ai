@@ -44,6 +44,7 @@ pub use run_gate::GateSource;
 pub(crate) use run_request::live_queue_item_of;
 pub use run_request::person_request_for_run;
 pub use source::{collect_waits, try_collect_waits, WaitSource};
+pub(crate) use types::named_pool;
 pub use types::{
     parse_since, run_wait, waited_for, ActionKind, Claim, Claimant, Eligible, PersonRequest,
     PersonRequestGroup, PersonRequestKind, RequestAction, ResourceWait, Subject, Wait,
