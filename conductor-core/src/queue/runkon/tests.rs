@@ -652,10 +652,13 @@ fn every_state_and_check_state_round_trips() {
     }
 }
 
+/// The columns to set on a row, the phase it restarts and the state it reads back as.
+type RestartCase<'a> = (&'a [(&'a str, &'a dyn ToSql)], &'a str, QueueState);
+
 #[test]
 fn a_run_going_without_a_recorded_run_starts_its_phase_again() {
     let db = Db::with_matrix_repo();
-    let cases: [(&[(&str, &dyn ToSql)], &str, QueueState); 4] = [
+    let cases: [RestartCase; 4] = [
         (&[("state", &"running")], RUN_PHASE, QueueState::Ready),
         (&[("state", &"gated")], RUN_PHASE, QueueState::Ready),
         (&[("state", &"merging")], MERGE_PHASE, QueueState::Approved),
