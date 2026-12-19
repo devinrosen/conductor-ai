@@ -90,7 +90,10 @@ fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
     f.conn
         .execute(
             "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
-            [merge.as_str(), r#"{"body":[{"Script":{"name":"sync-base"}}]}"#],
+            [
+                merge.as_str(),
+                r#"{"body":[{"Script":{"name":"sync-base"}}]}"#,
+            ],
         )
         .unwrap();
     f.open_gate(&merge);

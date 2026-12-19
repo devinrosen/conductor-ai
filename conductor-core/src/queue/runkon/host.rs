@@ -24,8 +24,8 @@ use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
-    PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
-    RunResume, RunStart, RunVerdict, StartGate, StartVerdict,
+    PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
+    RunStart, RunVerdict, StartGate, StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
 
@@ -42,11 +42,11 @@ use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
 use crate::queue::base_check::lane_key;
-use crate::queue::lane::Lanes;
 use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
+use crate::queue::lane::Lanes;
 use crate::queue::readiness::{evaluate_with, merge_ahead_where};
 use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
