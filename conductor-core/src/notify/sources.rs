@@ -12,6 +12,7 @@ use runkon_notify::{Event, HookFilter, HookRunner};
 
 use crate::config::{HookConfig, RepoUserSettings};
 
+use super::catalog::opts_in;
 use super::repo_hooks::trusted_repo_hooks;
 
 /// The user's hooks and the per-repo trust settings, as `Config::notify_hooks` builds them.
@@ -95,7 +96,8 @@ impl NotifyHooks<'_> {
     /// trusted hooks. An empty slug (an event with no repo) gets the user's hooks only, as
     /// does a repo that isn't trusted (no git is run for it).
     ///
-    /// `event_kind` lets the repo lookup skip git when no repo hook listens to that event.
+    /// `event_kind` lets the repo lookup skip git when no repo hook listens to that event, and
+    /// leaves out the hooks that didn't ask for an opt-in event ([`opts_in`]).
     pub fn effective(
         &self,
         conn: &rusqlite::Connection,
@@ -105,6 +107,7 @@ impl NotifyHooks<'_> {
         let mut out: Vec<EffectiveHook> = self
             .user
             .iter()
+            .filter(|h| opts_in(&h.on, event_kind))
             .map(|h| EffectiveHook {
                 source: HookSource::User,
                 on: h.on.clone(),
@@ -118,7 +121,11 @@ impl NotifyHooks<'_> {
         if let Some(loaded) =
             trusted_repo_hooks(conn, repo_slug, self.global_default_branch, event_kind)
         {
-            for rh in &loaded.hooks {
+            for rh in loaded
+                .hooks
+                .iter()
+                .filter(|rh| opts_in(&rh.config.on, event_kind))
+            {
                 out.push(EffectiveHook {
                     source: HookSource::Repo(repo_slug.to_string()),
                     on: rh.config.on.clone(),

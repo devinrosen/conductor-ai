@@ -1,0 +1,116 @@
+//! What the host on runkon-queue asks of the process it runs in: usage admission, worktrees, git
+//! and the runs themselves. Tests fake it; `conductor-cli` has the real one.
+
+use std::collections::HashMap;
+
+use rusqlite::Connection;
+pub use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
+
+use crate::config::Config;
+use crate::error::Result;
+use crate::queue::base_check::ThreadCheck;
+use crate::queue::follow_up::PendingCheck;
+use crate::queue::{after, runner, QueueItem};
+use crate::repo::Repo;
+use crate::usage::admission::AdmissionDecision;
+use crate::worktree::Worktree;
+
+/// The run [`QueueLauncher::create_run`] creates.
+#[derive(Debug, Clone, Copy)]
+pub struct RunRequest<'a> {
+    pub item: &'a QueueItem,
+    pub repo: &'a Repo,
+    /// `None` for the ready check, which runs from the repo's checkout.
+    pub worktree: Option<&'a Worktree>,
+    pub workflow: &'a str,
+    /// Every input, `ticket_id` included.
+    pub inputs: &'a HashMap<String, String>,
+    /// The admission check the run passed. `None` when none was made, and the launcher then
+    /// makes it.
+    pub admitted: Option<&'a AdmissionDecision>,
+}
+
+/// The side effects of [`ConductorQueueHost`](super::host::ConductorQueueHost) and
+/// [`QueueDriver`](super::passes::QueueDriver).
+pub trait QueueLauncher: Send + Sync {
+    /// The usage admission check for starting `workflow` in `repo`. A refusal is
+    /// `Err(ConductorError::UsageAdmissionRefused)`.
+    fn admit(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        workflow: &str,
+        repo: &Repo,
+    ) -> Result<AdmissionDecision>;
+
+    /// [`Self::admit`] for resuming `run`. `None` when it has no agent step left to run.
+    fn admit_resume(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        run: &crate::workflow::ConductorWorkflowRun,
+    ) -> Result<Option<AdmissionDecision>>;
+
+    /// The worktree `item`'s run executes in, created from the item's base branch (or the one an
+    /// earlier attempt created).
+    fn create_worktree(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+    ) -> Result<Worktree> {
+        runner::ensure_worktree(conn, config, item)
+    }
+
+    /// Create the run `pending`, with no engine, and return its id. An error means no run is left
+    /// that could still start.
+    fn create_run(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        request: &RunRequest<'_>,
+    ) -> Result<String>;
+
+    /// Start the pending run `run_id` in its own process. Starting one twice does nothing the
+    /// second time.
+    fn start_run(&self, conn: &Connection, run_id: &str, start: &RunStart) -> Result<()>;
+
+    /// Resume the run `run_id` in its own process.
+    fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()>;
+
+    /// The PR number for `branch`, when GitHub can say.
+    fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
+
+    /// The fingerprint ([`crate::queue::check::fingerprint`]) of `item`'s ticket as its tracker
+    /// has it now.
+    fn ticket_fingerprint(&self, repo: &Repo, item: &QueueItem) -> Result<String>;
+
+    /// Fetch `branch` from `origin` before a fingerprint is read (#4011). A warning when it
+    /// failed.
+    fn fetch_base(&self, repo: &Repo, branch: &str) -> Option<String> {
+        crate::worktree::fetch_base_branch(&repo.local_path, branch)
+    }
+
+    /// Fast-forward `repo`'s checkout before a ready check runs from it (#3979). Warnings only.
+    fn sync_checkout(&self, repo: &Repo) -> Vec<String> {
+        match crate::worktree::sync_checkout_to_origin(&repo.local_path, &repo.default_branch) {
+            Ok(warnings) => warnings,
+            Err(e) => vec![format!("couldn't bring it up to date with origin: {e}")],
+        }
+    }
+
+    /// Merge the new base into `item`'s worktree, before a run retry that waited for another item
+    /// (#3877).
+    fn merge_base(&self, item: &QueueItem, worktree: &Worktree) -> Result<()> {
+        after::merge_remote_base(item, worktree)
+    }
+
+    /// Start the base check of the approved `item` after a merge into its base (#3934).
+    fn start_base_check(
+        &self,
+        item: &QueueItem,
+        worktree: &Worktree,
+    ) -> Result<Box<dyn PendingCheck>> {
+        Ok(Box::new(ThreadCheck::spawn(item, worktree)?))
+    }
+}

@@ -97,6 +97,7 @@ mod tests {
             model: None,
             db_path: None,
             usage_admission: None,
+            queue: None,
         }
     }
 

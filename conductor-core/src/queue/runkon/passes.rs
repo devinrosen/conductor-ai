@@ -1,0 +1,844 @@
+//! What conductor does around each poll of runkon's runner (#4020): the passes of the live
+//! queue's tick that runkon has no question for.
+//!
+//! [`QueueDriver::poll`] runs them in the live queue's order. Before the poll, so that it starts
+//! nothing they would have stopped:
+//!
+//! 1. An item parked at merge whose PR a person merged is done (#3880), and a held one whose PR
+//!    was closed is a failed merge (#3920).
+//! 2. The items behind a parked one say so, or stop saying it.
+//! 3. A `retry --after` whose other item is done gets the new base in its worktree (#3877).
+//!    runkon releases the retry itself.
+//! 4. A `queue hold` is released or ended (#3933).
+//! 5. A being-fixed mark that ran out is announced again (#3877).
+//! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
+//! 7. The base checks after a merge go on (#3934).
+//!
+//! After it: base checks are queued for the merges it recorded, and the two notices about the
+//! whole queue go out.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use runkon_queue::{
+    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError, QueueEvent, RetryOption,
+    Runner,
+};
+use rusqlite::Connection;
+
+use super::host::{host_error, ConductorQueueHost, Snapshot};
+use super::item::{ConductorItem, PhaseRuns, WaitsBehind, MERGE_PHASE, RUN_PHASE};
+use super::mapping::RunkonItem;
+use crate::error::Result;
+use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
+use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
+use crate::queue::check::{checks_pending, held_key};
+use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
+use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
+use crate::queue::parking::{reached_from_roots, waiting_reason};
+use crate::queue::retry::{close_issue, unavailable};
+use crate::queue::runner::{
+    closed_unmerged, empty_summary, merge_hold, outside_end, unreadable_merge_holds, Outside,
+    READINESS_EVERY,
+};
+use crate::queue::{
+    item_left_to_run, item_worktree, park_kind_at, IssueCloser, ItemHold, ParkKind, ParkedFrom,
+    QueueItem, QueueState,
+};
+use crate::workflow::{classify_run, RunClass};
+
+type HostResult<T> = std::result::Result<T, QueueError>;
+
+/// runkon's runner with conductor as its host.
+pub type ConductorRunner = Runner<ConductorItem, ConductorQueueHost>;
+
+/// What [`ConductorQueueHost::reconcile_waits`] changed.
+#[derive(Debug, Default)]
+pub(super) struct WaitsReport {
+    /// The label of each item that newly waits behind a parked one, with that one's id.
+    parked: Vec<(String, String)>,
+}
+
+impl WaitsReport {
+    /// The labels of the items that newly wait behind `root`.
+    pub(super) fn behind(&self, root: &ItemId) -> Vec<String> {
+        let root = root.to_string();
+        self.parked
+            .iter()
+            .filter(|(_, behind)| *behind == root)
+            .map(|(label, _)| label.clone())
+            .collect()
+    }
+}
+
+impl ConductorQueueHost {
+    /// Record on each item downstream of a parked one which item it waits behind, and clear that
+    /// on every other: [`reconcile_parked`](crate::queue::parking::reconcile_parked) on runkon's
+    /// items. Nothing is parked; its open blocker is what keeps such an item from starting.
+    pub(super) fn reconcile_waits(&self, conn: &Connection) -> HostResult<WaitsReport> {
+        let snapshot = self.snapshot(conn)?;
+        let reached = reached_from_roots(conn, &snapshot.views).map_err(host_error)?;
+        let mut report = WaitsReport::default();
+        for (item, view) in snapshot.pairs() {
+            let behind = item.payload.waits_behind.as_ref();
+            if item.is_parked() || item.is_done() {
+                if behind.is_some() {
+                    self.edit(&item.id, |p| p.waits_behind = None)?;
+                }
+                continue;
+            }
+            let Some(root) = reached.get(&view.ticket_id) else {
+                if behind.is_some() {
+                    self.edit(&item.id, |p| p.waits_behind = None)?;
+                }
+                continue;
+            };
+            let waits = WaitsBehind {
+                item_id: Some(root.id.clone()),
+                reason: Some(waiting_reason(root)),
+            };
+            let new = match behind {
+                // One that waits after `retry --after` keeps that wait.
+                None => {
+                    matches!(view.state, QueueState::Pending | QueueState::Ready)
+                        && item.after.is_none()
+                }
+                Some(behind) => behind.item_id != waits.item_id,
+            };
+            if !new && behind.is_none_or(|b| *b == waits) {
+                continue;
+            }
+            self.update(&item.id, |item| {
+                // It parked or finished meanwhile.
+                if !item.is_parked() && !item.is_done() {
+                    item.payload.waits_behind = Some(waits.clone());
+                }
+                Ok(Vec::new())
+            })?;
+            if new {
+                report.parked.push((view.label(), root.id.clone()));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Park `id` as failed in its phase with `reason`, after `change` to conductor's data. Not
+    /// when it parked or finished meanwhile.
+    fn park_failed(
+        &self,
+        id: &ItemId,
+        run_id: Option<&str>,
+        reason: &str,
+        change: impl Fn(&mut ConductorItem),
+    ) -> HostResult<()> {
+        let now = self.now();
+        self.update(id, |item| {
+            if item.is_parked() || item.is_done() {
+                return Ok(Vec::new());
+            }
+            change(&mut item.payload);
+            item.after = None;
+            let mut events = Vec::new();
+            // An approved item is still in `run` until runkon moves it on, and its retry is of
+            // the merge.
+            if at_end_of_run(item) {
+                events = item.advance(now)?;
+            }
+            let reason = ParkReason::Failed {
+                phase: item.current_phase().cloned(),
+                run_id: run_id.map(str::to_string),
+                error: reason.to_string(),
+            };
+            events.extend(item.park(reason, now)?);
+            Ok(events)
+        })
+        .map(|_| ())
+    }
+
+    /// Close the parked item `id` as already fixed (#3891): its GitHub issue through `closer`,
+    /// then the item. True when an issue was closed; the issue of another tracker is a person's
+    /// to close. When closing it fails the item is unchanged.
+    pub fn close_as_fixed(&self, id: &ItemId, closer: &dyn IssueCloser) -> Result<bool> {
+        let conn = self.open()?;
+        let item = self.get(id)?.ok_or(QueueError::NotFound(*id))?;
+        let view = self.view(&conn, &item)?;
+        if park_kind_at(&view, self.now()) != Some(ParkKind::AlreadyFixed) {
+            return Err(unavailable(format!(
+                "{}'s run didn't find it already fixed, so there is nothing to close it as",
+                view.label()
+            )));
+        }
+        let closed = close_issue(&conn, &view, closer)?;
+        let now = self.now();
+        self.update(id, |item| item.retry(RetryOption::CloseAsDone, now))?;
+        Ok(closed)
+    }
+}
+
+fn at_end_of_run(item: &RunkonItem) -> bool {
+    matches!(
+        &item.phase,
+        PhaseState::InPhase { name, step: PhaseStep::Done, .. } if name.as_str() == RUN_PHASE
+    )
+}
+
+/// The runs `view` names, for an item whose phase no longer holds one.
+fn runs_of(view: &QueueItem) -> PhaseRuns {
+    PhaseRuns {
+        check: view.check.as_ref().and_then(|c| c.run_id.clone()),
+        run: view.workflow_run_id.clone(),
+        merge: view.merge_run_id.clone(),
+    }
+}
+
+/// What one [`QueueDriver::poll`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverReport {
+    /// What runkon's runner did.
+    pub poll: PollReport,
+    /// The items whose base check started.
+    pub base_checks: Vec<String>,
+    /// What failed in the passes around it. A failure on one item doesn't stop the rest.
+    pub errors: Vec<String>,
+}
+
+impl DriverReport {
+    fn note(&mut self, message: String) {
+        tracing::warn!("queue: {message}");
+        self.errors.push(message);
+    }
+}
+
+/// One pass around a poll.
+type Pass =
+    fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
+
+/// runkon's runner with the passes it has no question for. One per process, like the runner:
+/// what it remembers between polls isn't stored, and a restart starts over.
+pub struct QueueDriver {
+    host: Arc<ConductorQueueHost>,
+    runner: ConductorRunner,
+    follow_ups: FollowUps,
+    last_outside_merge: Option<DateTime<Utc>>,
+    /// The waiting retries whose worktree has the base of the item they wait for.
+    base_merged: HashSet<(ItemId, ItemId)>,
+    not_ready_announced: Option<String>,
+    /// Whether the last poll left something to run; `None` before the first.
+    was_busy: Option<bool>,
+}
+
+impl QueueDriver {
+    /// A driver of `runner`, which was started with `host` and the host's queue store.
+    pub fn new(host: Arc<ConductorQueueHost>, runner: ConductorRunner) -> Self {
+        Self {
+            host,
+            runner,
+            follow_ups: FollowUps::default(),
+            last_outside_merge: None,
+            base_merged: HashSet::new(),
+            not_ready_announced: None,
+            was_busy: None,
+        }
+    }
+
+    pub fn runner(&self) -> &ConductorRunner {
+        &self.runner
+    }
+
+    /// One poll at `now`. The error of runkon's poll, after which the runner may have to stop,
+    /// is returned; what fails around it is in the report.
+    pub fn poll(&mut self, now: DateTime<Utc>) -> HostResult<DriverReport> {
+        let mut report = DriverReport::default();
+        let host = self.host.clone();
+        let conn = host.open().map_err(host_error)?;
+        host.begin_poll(&conn, now)?;
+
+        let before: [(&str, Pass); 7] = [
+            ("looking for merges made outside the queue", Self::adopt_outside_merges),
+            ("updating the items that wait behind another", Self::reconcile),
+            ("preparing the retries that wait for another item", Self::sync_released),
+            ("checking the items whose merge is held", Self::release_holds),
+            ("ending being-fixed marks", Self::expire_fixing_marks),
+            ("holding the PRs a person merges", Self::hold_merges),
+            ("running the base checks", Self::run_base_checks),
+        ];
+        for (what, pass) in before {
+            if let Err(e) = pass(self, &conn, now, &mut report) {
+                report.note(format!("{what}: {e}"));
+            }
+        }
+
+        report.poll = self.runner.poll_once(now)?;
+
+        let after: [(&str, Pass); 3] = [
+            ("queueing base checks", Self::queue_base_checks),
+            ("announcing the tickets that aren't ready", Self::notify_held),
+            ("checking for an empty queue", Self::notify_empty),
+        ];
+        for (what, pass) in after {
+            if let Err(e) = pass(self, &conn, now, &mut report) {
+                report.note(format!("{what}: {e}"));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Act on the base check in flight, if any, and start no other. False once there is none: a
+    /// process that stops waits for that, or it would leave a half-done merge in a worktree.
+    pub fn finish_base_check(&mut self) -> HostResult<bool> {
+        let conn = self.host.open().map_err(host_error)?;
+        let mut store = StoreHost {
+            host: &self.host,
+            conn: &conn,
+            errors: Vec::new(),
+        };
+        let events = self.follow_ups.poll_in_flight(&mut store);
+        for e in store.errors {
+            tracing::warn!("queue: {e}");
+        }
+        for event in events {
+            tracing::info!("queue: base check: {event:?}");
+        }
+        Ok(self.follow_ups.busy())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Before the poll
+    // -----------------------------------------------------------------------------------
+
+    /// GitHub is asked at most once every [`READINESS_EVERY`].
+    fn adopt_outside_merges(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        if self.last_outside_merge.is_some_and(|t| now - t < every) {
+            return Ok(());
+        }
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        let candidates: Vec<(&RunkonItem, &QueueItem)> = snapshot
+            .pairs()
+            .filter(|(_, v)| {
+                v.state == QueueState::Parked && v.parked_from == Some(ParkedFrom::Merge)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        self.last_outside_merge = Some(now);
+        for (item, view) in candidates {
+            if let Err(e) = self.adopt_one(conn, item, view, now) {
+                report.note(format!("checking whether {}'s PR merged: {e}", view.label()));
+            }
+        }
+        Ok(())
+    }
+
+    fn adopt_one(
+        &mut self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let repo = host.repo(conn, &view.repo_id).map_err(host_error)?;
+        let find_pr = || match view.worktree_id.as_deref() {
+            Some(worktree) => host.find_pr(conn, &view.repo_id, worktree),
+            None => Ok(None),
+        };
+        let found = host
+            .with_lookup(|lookup| outside_end(conn, lookup, &repo, view, find_pr))
+            .map_err(host_error)?;
+        match found {
+            Outside::Nothing => {}
+            Outside::Closed(pr) => {
+                tracing::info!(
+                    "queue: {}: held PR #{pr} was closed without merging",
+                    view.label()
+                );
+                host.park_failed(
+                    &item.id,
+                    view.merge_run_id.as_deref(),
+                    &closed_unmerged(pr),
+                    |p| {
+                        p.hold_merge = None;
+                        p.pr_number = Some(pr);
+                    },
+                )?;
+            }
+            Outside::Merged(pr) => {
+                tracing::info!(
+                    "queue: {}: PR #{pr} merged into {} outside the queue",
+                    view.label(),
+                    view.base_branch
+                );
+                host.update(&item.id, |item| {
+                    if item.is_done() {
+                        return Ok(Vec::new());
+                    }
+                    item.park = None;
+                    item.after = None;
+                    // Not `close_as_done`, which says a person closed it and not that it merged.
+                    item.phase = PhaseState::Done {
+                        closed_by_person: false,
+                        at: now,
+                    };
+                    let p = &mut item.payload;
+                    p.hold_merge = None;
+                    p.waits_behind = None;
+                    p.pr_number = p.pr_number.or(Some(pr));
+                    p.runs = runs_of(view);
+                    Ok(vec![QueueEvent::ItemDone {
+                        item: item.id,
+                        closed_by_person: false,
+                    }])
+                })?;
+                host.state().merged.push(view.clone());
+                // Queued now, so that its base's next merge waits for them in this poll.
+                self.queue_merged(conn)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        self.host.reconcile_waits(conn).map(|_| ())
+    }
+
+    /// Merge the new base into the worktree of each run retry whose other item is done, once. A
+    /// merge retry gets it from `verify-and-merge`.
+    fn sync_released(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        let waits: HashMap<ItemId, ItemId> = snapshot
+            .items
+            .iter()
+            .filter_map(|i| Some((i.id, i.after.as_ref()?.item)))
+            .collect();
+        self.base_merged
+            .retain(|(id, other)| waits.get(id) == Some(other));
+        for (item, view) in snapshot.pairs() {
+            let Some(after) = &item.after else {
+                continue;
+            };
+            let done = snapshot
+                .items
+                .iter()
+                .any(|other| other.id == after.item && other.is_done());
+            let merging = item
+                .next_phase()
+                .is_some_and(|phase| phase.as_str() == MERGE_PHASE);
+            if !done || merging || self.base_merged.contains(&(item.id, after.item)) {
+                continue;
+            }
+            let Some(worktree) =
+                item_worktree(conn, &host.config, view).map_err(host_error)?
+            else {
+                continue;
+            };
+            match host.launcher.merge_base(view, &worktree) {
+                Ok(()) => {
+                    self.base_merged.insert((item.id, after.item));
+                }
+                Err(e) => {
+                    let other = match &item.payload.after_ticket_id {
+                        Some(ticket) => ticket_label(conn, ticket).map_err(host_error)?,
+                        None => other_label(&snapshot, &after.item),
+                    };
+                    host.park_failed(
+                        &item.id,
+                        view.workflow_run_id.as_deref(),
+                        &base_not_merged(&view.base_branch, &other, &e),
+                        |_| {},
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_holds(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            let Some(hold) = item.payload.hold.as_ref().filter(|_| !item.is_done()) else {
+                continue;
+            };
+            if let Err(e) = self.judge_hold(conn, &snapshot, item, view, hold, now) {
+                report.note(format!("checking the hold on {}'s merge: {e}", view.label()));
+            }
+        }
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            let Some(reason) = &item.payload.hold_ended else {
+                continue;
+            };
+            if on_end(view.state) != EndAction::ParkNow {
+                continue;
+            }
+            if let Err(e) = host.park_failed(&item.id, None, reason, |p| p.hold_ended = None) {
+                report.note(format!("parking {}, whose hold ended: {e}", view.label()));
+            }
+        }
+        Ok(())
+    }
+
+    fn judge_hold(
+        &self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        item: &RunkonItem,
+        view: &QueueItem,
+        hold: &ItemHold,
+        now: DateTime<Utc>,
+    ) -> HostResult<()> {
+        let target = snapshot.views.iter().find(|v| v.id == hold.item_id);
+        let ended = match judge(target_status(target, now)) {
+            HoldVerdict::Wait => return Ok(()),
+            HoldVerdict::Release => None,
+            HoldVerdict::End(cause) => {
+                let other = ticket_label(conn, &hold.ticket_id).map_err(host_error)?;
+                Some(end_reason(&other, &view.label(), &cause))
+            }
+        };
+        self.host.edit(&item.id, |p| {
+            // A hold a person put meanwhile stays.
+            if p.hold.as_ref() == Some(hold) {
+                p.hold = None;
+                p.hold_ended = ended.clone();
+            }
+        })
+    }
+
+    fn expire_fixing_marks(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            let Some(mark) = view.being_fixed.as_ref().filter(|m| !m.counts_at(now)) else {
+                continue;
+            };
+            let cleared = host.update(&item.id, |item| {
+                if item.being_fixed_at(now).is_none() {
+                    item.clear_being_fixed();
+                }
+                Ok(Vec::new())
+            })?;
+            let Some(cleared) = cleared.filter(|i| i.being_fixed_at(now).is_none()) else {
+                continue;
+            };
+            let Some(park) = &cleared.park else {
+                continue;
+            };
+            let behind: Vec<String> = snapshot
+                .views
+                .iter()
+                .filter(|v| v.parked_on.as_deref() == Some(view.id.as_str()))
+                .map(QueueItem::label)
+                .collect();
+            let reason = mark_ran_out(mark, view.parked_reason.as_deref(), now);
+            host.announce_park(
+                conn,
+                &host.view(conn, &cleared)?,
+                &reason,
+                park.reason.run_id(),
+                None,
+                &behind,
+            );
+        }
+        Ok(())
+    }
+
+    /// A held item isn't parked: it needs no person. `queue hold` comes first, as its end may
+    /// park the item.
+    fn hold_merges(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            if view.state != QueueState::Approved || item.payload.hold.is_some() {
+                continue;
+            }
+            match merge_hold(conn, &host.config, view) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    tracing::info!(
+                        "queue: {}: held for a person to merge ({reason})",
+                        view.label()
+                    );
+                    host.edit(&item.id, |p| p.hold_merge = Some(reason.clone()))?;
+                }
+                Err(e) => host.park_failed(
+                    &item.id,
+                    view.merge_run_id.as_deref(),
+                    &unreadable_merge_holds(&e),
+                    |_| {},
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Act on the check in flight and start the next. Then tell the host which merges wait.
+    fn run_base_checks(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        let label = |id: &str| {
+            snapshot
+                .views
+                .iter()
+                .find(|v| v.id == id)
+                .map_or_else(|| id.to_string(), QueueItem::label)
+        };
+        let mut store = StoreHost {
+            host: &host,
+            conn,
+            errors: Vec::new(),
+        };
+        let events = self.follow_ups.step(&mut store);
+        for e in store.errors {
+            report.note(e);
+        }
+        for event in events {
+            match event {
+                FollowUpEvent::Started { item } => {
+                    tracing::info!("queue: {}: base check started", label(&item));
+                    report.base_checks.push(item);
+                }
+                FollowUpEvent::Errored { item, reason } => {
+                    report.note(format!("the base check of {}: {reason}", label(&item)));
+                }
+                FollowUpEvent::Failed {
+                    item,
+                    reason,
+                    park_error: Some(e),
+                } => report.note(format!(
+                    "parking {} after its base check failed ({reason}): {e}",
+                    label(&item)
+                )),
+                other => tracing::info!("queue: base check: {other:?}"),
+            }
+        }
+        let lanes: HashSet<String> = snapshot
+            .views
+            .iter()
+            .map(lane_key)
+            .filter(|lane| self.follow_ups.blocks(lane))
+            .collect();
+        let mut state = host.state();
+        state.base_check_busy = self.follow_ups.busy();
+        state.base_check_lanes = lanes;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // After the poll
+    // -----------------------------------------------------------------------------------
+
+    fn queue_base_checks(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        self.queue_merged(conn)
+    }
+
+    /// Queue a base check for each approved item on the base of every merge seen since the last
+    /// call.
+    fn queue_merged(&mut self, conn: &Connection) -> HostResult<()> {
+        let merged = std::mem::take(&mut self.host.state().merged);
+        if merged.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.host.snapshot(conn)?;
+        for item in &merged {
+            queue_checks_of(&mut self.follow_ups, snapshot.views.clone(), item);
+        }
+        Ok(())
+    }
+
+    /// One notice for all held tickets, once no check is left to do.
+    fn notify_held(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let snapshot = self.host.snapshot(conn)?;
+        if checks_pending(&snapshot.views) {
+            return Ok(());
+        }
+        let held: Vec<QueueItem> = snapshot
+            .views
+            .iter()
+            .filter(|v| park_kind_at(v, now) == Some(ParkKind::NotReady))
+            .cloned()
+            .collect();
+        if held.is_empty() {
+            return Ok(());
+        }
+        let key = held_key(&held);
+        if self.not_ready_announced.as_ref() != Some(&key) {
+            self.host.announce_not_ready(conn, &held, &key);
+            self.not_ready_announced = Some(key);
+        }
+        Ok(())
+    }
+
+    fn notify_empty(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let snapshot = self.host.snapshot(conn)?;
+        let busy = snapshot.views.iter().any(|v| item_left_to_run(v, now));
+        if self.was_busy.replace(busy) != Some(true) || busy {
+            return Ok(());
+        }
+        if let Some(summary) = empty_summary(&snapshot.views, now) {
+            self.host.announce_empty(conn, &summary);
+        }
+        Ok(())
+    }
+}
+
+fn other_label(snapshot: &Snapshot, id: &ItemId) -> String {
+    snapshot
+        .pairs()
+        .find(|(item, _)| item.id == *id)
+        .map_or_else(|| id.to_string(), |(_, view)| view.label())
+}
+
+/// The follow-up host over runkon's items.
+struct StoreHost<'a> {
+    host: &'a ConductorQueueHost,
+    conn: &'a Connection,
+    errors: Vec<String>,
+}
+
+impl StoreHost<'_> {
+    fn item(&self, id: &str) -> HostResult<Option<(RunkonItem, QueueItem)>> {
+        let Some(item) = self.host.get(&id.parse()?)? else {
+            return Ok(None);
+        };
+        let view = self.host.view(self.conn, &item)?;
+        Ok(Some((item, view)))
+    }
+
+    /// Still approved, with a worktree, no live merge run and no rule that holds it for a person
+    /// to merge.
+    fn needs_check(&self, id: &str) -> HostResult<bool> {
+        let Some((_, view)) = self.item(id)? else {
+            return Ok(false);
+        };
+        if view.state != QueueState::Approved || view.worktree_id.is_none() {
+            return Ok(false);
+        }
+        if let Some(run_id) = view.merge_run_id.as_deref() {
+            let class = classify_run(self.conn, run_id).map_err(host_error)?;
+            if matches!(class, RunClass::Live { .. }) {
+                return Ok(false);
+            }
+        }
+        Ok(matches!(
+            merge_hold(self.conn, &self.host.config, &view),
+            Ok(None)
+        ))
+    }
+
+    fn park_item(&self, id: &str, reason: &str) -> HostResult<()> {
+        let Some((item, view)) = self.item(id)? else {
+            return Ok(());
+        };
+        // Something else moved it while the check ran: where it is now decides.
+        if view.state != QueueState::Approved {
+            return Ok(());
+        }
+        let reason = park_reason(&view.base_branch, reason);
+        // After an approval the item still names the refused run; this park has none.
+        self.host
+            .park_failed(&item.id, None, &reason, |p| p.runs.merge = None)
+    }
+}
+
+impl FollowUpHost for StoreHost<'_> {
+    fn eligible(&mut self, _lane: &str, item: &str) -> bool {
+        self.needs_check(item).unwrap_or_else(|e| {
+            self.errors
+                .push(format!("deciding whether {item} needs a base check: {e}"));
+            false
+        })
+    }
+
+    /// Free while no merge runs, in any repo. One that waits at a gate leaves it free.
+    fn lane_free(&mut self, _lane: &str) -> bool {
+        match self.host.snapshot(self.conn) {
+            Ok(snapshot) => !snapshot
+                .views
+                .iter()
+                .any(|v| v.state == QueueState::Merging && !snapshot.merge_at_gate(&v.id)),
+            Err(e) => {
+                self.errors
+                    .push(format!("reading the merges before a base check: {e}"));
+                false
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        _lane: &str,
+        item: &str,
+    ) -> std::result::Result<Box<dyn PendingCheck>, String> {
+        let (_, view) = self
+            .item(item)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{item} left the queue"))?;
+        let worktree = item_worktree(self.conn, &self.host.config, &view)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no worktree recorded for {}", view.label()))?;
+        self.host
+            .launcher
+            .start_base_check(&view, &worktree)
+            .map_err(|e| e.to_string())
+    }
+
+    fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String> {
+        self.park_item(item, reason).map_err(|e| e.to_string())
+    }
+}

@@ -1,6 +1,7 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
 //! person (#3496, #3497, #3891), or has nothing left to run (#3497). `queue.items_not_ready`:
-//! the queue's check held new tickets as not ready, all announced together (#3872).
+//! the queue's check held new tickets as not ready, all announced together (#3872). `pool.*` and
+//! `run.*`: places in the queue's pools, for the queue on runkon-queue (#4020).
 
 use std::sync::Arc;
 
@@ -9,7 +10,10 @@ use runkon_notify::{DedupStore, Event, Severity};
 use crate::config::NotificationConfig;
 use crate::waits::PersonRequestKind;
 
-use super::catalog::{QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED};
+use super::catalog::{
+    POOL_GRANTED, POOL_WAITING, QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED, RUN_RESUMED,
+    RUN_SUSPENDED,
+};
 use super::{notification_sink_configured, NotifyHooks};
 
 /// What a `queue.item_parked` event describes.
@@ -220,6 +224,85 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
         .into_iter()
         .collect(),
     }
+}
+
+/// What a `pool.*` or `run.*` event describes (#4020): where a run or a queue item stands with
+/// the places of the queue's pools. A value that doesn't apply is empty.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolOrRunEvent<'a> {
+    /// One of the four names in [`super::catalog`].
+    pub name: &'a str,
+    pub repo_slug: &'a str,
+    /// The ticket's source id.
+    pub ticket: &'a str,
+    pub pool: &'a str,
+    pub run_id: &'a str,
+    pub step: &'a str,
+    /// Why a run was resumed. Only `run.resumed` has it.
+    pub reason: &'a str,
+}
+
+/// Build the event `args` describes.
+pub(crate) fn pool_or_run_event(args: &PoolOrRunEvent<'_>) -> Event {
+    let who = match (args.ticket, args.run_id) {
+        ("", run_id) => format!("Run {run_id}"),
+        (ticket, _) => format!("{}#{ticket}", args.repo_slug),
+    };
+    let (title, body) = match args.name {
+        POOL_GRANTED => (
+            "Conductor \u{2014} Pool place granted",
+            format!("{who} got a place in pool {}", args.pool),
+        ),
+        POOL_WAITING => (
+            "Conductor \u{2014} Waiting for a pool place",
+            format!("{who} waits for a place in pool {}", args.pool),
+        ),
+        RUN_SUSPENDED => (
+            "Conductor \u{2014} Run suspended",
+            format!("{who}'s run waits for a place in pool {}", args.pool),
+        ),
+        _ => (
+            "Conductor \u{2014} Run resumed",
+            format!("{who}'s run was resumed ({})", args.reason),
+        ),
+    };
+    let mut fields: std::collections::HashMap<String, String> = [
+        ("repo_slug", args.repo_slug),
+        ("ticket", args.ticket),
+        ("pool", args.pool),
+        ("run_id", args.run_id),
+        ("step", args.step),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    if args.name == RUN_RESUMED {
+        fields.insert("reason".into(), args.reason.to_string());
+    }
+    fields.insert("timestamp".into(), chrono::Utc::now().to_rfc3339());
+    Event {
+        kind: args.name.into(),
+        title: title.into(),
+        body,
+        severity: Severity::Info,
+        fields,
+    }
+}
+
+/// Fire the event `args` describes, to the hooks that ask for it by name or prefix
+/// ([`super::catalog::opts_in`]). Not deduped: a run may wait and go on many times. Does nothing
+/// when no notification sink is configured.
+pub fn fire_pool_or_run_event(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    args: &PoolOrRunEvent<'_>,
+) {
+    if !notification_sink_configured(config, notify_hooks) {
+        return;
+    }
+    let event = pool_or_run_event(args);
+    notify_hooks.runner_for(conn, &event).fire(&event);
 }
 
 /// Fire `event` of `kind` through the configured sinks, deduped on `(dedup_key, kind)`. Does

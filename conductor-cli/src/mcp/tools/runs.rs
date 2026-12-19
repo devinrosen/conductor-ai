@@ -411,6 +411,7 @@ pub(super) fn tool_resume_run(
         model,
         db_path: Some(conductor.conn_db_path()),
         usage_admission,
+        queue: None,
     };
     let launched = match crate::background::launch::launch(&spec) {
         Ok(l) => l,

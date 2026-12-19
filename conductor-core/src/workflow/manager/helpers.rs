@@ -257,6 +257,7 @@ mod tests {
             run.waiting_on,
             Some(WaitingOn::Person(GateWait {
                 run_id: "run1".into(),
+                step_id: None,
                 gate_name: "plan-review".into(),
                 kind: GateKind::HumanReview,
                 prompt: Some("p".into()),
@@ -284,6 +285,7 @@ mod tests {
     fn a_new_shape_value_reads_as_no_blocked_on_in_0_33() {
         let new_shape = serde_json::to_string(&WaitingOn::Person(GateWait {
             run_id: "run1".into(),
+            step_id: None,
             gate_name: "plan-review".into(),
             kind: GateKind::HumanReview,
             prompt: Some("p".into()),

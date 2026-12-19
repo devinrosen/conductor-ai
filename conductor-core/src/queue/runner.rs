@@ -1059,39 +1059,25 @@ fn adopt_outside_merges(
         }
         let label = item.label();
         let adopted = (|| -> Result<Outside> {
-            let own = readiness::own_pr_of(conn, item.pr_number, item.worktree_id.as_deref())?;
             let repo = repos.get_by_id(&item.repo_id)?;
-            let Some(n) = readiness::merged_own_pr(host.lookup(), &repo, &own, &item.base_branch)?
-            else {
-                // A held PR that was closed unmerged leaves the hold (#3920).
-                if super::park_kind(item) != Some(ParkKind::Held) {
-                    return Ok(Outside::Nothing);
+            let found = outside_end(conn, host.lookup(), &repo, item, || {
+                record_pr_number(conn, config, host, item)?;
+                Ok(super::get_item(conn, &item.id)?.pr_number)
+            })?;
+            match found {
+                Outside::Nothing => {}
+                Outside::Closed(pr) => {
+                    let item = super::get_item(conn, &item.id)?;
+                    park_merge(conn, config, host, &item, &closed_unmerged(pr), false)?;
                 }
-                if item.pr_number.is_none() {
-                    record_pr_number(conn, config, host, item)?;
+                Outside::Merged(n) => {
+                    if item.pr_number.is_none() {
+                        set_pr_number(conn, &item.id, n)?;
+                    }
+                    set_state(conn, &item.id, QueueState::Merged, None)?;
                 }
-                let item = super::get_item(conn, &item.id)?;
-                let Some(pr) = item.pr_number else {
-                    return Ok(Outside::Nothing);
-                };
-                if !host.lookup().closed_unmerged_pr(&repo, pr)? {
-                    return Ok(Outside::Nothing);
-                }
-                park_merge(
-                    conn,
-                    config,
-                    host,
-                    &item,
-                    &format!("PR #{pr} was closed without merging"),
-                    false,
-                )?;
-                return Ok(Outside::Closed(pr));
-            };
-            if item.pr_number.is_none() {
-                set_pr_number(conn, &item.id, n)?;
             }
-            set_state(conn, &item.id, QueueState::Merged, None)?;
-            Ok(Outside::Merged(n))
+            Ok(found)
         })();
         // The other approved items on its base get the new base before their turn (#3934).
         if matches!(adopted, Ok(Outside::Merged(_))) {
@@ -1116,8 +1102,41 @@ fn adopt_outside_merges(
     Ok(())
 }
 
-/// What [`adopt_outside_merges`] found about one merge-parked item's PR.
-enum Outside {
+/// What became of the PR of `item`, which is parked at merge, outside the queue. `find_pr` asks
+/// for the PR's number when the item has none.
+pub(super) fn outside_end(
+    conn: &Connection,
+    lookup: &dyn MergeLookup,
+    repo: &Repo,
+    item: &QueueItem,
+    find_pr: impl FnOnce() -> Result<Option<i64>>,
+) -> Result<Outside> {
+    let own = readiness::own_pr_of(conn, item.pr_number, item.worktree_id.as_deref())?;
+    if let Some(n) = readiness::merged_own_pr(lookup, repo, &own, &item.base_branch)? {
+        return Ok(Outside::Merged(n));
+    }
+    // A held PR that was closed unmerged leaves the hold (#3920).
+    if super::park_kind(item) != Some(ParkKind::Held) {
+        return Ok(Outside::Nothing);
+    }
+    let pr = match item.pr_number {
+        Some(pr) => Some(pr),
+        None => find_pr()?,
+    };
+    match pr {
+        Some(pr) if lookup.closed_unmerged_pr(repo, pr)? => Ok(Outside::Closed(pr)),
+        _ => Ok(Outside::Nothing),
+    }
+}
+
+/// The reason a held item parks with once its PR `pr` was closed without merging.
+pub(super) fn closed_unmerged(pr: i64) -> String {
+    format!("PR #{pr} was closed without merging")
+}
+
+/// What [`outside_end`] found about one merge-parked item's PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outside {
     Nothing,
     /// Merged into its base outside the queue: the item is `merged`.
     Merged(i64),
@@ -1197,17 +1216,25 @@ fn check_queue_empty(
     if busy || was_busy != Some(true) || items.is_empty() {
         return Ok(());
     }
+    if let Some(summary) = empty_summary(&items, now) {
+        host.notify_queue_empty(conn, config, &summary);
+    }
+    Ok(())
+}
+
+/// What `queue.empty` says about `items` at `now`, all of them, once nothing is left to run.
+/// `None` for an empty list.
+pub(super) fn empty_summary(items: &[QueueItem], now: DateTime<Utc>) -> Option<QueueEmptySummary> {
+    let newest = items
+        .iter()
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))?;
     let count = |s: QueueState| items.iter().filter(|i| i.state == s).count();
     let parked: Vec<&QueueItem> = items
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
     let buckets = ParkedBuckets::of(&parked, now);
-    let newest = items
-        .iter()
-        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
-        .expect("items is not empty");
-    let summary = QueueEmptySummary {
+    Some(QueueEmptySummary {
         merged: count(QueueState::Merged),
         closed: count(QueueState::Closed),
         parked: parked.len(),
@@ -1215,9 +1242,7 @@ fn check_queue_empty(
         parked_tickets: parked.iter().map(|i| i.label()).collect(),
         buckets,
         dedup_key: format!("{}:{}", newest.id, newest.updated_at),
-    };
-    host.notify_queue_empty(conn, config, &summary);
-    Ok(())
+    })
 }
 
 pub(super) fn note_error(report: &mut TickReport, message: String) {
@@ -1235,7 +1260,7 @@ fn watch_item(
     state: &mut RunnerState,
     item: &QueueItem,
 ) -> Result<bool> {
-    use crate::workflow::{classify_run, failed_step_message, find_failed_step, RunClass};
+    use crate::workflow::{classify_run, RunClass};
 
     let Some(run_id) = item.workflow_run_id.as_deref() else {
         return attach_unrecorded_run(conn, host, item, RunKind::Start);
@@ -1275,14 +1300,6 @@ fn watch_item(
         }
     }
     state.reopening.remove(&item.id);
-    // The plan found the ticket already fixed (#3891): no PR, and nothing failed. A person
-    // confirms and closes it, or starts it over.
-    if matches!(class, RunClass::Completed) {
-        if let Some(found) = AlreadyFixed::from_run(conn, run_id, &item.base_branch)? {
-            park_already_fixed(conn, config, host, item, &found)?;
-            return Ok(true);
-        }
-    }
     match class {
         RunClass::Live { gated } => {
             // Read after `classify_run`: an answer that landed in between shows up here, so it
@@ -1305,24 +1322,6 @@ fn watch_item(
             set_state(conn, &item.id, QueueState::Running, None)?;
             Ok(true)
         }
-        RunClass::Completed => match review_verdict(conn, run_id)? {
-            ReviewVerdict::Approved | ReviewVerdict::Accepted => {
-                record_pr_number(conn, config, host, item)?;
-                // A PR a person merges is held, never `approved` (#3920): as `approved` it
-                // would hold the ready items for its base.
-                if !hold_if_person_merges(conn, config, host, item)? {
-                    set_state(conn, &item.id, QueueState::Approved, None)?;
-                }
-                Ok(true)
-            }
-            ReviewVerdict::NotApproved(cause) => {
-                let reason = "the run completed without an approved review";
-                match cause {
-                    Some(cause) => park_run(&format!("{reason} ({cause})"), None),
-                    None => park_run(reason, None),
-                }
-            }
-        },
         // A usage-limit failure with a resume coming is the #3492 waiter's: the run will
         // come back, so the item keeps its slot.
         RunClass::Failed {
@@ -1337,31 +1336,109 @@ fn watch_item(
         }
         // Its engine died: `recover_runs` brings it back, or parks it.
         RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => Ok(false),
+        class => match run_end(conn, run_id, &item.base_branch, class)? {
+            RunEnd::GoesOn => Ok(false),
+            RunEnd::AlreadyFixed(found) => {
+                park_already_fixed(conn, config, host, item, &found)?;
+                Ok(true)
+            }
+            RunEnd::Approved => {
+                record_pr_number(conn, config, host, item)?;
+                // A PR a person merges is held, never `approved` (#3920): as `approved` it
+                // would hold the ready items for its base.
+                if !hold_if_person_merges(conn, config, host, item)? {
+                    set_state(conn, &item.id, QueueState::Approved, None)?;
+                }
+                Ok(true)
+            }
+            RunEnd::Failed {
+                reason,
+                failed_step,
+            } => park_run(&reason, failed_step.as_deref()),
+        },
+    }
+}
+
+/// How a ticket run ended, for its item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunEnd {
+    /// It hasn't ended, or it comes back on its own.
+    GoesOn,
+    /// Its PR is approved, by a review or by a person.
+    Approved,
+    /// The plan found the ticket already fixed (#3891): no PR, and nothing failed. A person
+    /// confirms and closes it, or starts it over.
+    AlreadyFixed(AlreadyFixed),
+    /// It failed, stopped (#3747), was cancelled, is gone or never got an approved review: the
+    /// item parks with `reason`.
+    Failed {
+        reason: String,
+        failed_step: Option<String>,
+    },
+}
+
+/// How the ticket run `run_id`, which is in `class`, ended. Whether a dead engine brings it back
+/// is the caller's to say: here it failed.
+pub(super) fn run_end(
+    conn: &Connection,
+    run_id: &str,
+    base_branch: &str,
+    class: crate::workflow::RunClass,
+) -> Result<RunEnd> {
+    use crate::workflow::{failed_step_message, find_failed_step, RunClass};
+
+    let failed = |reason: &str| RunEnd::Failed {
+        reason: reason.to_string(),
+        failed_step: None,
+    };
+    Ok(match class {
+        RunClass::Live { .. }
+        | RunClass::Failed {
+            pending_resume: true,
+            ..
+        } => RunEnd::GoesOn,
+        RunClass::Completed => {
+            if let Some(found) = AlreadyFixed::from_run(conn, run_id, base_branch)? {
+                return Ok(RunEnd::AlreadyFixed(found));
+            }
+            match review_verdict(conn, run_id)? {
+                ReviewVerdict::Approved | ReviewVerdict::Accepted => RunEnd::Approved,
+                ReviewVerdict::NotApproved(cause) => {
+                    let cause = cause.map(|c| format!(" ({c})")).unwrap_or_default();
+                    failed(&format!(
+                        "the run completed without an approved review{cause}"
+                    ))
+                }
+            }
+        }
         RunClass::Failed {
             pending_resume: false,
             reason,
         } => {
             let step = find_failed_step(conn, run_id, 0);
             let message = failed_step_message(conn, run_id).unwrap_or(reason);
-            let reason = match &step {
-                Some(step) => format!("failed at {step}: {message}"),
-                None => format!("the run failed: {message}"),
-            };
-            park_run(&reason, step.as_deref())
+            RunEnd::Failed {
+                reason: match &step {
+                    Some(step) => format!("failed at {step}: {message}"),
+                    None => format!("the run failed: {message}"),
+                },
+                failed_step: step,
+            }
         }
-        // A deliberate stop (#3747) parks the item with its reason. It is never a
-        // usage-limit wait, so nothing resumes it on its own.
+        // It is never a usage-limit wait, so nothing resumes it on its own.
         RunClass::Stopped { reason } => {
             let step = find_failed_step(conn, run_id, 0);
-            let reason = match &step {
-                Some(step) => format!("stopped at {step}: {reason}"),
-                None => format!("the run stopped: {reason}"),
-            };
-            park_run(&reason, step.as_deref())
+            RunEnd::Failed {
+                reason: match &step {
+                    Some(step) => format!("stopped at {step}: {reason}"),
+                    None => format!("the run stopped: {reason}"),
+                },
+                failed_step: step,
+            }
         }
-        RunClass::Cancelled => park_run("the run was cancelled", None),
-        RunClass::Missing => park_run("the run no longer exists", None),
-    }
+        RunClass::Cancelled => failed("the run was cancelled"),
+        RunClass::Missing => failed("the run no longer exists"),
+    })
 }
 
 /// Record the PR the item's worktree branch has, when GitHub can say.
@@ -1682,6 +1759,14 @@ pub(super) fn merge_hold(
         .map(|r| r.reason))
 }
 
+/// The reason an item parks with when [`merge_hold`] can't read the rules.
+pub(super) fn unreadable_merge_holds(e: &ConductorError) -> String {
+    format!(
+        "couldn't read the merge holds in .conductor/pipeline.toml: {e}; fix them, then \
+         `conductor queue retry`"
+    )
+}
+
 /// Hold `item` when a person merges its PR (#3920): park it as held, with no notification
 /// (it needs no person, and isn't a root: its dependents stay pending until its PR merges).
 /// When the rules can't be read, park it as a failed merge, which notifies: a person fixes
@@ -1719,10 +1804,7 @@ fn hold_if_person_merges(
                 config,
                 host,
                 &item,
-                &format!(
-                    "couldn't read the merge holds in .conductor/pipeline.toml: {e}; fix them, \
-                     then `conductor queue retry`"
-                ),
+                &unreadable_merge_holds(&e),
                 false,
             )?;
             Ok(true)
@@ -1740,7 +1822,7 @@ fn watch_merging(
     item: &QueueItem,
     report: &mut TickReport,
 ) -> Result<bool> {
-    use crate::workflow::{classify_run, failed_step_message, RunClass};
+    use crate::workflow::{classify_run, RunClass};
 
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return attach_unrecorded_run(conn, host, item, RunKind::Merge);
@@ -1753,19 +1835,63 @@ fn watch_merging(
             state.recoveries.remove(&item.id);
             Ok(false)
         }
-        RunClass::Completed => {
-            set_state(conn, &item.id, QueueState::Merged, None)?;
-            // The other approved items on its base get the new base before their turn (#3934).
-            base_check::on_merged(conn, state, item, report);
-            Ok(true)
-        }
-        // A usage-limit failure with a resume pending is the #3492 waiter's.
+        // Its engine died: `recover_runs` brings it back, or parks it.
         RunClass::Failed {
+            pending_resume: false,
+            ..
+        } if failed_by_dead_engine(conn, run_id)? => Ok(false),
+        class => match merge_end(conn, run_id, &item.label(), class) {
+            MergeEnd::GoesOn => Ok(false),
+            MergeEnd::Merged => {
+                set_state(conn, &item.id, QueueState::Merged, None)?;
+                // The other approved items on its base get the new base before their turn
+                // (#3934).
+                base_check::on_merged(conn, state, item, report);
+                Ok(true)
+            }
+            MergeEnd::NeedsSignOff(reason) => {
+                park_merge(conn, config, host, item, &reason, true)?;
+                Ok(true)
+            }
+            MergeEnd::Failed(reason) => {
+                park_merge(conn, config, host, item, &reason, false)?;
+                Ok(true)
+            }
+        },
+    }
+}
+
+/// How a `verify-and-merge` run ended, for its item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MergeEnd {
+    /// It hasn't ended, or its usage-limit resume is coming (#3492).
+    GoesOn,
+    /// The PR merged.
+    Merged,
+    /// It refused a review posted as a COMMENT: the item parks with this reason and waits for a
+    /// person's sign-off.
+    NeedsSignOff(String),
+    /// The item parks with this reason.
+    Failed(String),
+}
+
+/// How the `verify-and-merge` run `run_id` of the item `label`, which is in `class`, ended.
+/// Whether a dead engine brings it back is the caller's to say: here it failed.
+pub(super) fn merge_end(
+    conn: &Connection,
+    run_id: &str,
+    label: &str,
+    class: crate::workflow::RunClass,
+) -> MergeEnd {
+    use crate::workflow::{failed_step_message, RunClass};
+
+    match class {
+        RunClass::Live { .. }
+        | RunClass::Failed {
             pending_resume: true,
             ..
-        } => Ok(false),
-        // Its engine died: `recover_runs` brings it back, or parks it.
-        RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => Ok(false),
+        } => MergeEnd::GoesOn,
+        RunClass::Completed => MergeEnd::Merged,
         // A refusal stops the run (`FLOW_STOP:`, #3747); a legacy `conductor-stop:` refusal
         // or an error fails it. Both park the item, and the sign-off refusal asks for one.
         RunClass::Failed {
@@ -1775,44 +1901,18 @@ fn watch_merging(
         | RunClass::Stopped { reason } => {
             let refusal = failed_step_message(conn, run_id).unwrap_or(reason);
             if refusal.contains(SIGN_OFF_REFUSAL) && !refusal.starts_with(GATE_REJECTION) {
-                let reason = format!(
+                MergeEnd::NeedsSignOff(format!(
                     "needs sign-off: the review was posted as a COMMENT; run \
-                     `conductor queue approve {}` to verify and merge",
-                    item.label()
-                );
-                park_merge(conn, config, host, item, &reason, true)?;
+                     `conductor queue approve {label}` to verify and merge"
+                ))
+            } else if refusal.starts_with("verify-and-merge:") {
+                MergeEnd::Failed(refusal)
             } else {
-                let reason = if refusal.starts_with("verify-and-merge:") {
-                    refusal
-                } else {
-                    format!("verify-and-merge: {refusal}")
-                };
-                park_merge(conn, config, host, item, &reason, false)?;
+                MergeEnd::Failed(format!("verify-and-merge: {refusal}"))
             }
-            Ok(true)
         }
-        RunClass::Cancelled => {
-            park_merge(
-                conn,
-                config,
-                host,
-                item,
-                "the verify-and-merge run was cancelled",
-                false,
-            )?;
-            Ok(true)
-        }
-        RunClass::Missing => {
-            park_merge(
-                conn,
-                config,
-                host,
-                item,
-                "the verify-and-merge run no longer exists",
-                false,
-            )?;
-            Ok(true)
-        }
+        RunClass::Cancelled => MergeEnd::Failed("the verify-and-merge run was cancelled".into()),
+        RunClass::Missing => MergeEnd::Failed("the verify-and-merge run no longer exists".into()),
     }
 }
 
@@ -2069,26 +2169,10 @@ fn merge_item(
     if !claim_merge(conn, &item.id)? {
         return Err(StartError::NoSlot);
     }
-    let mut inputs = HashMap::new();
-    if item.sign_off == Some(SignOff::Given) {
-        inputs.insert("sign_off".to_string(), "true".to_string());
-    }
-    match super::merge_def(conn, config, item) {
-        Ok(def) if def.inputs.iter().any(|i| i.name == ASK_SIGN_OFF_INPUT) => {
-            inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
-        }
-        Ok(_) => {}
-        // The launch reports a definition it can't load. Without the input, a withheld review is
-        // only refused as before.
-        Err(e) => tracing::warn!(
-            "{label}: couldn't load {MERGE_WORKFLOW} to see whether it has the \
-             {ASK_SIGN_OFF_INPUT} input: {e}"
-        ),
-    }
     let request = LaunchRequest {
         item,
         workflow: MERGE_WORKFLOW,
-        inputs,
+        inputs: merge_inputs(conn, config, item),
     };
     match host.launch(conn, config, &request, &repo, &worktree, &admitted) {
         Ok(run_id) => {
@@ -2103,6 +2187,33 @@ fn merge_item(
             )))
         }
     }
+}
+
+/// The inputs of `item`'s `verify-and-merge` run besides its ticket: a person's sign-off, and
+/// that the run may ask for one at its own gate, when the workflow declares that input.
+pub(super) fn merge_inputs(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> HashMap<String, String> {
+    let mut inputs = HashMap::new();
+    if item.sign_off == Some(SignOff::Given) {
+        inputs.insert("sign_off".to_string(), "true".to_string());
+    }
+    match super::merge_def(conn, config, item) {
+        Ok(def) if def.inputs.iter().any(|i| i.name == ASK_SIGN_OFF_INPUT) => {
+            inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
+        }
+        Ok(_) => {}
+        // The launch reports a definition it can't load. Without the input, a withheld review is
+        // only refused as before.
+        Err(e) => tracing::warn!(
+            "{}: couldn't load {MERGE_WORKFLOW} to see whether it has the \
+             {ASK_SIGN_OFF_INPUT} input: {e}",
+            item.label()
+        ),
+    }
+    inputs
 }
 
 /// Start `ready` items, in queue order, while fewer than `max_concurrent` are running. An item
@@ -2282,6 +2393,13 @@ pub(super) fn admit_or_hold(
     )
 }
 
+/// Until when a usage refusal holds launches: the window's reset, or [`DEFAULT_HOLD_SECS`] when
+/// that isn't known.
+pub(super) fn held_until(refused: &AdmissionDecision, now: DateTime<Utc>) -> DateTime<Utc> {
+    crate::usage::waiter::refusal_reset(refused, now)
+        .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS))
+}
+
 /// Turn the outcome of an admission check for a launch of `kind` into a hold (a refusal) or
 /// the end of the holds it shows are over.
 fn hold_on_refusal<T>(
@@ -2296,9 +2414,7 @@ fn hold_on_refusal<T>(
         Ok(d) => d,
         Err(ConductorError::UsageAdmissionRefused(d)) => {
             let now = host.now();
-            let until = crate::usage::waiter::refusal_reset(&d, now)
-                .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
-            state.hold(conn, kind, until, &d.message)?;
+            state.hold(conn, kind, held_until(&d, now), &d.message)?;
             return Err(StartError::Held);
         }
         Err(e) => {

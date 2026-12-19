@@ -13,6 +13,9 @@ mod handlers;
 mod helpers;
 mod mcp;
 mod queue_host;
+// Only its tests use it until #4021 starts the queue's runner with it.
+#[allow(dead_code)]
+mod queue_launcher;
 mod setup;
 
 use commands::{

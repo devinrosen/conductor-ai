@@ -82,7 +82,7 @@ pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// fetch once.
 pub const CHECKOUT_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// The most held tickets re-read from GitHub in one tick; the others wait for the next.
-const MAX_REREADS_PER_TICK: usize = 2;
+pub(super) const MAX_REREADS_PER_TICK: usize = 2;
 /// The longest park reason a held ticket gets; its full questions are in `check.questions`.
 const REASON_MAX_CHARS: usize = 200;
 
@@ -672,8 +672,6 @@ fn watch_check(
     state: &mut RunnerState,
     item: &QueueItem,
 ) -> Result<bool> {
-    use crate::workflow::{classify_run, failed_step_message, RunClass};
-
     let check = item.check.as_ref().expect("a checking item has a check");
     let fingerprint = check.fingerprint.clone().unwrap_or_default();
     let Some(run_id) = check.run_id.as_deref() else {
@@ -687,25 +685,9 @@ fn watch_check(
         )?;
         return Ok(true);
     };
-    match classify_run(conn, run_id)? {
-        // A usage-limit resume is coming: the check isn't over.
-        RunClass::Live { .. }
-        | RunClass::Failed {
-            pending_resume: true,
-            ..
-        } => Ok(false),
-        RunClass::Completed => {
-            let Some((verdict, questions)) = run_verdict(conn, run_id)? else {
-                fail(
-                    conn,
-                    item,
-                    &format!(
-                        "not checked: the check run {run_id} ended without a verdict; it \
-                         starts unchecked"
-                    ),
-                )?;
-                return Ok(true);
-            };
+    match check_end(conn, run_id, crate::workflow::classify_run(conn, run_id)?)? {
+        CheckEnd::GoesOn => Ok(false),
+        CheckEnd::Answered { verdict, questions } => {
             let stored = StoredVerdict {
                 fingerprint,
                 verdict,
@@ -717,50 +699,106 @@ fn watch_check(
             apply_verdict(conn, item, &stored)?;
             Ok(true)
         }
-        RunClass::Failed { reason, .. } => {
-            let message = failed_step_message(conn, run_id).unwrap_or(reason);
-            // A usage limit is no verdict and no failure of the check: check it again once the
-            // window resets.
-            if let Some(reset) = crate::usage::limit::is_usage_limit_text(&message) {
-                let now = host.now();
-                let until = reset.unwrap_or_else(|| {
-                    now + chrono::Duration::seconds(super::runner::DEFAULT_HOLD_SECS)
-                });
-                state.hold(conn, HoldKind::Run, until, &message)?;
-                set_check(
-                    conn,
-                    &item.id,
-                    CheckState::Due,
-                    None,
-                    None,
-                    check.fingerprint.as_deref(),
-                )?;
-                return Ok(true);
-            }
-            fail(
+        // Check it again once the window resets.
+        CheckEnd::UsageLimit { reset, message } => {
+            let until = reset.unwrap_or_else(|| {
+                host.now() + chrono::Duration::seconds(super::runner::DEFAULT_HOLD_SECS)
+            });
+            state.hold(conn, HoldKind::Run, until, &message)?;
+            set_check(
                 conn,
-                item,
-                &format!("not checked: the check run failed: {}", one_line(&message)),
+                &item.id,
+                CheckState::Due,
+                None,
+                None,
+                check.fingerprint.as_deref(),
             )?;
             Ok(true)
         }
-        RunClass::Stopped { reason } => {
-            fail(
-                conn,
-                item,
-                &format!("not checked: the check run stopped: {}", one_line(&reason)),
-            )?;
-            Ok(true)
-        }
-        RunClass::Cancelled => {
-            fail(conn, item, "not checked: the check run was cancelled")?;
-            Ok(true)
-        }
-        RunClass::Missing => {
-            fail(conn, item, "not checked: the check run no longer exists")?;
+        CheckEnd::NotChecked(note) => {
+            fail(conn, item, &note)?;
             Ok(true)
         }
     }
+}
+
+/// How a check run ended, for its ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CheckEnd {
+    /// It hasn't ended, or its usage-limit resume is coming.
+    GoesOn,
+    Answered {
+        verdict: Verdict,
+        questions: Option<String>,
+    },
+    /// It hit a usage limit, which is no verdict and no failure of the check. `reset` is when
+    /// the window resets, if the message says.
+    UsageLimit {
+        reset: Option<DateTime<Utc>>,
+        message: String,
+    },
+    /// It gave no verdict, for the reason in this note: the ticket goes on unchecked.
+    NotChecked(String),
+}
+
+/// How the check run `run_id`, which is in `class`, ended.
+pub(super) fn check_end(
+    conn: &Connection,
+    run_id: &str,
+    class: crate::workflow::RunClass,
+) -> Result<CheckEnd> {
+    use crate::workflow::{failed_step_message, RunClass};
+
+    Ok(match class {
+        RunClass::Live { .. }
+        | RunClass::Failed {
+            pending_resume: true,
+            ..
+        } => CheckEnd::GoesOn,
+        RunClass::Completed => match run_verdict(conn, run_id)? {
+            Some((verdict, questions)) => CheckEnd::Answered { verdict, questions },
+            None => CheckEnd::NotChecked(format!(
+                "not checked: the check run {run_id} ended without a verdict; it starts unchecked"
+            )),
+        },
+        RunClass::Failed { reason, .. } => {
+            let message = failed_step_message(conn, run_id).unwrap_or(reason);
+            match crate::usage::limit::is_usage_limit_text(&message) {
+                Some(reset) => CheckEnd::UsageLimit { reset, message },
+                None => CheckEnd::NotChecked(format!(
+                    "not checked: the check run failed: {}",
+                    one_line(&message)
+                )),
+            }
+        }
+        RunClass::Stopped { reason } => CheckEnd::NotChecked(format!(
+            "not checked: the check run stopped: {}",
+            one_line(&reason)
+        )),
+        RunClass::Cancelled => CheckEnd::NotChecked("not checked: the check run was cancelled".into()),
+        RunClass::Missing => CheckEnd::NotChecked(CHECK_RUN_GONE.into()),
+    })
+}
+
+/// [`CheckEnd::NotChecked`]'s note for a check run whose row is gone.
+pub(super) const CHECK_RUN_GONE: &str = "not checked: the check run no longer exists";
+/// The note of a ticket that isn't on GitHub.
+pub(super) const ONLY_GITHUB: &str =
+    "not checked: only GitHub tickets are checked; it starts unchecked";
+
+/// The note of a ticket that couldn't be read before its check.
+pub(super) fn unreadable_ticket(e: &ConductorError) -> String {
+    format!("not checked: couldn't read the ticket: {e}; it starts unchecked")
+}
+
+/// The note of a ticket whose check run couldn't start.
+pub(super) fn check_not_started(e: &str) -> String {
+    format!("not checked: the {CHECK_WORKFLOW} run couldn't start: {e}; it starts unchecked")
+}
+
+/// The note of a held ticket that couldn't be read again.
+pub(super) fn unread_change(e: &ConductorError) -> String {
+    format!("couldn't re-read the ticket for a change: {e}")
 }
 
 fn one_line(s: &str) -> &str {
@@ -833,7 +871,7 @@ pub(super) fn refresh_held(
         let fingerprint = match current {
             Ok(f) => f,
             Err(e) => {
-                let note = format!("couldn't re-read the ticket for a change: {e}");
+                let note = unread_change(&e);
                 if check.note.as_deref() != Some(note.as_str()) {
                     set_check(
                         conn,
@@ -875,7 +913,7 @@ pub(super) fn refresh_held(
 }
 
 /// When the ticket was last synced, as stored.
-fn ticket_synced_at(conn: &Connection, ticket_id: &str) -> Result<Option<String>> {
+pub(super) fn ticket_synced_at(conn: &Connection, ticket_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT synced_at FROM tickets WHERE id = :t",
@@ -957,11 +995,7 @@ fn check_item(
         )
         .optional()?;
     if source_type.as_deref() != Some("github") {
-        fail(
-            conn,
-            item,
-            "not checked: only GitHub tickets are checked; it starts unchecked",
-        )?;
+        fail(conn, item, ONLY_GITHUB)?;
         return Ok(true);
     }
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
@@ -988,11 +1022,7 @@ fn check_item(
     let fingerprint = match host.ticket_fingerprint(conn, &repo, item) {
         Ok(f) => f,
         Err(e) => {
-            fail(
-                conn,
-                item,
-                &format!("not checked: couldn't read the ticket: {e}; it starts unchecked"),
-            )?;
+            fail(conn, item, &unreadable_ticket(&e))?;
             return Ok(true);
         }
     };
@@ -1036,7 +1066,15 @@ fn check_item(
         Some(&fingerprint),
     )?;
     sync_checkout_before_check(conn, config, host, state, &repo);
-    let inputs = check_inputs(conn, config, host, state, item, &repo);
+    let inputs = check_inputs(
+        conn,
+        config,
+        host.lookup(),
+        &|ticket_id| super::live_item_for_ticket(conn, ticket_id),
+        &mut state.blockers_input_missing_logged,
+        item,
+        &repo,
+    );
     match host.launch_check(conn, config, item, &repo, &admitted, &inputs) {
         Ok(run_id) => {
             set_check(
@@ -1050,14 +1088,7 @@ fn check_item(
         }
         Err(e) => {
             let item = super::get_item(conn, &item.id)?;
-            fail(
-                conn,
-                &item,
-                &format!(
-                    "not checked: the {CHECK_WORKFLOW} run couldn't start: {e}; it starts \
-                     unchecked"
-                ),
-            )?;
+            fail(conn, &item, &check_not_started(&e.to_string()))?;
         }
     }
     Ok(true)
@@ -1065,7 +1096,7 @@ fn check_item(
 
 /// Whether `key`'s once-per-[`CHECKOUT_SYNC_EVERY`] work is due at `now`. A due call records
 /// `now`, so the next one within the interval isn't.
-fn throttle_due<K: Eq + Hash>(
+pub(super) fn throttle_due<K: Eq + Hash>(
     last: &mut HashMap<K, DateTime<Utc>>,
     key: K,
     now: DateTime<Utc>,
@@ -1170,12 +1201,13 @@ pub(super) fn note_blockers_input_missing(
 /// [`BLOCKERS_INPUT`] and [`BASE_BRANCH_INPUT`]. Never fails: a definition that doesn't load, or
 /// blockers that can't be read, are logged and leave the input out, so the check runs as it did
 /// before #3921. A definition without [`BLOCKERS_INPUT`] is logged once per repo
-/// ([`note_blockers_input_missing`]).
-fn check_inputs(
+/// ([`note_blockers_input_missing`]); `logged` has the repos already logged.
+pub(super) fn check_inputs(
     conn: &Connection,
     config: &Config,
-    host: &dyn QueueHost,
-    state: &mut RunnerState,
+    lookup: &dyn super::readiness::MergeLookup,
+    live: &super::readiness::LiveItems<'_>,
+    logged: &mut HashSet<String>,
     item: &QueueItem,
     repo: &crate::repo::Repo,
 ) -> HashMap<String, String> {
@@ -1198,7 +1230,7 @@ fn check_inputs(
         inputs.insert(BASE_BRANCH_INPUT.to_string(), item.base_branch.clone());
     }
     if declares(BLOCKERS_INPUT) {
-        match blockers_input(conn, config, item, host.lookup()) {
+        match blockers_input_with(conn, config, item, lookup, live) {
             Ok(text) => {
                 inputs.insert(BLOCKERS_INPUT.to_string(), text);
             }
@@ -1207,7 +1239,7 @@ fn check_inputs(
             ),
         }
     } else {
-        note_blockers_input_missing(&mut state.blockers_input_missing_logged, repo);
+        note_blockers_input_missing(logged, repo);
     }
     inputs
 }
@@ -1221,7 +1253,20 @@ pub(super) fn blockers_input(
     item: &QueueItem,
     lookup: &dyn super::readiness::MergeLookup,
 ) -> Result<String> {
-    let readiness = super::readiness::evaluate(conn, config, item, lookup)?;
+    blockers_input_with(conn, config, item, lookup, &|ticket_id| {
+        super::live_item_for_ticket(conn, ticket_id)
+    })
+}
+
+/// [`blockers_input`], with the blockers' own queue items from `live`.
+fn blockers_input_with(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    lookup: &dyn super::readiness::MergeLookup,
+    live: &super::readiness::LiveItems<'_>,
+) -> Result<String> {
+    let readiness = super::readiness::evaluate_with(conn, config, item, lookup, live)?;
     if readiness.waiting_on.is_empty() {
         return Ok(
             "The queue knows of no unmerged blocker for this ticket, so a dependency \
@@ -1249,7 +1294,7 @@ pub(super) fn blockers_input(
             (true, false) => "closed",
             (false, _) => "open",
         };
-        let own = super::live_item_for_ticket(conn, &w.ticket_id)?;
+        let own = live(&w.ticket_id)?;
         let queued = match &own {
             Some(own) => format!("queued ({})", own.state.as_str()),
             None => "not queued".to_string(),
@@ -1307,6 +1352,18 @@ pub(super) fn notify_held(
     if held.is_empty() {
         return Ok(());
     }
+    let key = held_key(&held);
+    if state.not_ready_announced.as_deref() == Some(key.as_str()) {
+        return Ok(());
+    }
+    host.notify_not_ready(conn, config, &held, &key);
+    state.not_ready_announced = Some(key);
+    Ok(())
+}
+
+/// The dedup key of the `held` items' announcement: each item with the fingerprint it was
+/// checked at, in any order.
+pub(super) fn held_key(held: &[QueueItem]) -> String {
     let mut keys: Vec<String> = held
         .iter()
         .map(|i| {
@@ -1321,13 +1378,7 @@ pub(super) fn notify_held(
         })
         .collect();
     keys.sort();
-    let key = keys.join(",");
-    if state.not_ready_announced.as_deref() == Some(key.as_str()) {
-        return Ok(());
-    }
-    host.notify_not_ready(conn, config, &held, &key);
-    state.not_ready_announced = Some(key);
-    Ok(())
+    keys.join(",")
 }
 
 /// Start `item_id` anyway after its check held it (`queue approve`): its check becomes

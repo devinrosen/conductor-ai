@@ -51,9 +51,10 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod launch;
 
 use conductor_core::agent::AgentManager;
+use conductor_core::queue::runkon::launcher::{RunResume, RunStart};
 use conductor_core::workflow::{
-    execute_workflow_standalone, resume_workflow_standalone, WorkflowExecStandalone,
-    WorkflowResumeStandalone,
+    drive_pending_run, execute_workflow_standalone, resume_run_in_pools,
+    resume_workflow_standalone, PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone,
 };
 
 /// Hidden flag that marks the re-executed child and names its pipe fd.
@@ -136,6 +137,18 @@ pub enum LaunchSpec {
         db_path: Option<PathBuf>,
         #[serde(default)]
         usage_admission: Option<conductor_core::usage::admission::AdmissionDecision>,
+        /// The place and pool runkon's queue gives the resumed run (#4020).
+        #[serde(default)]
+        queue: Option<RunResume>,
+    },
+    /// Drive a run whose row exists already, `pending` (#4020). Its own kind, and not a field of
+    /// `Run`: a binary that predates it refuses the spec, where an ignored field would make it
+    /// create a second run.
+    Start {
+        run_id: String,
+        start: RunStart,
+        #[serde(default)]
+        db_path: Option<PathBuf>,
     },
 }
 
@@ -382,11 +395,13 @@ pub fn run_as_background_child(
 
 /// Entry point for the child of a detached resume: like
 /// [`run_as_background_child`], except the run ID is already known, so it
-/// waits briefly only to catch a startup failure.
+/// waits briefly only to catch a startup failure. `queue` is the place and pool
+/// runkon's queue gives the run.
 ///
 /// This function never returns -- it calls `std::process::exit`.
 pub fn resume_as_background_child(
     params: WorkflowResumeStandalone,
+    queue: Option<RunResume>,
     db_path: Option<PathBuf>,
     write_fd: i32,
 ) -> ! {
@@ -400,7 +415,35 @@ pub fn resume_as_background_child(
         Duration::from_secs(2),
         db_path,
         write_fd,
-        move || resume_workflow_standalone(&params).map(|_| ()),
+        move || {
+            match &queue {
+                Some(resume) => resume_run_in_pools(&params, resume),
+                None => resume_workflow_standalone(&params),
+            }
+            .map(|_| ())
+        },
+    )
+}
+
+/// Entry point for the child that drives a run whose row exists already (#4020): like
+/// [`resume_as_background_child`], the run ID is known. A run another process has taken by now
+/// is left to it.
+///
+/// This function never returns -- it calls `std::process::exit`.
+pub fn start_as_background_child(
+    pending: PendingRunStart,
+    db_path: Option<PathBuf>,
+    write_fd: i32,
+) -> ! {
+    let notify_pair: RunIdPair =
+        Arc::new((Mutex::new(Some(pending.run_id.clone())), Condvar::new()));
+    drive_detached(
+        notify_pair,
+        false,
+        Duration::from_secs(2),
+        db_path,
+        write_fd,
+        move || drive_pending_run(&pending).map(|_| ()),
     )
 }
 
@@ -668,6 +711,7 @@ fn redirect_stdio_to_devnull() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::queue::runkon::launcher::{PhaseLaunch, ResumeReason};
     use std::ffi::OsString;
 
     fn os(args: &[&str]) -> Vec<OsString> {
@@ -1139,8 +1183,27 @@ mod tests {
             model: None,
             db_path: None,
             usage_admission: None,
+            queue: Some(RunResume {
+                reason: ResumeReason::Died,
+                pool_priority: 3,
+                agent_pool: None,
+                start_place: None,
+            }),
         };
-        for spec in [run, resume] {
+        let start = LaunchSpec::Start {
+            run_id: "01Y".into(),
+            start: RunStart {
+                launch: PhaseLaunch {
+                    workflow: "ticket-to-pr".into(),
+                    inputs: HashMap::new(),
+                },
+                start_place: None,
+                agent_pool: None,
+                pool_priority: -1,
+            },
+            db_path: Some(PathBuf::from("/tmp/db")),
+        };
+        for spec in [run, resume, start] {
             let json = serde_json::to_vec(&spec).unwrap();
             assert_eq!(serde_json::from_slice::<LaunchSpec>(&json).unwrap(), spec);
         }
