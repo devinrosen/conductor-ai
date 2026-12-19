@@ -1469,10 +1469,9 @@ fn a_queued_run_whose_process_never_came_is_started_again() {
     assert_eq!(w.item(&id).state, QueueState::Running);
 }
 
-/// What runkon-queue does today: it ends the runs below an ended root only when one of them is
-/// dead. One that is suspended stays in line for its place, which nobody is left to use.
+/// Nobody is left to use the place it waits for, so it doesn't stay in line.
 #[test]
-fn gap_a_suspended_run_below_an_ended_root_stays() {
+fn a_suspended_run_below_an_ended_root_is_ended() {
     let w = World::new(1);
     let id = w.add("1");
     w.settle();
@@ -1489,7 +1488,7 @@ fn gap_a_suspended_run_below_an_ended_root_stays() {
         w.wait(20);
     }
 
-    assert_eq!(w.status(&below), WorkflowRunStatus::Waiting);
+    assert_eq!(w.status(&below), WorkflowRunStatus::Cancelled);
 }
 
 /// Outside the queue, nobody starts such a run again, so it is ended. The same for one below a
