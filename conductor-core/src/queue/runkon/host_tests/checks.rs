@@ -79,7 +79,9 @@ impl Fixture {
     /// Hold the ticket runs, so that a checked ticket can be taken out before it starts.
     fn hold_runs(&self) {
         let reset = self.now.get() + Duration::days(9);
-        self.fake().refuse.insert(DEFAULT_WORKFLOW.into(), Some(reset));
+        self.fake()
+            .refuse
+            .insert(DEFAULT_WORKFLOW.into(), Some(reset));
     }
 }
 
@@ -192,12 +194,7 @@ fn the_check_is_told_about_the_tickets_blockers() {
 #[test]
 fn the_check_gets_only_the_inputs_it_declares() {
     let (base, blockers) = (check::BASE_BRANCH_INPUT, check::BLOCKERS_INPUT);
-    for declared in [
-        vec![],
-        vec![base],
-        vec![blockers],
-        vec![base, blockers],
-    ] {
+    for declared in [vec![], vec![base], vec![blockers], vec![base, blockers]] {
         let f = Fixture::new(0);
         f.write_check_def(&declared);
         f.add("alpha", "1", "release/1.0.0", Some(CheckState::Due));
@@ -360,11 +357,7 @@ fn a_failed_check_doesnt_hold_the_ticket() {
             |f| f.delete_run(&f.newest_check().run),
             "no longer exists",
         ),
-        (
-            |f| f.fake().create_failures = 1,
-            |_| {},
-            "couldn't start",
-        ),
+        (|f| f.fake().create_failures = 1, |_| {}, "couldn't start"),
         (
             |f| f.fake().fingerprint_fails = true,
             |_| {},

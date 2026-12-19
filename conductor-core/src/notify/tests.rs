@@ -1411,7 +1411,12 @@ fn every_produced_event_matches_registry() {
         }),
         "queue_not_ready_event",
     );
-    for name in ["pool.granted", "pool.waiting", "run.suspended", "run.resumed"] {
+    for name in [
+        "pool.granted",
+        "pool.waiting",
+        "run.suspended",
+        "run.resumed",
+    ] {
         check(
             crate::notify::queue::pool_or_run_event(&crate::notify::PoolOrRunEvent {
                 name,

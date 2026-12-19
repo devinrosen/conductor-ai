@@ -147,9 +147,24 @@ fn a_merge_run_that_does_not_merge_parks_the_item_with_its_reason() {
              a person must approve the new colours first",
             false,
         ),
-        (cancelled, "", "the verify-and-merge run was cancelled", false),
-        (missing, "", "the verify-and-merge run no longer exists", false),
-        (stopped, NEEDS_SIGN_OFF, "conductor queue approve alpha#1", true),
+        (
+            cancelled,
+            "",
+            "the verify-and-merge run was cancelled",
+            false,
+        ),
+        (
+            missing,
+            "",
+            "the verify-and-merge run no longer exists",
+            false,
+        ),
+        (
+            stopped,
+            NEEDS_SIGN_OFF,
+            "conductor queue approve alpha#1",
+            true,
+        ),
         (
             failed,
             legacy_sign_off.as_str(),
@@ -307,7 +322,11 @@ fn a_refused_ticket_run_does_not_hold_a_merge_that_fits() {
     assert_eq!(f.item_of("beta#1").state, QueueState::Ready);
     let asked = f.asked_about(DEFAULT_WORKFLOW);
     f.settle();
-    assert_eq!(f.asked_about(DEFAULT_WORKFLOW), asked, "not asked each poll");
+    assert_eq!(
+        f.asked_about(DEFAULT_WORKFLOW),
+        asked,
+        "not asked each poll"
+    );
 }
 
 #[test]
@@ -441,7 +460,11 @@ fn a_merge_parked_item_is_matched_by_its_worktree_branch() {
     f.settle();
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Merged);
-    assert_eq!(one.pr_number, Some(99), "the merged PR's number is recorded");
+    assert_eq!(
+        one.pr_number,
+        Some(99),
+        "the merged PR's number is recorded"
+    );
     let asked = f.github().asked.last().cloned().unwrap();
     assert_eq!(asked, (None, Some("feat/test".into()), "main".into()));
 }

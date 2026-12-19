@@ -65,11 +65,10 @@ pub fn injected_variable_keys() -> &'static [&'static str] {
 
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
-    drive_pending_run, execute_workflow_standalone,
-    fill_ticket_id_input, final_run_refusal, missing_required_workflow_inputs,
-    refuse_mismatched_ticket_input, resolve_ticket_input, resume_run_in_pools, resume_workflow,
-    resume_workflow_standalone, spawn_claimed_runs, spawn_heartbeat_resume, spawn_workflow_resume,
-    validate_resume_preconditions,
+    drive_pending_run, execute_workflow_standalone, fill_ticket_id_input, final_run_refusal,
+    missing_required_workflow_inputs, refuse_mismatched_ticket_input, resolve_ticket_input,
+    resume_run_in_pools, resume_workflow, resume_workflow_standalone, spawn_claimed_runs,
+    spawn_heartbeat_resume, spawn_workflow_resume, validate_resume_preconditions,
 };
 pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
@@ -95,8 +94,8 @@ pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
 };
 pub use manager::lifecycle::{
-    cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets, fail_workflow_run,
-    get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics,
+    cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets,
+    fail_workflow_run, get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics,
     record_followed_workflow_run_pipeline, set_dismissed, set_waiting_on,
     set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
     set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,

@@ -792,7 +792,11 @@ fn tests_in(source: &str) -> Vec<&str> {
 #[test]
 fn every_live_scenario_is_listed_once() {
     let mut live = tests_in(include_str!("../../runner_tests.rs"));
-    let mut listed: Vec<&str> = SCENARIOS.iter().flat_map(|(_, names)| *names).copied().collect();
+    let mut listed: Vec<&str> = SCENARIOS
+        .iter()
+        .flat_map(|(_, names)| *names)
+        .copied()
+        .collect();
     live.sort_unstable();
     listed.sort_unstable();
     assert_eq!(listed, live);

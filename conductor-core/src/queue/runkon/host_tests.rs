@@ -25,7 +25,8 @@ use chrono::{DateTime, Duration, Utc};
 use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolStore};
 use runkon_queue::{
     AfterTarget, InMemoryQueueStore, ItemId, NewItem, ParkReason, QueueError, QueueEvent,
-    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo, RunnerStores,
+    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
+    RunnerStores,
 };
 use rusqlite::{named_params, Connection};
 
@@ -51,9 +52,7 @@ use crate::usage::admission::{
     AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
 };
 use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
-use crate::workflow::{
-    ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus,
-};
+use crate::workflow::{ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus};
 use crate::worktree::{Worktree, WorktreeManager};
 
 /// What `refuse` is keyed by for a resume.
@@ -562,7 +561,10 @@ impl Fixture {
         let repo = find_repo(&self.conn, &self.config, repo).unwrap();
         let syncer = TicketSyncer::new(&self.conn);
         syncer
-            .upsert_tickets(&repo.id, &[make_ticket(source, &format!("ticket {source}"))])
+            .upsert_tickets(
+                &repo.id,
+                &[make_ticket(source, &format!("ticket {source}"))],
+            )
             .unwrap();
         let ticket = syncer.get_by_source_id(&repo.id, source).unwrap();
         let payload = ConductorItem {
@@ -673,7 +675,10 @@ impl Fixture {
 
     fn find(&self, label: &str) -> Option<QueueItem> {
         self.store.list().unwrap().iter().find_map(|stored| {
-            let view = self.host.view(&self.conn, &stored.decode().unwrap()).unwrap();
+            let view = self
+                .host
+                .view(&self.conn, &stored.decode().unwrap())
+                .unwrap();
             (view.label() == label).then_some(view)
         })
     }

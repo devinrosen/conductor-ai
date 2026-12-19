@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
 pub use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
+use rusqlite::Connection;
 
 use crate::config::Config;
 use crate::error::Result;

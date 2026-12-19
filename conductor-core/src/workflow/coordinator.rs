@@ -1614,9 +1614,7 @@ fn create_run(
     // The worktree the run targets, fetched once and reused for the ticket
     // fill, the ticket resolution and the variable injection below.
     let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
-        Some(wt_id) => {
-            Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
-        }
+        Some(wt_id) => Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?),
         None => None,
     };
 
@@ -1678,13 +1676,7 @@ fn create_run(
     // another repo's tickets keeps working.
     if top_level_real_run {
         if let Some(ref repo) = fetched_repo {
-            refuse_foreign_ticket(
-                conn,
-                workflow,
-                repo,
-                run_ticket.as_ref(),
-                &defaulted_inputs,
-            )?;
+            refuse_foreign_ticket(conn, workflow, repo, run_ticket.as_ref(), &defaulted_inputs)?;
         }
         // An input naming another ticket than the one the run is bound to (#3953).
         if let Some(rt) = run_ticket.as_ref().filter(|rt| !rt.from_input) {
@@ -1700,20 +1692,19 @@ fn create_run(
 
     // Usage admission (#3491): before any row exists, so a refusal leaves
     // nothing behind. Top-level, non-smoke, non-dry runs only.
-    let usage_decision: Option<crate::usage::admission::AdmissionDecision> =
-        if top_level_real_run {
-            usage_admission_for(
-                conn,
-                config,
-                &params.usage_admission,
-                workflow,
-                effective_repo_id.as_deref(),
-                &params.repo_path,
-                &params.working_dir,
-            )?
-        } else {
-            None
-        };
+    let usage_decision: Option<crate::usage::admission::AdmissionDecision> = if top_level_real_run {
+        usage_admission_for(
+            conn,
+            config,
+            &params.usage_admission,
+            workflow,
+            effective_repo_id.as_deref(),
+            &params.repo_path,
+            &params.working_dir,
+        )?
+    } else {
+        None
+    };
 
     // Link an unlinked worktree to the run's ticket (#3711), so later runs and
     // `conductor` commands see it too. Top-level real runs only, after admission

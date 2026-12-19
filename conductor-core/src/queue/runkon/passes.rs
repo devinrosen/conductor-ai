@@ -211,8 +211,7 @@ impl DriverReport {
 }
 
 /// One pass around a poll.
-type Pass =
-    fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
+type Pass = fn(&mut QueueDriver, &Connection, DateTime<Utc>, &mut DriverReport) -> HostResult<()>;
 
 /// runkon's runner with the passes it has no question for. One per process, like the runner:
 /// what it remembers between polls isn't stored, and a restart starts over.
@@ -255,10 +254,22 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
 
         let before: [(&str, Pass); 7] = [
-            ("looking for merges made outside the queue", Self::adopt_outside_merges),
-            ("updating the items that wait behind another", Self::reconcile),
-            ("preparing the retries that wait for another item", Self::sync_released),
-            ("checking the items whose merge is held", Self::release_holds),
+            (
+                "looking for merges made outside the queue",
+                Self::adopt_outside_merges,
+            ),
+            (
+                "updating the items that wait behind another",
+                Self::reconcile,
+            ),
+            (
+                "preparing the retries that wait for another item",
+                Self::sync_released,
+            ),
+            (
+                "checking the items whose merge is held",
+                Self::release_holds,
+            ),
             ("ending being-fixed marks", Self::expire_fixing_marks),
             ("holding the PRs a person merges", Self::hold_merges),
             ("running the base checks", Self::run_base_checks),
@@ -273,7 +284,10 @@ impl QueueDriver {
 
         let after: [(&str, Pass); 3] = [
             ("queueing base checks", Self::queue_base_checks),
-            ("announcing the tickets that aren't ready", Self::notify_held),
+            (
+                "announcing the tickets that aren't ready",
+                Self::notify_held,
+            ),
             ("checking for an empty queue", Self::notify_empty),
         ];
         for (what, pass) in after {
@@ -332,7 +346,10 @@ impl QueueDriver {
         self.last_outside_merge = Some(now);
         for (item, view) in candidates {
             if let Err(e) = self.adopt_one(conn, item, view, now) {
-                report.note(format!("checking whether {}'s PR merged: {e}", view.label()));
+                report.note(format!(
+                    "checking whether {}'s PR merged: {e}",
+                    view.label()
+                ));
             }
         }
         Ok(())
@@ -446,8 +463,7 @@ impl QueueDriver {
             if !done || merging || self.base_merged.contains(&(item.id, after.item)) {
                 continue;
             }
-            let Some(worktree) =
-                item_worktree(conn, &host.config, view).map_err(host_error)?
+            let Some(worktree) = item_worktree(conn, &host.config, view).map_err(host_error)?
             else {
                 continue;
             };
@@ -485,7 +501,10 @@ impl QueueDriver {
                 continue;
             };
             if let Err(e) = self.judge_hold(conn, &snapshot, item, view, hold, now) {
-                report.note(format!("checking the hold on {}'s merge: {e}", view.label()));
+                report.note(format!(
+                    "checking the hold on {}'s merge: {e}",
+                    view.label()
+                ));
             }
         }
         let snapshot = host.snapshot(conn)?;

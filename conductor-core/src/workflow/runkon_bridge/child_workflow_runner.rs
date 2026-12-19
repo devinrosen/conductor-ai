@@ -508,16 +508,14 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
         let input = self.build_resume_input(workflow_run_id, model, parent_ctx);
 
         // The parent's pool settings, so a child of a queue's run takes its places too (#4020).
-        let core_result = super::super::coordinator::resume_workflow_with(
-            &input,
-            &parent_ctx.exec_config,
-        )
-        .map_err(|e| {
-            wrap_child_workflow_err(
-                e,
-                format!("failed to resume child workflow run '{workflow_run_id}'"),
-            )
-        })?;
+        let core_result =
+            super::super::coordinator::resume_workflow_with(&input, &parent_ctx.exec_config)
+                .map_err(|e| {
+                    wrap_child_workflow_err(
+                        e,
+                        format!("failed to resume child workflow run '{workflow_run_id}'"),
+                    )
+                })?;
 
         Ok(core_result)
     }

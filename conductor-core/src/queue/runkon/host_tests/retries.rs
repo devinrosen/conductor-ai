@@ -303,10 +303,7 @@ fn gap_a_waiting_retry_that_fails_with_the_other_item_does_not_say_why() {
             },
             "the item it waited for needs a person",
         ),
-        (
-            |f| f.remove(2),
-            "the item it waited for left the queue",
-        ),
+        (|f| f.remove(2), "the item it waited for left the queue"),
     ];
     for (end, want) in cases {
         let f = first_run_failed();
@@ -459,7 +456,10 @@ fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm() {
     f.settle();
     assert_eq!(park_kind(&f.item(1)), Some(ParkKind::AlreadyFixed));
     let reason = f.reason(1);
-    assert!(reason.ends_with(&format!("(evidence: run {run})")), "{reason}");
+    assert!(
+        reason.ends_with(&format!("(evidence: run {run})")),
+        "{reason}"
+    );
 }
 
 #[test]

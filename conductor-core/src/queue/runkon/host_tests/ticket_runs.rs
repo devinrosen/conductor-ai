@@ -18,7 +18,11 @@ fn one_run_at_a_time_and_the_next_starts_when_it_has_merged() {
     f.to_merging(1);
     assert_eq!(f.merges(), [f.item(1).id]);
     assert_eq!(f.item(1).pr_number, Some(42));
-    assert_eq!(f.runs(), 1, "alpha#2 would be cut from a base without alpha#1");
+    assert_eq!(
+        f.runs(),
+        1,
+        "alpha#2 would be cut from a base without alpha#1"
+    );
 
     f.finish_merge(1);
     assert_eq!(f.state(2), QueueState::Running);
@@ -78,7 +82,11 @@ fn a_usage_refusal_holds_starts_until_the_window_resets() {
     assert_eq!(f.state(1), QueueState::Ready);
     f.advance(3000);
     f.settle();
-    assert_eq!(f.asked_about(DEFAULT_WORKFLOW), 1, "not asked while it holds");
+    assert_eq!(
+        f.asked_about(DEFAULT_WORKFLOW),
+        1,
+        "not asked while it holds"
+    );
 
     f.fake().refuse.clear();
     f.advance(700);
@@ -210,17 +218,8 @@ fn finish_at_gate(f: &Fixture, pushback: bool) -> String {
     run
 }
 
-type GateHelper = fn(
-    &Connection,
-    &str,
-    &str,
-    i64,
-    &str,
-    &str,
-    Option<&str>,
-    Option<&str>,
-    Option<&str>,
-);
+type GateHelper =
+    fn(&Connection, &str, &str, i64, &str, &str, Option<&str>, Option<&str>, Option<&str>);
 
 #[test]
 fn an_accepted_review_stop_or_pushback_goes_on_to_the_merge() {
@@ -498,10 +497,7 @@ fn a_run_that_was_created_but_never_starts_parks_the_item_and_is_cancelled() {
     assert!(reason.contains("no process"), "{reason}");
     let launches = f.launches_of(DEFAULT_WORKFLOW);
     assert_eq!(launches.len(), 1, "the same run is started again");
-    assert_eq!(
-        f.run_status(&launches[0].run).as_deref(),
-        Some("cancelled")
-    );
+    assert_eq!(f.run_status(&launches[0].run).as_deref(), Some("cancelled"));
     assert_eq!(f.park_notices(1), 1);
 }
 

@@ -416,7 +416,10 @@ const POOL_FIELDS: &[EventField] = &[
         "run_id",
         "The run that takes the place; empty for a queue item that starts a phase",
     ),
-    f("step", "The run's step that needs the place; empty with `run_id`"),
+    f(
+        "step",
+        "The run's step that needs the place; empty with `run_id`",
+    ),
     TIMESTAMP,
 ];
 

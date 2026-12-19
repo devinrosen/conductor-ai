@@ -252,17 +252,15 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
         catalog::POOL_GRANTED
         | catalog::POOL_WAITING
         | catalog::RUN_SUSPENDED
-        | catalog::RUN_RESUMED => {
-            super::queue::pool_or_run_event(&super::queue::PoolOrRunEvent {
-                name,
-                repo_slug: "test-repo",
-                ticket: "42",
-                pool: "agent",
-                run_id: &run_id,
-                step: "implement",
-                reason: "granted",
-            })
-        }
+        | catalog::RUN_RESUMED => super::queue::pool_or_run_event(&super::queue::PoolOrRunEvent {
+            name,
+            repo_slug: "test-repo",
+            ticket: "42",
+            pool: "agent",
+            run_id: &run_id,
+            step: "implement",
+            reason: "granted",
+        }),
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

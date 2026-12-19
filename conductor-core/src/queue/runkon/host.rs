@@ -424,11 +424,7 @@ impl ConductorQueueHost {
     }
 
     /// [`Self::update`] for conductor's own data only.
-    pub(super) fn edit(
-        &self,
-        id: &ItemId,
-        change: impl Fn(&mut ConductorItem),
-    ) -> HostResult<()> {
+    pub(super) fn edit(&self, id: &ItemId, change: impl Fn(&mut ConductorItem)) -> HostResult<()> {
         self.update(id, |item| {
             change(&mut item.payload);
             Ok(Vec::new())
@@ -550,12 +546,10 @@ impl ConductorQueueHost {
                 return Ok(None);
             }
         }
-        let asked = self
-            .repo(conn, repo_id)
-            .and_then(|repo| {
-                self.launcher
-                    .admit(conn, &self.config, MERGE_WORKFLOW, &repo)
-            });
+        let asked = self.repo(conn, repo_id).and_then(|repo| {
+            self.launcher
+                .admit(conn, &self.config, MERGE_WORKFLOW, &repo)
+        });
         let admitted = match asked {
             Err(ConductorError::UsageAdmissionRefused(refused)) => {
                 let until = held_until(&refused, now);
@@ -565,7 +559,10 @@ impl ConductorQueueHost {
                 };
                 let mut state = self.state();
                 // A ticket run is bigger than a merge, so it is held as well.
-                let runs = state.run_hold.as_ref().map_or(until, |h| h.until.max(until));
+                let runs = state
+                    .run_hold
+                    .as_ref()
+                    .map_or(until, |h| h.until.max(until));
                 state.run_hold = Some(hold(runs));
                 state.merge_hold = Some(hold(until));
                 return Ok(Some(refused.message));
@@ -688,8 +685,12 @@ impl ConductorQueueHost {
         let known = self.state().reads.get(&item.id).cloned();
         match known {
             // A failed read counts for the poll that made it.
-            Some(TicketRead { at, value: Err(_), .. }) if at == now => return Ok(None),
-            Some(TicketRead { at, value: Ok(f), .. }) if now - at < every => return Ok(Some(f)),
+            Some(TicketRead {
+                at, value: Err(_), ..
+            }) if at == now => return Ok(None),
+            Some(TicketRead {
+                at, value: Ok(f), ..
+            }) if now - at < every => return Ok(Some(f)),
             _ => {}
         }
         // While usage holds the check, only a stored answer could let the ticket go on.
@@ -742,7 +743,11 @@ impl ConductorQueueHost {
     }
 
     /// Record that `item`'s ticket goes on without an answer, and let it.
-    fn go_on_unchecked(&self, item: &RunkonItem, record: CheckRecord) -> HostResult<Option<String>> {
+    fn go_on_unchecked(
+        &self,
+        item: &RunkonItem,
+        record: CheckRecord,
+    ) -> HostResult<Option<String>> {
         if let Some(note) = &record.note {
             tracing::warn!("queue: ticket {}: {note}", item.payload.ticket_id);
         }
@@ -764,7 +769,11 @@ impl ConductorQueueHost {
         }
         let now = self.now();
         let unread = match self.state().reads.get(&item.id) {
-            Some(TicketRead { at, value: Err(note), .. }) if *at == now => Some(note.clone()),
+            Some(TicketRead {
+                at,
+                value: Err(note),
+                ..
+            }) if *at == now => Some(note.clone()),
             _ => None,
         };
         if let Some(note) = unread {
@@ -839,8 +848,7 @@ impl ConductorQueueHost {
                 let repo = self.repo(conn, &item.repo_id)?;
                 let live = self.live_items(conn)?;
                 // Taken out, so that neither lock waits for the other.
-                let mut logged =
-                    std::mem::take(&mut self.state().blockers_input_missing_logged);
+                let mut logged = std::mem::take(&mut self.state().blockers_input_missing_logged);
                 let inputs = self.with_lookup(|lookup| {
                     check::check_inputs(
                         conn,
@@ -926,9 +934,8 @@ impl ConductorQueueHost {
             },
             // No verdict and no failure of the check: it runs again once the window resets.
             CheckEnd::UsageLimit { reset, message } => {
-                let until = reset.unwrap_or_else(|| {
-                    self.now() + chrono::Duration::seconds(DEFAULT_HOLD_SECS)
-                });
+                let until = reset
+                    .unwrap_or_else(|| self.now() + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
                 self.hold_runs(until, message.clone());
                 if !is_last_try(item) {
                     return Ok(RunVerdict::Default);
@@ -1098,8 +1105,8 @@ impl ConductorQueueHost {
         now: DateTime<Utc>,
     ) -> HostResult<Option<String>> {
         if let Some(hold) = &item.payload.hold {
-            let other = crate::queue::after::ticket_label(conn, &hold.ticket_id)
-                .map_err(host_error)?;
+            let other =
+                crate::queue::after::ticket_label(conn, &hold.ticket_id).map_err(host_error)?;
             return Ok(Some(format!("its merge is held until {other} is done")));
         }
         if let Some(reason) = &item.payload.hold_ended {
@@ -1262,9 +1269,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         now: DateTime<Utc>,
     ) -> HostResult<Admission> {
         let conn = self.conn()?;
-        let checking = item
-            .next_phase()
-            .is_some_and(|p| p.as_str() == CHECK_PHASE);
+        let checking = item.next_phase().is_some_and(|p| p.as_str() == CHECK_PHASE);
         if !checking {
             return self.admit_item(&conn, item, &item.payload.workflow, now);
         }
@@ -1376,7 +1381,10 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             _ => p.runs.merge = Some(run_id.clone()),
         });
         if let Err(e) = recorded {
-            tracing::warn!("queue: couldn't record run {run_id} of {}: {e}", view.label());
+            tracing::warn!(
+                "queue: couldn't record run {run_id} of {}: {e}",
+                view.label()
+            );
         }
         Ok(run_id)
     }

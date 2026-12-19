@@ -775,7 +775,9 @@ pub(super) fn check_end(
             "not checked: the check run stopped: {}",
             one_line(&reason)
         )),
-        RunClass::Cancelled => CheckEnd::NotChecked("not checked: the check run was cancelled".into()),
+        RunClass::Cancelled => {
+            CheckEnd::NotChecked("not checked: the check run was cancelled".into())
+        }
         RunClass::Missing => CheckEnd::NotChecked(CHECK_RUN_GONE.into()),
     })
 }
