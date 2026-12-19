@@ -133,6 +133,24 @@ for f in review-notice lib-review-notice; do
   case "$(notice)" in *".conductor/scripts/$f.sh"*) ;; *) fail "$f.sh not listed: $(notice)" ;; esac
 done
 
+case_begin "changing a library or hook that decides the review's result is a review-pipeline change (#4075)"
+for f in .conductor/scripts/lib-pipeline-conductor.sh .conductor/scripts/lib-reviewers.sh \
+  .conductor/scripts/lib-path.sh .conductor/workflows/hook-reviewers.wf; do
+  new_case "$f"
+  run_notice
+  assert_exit 0
+  assert_jq '.pipeline_notice_withhold == "true"'
+  case "$(notice)" in *"- \`$f\`"*) ;; *) fail "$f not listed: $(notice)" ;; esac
+done
+
+case_begin "a hook that adds no reviewers is not a review-pipeline change"
+new_case .conductor/workflows/hook-before-push.wf
+run_notice
+assert_exit 0
+both_fields
+assert_jq '.pipeline_notice == ""'
+assert_jq '.pipeline_notice_withhold == "false"'
+
 # --- acceptance: a repo's own submit-review.sh gets the notice (#3641) ---
 case_begin "a stub submit-review.sh override gets the notice through review-pr.wf's wiring"
 new_case .conductor/agents/review-correctness.md

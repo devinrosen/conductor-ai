@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # lib-review-pipeline.sh — the single definition of "review pipeline files": the briefs,
-# schemas, workflow and scripts that produce a conductor review. A PR that changes them was
+# schemas, workflows and scripts that produce a conductor review. A PR that changes them was
 # reviewed by its own changes.
 # Sourced through lib-review-notice.sh, which review-notice.sh (review-pr's pipeline-notice step)
 # and submit-review.sh's fallback use to withhold the approval and add the self-review notice
@@ -10,9 +10,12 @@
 # adds a section on what changed in the base between the two pins.
 # lib-review-delivery.sh decides how the review is posted and read back, and lib-trusted-review.sh
 # whose reviews count (#3626).
+# lib-pipeline-conductor.sh runs the conductor that computes the verdict, lib-reviewers.sh holds the
+# reviewer table, lib-path.sh decides which copy of every other library is loaded, and a repo's
+# hook-reviewers.wf adds its reviewers and sets when they run (#4075).
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-findings|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/(review-pr|hook-reviewers)\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-findings|lib-gh-retry|lib-path|lib-pipeline-conductor|lib-reviewers|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {
