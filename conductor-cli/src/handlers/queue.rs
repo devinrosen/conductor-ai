@@ -468,7 +468,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                 g.approve_command()
             )
         } else if let Some(s) = &e.waiting_for_slot {
-            format!("answered at gate {}; waiting for a free slot", s.step_name)
+            s.describe()
         } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
             // An item the pause holds (#4040): ready, pending, or approved while merges wait.
             "the queue pause (`conductor queue resume`)".to_string()
@@ -1028,6 +1028,9 @@ mod tests {
             run_id: "GATERUN3".into(),
             step_name: "review-stop".into(),
             answered_at: "2026-12-13T10:00:00Z".into(),
+            pool: "agent".into(),
+            step: "address-reviews".into(),
+            answered_gate: Some("review-stop".into()),
         });
         held
     }
@@ -1318,11 +1321,67 @@ mod tests {
                 "run_id": "GATERUN3",
                 "step_name": "review-stop",
                 "answered_at": "2026-12-13T10:00:00Z",
+                "pool": "agent",
+                "step": "address-reviews",
+                "answered_gate": "review-stop",
             })
         );
         let plain = entry(QueueState::Gated, None);
         let json = conductor_core::queue::status_json(&[plain], &RunnerStatus::default());
         assert!(json["items"][0]["waiting_for_slot"].is_null());
+    }
+
+    /// An item of `state` whose run waits for `pool` at `step` with no gate involved (#4094).
+    fn waiting_for_pool(state: QueueState, pool: &str, step: &str) -> StatusEntry {
+        let mut waits = entry(state, None);
+        waits.item.parked_reason = None;
+        waits.waiting_for_slot = Some(WaitingForSlot {
+            run_id: "RUN3".into(),
+            step_name: step.into(),
+            answered_at: "2026-12-13T10:00:00Z".into(),
+            pool: pool.into(),
+            step: step.into(),
+            answered_gate: None,
+        });
+        waits
+    }
+
+    #[test]
+    fn status_text_names_the_pool_and_step_a_run_waits_for() {
+        for (state, shown, pool, step, want) in [
+            (
+                QueueState::Gated,
+                "ready",
+                "simulator",
+                "verify",
+                "waiting for simulator (verify)",
+            ),
+            (
+                QueueState::Gated,
+                "ready",
+                "agent",
+                "fix-verify",
+                "waiting for a free slot (fix-verify)",
+            ),
+            (
+                QueueState::Merging,
+                "merging",
+                "simulator",
+                "merged-suites",
+                "waiting for simulator (merged-suites)",
+            ),
+        ] {
+            let waits = waiting_for_pool(state, pool, step);
+            assert_eq!(waits.shown_state(), shown);
+            let text = plain_text(std::slice::from_ref(&waits));
+            assert!(text.ends_with(want), "{text}");
+            assert!(!text.contains("answered at gate"), "{text}");
+
+            let json = conductor_core::queue::status_json(&[waits], &RunnerStatus::default());
+            let slot = &json["items"][0]["waiting_for_slot"];
+            assert_eq!((&slot["pool"], &slot["step"]), (&pool.into(), &step.into()));
+            assert!(slot["answered_gate"].is_null());
+        }
     }
 
     #[test]

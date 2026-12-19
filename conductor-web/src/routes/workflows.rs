@@ -100,7 +100,8 @@ pub struct WorkflowRunDetail {
     person_request: Option<PersonRequest>,
     /// The one answer to what the run waits on (#3929): `{"person": …}`, the same request as
     /// `person_request`, or `{"resource": …}`, something that frees up without a person:
-    /// `slot` or `merge` while the queue holds a run whose gate was answered, `usage` for a run
+    /// `slot` while a queue's run waits for a place in a pool (with the `pool` and the `step`),
+    /// `merge` while it lets another merge go first, `usage` for a run
     /// that resumes after a usage limit. `null` when it waits on nothing. `blocked_on` and
     /// `usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still
     /// name the answered gate.

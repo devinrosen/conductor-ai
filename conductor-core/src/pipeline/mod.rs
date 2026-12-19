@@ -17,6 +17,7 @@ pub mod pr_body;
 pub mod queue_config;
 pub mod removed_tests;
 pub mod resolve;
+pub mod resources;
 pub mod review_reviewers;
 pub mod review_state;
 pub mod smoke;
@@ -68,6 +69,9 @@ pub use removed_tests::{removed_tests, RemovedTestsReport};
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
+};
+pub use resources::{
+    apply_step_resources, resource_call_errors, resource_warnings, step_resources,
 };
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
 pub use review_state::{

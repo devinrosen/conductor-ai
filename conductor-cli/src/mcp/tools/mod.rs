@@ -710,9 +710,11 @@ fn all_tools() -> Vec<Tool> {
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
              gate: the `run_id` and `step_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
-             null otherwise. `waiting_for_slot` is set while a `gated` item's gate is answered \
-             and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
-             `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
+             null otherwise. `waiting_for_slot` is set while the run of a `gated` or `merging` \
+             item waits for a place: `pool` is `agent` for a free `max_concurrent` slot, or the \
+             pool the repo's `[resources]` name; `step` is the step that waits; `answered_gate` is \
+             the gate a person answered, null when no gate is involved (also `run_id`, \
+             `step_name`, `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
              one waits for, because both have the same repo and base, or the merge that a `merging` \
              item whose gate is answered lets go first (`repo`, `ticket`, \
              `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers five \

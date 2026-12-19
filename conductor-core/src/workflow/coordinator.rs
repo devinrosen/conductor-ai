@@ -1087,10 +1087,12 @@ fn finalize_driver(
 /// no places. A queue's run says which pool its agent steps use, brings a place, or names the
 /// place to give back at its gates. A child run uses its parent's store ([`ParentRun`]).
 ///
-/// Opened with no capacities of its own: the queue's runner recorded them in the database.
+/// The queue's runner recorded the pools' sizes in the database. `queue` sizes a pool that a repo
+/// named and the runner didn't know.
 fn run_pool_store(
     db: &std::path::Path,
     exec_config: &runkon_flow::types::WorkflowExecConfig,
+    queue: &crate::config::QueueConfig,
 ) -> Result<Option<Arc<dyn runkon_pool::PoolStore>>> {
     if exec_config.agent_pool.is_none()
         && exec_config.start_place.is_none()
@@ -1098,7 +1100,7 @@ fn run_pool_store(
     {
         return Ok(None);
     }
-    let store = runkon_pool::SqlitePoolStore::open(db, Vec::new())
+    let store = crate::queue::runkon::pool_store::RunPoolStore::open(db, queue)
         .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))?;
     Ok(Some(Arc::new(store)))
 }
@@ -1663,7 +1665,18 @@ fn create_run(
     created: &mut Option<String>,
 ) -> Result<RunSetup> {
     let config = &params.config;
-    let workflow = &params.workflow;
+    // The repo's `[resources]` (#4094) go into the snapshot, which the engine, the resumes and
+    // every later read of the run use. Without them the snapshot is the definition as it is.
+    let resources = crate::pipeline::step_resources(
+        std::path::Path::new(&params.working_dir),
+        std::path::Path::new(&params.repo_path),
+    )?;
+    let with_resources = (!resources.is_empty()).then(|| {
+        let mut def = params.workflow.clone();
+        crate::pipeline::apply_step_resources(&mut def, &resources);
+        def
+    });
+    let workflow = with_resources.as_ref().unwrap_or(&params.workflow);
 
     let agent_mgr = AgentManager::new(conn);
 
@@ -1966,7 +1979,7 @@ fn run_engine(
     }
     let pools = match parent {
         Some(parent) => parent.pools.clone(),
-        None => run_pool_store(db, &rk_exec_config)?,
+        None => run_pool_store(db, &rk_exec_config, &config.queue)?,
     };
 
     let follower = new_pin_follower(
@@ -2582,7 +2595,7 @@ fn resume_workflow_with(
 
     let pool_store = match parent {
         Some(parent) => parent.pools.clone(),
-        None => run_pool_store(&db, pools)?,
+        None => run_pool_store(&db, pools, &config.queue)?,
     };
     let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
@@ -2772,7 +2785,9 @@ mod tests {
         use runkon_flow::types::WorkflowExecConfig;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("pools.db");
-        let opens = |config: &WorkflowExecConfig| super::run_pool_store(&db, config).unwrap();
+        let queue = crate::config::QueueConfig::default();
+        let opens =
+            |config: &WorkflowExecConfig| super::run_pool_store(&db, config, &queue).unwrap();
 
         assert!(opens(&WorkflowExecConfig::default()).is_none());
         let pooled = WorkflowExecConfig {

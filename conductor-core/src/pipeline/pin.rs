@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::cache_ttl::CacheTtl;
 use super::queue_config::QueueConfig;
+use super::resources::validate_resources;
 use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
 use crate::error::{ConductorError, Result};
 
@@ -36,6 +37,10 @@ struct PipelineConfig {
     release: Option<ReleaseConfig>,
     /// `[queue]`: the milestone queue's settings, such as merges a person makes (#3920).
     queue: Option<QueueConfig>,
+    /// `[resources]`: the pool a script step takes a place in, step name → pool (#4094). The
+    /// keys are step names, so any key is allowed inside the table.
+    #[serde(default)]
+    resources: BTreeMap<String, String>,
 }
 
 impl PipelineConfig {
@@ -49,6 +54,7 @@ impl PipelineConfig {
             || self.ci.is_some()
             || self.release.is_some()
             || self.queue.is_some()
+            || !self.resources.is_empty()
     }
 }
 
@@ -199,6 +205,8 @@ pub struct PipelineToml {
     pub release: Option<ReleaseConfig>,
     /// `[queue]`, when the file has one.
     pub queue: Option<QueueConfig>,
+    /// `[resources]`: step name → pool.
+    pub resources: BTreeMap<String, String>,
 }
 
 /// Where a repo's pin file lives.
@@ -260,6 +268,8 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             .validate()
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     }
+    validate_resources(&config.resources)
+        .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
@@ -279,6 +289,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         ci: config.ci,
         release: config.release,
         queue: config.queue,
+        resources: config.resources,
     })
 }
 

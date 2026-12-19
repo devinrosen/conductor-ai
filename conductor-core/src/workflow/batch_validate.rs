@@ -618,6 +618,13 @@ where
     let validation_ctx = validation_context(&validation_registry, Some(&agent_exists));
     let validation_engine = validation_engine(Some((wt_path, &fallback)));
 
+    // A `pipeline.toml` that can't be read fails before this: the base is resolved from it.
+    let resources = crate::pipeline::step_resources(
+        std::path::Path::new(wt_path),
+        std::path::Path::new(repo_path),
+    )
+    .unwrap_or_default();
+
     let hook_in_batch = workflows.iter().any(|wf| wf.name == HOOK_WORKFLOW);
 
     let mut entries = Vec::new();
@@ -723,6 +730,9 @@ where
 
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
+
+        // --- [resources] names of agent steps (#4094) ---
+        wf_errors.extend(crate::pipeline::resource_call_errors(workflow, &resources));
 
         // --- Reviewer naming convention (review-pr, hook-reviewers, hook-before-review) ---
         let (naming_errors, naming_warnings) = reviewer_naming_issues(workflow);
@@ -901,6 +911,30 @@ mod tests {
     /// A loader that always fails — useful when we don't care about sub-workflows.
     fn failing_loader(name: &str) -> std::result::Result<WorkflowDef, String> {
         Err(format!("workflow '{name}' not found"))
+    }
+
+    /// A `[resources]` name of an agent step fails that step's workflow (#4094).
+    #[test]
+    fn batch_resources_name_of_an_agent_call_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_helpers::write_fixture(
+            dir.path(),
+            ".conductor/pipeline.toml",
+            "[resources]\nverify = \"simulator\"\n",
+        );
+        let path = dir.path().to_str().unwrap();
+        let errors = |step: &str| -> Vec<String> {
+            let wf = parse_wf(&format!(
+                "workflow w {{ meta {{ trigger = \"manual\" targets = [\"worktree\"] }} {step} }}"
+            ));
+            let batch =
+                validate_workflows_batch(&[wf], &[], path, path, &HashSet::new(), &failing_loader);
+            let errors = batch.entries[0].errors.iter().map(|e| e.message.clone());
+            errors.filter(|m| m.contains("[resources]")).collect()
+        };
+        assert_eq!(errors("call verify").len(), 1);
+        assert!(errors("script verify { run = \"v.sh\" }").is_empty());
+        assert!(errors("call workflow verify").is_empty());
     }
 
     /// An unfilled optional hook is a note, not an error; a broken hook file still is one.

@@ -17,11 +17,12 @@ use runkon_flow::traits::persistence::{
     StepUpdate,
 };
 use runkon_flow::types::GatePlace;
-use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _, SqlitePoolStore};
+use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _};
 use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
 use rusqlite::{named_params, Connection};
 
 use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL};
+use super::super::pool_store::RunPoolStore;
 use super::super::run_loop::{self, Started};
 use super::super::{DriverReport, QueueDriver, QueueLauncher, RunRequest};
 use super::{decision, FakeBaseCheck, FakeLookup};
@@ -126,7 +127,7 @@ struct EngineState {
 
 struct Engines {
     store: ConductorPersistence,
-    pools: SqlitePoolStore,
+    pools: RunPoolStore,
     /// [`MERGE_DEF`] as a run stores it.
     merge_snapshot: String,
     state: Mutex<EngineState>,
@@ -160,8 +161,8 @@ impl Engines {
         let def = crate::workflow::parse_workflow_str(MERGE_DEF, "<test>").unwrap();
         Engines {
             store: ConductorPersistence::new(Arc::new(Mutex::new(open_database(db).unwrap()))),
-            // With no sizes of its own, as a run's engine opens it.
-            pools: SqlitePoolStore::open(db, Vec::new()).unwrap(),
+            // As a run's engine opens it.
+            pools: RunPoolStore::open(db, &Config::default().queue).unwrap(),
             merge_snapshot: serde_json::to_string(&def).unwrap(),
             state: Mutex::new(EngineState {
                 now: Utc::now(),
@@ -248,13 +249,21 @@ impl Engines {
     /// The engine of `run_id` gets to an agent step. False when its pool is full: the run tree is
     /// suspended then and has no engine left.
     fn enter(&self, run_id: &str, step: &str) -> bool {
+        self.enter_pool(run_id, step, None)
+    }
+
+    /// [`Self::enter`] for a script step with a place in the pool `named`. A place of the run's
+    /// own in another pool is given back first, as the engine does.
+    fn enter_pool(&self, run_id: &str, step: &str, named: Option<&PoolKey>) -> bool {
         let mut state = self.state();
         let now = state.now;
         let engine = state
             .live
             .get_mut(run_id)
             .unwrap_or_else(|| panic!("run {run_id} has no engine"));
-        let (pool, holder, priority) = match (&engine.places.gate, &engine.places.agent_pool) {
+        let of_item = engine.places.gate.as_ref().filter(|_| named.is_none());
+        let (pool, holder, priority) = match (of_item, named.or(engine.places.agent_pool.as_ref()))
+        {
             (Some(gate), _) => (gate.pool.clone(), gate.holder.clone(), gate.priority),
             (None, Some(pool)) => {
                 let holder = Holder::run(run_id, step);
@@ -262,13 +271,19 @@ impl Engines {
             }
             (None, None) => return true,
         };
+        let items = of_item.is_some();
+        if engine.place.as_ref().is_some_and(|held| held.pool != pool) {
+            let held = engine.place.take().unwrap();
+            let released = self.pools.release(&held).unwrap();
+            assert!(released.is_applied(), "run {run_id}'s place was gone");
+        }
         let place = self
             .pools
             .acquire(&pool, &holder, priority, place_lease(), now)
             .unwrap();
         if place.is_some() {
             // The item's place is the runner's to renew.
-            if engine.places.gate.is_none() {
+            if !items {
                 engine.place = place;
             }
             return true;
@@ -424,7 +439,9 @@ impl Engines {
     /// A new engine takes the run tree of `run_id` for `resume`, and goes on where it was.
     fn bring_back(&self, conn: &Connection, run_id: &str, resume: &RunResume) {
         let waited = match &run(conn, run_id).waiting_on {
-            Some(WaitingOn::Resource { run_id, step, .. }) => Some((run_id.clone(), step.clone())),
+            Some(WaitingOn::Resource {
+                run_id, pool, step, ..
+            }) => Some((run_id.clone(), step.clone(), pool.clone())),
             _ => None,
         };
         let places = Places {
@@ -448,9 +465,14 @@ impl Engines {
             self.leave(run_id);
             return;
         }
-        let (at, step) =
-            waited.unwrap_or_else(|| (tree[tree.len() - 1].clone(), "again".to_string()));
-        let went_on = self.enter(&at, &step);
+        let went_on = match waited {
+            Some((at, step, pool)) => {
+                let own = resume.agent_pool.as_ref() == Some(&pool)
+                    || resume.gate_place.as_ref().is_some_and(|g| g.pool == pool);
+                self.enter_pool(&at, &step, (!own).then_some(&pool))
+            }
+            None => self.enter(&tree[tree.len() - 1], "again"),
+        };
         assert!(
             went_on || resume.reason == ResumeReason::Died,
             "run {run_id} was resumed without its place"
@@ -1183,6 +1205,9 @@ fn a_suspended_run_says_what_it_waits_for_and_goes_on_with_its_place() {
     assert_eq!(field("TICKET"), "1");
     let slot = Some(Wait::Resource(ResourceWait::Slot {
         after_step: "review".into(),
+        pool: AGENT_POOL.into(),
+        step: "review".into(),
+        answered_gate: None,
     }));
     let suspended = run(&w.conn, &waits);
     assert_eq!(suspended.status, WorkflowRunStatus::Waiting);
@@ -1198,6 +1223,137 @@ fn a_suspended_run_says_what_it_waits_for_and_goes_on_with_its_place() {
     assert_eq!(resumed.status, WorkflowRunStatus::Running);
     assert_eq!(run_wait_for(&w.conn, &resumed), None);
     assert_eq!(w.item(&first).state, QueueState::Running);
+}
+
+/// The pool that alpha's `[resources]` name for its tests (#4094). Nobody sized it.
+fn simulator() -> PoolKey {
+    PoolKey::new("simulator")
+}
+
+/// What `queue status` says the run of item `id` waits for.
+fn waits_for(w: &World, id: &str) -> Option<String> {
+    w.entry(id).waiting_for_slot.map(|wait| wait.describe())
+}
+
+/// One run tests and a second one waits for the simulator, without an engine, while a third has
+/// the only agent place. A run has one place at a time: the simulator, the agent, the simulator.
+#[test]
+fn runs_take_turns_at_the_simulator_while_another_has_the_agent_place() {
+    let w = World::new(1);
+    let (simulator, agent) = (simulator(), agent_pool());
+    let [first, second, third] = ["1", "2", "3"].map(|n| w.add(n));
+    let holders = |pool: &PoolKey| w.engines.holders(pool);
+    w.settle();
+    let one = w.run_of(&first);
+    assert!(w.engines.enter_pool(&one, "verify", Some(&simulator)));
+    w.settle();
+    let two = w.run_of(&second);
+    assert!(!w.engines.enter_pool(&two, "verify", Some(&simulator)));
+    w.settle();
+
+    let three = w.run_of(&third);
+    assert_eq!(holders(&simulator), [one.as_str()]);
+    assert_eq!(holders(&agent), [three.as_str()]);
+    assert!(!w.engines.is_live(&two), "nothing runs while it waits");
+    assert_eq!(w.status(&two), WorkflowRunStatus::Waiting);
+    let says = waits_for(&w, &second);
+    assert_eq!(says.as_deref(), Some("waiting for simulator (verify)"));
+    assert_eq!(w.entry(&second).shown_state(), "ready");
+
+    // The first one's tests failed: the simulator goes to the second, and the fix waits for the
+    // third one's agent.
+    assert!(!w.engines.enter(&one, "fix-verify"));
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&two), [granted(simulator.clone())]);
+    assert_eq!(holders(&simulator), [two.as_str()]);
+    assert_eq!(holders(&agent), [three.as_str()]);
+    let says = waits_for(&w, &first);
+    assert_eq!(
+        says.as_deref(),
+        Some("waiting for a free slot (fix-verify)")
+    );
+
+    w.engines.leave(&three);
+    w.settle();
+    assert_eq!(holders(&agent), [one.as_str()]);
+    assert_eq!(holders(&simulator), [two.as_str()]);
+    assert!(!w.engines.enter_pool(&one, "verify", Some(&simulator)));
+    assert_eq!(holders(&agent), Vec::<String>::new());
+    w.engines.leave(&two);
+    w.settle();
+    assert_eq!(holders(&simulator), [one.as_str()]);
+    assert_eq!(holders(&agent), Vec::<String>::new());
+    assert_eq!(
+        w.engines.resumes_of(&one),
+        [granted(agent), granted(simulator)]
+    );
+    assert_eq!(waits_for(&w, &first), None);
+}
+
+/// The wait is in the database, not in the runner.
+#[test]
+fn a_run_that_waits_for_the_simulator_goes_on_with_the_next_runner() {
+    let w = World::new(2);
+    let simulator = simulator();
+    let ids = ["1", "2"].map(|n| w.add(n));
+    w.settle();
+    let [one, two] = ids.each_ref().map(|id| w.run_of(id));
+    assert!(w.engines.enter_pool(&one, "verify", Some(&simulator)));
+    assert!(!w.engines.enter_pool(&two, "verify", Some(&simulator)));
+    w.settle();
+
+    w.driver.borrow().runner().shutdown(w.now.get()).unwrap();
+    let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
+        panic!("the first runner stopped");
+    };
+    *w.driver.borrow_mut() = *next;
+    w.settle();
+    assert!(w.engines.resumes_of(&two).is_empty());
+    assert_eq!(w.engines.holders(&simulator), [one.as_str()]);
+
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&two), [granted(simulator.clone())]);
+    assert_eq!(w.engines.holders(&simulator), [two]);
+}
+
+/// A merge whose tests need the simulator waits for that, not for another merge, and keeps its
+/// place among the merges.
+#[test]
+fn a_merge_that_waits_for_the_simulator_says_so_and_keeps_its_place() {
+    let w = World::new(2);
+    let simulator = simulator();
+    let [merges, tests] = ["1", "2"].map(|n| w.add(n));
+    w.settle();
+    let testing = w.run_of(&tests);
+    assert!(w.engines.enter_pool(&testing, "verify", Some(&simulator)));
+    w.finish_run(&merges);
+    w.settle();
+    let merge = w.merge_run_of(&merges);
+    assert!(!w
+        .engines
+        .enter_pool(&merge, "merged-suites", Some(&simulator)));
+    w.settle();
+
+    let entry = w.entry(&merges);
+    assert_eq!(entry.item.state, QueueState::Merging);
+    assert_eq!(entry.waiting_for_merge, None);
+    let says = waits_for(&w, &merges);
+    assert_eq!(
+        says.as_deref(),
+        Some("waiting for simulator (merged-suites)")
+    );
+    let merge_place = merge_pool("alpha", "main");
+    assert_eq!(w.engines.holders(&merge_place), [merges.as_str()]);
+
+    w.engines.leave(&testing);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&merge), [granted(simulator.clone())]);
+    assert_eq!(w.engines.holders(&simulator), [merge.as_str()]);
+    assert_eq!(waits_for(&w, &merges), None);
+    w.engines.finish(&merge);
+    w.settle();
+    assert_eq!(w.item(&merges).state, QueueState::Merged);
 }
 
 /// A run started by hand neither waits for a slot nor takes one, also when the runner resumes it.

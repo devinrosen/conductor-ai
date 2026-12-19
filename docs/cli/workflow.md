@@ -40,9 +40,12 @@ Options:
 ```text
 List active workflow runs across all repos
 
-Usage: conductor workflow active
+Usage: conductor workflow active [OPTIONS]
 
 Options:
+      --json
+          Print JSON: the active `runs`, each with what it waits on in `wait`, and the runs in `pending_usage_resumes`, which go on after a usage reset
+
   -h, --help
           Print help
 ```
