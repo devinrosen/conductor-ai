@@ -24,7 +24,7 @@ use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
-    PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
+    PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
     RunResume, RunStart, RunVerdict, StartGate, StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
@@ -42,6 +42,7 @@ use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
 use crate::queue::base_check::lane_key;
+use crate::queue::lane::Lanes;
 use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
@@ -99,19 +100,15 @@ pub(super) struct Snapshot {
     pub(super) items: Vec<RunkonItem>,
     /// `items`, one for one.
     pub(super) views: Vec<QueueItem>,
+    /// The ids of the `merging` items whose run waits for a person at a gate.
+    at_gate: HashSet<String>,
 }
 
 impl Snapshot {
-    /// The item `id`, if its merge run waits at a gate.
+    /// Whether the merge run of the item `id` waits for a person at a gate. Read from the run:
+    /// runkon records a gate's answer only after that poll's starts.
     pub(super) fn merge_at_gate(&self, id: &str) -> bool {
-        self.items.iter().any(|i| {
-            i.id.to_string() == id
-                && matches!(
-                    &i.phase,
-                    PhaseState::InPhase { name, step: PhaseStep::Gated { .. }, .. }
-                        if name.as_str() == MERGE_PHASE
-                )
-        })
+        self.at_gate.contains(id)
     }
 
     pub(super) fn pairs(&self) -> impl Iterator<Item = (&RunkonItem, &QueueItem)> {
@@ -359,6 +356,13 @@ impl ConductorQueueHost {
                 Err(e) => tracing::warn!("queue: leaving out item {}: {e}", stored.id),
             }
         }
+        let lanes = Lanes::read(conn, &snapshot.views, false).map_err(host_error)?;
+        snapshot.at_gate = snapshot
+            .views
+            .iter()
+            .filter(|v| lanes.is_at_gate(&v.id))
+            .map(|v| v.id.clone())
+            .collect();
         let snapshot = Arc::new(snapshot);
         self.state().snapshot = Some(snapshot.clone());
         Ok(snapshot)

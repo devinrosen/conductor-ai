@@ -824,13 +824,15 @@ impl FollowUpHost for StoreHost<'_> {
         })
     }
 
-    /// Free while no merge runs, in any repo. One that waits at a gate leaves it free.
-    fn lane_free(&mut self, _lane: &str) -> bool {
+    /// Free while no merge runs into the lane's repo and base. One that waits at a gate leaves
+    /// it free.
+    fn lane_free(&mut self, lane: &str) -> bool {
         match self.host.snapshot(self.conn) {
-            Ok(snapshot) => !snapshot
-                .views
-                .iter()
-                .any(|v| v.state == QueueState::Merging && !snapshot.merge_at_gate(&v.id)),
+            Ok(snapshot) => !snapshot.views.iter().any(|v| {
+                v.state == QueueState::Merging
+                    && lane_key(v) == lane
+                    && !snapshot.merge_at_gate(&v.id)
+            }),
             Err(e) => {
                 self.errors
                     .push(format!("reading the merges before a base check: {e}"));

@@ -86,6 +86,13 @@ fn a_merge_holds_only_items_with_its_repo_and_base() {
 fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
     let f = Fixture::new(3);
     let merge = f.to_merging(1);
+    // Only a run that can take a moved base lets the next item start.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+            [merge.as_str(), r#"{"body":[{"Script":{"name":"sync-base"}}]}"#],
+        )
+        .unwrap();
     f.open_gate(&merge);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
