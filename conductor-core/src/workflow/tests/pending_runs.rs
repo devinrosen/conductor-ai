@@ -2,7 +2,7 @@
 //! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
 
 use chrono::Utc;
-use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
+use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
 use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
 use rusqlite::Connection;
 
@@ -181,6 +181,8 @@ fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
     let pool = PoolKey::new("agents");
     let run_id = create_pending_run(&params(&e, "call a")).unwrap();
     let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("agents", 1)]).unwrap();
+    // The queue creates the pool tables, not conductor's migrations.
+    store.migrate().unwrap();
     store
         .acquire(
             &pool,
