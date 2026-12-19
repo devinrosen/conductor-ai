@@ -89,7 +89,8 @@ impl<'c> Stores<'c> {
         let Some(stored) = self.queue.get(&id)? else {
             return Ok(None);
         };
-        Ok(Some(read_row(conn, &self.queue, &stored)?))
+        let item = decode(&stored)?;
+        Ok(Some(read_row(conn, &self.queue, item, None)?))
     }
 
     /// The state of every pool that has a size.
@@ -235,12 +236,30 @@ fn read_rows(
     store: &dyn QueueStore,
     stored: Vec<StoredItem>,
 ) -> Result<Vec<Row>> {
-    let mut rows = Vec::with_capacity(stored.len());
-    for item in &stored {
-        match read_row(conn, store, item) {
+    let items: Vec<_> = stored.iter().map(|s| (&s.id, decode(s))).collect();
+    // What the rows share is read once for all of them.
+    let names = if items.len() > 1 {
+        let payloads = items
+            .iter()
+            .filter_map(|(_, item)| item.as_ref().ok())
+            .map(|item| &item.payload);
+        TicketNames::read_all(conn, payloads)?
+    } else {
+        HashMap::new()
+    };
+    let mut rows = Vec::with_capacity(items.len());
+    for (id, item) in items {
+        let row = item.and_then(|item| {
+            let key = (
+                item.payload.ticket_id.clone(),
+                item.payload.repo_id.clone(),
+            );
+            read_row(conn, store, item, names.get(&key))
+        });
+        match row {
             Ok(row) => rows.push(row),
             Err(ReadError::Unreadable(e)) => {
-                tracing::warn!("queue: leaving out item {}: {e}", item.id);
+                tracing::warn!("queue: leaving out item {id}: {e}");
             }
             Err(ReadError::Failed(e)) => return Err(e),
         }
@@ -248,15 +267,20 @@ fn read_rows(
     Ok(rows)
 }
 
+fn decode(stored: &StoredItem) -> std::result::Result<RunkonItem, ReadError> {
+    stored
+        .decode::<ConductorItem>()
+        .map_err(|e| ReadError::Unreadable(e.into()))
+}
+
+/// `item` as a row, with its `names` when they are read already.
 fn read_row(
     conn: &Connection,
     store: &dyn QueueStore,
-    stored: &StoredItem,
+    item: RunkonItem,
+    names: Option<&TicketNames>,
 ) -> std::result::Result<Row, ReadError> {
-    let item = stored
-        .decode::<ConductorItem>()
-        .map_err(|e| ReadError::Unreadable(e.into()))?;
-    let facts = facts(conn, store, &item)?;
+    let facts = facts(conn, store, &item, names)?;
     let view = show(&item, facts)?;
     Ok(Row { item, view })
 }
@@ -270,14 +294,19 @@ pub(super) fn show(
 }
 
 /// The facts of `item` that are read the same for every reader: it is neither blocked nor
-/// waiting for a slot.
+/// waiting for a slot. Its `names` are read here unless the caller has them.
 pub(super) fn ticket_facts(
     conn: &Connection,
     store: &dyn QueueStore,
     item: &RunkonItem,
+    names: Option<&TicketNames>,
 ) -> std::result::Result<RowFacts, ReadError> {
-    let names = TicketNames::read(conn, &item.payload)?;
+    let names = match names {
+        Some(names) => names.clone(),
+        None => TicketNames::read(conn, &item.payload)?,
+    };
     let answer = if uses_answer(item) {
+        // One call for each item that uses an answer: runkon's store has no bulk read.
         let ticket = &item.payload.ticket_id;
         let remembered = store
             .remembered(ticket, &CHECK_PHASE.into())
@@ -303,6 +332,7 @@ fn facts(
     conn: &Connection,
     store: &dyn QueueStore,
     item: &RunkonItem,
+    names: Option<&TicketNames>,
 ) -> std::result::Result<RowFacts, ReadError> {
     let waiting_for_slot = match &item.phase {
         PhaseState::InPhase {
@@ -316,7 +346,7 @@ fn facts(
     Ok(RowFacts {
         blocked: !item.payload.unblocked,
         waiting_for_slot,
-        ..ticket_facts(conn, store, item)?
+        ..ticket_facts(conn, store, item, names)?
     })
 }
 
@@ -447,7 +477,7 @@ impl<'a> TicketItems<'a> {
         let Some(item) = stored.get(ticket_id) else {
             return Ok(None);
         };
-        let row = read_row(self.conn, &self.stores.queue, item)?;
+        let row = read_row(self.conn, &self.stores.queue, decode(item)?, None)?;
         Ok(Some(LiveItem::from(&row.view)))
     }
 }
@@ -491,10 +521,83 @@ mod tests {
             });
         })
         .unwrap();
-        conn.execute_batch("ALTER TABLE runkon_queue_results RENAME TO gone")
-            .unwrap();
+        lose_the_answers(&conn);
         assert!(list_items(&conn).is_err());
         assert!(list_live_items(&conn).is_err());
+    }
+
+    /// Rename the table of remembered answers, so that reading one fails.
+    fn lose_the_answers(conn: &Connection) {
+        conn.execute_batch("ALTER TABLE runkon_queue_results RENAME TO gone")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_park_with_no_check_reads_no_remembered_answer() {
+        let conn = crate::test_helpers::create_test_conn();
+        let id = crate::queue::insert_item(&conn, "r1", "1");
+        crate::queue::set_state(&conn, &id, crate::queue::QueueState::Failed, Some("boom"))
+            .unwrap();
+        lose_the_answers(&conn);
+        let items = list_items(&conn).unwrap();
+        assert_eq!(items[0].parked_reason.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn the_park_of_a_ticket_that_isnt_ready_reads_the_remembered_answer() {
+        let conn = crate::test_helpers::create_test_conn();
+        let id = crate::queue::insert_item(&conn, "r1", "1");
+        crate::queue::edit_item(&conn, &id, |item| {
+            item.state = crate::queue::QueueState::Parked;
+            item.parked_from = Some(crate::queue::ParkedFrom::Run);
+            item.check = Some(crate::queue::ItemCheck {
+                state: crate::queue::CheckState::Held,
+                note: None,
+                run_id: None,
+                fingerprint: None,
+                verdict: None,
+                questions: None,
+                checked_at: None,
+            });
+        })
+        .unwrap();
+        lose_the_answers(&conn);
+        assert!(list_items(&conn).is_err());
+    }
+
+    #[test]
+    fn rows_read_together_leave_out_only_the_items_that_cant_be_read() {
+        let conn = crate::test_helpers::create_test_conn();
+        let kept = crate::queue::insert_item(&conn, "r1", "1");
+        let missing = crate::queue::insert_item(&conn, "r1", "2");
+        let malformed = crate::queue::insert_item(&conn, "r1", "3");
+        let other_repo = crate::queue::insert_item(&conn, "r2", "4");
+        let ticket = |id: &str| get_item(&conn, id).unwrap().ticket_id;
+        let (missing, malformed) = (ticket(&missing), ticket(&malformed));
+        conn.execute("DELETE FROM tickets WHERE id = ?1", [missing])
+            .unwrap();
+        conn.execute(
+            "UPDATE tickets SET title = X'00' WHERE id = ?1",
+            [malformed],
+        )
+        .unwrap();
+
+        let items = list_items(&conn).unwrap();
+
+        let shown: Vec<_> = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.repo_slug.as_str(), i.ticket_source_id.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (kept.as_str(), "repo-r1", "1"),
+                (other_repo.as_str(), "repo-r2", "4")
+            ]
+        );
+        conn.execute_batch("ALTER TABLE tickets RENAME TO gone")
+            .unwrap();
+        assert!(list_items(&conn).is_err());
     }
 
     #[test]

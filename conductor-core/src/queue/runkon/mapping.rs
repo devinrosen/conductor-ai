@@ -22,6 +22,7 @@
 //! `pending` and `ready` aren't told apart in runkon: whether the blockers are done is asked
 //! each time, as [`readiness`](crate::queue::readiness) does.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -31,7 +32,7 @@ use runkon_queue::{
     After, AfterEnd, ItemId, Park, ParkReason, PhaseMemo, PhaseName, PhaseState, PhaseStep,
     RememberedOutcome, RememberedResult, ResumeFrom,
 };
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, Row};
 
 use super::item::{
     plan, ticket_blockers, CheckRecord, ConductorItem, PhaseRuns, WaitsBehind, CHECK_PHASE,
@@ -558,20 +559,52 @@ pub struct TicketNames {
 }
 
 impl TicketNames {
+    /// The names of each of `items`' repo and ticket in one query, by ticket and repo ID. A pair
+    /// whose row is missing or can't be read is left out: [`Self::read`] says why.
+    pub fn read_all<'a>(
+        conn: &Connection,
+        items: impl Iterator<Item = &'a ConductorItem>,
+    ) -> Result<HashMap<(String, String), Self>> {
+        let pairs: Vec<(&str, &str)> = items
+            .map(|item| (item.ticket_id.as_str(), item.repo_id.as_str()))
+            .collect();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, r.id, r.slug, t.source_id, t.title, t.url \
+             FROM json_each(:pairs) p \
+             JOIN tickets t ON t.id = json_extract(p.value, '$[0]') \
+             JOIN repos r ON r.id = json_extract(p.value, '$[1]')",
+        )?;
+        let mut rows = stmt.query(named_params! { ":pairs": serde_json::json!(pairs).to_string() })?;
+        let mut names = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let read = || -> rusqlite::Result<_> {
+                let key = (row.get(0)?, row.get(1)?);
+                Ok((key, Self::from_row(row, 2)?))
+            };
+            if let Ok((key, found)) = read() {
+                names.insert(key, found);
+            }
+        }
+        Ok(names)
+    }
+
+    /// The names in the four columns of `row` from `first` on.
+    fn from_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(TicketNames {
+            repo_slug: row.get(first)?,
+            ticket_source_id: row.get(first + 1)?,
+            ticket_title: row.get(first + 2)?,
+            ticket_url: row.get(first + 3)?,
+        })
+    }
+
     /// The names of `item`'s repo and ticket.
     pub fn read(conn: &Connection, item: &ConductorItem) -> Result<Self> {
         Ok(conn.query_row(
             "SELECT r.slug, t.source_id, t.title, t.url FROM tickets t, repos r \
              WHERE t.id = :ticket AND r.id = :repo",
             named_params! { ":ticket": item.ticket_id, ":repo": item.repo_id },
-            |r| {
-                Ok(TicketNames {
-                    repo_slug: r.get(0)?,
-                    ticket_source_id: r.get(1)?,
-                    ticket_title: r.get(2)?,
-                    ticket_url: r.get(3)?,
-                })
-            },
+            |r| Self::from_row(r, 0),
         )?)
     }
 }
@@ -806,9 +839,11 @@ fn check_state(item: &RunkonItem) -> Option<CheckState> {
 }
 
 /// Whether [`to_view`] reads the remembered answer of `item`'s check: for its check, or for the
-/// questions of its park.
+/// questions of its park. Only the park of a ticket that isn't ready shows questions, and
+/// [`stored_park_kind`] knows that park by its check being held, so an item with no check state
+/// has no use for the answer, parked or not. [`check_state`] decides both.
 pub(in crate::queue) fn uses_answer(item: &RunkonItem) -> bool {
-    item.park.is_some() || check_state(item).is_some()
+    check_state(item).is_some()
 }
 
 /// The item's ready check, or `None` when it isn't checked. The verdict, questions and time are

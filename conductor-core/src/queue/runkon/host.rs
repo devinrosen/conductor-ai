@@ -484,7 +484,7 @@ impl ConductorQueueHost {
         conn: &Connection,
         item: &RunkonItem,
     ) -> std::result::Result<RowFacts, ViewError> {
-        Ok(ticket_facts(conn, &*self.store, item)?)
+        Ok(ticket_facts(conn, &*self.store, item, None)?)
     }
 
     pub(super) fn get(&self, id: &ItemId) -> HostResult<Option<RunkonItem>> {
