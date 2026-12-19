@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::after::{cycle, ticket_label};
 use super::parking::{park_kind_at, ParkKind};
@@ -188,7 +188,7 @@ pub fn wait_path(
 // ---------------------------------------------------------------------------------------
 
 /// A hold on an item's merge (`queue hold --after`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemHold {
     /// The queue item waited for.
     pub item_id: String,

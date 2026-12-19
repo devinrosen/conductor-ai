@@ -94,7 +94,8 @@ pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
     kind
 }
 
-fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
+/// [`park_kind`] without the being-fixed mark, so without the clock.
+pub(super) fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
     let held = item.check_state() == Some(CheckState::Held);
     match (item.state, item.sign_off, item.parked_from) {
         (QueueState::Failed, _, _) => Some(ParkKind::Failed),

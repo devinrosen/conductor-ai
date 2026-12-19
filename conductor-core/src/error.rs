@@ -158,6 +158,28 @@ impl From<runkon_runtimes::RuntimeError> for ConductorError {
     }
 }
 
+/// The conversion of a runkon store's error: a newer schema is a [`ConductorError::Schema`], as
+/// conductor's own is, and a backend failure keeps its cause, which its message leaves out.
+macro_rules! from_runkon_store_error {
+    ($krate:ident, $error:ident) => {
+        impl From<$krate::$error> for ConductorError {
+            fn from(err: $krate::$error) -> Self {
+                match &err {
+                    $krate::$error::NewerSchema { .. } => Self::Schema(err.to_string()),
+                    $krate::$error::Backend {
+                        source: Some(source),
+                        ..
+                    } => Self::Workflow(format!("{err}: {source}")),
+                    _ => Self::Workflow(err.to_string()),
+                }
+            }
+        }
+    };
+}
+
+from_runkon_store_error!(runkon_queue, QueueError);
+from_runkon_store_error!(runkon_pool, PoolError);
+
 impl ConductorError {
     /// Semantic exit code for this error.
     ///

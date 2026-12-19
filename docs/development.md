@@ -64,6 +64,13 @@ Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-tar
 
 `CONDUCTOR_CARGO_PRUNE_DAYS=N` sets the age, and `0` turns the prune off. Run it by hand with `--dry-run`, `--days N` or `--target-dir DIR`.
 
+## Building on an unreleased runkon
+
+The root `Cargo.toml` has a `[patch.crates-io]` section that takes every `runkon-*` crate from runkon's `release/0.20.0-alpha` branch, so that a gap the queue's move onto runkon-queue (#3915) finds is fixed before runkon publishes it. `runkon-test-support`, which isn't on crates.io, follows the same branch in `conductor-core/Cargo.toml`.
+
+- **`Cargo.lock` pins the commit,** so every build uses the same one until someone moves it. To pick up a fix merged into the branch, run `cargo update -p runkon-queue` (or another runkon crate), check that every `runkon-*` entry names the same commit, and commit `Cargo.lock`.
+- **No release can be cut meanwhile:** `scripts/release/bump.sh` refuses a `[patch]` section ([releasing.md](releasing.md)). #4067 removes the section and moves to the published crates.
+
 ## CI and branch rules
 
 GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers.
