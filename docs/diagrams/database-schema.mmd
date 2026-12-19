@@ -1,7 +1,4 @@
-%% Entity-relationship diagram for conductor.db (104 migrations)
-%% The runkon_queue_* and runkon_pool_* tables are created by the runkon-queue and
-%% runkon-pool crates' own migrations, which conductor runs when it opens the database.
-%% queue_items, queue_runner and ticket_checks are unused and kept until 0.36.0.
+%% Entity-relationship diagram for conductor.db (103 migrations)
 erDiagram
 
     _conductor_meta {
@@ -110,7 +107,7 @@ erDiagram
     }
 
     queue_items {
-        text id PK "unused, kept until 0.36.0"
+        text id PK
         text repo_id FK
         text ticket_id FK
         text base_branch
@@ -145,7 +142,7 @@ erDiagram
     }
 
     queue_runner {
-        int id PK "unused, kept until 0.36.0"
+        int id PK
         int pid
         text started_at
         text heartbeat_at
@@ -174,149 +171,8 @@ erDiagram
         text runtime_overrides
     }
 
-    runkon_pool_places {
-        text pool PK
-        text holder_kind PK
-        text holder_id PK
-        text holder_part
-        text token
-        int generation
-        text lease_until
-        text granted_at
-    }
-
-    runkon_pool_schema_versions {
-        int version PK
-        text description
-        text applied_at
-    }
-
-    runkon_pool_specs {
-        text key PK
-        int default_capacity
-        int override_capacity
-    }
-
-    runkon_pool_waiters {
-        text pool PK
-        text holder_kind PK
-        text holder_id PK
-        text holder_part
-        int priority
-        text waiting_since
-    }
-
-    runkon_queue_after {
-        text item_id PK
-        text after_item_id
-        text then_option
-        text since
-    }
-
-    runkon_queue_attempts {
-        text item_id PK
-        int ordinal PK
-        text claimant_kind
-        text claimant_id
-        text run_id
-        text started
-        text ended
-        text end_kind
-        text why
-    }
-
-    runkon_queue_claims {
-        text item_id PK
-        text claimant_kind
-        text claimant_id
-        text token
-        int generation
-        text lease_until
-        text since
-        text run_id
-    }
-
-    runkon_queue_gate_deaths {
-        text run_id PK
-        text state
-        text recorded_at
-    }
-
-    runkon_queue_items {
-        text id PK
-        int position
-        text payload
-        text phases
-        text phase_state
-        text phase_name
-        text phase
-        text depends_on
-        int max_attempts
-        int claim_generation
-        int revision
-        text created_at
-        text updated_at
-        text unique_key
-    }
-
-    runkon_queue_parks {
-        text item_id PK
-        text reason_kind
-        text reason
-        text options
-        text since
-        text being_fixed
-    }
-
-    runkon_queue_results {
-        text subject PK
-        text phase PK
-        text fingerprint
-        text outcome_kind
-        text outcome
-        text run_id
-        text recorded_at
-    }
-
-    runkon_queue_run_resumes {
-        text run_id PK
-        int resumes
-        text last_resumed_at
-    }
-
-    runkon_queue_runner {
-        text id PK
-        text runner_id
-        text label
-        text token
-        int generation
-        text started_at
-        text heartbeat_at
-        text lease_until
-        text stopped_at
-        bool stop_requested
-        text holds
-        bool stop_delivered
-        bool drop_holds_requested
-    }
-
-    runkon_queue_runner_pause {
-        text id PK
-        text reason
-        text since
-        text until
-        text allow
-        bool allow_started_runs
-    }
-
-    runkon_queue_schema_versions {
-        int version PK
-        text description
-        text applied_at
-    }
-
     ticket_checks {
-        text ticket_id FK "unused, kept until 0.36.0"
+        text ticket_id FK
         text fingerprint
         text verdict
         text questions
@@ -517,7 +373,3 @@ erDiagram
     workflow_runs ||--o{ workflow_run_waits : "waits"
     workflow_runs ||--o| workflow_runs : "parent"
     workflow_run_steps ||--o| agent_runs : "spawns"
-    runkon_queue_items ||--o| runkon_queue_parks : "parked"
-    runkon_queue_items ||--o| runkon_queue_after : "waits after"
-    runkon_queue_items ||--o| runkon_queue_claims : "claimed"
-    runkon_queue_items ||--o{ runkon_queue_attempts : "tried"
