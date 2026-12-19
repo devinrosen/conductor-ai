@@ -17,8 +17,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
@@ -65,10 +66,73 @@ type HostResult<T> = std::result::Result<T, QueueError>;
 /// How often a payload write is tried again when the item changed under it.
 const EDIT_TRIES: usize = 3;
 
-/// Conductor's [`QueueHost`]. It opens the database at `db` for each question and never falls
-/// back to the default one.
+/// A connection from [`ConductorQueueHost::open`], which goes back to the host when dropped.
+pub(super) struct PooledConnection<'a> {
+    /// `None` only while it is dropped.
+    conn: Option<Connection>,
+    idle: &'a Mutex<Vec<Connection>>,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("a connection is taken back only on drop")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+    }
+}
+
+/// Why an item can't be shown as conductor's.
+enum ViewError {
+    /// Its stored data can't be read, now or later.
+    Unreadable(ConductorError),
+    /// The database or the store failed, which may pass.
+    Failed(QueueError),
+}
+
+impl From<ConductorError> for ViewError {
+    fn from(e: ConductorError) -> Self {
+        use rusqlite::Error as Sql;
+        match e {
+            // A missing or malformed row stays so; any other database error may pass.
+            ConductorError::Database(
+                Sql::QueryReturnedNoRows
+                | Sql::FromSqlConversionFailure(..)
+                | Sql::InvalidColumnType(..),
+            ) => Self::Unreadable(e),
+            ConductorError::Database(_) => Self::Failed(host_error(e)),
+            _ => Self::Unreadable(e),
+        }
+    }
+}
+
+impl From<ViewError> for QueueError {
+    fn from(e: ViewError) -> Self {
+        match e {
+            ViewError::Unreadable(e) => host_error(e),
+            ViewError::Failed(e) => e,
+        }
+    }
+}
+
+/// Conductor's [`QueueHost`]. It works on the database at `db` and never falls back to the
+/// default one.
 pub struct ConductorQueueHost {
     pub(super) db: PathBuf,
+    /// Connections to `db` not in use, so that it is opened and migrated only when every one is.
+    idle: Mutex<Vec<Connection>>,
     pub(super) config: Config,
     pub(super) store: Arc<dyn QueueStore>,
     pub(super) launcher: Arc<dyn QueueLauncher>,
@@ -102,9 +166,28 @@ pub(super) struct Snapshot {
     pub(super) views: Vec<QueueItem>,
     /// The ids of the `merging` items whose run waits for a person at a gate.
     at_gate: HashSet<String>,
+    live: OnceLock<HashMap<String, LiveItem>>,
 }
 
 impl Snapshot {
+    /// Each queued ticket's item, for the readiness rule.
+    fn live_items(&self) -> &HashMap<String, LiveItem> {
+        self.live.get_or_init(|| {
+            self.views
+                .iter()
+                .map(|view| {
+                    let live = LiveItem {
+                        base_branch: view.base_branch.clone(),
+                        state: view.state,
+                        pr_number: view.pr_number,
+                        worktree_id: view.worktree_id.clone(),
+                    };
+                    (view.ticket_id.clone(), live)
+                })
+                .collect()
+        })
+    }
+
     /// Whether the merge run of the item `id` waits for a person at a gate. Read from the run:
     /// runkon records a gate's answer only after that poll's starts.
     pub(super) fn merge_at_gate(&self, id: &str) -> bool {
@@ -122,6 +205,9 @@ pub(super) struct HostState {
     /// The time of the poll going on.
     now: Option<DateTime<Utc>>,
     snapshot: Option<Arc<Snapshot>>,
+    /// What a snapshot reads about each item besides the item itself, so that one rebuilt after
+    /// a write asks nothing twice. Kept until the poll ends or something happens to the item.
+    facts: HashMap<ItemId, RowFacts>,
     labels: HashMap<ItemId, ItemLabel>,
     /// A refused ticket run or check holds both (#3875) ...
     run_hold: Option<UsageHold>,
@@ -240,6 +326,20 @@ fn tries(item: &RunkonItem) -> u32 {
     attempts.max(starts).saturating_add(1)
 }
 
+fn view_from(item: &RunkonItem, facts: RowFacts) -> std::result::Result<QueueItem, ViewError> {
+    let questions = facts.answer.as_ref().and_then(|a| a.questions.clone());
+    let mut view = from_runkon(item, facts)?;
+    // runkon's park holds every question; the live queue shows the first.
+    if park_kind(&view) == Some(ParkKind::NotReady) {
+        view.parked_reason = Some(check::not_ready_reason(&questions.unwrap_or_default()));
+    }
+    Ok(view)
+}
+
+fn person_merges(reason: &str) -> String {
+    format!("a person merges it: {reason}")
+}
+
 /// The run a retry resumes, when `item`'s next start is one.
 fn resumed_run(item: &RunkonItem) -> Option<&str> {
     match &item.phase {
@@ -260,6 +360,7 @@ impl ConductorQueueHost {
     ) -> Self {
         Self {
             db,
+            idle: Mutex::default(),
             config,
             store,
             launcher,
@@ -279,16 +380,24 @@ impl ConductorQueueHost {
         question(&**lookup)
     }
 
-    pub(super) fn open(&self) -> Result<Connection> {
-        db::open_database(&self.db)
+    pub(super) fn open(&self) -> Result<PooledConnection<'_>> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => db::open_database(&self.db)?,
+        };
+        Ok(PooledConnection {
+            conn: Some(conn),
+            idle: &self.idle,
+        })
     }
 
-    fn conn(&self) -> HostResult<Connection> {
+    fn conn(&self) -> HostResult<PooledConnection<'_>> {
         self.open().map_err(host_error)
     }
 
     /// [`Self::conn`] for a start, which a busy database only puts off.
-    fn conn_to_start(&self) -> HostResult<Connection> {
+    fn conn_to_start(&self) -> HostResult<PooledConnection<'_>> {
         self.open()
             .map_err(|e| start_error(format!("opening the database: {e}"), &e))
     }
@@ -305,6 +414,7 @@ impl ConductorQueueHost {
             let mut state = self.state();
             state.now = Some(now);
             state.snapshot = None;
+            state.facts.clear();
             state.merge_admitted.clear();
             state.admitted.clear();
             state.rereads = 0;
@@ -338,22 +448,41 @@ impl ConductorQueueHost {
         Ok(())
     }
 
-    /// The whole queue, read once and again after a change the host makes or hears of.
+    /// The whole queue, read once and again after a change the host makes or hears of. An item
+    /// whose stored data can't be read is left out. A database or store failure is an error: a
+    /// part of the queue is never taken for all of it.
     pub(super) fn snapshot(&self, conn: &Connection) -> HostResult<Arc<Snapshot>> {
         if let Some(snapshot) = self.state().snapshot.clone() {
             return Ok(snapshot);
         }
         let mut snapshot = Snapshot::default();
         for stored in self.store.list()? {
-            let read = stored
-                .decode::<ConductorItem>()
-                .and_then(|item| Ok((self.view(conn, &item)?, item)));
+            let item = match stored.decode::<ConductorItem>() {
+                Ok(item) => item,
+                Err(e) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", stored.id);
+                    continue;
+                }
+            };
+            let known = self.state().facts.get(&item.id).cloned();
+            let read = known
+                .map_or_else(|| self.facts(conn, &item), Ok)
+                .and_then(|facts| Ok((view_from(&item, facts.clone())?, facts)));
             match read {
-                Ok((view, item)) => {
+                Ok((view, facts)) => {
+                    self.state().facts.insert(item.id, facts);
                     snapshot.items.push(item);
                     snapshot.views.push(view);
                 }
-                Err(e) => tracing::warn!("queue: leaving out item {}: {e}", stored.id),
+                Err(ViewError::Unreadable(e)) => {
+                    tracing::warn!("queue: leaving out item {}: {e}", item.id);
+                }
+                Err(ViewError::Failed(e)) => {
+                    return Err(QueueError::backend(format!(
+                        "reading item {}: {e}",
+                        item.id
+                    )))
+                }
             }
         }
         let lanes = Lanes::read(conn, &snapshot.views, false).map_err(host_error)?;
@@ -371,26 +500,28 @@ impl ConductorQueueHost {
     /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
     /// to run is `ready`.
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
-        let names = TicketNames::read(conn, &item.payload).map_err(host_error)?;
+        Ok(view_from(item, self.facts(conn, item)?)?)
+    }
+
+    /// What [`view_from`] needs that `item` doesn't hold.
+    fn facts(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+    ) -> std::result::Result<RowFacts, ViewError> {
+        let names = TicketNames::read(conn, &item.payload)?;
         let answer = self
             .store
-            .remembered(&item.payload.ticket_id, &CHECK_PHASE.into())?
+            .remembered(&item.payload.ticket_id, &CHECK_PHASE.into())
+            .map_err(ViewError::Failed)?
             .map(|r| from_remembered(&r))
-            .transpose()
-            .map_err(host_error)?;
-        let facts = RowFacts {
+            .transpose()?;
+        Ok(RowFacts {
             names,
             blocked: false,
             waiting_for_slot: false,
             answer,
-        };
-        let questions = facts.answer.as_ref().and_then(|a| a.questions.clone());
-        let mut view = from_runkon(item, facts).map_err(host_error)?;
-        // runkon's park holds every question; the live queue shows the first.
-        if park_kind(&view) == Some(ParkKind::NotReady) {
-            view.parked_reason = Some(check::not_ready_reason(&questions.unwrap_or_default()));
-        }
-        Ok(view)
+        })
     }
 
     pub(super) fn get(&self, id: &ItemId) -> HostResult<Option<RunkonItem>> {
@@ -454,6 +585,9 @@ impl ConductorQueueHost {
         );
         let mut state = self.state();
         state.snapshot = None;
+        if let Some(id) = event.item() {
+            state.facts.remove(id);
+        }
         state.moved |= moved;
     }
 
@@ -673,10 +807,7 @@ impl ConductorQueueHost {
         item: &RunkonItem,
         now: DateTime<Utc>,
     ) -> Result<Option<String>> {
-        let Ok(view) = self.view(conn, item) else {
-            return Ok(None);
-        };
-        if self.needs_no_check(conn, &view)?.is_some() {
+        if item.payload.worktree_id.is_some() || item.payload.pr_number.is_some() {
             return Ok(None);
         }
         let held = self.run_hold(now).is_some();
@@ -696,6 +827,13 @@ impl ConductorQueueHost {
                 at, value: Ok(f), ..
             }) if now - at < every => return Ok(Some(f)),
             _ => {}
+        }
+        // Only now, as a ticket with a fresh read needs nothing from the database.
+        let Ok(view) = self.view(conn, item) else {
+            return Ok(None);
+        };
+        if self.needs_no_check(conn, &view)?.is_some() {
+            return Ok(None);
         }
         // While usage holds the check, only a stored answer could let the ticket go on.
         if held && view.check.as_ref().is_none_or(|c| c.verdict.is_none()) {
@@ -850,7 +988,8 @@ impl ConductorQueueHost {
         let mut inputs = match phase.name.as_str() {
             CHECK_PHASE => {
                 let repo = self.repo(conn, &item.repo_id)?;
-                let live = self.live_items(conn)?;
+                let snapshot = self.snapshot(conn)?;
+                let live = snapshot.live_items();
                 // Taken out, so that neither lock waits for the other.
                 let mut logged = std::mem::take(&mut self.state().blockers_input_missing_logged);
                 let inputs = self.with_lookup(|lookup| {
@@ -872,24 +1011,6 @@ impl ConductorQueueHost {
         };
         inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
         Ok(inputs)
-    }
-
-    /// Each queued ticket's item, for the readiness rule.
-    fn live_items(&self, conn: &Connection) -> Result<HashMap<String, LiveItem>> {
-        Ok(self
-            .snapshot(conn)?
-            .views
-            .iter()
-            .map(|view| {
-                let live = LiveItem {
-                    base_branch: view.base_branch.clone(),
-                    state: view.state,
-                    pr_number: view.pr_number,
-                    worktree_id: view.worktree_id.clone(),
-                };
-                (view.ticket_id.clone(), live)
-            })
-            .collect())
     }
 
     // -----------------------------------------------------------------------------------
@@ -1117,7 +1238,12 @@ impl ConductorQueueHost {
             return Ok(Some(reason.clone()));
         }
         if let Some(reason) = &item.payload.hold_merge {
-            return Ok(Some(format!("a person merges it: {reason}")));
+            return Ok(Some(person_merges(reason)));
+        }
+        // The driver records the flag, but the rules decide here, where a merge starts. Rules
+        // that can't be read let it through to `prepare`, which parks it.
+        if let Ok(Some(reason)) = merge_hold(conn, &self.config, view) {
+            return Ok(Some(person_merges(&reason)));
         }
         {
             let state = self.state();
@@ -1192,7 +1318,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         }
         let conn = self.conn()?;
         let view = self.view(&conn, item)?;
-        let live = self.live_items(&conn).map_err(host_error)?;
+        let snapshot = self.snapshot(&conn)?;
+        let live = snapshot.live_items();
         let readiness = self
             .with_lookup(|lookup| {
                 evaluate_with(&conn, &self.config, &view, lookup, &|ticket| {
@@ -1312,9 +1439,13 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 admission.map_err(StartProblem::into_error)?;
                 let view = self.view(&conn, item)?;
                 self.needs_worktree(&conn, &view, "verify and merge its PR by hand")?;
-                // The driver reads the rules before each poll; this is for one that broke since.
-                merge_hold(&conn, &self.config, &view)
+                // For rules that broke or changed since `may_start`. A hold found here puts
+                // the start off, and the next `may_start` holds it.
+                let held = merge_hold(&conn, &self.config, &view)
                     .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
+                if let Some(reason) = held {
+                    return Err(QueueError::transient(person_merges(&reason)));
+                }
             }
         }
         Ok(HashMap::new())

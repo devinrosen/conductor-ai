@@ -9,6 +9,7 @@
 //! until nothing moves.
 
 mod checks;
+mod failures;
 mod holds;
 mod merges;
 mod notices;

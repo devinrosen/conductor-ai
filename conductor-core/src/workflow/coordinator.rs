@@ -2809,6 +2809,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_run_with_a_pool_or_a_place_opens_a_pool_store() {
+        use runkon_flow::types::WorkflowExecConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pools.db");
+        let opens = |config: &WorkflowExecConfig| super::run_pool_store(&db, config).unwrap();
+
+        assert!(opens(&WorkflowExecConfig::default()).is_none());
+        let pooled = WorkflowExecConfig {
+            agent_pool: Some(runkon_pool::PoolKey::new("agent")),
+            ..Default::default()
+        };
+        assert!(opens(&pooled).is_some());
+        let placed = WorkflowExecConfig {
+            start_place: Some(runkon_pool::Place {
+                pool: runkon_pool::PoolKey::new("agent"),
+                holder: runkon_pool::Holder::run("r", "start"),
+                token: "t".into(),
+                generation: 1,
+                lease_until: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+        assert!(opens(&placed).is_some());
+    }
+
+    #[test]
     fn cancellation_reason_text_reads_the_cause() {
         use runkon_flow::cancellation_reason::CancellationReason as R;
         let text = |r| super::cancellation_reason_text(&result_with_cause(r), "w");

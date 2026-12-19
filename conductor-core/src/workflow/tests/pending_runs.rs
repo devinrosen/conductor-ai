@@ -1,0 +1,232 @@
+//! A run a queue creates first and drives later (#4020): `create_pending_run`,
+//! `claim_pending_run`, `drive_pending_run`, and the pools a queue's run takes places in.
+
+use chrono::Utc;
+use rusqlite::Connection;
+use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
+use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
+
+use super::*;
+use crate::workflow::types::{PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone};
+use crate::workflow::{
+    claim_pending_run, create_pending_run, drive_pending_run, resume_run_in_pools,
+};
+
+struct Env {
+    _tmp: tempfile::NamedTempFile,
+    db_path: std::path::PathBuf,
+    ws: tempfile::TempDir,
+}
+
+fn env() -> Env {
+    let (tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    {
+        let c = crate::db::open_database(&db_path).unwrap();
+        let p = ws.path().to_str().unwrap();
+        c.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [p])
+            .unwrap();
+        c.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [p])
+            .unwrap();
+    }
+    Env {
+        _tmp: tmp,
+        db_path,
+        ws,
+    }
+}
+
+fn write(e: &Env, path: &str, body: &str) {
+    let path = e.ws.path().join(".conductor").join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+fn params(e: &Env, body: &str) -> WorkflowExecStandalone {
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &format!(
+            "workflow w {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n \
+             inputs {{ who default = \"nobody\" }}\n {body}\n}}\n"
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let ws = e.ws.path().to_str().unwrap().to_string();
+    WorkflowExecStandalone {
+        worktree_id: Some("w1".to_string()),
+        repo_id: Some("r1".to_string()),
+        db_path: Some(e.db_path.clone()),
+        inputs: HashMap::from([("who".to_string(), "queue".to_string())]),
+        ..WorkflowExecStandalone::new(
+            Config::default(),
+            def,
+            ws.clone(),
+            ws,
+            WorkflowExecConfig::default(),
+        )
+    }
+}
+
+fn pending(e: &Env, run_id: &str, agent_pool: Option<PoolKey>) -> PendingRunStart {
+    PendingRunStart {
+        config: Config::default(),
+        run_id: run_id.to_string(),
+        start: RunStart {
+            launch: PhaseLaunch {
+                workflow: "w".into(),
+                inputs: HashMap::new(),
+            },
+            start_place: None,
+            agent_pool,
+            pool_priority: 0,
+        },
+        db_path: Some(e.db_path.clone()),
+        conductor_bin_dir: None,
+    }
+}
+
+fn conn(e: &Env) -> Connection {
+    crate::db::open_database(&e.db_path).unwrap()
+}
+
+const SCRIPT_STEP: &str = "script a { run = \".conductor/scripts/a.sh\" }";
+
+/// A workflow of one script, which appends a line to `ran` each time it runs.
+fn script_params(e: &Env) -> WorkflowExecStandalone {
+    use std::os::unix::fs::PermissionsExt;
+    let ran = e.ws.path().join("ran");
+    write(
+        e,
+        "scripts/a.sh",
+        &format!("#!/bin/sh\necho ran >> '{}'\n", ran.display()),
+    );
+    std::fs::set_permissions(
+        e.ws.path().join(".conductor/scripts/a.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    params(e, SCRIPT_STEP)
+}
+
+#[test]
+fn a_pending_run_is_claimed_once_and_only_while_unowned() {
+    let e = env();
+    let c = conn(&e);
+    let claimed = create_child_run(&c);
+    assert!(claim_pending_run(&c, &claimed).unwrap());
+    assert!(!claim_pending_run(&c, &claimed).unwrap());
+    assert_eq!(run_status_of(&c, &claimed).as_deref(), Some("running"));
+
+    for change in ["owner_token = 'someone'", "status = 'cancelled'"] {
+        let run = create_child_run(&c);
+        c.execute(
+            &format!("UPDATE workflow_runs SET {change} WHERE id = ?1"),
+            [&run],
+        )
+        .unwrap();
+        let before = run_status_of(&c, &run);
+        assert!(!claim_pending_run(&c, &run).unwrap(), "{change}");
+        assert_eq!(run_status_of(&c, &run), before, "{change}");
+    }
+}
+
+#[test]
+fn a_created_run_waits_with_its_inputs_and_is_driven_once() {
+    let e = env();
+    let run_id = create_pending_run(&script_params(&e)).unwrap();
+
+    let run = crate::workflow::get_workflow_run(&conn(&e), &run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run_status_of(&conn(&e), &run_id).as_deref(), Some("pending"));
+    assert_eq!(run.inputs.get("who").map(String::as_str), Some("queue"));
+    assert!(!e.ws.path().join("ran").exists());
+
+    let first = drive_pending_run(&pending(&e, &run_id, None)).unwrap();
+    assert!(first.expect("the run is driven").all_succeeded);
+    let second = drive_pending_run(&pending(&e, &run_id, None)).unwrap();
+    assert!(second.is_none());
+    let ran = std::fs::read_to_string(e.ws.path().join("ran")).unwrap();
+    assert_eq!(ran.lines().count(), 1);
+}
+
+#[test]
+fn a_run_that_fails_after_its_row_is_written_is_marked_failed() {
+    let e = env();
+    let params = script_params(&e);
+    conn(&e)
+        .execute_batch(
+            "CREATE TRIGGER no_inputs BEFORE UPDATE OF inputs ON workflow_runs \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .unwrap();
+
+    create_pending_run(&params).unwrap_err();
+
+    let status: String = conn(&e)
+        .query_row("SELECT status FROM workflow_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+/// A run whose agent pool has no free place suspends, on its start and on a resume, and its
+/// parent agent run stays open.
+#[test]
+fn a_run_with_a_full_pool_suspends_and_keeps_its_parent_open() {
+    let e = env();
+    write(&e, "agents/a.md", "---\nrole: actor\n---\nDo it.\n");
+    let pool = PoolKey::new("agents");
+    let run_id = create_pending_run(&params(&e, "call a")).unwrap();
+    let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("agents", 1)]).unwrap();
+    store
+        .acquire(
+            &pool,
+            &Holder::run("other", "step"),
+            0,
+            chrono::Duration::days(1),
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("the only place");
+
+    let parent_status = |c: &Connection| -> String {
+        c.query_row(
+            "SELECT a.status FROM agent_runs a JOIN workflow_runs r ON r.parent_run_id = a.id \
+             WHERE r.id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    let started = drive_pending_run(&pending(&e, &run_id, Some(pool.clone())))
+        .unwrap()
+        .expect("the run is driven");
+    assert!(started.suspended.is_some());
+    assert_eq!(parent_status(&conn(&e)), "running");
+
+    let resumed = resume_run_in_pools(
+        &WorkflowResumeStandalone {
+            config: Config::default(),
+            workflow_run_id: run_id.clone(),
+            model: None,
+            runtime: None,
+            from_step: None,
+            restart: false,
+            db_path: Some(e.db_path.clone()),
+            conductor_bin_dir: None,
+            shutdown: None,
+            event_sinks: Vec::new(),
+            usage_admission: Default::default(),
+        },
+        &RunResume {
+            reason: ResumeReason::Granted { pool: pool.clone() },
+            pool_priority: 0,
+            agent_pool: Some(pool),
+            start_place: None,
+        },
+    )
+    .unwrap();
+    assert!(resumed.suspended.is_some());
+    assert_eq!(parent_status(&conn(&e)), "running");
+}

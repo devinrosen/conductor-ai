@@ -598,7 +598,7 @@ impl QueueDriver {
         &mut self,
         conn: &Connection,
         _now: DateTime<Utc>,
-        _report: &mut DriverReport,
+        report: &mut DriverReport,
     ) -> HostResult<()> {
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
@@ -606,21 +606,24 @@ impl QueueDriver {
             if view.state != QueueState::Approved || item.payload.hold.is_some() {
                 continue;
             }
-            match merge_hold(conn, &host.config, view) {
-                Ok(None) => {}
+            let held = match merge_hold(conn, &host.config, view) {
+                Ok(None) => Ok(()),
                 Ok(Some(reason)) => {
                     tracing::info!(
                         "queue: {}: held for a person to merge ({reason})",
                         view.label()
                     );
-                    host.edit(&item.id, |p| p.hold_merge = Some(reason.clone()))?;
+                    host.edit(&item.id, |p| p.hold_merge = Some(reason.clone()))
                 }
                 Err(e) => host.park_failed(
                     &item.id,
                     view.merge_run_id.as_deref(),
                     &unreadable_merge_holds(&e),
                     |_| {},
-                )?,
+                ),
+            };
+            if let Err(e) = held {
+                report.note(format!("holding the merge of {}: {e}", view.label()));
             }
         }
         Ok(())
@@ -633,6 +636,8 @@ impl QueueDriver {
         _now: DateTime<Utc>,
         report: &mut DriverReport,
     ) -> HostResult<()> {
+        // Those a failed pass left behind: their checks come before the next merge.
+        self.queue_merged(conn)?;
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
         let label = |id: &str| {
@@ -697,13 +702,13 @@ impl QueueDriver {
     }
 
     /// Queue a base check for each approved item on the base of every merge seen since the last
-    /// call.
-    fn queue_merged(&mut self, conn: &Connection) -> HostResult<()> {
-        let merged = std::mem::take(&mut self.host.state().merged);
-        if merged.is_empty() {
+    /// call. They are kept for the next one when the queue can't be read.
+    pub(super) fn queue_merged(&mut self, conn: &Connection) -> HostResult<()> {
+        if self.host.state().merged.is_empty() {
             return Ok(());
         }
         let snapshot = self.host.snapshot(conn)?;
+        let merged = std::mem::take(&mut self.host.state().merged);
         for item in &merged {
             queue_checks_of(&mut self.follow_ups, snapshot.views.clone(), item);
         }
