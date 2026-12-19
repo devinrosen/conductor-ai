@@ -107,7 +107,7 @@ fn settled(awake: Option<Duration>) -> bool {
 
 /// A started runner, or the one that is live.
 pub(super) enum Started {
-    Runner(QueueDriver),
+    Runner(Box<QueueDriver>),
     AlreadyRunning { pid: Option<u32> },
 }
 
@@ -161,7 +161,7 @@ pub(super) fn start_driver(
     if let Err(e) = forget_deleted_tickets(conn) {
         tracing::warn!("queue runner: removing the items of deleted tickets: {e}");
     }
-    Ok(Started::Runner(QueueDriver::new(host, runner)))
+    Ok(Started::Runner(Box::new(QueueDriver::new(host, runner))))
 }
 
 /// The runner's settings: the leases outlast a few polls, and `[general] auto_resume_limit` says

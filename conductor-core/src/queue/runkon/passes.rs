@@ -29,7 +29,7 @@ use runkon_queue::{
 use rusqlite::Connection;
 
 use super::host::{host_error, ConductorQueueHost, Snapshot};
-use super::item::{ConductorItem, PhaseRuns, WaitsBehind, MERGE_PHASE, RUN_PHASE};
+use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, RUN_PHASE};
 use super::mapping::RunkonItem;
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};

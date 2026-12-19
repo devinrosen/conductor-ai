@@ -44,13 +44,11 @@ use serde::{Deserialize, Serialize};
 
 use runkon_queue::QueueStore as _;
 
-use super::runkon::item::CHECK_PHASE;
 use super::runkon::mapping::to_remembered;
 use super::store::{remembered_verdict, Stores};
 use super::{clear_park, parking, ParkKind, ParkedFrom, QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::repo::RepoManager;
 
 /// The workflow that checks a ticket: it assesses the ticket and posts (or updates) one marked
 /// comment with the verdict.

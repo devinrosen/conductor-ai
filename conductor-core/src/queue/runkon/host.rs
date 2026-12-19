@@ -645,8 +645,8 @@ impl ConductorQueueHost {
         Ok(None)
     }
 
-    /// [`Self::run_refused`] for the ready check of `item`. A ticket that needs no check isn't
-    /// held: no run starts for it.
+    /// [`Self::run_refused`] for the ready check of `item`. A ticket that needs no check, or whose
+    /// stored answer still fits its text, isn't held: no run starts for it.
     fn check_refused(
         &self,
         conn: &Connection,
@@ -661,7 +661,35 @@ impl ConductorQueueHost {
         {
             return Ok(None);
         }
-        self.run_refused(conn, item, CHECK_WORKFLOW, now)
+        let refused = self.run_refused(conn, item, CHECK_WORKFLOW, now)?;
+        if refused.is_some() && self.answer_still_fits(conn, item, now)? {
+            return Ok(None);
+        }
+        Ok(refused)
+    }
+
+    /// Whether runkon will end `item`'s check with the stored answer, without a run. It won't
+    /// when a person's retry asked for a new check or resumes the check's run.
+    fn answer_still_fits(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<bool> {
+        let reusable = matches!(
+            &item.phase,
+            PhaseState::InPhase { resume: None, memo, .. } if !memo.forced
+        );
+        if !reusable {
+            return Ok(false);
+        }
+        let Some(current) = self.due_fingerprint(conn, item, now).map_err(host_error)? else {
+            return Ok(false);
+        };
+        let stored = self
+            .store
+            .remembered(&self.subject(item), &CHECK_PHASE.into())?;
+        Ok(stored.is_some_and(|answer| answer.fingerprint == current))
     }
 
     /// The usage hold in force at `now` for ticket runs and checks: until when, and why.

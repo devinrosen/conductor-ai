@@ -560,7 +560,7 @@
           "merge_run_id": null,
           "parked_from": "run",
           "parked_on": null,
-          "parked_reason": "Which repos does this cover?",
+          "parked_reason": "not ready: Which repos does this cover?",
           "position": 18,
           "pr_number": null,
           "repo_id": "<repo alpha>",

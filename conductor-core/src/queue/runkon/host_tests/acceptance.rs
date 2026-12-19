@@ -775,7 +775,7 @@ impl World {
             config,
             conn,
             engines,
-            driver: RefCell::new(driver),
+            driver: RefCell::new(*driver),
             now: Cell::new(now),
         }
     }

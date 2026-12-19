@@ -875,7 +875,7 @@ fn move_items_to_first_goes_ahead_of_a_ready_item() {
 }
 
 #[test]
-fn move_items_to_first_with_nothing_else_not_started_goes_at_the_end() {
+fn move_items_to_first_with_nothing_else_not_started_changes_nothing() {
     let f = Fixture::new();
     queue_alpha(&f, 3);
     let id = |n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
@@ -883,7 +883,7 @@ fn move_items_to_first_with_nothing_else_not_started_goes_at_the_end() {
     set_state(&f.conn, &id("3"), QueueState::Gated, None).unwrap();
 
     move_items_to(&f.conn, &[id("1")], &QueuePlace::First).unwrap();
-    assert_eq!(queue_order(&f), ["alpha#2", "alpha#3", "alpha#1"]);
+    assert_eq!(queue_order(&f), ["alpha#1", "alpha#2", "alpha#3"]);
 }
 
 #[test]

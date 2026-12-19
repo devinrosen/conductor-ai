@@ -22,7 +22,7 @@ pub fn insert(
         "INSERT INTO queue_items \
          (id, repo_id, ticket_id, base_branch, workflow, position, state, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, 'ticket-to-pr', \
-                 (SELECT COALESCE(MAX(position), 0) + 1 FROM queue_items), 'pending', ?5, ?5)",
+                 (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_items), 'pending', ?5, ?5)",
         params![id, repo_id, ticket_id, base, Utc::now().to_rfc3339()],
     )
     .unwrap();

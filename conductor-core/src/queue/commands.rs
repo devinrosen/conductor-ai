@@ -149,7 +149,7 @@ pub fn add_items_at(
 }
 
 /// `place` as runkon-queue's. `first` goes ahead of the first item not yet started, which the store
-/// finds in the step that writes, and never ahead of a started one.
+/// finds in the step that writes. So started items that were ahead of it stay ahead.
 fn runkon_place(place: &QueuePlace) -> Result<runkon_queue::Placement> {
     Ok(match place {
         QueuePlace::Anchor(anchor) => {

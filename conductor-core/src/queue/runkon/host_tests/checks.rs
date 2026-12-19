@@ -94,7 +94,8 @@ fn checks_run_one_at_a_time_before_their_tickets_start() {
     assert_eq!(f.check_state(2), Some(CheckState::Due));
     assert_eq!(f.state(1), QueueState::Pending);
     assert_eq!(f.runs(), 0);
-    assert_eq!(f.fake().admitted, [CHECK_WORKFLOW]);
+    // Usage is asked about when the check gets in line and again when it starts.
+    assert_eq!(f.fake().admitted, [CHECK_WORKFLOW; 2]);
 
     f.passes_check();
     assert_eq!(f.check_state(1), Some(CheckState::Passed));

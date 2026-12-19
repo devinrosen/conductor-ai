@@ -496,7 +496,7 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
         &[
             ("state", &"parked"),
             ("parked_from", &"run"),
-            ("parked_reason", &"Which repos does this cover?"),
+            ("parked_reason", &"not ready: Which repos does this cover?"),
             ("check_state", &"held"),
             ("check_run_id", &check_run),
             ("check_note", &"the ticket couldn't be read again"),
