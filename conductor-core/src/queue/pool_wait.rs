@@ -1,7 +1,8 @@
 //! What the pools make the queue's runs wait for, read from the runs and the pools.
 //!
 //! A ticket run needs a place in the `agent` pool for each agent step, and a merge run one in
-//! its `merge:{repo}/{base}` pool, which it gives back while a person is asked something. A run
+//! its `merge:{repo}/{base}` pool, which it gives back while a person is asked something. Either
+//! also needs one in the pool that its repo's `[resources]` name for a script step (#4094). A run
 //! that finds its pool full suspends: it is `waiting`, and its `waiting_on` names the pool. The
 //! queue runner resumes it once it has a place. The item of such a run isn't told apart in
 //! runkon-queue, so the readers ask here.
@@ -10,8 +11,10 @@ use runkon_pool::{Holder, PoolKey, PoolStatus};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::readiness::try_waiting_gate;
+use super::runkon::item::{AGENT_POOL, MERGE_POOL};
 use super::{QueueItem, QueueState};
 use crate::error::Result;
+use crate::waits::ResourceWait;
 use crate::workflow::helpers::person_gate_sql;
 use crate::workflow::{get_workflow_run, WaitingOn, WorkflowRunStatus};
 
@@ -30,6 +33,38 @@ pub struct WaitingForSlot {
     pub step_name: String,
     /// When that gate was answered, or when the wait began.
     pub answered_at: String,
+    /// The pool it waits for a place in: `agent`, or one that `[resources]` names.
+    pub pool: String,
+    /// The step that waits for the place.
+    pub step: String,
+    /// The gate a person answered, when the run has done nothing since.
+    pub answered_gate: Option<String>,
+}
+
+impl WaitingForSlot {
+    /// The wait as `queue status` says it: `waiting for simulator (verify)`, or
+    /// `answered at gate <gate>; waiting for a free slot` when a gate was answered.
+    pub fn describe(&self) -> String {
+        let WaitingForSlot { pool, step, .. } = self;
+        let agent = pool == AGENT_POOL;
+        match &self.answered_gate {
+            Some(gate) if agent => format!("answered at gate {gate}; waiting for a free slot"),
+            Some(gate) => format!("answered at gate {gate}; waiting for {pool} ({step})"),
+            None if agent => format!("waiting for a free slot ({step})"),
+            None => format!("waiting for {pool} ({step})"),
+        }
+    }
+}
+
+impl From<&WaitingForSlot> for ResourceWait {
+    fn from(wait: &WaitingForSlot) -> Self {
+        ResourceWait::Slot {
+            after_step: wait.step_name.clone(),
+            pool: wait.pool.clone(),
+            step: wait.step.clone(),
+            answered_gate: wait.answered_gate.clone(),
+        }
+    }
 }
 
 /// The place a suspended run waits for.
@@ -72,18 +107,45 @@ pub(crate) fn waits_for_place(conn: &Connection, root_run_id: &str) -> Result<bo
     Ok(pool_wait(conn, root_run_id)?.is_some())
 }
 
-/// [`WaitingForSlot`] of the ticket run `root_run_id`.
+/// [`WaitingForSlot`] of the run `root_run_id`.
 pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<WaitingForSlot>> {
     let Some(wait) = pool_wait(conn, root_run_id)? else {
         return Ok(None);
     };
-    let (step_name, answered_at) =
-        last_answer(conn, &wait)?.unwrap_or((wait.step.clone(), wait.since.clone()));
+    let answer = last_answer(conn, &wait)?;
+    let answered_gate = answer.as_ref().map(|(gate, _)| gate.clone());
+    let (step_name, answered_at) = answer.unwrap_or((wait.step.clone(), wait.since));
     Ok(Some(WaitingForSlot {
         run_id: wait.run_id,
         step_name,
         answered_at,
+        pool: wait.pool.as_str().to_string(),
+        step: wait.step,
+        answered_gate,
     }))
+}
+
+/// The place that the run of a `gated` or `merging` `item` waits for. A merge that waits for its
+/// own place waits for another merge instead ([`held_merge`]).
+pub(crate) fn item_slot_wait(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Result<Option<WaitingForSlot>> {
+    let run_id = match item.state {
+        QueueState::Gated => item.workflow_run_id.as_deref(),
+        QueueState::Merging => item.merge_run_id.as_deref(),
+        _ => None,
+    };
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let wait = slot_wait(conn, run_id)?;
+    Ok(wait.filter(|w| item.state == QueueState::Gated || !is_merge_pool(&PoolKey::new(&*w.pool))))
+}
+
+/// Whether the places in `pool` are for merges.
+fn is_merge_pool(pool: &PoolKey) -> bool {
+    pool.name() == MERGE_POOL
 }
 
 /// The step and time of the gate that a person answered last in the waiting run, when no other
@@ -174,7 +236,7 @@ pub(crate) fn merge_ahead_in_pool<'a>(
 }
 
 /// The step that the suspended merge of `item` goes on with, and the merge it lets go first.
-/// `None` when the item isn't merging, doesn't wait for its place, or is next.
+/// `None` when the item isn't merging, doesn't wait for its merge place, or is next.
 pub(crate) fn held_merge<'a>(
     conn: &Connection,
     items: &'a [QueueItem],
@@ -187,7 +249,7 @@ pub(crate) fn held_merge<'a>(
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return Ok(None);
     };
-    let Some(wait) = pool_wait(conn, run_id)? else {
+    let Some(wait) = pool_wait(conn, run_id)?.filter(|wait| is_merge_pool(&wait.pool)) else {
         return Ok(None);
     };
     let Some(ahead) = merge_ahead_in_pool(items, pools, &wait.pool, item) else {
@@ -252,12 +314,16 @@ mod tests {
     }
 
     fn suspend(conn: &Connection, run: &str, step: &str) {
+        suspend_in(conn, run, AGENT_POOL, step);
+    }
+
+    fn suspend_in(conn: &Connection, run: &str, pool: &str, step: &str) {
         set_waiting_on(
             conn,
             run,
             &WaitingOn::Resource {
                 run_id: run.to_string(),
-                pool: PoolKey::new("agent"),
+                pool: PoolKey::new(pool),
                 step: step.to_string(),
                 since: "2026-12-16T12:00:00Z".to_string(),
             },
@@ -301,6 +367,18 @@ mod tests {
         assert_eq!(wait.run_id, run);
         assert_eq!(wait.step_name, "the-gate");
         assert_eq!(wait.answered_at, "2026-12-16T11:00:00Z");
+        assert_eq!((wait.pool.as_str(), wait.step.as_str()), ("agent", "implement"));
+        assert_eq!(wait.answered_gate.as_deref(), Some("the-gate"));
+        assert_eq!(
+            wait.describe(),
+            "answered at gate the-gate; waiting for a free slot"
+        );
+
+        suspend_in(&conn, &run, "simulator", "verify");
+        assert_eq!(
+            slot_wait(&conn, &run).unwrap().unwrap().describe(),
+            "answered at gate the-gate; waiting for simulator (verify)"
+        );
     }
 
     #[test]
@@ -319,5 +397,13 @@ mod tests {
         let wait = slot_wait(&conn, &run).unwrap().unwrap();
         assert_eq!(wait.step_name, "review");
         assert_eq!(wait.answered_at, "2026-12-16T12:00:00Z");
+        assert_eq!(wait.answered_gate, None);
+        assert_eq!(wait.describe(), "waiting for a free slot (review)");
+
+        suspend_in(&conn, &run, "simulator", "verify");
+        assert_eq!(
+            slot_wait(&conn, &run).unwrap().unwrap().describe(),
+            "waiting for simulator (verify)"
+        );
     }
 }

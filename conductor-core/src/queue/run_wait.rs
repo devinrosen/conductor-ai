@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use runkon_pool::PoolStatus;
 use rusqlite::{named_params, Connection};
 
-use super::pool_wait::{held_merge, slot_wait};
+use super::pool_wait::{held_merge, item_slot_wait};
 use super::store::Stores;
 use super::{list_live_items, QueueItem, QueueState};
 use crate::error::Result;
@@ -83,13 +83,13 @@ impl QueueHolds {
         };
         match item.state {
             QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => {
-                Ok(slot_wait(conn, item_run)?.map(|wait| ResourceWait::Slot {
-                    after_step: wait.step_name,
-                }))
+                Ok(item_slot_wait(conn, item)?.as_ref().map(ResourceWait::from))
             }
             QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
-                Ok(held_merge(conn, &self.items, &self.pools, item)?
-                    .map(|(_, ahead)| ResourceWait::merge_of(ahead.label(), ahead.pr_number)))
+                if let Some((_, ahead)) = held_merge(conn, &self.items, &self.pools, item)? {
+                    return Ok(Some(ResourceWait::merge_of(ahead.label(), ahead.pr_number)));
+                }
+                Ok(item_slot_wait(conn, item)?.as_ref().map(ResourceWait::from))
             }
             _ => Ok(None),
         }
@@ -121,7 +121,7 @@ impl RunWaits {
 
     /// `run`'s one wait. A finished run can only wait for its usage limit (a failed run that
     /// resumes later). A live run waits for a person if one has to answer something about it;
-    /// else for a slot when it is in the tree of a `gated` item whose answered gate waits for
+    /// else for a slot when it is in the tree of a `gated` or `merging` item whose run waits for
     /// one, or for another merge when the item is a held `merging` one; else for its usage
     /// limit, if it has one. A failed lookup is logged and leaves that part out.
     pub fn wait(&self, conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wait> {
@@ -244,6 +244,30 @@ mod tests {
         assert_eq!(item_wait(&conn, &held), Some(want));
     }
 
+    /// A merge whose script waits for a pool of its repo's (#4094) waits for no merge, also while
+    /// another has a place in that pool.
+    #[test]
+    fn a_merge_that_waits_for_another_pool_names_that_pool() {
+        let conn = setup_db();
+        let simulator = PoolKey::new("simulator");
+        run(&conn, "m1", "verify-and-merge", "waiting", None);
+        run(&conn, "m2", "verify-and-merge", "running", None);
+        fill_pool(&conn, &simulator, &Holder::run("m2", "merged-suites"));
+        suspend_for_place(&conn, "m1", &simulator, "merged-suites");
+        queue_item(&conn, "9", "merging", Some("old-9"), Some("m2"));
+        let waits = queue_item(&conn, "5", "merging", Some("old-5"), Some("m1"));
+
+        let want = Wait::Resource(ResourceWait::Slot {
+            after_step: "merged-suites".into(),
+            pool: "simulator".into(),
+            step: "merged-suites".into(),
+            answered_gate: None,
+        });
+        assert_eq!(wait_of(&conn, "m1"), Some(want.clone()));
+        assert_eq!(item_wait(&conn, &waits), Some(want));
+        assert_eq!(wait_of(&conn, "m2"), None);
+    }
+
     #[test]
     fn an_answered_gate_waiting_for_a_slot_holds_every_run_in_the_tree() {
         let conn = setup_db();
@@ -257,6 +281,9 @@ mod tests {
 
         let want = Wait::Resource(ResourceWait::Slot {
             after_step: "human_approval".into(),
+            pool: AGENT_POOL.into(),
+            step: "implement".into(),
+            answered_gate: Some("human_approval".into()),
         });
         for id in ["t1", "t1c"] {
             assert_eq!(wait_of(&conn, id), Some(want.clone()), "{id}");

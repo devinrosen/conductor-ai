@@ -367,3 +367,156 @@ fn a_resumed_child_run_at_a_gate_gives_the_items_place_back() {
         .unwrap();
     assert_eq!(children, 1, "the child run is resumed, not started again");
 }
+
+const VERIFY_STEP: &str = "script verify { run = \".conductor/scripts/verify.sh\" }";
+
+/// Give the checkout at `root` a `verify.sh` that appends a line to `started` and ends once
+/// `go` exists, and a `pipeline.toml` that gives the step `verify` the pool `simulator`.
+fn verify_in_a_pool(e: &Env, root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = root.join(".conductor/scripts/verify.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    let shared = e.ws.path().display();
+    // It gives up after a while, so that a failed test doesn't hang.
+    let body = format!(
+        "#!/bin/sh\necho ran >> '{shared}/started'\nn=0\n\
+         while [ ! -e '{shared}/go' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n"
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join(crate::pipeline::pin::PIN_FILE),
+        "[resources]\nverify = \"simulator\"\n",
+    )
+    .unwrap();
+}
+
+/// How often `verify.sh` was started.
+fn verifies_started(e: &Env) -> usize {
+    std::fs::read_to_string(e.ws.path().join("started")).map_or(0, |text| text.lines().count())
+}
+
+fn resume_with_a_simulator(e: &Env, run_id: &str) -> bool {
+    let pools = RunResume {
+        reason: ResumeReason::Granted {
+            pool: PoolKey::new("simulator"),
+        },
+        pool_priority: 0,
+        agent_pool: Some(PoolKey::new("agent")),
+        start_place: None,
+        gate_place: None,
+    };
+    resume_run_in_pools(&resume_params(e, run_id), &pools)
+        .unwrap()
+        .all_succeeded
+}
+
+/// Two queued runs never run `verify` at once (#4094): the second is suspended, with no script
+/// started, and goes on after the first one's. Nobody sized the pool, so it has one place.
+#[test]
+fn two_runs_take_turns_at_a_step_that_the_repo_gave_a_pool() {
+    let e = env();
+    let other = tempfile::tempdir().unwrap();
+    let other_path = other.path().to_str().unwrap().to_string();
+    crate::test_helpers::insert_test_worktree(&conn(&e), "w2", "r1", "feat-2", &other_path);
+    verify_in_a_pool(&e, e.ws.path());
+    verify_in_a_pool(&e, other.path());
+    let first = create_pending_run(&params(&e, VERIFY_STEP)).unwrap();
+    let second = create_pending_run(&WorkflowExecStandalone {
+        worktree_id: Some("w2".to_string()),
+        working_dir: other_path,
+        ..params(&e, VERIFY_STEP)
+    })
+    .unwrap();
+    let store = SqlitePoolStore::open(&e.db_path, Vec::new()).unwrap();
+    store.migrate().unwrap();
+    let agent = Some(PoolKey::new("agent"));
+
+    std::thread::scope(|scope| {
+        let start = pending(&e, &first, agent.clone());
+        let verifying = scope.spawn(move || {
+            let result = drive_pending_run(&start).unwrap();
+            result.expect("the run is driven").all_succeeded
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while verifies_started(&e) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let waits = drive_pending_run(&pending(&e, &second, agent.clone())).unwrap();
+        let started = verifies_started(&e);
+        std::fs::write(e.ws.path().join("go"), "").unwrap();
+        assert!(verifying.join().unwrap());
+        let suspended = waits.expect("the run is driven").suspended;
+        assert_eq!(suspended.expect("it waits").pool.as_str(), "simulator");
+        assert_eq!(started, 1, "only the first run's script was started");
+    });
+    assert_eq!(
+        run_status_of(&conn(&e), &second).as_deref(),
+        Some("waiting")
+    );
+
+    assert!(resume_with_a_simulator(&e, &second));
+    assert_eq!(verifies_started(&e), 2);
+}
+
+/// The step is in a child workflow, as in `ticket-to-pr`.
+#[test]
+fn a_child_runs_step_waits_for_the_pool_the_repo_gave_it() {
+    let e = env();
+    verify_in_a_pool(&e, e.ws.path());
+    std::fs::write(e.ws.path().join("go"), "").unwrap();
+    write(
+        &e,
+        "workflows/child.wf",
+        &format!(
+            "workflow child {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n \
+             {VERIFY_STEP}\n}}\n"
+        ),
+    );
+    let run_id = create_pending_run(&params(&e, "call workflow child")).unwrap();
+    let simulator = PoolKey::new("simulator");
+    let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("simulator", 1)]).unwrap();
+    store.migrate().unwrap();
+    let holder = Holder::run("other", "verify");
+    let taken = store
+        .acquire(
+            &simulator,
+            &holder,
+            0,
+            chrono::Duration::days(1),
+            Utc::now(),
+        )
+        .unwrap()
+        .expect("the only place");
+
+    let start = pending(&e, &run_id, Some(PoolKey::new("agent")));
+    let waits = drive_pending_run(&start).unwrap();
+    assert!(waits.expect("the run is driven").suspended.is_some());
+    assert_eq!(verifies_started(&e), 0);
+
+    assert!(store.release(&taken).unwrap().is_applied());
+    assert!(resume_with_a_simulator(&e, &run_id));
+    assert_eq!(verifies_started(&e), 1);
+}
+
+/// The snapshot of a run has the pool, and is the definition as it is without `[resources]`.
+#[test]
+fn only_a_repo_with_resources_gets_another_definition_snapshot() {
+    let snapshot = |e: &Env, params: &WorkflowExecStandalone| {
+        let run_id = create_pending_run(params).unwrap();
+        let run = crate::workflow::get_workflow_run(&conn(e), &run_id);
+        run.unwrap().unwrap().definition_snapshot.clone().unwrap()
+    };
+    let plain = env();
+    let without = script_params(&plain);
+    let written = serde_json::to_string(&without.workflow).unwrap();
+    assert_eq!(snapshot(&plain, &without), written);
+
+    let pooled = env();
+    verify_in_a_pool(&pooled, pooled.ws.path());
+    let with = snapshot(&pooled, &params(&pooled, VERIFY_STEP));
+    let def: runkon_flow::dsl::WorkflowDef = serde_json::from_str(&with).unwrap();
+    let scripts = crate::workflow::batch_validate::script_nodes(&def);
+    assert_eq!(scripts[0].resource.as_deref(), Some("simulator"));
+}

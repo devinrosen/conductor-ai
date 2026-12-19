@@ -2,10 +2,11 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
-use conductor_core::queue::{answer_gate, GateAnswer};
+use conductor_core::queue::{answer_gate, GateAnswer, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
-use conductor_core::workflow::{is_workflow_call_step, WorkflowExecConfig};
+use conductor_core::waits::{ResourceWait, Wait};
+use conductor_core::workflow::{is_workflow_call_step, ConductorWorkflowRun, WorkflowExecConfig};
 use conductor_core::workflow_config;
 use conductor_core::worktree::WorktreeManager;
 
@@ -605,6 +606,7 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     // a failure.
     if !templates_only {
         print_model_override_warnings(conn, config, &wt_path, &repo_path, json);
+        print_resource_warnings(&wt_path, &repo_path, json);
     }
 
     // Smoke-start each workflow that passed the static checks.
@@ -699,6 +701,36 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     Ok(())
 }
 
+/// `workflow active --json`: the active runs, each with its one wait in `wait` (`null` when it
+/// waits on nothing), and the runs that go on after a usage reset.
+fn active_json(
+    conn: &Connection,
+    runs: &[ConductorWorkflowRun],
+    pending: &[ConductorWorkflowRun],
+) -> Result<serde_json::Value> {
+    let waits = RunWaits::new();
+    let with_wait = |run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
+        let mut value = serde_json::to_value(run)?;
+        value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
+        Ok(value)
+    };
+    let list = |runs: &[ConductorWorkflowRun]| -> Result<Vec<_>> {
+        runs.iter().map(with_wait).collect()
+    };
+    Ok(serde_json::json!({
+        "runs": list(runs)?,
+        "pending_usage_resumes": list(pending)?,
+    }))
+}
+
+/// The line `workflow active` adds for a run that waits for a place in a pool (#4094).
+fn place_wait_line(wait: Option<&Wait>) -> Option<String> {
+    match wait {
+        Some(Wait::Resource(wait @ ResourceWait::Slot { .. })) => Some(wait.describe()),
+        _ => None,
+    }
+}
+
 /// Print the warnings of [`conductor_core::pipeline::model_override_warnings`] for the repo
 /// at `repo_path`: to stdout under a `[models]` line, or to stderr with `--json` (stdout holds
 /// one JSON report per line there). The user's `[repos.<slug>.models]` table is checked when
@@ -715,16 +747,32 @@ fn print_model_override_warnings(
             Ok(w) => w,
             Err(e) => vec![format!("could not check the [models] overrides: {e}")],
         };
+    print_table_warnings("[models]", &warnings, json);
+}
+
+/// Print the warnings of [`conductor_core::pipeline::resource_warnings`] (#4094), as
+/// [`print_model_override_warnings`] does.
+fn print_resource_warnings(wt_path: &str, repo_path: &str, json: bool) {
+    let warnings = match conductor_core::pipeline::resource_warnings(wt_path, repo_path) {
+        Ok(w) => w,
+        Err(e) => vec![format!("could not check the [resources] names: {e}")],
+    };
+    print_table_warnings("[resources]", &warnings, json);
+}
+
+/// Print `warnings` about the `pipeline.toml` table `heading`: under its name, or to stderr with
+/// `--json`.
+fn print_table_warnings(heading: &str, warnings: &[String], json: bool) {
     if warnings.is_empty() {
         return;
     }
     if json {
-        for w in &warnings {
+        for w in warnings {
             eprintln!("warning: {w}");
         }
     } else {
-        println!("\n[models]");
-        for w in &warnings {
+        println!("\n{heading}");
+        for w in warnings {
             println!("      ~ warning: {w}");
         }
     }
@@ -783,13 +831,19 @@ pub fn handle_workflow(
     conductor_core::workflow::run_workflow_maintenance(conn);
 
     match command {
-        WorkflowCommands::Active => {
+        WorkflowCommands::Active { json } => {
             let runs = conductor_core::workflow::list_active_workflow_runs(conn, &[])?;
             let pending = conductor_core::workflow::list_pending_usage_resumes(conn)?;
 
-            if runs.is_empty() && pending.is_empty() {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&active_json(conn, &runs, &pending)?)?
+                );
+            } else if runs.is_empty() && pending.is_empty() {
                 println!("No active workflow runs.");
             } else {
+                let waits = RunWaits::new();
                 for run in &runs {
                     let label = run.target_label.as_deref().unwrap_or("-");
                     let since = &run.started_at[..16.min(run.started_at.len())];
@@ -799,6 +853,9 @@ pub fn handle_workflow(
                         run.workflow_name,
                         run.status,
                     );
+                    if let Some(line) = place_wait_line(waits.wait(conn, run).as_ref()) {
+                        println!("    {line}");
+                    }
                 }
                 if !pending.is_empty() {
                     println!("Waiting for a usage reset:");
@@ -2071,6 +2128,56 @@ mod render_tests {
         let s = step("workflow", None);
         assert_eq!(step_header_line(&s), "  [FAIL] build (workflow)");
         assert_eq!(step_child_run_line(&s), None);
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    use super::*;
+    use conductor_core::test_helpers::{insert_test_repo, insert_test_wf_run, setup_db};
+
+    /// A run that waits for a place names its pool and step (#4094); one that works waits on
+    /// nothing.
+    #[test]
+    fn active_runs_say_what_they_wait_on() {
+        let conn = setup_db();
+        insert_test_repo(&conn, "repo1", "alpha", "/tmp/alpha");
+        insert_test_wf_run(&conn, "waits", "ticket-to-pr", "waiting", None);
+        insert_test_wf_run(&conn, "works", "ticket-to-pr", "running", None);
+        let item = conductor_core::queue::insert_item(&conn, "repo1", "1");
+        conductor_core::queue::edit_item(&conn, &item, |item| {
+            item.state = conductor_core::queue::QueueState::Gated;
+            item.workflow_run_id = Some("waits".into());
+        })
+        .unwrap();
+        conductor_core::queue::suspend_for_slot(&conn, "waits", "fix-verify");
+
+        let runs = ["waits", "works"].map(|id| {
+            conductor_core::workflow::get_workflow_run(&conn, id)
+                .unwrap()
+                .unwrap()
+        });
+        let json = active_json(&conn, &runs, &[]).unwrap();
+        assert_eq!(json["runs"][0]["id"], "waits");
+        assert_eq!(
+            json["runs"][0]["wait"]["resource"],
+            serde_json::json!({
+                "kind": "slot",
+                "after_step": "fix-verify",
+                "pool": "agent",
+                "step": "fix-verify",
+                "answered_gate": null,
+            })
+        );
+        assert!(json["runs"][1]["wait"].is_null());
+        assert_eq!(json["pending_usage_resumes"], serde_json::json!([]));
+
+        let waits = RunWaits::new();
+        assert_eq!(
+            place_wait_line(waits.wait(&conn, &runs[0]).as_ref()).as_deref(),
+            Some("Waiting for a free queue slot (fix-verify)")
+        );
+        assert_eq!(place_wait_line(waits.wait(&conn, &runs[1]).as_ref()), None);
     }
 }
 

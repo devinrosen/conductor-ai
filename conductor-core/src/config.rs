@@ -487,6 +487,9 @@ impl Config {
 /// [queue]
 /// max_concurrent = 1
 /// poll_secs = 10
+///
+/// [queue.pools]
+/// simulator = 1
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
@@ -498,6 +501,38 @@ pub struct QueueConfig {
     /// Seconds between the runner's polls.
     #[serde(default = "default_queue_poll_secs")]
     pub poll_secs: u64,
+    /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in
+    /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, and
+    /// `0` is treated as `1`. The runner reads it when it starts. The queue's own pools
+    /// (`agent`, `check`, `merge`) are refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pools: BTreeMap<String, u32>,
+}
+
+impl QueueConfig {
+    /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool.
+    fn validate_pools(&self) -> Result<()> {
+        use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL};
+        for name in self.pools.keys() {
+            if let Some(problem) = pool_name_problem(name) {
+                return Err(ConductorError::Config(format!(
+                    "`[queue.pools]`: the pool name \"{name}\" {problem}"
+                )));
+            }
+            let pool = runkon_pool::PoolKey::new(name.as_str());
+            if is_reserved_pool(&pool) {
+                let instead = if pool.name() == AGENT_POOL {
+                    "set its size with `[queue] max_concurrent`"
+                } else {
+                    "it always has one place and has no setting"
+                };
+                return Err(ConductorError::Config(format!(
+                    "`[queue.pools] {name}` is the queue's own pool: {instead}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_queue_max_concurrent() -> u32 {
@@ -513,6 +548,7 @@ impl Default for QueueConfig {
         Self {
             max_concurrent: default_queue_max_concurrent(),
             poll_secs: default_queue_poll_secs(),
+            pools: BTreeMap::new(),
         }
     }
 }
@@ -1196,6 +1232,7 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
     let contents = std::fs::read_to_string(path)?;
     let mut config: Config =
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
+    config.queue.validate_pools()?;
 
     // Parse raw TOML once for migration checks and github.app validation.
     let raw: toml::Value =
@@ -1909,6 +1946,40 @@ mod tests {
         assert!(app.client_id.is_none());
         assert_eq!(app.private_key_path, "~/.conductor/conductor-ai.pem");
         assert_eq!(app.installation_id, Some(789012));
+    }
+
+    fn load_text(text: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        load_config_from(&path)
+    }
+
+    #[test]
+    fn queue_pools_have_sizes_and_are_left_out_when_empty() {
+        let config = load_text("[queue.pools]\nsimulator = 2\n\"ios:device\" = 0\n").unwrap();
+        assert_eq!(config.queue.pools["simulator"], 2);
+        assert_eq!(config.queue.pools["ios:device"], 0);
+        assert_eq!(config.queue.max_concurrent, 1);
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("pools"), "{text}");
+    }
+
+    #[test]
+    fn the_queues_own_pools_are_refused() {
+        for (name, says) in [
+            ("agent", "[queue] max_concurrent"),
+            ("check", "always has one place"),
+            ("merge", "always has one place"),
+            ("\"merge:x\"", "always has one place"),
+            ("\"\"", "is empty"),
+            ("\"a b\"", "has whitespace"),
+            ("\"sim*\"", "`*`"),
+        ] {
+            let e = load_text(&format!("[queue.pools]\n{name} = 2\n")).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("[queue.pools]") && e.contains(says), "{name}: {e}");
+        }
     }
 
     #[test]

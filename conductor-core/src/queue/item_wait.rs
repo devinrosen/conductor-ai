@@ -158,12 +158,8 @@ pub(crate) fn resource_wait(
             merge.pr_number,
         ));
     }
-    if item.state == QueueState::Gated {
-        if let Some(slot) = &entry.waiting_for_slot {
-            return Some(ResourceWait::Slot {
-                after_step: slot.step_name.clone(),
-            });
-        }
+    if let Some(slot) = &entry.waiting_for_slot {
+        return Some(slot.into());
     }
     // The queue pause (#4040) holds what would start next: a `pending` or `ready` item (one
     // with blockers or a merge to wait for already has its wait), and an `approved` one when the
@@ -333,6 +329,17 @@ mod tests {
             plan_path: None,
             context: None,
             waiting_since: Some("2026-12-16T11:00:00Z".into()),
+        }
+    }
+
+    fn answered_slot() -> WaitingForSlot {
+        WaitingForSlot {
+            run_id: "run1".into(),
+            step_name: "human_review".into(),
+            answered_at: "2026-12-16T11:00:00Z".into(),
+            pool: "agent".into(),
+            step: "implement".into(),
+            answered_gate: Some("human_review".into()),
         }
     }
 
@@ -765,15 +772,14 @@ mod tests {
     #[test]
     fn an_answered_gate_waits_for_a_slot() {
         let mut e = entry(item("i1", "1", QueueState::Gated));
-        e.waiting_for_slot = Some(WaitingForSlot {
-            run_id: "run1".into(),
-            step_name: "human_review".into(),
-            answered_at: "2026-12-16T11:00:00Z".into(),
-        });
+        e.waiting_for_slot = Some(answered_slot());
         assert_eq!(
             resource(&[e], &running(), "i1"),
             Some(ResourceWait::Slot {
-                after_step: "human_review".into()
+                after_step: "human_review".into(),
+                pool: "agent".into(),
+                step: "implement".into(),
+                answered_gate: Some("human_review".into()),
             })
         );
     }
@@ -997,11 +1003,7 @@ mod tests {
     #[test]
     fn a_person_request_wins_over_any_resource_wait() {
         let mut e = entry(item("i1", "1", QueueState::Gated));
-        e.waiting_for_slot = Some(WaitingForSlot {
-            run_id: "run1".into(),
-            step_name: "human_review".into(),
-            answered_at: "2026-12-16T11:00:00Z".into(),
-        });
+        e.waiting_for_slot = Some(answered_slot());
         let request = person_request(&e.item, Some(&gate()), None, None, now()).unwrap();
         e.person_request = Some(request.clone());
         assert_eq!(

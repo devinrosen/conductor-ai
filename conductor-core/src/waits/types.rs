@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::who::who_may_act;
+use crate::queue::runkon::item::AGENT_POOL;
 
 /// What a piece of work waits on, by who has to act.
 ///
@@ -287,8 +288,21 @@ pub enum Claimant {
 pub enum ResourceWait {
     /// The usage window is full until it resets.
     Usage { resets_at: String },
-    /// A runner slot frees up after a step.
-    Slot { after_step: String },
+    /// A place in a pool of the queue frees up: a slot for the run's next agent step, or a place
+    /// in a pool that the repo's `[resources]` name for a script step (#4094).
+    Slot {
+        /// The gate in `answered_gate` when there is one, else the step in `step`.
+        after_step: String,
+        /// The pool: `agent`, or the one `[resources]` names.
+        #[serde(default)]
+        pool: String,
+        /// The step that waits for the place.
+        #[serde(default)]
+        step: String,
+        /// The gate a person answered, when the run has done nothing since.
+        #[serde(default)]
+        answered_gate: Option<String>,
+    },
     /// Another ticket's PR has to merge first.
     Merge { ticket: String, pr: Option<u64> },
     /// Blocking tickets have to close first.
@@ -345,8 +359,21 @@ impl ResourceWait {
     pub fn describe(&self) -> String {
         match self {
             Self::Usage { resets_at } => format!("Held by the usage limit until {resets_at}"),
-            Self::Slot { after_step } => {
-                format!("Waiting for a free queue slot (answered at {after_step})")
+            Self::Slot {
+                after_step,
+                pool,
+                step,
+                answered_gate,
+            } => {
+                let agent = pool == AGENT_POOL || pool.is_empty();
+                match answered_gate {
+                    Some(gate) if agent => {
+                        format!("Waiting for a free queue slot (answered at {gate})")
+                    }
+                    Some(gate) => format!("Waiting for {pool} ({step}; answered at {gate})"),
+                    None if agent => format!("Waiting for a free queue slot ({after_step})"),
+                    None => format!("Waiting for {pool} ({step})"),
+                }
             }
             Self::Merge {
                 ticket,
@@ -568,8 +595,17 @@ mod tests {
             (
                 ResourceWait::Slot {
                     after_step: "verify".into(),
+                    pool: "simulator".into(),
+                    step: "verify".into(),
+                    answered_gate: None,
                 },
-                json!({"kind": "slot", "after_step": "verify"}),
+                json!({
+                    "kind": "slot",
+                    "after_step": "verify",
+                    "pool": "simulator",
+                    "step": "verify",
+                    "answered_gate": null,
+                }),
             ),
             (
                 ResourceWait::Merge {
@@ -817,14 +853,43 @@ mod tests {
         }
     }
 
+    /// The step `verify` waits for a place in `pool`.
+    fn slot(pool: &str, answered_gate: Option<&str>) -> ResourceWait {
+        ResourceWait::Slot {
+            after_step: answered_gate.unwrap_or("verify").into(),
+            pool: pool.into(),
+            step: "verify".into(),
+            answered_gate: answered_gate.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_slot_wait_names_its_pool_and_step_and_an_answered_gate() {
+        for (wait, want) in [
+            (slot("agent", None), "Waiting for a free queue slot (verify)"),
+            (
+                slot("agent", Some("review")),
+                "Waiting for a free queue slot (answered at review)",
+            ),
+            (slot("simulator", None), "Waiting for simulator (verify)"),
+            (
+                slot("simulator", Some("review")),
+                "Waiting for simulator (verify; answered at review)",
+            ),
+        ] {
+            assert_eq!(wait.describe(), want);
+        }
+    }
+
     fn all_resource_waits() -> Vec<ResourceWait> {
         vec![
             ResourceWait::Usage {
                 resets_at: "2026-12-15T12:00:00Z".into(),
             },
-            ResourceWait::Slot {
-                after_step: "verify".into(),
-            },
+            slot("agent", None),
+            slot("agent", Some("review")),
+            slot("simulator", None),
+            slot("simulator", Some("review")),
             ResourceWait::Merge {
                 ticket: "alpha#12".into(),
                 pr: Some(34),

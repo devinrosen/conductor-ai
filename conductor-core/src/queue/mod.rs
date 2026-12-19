@@ -1045,7 +1045,9 @@ pub struct QueueStatusItem {
     /// The merge a `ready` item is held by, or the one that a `merging` item whose gate was
     /// answered lets go first.
     pub waiting_for_merge: Option<QueueStatusMerge>,
-    /// The answered gate of a `gated` item whose run waits for a free slot.
+    /// The place in a pool that a `gated` item's run waits for: a free slot for its agent, or
+    /// one in a pool that the repo's `[resources]` name (#4094). Also set for a `merging` item
+    /// whose run waits for such a pool.
     pub waiting_for_slot: Option<QueueStatusSlot>,
     /// The item a `pending` item waits for after `conductor queue retry --after`, and the retry
     /// the runner applies once it merges. Also set for an item whose merge is held after
@@ -1129,14 +1131,24 @@ pub struct QueueStatusMerge {
     pub pr_number: Option<i64>,
 }
 
-/// An answered gate whose run waits for a free slot.
+/// A run that waits for a place in a pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusSlot {
-    /// The run that owns the gate (a child's, maybe).
+    /// The run that waits (a child's, maybe).
     pub run_id: String,
+    /// The gate in `answered_gate` when there is one, else the step in `step`.
     pub step_name: String,
+    /// When that gate was answered, or when the wait began.
     pub answered_at: String,
+    /// The pool: `agent` for a free `[queue] max_concurrent` slot, or the one that the repo's
+    /// `[resources]` name for the step.
+    pub pool: String,
+    /// The step that waits for the place.
+    pub step: String,
+    /// The gate a person answered, when the run has done nothing since. `null` when the run
+    /// waits with no gate involved.
+    pub answered_gate: Option<String>,
 }
 
 impl QueueStatus {
@@ -1319,11 +1331,17 @@ impl From<&WaitingForSlot> for QueueStatusSlot {
             run_id,
             step_name,
             answered_at,
+            pool,
+            step,
+            answered_gate,
         } = s.clone();
         QueueStatusSlot {
             run_id,
             step_name,
             answered_at,
+            pool,
+            step,
+            answered_gate,
         }
     }
 }

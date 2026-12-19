@@ -104,8 +104,8 @@ pub enum BlockedOn {
 }
 
 impl BlockedOn {
-    /// The old shape of a wait. A resource-pool wait has none, so it is `None`: conductor
-    /// doesn't use runkon's pools yet. A `pr_approval` wait rebuilt from a gate row doesn't
+    /// The old shape of a wait. A resource-pool wait has none, so it is `None`: the
+    /// run's [`crate::waits::Wait`] names the pool. A `pr_approval` wait rebuilt from a gate row doesn't
     /// know its approvals and says 1.
     pub fn from_waiting_on(waiting_on: &WaitingOn) -> Option<Self> {
         let (WaitingOn::Person(w) | WaitingOn::Automatic(w)) = waiting_on else {
