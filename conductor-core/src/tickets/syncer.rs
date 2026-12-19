@@ -897,7 +897,7 @@ impl<'a> TicketSyncer<'a> {
         )?;
 
         tx.commit()?;
-        crate::queue::forget_deleted_tickets(self.conn)?;
+        crate::queue::forget_deleted_tickets(self.conn, &format!("deleting ticket {ticket_id}"));
         Ok(())
     }
 

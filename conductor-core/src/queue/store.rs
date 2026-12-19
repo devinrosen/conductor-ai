@@ -5,6 +5,8 @@
 //! stores open their own transactions, so none of this may be called while the caller has one
 //! open on the same connection.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +23,7 @@ use super::pool_wait::slot_wait;
 use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE, RUN_PHASE};
 use super::runkon::mapping::{
-    from_remembered, to_runkon, to_view, RowFacts, RunkonItem, TicketNames,
+    from_remembered, to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
 };
 use super::{LiveItem, QueueItem};
 use crate::error::{ConductorError, Result};
@@ -87,7 +89,7 @@ impl<'c> Stores<'c> {
         let Some(stored) = self.queue.get(&id)? else {
             return Ok(None);
         };
-        read_row(conn, &self.queue, &stored).map(Some)
+        Ok(Some(read_row(conn, &self.queue, &stored)?))
     }
 
     /// The state of every pool that has a size.
@@ -192,24 +194,42 @@ pub(crate) fn not_found(id: &str) -> ConductorError {
     ConductorError::InvalidInput(format!("queue item {id} not found"))
 }
 
-/// Whether the stored data that failed with `e` can't be read, now or later. Any other failure
-/// is the database's and may pass.
-pub(super) fn is_unreadable(e: &ConductorError) -> bool {
-    use rusqlite::Error as Sql;
-    match e {
-        // A missing or malformed row stays so.
-        ConductorError::Database(e) => matches!(
-            e,
-            Sql::QueryReturnedNoRows
+/// Why a stored item can't be shown as conductor's.
+#[derive(Debug)]
+pub(super) enum ReadError {
+    /// Its stored data can't be read, now or later.
+    Unreadable(ConductorError),
+    /// The database or the queue store failed, which may pass.
+    Failed(ConductorError),
+}
+
+/// The error of a database lookup: only a missing or malformed row says that the data itself
+/// can't be read. Any other error is taken for a failure, so that no item is left out for it.
+/// Errors of decoding and of the mapping are made [`ReadError::Unreadable`] where they happen.
+impl From<ConductorError> for ReadError {
+    fn from(e: ConductorError) -> Self {
+        use rusqlite::Error as Sql;
+        match e {
+            ConductorError::Database(
+                Sql::QueryReturnedNoRows
                 | Sql::FromSqlConversionFailure(..)
-                | Sql::InvalidColumnType(..)
-        ),
-        _ => true,
+                | Sql::InvalidColumnType(..),
+            ) => Self::Unreadable(e),
+            _ => Self::Failed(e),
+        }
+    }
+}
+
+impl From<ReadError> for ConductorError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Unreadable(e) | ReadError::Failed(e) => e,
+        }
     }
 }
 
 /// `stored`, with an item whose data can't be read logged and left out. A failure of the
-/// database is an error: a part of the queue is never taken for all of it.
+/// database or the store is an error: a part of the queue is never taken for all of it.
 fn read_rows(
     conn: &Connection,
     store: &dyn QueueStore,
@@ -219,26 +239,71 @@ fn read_rows(
     for item in &stored {
         match read_row(conn, store, item) {
             Ok(row) => rows.push(row),
-            Err(e) if is_unreadable(&e) => {
+            Err(ReadError::Unreadable(e)) => {
                 tracing::warn!("queue: leaving out item {}: {e}", item.id);
             }
-            Err(e) => return Err(e),
+            Err(ReadError::Failed(e)) => return Err(e),
         }
     }
     Ok(rows)
 }
 
-fn read_row(conn: &Connection, store: &dyn QueueStore, stored: &StoredItem) -> Result<Row> {
-    let item = stored.decode::<ConductorItem>()?;
+fn read_row(
+    conn: &Connection,
+    store: &dyn QueueStore,
+    stored: &StoredItem,
+) -> std::result::Result<Row, ReadError> {
+    let item = stored
+        .decode::<ConductorItem>()
+        .map_err(|e| ReadError::Unreadable(e.into()))?;
     let facts = facts(conn, store, &item)?;
-    let view = to_view(&item, facts)?;
+    let view = show(&item, facts)?;
     Ok(Row { item, view })
 }
 
+/// [`to_view`], whose error is one of the stored data.
+pub(super) fn show(
+    item: &RunkonItem,
+    facts: RowFacts,
+) -> std::result::Result<QueueItem, ReadError> {
+    to_view(item, facts).map_err(ReadError::Unreadable)
+}
+
+/// The facts of `item` that are read the same for every reader: it is neither blocked nor
+/// waiting for a slot.
+pub(super) fn ticket_facts(
+    conn: &Connection,
+    store: &dyn QueueStore,
+    item: &RunkonItem,
+) -> std::result::Result<RowFacts, ReadError> {
+    let names = TicketNames::read(conn, &item.payload)?;
+    let answer = if uses_answer(item) {
+        let ticket = &item.payload.ticket_id;
+        let remembered = store
+            .remembered(ticket, &CHECK_PHASE.into())
+            .map_err(|e| ReadError::Failed(e.into()))?;
+        remembered
+            .map(|r| from_remembered(&r))
+            .transpose()
+            .map_err(ReadError::Unreadable)?
+    } else {
+        None
+    };
+    Ok(RowFacts {
+        names,
+        blocked: false,
+        waiting_for_slot: false,
+        after_label: after_label(conn, item)?,
+        answer,
+    })
+}
+
 /// What the views need of `item` that it doesn't hold.
-fn facts(conn: &Connection, store: &dyn QueueStore, item: &RunkonItem) -> Result<RowFacts> {
-    let payload = &item.payload;
-    let names = TicketNames::read(conn, payload)?;
+fn facts(
+    conn: &Connection,
+    store: &dyn QueueStore,
+    item: &RunkonItem,
+) -> std::result::Result<RowFacts, ReadError> {
     let waiting_for_slot = match &item.phase {
         PhaseState::InPhase {
             name,
@@ -249,16 +314,14 @@ fn facts(conn: &Connection, store: &dyn QueueStore, item: &RunkonItem) -> Result
         _ => false,
     };
     Ok(RowFacts {
-        names,
-        blocked: !payload.unblocked,
+        blocked: !item.payload.unblocked,
         waiting_for_slot,
-        after_label: after_label(conn, item)?,
-        answer: remembered_verdict(store, &payload.ticket_id)?,
+        ..ticket_facts(conn, store, item)?
     })
 }
 
 /// `<repo>#<n>` of the ticket whose end parked `item`, when a `queue retry --after` ended so.
-pub(super) fn after_label(conn: &Connection, item: &RunkonItem) -> Result<Option<String>> {
+fn after_label(conn: &Connection, item: &RunkonItem) -> Result<Option<String>> {
     let ended = matches!(
         item.park.as_ref().map(|p| &p.reason),
         Some(ParkReason::AfterEnded { .. })
@@ -302,7 +365,16 @@ pub(crate) fn live_run_ids(conn: &Connection) -> Result<Vec<String>> {
 
 /// Take the tickets that were deleted out of the queue: their items and what the ready check
 /// remembered of them. An item the runner still has a claim on stays until it is removed.
-pub(crate) fn forget_deleted_tickets(conn: &Connection) -> Result<()> {
+///
+/// Best effort, as the deletion it follows is committed already: a failure is logged with
+/// `after`, what was done, and the runner tries again when it starts.
+pub(crate) fn forget_deleted_tickets(conn: &Connection, after: &str) {
+    if let Err(e) = try_forget_deleted_tickets(conn) {
+        tracing::warn!("queue: removing the items of deleted tickets after {after}: {e}");
+    }
+}
+
+fn try_forget_deleted_tickets(conn: &Connection) -> Result<()> {
     let stores = Stores::on(conn)?;
     let mut exists = conn.prepare("SELECT EXISTS (SELECT 1 FROM tickets WHERE id = ?1)")?;
     for stored in stores.queue.list()? {
@@ -335,18 +407,49 @@ pub(crate) fn find_item(conn: &Connection, item_id: &str) -> Result<Option<Queue
     Ok(Stores::on(conn)?.row(conn, item_id)?.map(|row| row.view))
 }
 
-/// The ticket's live queue item. The one place that decides which item counts as the ticket's
-/// own.
+/// The ticket's live queue item.
 pub(crate) fn live_item_for_ticket(conn: &Connection, ticket_id: &str) -> Result<Option<LiveItem>> {
-    let stores = Stores::on(conn)?;
-    for stored in stores.queue.list()? {
-        // Only the ticket's own item is read in full.
-        if stored.payload["ticket_id"] == ticket_id {
-            let row = read_row(conn, &stores.queue, &stored)?;
-            return Ok(Some(LiveItem::from(&row.view)));
+    TicketItems::new(conn, &Stores::on(conn)?).get(ticket_id)
+}
+
+/// The live queue items by ticket, for a caller that asks about many: the queue is listed once,
+/// at the first question, and only the items asked for are read in full. The one place that
+/// decides which item counts as the ticket's own.
+pub(super) struct TicketItems<'a> {
+    conn: &'a Connection,
+    stores: &'a Stores<'a>,
+    stored: OnceCell<HashMap<String, StoredItem>>,
+}
+
+impl<'a> TicketItems<'a> {
+    pub(super) fn new(conn: &'a Connection, stores: &'a Stores<'a>) -> Self {
+        TicketItems {
+            conn,
+            stores,
+            stored: OnceCell::new(),
         }
     }
-    Ok(None)
+
+    pub(super) fn get(&self, ticket_id: &str) -> Result<Option<LiveItem>> {
+        let stored = match self.stored.get() {
+            Some(stored) => stored,
+            None => {
+                let mut by_ticket = HashMap::new();
+                for item in self.stores.queue.list()? {
+                    if let Some(ticket) = item.payload["ticket_id"].as_str() {
+                        // The first one in queue order.
+                        by_ticket.entry(ticket.to_string()).or_insert(item);
+                    }
+                }
+                self.stored.get_or_init(|| by_ticket)
+            }
+        };
+        let Some(item) = stored.get(ticket_id) else {
+            return Ok(None);
+        };
+        let row = read_row(self.conn, &self.stores.queue, item)?;
+        Ok(Some(LiveItem::from(&row.view)))
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +472,29 @@ mod tests {
         let (_dir, conn, _writer) = held_by_a_writer();
         assert_eq!(list_items(&conn).unwrap(), []);
         assert!(super::super::read_pause(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_store_read_is_an_error_and_leaves_no_item_out() {
+        let conn = crate::test_helpers::create_test_conn();
+        let id = crate::queue::insert_item(&conn, "r1", "1");
+        // An item with a check has a remembered answer to read.
+        crate::queue::edit_item(&conn, &id, |item| {
+            item.check = Some(crate::queue::ItemCheck {
+                state: crate::queue::CheckState::Due,
+                note: None,
+                run_id: None,
+                fingerprint: None,
+                verdict: None,
+                questions: None,
+                checked_at: None,
+            });
+        })
+        .unwrap();
+        conn.execute_batch("ALTER TABLE runkon_queue_results RENAME TO gone")
+            .unwrap();
+        assert!(list_items(&conn).is_err());
+        assert!(list_live_items(&conn).is_err());
     }
 
     #[test]

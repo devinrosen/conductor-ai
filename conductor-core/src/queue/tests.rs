@@ -166,6 +166,22 @@ impl Fixture {
 }
 
 #[test]
+fn polled_reads_never_read_the_finished_history() {
+    let conn = crate::test_helpers::create_test_conn();
+    let done = crate::queue::insert_item(&conn, "r1", "1");
+    set_state(&conn, &done, QueueState::Merged, None).unwrap();
+    crate::queue::insert_item(&conn, "r1", "2");
+    // Reading the done item fails.
+    conn.execute(
+        "UPDATE runkon_queue_items SET payload = '{' WHERE id = ?1",
+        [&done],
+    )
+    .unwrap();
+    assert!(list_items(&conn).is_err());
+    assert_eq!(snapshot(&conn, &Config::default()).unwrap().len(), 1);
+}
+
+#[test]
 fn dependent_is_ready_only_after_the_blocker_merges_into_its_base() {
     let f = Fixture::new();
     let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));

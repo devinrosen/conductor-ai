@@ -35,8 +35,7 @@ use super::item::{
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    from_remembered, to_view, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
-    KIND_NOT_READY, KIND_SIGN_OFF,
+    RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
 };
 use crate::config::Config;
 use crate::db;
@@ -52,7 +51,7 @@ use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
     unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, READINESS_EVERY,
 };
-use crate::queue::store::{after_label, is_unreadable, Stores};
+use crate::queue::store::{show, ticket_facts, ReadError, Stores};
 use crate::queue::{
     merge_def, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem, QueueState, SignOff,
     Verdict,
@@ -102,12 +101,11 @@ enum ViewError {
     Failed(QueueError),
 }
 
-impl From<ConductorError> for ViewError {
-    fn from(e: ConductorError) -> Self {
-        if is_unreadable(&e) {
-            Self::Unreadable(e)
-        } else {
-            Self::Failed(host_error(e))
+impl From<ReadError> for ViewError {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Unreadable(e) => Self::Unreadable(e),
+            ReadError::Failed(e) => Self::Failed(host_error(e)),
         }
     }
 }
@@ -445,7 +443,7 @@ impl ConductorQueueHost {
             let known = self.state().facts.get(&item.id).cloned();
             let read = known
                 .map_or_else(|| self.facts(conn, &item), Ok)
-                .and_then(|facts| Ok((to_view(&item, facts.clone())?, facts)));
+                .and_then(|facts| Ok((show(&item, facts.clone())?, facts)));
             match read {
                 Ok((view, facts)) => {
                     self.state().facts.insert(item.id, facts);
@@ -477,29 +475,16 @@ impl ConductorQueueHost {
     /// to run is `ready`.
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
         let facts = self.facts(conn, item)?;
-        Ok(to_view(item, facts).map_err(ViewError::from)?)
+        Ok(show(item, facts).map_err(ViewError::from)?)
     }
 
-    /// What [`to_view`] needs that `item` doesn't hold.
+    /// What [`show`] needs that `item` doesn't hold.
     fn facts(
         &self,
         conn: &Connection,
         item: &RunkonItem,
     ) -> std::result::Result<RowFacts, ViewError> {
-        let names = TicketNames::read(conn, &item.payload)?;
-        let answer = self
-            .store
-            .remembered(&item.payload.ticket_id, &CHECK_PHASE.into())
-            .map_err(ViewError::Failed)?
-            .map(|r| from_remembered(&r))
-            .transpose()?;
-        Ok(RowFacts {
-            names,
-            blocked: false,
-            waiting_for_slot: false,
-            after_label: after_label(conn, item)?,
-            answer,
-        })
+        Ok(ticket_facts(conn, &*self.store, item)?)
     }
 
     pub(super) fn get(&self, id: &ItemId) -> HostResult<Option<RunkonItem>> {

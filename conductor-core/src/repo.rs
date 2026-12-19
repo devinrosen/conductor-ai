@@ -368,7 +368,7 @@ impl<'a> RepoManager<'a> {
             });
         }
         tx.commit()?;
-        crate::queue::forget_deleted_tickets(self.conn)?;
+        crate::queue::forget_deleted_tickets(self.conn, &format!("unregistering {slug}"));
         Ok(())
     }
 
@@ -1407,6 +1407,26 @@ mod tests {
             .map(|i| i.id.to_string())
             .collect();
         assert_eq!(ids, [kept]);
+    }
+
+    #[test]
+    fn a_failed_queue_cleanup_does_not_fail_the_unregister() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::queue::insert_item(&conn, "r1", "1");
+        conn.execute_batch(
+            "CREATE TRIGGER keep_items BEFORE DELETE ON runkon_queue_items \
+             BEGIN SELECT RAISE(ABORT, 'kept'); END",
+        )
+        .unwrap();
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+
+        mgr.unregister("repo-r1").unwrap();
+
+        assert!(matches!(
+            mgr.get_by_slug("repo-r1"),
+            Err(ConductorError::RepoNotFound { .. })
+        ));
     }
 
     #[test]

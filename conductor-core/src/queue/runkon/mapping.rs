@@ -799,6 +799,18 @@ fn retry_after(item: &RunkonItem) -> Option<RetryAfter> {
     })
 }
 
+/// Where the item's ready check is; `None` when it isn't checked.
+fn check_state(item: &RunkonItem) -> Option<CheckState> {
+    let recorded = item.payload.check.as_ref().and_then(|c| c.state);
+    recorded.or_else(|| check_state_in_phase(item))
+}
+
+/// Whether [`to_view`] reads the remembered answer of `item`'s check: for its check, or for the
+/// questions of its park.
+pub(in crate::queue) fn uses_answer(item: &RunkonItem) -> bool {
+    item.park.is_some() || check_state(item).is_some()
+}
+
 /// The item's ready check, or `None` when it isn't checked. The verdict, questions and time are
 /// those of the ticket's remembered `answer`.
 fn item_check(
@@ -808,7 +820,7 @@ fn item_check(
 ) -> Option<ItemCheck> {
     let record = item.payload.check.clone().unwrap_or_default();
     Some(ItemCheck {
-        state: record.state.or_else(|| check_state_in_phase(item))?,
+        state: check_state(item)?,
         note: record.note,
         run_id,
         fingerprint: check_fingerprint(&item.phase)

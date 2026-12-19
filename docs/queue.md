@@ -399,9 +399,9 @@ agents at work.
 - **Places go by queue order.** When one is free, the waiting run or `ready` item that comes first in
   the queue gets it, and a `queue move` meanwhile counts. The order in which gates were answered
   doesn't matter.
-- **The answer to a gate and its note are recorded straight away** (#3801). If a slot is free, the run
-  continues at once. If not, it waits for one, and the reply to the answer (CLI, MCP, API and TUI)
-  says so.
+- **The answer to a gate and its note are recorded straight away** (#3801). A ticket run goes on to
+  its next agent step, and waits there if no slot is free. When the pool is full at the time of the
+  answer, the reply to it (CLI, MCP, API and TUI) says that the run is waiting for a slot.
 - **A suspended run needs a runner.** Without one it stays `waiting`; start it with
   `conductor queue run`. A run that finds a free place goes on without a runner.
 - **Waiting for a slot is free of side effects.** No process runs, nothing reaps the run, and the

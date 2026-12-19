@@ -45,8 +45,8 @@ use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
 use super::runner::{runner_status_with, SILENT_RUNNER_GRACE};
 use super::{
-    find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
-    QueueStatusGate, RunnerStatus, WaitingForSlot,
+    find_repo, item_left_to_run, list_live_items, ParkedFrom, QueueItem, QueueState,
+    QueueStatusAfter, QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
 use crate::config::Config;
 use crate::error::Result;
@@ -380,7 +380,7 @@ fn wait_with(
     loop {
         // The items are read before the runner. A runner that ends between the two reads leaves
         // them as they are here, or the next poll sees them.
-        let items = list_items(conn)?;
+        let items = list_live_items(conn)?;
         let runner = runner_status_with(conn, Utc::now(), alive)?;
         let evaluation = evaluate(conn, items, scope.as_ref(), &runner)?;
         let silent = !runner.running && runner.pid.is_some_and(alive);
@@ -597,6 +597,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::queue::list_items;
     use runkon_pool::PoolKey;
 
     use super::*;

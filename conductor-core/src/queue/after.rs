@@ -31,7 +31,7 @@ use super::parking::{self, park_kind, park_kind_at, ParkKind};
 use super::retry::{still_parked, unavailable, unparked_labels, RetryAction, RetryOutcome};
 use super::store::Stores;
 use super::{
-    clear_park, find_item, get_item, list_items, resolve_item, QueueItem, QueueState,
+    clear_park, find_item, get_item, list_live_items, resolve_item, QueueItem, QueueState,
     QueueStatusAfter,
 };
 use crate::error::{ConductorError, Result};
@@ -292,7 +292,7 @@ pub(super) fn cycle(
 ) -> Result<Option<Vec<String>>> {
     // ticket -> the tickets that can't merge before it.
     let mut edges: HashMap<String, Vec<String>> = parking::blocks_edges(conn)?;
-    for waiter in list_items(conn)? {
+    for waiter in list_live_items(conn)? {
         let waited_for = [
             waiter.after.as_ref().map(|a| &a.ticket_id),
             waiter.hold.as_ref().map(|h| &h.ticket_id),

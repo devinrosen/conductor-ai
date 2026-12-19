@@ -374,11 +374,12 @@ already answered, or for a step that isn't a waiting gate of that run changes no
 says why (`already approved by devin at 14:32`) and names the gate waiting now. A decision the
 engine records itself, such as `pr_checks`, doesn't replace a person's answer either.
 
-A person's answer to a gate in a queue item's run, or a child of it, is recorded at once. If its
-pool has no free place (`[queue] max_concurrent` for a ticket run, one merge per repo and base for a
-merge run), the run is suspended until the queue runner gives it one, and that wait doesn't count
-towards `timeout`. A run outside the queue continues straight away
-([Gates and slots](../queue.md#gates-and-slots)).
+A person's answer to a gate in a queue item's run, or a child of it, is recorded at once. A merge
+run that gave its place back (one merge per repo and base) takes it again before its next step. A
+ticket run goes on until its next step that needs a place, such as an agent step (`[queue]
+max_concurrent`). If the pool has no free place then, the run is suspended until the queue runner
+gives it one, and that wait doesn't count towards `timeout`. A run outside the queue continues
+straight away ([Gates and slots](../queue.md#gates-and-slots)).
 
 ### `always`
 

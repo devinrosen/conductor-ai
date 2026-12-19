@@ -158,9 +158,7 @@ pub(super) fn start_driver(
     // A new runner holds nothing: it asks the usage check again.
     write_notes(conn, &RunnerNotes::default())?;
     // An item that was in flight when its ticket was deleted is still there.
-    if let Err(e) = forget_deleted_tickets(conn) {
-        tracing::warn!("queue runner: removing the items of deleted tickets: {e}");
-    }
+    forget_deleted_tickets(conn, "the runner's start");
     Ok(Started::Runner(Box::new(QueueDriver::new(host, runner))))
 }
 

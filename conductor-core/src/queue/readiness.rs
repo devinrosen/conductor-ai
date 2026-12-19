@@ -25,10 +25,10 @@ use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{held_merge, merge_at_gate, slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_status;
-use super::store::Stores;
+use super::store::{Stores, TicketItems};
 use super::{
-    list_items, live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState,
-    QueueStatusAfter,
+    list_items, list_live_items, live_item_for_ticket, worktree_branch, LiveItem, QueueItem,
+    QueueState, QueueStatusAfter,
 };
 use crate::config::Config;
 use crate::db::query_collect;
@@ -859,16 +859,18 @@ pub fn refresh(
     lookup: &dyn MergeLookup,
 ) -> Result<Vec<StatusEntry>> {
     let stores = Stores::on(conn)?;
+    let tickets = TicketItems::new(conn, &stores);
+    let live = |ticket_id: &str| tickets.get(ticket_id);
     let mut items = list_items(conn)?;
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
         if is_held(item) {
-            waiting_on = evaluate(conn, config, item, lookup)?.waiting_on;
+            waiting_on = evaluate_with(conn, config, item, lookup, &live)?.waiting_on;
         } else if matches!(item.state, QueueState::Pending | QueueState::Ready)
             && item.after.is_none()
         {
-            let readiness = evaluate(conn, config, item, lookup)?;
+            let readiness = evaluate_with(conn, config, item, lookup, &live)?;
             // An item isn't ready before its check passes (#3872).
             let want = if readiness.ready && !super::check::awaits_check(item) {
                 QueueState::Ready
@@ -906,15 +908,17 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 /// whether it was closed as completed isn't stored.) An item the ready check held as not ready
 /// gets its `waiting_on` the same way, and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
-    let mut items = list_items(conn)?;
-    items.retain(|item| !item.state.is_finished());
+    let stores = Stores::on(conn)?;
+    let tickets = TicketItems::new(conn, &stores);
+    let live = |ticket_id: &str| tickets.get(ticket_id);
+    let mut items = list_live_items(conn)?;
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
         if is_held(item) {
-            waiting_on = evaluate(conn, config, item, &StoredLookup)?.waiting_on;
+            waiting_on = evaluate_with(conn, config, item, &StoredLookup, &live)?.waiting_on;
         } else if item.state == QueueState::Pending && item.after.is_none() {
-            let readiness = evaluate(conn, config, item, &StoredLookup)?;
+            let readiness = evaluate_with(conn, config, item, &StoredLookup, &live)?;
             if readiness.ready && !super::check::awaits_check(item) {
                 item.state = QueueState::Ready;
             }
