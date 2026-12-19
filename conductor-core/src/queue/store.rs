@@ -321,7 +321,7 @@ fn facts(
 }
 
 /// `<repo>#<n>` of the ticket whose end parked `item`, when a `queue retry --after` ended so.
-fn after_label(conn: &Connection, item: &RunkonItem) -> Result<Option<String>> {
+pub(super) fn after_label(conn: &Connection, item: &RunkonItem) -> Result<Option<String>> {
     let ended = matches!(
         item.park.as_ref().map(|p| &p.reason),
         Some(ParkReason::AfterEnded { .. })
