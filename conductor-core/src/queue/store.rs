@@ -136,7 +136,7 @@ impl Stores<'_> {
         mut change: impl FnMut(&mut RunkonItem, &QueueItem) -> Result<T>,
     ) -> Result<T> {
         self.update(id, now, |item| {
-            let view = to_view(item, facts(conn, &self.queue, item)?)?;
+            let view = to_view(item, facts(conn, &self.queue, item, None)?)?;
             change(item, &view)
         })
     }
