@@ -424,6 +424,20 @@ fn hidden_line(hidden: usize) -> String {
     }
 }
 
+/// What `i` waits on while the runner holds its next start for `reason`, with what that start is
+/// when it isn't a plain one.
+fn held_start(i: &queue::QueueItem, reason: &str) -> String {
+    if queue::check::is_due(i) {
+        return format!("its check that the ticket is ready: {reason}");
+    }
+    match i.resume_from_step.as_deref() {
+        Some(step) if i.state != QueueState::Approved => {
+            format!("{reason}, then resume from step {step}")
+        }
+        _ => reason.to_string(),
+    }
+}
+
 /// How many lines of a held ticket's questions `queue status` shows under its row.
 const QUESTION_LINES: usize = 4;
 
@@ -472,6 +486,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
         } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
             // An item the pause holds (#4040): ready, pending, or approved while merges wait.
             "the queue pause (`conductor queue resume`)".to_string()
+        } else if let Some(Wait::Resource(ResourceWait::StartHeld { reason })) = &e.wait {
+            held_start(i, reason)
         } else if let Some(m) = &e.waiting_for_merge {
             // A ready item waits for one in its own repo, a merge for one in any repo.
             let repo = if m.repo_slug == i.repo_slug {
@@ -773,6 +789,43 @@ mod tests {
         assert!(
             text.contains("the queue pause (`conductor queue resume`)"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn status_text_gives_the_reason_a_start_is_held() {
+        let waits_on = |change: fn(&mut QueueItem)| {
+            let mut held = entry(QueueState::Ready, None);
+            held.item.parked_reason = None;
+            held.wait = Some(Wait::Resource(ResourceWait::StartHeld {
+                reason: "alpha#3 is merging".into(),
+            }));
+            change(&mut held.item);
+            let text = plain_text(&[held]);
+            let row = text.lines().nth(1).unwrap();
+            // The item has PR #9, the column before.
+            row.split_once(" #9 ").unwrap().1.trim().to_string()
+        };
+        assert_eq!(waits_on(|_| {}), "alpha#3 is merging");
+        assert_eq!(
+            waits_on(|i| i.resume_from_step = Some("verify".into())),
+            "alpha#3 is merging, then resume from step verify"
+        );
+        let due = waits_on(|i| {
+            i.state = QueueState::Pending;
+            i.check = Some(queue::ItemCheck {
+                state: CheckState::Due,
+                note: None,
+                run_id: None,
+                fingerprint: None,
+                verdict: None,
+                questions: None,
+                checked_at: None,
+            });
+        });
+        assert_eq!(
+            due,
+            "its check that the ticket is ready: alpha#3 is merging"
         );
     }
 

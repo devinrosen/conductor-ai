@@ -24,7 +24,7 @@ use super::item_wait::item_waits;
 use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
-use super::runner::runner_status;
+use super::runner::runner_and_start_holds;
 use super::store::{Stores, TicketItems};
 use super::{
     list_items, list_live_items, live_item_for_ticket, worktree_branch, LiveItem, QueueItem,
@@ -373,7 +373,7 @@ pub struct StatusEntry {
     pub person_request: Option<PersonRequest>,
     /// The item's one wait (#3929): its `person_request` if any, else the resource it waits on
     /// ([`super::item_wait::resource_wait`]): a blocker, a merge, a slot, the runner, the usage
-    /// hold or its place in line. `None` when it waits on nothing. Derived each time, never
+    /// hold, the runner's reason to hold its start or its place in line. `None` when it waits on nothing. Derived each time, never
     /// stored.
     pub wait: Option<Wait>,
     /// The status of the item's own run (its `verify-and-merge` run while `merging`) for a
@@ -935,15 +935,21 @@ fn status_entries(
     items: Vec<QueueItem>,
     blockers: Vec<Vec<WaitingOn>>,
 ) -> Vec<StatusEntry> {
+    let now = Utc::now();
     let pools = Stores::on(conn)
-        .and_then(|stores| stores.pool_status())
+        .and_then(|stores| stores.pool_status(now))
         .unwrap_or_else(|e| {
             tracing::warn!("queue pool lookup failed: {e}");
             Vec::new()
         });
-    let runner = runner_status(conn)
-        .map_err(|e| tracing::warn!("queue runner lookup failed: {e}"))
-        .ok();
+    let (runner, start_holds) =
+        match runner_and_start_holds(conn, now, &crate::process_utils::pid_is_alive) {
+            Ok((runner, start_holds)) => (Some(runner), start_holds),
+            Err(e) => {
+                tracing::warn!("queue runner lookup failed: {e}");
+                (None, Vec::new())
+            }
+        };
     let at_gate: HashSet<&str> = items
         .iter()
         .filter(|item| {
@@ -971,7 +977,6 @@ fn status_entries(
             _ => None,
         })
         .collect();
-    let now = Utc::now();
     let run_limits: Vec<Option<ResourceWait>> = items
         .iter()
         .map(|item| own_run_usage_limit(conn, item))
@@ -1006,7 +1011,7 @@ fn status_entries(
             }
         })
         .collect();
-    let waits = item_waits(&entries, runner.as_ref(), &run_limits, now);
+    let waits = item_waits(&entries, runner.as_ref(), &start_holds, &run_limits, now);
     for (entry, wait) in entries.iter_mut().zip(waits) {
         entry.wait = wait;
     }

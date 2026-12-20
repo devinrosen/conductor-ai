@@ -25,8 +25,56 @@ use super::runkon::item::{ConductorItem, CHECK_PHASE, RUN_PHASE};
 use super::runkon::mapping::{
     from_remembered, to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
 };
-use super::{LiveItem, QueueItem};
+use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
+
+/// The answers the ready check remembered for the tickets of a list of items, read together.
+pub(super) struct Answers(HashMap<String, std::result::Result<StoredVerdict, String>>);
+
+impl Answers {
+    /// The answers of those `items` that use one ([`uses_answer`]), in one read, or in none when
+    /// no item does.
+    pub(super) fn read_all<'i>(
+        store: &dyn QueueStore,
+        items: impl Iterator<Item = &'i RunkonItem>,
+    ) -> Result<Self> {
+        let tickets: Vec<&str> = items
+            .filter(|item| uses_answer(item))
+            .map(|item| item.payload.ticket_id.as_str())
+            .collect();
+        if tickets.is_empty() {
+            return Ok(Answers(HashMap::new()));
+        }
+        let remembered = store.remembered_many(&tickets, &CHECK_PHASE.into())?;
+        let answers = remembered.into_iter().map(|(ticket, result)| {
+            let answer = result
+                .map_err(ConductorError::from)
+                .and_then(|result| from_remembered(&result));
+            (ticket, answer.map_err(|e| e.to_string()))
+        });
+        Ok(Answers(answers.collect()))
+    }
+
+    /// The answer for `ticket_id`. One that can't be read is an error for its own item only.
+    fn get(&self, ticket_id: &str) -> std::result::Result<Option<StoredVerdict>, ReadError> {
+        match self.0.get(ticket_id) {
+            None => Ok(None),
+            Some(Ok(answer)) => Ok(Some(answer.clone())),
+            Some(Err(e)) => Err(ReadError::Unreadable(ConductorError::Workflow(e.clone()))),
+        }
+    }
+}
+
+/// Where an item's facts get the remembered answer of its check from.
+#[derive(Clone, Copy)]
+pub(super) enum AnswerFrom<'a> {
+    /// The store, for this item alone.
+    Store,
+    /// A list's answers, which include the item's.
+    List(&'a Answers),
+    /// Nowhere: the caller uses nothing that depends on it.
+    Unused,
+}
 
 /// How often a change is tried again when the runner wrote the item meanwhile.
 const UPDATE_TRIES: usize = 20;
@@ -83,6 +131,15 @@ impl<'c> Stores<'c> {
 
     /// The item `id`; `None` when it isn't queued, or can't be an item's ID.
     pub(crate) fn row(&self, conn: &Connection, id: &str) -> Result<Option<Row>> {
+        self.row_with(conn, id, AnswerFrom::Store)
+    }
+
+    fn row_with(
+        &self,
+        conn: &Connection,
+        id: &str,
+        answer: AnswerFrom<'_>,
+    ) -> Result<Option<Row>> {
         let Ok(id) = id.parse::<ItemId>() else {
             return Ok(None);
         };
@@ -90,12 +147,12 @@ impl<'c> Stores<'c> {
             return Ok(None);
         };
         let item = decode(&stored)?;
-        Ok(Some(read_row(conn, &self.queue, item, None)?))
+        Ok(Some(read_row(conn, &self.queue, item, None, answer)?))
     }
 
-    /// The state of every pool that has a size.
-    pub(crate) fn pool_status(&self) -> Result<Vec<PoolStatus>> {
-        Ok(self.pools()?.status()?)
+    /// The state at `now` of every pool that has a size.
+    pub(crate) fn pool_status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>> {
+        Ok(self.pools()?.status(now)?)
     }
 
     /// Change the item `id` with `change`, again on its newer state when the runner wrote it
@@ -136,7 +193,10 @@ impl Stores<'_> {
         mut change: impl FnMut(&mut RunkonItem, &QueueItem) -> Result<T>,
     ) -> Result<T> {
         self.update(id, now, |item| {
-            let view = to_view(item, facts(conn, &self.queue, item, None)?)?;
+            let view = to_view(
+                item,
+                facts(conn, &self.queue, item, None, AnswerFrom::Store)?,
+            )?;
             change(item, &view)
         })
     }
@@ -247,11 +307,19 @@ fn read_rows(
     } else {
         HashMap::new()
     };
+    let readable = items.iter().filter_map(|(_, item)| item.as_ref().ok());
+    let answers = Answers::read_all(store, readable)?;
     let mut rows = Vec::with_capacity(items.len());
     for (id, item) in items {
         let row = item.and_then(|item| {
             let key = (item.payload.ticket_id.clone(), item.payload.repo_id.clone());
-            read_row(conn, store, item, names.get(&key))
+            read_row(
+                conn,
+                store,
+                item,
+                names.get(&key),
+                AnswerFrom::List(&answers),
+            )
         });
         match row {
             Ok(row) => rows.push(row),
@@ -270,14 +338,16 @@ fn decode(stored: &StoredItem) -> std::result::Result<RunkonItem, ReadError> {
         .map_err(|e| ReadError::Unreadable(e.into()))
 }
 
-/// `item` as a row, with its `names` when they are read already.
+/// `item` as a row, with its `names` when they are read already and its `answer` from where that
+/// says.
 fn read_row(
     conn: &Connection,
     store: &dyn QueueStore,
     item: RunkonItem,
     names: Option<&TicketNames>,
+    answer: AnswerFrom<'_>,
 ) -> std::result::Result<Row, ReadError> {
-    let facts = facts(conn, store, &item, names)?;
+    let facts = facts(conn, store, &item, names, answer)?;
     let view = show(&item, facts)?;
     Ok(Row { item, view })
 }
@@ -297,23 +367,23 @@ pub(super) fn ticket_facts(
     store: &dyn QueueStore,
     item: &RunkonItem,
     names: Option<&TicketNames>,
+    answer: AnswerFrom<'_>,
 ) -> std::result::Result<RowFacts, ReadError> {
     let names = match names {
         Some(names) => names.clone(),
         None => TicketNames::read(conn, &item.payload)?,
     };
-    let answer = if uses_answer(item) {
-        // One call for each item that uses an answer: runkon's store has no bulk read.
-        let ticket = &item.payload.ticket_id;
-        let remembered = store
+    let ticket = &item.payload.ticket_id;
+    let answer = match answer {
+        _ if !uses_answer(item) => None,
+        AnswerFrom::Unused => None,
+        AnswerFrom::List(answers) => answers.get(ticket)?,
+        AnswerFrom::Store => store
             .remembered(ticket, &CHECK_PHASE.into())
-            .map_err(|e| ReadError::Failed(e.into()))?;
-        remembered
+            .map_err(|e| ReadError::Failed(e.into()))?
             .map(|r| from_remembered(&r))
             .transpose()
-            .map_err(ReadError::Unreadable)?
-    } else {
-        None
+            .map_err(ReadError::Unreadable)?,
     };
     Ok(RowFacts {
         names,
@@ -330,6 +400,7 @@ fn facts(
     store: &dyn QueueStore,
     item: &RunkonItem,
     names: Option<&TicketNames>,
+    answer: AnswerFrom<'_>,
 ) -> std::result::Result<RowFacts, ReadError> {
     let waiting_for_slot = match &item.phase {
         PhaseState::InPhase {
@@ -343,7 +414,7 @@ fn facts(
     Ok(RowFacts {
         blocked: !item.payload.unblocked,
         waiting_for_slot,
-        ..ticket_facts(conn, store, item, names)?
+        ..ticket_facts(conn, store, item, names, answer)?
     })
 }
 
@@ -434,6 +505,13 @@ pub(crate) fn find_item(conn: &Connection, item_id: &str) -> Result<Option<Queue
     Ok(Stores::on(conn)?.row(conn, item_id)?.map(|row| row.view))
 }
 
+/// The state of the item `item_id`, `None` when it isn't queued. A listing asks it about other
+/// items, so it doesn't read the remembered answer.
+pub(super) fn find_state(conn: &Connection, item_id: &str) -> Result<Option<QueueState>> {
+    let row = Stores::on(conn)?.row_with(conn, item_id, AnswerFrom::Unused)?;
+    Ok(row.map(|row| row.view.state))
+}
+
 /// The ticket's live queue item.
 pub(crate) fn live_item_for_ticket(conn: &Connection, ticket_id: &str) -> Result<Option<LiveItem>> {
     TicketItems::new(conn, &Stores::on(conn)?).get(ticket_id)
@@ -474,7 +552,14 @@ impl<'a> TicketItems<'a> {
         let Some(item) = stored.get(ticket_id) else {
             return Ok(None);
         };
-        let row = read_row(self.conn, &self.stores.queue, decode(item)?, None)?;
+        // A `LiveItem` has nothing of the remembered answer.
+        let row = read_row(
+            self.conn,
+            &self.stores.queue,
+            decode(item)?,
+            None,
+            AnswerFrom::Unused,
+        )?;
         Ok(Some(LiveItem::from(&row.view)))
     }
 }
@@ -562,6 +647,125 @@ mod tests {
         assert!(list_items(&conn).is_err());
     }
 
+    thread_local! {
+        static ANSWER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The reads of remembered answers that `ask` makes on `conn`.
+    fn answer_reads<T>(conn: &mut Connection, ask: impl FnOnce(&Connection) -> T) -> (T, usize) {
+        ANSWER_READS.set(0);
+        conn.trace(Some(|sql| {
+            if sql.contains("FROM runkon_queue_results") {
+                ANSWER_READS.set(ANSWER_READS.get() + 1);
+            }
+        }));
+        let answer = ask(conn);
+        conn.trace(None);
+        (answer, ANSWER_READS.get())
+    }
+
+    /// Remember that the ticket of the item `id` is ready.
+    fn remember_ready(conn: &Connection, id: &str) -> String {
+        use crate::queue::runkon::mapping::to_remembered;
+        let ticket = get_item(conn, id).unwrap().ticket_id;
+        let verdict = StoredVerdict {
+            fingerprint: "f1".into(),
+            verdict: crate::queue::Verdict::Ready,
+            questions: None,
+            run_id: None,
+            checked_at: "2026-12-16T10:00:00Z".into(),
+        };
+        let result = to_remembered(&ticket, &verdict).unwrap();
+        Stores::on(conn).unwrap().queue.remember(&result).unwrap();
+        ticket
+    }
+
+    /// `n` items whose checks are due, with an answer each from before, every one blocked by the
+    /// one ahead of it, and an approved item whose merge is held after the first. Returns their
+    /// tickets.
+    fn checked_queue(conn: &Connection, n: usize) -> Vec<String> {
+        use crate::queue::{edit_item, insert_item, CheckState, ItemCheck, ItemHold};
+        let mut tickets: Vec<String> = Vec::new();
+        for i in 1..=n {
+            let id = insert_item(conn, "r1", &i.to_string());
+            edit_item(conn, &id, |item| {
+                item.check = Some(ItemCheck {
+                    state: CheckState::Due,
+                    note: None,
+                    run_id: None,
+                    fingerprint: None,
+                    verdict: None,
+                    questions: None,
+                    checked_at: None,
+                });
+            })
+            .unwrap();
+            let ticket = remember_ready(conn, &id);
+            if let Some(blocker) = tickets.last() {
+                crate::test_helpers::insert_blocks_edge(conn, blocker, &ticket);
+            }
+            tickets.push(ticket);
+        }
+        let held = insert_item(conn, "r1", "held");
+        edit_item(conn, &held, |item| {
+            item.state = QueueState::Approved;
+            item.hold = Some(ItemHold {
+                item_id: crate::queue::item_id("1"),
+                ticket_id: tickets[0].clone(),
+            });
+        })
+        .unwrap();
+        tickets
+    }
+
+    #[test]
+    fn a_listing_reads_the_remembered_answers_once() {
+        use crate::queue::readiness::{refresh, snapshot, StatusEntry, StoredLookup};
+        let config = crate::config::Config::default();
+        let complete = |entries: Vec<StatusEntry>, n: usize| {
+            assert_eq!(entries.len(), n + 1);
+            for e in &entries[..n] {
+                let verdict = e.item.check.as_ref().unwrap().verdict;
+                assert_eq!(verdict, Some(crate::queue::Verdict::Ready));
+            }
+            assert!(entries[1..n].iter().all(|e| e.waiting_on.len() == 1));
+            assert!(entries[n].waiting_after.as_ref().unwrap().state.is_some());
+        };
+        for n in [2, 12] {
+            let mut conn = crate::test_helpers::create_test_conn();
+            checked_queue(&conn, n);
+            let (entries, reads) = answer_reads(&mut conn, |conn| snapshot(conn, &config));
+            complete(entries.unwrap(), n);
+            assert_eq!(reads, 1, "snapshot of {n} items");
+            let (entries, reads) =
+                answer_reads(&mut conn, |conn| refresh(conn, &config, &StoredLookup));
+            complete(entries.unwrap(), n);
+            assert_eq!(reads, 1, "refresh of {n} items");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_cant_be_read_leaves_out_only_its_own_item() {
+        let conn = crate::test_helpers::create_test_conn();
+        let tickets = checked_queue(&conn, 3);
+        conn.execute(
+            "UPDATE runkon_queue_results SET outcome = 'not JSON' WHERE subject = ?1",
+            [&tickets[0]],
+        )
+        .unwrap();
+        let shown: Vec<_> = list_items(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.ticket_source_id)
+            .collect();
+        assert_eq!(shown, ["2", "3", "held"]);
+        // The others still show what they wait for of it.
+        let entries =
+            crate::queue::readiness::snapshot(&conn, &crate::config::Config::default()).unwrap();
+        assert_eq!(entries[0].waiting_on[0].source_id, "1");
+        assert!(entries[2].waiting_after.as_ref().unwrap().state.is_some());
+    }
+
     #[test]
     fn rows_read_together_leave_out_only_the_items_that_cant_be_read() {
         let conn = crate::test_helpers::create_test_conn();
@@ -606,6 +810,9 @@ mod tests {
     #[test]
     fn reading_the_pools_needs_no_write_lock() {
         let (_dir, conn, _writer) = held_by_a_writer();
-        Stores::on(&conn).unwrap().pool_status().unwrap();
+        Stores::on(&conn)
+            .unwrap()
+            .pool_status(Utc::now())
+            .unwrap();
     }
 }

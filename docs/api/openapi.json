@@ -2685,6 +2685,25 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "The queue's runner holds the work's start for now. `reason` says why, in one line.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "start_held"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
