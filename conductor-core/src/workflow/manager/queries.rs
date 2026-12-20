@@ -17,7 +17,7 @@ use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
-use crate::workflow::run_figures::{current_figures_sql, RANKED_RUN_STATUSES};
+use crate::workflow::run_figures::{current_figures_sql, fill_waits_so_far, RANKED_RUN_STATUSES};
 use rusqlite::Connection;
 
 /// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
@@ -163,13 +163,14 @@ pub(super) fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun
     }
 }
 
-/// Run a list query that selects run rows and fill `stop_reason` on each `Failed` or
-/// `Stopped` one.
+/// Run a list query that selects run rows, and fill `stop_reason` on each `Failed` or
+/// `Stopped` one and `waits_so_far` on each one in progress.
 ///
 /// Every run-list query goes through here so none can forget the enrichment. Each `Failed`
 /// row costs a last-failed-step lookup plus one per child run below it (at most
 /// `MAX_DEPTH`), on every poll of the TUI and web lists; a `Stopped` row reads its own
-/// `error` and other rows cost nothing.
+/// `error`. The waits of all runs in progress take one query together, and none when the list
+/// has no such run.
 fn query_runs<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
@@ -179,6 +180,7 @@ fn query_runs<P: rusqlite::Params>(
     for run in &mut runs {
         fill_stop_reason(conn, run);
     }
+    fill_waits_so_far(conn, &mut runs);
     Ok(runs)
 }
 
@@ -186,6 +188,7 @@ pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorW
     let mut run = get_workflow_run_unenriched(conn, id)?;
     if let Some(r) = run.as_mut() {
         fill_stop_reason(conn, r);
+        fill_waits_so_far(conn, std::slice::from_mut(r));
     }
     Ok(run)
 }

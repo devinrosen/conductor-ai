@@ -9,10 +9,13 @@
 //! Working time leaves out the waits for a person, a queue slot and a usage limit. Gate steps
 //! give the first. The other two are in `workflow_run_waits`, see [`open_wait`].
 //!
+//! A run in progress has no figures. How long it has waited so far is worked out from the same
+//! waits each time the run is read, see [`fill_waits_so_far`] (#4084).
+//!
 //! Migration 104 calls [`backfill`], so the queries here name their columns themselves and never
 //! use `RUN_COLUMNS` or a row mapper, which a later migration can extend.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
@@ -20,6 +23,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use super::constants::TERMINAL_RUN_STATUSES_SQL;
 use super::helpers::person_gate_sql;
 use super::run_stats::tree_cost;
+use super::types::{ConductorWorkflowRun, RunWaitsSoFar};
 use super::{WorkflowRun, WorkflowRunStatus};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
@@ -340,64 +344,161 @@ fn store(conn: &Connection, run: &EndedRun, m: Measures, p: Percentiles) -> Resu
     Ok(())
 }
 
-/// The run's wall time less the time it waited: at a gate for a person, or for a slot, in the run
-/// or any run below it, and for a usage limit, which can also have paused a run above it. `None`
-/// when a time can't be read.
-fn active_ms(conn: &Connection, run: &EndedRun) -> Result<Option<i64>> {
-    let parse = |stored: &str| {
-        let time = WorkflowRun::parse_stored_time(stored);
-        if time.is_none() {
-            tracing::warn!(
-                "run {}: unreadable time '{stored}': no working time",
-                run.id
-            );
-        }
-        time
-    };
-    let (Some(start), Some(end)) = (parse(&run.started_at), parse(&run.ended_at)) else {
-        return Ok(None);
-    };
-    // A wait that is still open ends with the run it belongs to. A run above this one that a
-    // usage limit paused ended when its wait began, so that wait is cut at this run's end.
-    let sql = format!(
-        "WITH RECURSIVE tree(id) AS (
-           SELECT :run
+/// A wait as it is stored: its start, and its end unless it is still open.
+type StoredWait = (String, Option<String>);
+
+/// The waits of each run in `run_ids`, by run ID: at a gate for a person, or for a slot, in the
+/// run or any run below it, and for a usage limit, which can also have paused a run above it. A
+/// run that never waited has no entry.
+///
+/// An open wait in a run that has ended ended with that run. A run above that a usage limit
+/// paused ended when its wait began, so that wait stays open until the resume.
+fn load_waits(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, Vec<StoredWait>>> {
+    let rows: Vec<(String, StoredWait)> = query_collect(
+        conn,
+        &waits_sql(),
+        named_params! { ":runs": serde_json::json!(run_ids).to_string() },
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+    )?;
+    let mut waits: HashMap<String, Vec<StoredWait>> = HashMap::new();
+    for (root, wait) in rows {
+        waits.entry(root).or_default().push(wait);
+    }
+    Ok(waits)
+}
+
+/// The query of [`load_waits`], for the JSON array of run IDs `:runs`. `CROSS JOIN` makes SQLite
+/// keep the order of the tables: with plain joins it reads all steps and waits, and a run list
+/// runs this on every poll.
+fn waits_sql() -> String {
+    format!(
+        "WITH RECURSIVE tree(root, id) AS (
+           SELECT j.value, j.value FROM json_each(:runs) j
            UNION
-           SELECT r.id FROM workflow_runs r JOIN tree ON r.parent_workflow_run_id = tree.id
+           SELECT tree.root, r.id
+           FROM tree CROSS JOIN workflow_runs r ON r.parent_workflow_run_id = tree.id
          ),
-         up(id) AS (
-           SELECT parent_workflow_run_id FROM workflow_runs
-           WHERE id = :run AND parent_workflow_run_id IS NOT NULL
+         up(root, id) AS (
+           SELECT j.value, r.parent_workflow_run_id
+           FROM json_each(:runs) j CROSS JOIN workflow_runs r ON r.id = j.value
+           WHERE r.parent_workflow_run_id IS NOT NULL
            UNION
-           SELECT r.parent_workflow_run_id FROM workflow_runs r JOIN up ON r.id = up.id
+           SELECT up.root, r.parent_workflow_run_id
+           FROM up CROSS JOIN workflow_runs r ON r.id = up.id
            WHERE r.parent_workflow_run_id IS NOT NULL
          )
-         SELECT s.started_at, COALESCE(s.ended_at, r.ended_at)
-           FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id
-           WHERE r.id IN (SELECT id FROM tree) AND s.started_at IS NOT NULL AND {person_gate}
+         SELECT tree.root, s.started_at, COALESCE(s.ended_at, r.ended_at)
+           FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
+           CROSS JOIN workflow_run_steps s ON s.workflow_run_id = r.id
+           WHERE s.started_at IS NOT NULL AND {person_gate}
          UNION ALL
-         SELECT w.started_at, COALESCE(w.ended_at, r.ended_at)
-           FROM workflow_run_waits w JOIN workflow_runs r ON r.id = w.workflow_run_id
-           WHERE r.id IN (SELECT id FROM tree)
+         SELECT tree.root, w.started_at, COALESCE(w.ended_at, r.ended_at)
+           FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
+           CROSS JOIN workflow_run_waits w ON w.workflow_run_id = r.id
          UNION ALL
-         SELECT w.started_at, w.ended_at FROM workflow_run_waits w
-           WHERE w.workflow_run_id IN (SELECT id FROM up) AND w.kind = 'usage_limit'",
+         SELECT up.root, w.started_at, w.ended_at
+           FROM up CROSS JOIN workflow_run_waits w ON w.workflow_run_id = up.id
+           WHERE w.kind = 'usage_limit'",
         person_gate = person_gate_sql("s"),
-    );
-    let stored: Vec<(String, Option<String>)> =
-        query_collect(conn, &sql, named_params! { ":run": run.id }, |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    let mut waits = Vec::with_capacity(stored.len());
-    for (from, to) in &stored {
-        let to = to.as_deref().map_or(Some(end), parse);
-        let (Some(from), Some(to)) = (parse(from), to) else {
-            return Ok(None);
-        };
-        waits.push((from, to));
+    )
+}
+
+/// The stored time of run `run_id`, or `None` with a warning when it can't be read.
+fn read_time(run_id: &str, stored: &str) -> Option<DateTime<Utc>> {
+    let time = WorkflowRun::parse_stored_time(stored);
+    if time.is_none() {
+        tracing::warn!("run {run_id}: unreadable time '{stored}': no working time");
     }
+    time
+}
+
+/// A wait's start, and its end unless it is still open.
+type Wait = (DateTime<Utc>, Option<DateTime<Utc>>);
+
+/// `None` when a time can't be read.
+fn read_waits(run_id: &str, stored: &[StoredWait]) -> Option<Vec<Wait>> {
+    let read = |time: &str| read_time(run_id, time);
+    stored
+        .iter()
+        .map(|(from, to)| {
+            let to = match to {
+                Some(to) => Some(read(to)?),
+                None => None,
+            };
+            Some((read(from)?, to))
+        })
+        .collect()
+}
+
+/// The run's wall time less the time it waited (see [`load_waits`]). A wait that is still open
+/// counts up to the run's end. `None` when a time can't be read.
+fn active_ms(conn: &Connection, run: &EndedRun) -> Result<Option<i64>> {
+    let read = |time: &str| read_time(&run.id, time);
+    let (Some(start), Some(end)) = (read(&run.started_at), read(&run.ended_at)) else {
+        return Ok(None);
+    };
+    let stored = load_waits(conn, &[&run.id])?
+        .remove(&run.id)
+        .unwrap_or_default();
+    let Some(waits) = read_waits(&run.id, &stored) else {
+        return Ok(None);
+    };
+    let waits = waits
+        .into_iter()
+        .map(|(from, to)| (from, to.unwrap_or(end)))
+        .collect();
     let active = (end - start) - time_covered(waits, start, end);
     Ok(Some(active.num_milliseconds().max(0)))
+}
+
+/// Set `waits_so_far` on the runs that are in progress, with one query for all of them. An error
+/// is logged and leaves the fields empty, because they must never fail a run lookup.
+pub(super) fn fill_waits_so_far(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    let in_progress: Vec<&str> = runs
+        .iter()
+        .filter(|run| !run.status.is_terminal())
+        .map(|run| run.id.as_str())
+        .collect();
+    if in_progress.is_empty() {
+        return;
+    }
+    let waits = match load_waits(conn, &in_progress) {
+        Ok(waits) => waits,
+        Err(e) => {
+            tracing::warn!("could not read how long the runs in progress have waited: {e}");
+            return;
+        }
+    };
+    for run in runs.iter_mut().filter(|run| !run.status.is_terminal()) {
+        let stored = waits
+            .get(&run.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let times = read_time(&run.id, &run.started_at).zip(read_waits(&run.id, stored));
+        if let Some((start, waits)) = times {
+            run.waits_so_far = waits_so_far(start, &waits);
+        }
+    }
+}
+
+/// What a run that started at `start` has waited so far. A wait that ended while an earlier one
+/// is still open isn't in `waited_ms`: the open wait stands for that time until it ends, so the
+/// working time a client shows never jumps.
+fn waits_so_far(start: DateTime<Utc>, waits: &[Wait]) -> RunWaitsSoFar {
+    let waiting_since = waits
+        .iter()
+        .filter(|(_, to)| to.is_none())
+        .map(|(from, _)| (*from).max(start))
+        .min();
+    let ended = waits
+        .iter()
+        .filter_map(|(from, to)| Some((*from, (*to)?)))
+        .collect();
+    let until = waiting_since.unwrap_or(DateTime::<Utc>::MAX_UTC);
+    RunWaitsSoFar {
+        waited_ms: Some(time_covered(ended, start, until).num_milliseconds()),
+        waiting_since: waiting_since.map(|since| since.to_rfc3339()),
+    }
 }
 
 /// How much of `start..end` the intervals cover. Time in several of them counts once.
@@ -483,7 +584,8 @@ mod tests {
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
     use crate::workflow::types::RunFigures;
     use crate::workflow::{
-        get_workflow_run, mark_run_resuming, update_workflow_status, WorkflowRunStatus,
+        get_workflow_run, list_workflow_runs_page, mark_run_resuming, update_workflow_status,
+        WorkflowRunListFilter, WorkflowRunStatus,
     };
     use rusqlite::params;
 
@@ -641,6 +743,235 @@ mod tests {
         add_cost(&conn, "r", 1.0);
         set(&conn, "r", "status = 'running', ended_at = NULL");
         assert_eq!(recorded(&conn, "r"), RunFigures::default());
+    }
+
+    // ── Waits so far ────────────────────────────────────────────────
+
+    /// A run that started at minute `from` and is still running.
+    fn run_in_progress(conn: &Connection, id: &str, from: i64, parent: Option<&str>) {
+        ended_run(conn, id, from, from, parent);
+        set(conn, id, "status = 'running', ended_at = NULL");
+    }
+
+    fn so_far(conn: &Connection, id: &str) -> RunWaitsSoFar {
+        get_workflow_run(conn, id).unwrap().unwrap().waits_so_far
+    }
+
+    /// `waited` minutes, and waiting since minute `since`.
+    fn waited(waited: i64, since: Option<i64>) -> RunWaitsSoFar {
+        RunWaitsSoFar {
+            waited_ms: Some(waited * 60_000),
+            waiting_since: since.map(at),
+        }
+    }
+
+    /// The working time a client shows at minute `now` for a run that started at minute 0.
+    fn clock_ms(shown: &RunWaitsSoFar, now: i64) -> i64 {
+        let time = |stored: &str| WorkflowRun::parse_stored_time(stored).unwrap();
+        let until = shown.waiting_since.clone().unwrap_or_else(|| at(now));
+        (time(&until) - time(&at(0))).num_milliseconds() - shown.waited_ms.unwrap()
+    }
+
+    #[test]
+    fn an_answered_gate_is_in_the_waits_so_far() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        assert_eq!(so_far(&conn, "r"), waited(0, None));
+        gate(&conn, "r", "human_approval", 5, Some(55));
+        gate(&conn, "r", "pr_checks", 60, Some(70));
+        gate(&conn, "r", "pr_checks", 75, None);
+        assert_eq!(so_far(&conn, "r"), waited(50, None));
+    }
+
+    #[test]
+    fn an_open_gate_shows_since_when_the_run_waits() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        gate(&conn, "r", "human_approval", 5, Some(10));
+        gate(&conn, "r", "human_review", 20, None);
+        assert_eq!(so_far(&conn, "r"), waited(5, Some(20)));
+    }
+
+    #[test]
+    fn an_open_gate_in_a_child_run_counts_until_the_child_ends() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        run_in_progress(&conn, "c", 10, Some("r"));
+        gate(&conn, "c", "human_approval", 20, None);
+        assert_eq!(so_far(&conn, "r"), waited(0, Some(20)));
+        assert_eq!(so_far(&conn, "c"), waited(0, Some(20)));
+        set(
+            &conn,
+            "c",
+            &format!("status = 'cancelled', ended_at = '{}'", at(50)),
+        );
+        assert_eq!(so_far(&conn, "r"), waited(30, None));
+    }
+
+    #[test]
+    fn slot_and_usage_waits_so_far_count_and_overlaps_count_once() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        // Only the part inside the run counts.
+        wait(&conn, "r", WaitKind::Slot, -10, Some(5));
+        wait(&conn, "r", WaitKind::UsageLimit, 20, Some(50));
+        gate(&conn, "r", "human_approval", 40, Some(60));
+        assert_eq!(so_far(&conn, "r"), waited(45, None));
+        wait(&conn, "r", WaitKind::Slot, 70, None);
+        assert_eq!(so_far(&conn, "r"), waited(45, Some(70)));
+    }
+
+    #[test]
+    fn a_usage_pause_of_the_parent_counts_for_its_child() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        run_in_progress(&conn, "c", 10, Some("r"));
+        wait(&conn, "r", WaitKind::UsageLimit, 20, Some(50));
+        wait(&conn, "r", WaitKind::Slot, 60, Some(70));
+        assert_eq!(so_far(&conn, "c"), waited(30, None));
+    }
+
+    #[test]
+    fn a_wait_that_ends_inside_an_open_one_does_not_move_the_clock() {
+        let conn = setup_db();
+        run_in_progress(&conn, "r", 0, None);
+        gate(&conn, "r", "human_approval", 10, None);
+        wait(&conn, "r", WaitKind::Slot, 20, Some(30));
+        assert_eq!(so_far(&conn, "r"), waited(0, Some(10)));
+        // The part of a wait before the open one counts.
+        wait(&conn, "r", WaitKind::UsageLimit, 5, Some(15));
+        let shown = so_far(&conn, "r");
+        assert_eq!(shown, waited(5, Some(10)));
+        assert_eq!(clock_ms(&shown, 40), 5 * 60_000);
+    }
+
+    #[test]
+    fn the_clock_at_the_end_of_a_run_shows_its_active_duration() {
+        type Waits = &'static [(i64, Option<i64>)];
+        let cases: [(Waits, Waits, i64); 6] = [
+            (&[], &[], 100),
+            (&[(10, Some(40))], &[(60, Some(70))], 60),
+            (&[(10, Some(40))], &[(30, Some(70))], 40),
+            (&[(10, None)], &[(20, Some(30))], 10),
+            (&[(10, None)], &[(5, Some(15))], 5),
+            (&[(10, Some(20)), (60, None)], &[(80, None)], 50),
+        ];
+        for (gates, slots, minutes) in cases {
+            let conn = setup_db();
+            run_in_progress(&conn, "r", 0, None);
+            run_in_progress(&conn, "c", 1, Some("r"));
+            for (from, to) in gates {
+                gate(&conn, "c", "human_approval", *from, *to);
+            }
+            for (from, to) in slots {
+                wait(&conn, "r", WaitKind::Slot, *from, *to);
+            }
+            let shown = clock_ms(&so_far(&conn, "r"), 100);
+            let ended = format!("status = 'completed', ended_at = '{}'", at(100));
+            set(&conn, "c", &ended);
+            set(&conn, "r", &ended);
+            let case = format!("{gates:?} {slots:?}");
+            assert_eq!(shown, minutes * 60_000, "{case}");
+            let active = recorded(&conn, "r").active_duration_ms;
+            assert_eq!(active, Some(shown), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_ended_run_has_no_waits_so_far() {
+        let conn = setup_db();
+        ended_run(&conn, "r", 0, 60, None);
+        gate(&conn, "r", "human_approval", 5, Some(10));
+        gate(&conn, "r", "human_approval", 20, None);
+        for status in ["completed", "failed", "cancelled", "stopped"] {
+            set(&conn, "r", &format!("status = '{status}'"));
+            assert_eq!(so_far(&conn, "r"), RunWaitsSoFar::default(), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_time_leaves_only_its_own_run_without_waits_so_far() {
+        let conn = setup_db();
+        for id in ["bad", "good"] {
+            run_in_progress(&conn, id, 0, None);
+            gate(&conn, id, "human_approval", 5, Some(10));
+        }
+        conn.execute(
+            "UPDATE workflow_run_steps SET ended_at = 'soon' WHERE workflow_run_id = 'bad'",
+            [],
+        )
+        .unwrap();
+        let shown = list_in_progress(&conn);
+        assert_eq!(shown["bad"], RunWaitsSoFar::default());
+        assert_eq!(shown["good"], waited(5, None));
+    }
+
+    /// The waits so far of the runs in progress, as a run list gives them.
+    fn list_in_progress(conn: &Connection) -> HashMap<String, RunWaitsSoFar> {
+        let filter = WorkflowRunListFilter {
+            statuses: &[],
+            repo_id: None,
+            worktree_id: None,
+            ticket: None,
+            min_percentile: None,
+            include_inactive: false,
+            include_dry_run: false,
+            top_level_only: false,
+            limit: 100,
+            offset: 0,
+        };
+        list_workflow_runs_page(conn, &filter)
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id.clone(), run.waits_so_far.clone()))
+            .collect()
+    }
+
+    thread_local! {
+        static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn listing_more_runs_in_progress_takes_no_more_queries() {
+        let statements = [2, 30].map(|n| {
+            let mut conn = setup_db();
+            for i in 0..n {
+                let (run, child) = (format!("r{i}"), format!("c{i}"));
+                run_in_progress(&conn, &run, 0, None);
+                run_in_progress(&conn, &child, 1, Some(&run));
+                gate(&conn, &child, "human_approval", 10, Some(11 + i));
+                gate(&conn, &child, "human_approval", 50 + i, None);
+            }
+            STATEMENTS.set(0);
+            conn.trace(Some(|_| STATEMENTS.set(STATEMENTS.get() + 1)));
+            let shown = list_in_progress(&conn);
+            conn.trace(None);
+            assert_eq!(shown.len() as i64, 2 * n);
+            for i in 0..n {
+                let want = waited(1 + i, Some(50 + i));
+                assert_eq!(shown[&format!("r{i}")], want, "r{i}");
+                assert_eq!(shown[&format!("c{i}")], want, "c{i}");
+            }
+            STATEMENTS.get()
+        });
+        assert_eq!(statements, [2, 2], "the list and the waits");
+    }
+
+    /// The waits are read on every poll of a run list, so they must not read whole tables.
+    #[test]
+    fn the_waits_are_read_through_indexes() {
+        let conn = setup_db();
+        let sql = format!("EXPLAIN QUERY PLAN {}", waits_sql());
+        let plan: Vec<String> =
+            query_collect(&conn, &sql, named_params! { ":runs": "[]" }, |r| r.get(3)).unwrap();
+        for index in ["idx_workflow_run_steps_run", "idx_workflow_run_waits_run"] {
+            assert!(plan.iter().any(|l| l.contains(index)), "{index}: {plan:?}");
+        }
+        for table in ["r", "s", "w"] {
+            let scan = format!("SCAN {table}");
+            let scanned = |l: &String| *l == scan || l.starts_with(&format!("{scan} "));
+            assert!(!plan.iter().any(scanned), "{scan}: {plan:?}");
+        }
     }
 
     // ── Cost ────────────────────────────────────────────────────────

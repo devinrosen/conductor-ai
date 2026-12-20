@@ -178,9 +178,9 @@ pub use types::FailedOrStopped;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
-    ConductorWorkflowRun, PendingRunStart, RunFigures, RunIdSlot, SpikeBaseline, UsageLimitState,
-    WorkflowExecInput, WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone,
-    WorkflowRunContext, WorkflowRunStepWithMetrics,
+    ConductorWorkflowRun, PendingRunStart, RunFigures, RunIdSlot, RunWaitsSoFar, SpikeBaseline,
+    UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowResumeInput,
+    WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,

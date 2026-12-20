@@ -502,6 +502,8 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "active_duration_ms",
     "cost_percentile",
     "duration_percentile",
+    "waited_ms",
+    "waiting_since",
 ];
 
 const STEP_KEYS: &[&str] = &[

@@ -4,7 +4,7 @@ use utoipa::{Modify, OpenApi};
 
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, UsageLimitState,
+    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, RunWaitsSoFar, UsageLimitState,
     WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
@@ -91,6 +91,7 @@ from every route.";
         BlockedOn,
         UsageLimitState,
         RunFigures,
+        RunWaitsSoFar,
         WorkflowRunStep,
         WorkflowStepStatus,
         Worktree,

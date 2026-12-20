@@ -1617,6 +1617,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_run_in_progress_shows_how_long_it_has_waited() {
+        let state = seeded_state();
+        let running = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0).remove(0);
+        let ended = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 1, 0).remove(0);
+        {
+            let db = state.db.blocking_lock();
+            for run in [&running, &ended] {
+                for (gate, from, to) in [("plan", "10", Some("15")), ("merge", "30", None)] {
+                    let id = format!("{run}-{gate}");
+                    let status = if to.is_some() { "completed" } else { "waiting" };
+                    let from = format!("2025-01-01T00:{from}:00Z");
+                    conductor_core::test_helpers::insert_test_wf_step(
+                        &db,
+                        &id,
+                        run,
+                        gate,
+                        "gate",
+                        status,
+                        0,
+                        &from,
+                        None,
+                        None,
+                    );
+                    db.execute(
+                        "UPDATE workflow_run_steps SET gate_type = 'human_approval', \
+                         ended_at = ?2 WHERE id = ?1",
+                        rusqlite::params![id, to.map(|to| format!("2025-01-01T00:{to}:00Z"))],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let get = |uri: &str| {
+            let (status, body) = rt.block_on(get_response(uri, state.clone()));
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            body
+        };
+        let list = get("/api/workflows/runs?status=running,completed");
+        let listed = |id: &str| {
+            let runs = list.as_array().unwrap();
+            runs.iter().find(|r| r["id"] == id).unwrap().clone()
+        };
+        for run in [
+            listed(&running),
+            get(&format!("/api/workflows/runs/{running}")),
+        ] {
+            assert_eq!(run["waited_ms"], 5 * 60_000, "{run}");
+            assert_eq!(run["waiting_since"], "2025-01-01T00:30:00+00:00", "{run}");
+        }
+        for run in [listed(&ended), get(&format!("/api/workflows/runs/{ended}"))] {
+            for key in ["waited_ms", "waiting_since"] {
+                assert_eq!(run.get(key), Some(&serde_json::Value::Null), "{key}: {run}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn runs_min_percentile_outside_0_to_100_is_400() {
         for value in ["101", "-1", "NaN"] {

@@ -36,6 +36,8 @@ pub struct ConductorWorkflowRun {
     pub stop_reason: Option<String>,
     #[serde(flatten)]
     pub figures: RunFigures,
+    #[serde(flatten)]
+    pub waits_so_far: RunWaitsSoFar,
 }
 
 /// What a finished run cost and took, and how that ranks among the recent runs of its workflow.
@@ -59,6 +61,22 @@ pub struct RunFigures {
     pub cost_percentile: Option<f64>,
     /// How the run's `active_duration_ms` ranks, by the same rule as `cost_percentile`.
     pub duration_percentile: Option<f64>,
+}
+
+/// How long a run in progress has waited so far, by the same rules as `active_duration_ms`: for a
+/// person at a gate, for a free queue slot, or for a usage limit to reset, child runs included.
+/// The time it has worked so far is `(waiting_since ?? now) - started_at - waited_ms`, which
+/// stands still while the run waits. Both fields are `null` once the run has ended.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunWaitsSoFar {
+    /// The time the run has waited, in milliseconds, up to `waiting_since`, or up to now when it
+    /// isn't waiting. Overlapping waits count once. 0 for a run that hasn't waited, `null` for a
+    /// run that has ended or when a time can't be read.
+    pub waited_ms: Option<i64>,
+    /// When the wait the run is in now started (RFC 3339): the earliest one, when several are
+    /// open. `null` when the run isn't waiting, has ended, or when a time can't be read.
+    pub waiting_since: Option<String>,
 }
 
 // What a waiting run is blocked on, in the shape `/api` and conductor 0.33 and earlier use:
