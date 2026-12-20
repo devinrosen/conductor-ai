@@ -2572,7 +2572,13 @@ async fn documented_pool_errors_match_the_server() {
     let json_type = "application/json";
     let doc = api_document();
     for (method, path, request, status, code) in [
-        ("get", "/api/pools/{pool}", get("/api/pools/{pool}"), 404, "unknown_pool"),
+        (
+            "get",
+            "/api/pools/{pool}",
+            get("/api/pools/{pool}"),
+            404,
+            "unknown_pool",
+        ),
         (
             "get",
             "/api/pools",
@@ -2580,11 +2586,29 @@ async fn documented_pool_errors_match_the_server() {
             403,
             "foreign_host",
         ),
-        ("put", SIZE, put(json_type, r#"{"capacity":1}"#), 404, "unknown_pool"),
+        (
+            "put",
+            SIZE,
+            put(json_type, r#"{"capacity":1}"#),
+            404,
+            "unknown_pool",
+        ),
         ("put", SIZE, put(json_type, "{"), 400, "malformed_body"),
         ("put", SIZE, put(json_type, "{}"), 422, "invalid_body"),
-        ("put", SIZE, put("text/plain", "{}"), 415, "unsupported_media_type"),
-        ("delete", SIZE, client.delete(url(SIZE)), 404, "unknown_pool"),
+        (
+            "put",
+            SIZE,
+            put("text/plain", "{}"),
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            "delete",
+            SIZE,
+            client.delete(url(SIZE)),
+            404,
+            "unknown_pool",
+        ),
     ] {
         let case = format!("{method} {path}: {request:?}");
         let response = request.send().await.unwrap();

@@ -287,7 +287,13 @@ async fn change_pool_size() {
             200,
         ),
         ("pool-reset", "DELETE", "/api/pools/agent/capacity", "", 200),
-        ("pool-refused", "DELETE", "/api/pools/release/capacity", "", 404),
+        (
+            "pool-refused",
+            "DELETE",
+            "/api/pools/release/capacity",
+            "",
+            404,
+        ),
     ] {
         let (status, body) = server.json(method, path, LOCALHOST, body).await;
         assert_eq!(status, expected, "{golden}: {body}");

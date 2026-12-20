@@ -288,7 +288,10 @@ async fn a_size_set_by_another_process_reaches_the_event_stream() {
 
     set_size(&db.dir.path().join("conductor.db"), 4);
     let seen = events_until(&mut stream, "pools_changed").await;
-    assert!(seen.contains(r#"{"event":"pools_changed","data":{}}"#), "{seen}");
+    assert!(
+        seen.contains(r#"{"event":"pools_changed","data":{}}"#),
+        "{seen}"
+    );
 
     // It is still conductor's stream.
     db.state.events.emit(ConductorEvent::QueueChanged {});

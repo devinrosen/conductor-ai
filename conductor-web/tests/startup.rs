@@ -65,5 +65,8 @@ fn a_web_host_that_can_never_match_is_refused() {
     std::fs::write(home.path().join("config.toml"), config).unwrap();
     let stderr = refused_start(home.path(), &[]);
     assert!(stderr.contains("`[web] hosts`"), "stderr: {stderr}");
-    assert!(stderr.contains("https://mac.example.ts.net"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("https://mac.example.ts.net"),
+        "stderr: {stderr}"
+    );
 }

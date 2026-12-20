@@ -348,7 +348,10 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
         ));
     }
     for size in &r.pools_set_live {
-        out.push_str(&format!("\n{}", crate::queue_host::describe_live_size(size)));
+        out.push_str(&format!(
+            "\n{}",
+            crate::queue_host::describe_live_size(size)
+        ));
     }
     if let Some(until) = &r.admission_hold_until {
         // A refused merge's hold lives in the runner's memory, so status can't show it (#3875).

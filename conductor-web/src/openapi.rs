@@ -378,7 +378,11 @@ mod tests {
             let name = format!("{} {}", op.method, op.path);
             assert_eq!(op.value["tags"], json!(["pools"]), "{name}");
             assert!(op.value["responses"].get("401").is_none(), "{name}");
-            assert_eq!(op.value[LOCALHOST_ONLY] == true, op.method != "get", "{name}");
+            assert_eq!(
+                op.value[LOCALHOST_ONLY] == true,
+                op.method != "get",
+                "{name}"
+            );
             changes += usize::from(op.method != "get");
         }
         assert_eq!(changes, 2);

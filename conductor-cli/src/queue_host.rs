@@ -438,8 +438,7 @@ pub fn set_pool(
     message.push_str(&after_a_change(conn, &set.pools)?);
     if pools::is_agent_pool(key) {
         // The size is set already, so a reading that fails is only a note.
-        let reading =
-            usage_report_with_estimate(conn, &config.usage, now, ProbeMode::Auto, prober);
+        let reading = usage_report_with_estimate(conn, &config.usage, now, ProbeMode::Auto, prober);
         message.push_str(&match reading {
             Ok(report) => format!("\n{}", render_usage_text(&report, now)),
             Err(e) => format!("\nNo usage reading: {e}"),
@@ -839,7 +838,10 @@ mod tests {
 
         // Nothing is stored, so the reading is asked for. Without one the size is still set.
         let (text, probes) = set(&conn, "agent", 3, None);
-        assert!(text.contains("agent: 3 places (set live; config: 2)"), "{text}");
+        assert!(
+            text.contains("agent: 3 places (set live; config: 2)"),
+            "{text}"
+        );
         assert!(!text.contains("No queue runner"), "{text}");
         assert_eq!(probes, 1);
     }

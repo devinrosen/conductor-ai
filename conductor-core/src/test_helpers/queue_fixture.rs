@@ -677,10 +677,7 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
     };
     let agent = PoolKey::new(AGENT_POOL);
     let merging = Holder::queue_item(fixture.item(MERGING), MERGE_PHASE);
-    for (pool, holder) in [
-        (&agent, run(RUNNING)),
-        (&PoolKey::new(MERGE_LANE), merging),
-    ] {
+    for (pool, holder) in [(&agent, run(RUNNING)), (&PoolKey::new(MERGE_LANE), merging)] {
         let place = store.acquire(pool, &holder, 0, lease, now).unwrap();
         assert!(place.is_some(), "the pool {pool} is full");
     }
