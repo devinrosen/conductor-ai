@@ -774,12 +774,10 @@ pub(super) fn delayed_steps(
     let Some(run_id) = own_run_id(item) else {
         return Vec::new();
     };
-    delays
-        .of_run(conn, run_id, now, awake)
-        .unwrap_or_else(|e| {
-            tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
-            Vec::new()
-        })
+    delays.of_run(conn, run_id, now, awake).unwrap_or_else(|e| {
+        tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
+        Vec::new()
+    })
 }
 
 /// The status of [`own_run_id`]'s run (#3951). A failed lookup or an unknown status is logged

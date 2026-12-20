@@ -231,7 +231,10 @@ impl<'a> StepDelays<'a> {
                 None => None,
             };
             let Some((start, time)) = time else {
-                tracing::warn!(step_id = step.id.as_str(), "unreadable time: not checked for a delay");
+                tracing::warn!(
+                    step_id = step.id.as_str(),
+                    "unreadable time: not checked for a delay"
+                );
                 continue;
             };
             // No limit is below the floor, so the history of a younger step isn't read.
@@ -750,7 +753,14 @@ mod tests {
         ) {
             for i in 1..=n {
                 let id = format!("{workflow}-{repo}-{step}-{i}");
-                self.sample(&id, workflow, repo, step, 1.0 + i as f64 / 1440.0, minutes(i));
+                self.sample(
+                    &id,
+                    workflow,
+                    repo,
+                    step,
+                    1.0 + i as f64 / 1440.0,
+                    minutes(i),
+                );
             }
         }
 
@@ -916,7 +926,13 @@ mod tests {
     #[test]
     fn only_recent_runs_count() {
         let f = Fixture::new();
-        f.history("ticket-to-pr", "r1", "verify", 60, |i| if i > 50 { 99.0 } else { 8.0 });
+        f.history("ticket-to-pr", "r1", "verify", 60, |i| {
+            if i > 50 {
+                99.0
+            } else {
+                8.0
+            }
+        });
         let limit = f.limit("verify");
         assert_eq!((limit.samples, limit.p95_ms), (50, Some(min(8.0))));
 
@@ -1021,7 +1037,10 @@ mod tests {
     #[test]
     fn a_run_without_a_repo_is_compared_with_all_repos() {
         let f = Fixture::new();
-        f.exec("UPDATE workflow_runs SET repo_id = NULL WHERE id = 'live'", []);
+        f.exec(
+            "UPDATE workflow_runs SET repo_id = NULL WHERE id = 'live'",
+            [],
+        );
         f.history("ticket-to-pr", "r2", "verify", 20, |_| 10.0);
         f.script("verify", 21.0);
         assert_eq!(
@@ -1074,7 +1093,10 @@ mod tests {
         f.exec("DELETE FROM feedback_requests", []);
         f.exec("UPDATE agent_runs SET status = 'running'", []);
         assert_eq!(f.delays().len(), 1);
-        f.exec("UPDATE workflow_runs SET status = 'waiting' WHERE id = 'live'", []);
+        f.exec(
+            "UPDATE workflow_runs SET status = 'waiting' WHERE id = 'live'",
+            [],
+        );
         assert!(f.delays().is_empty());
     }
 
@@ -1157,7 +1179,15 @@ mod tests {
         f.step("call", "live", "review", "workflow", "running", 100.0, None);
         f.step("each", "live", "each", "foreach", "running", 100.0, None);
         f.step("gate", "live", "checks", "gate", "running", 100.0, None);
-        f.step("inner", "child", "review-tests", "reviewer", "running", 90.0, None);
+        f.step(
+            "inner",
+            "child",
+            "review-tests",
+            "reviewer",
+            "running",
+            90.0,
+            None,
+        );
         let delay = f.delay();
         assert_eq!(delay.step_name, "review-tests");
         assert_eq!(

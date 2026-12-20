@@ -216,7 +216,11 @@ impl QueueWatcher {
         // So does the time of a pending stop, which is the runner's last heartbeat.
         status.runner.stop_requested_at = status.runner.stop_requested_at.map(|_| String::new());
         // And how long a delayed step has taken (#4003). Its level and its limit stay.
-        for delay in status.items.iter_mut().filter_map(|i| i.delayed_step.as_mut()) {
+        for delay in status
+            .items
+            .iter_mut()
+            .filter_map(|i| i.delayed_step.as_mut())
+        {
             delay.elapsed_secs = 0;
             delay.last_change_at = None;
             delay.last_change_secs = None;
