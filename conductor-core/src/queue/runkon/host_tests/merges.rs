@@ -5,8 +5,8 @@ use runkon_pool::PoolKey;
 
 use super::*;
 use crate::queue::{snapshot, WaitingForMerge};
-use crate::waits::{ResourceWait, Wait};
 use crate::test_helpers::write_merge_def_that_asks;
+use crate::waits::{ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
 
 const REFUSED: &str = "verify-and-merge: required checks failing: Test";

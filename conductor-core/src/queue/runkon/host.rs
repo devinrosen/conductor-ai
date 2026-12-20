@@ -1254,12 +1254,7 @@ impl ConductorQueueHost {
 
     /// Whether the merging item `id` has its place. One that was in flight when the queue moved to
     /// runkon gets it only once the runner has seen its run.
-    fn has_merge_place(
-        &self,
-        conn: &Connection,
-        id: &str,
-        now: DateTime<Utc>,
-    ) -> HostResult<bool> {
+    fn has_merge_place(&self, conn: &Connection, id: &str, now: DateTime<Utc>) -> HostResult<bool> {
         let pools = Stores::on(conn)
             .and_then(|stores| stores.pool_status(now))
             .map_err(host_error)?;

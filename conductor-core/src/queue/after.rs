@@ -31,8 +31,7 @@ use super::parking::{self, park_kind, park_kind_at, ParkKind};
 use super::retry::{still_parked, unavailable, unparked_labels, RetryAction, RetryOutcome};
 use super::store::{find_state, Stores};
 use super::{
-    clear_park, get_item, list_live_items, resolve_item, QueueItem, QueueState,
-    QueueStatusAfter,
+    clear_park, get_item, list_live_items, resolve_item, QueueItem, QueueState, QueueStatusAfter,
 };
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
@@ -142,8 +141,7 @@ pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusA
     let looked_up = (|| -> Result<QueueStatusAfter> {
         let (repo, ticket) =
             ticket_names(conn, ticket_id)?.unwrap_or_else(|| (String::new(), ticket_id.clone()));
-        let state = find_state(conn, item_id)?
-            .filter(|s| *s != QueueState::Cancelled);
+        let state = find_state(conn, item_id)?.filter(|s| *s != QueueState::Cancelled);
         Ok(QueueStatusAfter {
             item_id: item_id.clone(),
             repo,

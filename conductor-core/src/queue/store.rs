@@ -134,12 +134,7 @@ impl<'c> Stores<'c> {
         self.row_with(conn, id, AnswerFrom::Store)
     }
 
-    fn row_with(
-        &self,
-        conn: &Connection,
-        id: &str,
-        answer: AnswerFrom<'_>,
-    ) -> Result<Option<Row>> {
+    fn row_with(&self, conn: &Connection, id: &str, answer: AnswerFrom<'_>) -> Result<Option<Row>> {
         let Ok(id) = id.parse::<ItemId>() else {
             return Ok(None);
         };
@@ -810,9 +805,6 @@ mod tests {
     #[test]
     fn reading_the_pools_needs_no_write_lock() {
         let (_dir, conn, _writer) = held_by_a_writer();
-        Stores::on(&conn)
-            .unwrap()
-            .pool_status(Utc::now())
-            .unwrap();
+        Stores::on(&conn).unwrap().pool_status(Utc::now()).unwrap();
     }
 }
