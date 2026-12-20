@@ -124,10 +124,11 @@ pub(super) fn start_driver(
     let path = db::connection_db_path(conn).ok_or_else(|| {
         ConductorError::InvalidInput("the queue runner needs a database file".into())
     })?;
+    let now = Utc::now();
     let queue = Arc::new(SqliteQueueStore::open(&path)?);
     let pools: Arc<dyn PoolStore> =
         Arc::new(SqlitePoolStore::open(&path, pool_specs(&config.queue))?);
-    reset_unlisted_pools(&path, pools.as_ref(), &config.queue)?;
+    reset_unlisted_pools(&path, pools.as_ref(), &config.queue, now)?;
     let runs = Arc::new(Mutex::new(db::open_database(&path)?));
     let host = Arc::new(ConductorQueueHost::new(
         path,

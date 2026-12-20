@@ -22,7 +22,7 @@ use super::{
 };
 use crate::config::{Config, HookConfig};
 use crate::queue::check::{StoredVerdict, Verdict};
-use crate::queue::runkon::item::AGENT_POOL;
+use crate::queue::runkon::item::{AGENT_POOL, MERGE_PHASE};
 use crate::queue::runner::{ParkedBuckets, QueueEmptySummary};
 use crate::queue::{self, QueueItem, MERGE_HOLD_PREFIX};
 use crate::repo::{Repo, RepoManager};
@@ -43,7 +43,7 @@ pub const RUNNING: &str = "alpha#5";
 pub const GATED: &str = "alpha#6";
 /// `gated`, its gate answered: the run waits for a slot.
 pub const ANSWERED: &str = "alpha#7";
-/// `approved`.
+/// `approved`, its merge held by the runner until [`MERGING`] is done.
 pub const APPROVED: &str = "alpha#8";
 /// `approved`, its merge held after [`APPROVED`] (`queue hold --after`).
 pub const MERGE_HELD_AFTER: &str = "alpha#9";
@@ -259,6 +259,8 @@ pub fn seed(conn: &Connection) -> QueueFixture {
     queue::seed_runner(conn, 1, "test-build", ahead);
     queue::seed_usage_hold(conn, Utc::now() + ahead, "the 5-hour window is at 93%");
     queue::seed_runner_error(conn, "could not list merged PRs");
+    let held = format!("{MERGING} is merging");
+    queue::seed_start_hold(conn, fixture.item(APPROVED), MERGE_PHASE, &held);
     fixture
 }
 
@@ -844,6 +846,12 @@ mod tests {
             resource(READY_HELD_BY_USAGE),
             ResourceWait::Usage { .. }
         ));
+        assert_eq!(
+            resource(APPROVED),
+            ResourceWait::StartHeld {
+                reason: "alpha#10 is merging".into()
+            }
+        );
         for label in [GATED, MERGE_GATED] {
             assert!(entry(label).waiting_gate.is_some(), "{label}");
         }

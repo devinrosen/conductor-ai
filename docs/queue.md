@@ -35,8 +35,8 @@ already fixed is `closed`: finished, with no PR merged.
   queue without stopping the runner, and `conductor queue resume` ends the pause (see
   [Pause and resume](#pause-and-resume)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
-  pause, a ticket-run admission hold, the last error) above the items. A refused merge's hold isn't shown: it lives
-  in the runner's memory (see [Admission holds](#admission-holds)). `--json` and `conductor_queue_status` carry the same in
+  pause, a ticket-run admission hold, the last error) above the items. A refused merge's hold shows on the
+  approved items it holds (see **Held starts** below). `--json` and `conductor_queue_status` carry the same in
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_id`, `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is
@@ -61,6 +61,16 @@ already fixed is `closed`: finished, with no PR merged.
   failed item marked as being fixed shows as `waiting` and says `being fixed: <note> (until
   HH:MM)`, and the JSON has a `being_fixed` object (`note`, `since`, `until`) while the mark
   counts; both are `null` otherwise.
+  - **Held starts** (#4098). The runner can hold the next start of an item, its ticket check, run
+    or merge, for a reason of its own: `alpha#3 is checked first`, `alpha#5's run just ended`,
+    `the new main is being brought into the approved PRs`, or what the usage check said. WAITS ON
+    shows the reason (after `its check that the ticket is ready:` for a check, and before `, then
+    resume from step <step>` for a resume), and the item's `wait` in `--json`,
+    `conductor_queue_status` and `GET /api/queue` is `{"resource": {"kind": "start_held",
+    "reason"}}`. A more specific wait comes first: a blocker, a merge, a slot, the queue pause, a
+    stopped runner, and the usage hold of a `ready` item. The runner stores its reasons at the
+    start of each poll, so one can appear, or go, a poll late. A stopped runner's reasons aren't
+    shown.
   - **`run_status`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has a
     `run_status`: the status of a `running`, `merging` or `gated` item's own run (its
     `verify-and-merge` run while `merging`), read from the run each time; `null` for any other
@@ -594,8 +604,10 @@ goes on, also from a gate or a wait for a slot. Ticket checks are held with the 
 | `conductor queue run` (live runner or a new one) | hold ends | hold ends |
 
 The ticket-run hold is the runner's `admission_hold_until` and `admission_message` in
-`queue status`, its JSON and `GET /api/queue`. The merge hold lives only in the runner's memory:
-status doesn't show it, and it ends when the runner restarts. Clearing a hold forces nothing; the
+`queue status`, its JSON and `GET /api/queue`. The merge hold lives only in the runner's memory,
+and ends when the runner restarts. Those fields don't have it: each approved item it holds shows
+the refusal as the reason its start is held (`wait` `start_held`, see [Commands](#commands)).
+Clearing a hold forces nothing; the
 next launch goes through the check as usual.
 
 After a switch of Claude account, or once a fresh `conductor usage --json` reading fits

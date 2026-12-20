@@ -404,7 +404,12 @@
           "title": "alpha ticket 8",
           "updated_at": "<time>",
           "url": "https://example.test/alpha/issues/8",
-          "wait": null,
+          "wait": {
+            "resource": {
+              "kind": "start_held",
+              "reason": "alpha#10 is merging"
+            }
+          },
           "waiting_after": null,
           "waiting_for_merge": null,
           "waiting_for_slot": null,

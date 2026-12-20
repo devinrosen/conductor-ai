@@ -51,7 +51,7 @@ use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
     unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, READINESS_EVERY,
 };
-use crate::queue::store::{show, ticket_facts, ReadError, Stores};
+use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::{
     merge_def, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem, QueueState, SignOff,
     Verdict,
@@ -432,17 +432,22 @@ impl ConductorQueueHost {
             return Ok(snapshot);
         }
         let mut snapshot = Snapshot::default();
+        let mut items = Vec::new();
         for stored in self.store.list()? {
-            let item = match stored.decode::<ConductorItem>() {
-                Ok(item) => item,
-                Err(e) => {
-                    tracing::warn!("queue: leaving out item {}: {e}", stored.id);
-                    continue;
+            match stored.decode::<ConductorItem>() {
+                Ok(item) => {
+                    let known = self.state().facts.get(&item.id).cloned();
+                    items.push((item, known));
                 }
-            };
-            let known = self.state().facts.get(&item.id).cloned();
+                Err(e) => tracing::warn!("queue: leaving out item {}: {e}", stored.id),
+            }
+        }
+        let unknown = items.iter().filter(|(_, known)| known.is_none());
+        let answers =
+            Answers::read_all(&*self.store, unknown.map(|(item, _)| item)).map_err(host_error)?;
+        for (item, known) in items {
             let read = known
-                .map_or_else(|| self.facts(conn, &item), Ok)
+                .map_or_else(|| self.facts(conn, &item, AnswerFrom::List(&answers)), Ok)
                 .and_then(|facts| Ok((show(&item, facts.clone())?, facts)));
             match read {
                 Ok((view, facts)) => {
@@ -474,7 +479,7 @@ impl ConductorQueueHost {
     /// `item` as conductor shows it. Whether a blocker is open isn't looked up, so one that waits
     /// to run is `ready`.
     pub(super) fn view(&self, conn: &Connection, item: &RunkonItem) -> HostResult<QueueItem> {
-        let facts = self.facts(conn, item)?;
+        let facts = self.facts(conn, item, AnswerFrom::Store)?;
         Ok(show(item, facts).map_err(ViewError::from)?)
     }
 
@@ -483,8 +488,9 @@ impl ConductorQueueHost {
         &self,
         conn: &Connection,
         item: &RunkonItem,
+        answer: AnswerFrom<'_>,
     ) -> std::result::Result<RowFacts, ViewError> {
-        Ok(ticket_facts(conn, &*self.store, item, None)?)
+        Ok(ticket_facts(conn, &*self.store, item, None, answer)?)
     }
 
     pub(super) fn get(&self, id: &ItemId) -> HostResult<Option<RunkonItem>> {
@@ -1248,9 +1254,9 @@ impl ConductorQueueHost {
 
     /// Whether the merging item `id` has its place. One that was in flight when the queue moved to
     /// runkon gets it only once the runner has seen its run.
-    fn has_merge_place(&self, conn: &Connection, id: &str) -> HostResult<bool> {
+    fn has_merge_place(&self, conn: &Connection, id: &str, now: DateTime<Utc>) -> HostResult<bool> {
         let pools = Stores::on(conn)
-            .and_then(|stores| stores.pool_status())
+            .and_then(|stores| stores.pool_status(now))
             .map_err(host_error)?;
         Ok(pools.iter().flat_map(|pool| &pool.places).any(
             |place| matches!(&place.holder, Holder::QueueItem { item_id, .. } if item_id == id),
@@ -1298,7 +1304,7 @@ impl ConductorQueueHost {
                 && !snapshot.merge_at_gate(&other.id)
         });
         if let Some(other) = merging {
-            if !self.has_merge_place(conn, &other.id)? {
+            if !self.has_merge_place(conn, &other.id, now)? {
                 return Ok(Some(format!("{} is merging", other.label())));
             }
             // Its pool makes it wait, so usage isn't asked for it yet.

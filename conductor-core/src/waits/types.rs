@@ -319,9 +319,19 @@ pub enum ResourceWait {
         reason: Option<String>,
         until: Option<String>,
     },
+    /// The queue's runner holds the work's start for now. `reason` says why, in one line.
+    StartHeld { reason: String },
 }
 
 impl ResourceWait {
+    /// The wait for a start the runner holds for `reason`, whose white space becomes single
+    /// spaces so that it is one line.
+    pub(crate) fn start_held(reason: &str) -> Self {
+        Self::StartHeld {
+            reason: reason.split_whitespace().collect::<Vec<_>>().join(" "),
+        }
+    }
+
     /// The wait for another ticket's merge: `ticket` is its label, `pr` its stored PR number (a
     /// negative one gives `None`). The one constructor of a `Merge` from an item.
     pub(crate) fn merge_of(ticket: String, pr: Option<i64>) -> Self {
@@ -404,6 +414,7 @@ impl ResourceWait {
                 }
                 line
             }
+            Self::StartHeld { reason } => format!("Not started yet: {reason}"),
         }
     }
 }
@@ -640,6 +651,12 @@ mod tests {
                     until: None,
                 },
                 json!({"kind": "queue_paused", "reason": "release", "until": null}),
+            ),
+            (
+                ResourceWait::StartHeld {
+                    reason: "alpha#3 is checked first".into(),
+                },
+                json!({"kind": "start_held", "reason": "alpha#3 is checked first"}),
             ),
         ];
         for (wait, want) in cases {
@@ -921,6 +938,7 @@ mod tests {
                 reason: Some("cutting 0.34.2".into()),
                 until: Some("2026-12-17T18:00:00Z".into()),
             },
+            ResourceWait::start_held("the admission check:\n  over the limit"),
         ]
     }
 
@@ -974,6 +992,10 @@ mod tests {
             }
             .describe(),
             "Held by the queue pause until 2026-12-17T18:00:00Z: cutting 0.34.2"
+        );
+        assert_eq!(
+            ResourceWait::start_held(" the admission check:\n  over the limit\n").describe(),
+            "Not started yet: the admission check: over the limit"
         );
     }
 

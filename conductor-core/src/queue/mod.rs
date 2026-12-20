@@ -1182,6 +1182,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             person_request,
             wait,
             run_status,
+            next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {

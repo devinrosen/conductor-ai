@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use chrono::Utc;
 use runkon_pool::{Holder, PoolKey, PoolStatus};
 use rusqlite::{named_params, Connection};
 
@@ -152,7 +153,7 @@ fn after_answer(conn: &Connection, run_id: &str) -> Result<AfterAnswer> {
             _ => continue,
         };
         let pool = pool_key(pool_of(kind), &row.view);
-        let pools = stores.pool_status()?;
+        let pools = stores.pool_status(Utc::now())?;
         let full = pools
             .iter()
             .find(|status| status.pool == pool)

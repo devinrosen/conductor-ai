@@ -143,6 +143,10 @@ pub fn resource_summary(waits: &[ResourceWait], now: DateTime<Utc>) -> Option<St
             "in line",
             count(|w| matches!(w, ResourceWait::InLine { .. })),
         ),
+        (
+            "start held",
+            count(|w| matches!(w, ResourceWait::StartHeld { .. })),
+        ),
     ];
     let mut parts: Vec<String> = counted
         .iter()
@@ -213,6 +217,9 @@ mod tests {
             },
             ResourceWait::InLine { position: 1 },
             ResourceWait::InLine { position: 2 },
+            ResourceWait::StartHeld {
+                reason: "r#4 is checked first".into(),
+            },
             ResourceWait::RunnerStopped,
             ResourceWait::Blocker {
                 tickets: vec!["r#2".into()],
@@ -220,7 +227,7 @@ mod tests {
         ];
         assert_eq!(
             resource_summary(&waits, now()).as_deref(),
-            Some("6 waiting: 1 blocker, 1 merge, 1 slot, 2 in line, runner stopped")
+            Some("7 waiting: 1 blocker, 1 merge, 1 slot, 2 in line, 1 start held, runner stopped")
         );
     }
 

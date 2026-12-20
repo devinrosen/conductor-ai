@@ -11,6 +11,7 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use chrono::Utc;
 use runkon_pool::PoolStatus;
 use rusqlite::{named_params, Connection};
 
@@ -35,7 +36,7 @@ struct QueueHolds {
 impl QueueHolds {
     fn read(conn: &Connection) -> Result<Self> {
         let items = list_live_items(conn)?;
-        let pools = Stores::on(conn)?.pool_status()?;
+        let pools = Stores::on(conn)?.pool_status(Utc::now())?;
         let mut tree = conn.prepare(
             "WITH RECURSIVE down(run_id, depth) AS (
                SELECT :root, 0

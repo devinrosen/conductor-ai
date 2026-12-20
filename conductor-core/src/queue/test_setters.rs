@@ -8,7 +8,8 @@ use rusqlite::Connection;
 
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore as _, SqlitePoolStore};
 use runkon_queue::{
-    NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerStore as _,
+    NewItem, PhaseState, PhaseStep, QueueStore as _, RunnerLease, RunnerRecord, RunnerStore as _,
+    StartHold,
 };
 
 use super::runkon::item::{
@@ -203,22 +204,52 @@ pub fn seed_runner_at(
         .unwrap();
 }
 
+/// The lease of `record`, as its runner has it.
+fn lease_of(conn: &Connection, record: &RunnerRecord) -> RunnerLease {
+    // Only the runner itself has its token, and the store doesn't give it.
+    let token = conn
+        .query_row("SELECT token FROM runkon_queue_runner", [], |r| r.get(0))
+        .unwrap();
+    RunnerLease {
+        runner_id: record.runner_id.clone(),
+        token,
+        generation: record.generation,
+        lease_until: record.lease_until,
+    }
+}
+
+/// The live runner holds the start of the item `item_id`'s `phase` for `reason`, besides the
+/// starts it holds already.
+pub fn seed_start_hold(conn: &Connection, item_id: &str, phase: &str, reason: &str) {
+    let stores = Stores::on(conn).unwrap();
+    let record = stores.queue.runner().unwrap().expect("no runner is seeded");
+    let mut held = record.start_holds.clone();
+    held.push(StartHold {
+        item: item_id.parse().unwrap(),
+        phase: phase.into(),
+        reason: reason.to_string(),
+    });
+    let now = Utc::now();
+    let beat = stores
+        .queue
+        .heartbeat(
+            &lease_of(conn, &record),
+            record.lease_until - now,
+            &record.holds,
+            &held,
+            now,
+        )
+        .unwrap();
+    assert!(beat.is_applied(), "the seeded runner has exited");
+}
+
 /// The queue runner exits, if one is live.
 pub fn stop_seeded_runner(conn: &Connection) {
     let stores = Stores::on(conn).unwrap();
     let Some(record) = stores.queue.runner().unwrap() else {
         return;
     };
-    // Only the runner itself has its token, and the store doesn't give it.
-    let token = conn
-        .query_row("SELECT token FROM runkon_queue_runner", [], |r| r.get(0))
-        .unwrap();
-    let lease = RunnerLease {
-        runner_id: record.runner_id,
-        token,
-        generation: record.generation,
-        lease_until: record.lease_until,
-    };
+    let lease = lease_of(conn, &record);
     let _stale_when_it_exited_before = stores.queue.release_runner(&lease, Utc::now()).unwrap();
 }
 

@@ -757,7 +757,9 @@ fn all_tools() -> Vec<Tool> {
              was answered, means the runner hasn't recorded it yet (check `runner.running`). \
              `runner.pause` is the queue pause in force (`reason`, `since`, `until`, \
              `let_merges_finish`; conductor_queue_pause), null when the queue isn't paused: \
-             nothing new starts, and an item it holds has `wait` `queue_paused`. `in_flight` is \
+             nothing new starts, and an item it holds has `wait` `queue_paused`. An item whose \
+             start the runner holds for another reason has `wait` `start_held`, with the `reason`. \
+             `in_flight` is \
              true while an item is running or merging, a ticket check is running, or an approved \
              one can still merge; wait \
              for it to be false to know a paused queue has drained. \
