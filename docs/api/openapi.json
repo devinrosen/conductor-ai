@@ -1318,7 +1318,7 @@
                 "type": "string"
               },
               "step": {
-                "description": "The step that asked for the place.",
+                "description": "The step that asked for the place, or that uses it now.",
                 "type": "string"
               }
             },
@@ -1343,7 +1343,7 @@
                 "type": "string"
               },
               "phase": {
-                "description": "The phase that asked for the place.",
+                "description": "The phase that asked for the place, or that uses it now.",
                 "type": "string"
               }
             },

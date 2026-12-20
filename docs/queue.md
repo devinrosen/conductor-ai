@@ -262,9 +262,10 @@ conductor queue pool reset agent               # back to the config's size
 ```
 
 - **When it applies.** A higher size lets the next ones start at the runner's next poll. Lowering a
-  size stops nothing: whoever has a place keeps it until it is done, so `list` can show more holders
-  than places for a while. **0** holds the pool: nobody gets a new place. (Only in the config does 0
-  count as 1.)
+  size stops no step that runs, so `list` can show more holders than places for a while. Between two
+  steps a run asks for its place again: when the pool has more holders than places, the run gives its
+  place back and waits. **0** holds the pool: nobody starts another step there. (Only in the config
+  does 0 count as 1.)
 - **How long it lasts.** Until `pool reset`, or until `--for` (`30m`, `2h`, `1d`, at most 30 days)
   runs out. It is stored, so it outlasts `queue stop` + `queue run`, holds with no runner running,
   and wins over the config meanwhile.
@@ -471,8 +472,9 @@ runner whose lease ran out.
 
 `max_concurrent`, or the size [set live](#changing-a-pools-size-live), counts **agent steps**, not
 items. A ticket run takes a slot (a place in the `agent`
-pool) before each agent step and gives it back after it, so while it runs a script or waits at a gate,
-another run's agent step or the next `ready` item can have it. A run that needs a slot when none is
+pool) before an agent step. It keeps the slot for an agent step that follows directly, unless the pool
+has become too small, and gives it back before anything else. So while it runs a script or waits at a
+gate, another run's agent step or the next `ready` item can have it. A run that needs a slot when none is
 free is **suspended**: its process ends, the run is `waiting`, and the queue runner resumes it once it
 has its place. So more than `max_concurrent` items can be `running` or `gated`, with at most that many
 agents at work.

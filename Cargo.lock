@@ -701,7 +701,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -770,7 +770,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1268,7 +1268,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.3",
+ "socket2 0.5.10",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -1797,7 +1797,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2325,7 +2325,7 @@ dependencies = [
 [[package]]
 name = "runkon-anthropic"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2339,7 +2339,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "chrono",
  "runkon-pool",
@@ -2360,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "runkon-flow-executors"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -2374,7 +2374,7 @@ dependencies = [
 [[package]]
 name = "runkon-google"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -2388,7 +2388,7 @@ dependencies = [
 [[package]]
 name = "runkon-http"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "axum",
  "chrono",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "runkon-notify"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "serde",
  "serde_json",
@@ -2417,7 +2417,7 @@ dependencies = [
 [[package]]
 name = "runkon-ops"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "chrono",
  "runkon-pool",
@@ -2429,7 +2429,7 @@ dependencies = [
 [[package]]
 name = "runkon-pool"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2442,7 +2442,7 @@ dependencies = [
 [[package]]
 name = "runkon-queue"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -2458,7 +2458,7 @@ dependencies = [
 [[package]]
 name = "runkon-runtimes"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "libc",
  "serde",
@@ -2471,7 +2471,7 @@ dependencies = [
 [[package]]
 name = "runkon-test-support"
 version = "0.20.0-alpha"
-source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ac78ad43e7f8f80267145b8ff54427aec4388281"
 dependencies = [
  "chrono",
 ]
@@ -2548,7 +2548,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3016,7 +3016,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
