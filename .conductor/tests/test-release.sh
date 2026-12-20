@@ -21,6 +21,7 @@ WORKFLOWS="$REPO_ROOT/.conductor/workflows"
 #   against.json     `pr list --base <release> --state open` (default [])
 #   release_pr.json  `pr list --head <release> --base main --state open` (default []; `pr create`
 #                    writes it from created_pr.json)
+#   release_pr_next.json  replaces release_pr.json once that has been served
 #   created_pr.json  the PR `pr create` makes: {number, url, headRefOid}
 #   created          written: the arguments of `pr create`; created.body its body
 #   merged.json      `pr list --state merged --base <release>` (default [])
@@ -28,6 +29,7 @@ WORKFLOWS="$REPO_ROOT/.conductor/workflows"
 #   release.json     `release view` (absent: it fails)
 #   pr.json          `pr view`: {state, headRefOid, baseRefName, headRefName, mergeCommit}; after
 #                    `pr merge`, state MERGED unless merge_no_effect exists
+#   pr_next.json     replaces pr.json once that has been served
 #   merge            written: the arguments of `pr merge`
 #   checks.json      `pr checks` (default [])
 #   comments.json    `api …/issues/N/comments` (default [])
@@ -59,6 +61,8 @@ set -- ${args[@]+"${args[@]}"}
 api_path="${2:-}"; [ "${api_path#--}" != "$api_path" ] && api_path="${3:-}"
 [ -n "$has_repo" ] || [ "$1 $2" = "repo view" ] || { [ "$1" = "api" ] && [ "${api_path#repos/}" != "$api_path" ]; } || echo "$*" >> "$d/norepo"
 or() { if [ -f "$d/$1" ]; then cat "$d/$1"; else echo "$2"; fi; }
+# next NAME — NAME_next.json, if there, takes the place of the NAME.json just served.
+next() { if [ -f "$d/$1.json" ] && [ -f "$d/$1_next.json" ]; then mv "$d/$1_next.json" "$d/$1.json"; fi; }
 out() { if [ -n "$q" ]; then jq -r "$q"; else cat; fi; }
 case "$1 $2" in
   "repo view")
@@ -77,7 +81,7 @@ case "$1 $2" in
   "pr list")
     if [ "$state" = merged ] && [ -n "$search" ]; then or prev_prs.json '[]'
     elif [ "$state" = merged ]; then or merged.json '[]'
-    elif [ -n "$head" ]; then or release_pr.json '[]'
+    elif [ -n "$head" ]; then or release_pr.json '[]'; next release_pr
     else or against.json '[]'
     fi
     exit 0 ;;
@@ -94,6 +98,7 @@ case "$1 $2" in
     else
       out < "$d/pr.json"
     fi
+    next pr
     exit 0 ;;
   "pr merge") echo "$*" > "$d/merge"; exit 0 ;;
   "pr checks") or checks.json '[]'; exit 0 ;;
@@ -440,7 +445,8 @@ case "$digest" in *"No tests ran: this repo has no \`hook-release-test\`."*) ;; 
 
 open_pr() { # [ENV=VAL...]
   run_script open-release-pr.sh RELEASE_BRANCH=release/1.2.3 DEFAULT_BRANCH=main VERSION=1.2.3 REPO=o/r \
-    MERGE_METHOD=rebase PRIOR_CONTEXTS="$TESTS_CTX" DRY_RUN=false PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" "$@"
+    MERGE_METHOD=rebase PRIOR_CONTEXTS="$TESTS_CTX" DRY_RUN=false HEAD_POLL_INTERVAL=0 HEAD_POLL_LIMIT=2 \
+    PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" "$@"
 }
 
 case_begin "open-release-pr: creates the PR with the notes and a release-pr-only block"
@@ -464,18 +470,45 @@ for want in "conductor 1.2.3 does things." "<!-- release-pr-only -->" 'Merge wit
 done
 
 case_begin "open-release-pr: an open release PR is reused, never a second one"
-rm -f "$STUB/created"
+rm -f "$STUB/created" "$STUB/calls"
 open_pr NOTES_FILE="$NOTES"
 assert_exit 0
 assert_no_markers
 assert_jq '.release_pr_number == "90"'
 [ ! -f "$STUB/created" ] || fail "a second PR was created"
+assert_eq 1 "$(grep -c '^pr list' "$STUB/calls")" "reads of a PR whose head is right at once"
+
+case_begin "open-release-pr: a reused PR whose head is stale at first passes once GitHub shows HEAD"
+cp "$STUB/release_pr.json" "$STUB/release_pr_next.json"
+jq -c '.[0].headRefOid = "0000000000000000000000000000000000000000"' "$STUB/release_pr_next.json" > "$STUB/release_pr.json"
+rm -f "$STUB/calls"
+open_pr NOTES_FILE="$NOTES"
+assert_exit 0
+assert_no_markers
+assert_jq '.release_pr_number == "90"'
+[ ! -f "$STUB/created" ] || fail "a second PR was created"
+assert_eq 2 "$(grep -c '^pr list' "$STUB/calls")" "reads"
 
 case_begin "open-release-pr: a reused PR whose head isn't HEAD refuses"
 jq -c '.[0].headRefOid = "0000000000000000000000000000000000000000"' "$STUB/release_pr.json" > "$STUB/x" && mv "$STUB/x" "$STUB/release_pr.json"
+rm -f "$STUB/calls"
 open_pr NOTES_FILE="$NOTES"
 assert_exit 1
 assert_stderr_contains "not the tested and pushed"
+assert_stderr_contains "FLOW_STOP"
+assert_stderr_contains "resume from open-release-pr"
+assert_stderr_contains "run the release again"
+assert_eq 3 "$(grep -c '^pr list' "$STUB/calls")" "reads (the first and HEAD_POLL_LIMIT more)"
+
+case_begin "open-release-pr: a new PR whose head is stale at first passes once GitHub shows HEAD"
+rm -f "$STUB/release_pr.json"
+jq -c '[.]' "$STUB/created_pr.json" > "$STUB/release_pr_next.json"
+jq -c '.headRefOid = "0000000000000000000000000000000000000000"' "$STUB/created_pr.json" > "$STUB/x" && mv "$STUB/x" "$STUB/created_pr.json"
+open_pr NOTES_FILE="$NOTES"
+assert_exit 0
+assert_marker release_pr_created
+assert_jq '.release_pr_number == "90"'
+[ ! -f "$STUB/release_pr_next.json" ] || fail "the PR wasn't read again"
 
 case_begin "open-release-pr: a dry run opens nothing; no notes fails"
 new_release release/1.2.3
@@ -646,6 +679,13 @@ confirm() { # [ENV=VAL...]
 
 case_begin "confirm-release-merged: merged at the approved head exports the merge commit"
 echo "{\"state\": \"MERGED\", \"headRefOid\": \"$APPROVED\", \"mergeCommit\": {\"oid\": \"abcdef1234567890abcdef1234567890abcdef12\"}}" > "$STUB/pr.json"
+confirm
+assert_exit 0
+assert_jq '.release_merge_commit == "abcdef1234567890abcdef1234567890abcdef12"'
+
+case_begin "confirm-release-merged: a merged PR whose head is stale at first passes once GitHub shows the approved head"
+mv "$STUB/pr.json" "$STUB/pr_next.json"
+jq -c '.headRefOid = "2222222222222222222222222222222222222222"' "$STUB/pr_next.json" > "$STUB/pr.json"
 confirm
 assert_exit 0
 assert_jq '.release_merge_commit == "abcdef1234567890abcdef1234567890abcdef12"'
