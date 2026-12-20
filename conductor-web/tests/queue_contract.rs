@@ -17,8 +17,8 @@ use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
-use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
+use conductor_core::test_helpers::{database_of_0_35, open_test_db_file};
 use conductor_web::db_events::QueueWatcher;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
@@ -114,6 +114,49 @@ async fn get_queue() {
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
     goldens.finish();
     assert_every_field_seen("GET /api/queue", &[&queue, &paused], fx::UNSET_IN_STATUS);
+}
+
+/// The queue that 0.35 left shows the same after the upgrade that drops the tables of 0.34 (#4033).
+#[tokio::test]
+async fn get_queue_of_a_database_of_0_35() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("conductor.db");
+    drop(database_of_0_35(&db_path));
+    let conn = conductor_core::db::open_database(&db_path).unwrap();
+    let state = AppState::new(conn, Config::default(), db_path, 64);
+
+    let mut request = Request::builder()
+        .uri("/api/queue")
+        .header("host", LOCALHOST)
+        .body(Body::empty())
+        .unwrap();
+    let peer: SocketAddr = LOCALHOST.parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let response = app_router()
+        .with_state(state)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let queue: Value = serde_json::from_slice(&bytes).unwrap();
+
+    let shown: Vec<_> = queue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!([item["ticket"], item["state"]]))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!(["5", "pending"]),
+            json!(["1", "parked"]),
+            json!(["2", "pending"]),
+            json!(["3", "parked"]),
+            json!(["4", "pending"]),
+        ]
+    );
 }
 
 /// One retry on a fresh database.

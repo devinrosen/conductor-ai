@@ -9,7 +9,6 @@ use crate::db;
 use crate::tickets::TicketInput;
 
 pub mod golden;
-pub mod old_queue;
 pub mod queue_fixture;
 
 /// Global mutex to serialize tests that mutate `ANTHROPIC_API_KEY`.
@@ -168,6 +167,15 @@ pub fn seed_test_db_file(path: &Path) {
 pub fn open_test_db_file(path: &Path) -> Connection {
     seed_test_db_file(path);
     db::open_database(path).unwrap()
+}
+
+/// Make the new file at `path` a database of conductor 0.35.0, with five queue items, and return
+/// the connection that made it. Nothing has migrated it yet.
+pub fn database_of_0_35(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("db/migrations/fixtures/v0_35_0.sql"))
+        .unwrap();
+    conn
 }
 
 /// Insert a single repo row. `id`, `slug`, and `local_path` are the only values

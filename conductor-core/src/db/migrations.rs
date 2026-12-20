@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 106;
+pub const LATEST_SCHEMA_VERSION: u32 = 107;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -268,20 +268,91 @@ pub(crate) fn check_runkon_not_newer(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Run all schema migrations. Uses a simple version counter in a meta table.
-///
-/// Then the tables of runkon's stores, and the copy of the queue into them
-/// ([`crate::queue::runkon::migrate_queue_to_runkon`]). While a queue runner of an earlier
-/// release still runs on a queue that isn't copied, nothing is migrated at all.
-pub fn run(conn: &Connection) -> Result<()> {
-    check_runkon_not_newer(conn)?;
-    crate::queue::runkon::refuse_while_old_runner_lives(conn)?;
-    run_own(conn)?;
-    crate::queue::runkon::prepare(conn)
+/// The `_conductor_meta` key that says the queue is in runkon-queue's tables. 0.35 set it when it
+/// had copied the queue of 0.34 there (#4021). Its value is when.
+const QUEUE_MOVED_KEY: &str = "queue_copied_to_runkon";
+
+/// The version that created the first of the [`OLD_QUEUE_TABLES`].
+const FIRST_QUEUE_VERSION: i64 = 93;
+
+/// The queue as 0.34 kept it, which migration 107 drops.
+const OLD_QUEUE_TABLES: [&str; 3] = ["queue_items", "queue_runner", "ticket_checks"];
+
+/// Record that there is no queue of 0.34 to move, in a database from before the queue existed.
+/// One whose migration stops part way then isn't taken for a database of 0.34 at its next open.
+fn record_no_queue_to_move(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _conductor_meta (key, value) VALUES (?1, ?2)",
+        params![QUEUE_MOVED_KEY, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
-/// [`run`] without the check of the runkon stores' schemas, which [`run_compat`] only warns about.
+/// Fail when the database has the queue tables of 0.34 and no record that 0.35 moved the queue
+/// out of them: migration 107 would drop the queue. Writes nothing.
+///
+/// An in-memory database never holds the queue of an earlier release.
+fn check_queue_was_moved(conn: &Connection) -> Result<()> {
+    if crate::db::connection_db_path(conn).is_none() {
+        return Ok(());
+    }
+    let moved: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM _conductor_meta WHERE key = ?1)",
+        [QUEUE_MOVED_KEY],
+        |r| r.get(0),
+    )?;
+    if moved {
+        return Ok(());
+    }
+    for table in OLD_QUEUE_TABLES {
+        if table_exists(conn, table)? {
+            return Err(ConductorError::Schema(
+                "this database's queue was never moved to runkon-queue's tables: the move that \
+                 conductor 0.35 makes at its first start isn't recorded. Nothing was changed. \
+                 Install conductor 0.35.x, run `conductor queue status` once, then upgrade again"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Run all schema migrations. Uses a simple version counter in a meta table.
+///
+/// Then those of runkon's stores. A database file that still has the queue of 0.34, which 0.35
+/// moves to runkon-queue's tables, is refused before anything is migrated.
+pub fn run(conn: &Connection) -> Result<()> {
+    check_runkon_not_newer(conn)?;
+    run_own(conn)?;
+    crate::queue::store::prepare(conn)
+}
+
+/// [`run`] without the runkon stores' schemas, whose newer versions [`run_compat`] only warns
+/// about.
 fn run_own(conn: &Connection) -> Result<()> {
+    run_to_106(conn)?;
+    drop_old_queue_tables(conn)
+}
+
+/// Migration 107: drop the queue tables of 0.34 (#4033). One transaction that checks the version
+/// and the record of the move again, as another process may have the database open.
+fn drop_old_queue_tables(conn: &Connection) -> Result<()> {
+    if read_schema_version(conn)? >= 107 {
+        return Ok(());
+    }
+    let tx = crate::db::immediate(conn)?;
+    if read_schema_version(&tx)? < 107 {
+        check_queue_was_moved(&tx)?;
+        tx.execute_batch(include_str!("migrations/107_drop_old_queue_tables.sql"))?;
+        bump_version(&tx, 107)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The migrations up to 106, the last version with the queue tables of 0.34. Apart from 107 so
+/// that the tests of the migrations that made those tables can stop before it.
+fn run_to_106(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _conductor_meta (
             key TEXT PRIMARY KEY,
@@ -298,6 +369,12 @@ fn run_own(conn: &Connection) -> Result<()> {
     // LATEST_SCHEMA_VERSION, none of the `version < N` guards below will
     // fire, so `version` still equals the on-disk schema version.
     check_not_newer(version)?;
+
+    if version < FIRST_QUEUE_VERSION {
+        record_no_queue_to_move(conn)?;
+    } else if version < 107 {
+        check_queue_was_moved(conn)?;
+    }
 
     if version < 1 {
         conn.execute_batch(include_str!("migrations/001_initial.sql"))?;
@@ -2017,6 +2094,9 @@ fn widen_check_in(
 /// that this binary actively queries, compat mode will produce silent data
 /// corruption rather than a clear error. This must be revisited before any
 /// destructive migration is shipped.
+///
+/// Migration 107 drops tables (#4033) and is safe for 0.35 in this mode: 0.35 reads them only to
+/// move the queue, which it doesn't do on a newer schema.
 pub fn run_compat(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _conductor_meta (
@@ -4041,7 +4121,7 @@ mod tests {
     #[test]
     fn test_migration_093_creates_queue_items_on_a_fresh_connection() {
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         let version: String = conn
             .query_row(
                 "SELECT value FROM _conductor_meta WHERE key = 'schema_version'",
@@ -4049,7 +4129,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, LATEST_SCHEMA_VERSION.to_string());
+        assert_eq!(version, "106");
         const { assert!(LATEST_SCHEMA_VERSION >= 93) };
         assert!(conn
             .prepare(
@@ -4096,7 +4176,7 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("093 must tolerate an existing table");
+        run_to_106(&conn).expect("093 must tolerate an existing table");
     }
     #[test]
     fn test_migration_094_adds_ticket_dependency_origin() {
@@ -4148,7 +4228,7 @@ mod tests {
     #[test]
     fn test_migration_095_creates_queue_runner() {
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 95) };
         assert!(conn
             .prepare(
@@ -4170,13 +4250,13 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("095 must tolerate an existing table");
+        run_to_106(&conn).expect("095 must tolerate an existing table");
     }
 
     #[test]
     fn test_migration_096_adds_queue_merge_columns() {
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 96) };
         assert!(conn
             .prepare("SELECT merge_run_id, sign_off FROM queue_items LIMIT 0")
@@ -4209,13 +4289,13 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("096 must tolerate existing columns");
+        run_to_106(&conn).expect("096 must tolerate existing columns");
     }
 
     #[test]
     fn test_migration_097_adds_queue_park_columns() {
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 97) };
         assert!(conn
             .prepare("SELECT parked_from, parked_on, resume_from_step FROM queue_items LIMIT 0")
@@ -4248,7 +4328,7 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("097 must tolerate existing columns");
+        run_to_106(&conn).expect("097 must tolerate existing columns");
     }
 
     /// Turns a database migrated to the latest version back into version 98's shape:
@@ -4480,7 +4560,7 @@ mod tests {
         let path = dir.path().join("conductor.db");
         {
             let conn = Connection::open(&path).unwrap();
-            run(&conn).unwrap();
+            run_to_106(&conn).unwrap();
         }
         let conn = downgrade_to_099(&path);
         assert!(!table_sql(&conn, "queue_items").contains("'closed'"));
@@ -4513,11 +4593,8 @@ mod tests {
         let indexes_before = count(&conn, index_sql);
         assert_eq!(indexes_before, 3);
 
-        run(&conn).unwrap();
-        assert_eq!(
-            read_schema_version(&conn).unwrap(),
-            LATEST_SCHEMA_VERSION as i64
-        );
+        run_to_106(&conn).unwrap();
+        assert_eq!(read_schema_version(&conn).unwrap(), 106);
         const { assert!(LATEST_SCHEMA_VERSION >= 100) };
 
         // Rows and the parked_on link survive.
@@ -4572,7 +4649,7 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("100 must tolerate the widened CHECK and the existing column");
+        run_to_106(&conn).expect("100 must tolerate the widened CHECK and the existing column");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
     }
 
@@ -4587,7 +4664,7 @@ mod tests {
             "fixing_until",
         ];
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 101) };
         for column in COLUMNS {
             assert!(
@@ -4603,7 +4680,7 @@ mod tests {
              UPDATE _conductor_meta SET value = '100' WHERE key = 'schema_version';",
         )
         .unwrap();
-        run(&conn).expect("101 must add the missing columns");
+        run_to_106(&conn).expect("101 must add the missing columns");
         for column in COLUMNS {
             assert!(
                 column_exists(&conn, "queue_items", column).unwrap(),
@@ -4618,12 +4695,9 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("101 must tolerate the existing columns");
+        run_to_106(&conn).expect("101 must tolerate the existing columns");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
-        assert_eq!(
-            read_schema_version(&conn).unwrap(),
-            LATEST_SCHEMA_VERSION as i64
-        );
+        assert_eq!(read_schema_version(&conn).unwrap(), 106);
     }
 
     #[test]
@@ -4635,7 +4709,7 @@ mod tests {
             "check_fingerprint",
         ];
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 102) };
         assert!(table_exists(&conn, "ticket_checks").unwrap());
         for column in COLUMNS {
@@ -4652,7 +4726,7 @@ mod tests {
              UPDATE _conductor_meta SET value = '101' WHERE key = 'schema_version';",
         )
         .unwrap();
-        run(&conn).expect("102 must add what is missing");
+        run_to_106(&conn).expect("102 must add what is missing");
         assert!(table_exists(&conn, "ticket_checks").unwrap());
         for column in COLUMNS {
             assert!(
@@ -4668,19 +4742,16 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("102 must tolerate the existing table and columns");
+        run_to_106(&conn).expect("102 must tolerate the existing table and columns");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
-        assert_eq!(
-            read_schema_version(&conn).unwrap(),
-            LATEST_SCHEMA_VERSION as i64
-        );
+        assert_eq!(read_schema_version(&conn).unwrap(), 106);
     }
 
     #[test]
     fn test_migration_103_adds_the_hold_columns_idempotently() {
         const COLUMNS: [&str; 3] = ["hold_item_id", "hold_ticket_id", "hold_ended"];
         let conn = Connection::open_in_memory().unwrap();
-        run(&conn).unwrap();
+        run_to_106(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 103) };
         for column in COLUMNS {
             assert!(
@@ -4695,7 +4766,7 @@ mod tests {
              UPDATE _conductor_meta SET value = '102' WHERE key = 'schema_version';",
         )
         .unwrap();
-        run(&conn).expect("103 must add the missing columns");
+        run_to_106(&conn).expect("103 must add the missing columns");
         for column in COLUMNS {
             assert!(
                 column_exists(&conn, "queue_items", column).unwrap(),
@@ -4710,12 +4781,9 @@ mod tests {
             [],
         )
         .unwrap();
-        run(&conn).expect("103 must tolerate the existing columns");
+        run_to_106(&conn).expect("103 must tolerate the existing columns");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
-        assert_eq!(
-            read_schema_version(&conn).unwrap(),
-            LATEST_SCHEMA_VERSION as i64
-        );
+        assert_eq!(read_schema_version(&conn).unwrap(), 106);
     }
 
     #[test]
@@ -4933,5 +5001,217 @@ mod tests {
             read_schema_version(&conn).unwrap(),
             LATEST_SCHEMA_VERSION as i64
         );
+    }
+
+    // ── Migration 107 (the queue tables of 0.34 go) ─────────────────────────
+
+    type Open = fn(&std::path::Path) -> Result<Connection>;
+    const OPENS: [(&str, Open); 2] = [
+        ("strict", crate::db::open_database),
+        ("compat", crate::db::open_database_compat),
+    ];
+
+    /// The file of a database that 0.35 left, with rows in each of the old queue tables.
+    fn old_queue_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("conductor.db");
+        crate::test_helpers::database_of_0_35(&path)
+            .execute_batch(
+                "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position,
+                                          created_at, updated_at)
+                     SELECT 'q1', repo_id, id, 'main', 0, 'now', 'now' FROM tickets
+                     WHERE source_id = '1';
+                 INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state,
+                                          parked_on, created_at, updated_at)
+                     SELECT 'q2', repo_id, id, 'main', 1, 'parked', 'q1', 'now', 'now'
+                     FROM tickets WHERE source_id = '2';
+                 INSERT INTO queue_runner (id, pid) VALUES (1, 5);
+                 INSERT INTO ticket_checks (ticket_id, fingerprint, verdict, checked_at)
+                     SELECT id, 'f1', 'ready', 'now' FROM tickets WHERE source_id = '1';",
+            )
+            .unwrap();
+        path
+    }
+
+    fn set_version(conn: &Connection, version: u32) {
+        bump_version(conn, version).unwrap();
+    }
+
+    fn forget_the_move(conn: &Connection) {
+        let n = conn
+            .execute(
+                "DELETE FROM _conductor_meta WHERE key = ?1",
+                [QUEUE_MOVED_KEY],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the move was recorded");
+    }
+
+    fn is_moved(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM _conductor_meta WHERE key = ?1)",
+            [QUEUE_MOVED_KEY],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn assert_schema_107(conn: &Connection) {
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+        for table in OLD_QUEUE_TABLES {
+            assert!(!table_exists(conn, table).unwrap(), "{table}");
+        }
+        assert_eq!(
+            count(
+                conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'idx_queue_items_%'"
+            ),
+            0
+        );
+    }
+
+    /// Every table of the file, the schema too, with every row in it.
+    fn content(path: &std::path::Path) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+        let conn = Connection::open(path).unwrap();
+        let mut tables: Vec<String> = crate::db::query_collect(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+        tables.push("sqlite_master".to_string());
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+                let columns = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    fn assert_refused(path: &std::path::Path, how: &str, open: Open) {
+        let before = content(path);
+        let err = open(path).expect_err(how);
+        assert!(
+            matches!(&err, ConductorError::Schema(m) if m.contains("Install conductor 0.35.x")),
+            "{how}: {err}"
+        );
+        assert!(content(path) == before, "{how}: the database changed");
+    }
+
+    #[test]
+    fn test_migration_107_drops_the_old_queue_tables_of_a_moved_queue() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 107) };
+        for (how, open) in OPENS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = old_queue_file(&dir);
+            let conn = open(&path).unwrap_or_else(|e| panic!("{how}: {e}"));
+            assert_schema_107(&conn);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM runkon_queue_items"), 5);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM tickets"), 5);
+
+            // A second run has nothing to drop.
+            set_version(&conn, 106);
+            run(&conn).expect("107 must tolerate that the tables are gone");
+            assert_schema_107(&conn);
+        }
+    }
+
+    #[test]
+    fn a_queue_whose_move_isnt_recorded_is_refused_and_nothing_changes() {
+        for (how, open) in OPENS {
+            // As 0.34 left it, and with everything before 107 done.
+            for version in [103, 106] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = old_queue_file(&dir);
+                let conn = Connection::open(&path).unwrap();
+                if version == 106 {
+                    run_to_106(&conn).unwrap();
+                }
+                set_version(&conn, version);
+                forget_the_move(&conn);
+                drop(conn);
+                assert_refused(&path, &format!("{how}, version {version}"), open);
+            }
+        }
+    }
+
+    /// Compat mode skips the check of runkon's schemas, not this one.
+    #[test]
+    fn a_queue_that_wasnt_moved_is_refused_beside_a_newer_runkon_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = old_queue_file(&dir);
+        let conn = Connection::open(&path).unwrap();
+        forget_the_move(&conn);
+        conn.execute(
+            "INSERT INTO runkon_queue_schema_versions (version, description, applied_at) \
+             VALUES (?1, 'newer', '2031-01-01T00:00:00.000000Z')",
+            [runkon_queue::QUEUE_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        drop(conn);
+        assert_refused(&path, "compat", crate::db::open_database_compat);
+    }
+
+    /// Migration 107 checks the record again under its lock.
+    #[test]
+    fn migration_107_itself_refuses_a_queue_that_wasnt_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = old_queue_file(&dir);
+        let conn = Connection::open(&path).unwrap();
+        run_to_106(&conn).unwrap();
+        forget_the_move(&conn);
+        drop_old_queue_tables(&conn).unwrap_err();
+        assert_eq!(read_schema_version(&conn).unwrap(), 106);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM queue_items"), 2);
+    }
+
+    #[test]
+    fn a_database_without_a_queue_to_move_is_not_refused() {
+        for (how, open) in OPENS {
+            let file = |prepare: &dyn Fn(&Connection)| {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("conductor.db");
+                prepare(&Connection::open(&path).unwrap());
+                let conn = open(&path).unwrap_or_else(|e| panic!("{how}: {e}"));
+                assert_schema_107(&conn);
+                assert!(is_moved(&conn), "{how}");
+            };
+            // A new one.
+            file(&|_: &Connection| {});
+            // A new one whose first start stopped part way.
+            file(&|conn: &Connection| {
+                run_to_106(conn).unwrap();
+                set_version(conn, 100);
+            });
+            // One from before the queue.
+            file(&|conn: &Connection| {
+                run_to_106(conn).unwrap();
+                forget_the_move(conn);
+                conn.execute_batch(
+                    "DROP TABLE ticket_checks; DROP TABLE queue_runner; DROP TABLE queue_items;",
+                )
+                .unwrap();
+                set_version(conn, 92);
+            });
+        }
+    }
+
+    #[test]
+    fn an_in_memory_database_is_not_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_to_106(&conn).unwrap();
+        forget_the_move(&conn);
+        run(&conn).unwrap();
+        assert_schema_107(&conn);
     }
 }

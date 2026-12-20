@@ -54,12 +54,19 @@ pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
         syncer.get_by_source_id(repo_id, label).unwrap()
     });
     let id = item_id(label);
-    let payload = ConductorItem::new(repo_id, &ticket.id, "main", DEFAULT_WORKFLOW);
+    insert_ticket_item(conn, &id, repo_id, &ticket.id, "main");
+    id
+}
+
+/// Queue a `pending` item `id` for the existing ticket `ticket_id` of `repo_id` onto `base`, at
+/// the end of the queue.
+pub fn insert_ticket_item(conn: &Connection, id: &str, repo_id: &str, ticket_id: &str, base: &str) {
+    let payload = ConductorItem::new(repo_id, ticket_id, base, DEFAULT_WORKFLOW);
     let item = NewItem::new(payload, plan(None))
         .with_id(id.parse().unwrap())
-        .depending_on(vec![ticket_blockers(&ticket.id)])
+        .depending_on(vec![ticket_blockers(ticket_id)])
         .with_max_attempts(MAX_ATTEMPTS)
-        .with_unique_key(&ticket.id)
+        .with_unique_key(ticket_id)
         .encode()
         .unwrap();
     Stores::on(conn)
@@ -67,7 +74,6 @@ pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
         .queue
         .enqueue(item, Utc::now())
         .unwrap();
-    id
 }
 
 /// Change the item `item_id` as it is shown, and store it where its new state is kept.

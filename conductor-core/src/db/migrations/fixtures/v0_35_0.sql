@@ -1,5 +1,5 @@
 -- A database that conductor 0.35.0 (ab75ceb5) made, as `sqlite3 conductor.db .dump` prints it, for
--- `a_database_of_0_35_opens_with_its_queue_unchanged` in `runkon/tests.rs`. Don't edit it: what it
+-- `database_of_0_35` in `conductor-core/src/test_helpers.rs`. Don't edit it: what it
 -- proves is that a newer conductor reads what that release wrote.
 --
 -- Made with the released binary in a fresh CONDUCTOR_HOME, with CONDUCTOR_DB_PATH unset and a `gh`

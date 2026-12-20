@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use runkon_ops::{PoolOps, PoolView};
-use runkon_pool::{PoolSpec, SqlitePoolStore};
+use runkon_pool::{PoolSpec, SchemaStore as _, SqlitePoolStore};
 use runkon_queue::{
     Fenced, ItemId, ItemRevision, ParkReason, PhaseState, PhaseStep, QueueStore, RemoveOutcome,
-    SqliteQueueStore, StoredItem,
+    SchemaStore as _, SqliteQueueStore, StoredItem,
 };
 use rusqlite::Connection;
 
@@ -28,6 +28,18 @@ use super::runkon::mapping::{
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
+
+/// Bring runkon-queue's and runkon-pool's own tables in `conn`'s database up to date. Writes
+/// nothing when they are, so it takes no write lock at every start.
+pub(crate) fn prepare(conn: &Connection) -> Result<()> {
+    if crate::db::migrations::runkon_schemas_are_current(conn)? {
+        return Ok(());
+    }
+    let stores = Stores::on(conn)?;
+    stores.queue.migrate()?;
+    stores.pools()?.migrate()?;
+    Ok(())
+}
 
 /// The answers the ready check remembered for the tickets of a list of items, read together.
 pub(super) struct Answers(HashMap<String, std::result::Result<StoredVerdict, String>>);
@@ -239,7 +251,7 @@ fn remap(
     now: DateTime<Utc>,
 ) -> Result<RunkonItem> {
     let facts = item_facts(conn, view, GateLookup::Strict, now)?;
-    let mapped = to_runkon(view, &facts)?.item;
+    let mapped = to_runkon(view, &facts)?;
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),

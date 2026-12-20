@@ -518,7 +518,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
     ),
     (
         Dropped(
-            "rewrote rows of an older version, and nothing writes the old table any more; the copy reads them as they are",
+            "rewrote rows of an older version, and nothing writes the old table any more",
         ),
         &["an_older_versions_waiting_reason_is_rewritten_without_a_new_park"],
     ),

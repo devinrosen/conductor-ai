@@ -165,7 +165,7 @@ The three verify checks all run, and the script reports each one that fails. The
 
 The script never signals a process. The runner is asked to stop with `conductor queue stop`; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. conductor-web is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs.
 
-**From 0.34 to 0.35.0,** stop the queue runner on the remote with `conductor queue stop` and back up its database before you run the script. The script installs the new binaries before it stops the runner, and the new `conductor` refuses the database while a 0.34 runner is alive ([upgrading from 0.34](queue.md#upgrading-from-034)).
+**From 0.34,** upgrade to 0.35.x first: 0.36.0 and later refuse a database that 0.35 never opened. For that upgrade, stop the queue runner on the remote with `conductor queue stop` and back up its database before you run the script. The script installs the new binaries before it stops the runner, and the new `conductor` refuses the database while a 0.34 runner is alive ([upgrading from 0.34](queue.md#upgrading-from-034)).
 
 The checkout is left on a detached HEAD at the tag. Run `git switch main` there before a later `git pull`.
 
@@ -186,4 +186,4 @@ What runs which build:
 - `conductor dev reinstall` does the same as `./install-cli.sh`, from an installed 0.17.1 or later.
 - `conductor dev processes` lists running processes on an older build.
 
-Upgrade every installed binary together when the release has a migration ([schema compatibility](architecture.md#schema-compatibility)). Before the upgrade from 0.34 to 0.35.0, stop the queue runner and back up the database ([steps](queue.md#upgrading-from-034)).
+Upgrade every installed binary together when the release has a migration ([schema compatibility](architecture.md#schema-compatibility)). From 0.34, upgrade to 0.35.x first, and stop the queue runner and back up the database before that ([steps](queue.md#upgrading-from-034)).

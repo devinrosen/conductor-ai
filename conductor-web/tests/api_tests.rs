@@ -1490,8 +1490,8 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     // The same requests, in the same order, as the wait model gives.
     let conn = server.conn();
     let config = Config::default();
-    let queue_items = queue::QueueItemSource::new(&config);
-    let waits = collect_waits(&conn, &[&GateSource, &queue_items, &AgentQuestionSource]).unwrap();
+    let item_source = queue::QueueItemSource::new(&config);
+    let waits = collect_waits(&conn, &[&GateSource, &item_source, &AgentQuestionSource]).unwrap();
     assert!(
         waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
         "{waits:?}"

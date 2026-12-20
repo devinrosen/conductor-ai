@@ -55,9 +55,6 @@
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
 //!
-//! The tables of the queue up to 0.34 are only read once, by the copy into runkon's
-//! ([`old_tables`]).
-//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -87,7 +84,6 @@ pub mod follow_up;
 pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
-pub(crate) mod old_tables;
 pub mod outside;
 pub mod parking;
 pub mod pause;
