@@ -4,11 +4,11 @@
 //! checks can't be put in front of a route of conductor's, so [`Guard`] makes them from the same
 //! lists.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{unauthorized, BearerToken};
 use crate::error::{ApiError, ErrorResponse};
 use crate::origin::{is_refused, localhost_origins};
-use crate::pools::{foreign_host_message, host_names, host_of};
+use crate::pools::{
+    foreign_host_message, host_names, host_of, may_call, CallRefusal, NOT_LOCAL_MESSAGE,
+};
 use crate::state::AppState;
 
 /// The routes, for a server bound to `bind` and `port` that also answers for `hosts`
@@ -125,15 +127,11 @@ async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) ->
     if is_refused(request.method(), headers, &guard.origins) {
         return forbidden("a pool change by a page of another origin is refused".to_string());
     }
-    if let Some(token) = &guard.token {
-        if !crate::auth::bearer_from(headers).is_some_and(|given| token.matches(given)) {
-            return unauthorized();
-        }
-    }
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
-    if !reads && !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
-        return forbidden("a pool change is only permitted from localhost".to_string());
+    match may_call(headers, request.extensions(), reads, guard.token.as_ref()) {
+        Ok(()) => {}
+        Err(CallRefusal::NoToken) => return unauthorized(),
+        Err(CallRefusal::NotLocal) => return forbidden(NOT_LOCAL_MESSAGE.to_string()),
     }
     next.run(request).await
 }
@@ -250,7 +248,7 @@ pub async fn assign(
         workflow: asked.workflow,
         pool: asked.pool,
         repo: asked.repo,
-        runs: asked.runs.unwrap_or(RunsChoice::Outside),
+        runs: asked.runs,
         capacity: asked.capacity,
         for_: asked.for_,
     };
@@ -297,10 +295,9 @@ pub async fn unassign(
     Query(query): Query<PoolUnassignQuery>,
 ) -> Result<Json<Unassigned>, ApiError> {
     on_db(&state, move |conn, config| {
-        let runs = query.runs.unwrap_or(RunsChoice::All);
         let repo = query.repo.as_deref();
         let now = chrono::Utc::now();
-        assignments::unassign(conn, &config.queue, &query.workflow, repo, runs, now)
+        assignments::unassign(conn, &config.queue, &query.workflow, repo, query.runs, now)
     })
     .await
 }

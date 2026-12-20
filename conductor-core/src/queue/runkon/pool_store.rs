@@ -437,7 +437,7 @@ mod tests {
             workflow: "review-pr".into(),
             pool: "reviews".into(),
             repo: None,
-            runs: RunsChoice::Outside,
+            runs: Some(RunsChoice::Outside),
             capacity: Some(3),
             for_: None,
         };

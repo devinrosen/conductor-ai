@@ -17,7 +17,7 @@ impl World {
             workflow: workflow.into(),
             pool: pool.into(),
             repo: None,
-            runs: RunsChoice::Queue,
+            runs: Some(RunsChoice::Queue),
             capacity: Some(1),
             for_: None,
         };
@@ -293,6 +293,31 @@ fn a_merge_gives_its_place_back_in_the_pool_it_started_with() {
     assert_eq!(w.engines.holders(&after).len(), 1);
 }
 
+/// A run started outside the queue waits after a gate answer only when its pool is full of others.
+#[test]
+fn an_answered_outside_run_waits_for_a_slot_only_when_its_pool_is_full() {
+    for (taken_by, after) in [
+        (None, AfterAnswer::Continues),
+        (Some("another"), AfterAnswer::WaitsForSlot),
+        (Some("itself"), AfterAnswer::Continues),
+    ] {
+        let w = World::new(1);
+        let small = w.assign_queue("unused", "small");
+        let asks = w.outside_run("8", &small);
+        assert!(w.engines.enter(&asks, "review"));
+        let gate = w.engines.open_gate(&asks, "plan-approval");
+        match taken_by {
+            Some("another") => {
+                let other = w.outside_run("9", &small);
+                assert!(w.engines.enter(&other, "review"));
+            }
+            Some(_) => assert!(w.ask_in_process(&asks, &small)),
+            None => {}
+        }
+        assert_eq!(w.answer(&asks, &gate), after, "{taken_by:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Serving outside runs without the queue
 // ---------------------------------------------------------------------------------------
@@ -431,4 +456,51 @@ fn a_run_that_can_not_be_resumed_fails_after_a_few_tries() {
     assert_eq!(w.status(&waits), WorkflowRunStatus::Failed);
     assert_eq!(w.serve(&mut server), Some(ServeEnd::NobodyWaits));
     assert!(w.line(&small).is_empty());
+}
+
+/// With the queue's runner gone, the server renews the run-out place of a run or queued item whose
+/// engine is live, and gives the place of a dead one to the run that waits.
+#[test]
+fn the_server_takes_back_the_places_of_dead_engines_only() {
+    for (of_item, dead) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (w, [item, _], first) = one_running_and_one_in_line();
+        let small = w.assign_queue("unused", "small");
+        // The engine that drives what has the place, and who has it.
+        let (run, held_by) = if of_item {
+            let holder = Holder::queue_item(item.as_str(), "run");
+            let place = w
+                .engines
+                .pools
+                .acquire(&small, &holder, 0, place_lease(), w.now.get())
+                .unwrap();
+            assert!(place.is_some());
+            (first, item)
+        } else {
+            let run = w.outside_run("8", &small);
+            assert!(w.engines.enter(&run, "review"));
+            // Only the server renews the place from here on.
+            w.engines.state().live.get_mut(&run).unwrap().place = None;
+            (run.clone(), run)
+        };
+        let waits = w.outside_run("9", &small);
+        assert!(!w.engines.enter(&waits, "review"));
+        if dead {
+            w.engines.kill(&[&run]);
+        }
+        w.stop_runner();
+
+        let mut server = w.server();
+        // Past the end of the place's lease, renewing the live engines' run leases in time.
+        for _ in 0..2 {
+            w.now.set(w.now.get() + Duration::seconds(LEASE_SECS * 2 / 3));
+            assert_eq!(w.serve(&mut server), None);
+        }
+        let case = format!("of_item: {of_item}, dead: {dead}");
+        if dead {
+            assert_eq!(w.engines.holders(&small), [waits], "{case}");
+        } else {
+            assert_eq!(w.engines.holders(&small), [held_by], "{case}");
+            assert_eq!(w.line(&small), [waits], "{case}");
+        }
+    }
 }

@@ -1080,7 +1080,9 @@ pub fn handle_workflow(
                 );
                 if !dry_run {
                     let github = pr_ref.repo_slug();
-                    let repo_id = conductor_core::workflow::repo_on_github(conn, config, &github)?;
+                    let repo_id = RepoManager::new(conn, config)
+                        .find_by_github(&github)?
+                        .map(|repo| repo.id);
                     say_when_pool_is_full(conn, config, &name, repo_id.as_deref());
                 }
 

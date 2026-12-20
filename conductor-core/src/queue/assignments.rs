@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::check::CHECK_WORKFLOW;
 use super::pause::parse_length;
-use super::pools::{set_pool_size, PoolOps};
+use super::pools::{set_pool_size, HolderView, PoolOps};
 use super::runkon::item::{
     is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, MERGE_POOL,
 };
@@ -91,6 +91,11 @@ pub enum RunsChoice {
 }
 
 impl RunsChoice {
+    /// What `assign` changes when `--runs` is left out.
+    pub const ASSIGN_DEFAULT: Self = Self::Outside;
+    /// What `unassign` removes when `--runs` is left out.
+    pub const UNASSIGN_DEFAULT: Self = Self::All;
+
     pub fn each(self) -> &'static [Runs] {
         match self {
             RunsChoice::Queue => &[Runs::Queue],
@@ -250,7 +255,7 @@ pub struct AssignmentConfig {
 }
 
 fn default_runs() -> RunsChoice {
-    RunsChoice::Outside
+    RunsChoice::ASSIGN_DEFAULT
 }
 
 impl AssignmentConfig {
@@ -494,7 +499,8 @@ pub struct AssignRequest {
     pub pool: String,
     /// A repo's slug.
     pub repo: Option<String>,
-    pub runs: RunsChoice,
+    /// `None`: [`RunsChoice::ASSIGN_DEFAULT`].
+    pub runs: Option<RunsChoice>,
     /// How many places the pool gets.
     pub capacity: Option<u32>,
     /// How long it lasts, as `--for` gives it.
@@ -549,10 +555,11 @@ pub fn assign(
 ) -> Result<Assigned> {
     let workflow = request.workflow.trim();
     let pool = request.pool.trim();
+    let choice = request.runs.unwrap_or(RunsChoice::ASSIGN_DEFAULT);
     if let Some(problem) = workflow_problem(workflow) {
         return Err(ConductorError::InvalidInput(problem));
     }
-    check_pool(pool, request.runs).map_err(ConductorError::InvalidInput)?;
+    check_pool(pool, choice).map_err(ConductorError::InvalidInput)?;
     let repo = repo_of(conn, request.repo.as_deref())?;
     let until = match request.for_.as_deref() {
         Some(length) => Some(now + Duration::seconds(parse_assignment_for(length)?)),
@@ -569,7 +576,7 @@ pub fn assign(
     }
 
     let tx = crate::db::immediate(conn)?;
-    for runs in request.runs.each() {
+    for runs in choice.each() {
         let repo_id = repo.as_ref().map(|(id, _)| id.as_str());
         delete(&tx, workflow, repo_id, *runs)?;
         tx.execute(
@@ -588,8 +595,7 @@ pub fn assign(
     }
     tx.commit()?;
 
-    let assigned: Vec<Assignment> = request
-        .runs
+    let assigned: Vec<Assignment> = choice
         .each()
         .iter()
         .map(|runs| Assignment {
@@ -620,9 +626,10 @@ pub fn unassign(
     config: &QueueConfig,
     workflow: &str,
     repo: Option<&str>,
-    runs: RunsChoice,
+    runs: Option<RunsChoice>,
     now: DateTime<Utc>,
 ) -> Result<Unassigned> {
+    let runs = runs.unwrap_or(RunsChoice::UNASSIGN_DEFAULT);
     let workflow = workflow.trim();
     if let Some(problem) = workflow_problem(workflow) {
         return Err(ConductorError::InvalidInput(problem));
@@ -849,6 +856,24 @@ pub(crate) fn created_size(conn: &Connection, pool: &PoolKey) -> Result<Option<u
         .optional()?)
 }
 
+/// How many places `pool` has at `now`, and who has them. One that nobody has used or sized yet
+/// has its own size ([`own_spec`]), or one place. The holders' labels don't name tickets.
+pub(super) fn places_of(
+    conn: &Connection,
+    config: &QueueConfig,
+    pool: &PoolKey,
+    now: DateTime<Utc>,
+) -> Result<(u32, Vec<HolderView>)> {
+    let views = Stores::on(conn)?.pool_views(now)?;
+    Ok(match views.into_iter().find(|view| view.key == *pool) {
+        Some(view) => (view.capacity, view.holders),
+        None => (
+            own_spec(conn, config, pool)?.map_or(1, |spec| spec.capacity),
+            Vec::new(),
+        ),
+    })
+}
+
 /// A merge has its pool to itself only while the pool has one place: with more, two PRs can merge
 /// into one base at the same time.
 fn merge_warnings(
@@ -867,11 +892,7 @@ fn merge_warnings(
         return Ok(Vec::new());
     };
     let key = PoolKey::new(pool);
-    let views = Stores::on(conn)?.pool_views(now)?;
-    let places = match views.iter().find(|view| view.key == key) {
-        Some(view) => view.capacity,
-        None => own_spec(conn, config, &key)?.map_or(1, |spec| spec.capacity),
-    };
+    let (places, _) = places_of(conn, config, &key, now)?;
     if places <= 1 {
         return Ok(Vec::new());
     }

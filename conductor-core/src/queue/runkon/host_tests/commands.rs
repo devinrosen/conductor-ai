@@ -308,7 +308,7 @@ fn a_resumed_run_keeps_its_pool_when_another_is_assigned() {
             workflow: crate::queue::DEFAULT_WORKFLOW.into(),
             pool: pool.into(),
             repo: None,
-            runs: RunsChoice::Queue,
+            runs: Some(RunsChoice::Queue),
             capacity: Some(1),
             for_: None,
         };

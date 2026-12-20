@@ -1116,25 +1116,34 @@ struct TreePools {
 
 /// The pools of the run `run_id`: its parent's, or for a root the ones `exec_config` names. A root
 /// started outside the queue has its pool on its row, also when it is resumed, and that is filled
-/// in here.
+/// in here. In a tree started outside the queue the step resources of `def` are cleared, as only
+/// its agent steps take places.
+#[allow(clippy::too_many_arguments)]
 fn tree_pools(
-    conn: &Connection,
+    shared_conn: &Arc<std::sync::Mutex<Connection>>,
     db: &std::path::Path,
     run_id: &str,
     parent: Option<&ParentRun<'_>>,
+    def: &mut WorkflowDef,
     exec_config: &mut runkon_flow::types::WorkflowExecConfig,
     config: &Config,
     bin_dir: Option<&std::path::Path>,
 ) -> Result<TreePools> {
     if let Some(parent) = parent {
+        if parent.outside {
+            crate::pipeline::clear_step_resources(def);
+        }
         return Ok(TreePools {
             store: parent.pools.clone(),
             outside: parent.outside,
         });
     }
-    let place = crate::workflow::get_run_place(conn, run_id)?;
+    // Held until the store is open.
+    let conn = lock_shared(shared_conn)?;
+    let place = crate::workflow::get_run_place(&conn, run_id)?;
     let outside = place.is_outside();
     if outside {
+        crate::pipeline::clear_step_resources(def);
         exec_config.agent_pool = place.pool;
         exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
     }
@@ -1160,7 +1169,9 @@ fn outside_pool(
 ) -> Result<Option<runkon_pool::PoolKey>> {
     let repo_id = match (repo_id, params.github_repo.as_deref()) {
         (Some(id), _) => Some(id.to_string()),
-        (None, Some(github)) => repo_on_github(conn, &params.config, github)?,
+        (None, Some(github)) => crate::repo::RepoManager::new(conn, &params.config)
+            .find_by_github(github)?
+            .map(|repo| repo.id),
         (None, None) => None,
     };
     let assignment = crate::queue::assignments::resolve(
@@ -1172,18 +1183,6 @@ fn outside_pool(
         chrono::Utc::now(),
     )?;
     Ok(assignment.key())
-}
-
-/// The ID of the registered repo whose remote is `github` (`owner/repo`).
-pub fn repo_on_github(conn: &Connection, config: &Config, github: &str) -> Result<Option<String>> {
-    let repos = crate::repo::RepoManager::new(conn, config).list()?;
-    Ok(repos
-        .into_iter()
-        .find(|repo| {
-            crate::github::parse_github_remote(&repo.remote_url)
-                .is_some_and(|(owner, name)| format!("{owner}/{name}").eq_ignore_ascii_case(github))
-        })
-        .map(|repo| repo.id))
 }
 
 /// The run that starts or resumes a child run, in the same process.
@@ -2073,21 +2072,16 @@ fn run_engine(
     if let Some(start) = start {
         start.apply(&mut rk_exec_config);
     }
-    let pools = {
-        let guard = lock_shared(shared_conn)?;
-        tree_pools(
-            &guard,
-            db,
-            &wf_run_id,
-            parent,
-            &mut rk_exec_config,
-            config,
-            params.conductor_bin_dir.as_deref(),
-        )?
-    };
-    if pools.outside {
-        crate::pipeline::clear_step_resources(&mut rk_def);
-    }
+    let pools = tree_pools(
+        shared_conn,
+        db,
+        &wf_run_id,
+        parent,
+        &mut rk_def,
+        &mut rk_exec_config,
+        config,
+        params.conductor_bin_dir.as_deref(),
+    )?;
     // A run without a worktree, repo and ticket can't be resumed: its checkout is temporary. So
     // it waits for a place in its own process.
     let waits_in_process = parent.is_none()
@@ -2732,21 +2726,16 @@ fn resume_workflow_with(
         gate_place: pools.gate_place.clone(),
         ..runkon_flow::types::WorkflowExecConfig::default()
     };
-    let tree = {
-        let guard = lock_shared(&shared_conn)?;
-        tree_pools(
-            &guard,
-            &db,
-            &wf_run.id,
-            parent,
-            &mut exec_config,
-            config,
-            input.conductor_bin_dir.as_deref(),
-        )?
-    };
-    if tree.outside {
-        crate::pipeline::clear_step_resources(&mut rk_def);
-    }
+    let tree = tree_pools(
+        &shared_conn,
+        &db,
+        &wf_run.id,
+        parent,
+        &mut rk_def,
+        &mut exec_config,
+        config,
+        input.conductor_bin_dir.as_deref(),
+    )?;
     let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,

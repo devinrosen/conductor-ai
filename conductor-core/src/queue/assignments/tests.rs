@@ -32,7 +32,7 @@ fn request(workflow: &str, pool: &str) -> AssignRequest {
         workflow: workflow.into(),
         pool: pool.into(),
         repo: None,
-        runs: RunsChoice::Outside,
+        runs: Some(RunsChoice::Outside),
         capacity: None,
         for_: None,
     }
@@ -158,7 +158,7 @@ fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
         .collect();
     assert_eq!(of_reviews, [("agent", Source::Live)]);
 
-    let undone = unassign(&conn, &config, "review-pr", None, RunsChoice::All, now).unwrap();
+    let undone = unassign(&conn, &config, "review-pr", None, Some(RunsChoice::All), now).unwrap();
     assert_eq!(undone.removed.len(), 1);
     assert_eq!(undone.now[0].source, Source::Config);
     assert!(undone.message.contains("the pool small (from the config)"));
@@ -167,7 +167,7 @@ fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
         ("small".into(), Source::Config)
     );
 
-    let again = unassign(&conn, &config, "review-pr", None, RunsChoice::All, now).unwrap();
+    let again = unassign(&conn, &config, "review-pr", None, Some(RunsChoice::All), now).unwrap();
     assert!(again.removed.is_empty() && again.message.contains("nothing changed"));
 }
 
@@ -208,7 +208,7 @@ fn assigning_every_workflow_names_what_it_does_not_change() {
         },
     );
     let all = AssignRequest {
-        runs: RunsChoice::All,
+        runs: Some(RunsChoice::All),
         capacity: Some(2),
         ..request("*", "wide")
     };
@@ -270,7 +270,7 @@ fn an_assignment_for_one_repo_goes_and_stays_by_itself() {
         &config(&[]),
         "review-pr",
         None,
-        RunsChoice::All,
+        Some(RunsChoice::All),
         Utc::now(),
     )
     .unwrap();
@@ -290,7 +290,7 @@ fn an_assignment_for_one_repo_goes_and_stays_by_itself() {
 fn each_kind_of_run_is_assigned_and_unassigned_alone() {
     let conn = db();
     let all = AssignRequest {
-        runs: RunsChoice::All,
+        runs: Some(RunsChoice::All),
         ..request(DEFAULT_WORKFLOW, "check")
     };
     assert_eq!(set(&conn, &all).assigned.len(), 2);
@@ -301,7 +301,7 @@ fn each_kind_of_run_is_assigned_and_unassigned_alone() {
         &config,
         DEFAULT_WORKFLOW,
         None,
-        RunsChoice::Queue,
+        Some(RunsChoice::Queue),
         now,
     )
     .unwrap();
@@ -317,7 +317,7 @@ fn each_kind_of_run_is_assigned_and_unassigned_alone() {
 fn what_can_not_be_assigned_is_refused_with_a_reason() {
     let conn = db();
     let queue = |pool: &str| AssignRequest {
-        runs: RunsChoice::Queue,
+        runs: Some(RunsChoice::Queue),
         ..request(DEFAULT_WORKFLOW, pool)
     };
     let sized = |pool: &str, n: u32| AssignRequest {
@@ -328,7 +328,7 @@ fn what_can_not_be_assigned_is_refused_with_a_reason() {
         (queue("none"), "raise the pool's capacity"),
         (
             AssignRequest {
-                runs: RunsChoice::All,
+                runs: Some(RunsChoice::All),
                 ..request("review-pr", "none")
             },
             "can't be `none`",
@@ -402,7 +402,7 @@ fn a_new_pool_is_made_with_its_capacity_and_resized_later() {
 fn merges_in_a_pool_with_several_places_give_a_warning() {
     let conn = db();
     let merges = |pool: &str, capacity| AssignRequest {
-        runs: RunsChoice::Queue,
+        runs: Some(RunsChoice::Queue),
         capacity,
         ..request(MERGE_WORKFLOW, pool)
     };
@@ -462,4 +462,24 @@ fn the_assignments_of_a_removed_repo_go_with_it() {
     conn.execute("DELETE FROM repos WHERE id = 'r2'", [])
         .unwrap();
     assert!(live(&conn, Utc::now()).unwrap().is_empty());
+}
+
+#[test]
+fn runs_left_out_assigns_outside_runs_and_unassigns_both() {
+    let conn = db();
+    let left_out = AssignRequest {
+        runs: None,
+        ..request("review-pr", "agent")
+    };
+    let assigned = set(&conn, &left_out).assigned;
+    let runs: Vec<Runs> = assigned.iter().map(|a| a.runs).collect();
+    assert_eq!(runs, [Runs::Outside]);
+
+    let queue = AssignRequest {
+        runs: Some(RunsChoice::Queue),
+        ..request("review-pr", "check")
+    };
+    set(&conn, &queue);
+    let gone = unassign(&conn, &config(&[]), "review-pr", None, None, Utc::now()).unwrap();
+    assert_eq!(gone.removed.len(), 2);
 }

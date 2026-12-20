@@ -771,7 +771,7 @@ pub fn assignments(conn: &Connection) {
             workflow: "review-pr".to_string(),
             pool: pool.to_string(),
             repo: repo.map(str::to_string),
-            runs: RunsChoice::Outside,
+            runs: Some(RunsChoice::Outside),
             capacity: None,
             for_: for_.map(str::to_string),
         };

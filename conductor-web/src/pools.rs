@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
@@ -26,27 +26,56 @@ use crate::events::{ConductorEvent, EventBus};
 use crate::fallback::not_found;
 use crate::origin::localhost_origins;
 
-/// Who may call the pool routes: whoever has the token, when there is one, and a change only
-/// from this machine. A proxy here, such as `tailscale serve`, counts as this machine.
+/// Why [`may_call`] refuses a request.
+pub(crate) enum CallRefusal {
+    /// The server has a token, and the request doesn't bring it.
+    NoToken,
+    /// A change from another machine.
+    NotLocal,
+}
+
+pub(crate) const NOT_LOCAL_MESSAGE: &str = "a pool change is only permitted from localhost";
+
+/// Who may see and change the pools and their assignments: whoever has the token, when there is
+/// one, and a change only from this machine. A proxy here, such as `tailscale serve`, counts as
+/// this machine.
+pub(crate) fn may_call(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    is_read: bool,
+    token: Option<&BearerToken>,
+) -> Result<(), CallRefusal> {
+    if let Some(token) = token {
+        if !bearer_from(headers).is_some_and(|given| token.matches(given)) {
+            return Err(CallRefusal::NoToken);
+        }
+    }
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>();
+    if !is_read && !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
+        return Err(CallRefusal::NotLocal);
+    }
+    Ok(())
+}
+
+/// [`may_call`] for runkon's routes.
 struct PoolAccess {
     token: Option<BearerToken>,
 }
 
 impl Authorizer for PoolAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
-        if let Some(token) = &self.token {
-            if !bearer_from(&request.headers).is_some_and(|given| token.matches(given)) {
-                return Err(Denied::unauthenticated("this server needs its web token"));
+        let token = self.token.as_ref();
+        match may_call(
+            &request.headers,
+            &request.extensions,
+            action.is_read(),
+            token,
+        ) {
+            Ok(()) => Ok(Actor::new("web")),
+            Err(CallRefusal::NoToken) => {
+                Err(Denied::unauthenticated("this server needs its web token"))
             }
-        }
-        if action.is_read() {
-            return Ok(Actor::new("web"));
-        }
-        match request.extensions.get::<ConnectInfo<SocketAddr>>() {
-            Some(ConnectInfo(peer)) if peer.ip().is_loopback() => Ok(Actor::new("web")),
-            _ => Err(Denied::forbidden(
-                "a pool change is only permitted from localhost",
-            )),
+            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(NOT_LOCAL_MESSAGE)),
         }
     }
 }

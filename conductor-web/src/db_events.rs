@@ -758,7 +758,7 @@ mod tests {
             workflow: "review-pr".into(),
             pool: "agent".into(),
             repo: None,
-            runs: RunsChoice::Outside,
+            runs: Some(RunsChoice::Outside),
             capacity: None,
             for_: Some("1h".into()),
         };

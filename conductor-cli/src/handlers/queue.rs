@@ -237,7 +237,7 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
                 workflow,
                 pool,
                 repo,
-                runs: runs.into(),
+                runs: Some(runs.into()),
                 capacity,
                 for_,
             };
@@ -249,7 +249,7 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
             runs,
         } => {
             let repo = repo.as_deref();
-            crate::queue_host::unassign_pool(conn, config, &workflow, repo, runs.into())?.message
+            crate::queue_host::unassign_pool(conn, config, &workflow, repo, Some(runs.into()))?.message
         }
     };
     println!("{text}");

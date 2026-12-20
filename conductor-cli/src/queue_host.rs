@@ -442,7 +442,7 @@ pub fn unassign_pool(
     config: &Config,
     workflow: &str,
     repo: Option<&str>,
-    runs: RunsChoice,
+    runs: Option<RunsChoice>,
 ) -> CoreResult<Unassigned> {
     assignments::unassign(conn, &config.queue, workflow, repo, runs, Utc::now())
 }
@@ -985,7 +985,7 @@ mod tests {
             workflow: "review-pr".into(),
             pool: "reviews".into(),
             repo: None,
-            runs: RunsChoice::Outside,
+            runs: Some(RunsChoice::Outside),
             capacity: Some(2),
             for_: None,
         };
@@ -996,7 +996,7 @@ mod tests {
         let used = "  used by: review-pr runs started outside the queue (set live)";
         assert!(text.contains(used), "{text}");
 
-        let undone = unassign_pool(&conn, &config, "review-pr", None, RunsChoice::All).unwrap();
+        let undone = unassign_pool(&conn, &config, "review-pr", None, None).unwrap();
         assert_eq!(undone.removed.len(), 1);
         assert!(!overview().contains("review-pr"));
     }

@@ -197,15 +197,12 @@ pub(super) fn tool_queue_pool_reset(
     )
 }
 
-/// The `runs` argument, or `default` without one.
-fn runs_arg(
-    args: &serde_json::Map<String, Value>,
-    default: RunsChoice,
-) -> Result<RunsChoice, String> {
-    match get_arg(args, "runs").filter(|runs| !runs.trim().is_empty()) {
-        Some(runs) => runs.trim().parse(),
-        None => Ok(default),
-    }
+/// The `runs` argument, if one is given.
+fn runs_arg(args: &serde_json::Map<String, Value>) -> Result<Option<RunsChoice>, String> {
+    get_arg(args, "runs")
+        .filter(|runs| !runs.trim().is_empty())
+        .map(|runs| runs.trim().parse())
+        .transpose()
 }
 
 /// Choose the pool of a workflow's runs. Same as `conductor queue pool assign`.
@@ -215,7 +212,7 @@ pub(super) fn tool_queue_pool_assign(
 ) -> CallToolResult {
     let workflow = require_arg!(args, "workflow");
     let pool = require_arg!(args, "pool");
-    let runs = match runs_arg(args, RunsChoice::Outside) {
+    let runs = match runs_arg(args) {
         Ok(runs) => runs,
         Err(e) => return tool_err(e),
     };
@@ -252,7 +249,7 @@ pub(super) fn tool_queue_pool_unassign(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let workflow = require_arg!(args, "workflow");
-    let runs = match runs_arg(args, RunsChoice::All) {
+    let runs = match runs_arg(args) {
         Ok(runs) => runs,
         Err(e) => return tool_err(e),
     };

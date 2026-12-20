@@ -553,7 +553,7 @@ pub enum PoolCommands {
         repo: Option<String>,
         /// Which runs: those the queue starts, those started outside it, or all. A run started
         /// outside the queue takes one place per agent step, ahead of the queue's own
-        #[arg(long, value_enum, default_value_t = RunsArg::Outside)]
+        #[arg(long, value_enum, default_value_t = conductor_core::queue::assignments::RunsChoice::ASSIGN_DEFAULT.into())]
         runs: RunsArg,
         /// Give the pool this many places. Needed for a pool that doesn't exist yet; on another
         /// it is `queue pool set`, with the same `--for`
@@ -574,7 +574,7 @@ pub enum PoolCommands {
         #[arg(long, value_name = "REPO")]
         repo: Option<String>,
         /// For which runs to remove it
-        #[arg(long, value_enum, default_value_t = RunsArg::All)]
+        #[arg(long, value_enum, default_value_t = conductor_core::queue::assignments::RunsChoice::UNASSIGN_DEFAULT.into())]
         runs: RunsArg,
     },
 }
@@ -588,6 +588,17 @@ pub enum RunsArg {
     Outside,
     /// Both
     All,
+}
+
+impl From<conductor_core::queue::assignments::RunsChoice> for RunsArg {
+    fn from(runs: conductor_core::queue::assignments::RunsChoice) -> Self {
+        use conductor_core::queue::assignments::RunsChoice;
+        match runs {
+            RunsChoice::Queue => Self::Queue,
+            RunsChoice::Outside => Self::Outside,
+            RunsChoice::All => Self::All,
+        }
+    }
 }
 
 impl From<RunsArg> for conductor_core::queue::assignments::RunsChoice {

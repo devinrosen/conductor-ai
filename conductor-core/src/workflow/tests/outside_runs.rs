@@ -29,7 +29,7 @@ fn assign_reviews(e: &Env, repo: Option<&str>) {
         workflow: "w".into(),
         pool: POOL.into(),
         repo: repo.map(str::to_string),
-        runs: RunsChoice::Outside,
+        runs: Some(RunsChoice::Outside),
         capacity: Some(1),
         for_: None,
     };
