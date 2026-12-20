@@ -46,8 +46,8 @@ With `--repo DIR`, run.sh runs `DIR/.conductor/tests/test-*.sh` and sets `CONDUC
 
 The runner unsets `CONDUCTOR_*` and `FLOW_*`, then points each file's `CONDUCTOR_HOME` at an empty temp dir of its own,
 so no case reads your real `~/.conductor`; a case that needs a database makes one with
-`scratch_conductor_home VERSION` (a `conductor.db` at that schema, with a `marker` row and a
-`config.toml`) and passes it as `CONDUCTOR_HOME`. The scratch repos ignore your git config, so
+`scratch_conductor_home VERSION [QUEUE] [POOL]` (a `conductor.db` at that schema, with a `marker` row and a
+`config.toml`, and runkon's version tables when given) and passes it as `CONDUCTOR_HOME`. The scratch repos ignore your git config, so
 results don't depend on where you run them. The tests assert markers and decisions
 (approval, which finding moved), not summary wording.
 
@@ -107,7 +107,9 @@ its arguments to `$CARGO_STUB_DIR/calls`, and a `fail_build` file there makes `c
 scratch repo commits a **fake** `.conductor/tests/run.sh`, which is what verify runs, so the real suite
 never recurses into itself. The stub's `run` branch also answers the smoke call
 `workflow validate <name> --dry-run` (from `smoke-workflows.sh`) with a JSON pass object (run ID `01TESTPASS`),
-or a JSON fail object (`01TESTFAIL`) while a `fail_smoke` file exists.
+or a JSON fail object (`01TESTFAIL`) while a `fail_smoke` file exists. It answers the guard's
+`pipeline schema-versions` with the script `write_schema_versions_stub` (`lib.sh`) writes. `bump_schema` and
+`bump_runkon_schema` files make the stub build raise conductor's or runkon-queue's schema in the database, for the tripwire.
 A `nextest` call with `-E` is a rerun of changed tests (#3485): the stub counts it in `rerun_count` and fails
 it when `flaky_on` holds that number (naming the test in `flaky_name`).
 A `pass_nextest` file is the output of a passing (non-rerun) nextest call, for the leaky-test cases (#3535); `fail_nextest` is the failing one.

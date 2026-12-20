@@ -7,40 +7,58 @@
 # the newer schema every installed binary (MCP server, TUI, web, the `conductor`
 # that running workflows' script steps call) refuses to open it.
 #
+# The database holds several schemas, each with its own version: conductor's
+# (_conductor_meta) and one per runkon store (runkon_queue_schema_versions,
+# runkon_pool_schema_versions). Opening migrates all of them, so a branch that only
+# moves to a runkon with a newer schema does the same damage, and all are compared
+# (#4110).
+#
 # Pipeline scripts that run the branch build source this file:
 #
 #   throwaway_home            — prints a new empty temp dir; branch_home_setup
 #                               copies the real home into it. Static `workflow
 #                               validate` needs no isolation (read-only, #3470).
 #   branch_home_setup         — for checks that need the real data (dry-run smokes,
-#                               screenshots of real runs). Compares the branch's
-#                               LATEST_SCHEMA_VERSION with the real database's
-#                               schema_version and sets BRANCH_HOME_MODE:
-#                                 real    — not ahead (or no real database); the
+#                               screenshots of real runs). Compares every schema
+#                               version the branch's build supports with the real
+#                               database's and sets BRANCH_HOME_MODE:
+#                                 real    — all equal (or no real database); the
 #                                           real home is left as it is.
-#                                 copy    — branch is ahead: the database is copied
+#                                 copy    — the build would raise one (a schema the
+#                                           database lacks counts): the database is copied
 #                                           (VACUUM INTO) with config.toml into a temp
 #                                           home, and CONDUCTOR_HOME points at it
 #                                           (CONDUCTOR_DB_PATH unset). Run IDs exist
 #                                           only in the copy.
-#                                 behind  — the real database is newer than the
-#                                           branch; the branch build would refuse to
-#                                           open it.
+#                                 behind  — a schema in the real database is newer
+#                                           than the branch's, even if another is older;
+#                                           the branch build would refuse to open it.
 #                                 unknown — a version couldn't be read, or the copy
 #                                           failed. Don't run the branch build.
 #                               BRANCH_HOME_NOTE says what was decided, in one line.
 #                               Returns 0 for real and copy, 1 otherwise.
 #   branch_home_cleanup       — removes the copy (call it from an EXIT trap).
-#   real_schema_version       — prints the real database's schema_version, "none"
+#   real_schema_versions      — prints every schema version in the real database, one
+#                               "<table> <version>" line each, "none" when there is no
+#                               database; when one can't be read, prints why and
+#                               returns 1. Read-only. It finds the runkon tables by
+#                               name (runkon_*_schema_versions), so it needs no build.
+#   schema_changes A B        — names each schema whose version differs between two
+#                               real_schema_versions readings, with both versions.
+#   real_schema_version       — prints the real database's conductor schema_version, "none"
 #                               when there is no database; when it can't be read,
 #                               prints why (sqlite3's first error line) and
 #                               returns 1. Read-only.
 #
 # The real database is $CONDUCTOR_DB_PATH when set and non-empty, else
 # ${CONDUCTOR_HOME:-$HOME/.conductor}/conductor.db, as conductor itself resolves it.
-# The branch version comes from conductor-core/src/db/migrations.rs under the
-# current directory; a checkout without that file (not conductor) can't migrate
-# anything, so it counts as not ahead.
+# The build's versions come from the build, `conductor pipeline schema-versions`, which
+# opens no database: runkon's are constants in a dependency, which a script can't read
+# from the checkout. The conductor asked is the one the caller runs: $SMOKE_CONDUCTOR when
+# set, else VC_CONDUCTOR (lib-verify-config.sh) when set, else `cargo run`. One without the
+# command (older) gives `unknown`, never "not ahead". A checkout without
+# conductor-core/src/db/migrations.rs (not conductor) can't migrate anything, so it counts
+# as not ahead and no conductor is run.
 
 # Results for the scripts that source this file.
 # shellcheck disable=SC2034
@@ -83,17 +101,106 @@ real_schema_version() {
   echo "${v}"
 }
 
-# branch_schema_version — LATEST_SCHEMA_VERSION of this checkout, "none" when the
-# checkout has no migrations.rs; returns 1 when the file is there but unparseable.
-branch_schema_version() {
-  local f=conductor-core/src/db/migrations.rs v
-  if [ ! -f "${f}" ]; then
+# real_schema_versions — read-only; "none" when the database doesn't exist. An empty
+# version table prints no line, like a missing one. On failure it prints only the reason.
+real_schema_versions() {
+  local db v out tables t
+  if ! v=$(real_schema_version); then
+    echo "${v}"
+    return 1
+  fi
+  if [ "${v}" = none ]; then
     echo none
     return 0
   fi
-  v=$(sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p' "${f}" | head -n 1)
-  [ -n "${v}" ] || return 1
-  echo "${v}"
+  out="_conductor_meta ${v}"
+  db=$(real_db_path)
+  if ! tables=$(sqlite3 -readonly "${db}" "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'runkon_*_schema_versions' ORDER BY name" 2>&1); then
+    printf '%s\n' "${tables}" | head -n 1
+    return 1
+  fi
+  while IFS= read -r t; do
+    [ -n "${t}" ] || continue
+    if ! v=$(sqlite3 -readonly "${db}" "SELECT MAX(version) FROM \"${t}\"" 2>&1 < /dev/null); then
+      printf '%s: %s\n' "${t}" "$(printf '%s\n' "${v}" | head -n 1)"
+      return 1
+    fi
+    case "${v}" in
+      '') continue ;;
+      *[!0-9]*)
+        echo "no numeric version in ${t} (got '${v}')"
+        return 1
+        ;;
+    esac
+    out="${out}
+${t} ${v}"
+  done <<< "${tables}"
+  printf '%s\n' "${out}"
+}
+
+# schema_version_of VERSIONS TABLE — TABLE's version in a real_schema_versions reading,
+# "none" when it has no line there.
+schema_version_of() {
+  printf '%s\n' "$1" | awk -v t="$2" 'NF == 2 && $1 == t { v = $2 } END { print (v == "" ? "none" : v) }'
+}
+
+# schema_changes BEFORE AFTER — "runkon-queue schema 7 to 8, ..." for two
+# real_schema_versions readings; a table that appeared reads "none to N".
+schema_changes() {
+  local t name from to out=""
+  while IFS= read -r t; do
+    [ -n "${t}" ] || continue
+    from=$(schema_version_of "$1" "${t}")
+    to=$(schema_version_of "$2" "${t}")
+    [ "${from}" != "${to}" ] || continue
+    if [ "${t}" = _conductor_meta ]; then
+      name=conductor
+    else
+      name=$(printf '%s' "${t%_schema_versions}" | tr '_' '-')
+    fi
+    out="${out:+${out}, }${name} schema ${from} to ${to}"
+  done < <(printf '%s\n%s\n' "$1" "$2" | awk 'NF == 2 && !seen[$1]++ { print $1 }')
+  printf '%s' "${out}"
+}
+
+# branch_schema_versions — the schema versions this checkout's build supports, as
+# `conductor pipeline schema-versions` prints them ("<name>\t<table>\t<version>" lines);
+# "none" when the checkout isn't conductor. On failure it prints the reason and returns 1.
+branch_schema_versions() {
+  local cmd errf out rc err
+  if [ ! -f conductor-core/src/db/migrations.rs ]; then
+    echo none
+    return 0
+  fi
+  if [ -n "${SMOKE_CONDUCTOR:-}" ]; then
+    # Word-split, as smoke-workflows.sh runs it.
+    read -ra cmd <<< "${SMOKE_CONDUCTOR}"
+  elif [ -n "${VC_CONDUCTOR[*]:-}" ]; then
+    cmd=("${VC_CONDUCTOR[@]}")
+  else
+    cmd=(cargo run -q --bin conductor --)
+  fi
+  if ! errf=$(mktemp "${TMPDIR:-/tmp}/schema-versions.XXXXXX"); then
+    echo "mktemp failed"
+    return 1
+  fi
+  out=$("${cmd[@]}" pipeline schema-versions 2> "${errf}" < /dev/null)
+  rc=$?
+  # The error line when there is one: cargo may print warnings first.
+  err=$(grep -m 1 -i '^error' "${errf}" || sed '/^[[:space:]]*$/d' "${errf}" | head -n 1)
+  rm -f "${errf}"
+  if [ "${rc}" -ne 0 ]; then
+    echo "\`${cmd[*]} pipeline schema-versions\` exited ${rc}: ${err:-no error output}"
+    return 1
+  fi
+  if ! printf '%s\n' "${out}" | awk -F '\t' '
+      NF != 3 || $1 == "" || $2 == "" || $3 !~ /^[0-9]+$/ { bad = 1 }
+      $1 == "conductor" { own = 1 }
+      END { exit (bad || !own) }'; then
+    echo "\`${cmd[*]} pipeline schema-versions\` printed no readable list of versions: $(printf '%s\n' "${out}" | head -n 1)"
+    return 1
+  fi
+  printf '%s\n' "${out}"
 }
 
 throwaway_home() {
@@ -102,27 +209,48 @@ throwaway_home() {
 
 # shellcheck disable=SC2034  # BRANCH_HOME_MODE/NOTE are read by the caller
 branch_home_setup() {
-  local real branch db err
+  local real branch db err name table want have newer="" older=""
   BRANCH_HOME_DIR=""
-  if ! real=$(real_schema_version); then
+  if ! real=$(real_schema_versions); then
     BRANCH_HOME_MODE=unknown
-    BRANCH_HOME_NOTE="could not read the schema version of the conductor database at $(real_db_path) (${real}); not running this branch's build against it"
+    BRANCH_HOME_NOTE="could not read the schema versions of the conductor database at $(real_db_path) (${real}); not running this branch's build against it"
     return 1
   fi
-  if ! branch=$(branch_schema_version); then
-    BRANCH_HOME_MODE=unknown
-    BRANCH_HOME_NOTE="could not read LATEST_SCHEMA_VERSION from conductor-core/src/db/migrations.rs; not running this branch's build against the real database"
-    return 1
-  fi
-  if [ "${real}" = none ] || [ "${branch}" = none ] || [ "${branch}" -eq "${real}" ]; then
+  if [ "${real}" = none ]; then
     BRANCH_HOME_MODE=real
-    BRANCH_HOME_NOTE="real conductor database (schema ${real}, branch ${branch})"
+    BRANCH_HOME_NOTE="no conductor database at $(real_db_path) yet"
     return 0
   fi
-  if [ "${branch}" -lt "${real}" ]; then
-    BRANCH_HOME_MODE=behind
-    BRANCH_HOME_NOTE="the conductor database (schema ${real}) is newer than this branch (schema ${branch}), so this branch's build can't open it; merge the base branch"
+  if ! branch=$(branch_schema_versions); then
+    BRANCH_HOME_MODE=unknown
+    BRANCH_HOME_NOTE="could not read the schema versions this branch's build supports (${branch}); not running it against the real database"
     return 1
+  fi
+  if [ "${branch}" = none ]; then
+    BRANCH_HOME_MODE=real
+    BRANCH_HOME_NOTE="real conductor database (this checkout isn't conductor, so it has no migrations)"
+    return 0
+  fi
+  # A runkon table the build doesn't list is left out: the build neither migrates nor
+  # refuses it.
+  while IFS='	' read -r name table want; do
+    have=$(schema_version_of "${real}" "${table}")
+    if [ "${have}" = none ] || [ "${have}" -lt "${want}" ]; then
+      older="${older:+${older}, }${name} schema ${have} to ${want}"
+    elif [ "${have}" -gt "${want}" ]; then
+      newer="${newer:+${newer}, }${name} schema ${have}, the branch has schema ${want}"
+    fi
+  done <<< "${branch}"
+  # Newer wins over older: the build refuses to open the database, a copy of it too.
+  if [ -n "${newer}" ]; then
+    BRANCH_HOME_MODE=behind
+    BRANCH_HOME_NOTE="the conductor database is newer than this branch (${newer}), so this branch's build can't open it; merge the base branch"
+    return 1
+  fi
+  if [ -z "${older}" ]; then
+    BRANCH_HOME_MODE=real
+    BRANCH_HOME_NOTE="real conductor database (every schema version equals this branch's)"
+    return 0
   fi
   db=$(real_db_path)
   BRANCH_HOME_DIR=$(throwaway_home) || {
@@ -135,7 +263,7 @@ branch_home_setup() {
   if ! err=$(sqlite3 "${db}" "VACUUM INTO '${BRANCH_HOME_DIR}/conductor.db'" 2>&1 > /dev/null); then
     branch_home_cleanup
     BRANCH_HOME_MODE=unknown
-    BRANCH_HOME_NOTE="could not copy the conductor database at ${db} ($(printf '%s\n' "${err}" | head -n 1)); not running this branch's build (schema ${branch}) against it (schema ${real})"
+    BRANCH_HOME_NOTE="could not copy the conductor database at ${db} ($(printf '%s\n' "${err}" | head -n 1)); not running this branch's build against it (${older})"
     return 1
   fi
   local cfg
@@ -149,7 +277,7 @@ branch_home_setup() {
   export CONDUCTOR_HOME="${BRANCH_HOME_DIR}"
   unset CONDUCTOR_DB_PATH
   BRANCH_HOME_MODE=copy
-  BRANCH_HOME_NOTE="a copy of the conductor database: this branch migrates it from schema ${real} to ${branch}, so the run IDs exist only in the copy, which was deleted"
+  BRANCH_HOME_NOTE="a copy of the conductor database: this branch migrates it (${older}), so the run IDs exist only in the copy, which was deleted"
   return 0
 }
 

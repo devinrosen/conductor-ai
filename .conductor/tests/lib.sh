@@ -130,17 +130,39 @@ scratch_repo() {
   echo "$d"
 }
 
-# scratch_conductor_home VERSION — a temp conductor home whose conductor.db is at
+# scratch_conductor_home VERSION [QUEUE] [POOL] — a temp conductor home whose conductor.db is at
 # schema VERSION, with a config.toml and a `marker` table holding 'real-data'
-# (needs sqlite3); print its path. For lib-branch-home.sh and verify's tripwire.
+# (needs sqlite3); print its path. QUEUE and POOL add runkon-queue's and runkon-pool's
+# version tables at those versions ("" for no table). For lib-branch-home.sh and
+# verify's tripwire.
 scratch_conductor_home() {
   local h
   h=$(scratch_dir) || exit 1
   sqlite3 "$h/conductor.db" "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT);
     INSERT INTO _conductor_meta VALUES ('schema_version', '$1');
     CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('real-data');" || die "sqlite3 failed"
+  [ -z "${2:-}" ] || sqlite3 "$h/conductor.db" "CREATE TABLE runkon_queue_schema_versions (version INTEGER PRIMARY KEY);
+    INSERT INTO runkon_queue_schema_versions VALUES (1), ($2);" || die "sqlite3 failed"
+  [ -z "${3:-}" ] || sqlite3 "$h/conductor.db" "CREATE TABLE runkon_pool_schema_versions (version INTEGER PRIMARY KEY);
+    INSERT INTO runkon_pool_schema_versions VALUES (1), ($3);" || die "sqlite3 failed"
   echo 'theme = "test"' > "$h/config.toml"
   echo "$h"
+}
+
+# write_schema_versions_stub FILE — write an executable that answers
+# `conductor pipeline schema-versions`: conductor's version from the current checkout's
+# migrations.rs (a failure when it declares none), then runkon-queue's and runkon-pool's
+# from $STUB_QUEUE_SCHEMA and $STUB_POOL_SCHEMA, when set. For lib-branch-home.sh.
+write_schema_versions_stub() {
+  cat > "$1" <<'STUB'
+#!/usr/bin/env bash
+v=$(sed -n -E 's/^pub const LATEST_SCHEMA_VERSION: u32 = ([0-9]+);.*/\1/p' conductor-core/src/db/migrations.rs)
+[ -n "$v" ] || { echo "error: no LATEST_SCHEMA_VERSION" >&2; exit 101; }
+printf 'conductor\t_conductor_meta\t%s\n' "$v"
+[ -z "${STUB_QUEUE_SCHEMA:-}" ] || printf 'runkon-queue\trunkon_queue_schema_versions\t%s\n' "$STUB_QUEUE_SCHEMA"
+[ -z "${STUB_POOL_SCHEMA:-}" ] || printf 'runkon-pool\trunkon_pool_schema_versions\t%s\n' "$STUB_POOL_SCHEMA"
+STUB
+  chmod +x "$1"
 }
 
 # commit_file REPO PATH CONTENT MSG — write a file and commit it.
