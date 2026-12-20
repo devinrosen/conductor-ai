@@ -281,8 +281,8 @@ mod tests {
     use crate::queue::QueueItem;
     use crate::queue::RetryPlan;
     use crate::queue::{
-        AlreadyFixed, BeingFixed, ItemCheck, ParkedFrom, QueueStatusAfter, RetryAction,
-        RetryOption, SignOff, WaitingForSlot,
+        AlreadyFixed, BeingFixed, ParkedFrom, QueueStatusAfter, RetryAction, RetryOption, SignOff,
+        WaitingForSlot,
     };
     use crate::test_helpers::queue_fixture::check;
     use crate::waits::{ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind};
