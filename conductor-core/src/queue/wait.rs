@@ -1527,7 +1527,13 @@ mod tests {
         assert_eq!(f.wait(&["beta"]).outcome, QueueWaitOutcome::Timeout);
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
-        assert_eq!(causes(&s), [("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Slow))]);
+        assert_eq!(
+            causes(&s),
+            [(
+                "alpha#2".to_string(),
+                QueueWaitCause::Delayed(DelayLevel::Slow)
+            )]
+        );
         assert_eq!(s.items[0].run_id(), Some("run2"));
 
         let json = wait_json(&s);
@@ -1578,8 +1584,14 @@ mod tests {
         assert_eq!(
             causes(&s),
             [
-                ("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Stalled)),
-                ("alpha#1".to_string(), QueueWaitCause::Delayed(DelayLevel::Slow)),
+                (
+                    "alpha#2".to_string(),
+                    QueueWaitCause::Delayed(DelayLevel::Stalled)
+                ),
+                (
+                    "alpha#1".to_string(),
+                    QueueWaitCause::Delayed(DelayLevel::Slow)
+                ),
             ]
         );
         let json = wait_json(&s);
@@ -1605,7 +1617,10 @@ mod tests {
         let s = f.wait(&[]);
         assert_eq!(
             causes(&s),
-            [("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Stalled))]
+            [(
+                "alpha#2".to_string(),
+                QueueWaitCause::Delayed(DelayLevel::Stalled)
+            )]
         );
     }
 
@@ -1646,7 +1661,10 @@ mod tests {
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::GateWaiting);
 
         f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
-        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
+        assert_eq!(
+            f.wait(&[]).outcome,
+            QueueWaitOutcome::Delayed(DelayLevel::Stalled)
+        );
     }
 
     #[test]
@@ -1654,7 +1672,10 @@ mod tests {
         let f = Fixture::new();
         working(&f, "alpha#1", "run1", "actor", 600);
         f.no_runner();
-        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
+        assert_eq!(
+            f.wait(&[]).outcome,
+            QueueWaitOutcome::Delayed(DelayLevel::Stalled)
+        );
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
         assert!(wait_json(&s)["items"][0]["delayed_step"].is_null());
