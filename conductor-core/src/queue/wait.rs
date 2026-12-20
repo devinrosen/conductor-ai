@@ -703,8 +703,8 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_helpers::queue_fixture::check;
     use crate::queue::list_items;
+    use crate::test_helpers::queue_fixture::check;
     use runkon_pool::PoolKey;
 
     use super::*;

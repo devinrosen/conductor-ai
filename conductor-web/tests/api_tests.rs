@@ -1457,7 +1457,9 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
             item.state = QueueState::Parked;
             item.parked_from = Some(queue::ParkedFrom::Run);
             item.parked_reason = Some("not ready".to_string());
-            item.check = Some(conductor_core::test_helpers::queue_fixture::check(queue::CheckState::Held));
+            item.check = Some(conductor_core::test_helpers::queue_fixture::check(
+                queue::CheckState::Held,
+            ));
         })
         .unwrap();
 

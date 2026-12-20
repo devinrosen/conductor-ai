@@ -274,7 +274,6 @@ impl WaitSource for QueueItemSource<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_helpers::queue_fixture::check;
     use super::*;
     use crate::queue::person::person_request;
     use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
@@ -285,6 +284,7 @@ mod tests {
         AlreadyFixed, BeingFixed, ItemCheck, ParkedFrom, QueueStatusAfter, RetryAction,
         RetryOption, SignOff, WaitingForSlot,
     };
+    use crate::test_helpers::queue_fixture::check;
     use crate::waits::{ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind};
     use crate::workflow::WaitGateSummary;
 

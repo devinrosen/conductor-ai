@@ -607,7 +607,9 @@ mod tests {
         let id = crate::queue::insert_item(&conn, "r1", "1");
         // An item with a check has a remembered answer to read.
         crate::queue::edit_item(&conn, &id, |item| {
-            item.check = Some(crate::test_helpers::queue_fixture::check(crate::queue::CheckState::Due));
+            item.check = Some(crate::test_helpers::queue_fixture::check(
+                crate::queue::CheckState::Due,
+            ));
         })
         .unwrap();
         lose_the_answers(&conn);
@@ -639,7 +641,9 @@ mod tests {
         crate::queue::edit_item(&conn, &id, |item| {
             item.state = crate::queue::QueueState::Parked;
             item.parked_from = Some(crate::queue::ParkedFrom::Run);
-            item.check = Some(crate::test_helpers::queue_fixture::check(crate::queue::CheckState::Held));
+            item.check = Some(crate::test_helpers::queue_fixture::check(
+                crate::queue::CheckState::Held,
+            ));
         })
         .unwrap();
         lose_the_answers(&conn);
