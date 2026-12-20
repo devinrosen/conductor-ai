@@ -470,10 +470,7 @@ pub(super) fn fill_waits_so_far(conn: &Connection, runs: &mut [ConductorWorkflow
         }
     };
     for run in runs.iter_mut().filter(|run| !run.status.is_terminal()) {
-        let stored = waits
-            .get(&run.id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let stored = waits.get(&run.id).map(Vec::as_slice).unwrap_or_default();
         let times = read_time(&run.id, &run.started_at).zip(read_waits(&run.id, stored));
         if let Some((start, waits)) = times {
             run.waits_so_far = waits_so_far(start, &waits);

@@ -1630,16 +1630,7 @@ mod tests {
                     let status = if to.is_some() { "completed" } else { "waiting" };
                     let from = format!("2025-01-01T00:{from}:00Z");
                     conductor_core::test_helpers::insert_test_wf_step(
-                        &db,
-                        &id,
-                        run,
-                        gate,
-                        "gate",
-                        status,
-                        0,
-                        &from,
-                        None,
-                        None,
+                        &db, &id, run, gate, "gate", status, 0, &from, None, None,
                     );
                     db.execute(
                         "UPDATE workflow_run_steps SET gate_type = 'human_approval', \
