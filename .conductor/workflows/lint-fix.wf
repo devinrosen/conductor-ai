@@ -31,7 +31,12 @@ workflow lint-fix {
   // rather than retrying the same tree until max_iterations (#3667). The check
   // runs after reanalyze-lint, so a no-op round whose re-lint passes ends the
   // loop normally. max_iterations still bounds rounds that change the tree
-  // without converging. Resume after a stop with --from-step workflow:lint-fix.
+  // without converging. Resume after a stop with --from-step workflow:verify
+  // when verify.wf made the call, or workflow:lint-fix when the root run did.
+  //
+  // lint-fix-done is the last step only after a successful fix, so a caller reads
+  // lint-fix.lint_fixed (#4113). With clean lint, analyze-lint is the last step
+  // and the marker is absent.
   if analyze-lint.has_lint_errors {
     do {
       max_iterations = 3
@@ -64,5 +69,10 @@ workflow lint-fix {
         }
       }
     } while reanalyze-lint.has_lint_errors
+
+    script lint-fix-done {
+      run = ".conductor/scripts/lint-fix-progress.sh"
+      env = { LINT_FIX_MODE = "done" }
+    }
   }
 }

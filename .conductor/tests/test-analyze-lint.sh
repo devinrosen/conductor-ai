@@ -234,6 +234,19 @@ assert_context_contains "Command: lint-fail swiftlint --strict"
 assert_context_contains "Trailing Whitespace Violation"
 no_cargo
 
+case_begin "commands: a lint failure is found without calling the build or test command"
+new_repo '[commands]
+build = ["lint-ok build"]
+test = ["lint-ok test"]
+lint = ["lint-fail swiftlint"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_marker has_lint_errors
+has_call "lint-fail swiftlint" || fail "calls: $(cat "$STUB_DIR/calls")"
+if has_call "lint-ok build"; then fail "the build command ran"; fi
+if has_call "lint-ok test"; then fail "the test command ran"; fi
+no_cargo
+
 case_begin "commands: a report-only lint command (|| true) passes"
 new_repo '[commands]
 lint = ["lint-fail swiftlint || true"]'
