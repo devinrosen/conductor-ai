@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use runkon_pool::PoolKey;
+use runkon_pool::{Holder, PoolKey, PoolStore as _};
 use rusqlite::{Connection, ToSql};
 use serde_json::Value;
 
@@ -95,9 +95,13 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     "items[].wait.person.claim.by.name",
 ];
 
-/// The runner fields that only a paused or stopping runner sets, for the same check of outputs
+/// The runner fields that only [`pause`] sets, for the same check of outputs
 /// taken without one.
-pub const UNSET_WITHOUT_PAUSE: &[&str] = &["runner.pause", "runner.stop_requested_at"];
+pub const UNSET_WITHOUT_PAUSE: &[&str] = &[
+    "runner.pause",
+    "runner.pools_set_live",
+    "runner.stop_requested_at",
+];
 
 /// A seeded queue.
 pub struct QueueFixture {
@@ -639,8 +643,49 @@ pub fn stop_runner(conn: &Connection) {
     queue::stop_seeded_runner(conn);
 }
 
-/// The fixture's paused variant: a queue pause with a reason and an end, and a runner asked to
-/// stop.
+/// The merge lane [`MERGING`] holds.
+const MERGE_LANE: &str = "merge:alpha/main";
+
+/// The sizes a runner with two agent slots records, and that of the agents set live to one for
+/// two hours.
+fn size_pools(conn: &Connection) {
+    let sizes = [(AGENT_POOL, 2), ("check", 1), ("merge:*", 1)];
+    let now = Utc::now();
+    let until = now + chrono::Duration::hours(2);
+    queue::pool_store(conn, &sizes)
+        .set_capacity(&PoolKey::new(AGENT_POOL), 1, Some(until), now)
+        .unwrap();
+}
+
+/// The fixture's variant for `queue pool` (#4038): the agents' pool has a live size, a holder
+/// ([`RUNNING`]'s run) and a waiter ([`ANSWERED`]'s), and [`MERGING`] holds its merge lane.
+pub fn pools(conn: &Connection, fixture: &QueueFixture) {
+    size_pools(conn);
+    let store = queue::pool_store(conn, &[]);
+    let now = Utc::now();
+    let lease = chrono::Duration::hours(AHEAD_HOURS);
+    // A run names its ticket only when it is linked to one, as the queue's runs are.
+    let run = |label: &str| {
+        let item = queue::get_item(conn, fixture.item(label)).unwrap();
+        let run = item.workflow_run_id.unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET ticket_id = ?2 WHERE id = ?1",
+            [&run, &item.ticket_id],
+        )
+        .unwrap();
+        Holder::run(run, "implement")
+    };
+    let agent = PoolKey::new(AGENT_POOL);
+    let merging = Holder::queue_item(fixture.item(MERGING), MERGE_PHASE);
+    for (pool, holder) in [(&agent, run(RUNNING)), (&PoolKey::new(MERGE_LANE), merging)] {
+        let place = store.acquire(pool, &holder, 0, lease, now).unwrap();
+        assert!(place.is_some(), "the pool {pool} is full");
+    }
+    assert!(store.join(&agent, &run(ANSWERED), 0, now).unwrap());
+}
+
+/// The fixture's paused variant: a queue pause with a reason and an end, a pool size set live,
+/// and a runner asked to stop.
 pub fn pause(conn: &Connection) {
     let request = queue::PauseRequest {
         reason: Some("cutting a release".into()),
@@ -648,6 +693,7 @@ pub fn pause(conn: &Connection) {
         let_merges_finish: false,
     };
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
+    size_pools(conn);
     queue::runner::request_stop(conn).unwrap();
 }
 

@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::SubsecRound as _;
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
 use conductor_core::config::Config;
+use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, QueueState};
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{collect_waits, AgentQuestionSource, GateSource, Wait};
@@ -17,6 +18,7 @@ use conductor_web::auth::with_auth;
 use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
 use conductor_web::origin::{localhost_origins, with_origin_check};
+use conductor_web::pools;
 use conductor_web::state::AppState;
 
 /// Spawn a test server on a random port and return the base URL.
@@ -27,6 +29,12 @@ async fn spawn_test_server() -> String {
 /// Spawn a test server with a DB setup callback invoked after migrations.
 async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
     TestServer::spawn(setup).await.base
+}
+
+/// The pool routes over the database file `db`, as `main.rs` mounts them on a loopback `port`.
+fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
+    let config = pools::http_config([127, 0, 0, 1].into(), port, &[]).unwrap();
+    pools::router(open_pools(db).unwrap(), config, token)
 }
 
 /// A running test server and the database it serves.
@@ -61,8 +69,9 @@ impl TestServer {
         let addr = listener.local_addr().unwrap();
 
         // Wired as in `main.rs`: the cross-origin write check ahead of the token check.
+        let pool_routes = pool_routes(&db_path, addr.port(), token.as_deref());
         let app = with_origin_check(
-            with_auth(app_router(), token),
+            with_auth(app_router().merge(pool_routes), token),
             localhost_origins(addr.port()),
         )
         .with_state(state);
@@ -493,6 +502,8 @@ const WORKFLOW_RUN_KEYS: &[&str] = &[
     "active_duration_ms",
     "cost_percentile",
     "duration_percentile",
+    "waited_ms",
+    "waiting_since",
 ];
 
 const STEP_KEYS: &[&str] = &[
@@ -2254,6 +2265,10 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/queue/{item_id}/move"),
     ("post", "/api/queue/pause"),
     ("post", "/api/queue/resume"),
+    ("get", "/api/pools"),
+    ("get", "/api/pools/{pool}"),
+    ("put", "/api/pools/{pool}/capacity"),
+    ("delete", "/api/pools/{pool}/capacity"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
@@ -2309,6 +2324,8 @@ async fn kept_routes_are_served() {
         let url = format!("{}{}", server.base, path.replace(['{', '}'], ""));
         let request = match *method {
             "get" => client.get(url),
+            "put" => client.put(url).header("content-type", "text/plain"),
+            "delete" => client.delete(url),
             // An empty body is refused before a handler can open or change anything.
             _ => client.post(url).header("content-type", "text/plain"),
         };
@@ -2336,7 +2353,9 @@ async fn localhost_only_marks_match_the_server() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
-    let app = app_router().with_state(state);
+    let app = app_router()
+        .merge(pool_routes(tmp.path(), 3000, None))
+        .with_state(state);
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     let doc = api_document();
 
@@ -2350,6 +2369,7 @@ async fn localhost_only_marks_match_the_server() {
         let mut request = Request::builder()
             .method(method.to_uppercase().as_str())
             .uri(path.replace(['{', '}'], ""))
+            .header("host", "localhost:3000")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
@@ -2372,7 +2392,13 @@ async fn localhost_only_marks_match_the_server() {
             "{method} {path}: left: refused, right: marked {LOCALHOST_ONLY}"
         );
         if refused {
-            assert_eq!(status, 400, "{method} {path}");
+            // The pool routes are runkon's, which answers a refused caller with a 403.
+            let expected = if path.starts_with("/api/pools") {
+                403
+            } else {
+                400
+            };
+            assert_eq!(status, expected, "{method} {path}");
         }
     }
 }
@@ -2528,6 +2554,75 @@ async fn documented_errors_match_the_server() {
             }
             assert!(body["error"].is_string(), "{case}: {body}");
         }
+    }
+}
+
+/// The same for the pool routes, whose errors have runkon's body.
+#[tokio::test]
+async fn documented_pool_errors_match_the_server() {
+    const SIZE: &str = "/api/pools/{pool}/capacity";
+    let server = TestServer::spawn(|_| {}).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{}{}", server.base, path.replace("{pool}", "nope"));
+    let put = |content_type: &str, body: &str| {
+        client
+            .put(url(SIZE))
+            .header("content-type", content_type)
+            .body(body.to_string())
+    };
+    let get = |path: &str| client.get(url(path));
+    let json_type = "application/json";
+    let doc = api_document();
+    for (method, path, request, status, code) in [
+        (
+            "get",
+            "/api/pools/{pool}",
+            get("/api/pools/{pool}"),
+            404,
+            "unknown_pool",
+        ),
+        (
+            "get",
+            "/api/pools",
+            get("/api/pools").header("host", "example.com"),
+            403,
+            "foreign_host",
+        ),
+        (
+            "put",
+            SIZE,
+            put(json_type, r#"{"capacity":1}"#),
+            404,
+            "unknown_pool",
+        ),
+        ("put", SIZE, put(json_type, "{"), 400, "malformed_body"),
+        ("put", SIZE, put(json_type, "{}"), 422, "invalid_body"),
+        (
+            "put",
+            SIZE,
+            put("text/plain", "{}"),
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            "delete",
+            SIZE,
+            client.delete(url(SIZE)),
+            404,
+            "unknown_pool",
+        ),
+    ] {
+        let case = format!("{method} {path}: {request:?}");
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{case}");
+        let documented = &doc["paths"][path][method]["responses"][status.to_string()];
+        assert_eq!(
+            documented["content"][json_type]["schema"]["$ref"], "#/components/schemas/ErrorBody",
+            "{case}"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_keys(&body, &[&["code", "message", "ids"]]);
+        assert_eq!(body["code"], code, "{case}");
     }
 }
 

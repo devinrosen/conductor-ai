@@ -31,7 +31,8 @@ WORKFLOWS="$REPO_ROOT/.conductor/workflows"
 #                    `pr merge`, state MERGED unless merge_no_effect exists
 #   pr_next.json     replaces pr.json once that has been served
 #   merge            written: the arguments of `pr merge`
-#   checks.json      `pr checks` (default [])
+#   checks.json      `pr checks --required` (default [])
+#   all_checks.json  `pr checks` without --required (default [])
 #   comments.json    `api …/issues/N/comments` (default [])
 #   comment          written: the body of `pr comment`
 #   issues/N         the title of issue N
@@ -101,7 +102,9 @@ case "$1 $2" in
     next pr
     exit 0 ;;
   "pr merge") echo "$*" > "$d/merge"; exit 0 ;;
-  "pr checks") or checks.json '[]'; exit 0 ;;
+  "pr checks")
+    case " $* " in *" --required "*) or checks.json '[]' ;; *) or all_checks.json '[]' ;; esac
+    exit 0 ;;
   "pr comment") cp "$body_file" "$d/comment"; exit 0 ;;
 esac
 echo "gh stub: unexpected call: $*" >&2
@@ -568,6 +571,108 @@ p=$(flow_output | jq -r '.release_gate_prompt')
 case "$p" in *"$(printf 'x%.0s' $(seq 1 1500))…"*) ;; *) fail "over-cap text not cut at 1500 with …: $p" ;; esac
 case "$p" in *"$(printf 'x%.0s' $(seq 1 1501))"*) fail "over-cap text kept past 1500" ;; esac
 
+# checks_ctx CHECK_RESULTS [string|object] — prior_contexts with a wait-for-release-checks entry.
+checks_ctx() {
+  jq -cn --argjson r "$1" --arg as "${2:-string}" '
+    {markers: ["checks_green"], context: "required checks green", check_results: $r}
+    | [{step: "wait-for-release-checks", context: .context, structured_output: (if $as == "string" then tojson else . end)}]'
+}
+# gate_checks CONTEXTS — run the gate and print the prompt between its Check first line and **Tests:**.
+gate_checks() {
+  gate PRIOR_CONTEXTS="$1"
+  flow_output | jq -r '.release_gate_prompt | split("\n\n**Tests:**")[0] | split("\n\n")[2:] | join("\n\n")'
+}
+UNREAD="**Checks:** Not read in this run; look at the PR."
+R_PASS='{"total":8,"passed":8,"skipped":0,"failed":[],"unfinished":[]}'
+R_SKIP='{"total":8,"passed":7,"skipped":1,"failed":[],"unfinished":[]}'
+R_FAIL='{"total":8,"passed":6,"skipped":0,"failed":[{"name":"Schema Diagram Sync","link":"https://ci/1","bucket":"fail"},{"name":"Preview","link":"https://ci/2","bucket":"cancel"}],"unfinished":[]}'
+R_OPEN='{"total":8,"passed":7,"skipped":0,"failed":[],"unfinished":[{"name":"Preview","link":"https://ci/2"}]}'
+R_BOTH='{"total":8,"passed":5,"skipped":1,"failed":[{"name":"Sync","link":"https://ci/1","bucket":"fail"}],"unfinished":[{"name":"Preview","link":"https://ci/2"}]}'
+R_NONE='{"total":0,"passed":0,"skipped":0,"failed":[],"unfinished":[]}'
+
+case_begin "release-gate-prompt: the checks section, above the tests, for each result (#4105)"
+for as in string object; do
+  assert_eq "**Checks:** All 8 checks passed." "$(gate_checks "$(checks_ctx "$R_PASS" $as)")" "all passed ($as)"
+  assert_eq "**Checks:** All 8 checks passed (1 of them skipped)." "$(gate_checks "$(checks_ctx "$R_SKIP" $as)")" "one skipped ($as)"
+  assert_eq '**Failed checks:**
+- `Schema Diagram Sync` failed, not required: https://ci/1
+- `Preview` was cancelled, not required: https://ci/2
+
+6 of 8 checks passed.' "$(gate_checks "$(checks_ctx "$R_FAIL" $as)")" "failed ($as)"
+  assert_eq '**Checks not finished:**
+- `Preview` had not finished when the wait ended, not required: https://ci/2
+
+7 of 8 checks passed.' "$(gate_checks "$(checks_ctx "$R_OPEN" $as)")" "unfinished ($as)"
+  assert_eq '**Failed checks:**
+- `Sync` failed, not required: https://ci/1
+
+**Checks not finished:**
+- `Preview` had not finished when the wait ended, not required: https://ci/2
+
+5 of 8 checks passed, 1 skipped.' "$(gate_checks "$(checks_ctx "$R_BOTH" $as)")" "failed and unfinished ($as)"
+  assert_eq "**Checks:** None were reported on this head." "$(gate_checks "$(checks_ctx "$R_NONE" $as)")" "none ($as)"
+done
+
+case_begin "release-gate-prompt: checks that weren't read are never called passed (#4105)"
+# In variables: bash 3.2 brace-expands JSON inside a nested "$(...)".
+R_PARTIAL='{"total":8}'
+R_MISMATCH='{"total":8,"passed":6,"skipped":0,"failed":[],"unfinished":[]}'
+for ctx in '[]' 'not json' \
+           '[{"step":"wait-for-release-checks","context":"required checks green on 1111111"}]' \
+           '[{"step":"wait-for-release-checks","structured_output":"not json"}]' \
+           '[{"step":"wait-for-release-checks","structured_output":"[1]"}]' \
+           "$(checks_ctx "$R_PARTIAL")" \
+           "$(checks_ctx "$R_MISMATCH")"; do
+  assert_eq "$UNREAD" "$(gate_checks "$ctx")" "section for $ctx"
+done
+
+case_begin "release-gate-prompt: the last wait-for-release-checks entry wins (#4105)"
+a=$(checks_ctx "$R_FAIL"); b=$(checks_ctx "$R_PASS")
+no_data='[{"step":"wait-for-release-checks","context":"x"}]'
+ctx=$(jq -cn --argjson a "$a" --argjson b "$b" '$a + $b')
+assert_eq "**Checks:** All 8 checks passed." "$(gate_checks "$ctx")" "pass after fail"
+ctx=$(jq -cn --argjson a "$b" --argjson b "$no_data" '$a + $b')
+assert_eq "$UNREAD" "$(gate_checks "$ctx")" "no data after pass"
+
+case_begin "release-gate-prompt: check names are flattened and only plain https links are shown (#4105)"
+odd=$(jq -cn '{total: 4, passed: 0, skipped: 0, unfinished: [], failed: [
+  {name: "a\u0060b\nc {{version}}", link: "https://ci/1", bucket: "fail"},
+  {name: "plain", link: "http://ci/2", bucket: "fail"},
+  {name: "spaced", link: "https://ci/3 **x**", bucket: "fail"},
+  {name: "none", bucket: "fail"}]}')
+assert_eq '**Failed checks:**
+- `ab c version}}` failed, not required: https://ci/1
+- `plain` failed, not required.
+- `spaced` failed, not required.
+- `none` failed, not required.
+
+0 of 4 checks passed.' "$(gate_checks "$(checks_ctx "$odd")")" "odd names and links"
+
+case_begin "wait-for-pr-checks.sh's output is what the gate prompt reads (#4105)"
+new_release release/1.2.3
+jq -nc --arg h "$(git rev-parse HEAD)" '{state: "OPEN", headRefOid: $h, baseRefName: "main", headRefName: "release/1.2.3"}' > "$STUB/pr.json"
+echo '[{"name":"Test","bucket":"pass"}]' > "$STUB/checks.json"
+wait_then_gate() { # ALL_CHECKS_JSON [ENV=VAL...] — sets SECTION
+  echo "$1" > "$STUB/all_checks.json"; shift
+  run_script wait-for-pr-checks.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" PR_NUMBER=90 WAIT_ALL_CHECKS=true \
+    POLL_INTERVAL=0 WAIT_TIMEOUT=60 "$@"
+  assert_exit 0
+  ctx=$(flow_output | jq -c '[{step: "wait-for-release-checks", context, structured_output: tojson}]')
+  SECTION=$(gate_checks "$ctx")
+}
+wait_then_gate '[{"name":"Test","bucket":"pass","link":"https://ci/t"},{"name":"Sync","bucket":"pass","link":"https://ci/s"}]'
+assert_eq "**Checks:** All 2 checks passed." "$SECTION" "all passed"
+wait_then_gate '[{"name":"Test","bucket":"pass","link":"https://ci/t"},{"name":"Sync","bucket":"fail","link":"https://ci/s"}]'
+assert_eq '**Failed checks:**
+- `Sync` failed, not required: https://ci/s
+
+1 of 2 checks passed.' "$SECTION" "failed"
+wait_then_gate '[{"name":"Test","bucket":"pass","link":"https://ci/t"},{"name":"Sync","bucket":"pending","link":"https://ci/s"}]' WAIT_TIMEOUT=0
+assert_eq '**Checks not finished:**
+- `Sync` had not finished when the wait ended, not required: https://ci/s
+
+1 of 2 checks passed.' "$SECTION" "unfinished"
+
 case_begin "release-gate-prompt: a missing head fails"
 gate HEAD_SHA= PRIOR_CONTEXTS='[]'
 assert_exit 1
@@ -762,6 +867,7 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
             "call workflow hook-release-test:call workflow hook-release-version" \
             "call workflow hook-release-version:script push-release" \
             "script push-release:script open-release-pr" \
+            "script wait-for-release-checks:script release-gate-prompt" \
             "script release-gate-prompt:gate human_review" \
             "unless human_review.rejected:script check-release-head" \
             "script check-release-head:call workflow release-merge" \
@@ -771,6 +877,8 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
     fail "expected [${pair%%:*}] before [${pair#*:}] in release.wf"
   fi
 done
+awk '/script wait-for-release-checks/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
+  | grep 'WAIT_ALL_CHECKS = "true"' >/dev/null || fail "wait-for-release-checks must wait for every check (#4105)"
 grep -E 'on_reject *= *continue' "$wf" >/dev/null || fail "the gate must continue on reject, to post the note"
 grep -E 'call workflow release-merge' "$WORKFLOWS/release.wf" >/dev/null || fail "release-merge isn't a child workflow"
 grep -E '^[[:space:]]*optional' "$WORKFLOWS/release-merge.wf" >/dev/null && fail "release-merge must not be optional"

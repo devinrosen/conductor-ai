@@ -456,6 +456,48 @@ fn mcp_queue_fixing_and_hold() {
     goldens.finish();
 }
 
+/// The goldens of `conductor-core`'s pool list, which every surface has to match.
+fn core_goldens() -> Goldens {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conductor-core");
+    Goldens::compare_only(core, "queue_contract")
+}
+
+#[test]
+fn queue_pools() {
+    const LIST: &str = "conductor_queue_pool_list";
+    const SET: &str = "conductor_queue_pool_set";
+    const RESET: &str = "conductor_queue_pool_reset";
+    let home = Home::new();
+    fx::pools(&home.conn, &home.fixture);
+    let mut goldens = goldens();
+    let mut core = core_goldens();
+    goldens.know(&home.fixture.names);
+    core.know(&home.fixture.names);
+
+    let list = home.queue_json(&["pool", "list", "--json"], 0);
+    core.check("pools", "conductor queue pool list --json", &list);
+    let mut mcp = Mcp::start(&home);
+    let reply = mcp.call(LIST, json!({}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    core.check("pools", &surface(LIST, "pools"), &reply["content"][0]);
+    core.finish();
+
+    // The agents' size comes with the usage reading, so the golden has another pool's.
+    for (name, tool, args) in [
+        (
+            "mcp-pool-set",
+            SET,
+            json!({"pool": "merge:alpha/main", "capacity": 2, "for": "1h"}),
+        ),
+        ("mcp-pool-reset", RESET, json!({"pool": "agent"})),
+        ("mcp-pool-refused", RESET, json!({"pool": "release"})),
+    ] {
+        let reply = mcp.call(tool, args);
+        goldens.check(name, &surface(tool, name), &reply);
+    }
+    goldens.finish();
+}
+
 /// The single-quoted jq program that `check-release-ready.sh` assigns to `variable`.
 fn jq_program(script: &str, variable: &str) -> String {
     let start = format!("{variable}=$(jq -r '");

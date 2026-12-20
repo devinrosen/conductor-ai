@@ -1,0 +1,43 @@
+{
+  "body": {
+    "had_override": true,
+    "pools": [
+      {
+        "capacity": 2,
+        "default_capacity": 2,
+        "holders": [
+          {
+            "holder": {
+              "kind": "run",
+              "run_id": "<run alpha#5>",
+              "step": "implement"
+            },
+            "label": "alpha#5 (ticket-to-pr)",
+            "since": "<time>"
+          }
+        ],
+        "id": "agent",
+        "is_pattern": false,
+        "key": "agent",
+        "override_capacity": null,
+        "override_until": null,
+        "sized_by": {
+          "id": "agent",
+          "key": "agent"
+        },
+        "waiters": [
+          {
+            "holder": {
+              "kind": "run",
+              "run_id": "<run alpha#7>",
+              "step": "implement"
+            },
+            "label": "alpha#7 (ticket-to-pr)",
+            "since": "<time>"
+          }
+        ]
+      }
+    ]
+  },
+  "status": 200
+}

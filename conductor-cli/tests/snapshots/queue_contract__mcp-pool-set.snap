@@ -1,0 +1,34 @@
+{
+  "content": [
+    {
+      "pools": [
+        {
+          "capacity": 2,
+          "default_capacity": null,
+          "holders": [
+            {
+              "holder": {
+                "item_id": "<item alpha#10>",
+                "kind": "queue_item",
+                "phase": "merge"
+              },
+              "label": "alpha#10",
+              "since": "<time>"
+            }
+          ],
+          "id": "merge:alpha~2Fmain",
+          "is_pattern": false,
+          "key": "merge:alpha/main",
+          "override_capacity": 2,
+          "override_until": "<time>",
+          "sized_by": {
+            "id": "merge:alpha~2Fmain",
+            "key": "merge:alpha/main"
+          },
+          "waiters": []
+        }
+      ]
+    }
+  ],
+  "isError": false
+}

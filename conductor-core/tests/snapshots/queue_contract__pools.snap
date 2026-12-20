@@ -1,0 +1,94 @@
+{
+  "pools": [
+    {
+      "capacity": 1,
+      "default_capacity": 2,
+      "holders": [
+        {
+          "holder": {
+            "kind": "run",
+            "run_id": "<run alpha#5>",
+            "step": "implement"
+          },
+          "label": "alpha#5 (ticket-to-pr)",
+          "since": "<time>"
+        }
+      ],
+      "id": "agent",
+      "is_pattern": false,
+      "key": "agent",
+      "override_capacity": 1,
+      "override_until": "<time>",
+      "sized_by": {
+        "id": "agent",
+        "key": "agent"
+      },
+      "waiters": [
+        {
+          "holder": {
+            "kind": "run",
+            "run_id": "<run alpha#7>",
+            "step": "implement"
+          },
+          "label": "alpha#7 (ticket-to-pr)",
+          "since": "<time>"
+        }
+      ]
+    },
+    {
+      "capacity": 1,
+      "default_capacity": 1,
+      "holders": [],
+      "id": "check",
+      "is_pattern": false,
+      "key": "check",
+      "override_capacity": null,
+      "override_until": null,
+      "sized_by": {
+        "id": "check",
+        "key": "check"
+      },
+      "waiters": []
+    },
+    {
+      "capacity": 1,
+      "default_capacity": 1,
+      "holders": [],
+      "id": "merge:*",
+      "is_pattern": true,
+      "key": "merge:*",
+      "override_capacity": null,
+      "override_until": null,
+      "sized_by": {
+        "id": "merge:*",
+        "key": "merge:*"
+      },
+      "waiters": []
+    },
+    {
+      "capacity": 1,
+      "default_capacity": 1,
+      "holders": [
+        {
+          "holder": {
+            "item_id": "<item alpha#10>",
+            "kind": "queue_item",
+            "phase": "merge"
+          },
+          "label": "alpha#10",
+          "since": "<time>"
+        }
+      ],
+      "id": "merge:alpha~2Fmain",
+      "is_pattern": false,
+      "key": "merge:alpha/main",
+      "override_capacity": null,
+      "override_until": null,
+      "sized_by": {
+        "id": "merge:*",
+        "key": "merge:*"
+      },
+      "waiters": []
+    }
+  ]
+}

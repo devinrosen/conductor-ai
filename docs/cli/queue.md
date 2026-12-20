@@ -22,6 +22,7 @@ Commands:
   stop     Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
   pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
   resume   End the queue pause: the runner's next poll starts the next item
+  pool     See the queue's pools, with who holds and who waits for a place, and change how many places one has while the runner goes on
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -346,6 +347,77 @@ Options:
 End the queue pause: the runner's next poll starts the next item
 
 Usage: conductor queue resume
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue pool
+
+```text
+See the queue's pools, with who holds and who waits for a place, and change how many places one has while the runner goes on
+
+Usage: conductor queue pool <COMMAND>
+
+Commands:
+  list   Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow. Needs no running queue runner
+  set    Give a pool another number of places, from the runner's next poll on. The size outlasts `queue stop` + `queue run` and wins over the config until `queue pool reset` or the end of `--for`. Lowering it stops nothing: whoever has a place keeps it until it is done. More `agent` places use up the Claude usage window faster, so that one also prints the latest usage reading
+  reset  Give a pool its size from the config back, as the queue runner last recorded it when it started
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue pool list
+
+```text
+Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow. Needs no running queue runner
+
+Usage: conductor queue pool list [OPTIONS]
+
+Options:
+      --json
+          Output JSON, the same as `GET /api/pools`
+
+  -h, --help
+          Print help
+```
+
+## conductor queue pool set
+
+```text
+Give a pool another number of places, from the runner's next poll on. The size outlasts `queue stop` + `queue run` and wins over the config until `queue pool reset` or the end of `--for`. Lowering it stops nothing: whoever has a place keeps it until it is done. More `agent` places use up the Claude usage window faster, so that one also prints the latest usage reading
+
+Usage: conductor queue pool set [OPTIONS] <POOL> <CAPACITY>
+
+Arguments:
+  <POOL>
+          The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a pattern such as `merge:*` (quote it), whose size each pool it sizes gets
+
+  <CAPACITY>
+          The number of places. 0 holds the pool: nobody gets a new place. (Only in the config does 0 count as 1)
+
+Options:
+      --for <DURATION>
+          Go back to the config's size by itself after this long: 30m, 2h, 1d (at most 30 days). Without it the size lasts until `queue pool reset`
+
+  -h, --help
+          Print help
+```
+
+## conductor queue pool reset
+
+```text
+Give a pool its size from the config back, as the queue runner last recorded it when it started
+
+Usage: conductor queue pool reset <POOL>
+
+Arguments:
+  <POOL>
+          The pool or pattern whose size was set live
 
 Options:
   -h, --help

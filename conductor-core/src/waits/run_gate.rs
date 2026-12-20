@@ -37,7 +37,7 @@ impl WaitSource for GateSource {
 
 /// The root of `run_id`'s tree: the run reached by following `parent_workflow_run_id` up. A run
 /// that isn't found is its own root.
-pub(super) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
+pub(crate) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
     let root: Option<String> = conn
         .query_row(
             &format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth DESC LIMIT 1"),

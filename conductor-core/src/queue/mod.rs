@@ -44,6 +44,8 @@
 //! `conductor queue pause` holds the queue without stopping its runner ([`pause`], #4040): runs
 //! in flight go on and are recorded, but nothing new starts until `conductor queue resume`.
 //!
+//! [`pools`] shows the pools with their holders and waiters, and sizes them live (#4038).
+//!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
 //!
@@ -86,6 +88,7 @@ pub mod parking;
 pub mod pause;
 pub mod person;
 pub(crate) mod pool_wait;
+pub mod pools;
 pub mod readiness;
 pub mod retry;
 pub mod run_wait;

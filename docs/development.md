@@ -66,7 +66,7 @@ Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-tar
 
 ## Building on an unreleased runkon
 
-The root `Cargo.toml` has a `[patch.crates-io]` section that takes every `runkon-*` crate from runkon's `release/0.21.0-alpha` branch, so that a gap conductor finds is fixed before runkon publishes it. `runkon-test-support`, which isn't on crates.io, follows the same branch in `conductor-core/Cargo.toml`.
+The root `Cargo.toml` has a `[patch.crates-io]` section that takes every `runkon-*` crate from runkon's `release/0.21.0-alpha` branch, so that a gap conductor finds is fixed before runkon publishes it. That includes `runkon-ops` and `runkon-http`, which have the pool operations and their routes. `runkon-test-support`, which isn't on crates.io, follows the same branch in `conductor-core/Cargo.toml`.
 
 - **`Cargo.lock` pins the commit,** so every build uses the same one until someone moves it. To move the pin when a part merges into the branch:
   1. Run `cargo update -p runkon-queue` (or another runkon crate).
@@ -141,11 +141,11 @@ The milestone queue's outward shapes are a contract: the iPhone app, scripts, no
 
 | Test binary | What it locks |
 |---|---|
-| `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them |
-| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold), with refusals |
-| `conductor-web/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, and the `queue_changed` event |
+| `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them, and the list of the pools |
+| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold, pool set and reset), with refusals |
+| `conductor-web/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
 
-A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. It only compares: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
+A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The list of the pools has one golden, also there: `conductor queue pool list --json`, `conductor_queue_pool_list` and `GET /api/pools` are compared with it. These tests only compare: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
 - **Where they are:** `<crate>/tests/snapshots/queue_contract__<name>.snap`, pretty-printed JSON with sorted keys.
 - **What is replaced:** IDs, by what they stand for (`<item alpha#3>`, or `<ulid>` for an ID made during the test), and times, by `<time>`. Everything else is stored as it is, `null` included.

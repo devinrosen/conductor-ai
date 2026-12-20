@@ -50,6 +50,9 @@ pub enum ConductorEvent {
     /// The queue runner's state or an unfinished item changed: fetch `/api/queue` again.
     #[serde(rename = "queue_changed")]
     QueueChanged {},
+    /// A pool's size, holders or waiters changed: fetch `/api/pools` again.
+    #[serde(rename = "pools_changed")]
+    PoolsChanged {},
 }
 
 impl ConductorEvent {
@@ -63,6 +66,7 @@ impl ConductorEvent {
             Self::WorkflowGateWaiting { .. } => "workflow_gate_waiting",
             Self::AgentStep { .. } => "agent_step",
             Self::QueueChanged {} => "queue_changed",
+            Self::PoolsChanged {} => "pools_changed",
         }
     }
 }
@@ -182,6 +186,7 @@ mod tests {
                 json!({"agentRunId": "a", "description": "d", "stepIndex": 3}),
             ),
             (ConductorEvent::QueueChanged {}, json!({})),
+            (ConductorEvent::PoolsChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -243,6 +248,7 @@ mod tests {
                 "agent_step",
             ),
             (ConductorEvent::QueueChanged {}, "queue_changed"),
+            (ConductorEvent::PoolsChanged {}, "pools_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);

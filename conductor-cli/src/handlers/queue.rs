@@ -12,10 +12,11 @@ use conductor_core::queue::{
     self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
     RunnerStatus, StatusEntry,
 };
+use conductor_core::usage::ClaudeProber;
 use conductor_core::waits::{ResourceWait, Wait};
 
 use crate::color::{self, Painter};
-use crate::commands::QueueCommands;
+use crate::commands::{PoolCommands, QueueCommands};
 use crate::helpers::truncate_str;
 use crate::queue_host::{start_runner, stop_message};
 use crate::queue_launcher::CliQueueLauncher;
@@ -197,7 +198,33 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             )?
         ),
         QueueCommands::Resume => println!("{}", crate::queue_host::resume(conn)?),
+        QueueCommands::Pool { command } => handle_pool(command, conn, config)?,
     }
+    Ok(())
+}
+
+fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Result<()> {
+    let text = match command {
+        PoolCommands::List { json } => {
+            let ops = queue::pools::open_pools_of(conn)?;
+            let list = queue::pools::list_pools(&ops, Utc::now())?;
+            if json {
+                serde_json::to_string_pretty(&list)?
+            } else {
+                crate::queue_host::render_pools(&list.pools)
+            }
+        }
+        PoolCommands::Set {
+            pool,
+            capacity,
+            for_,
+        } => {
+            let prober = ClaudeProber::from_config(config);
+            crate::queue_host::set_pool(conn, config, &pool, capacity, for_.as_deref(), &prober)?
+        }
+        PoolCommands::Reset { pool } => crate::queue_host::reset_pool(conn, &pool)?,
+    };
+    println!("{text}");
     Ok(())
 }
 
@@ -318,6 +345,12 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
             } else {
                 "approved items wait too"
             }
+        ));
+    }
+    for size in &r.pools_set_live {
+        out.push_str(&format!(
+            "\n{}",
+            crate::queue_host::describe_live_size(size)
         ));
     }
     if let Some(until) = &r.admission_hold_until {
@@ -632,6 +665,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::queue::pools::LivePoolSize;
     use conductor_core::queue::{
         BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
         SignOff, WaitingForMerge, WaitingForSlot,
@@ -775,6 +809,33 @@ mod tests {
         paused.pause.as_mut().unwrap().let_merges_finish = false;
         assert!(render_runner(&paused, now).contains("approved items wait too"));
         assert!(!render_runner(&RunnerStatus::default(), now).contains("Queue paused"));
+    }
+
+    #[test]
+    fn runner_lines_show_the_sizes_set_live() {
+        let size = |pool: &str, capacity, default_capacity, until: Option<&str>| LivePoolSize {
+            pool: pool.into(),
+            capacity,
+            default_capacity,
+            until: until.map(str::to_string),
+        };
+        let status = RunnerStatus {
+            pools_set_live: vec![
+                size("agent", 2, Some(1), Some("2026-12-17T12:00:00+00:00")),
+                size("merge:*", 0, None, None),
+            ],
+            ..Default::default()
+        };
+        let text = render_runner(&status, Utc::now());
+        assert!(
+            text.ends_with(
+                "\nPool agent: 2 places, set live until 2026-12-17T12:00:00+00:00; config: 1 (\
+                 `conductor queue pool reset agent`)\n\
+                 Pool merge:*: 0 places, set live (`conductor queue pool reset 'merge:*'`)"
+            ),
+            "{text}"
+        );
+        assert!(!render_runner(&RunnerStatus::default(), Utc::now()).contains("Pool "));
     }
 
     #[test]

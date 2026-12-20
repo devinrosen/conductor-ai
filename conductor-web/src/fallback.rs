@@ -23,7 +23,7 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// Fallback for requests no route matches: a JSON 404 under `/api`, a plain 404 elsewhere.
-async fn not_found(method: Method, uri: Uri) -> Response {
+pub(crate) async fn not_found(method: Method, uri: Uri) -> Response {
     // Clients read the JSON body to tell that a route is missing. Echo the path
     // only (not the query string) so query values aren't reflected back.
     if is_api_path(uri.path()) {

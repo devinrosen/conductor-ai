@@ -15,6 +15,10 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | anyone who can reach the server |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
 | GET | `/api/needs-you` | List what a person is asked to answer, oldest first. | reads | anyone who can reach the server |
+| GET | `/api/pools` | Every pool in use, and every configured key and pattern | reads | anyone who can reach the server |
+| GET | `/api/pools/{pool}` | One pool or pattern | reads | anyone who can reach the server |
+| DELETE | `/api/pools/{pool}/capacity` | Clear the size set on a pool or pattern, so its default applies again | **changes** | **localhost only** |
+| PUT | `/api/pools/{pool}/capacity` | Set the size of a pool or pattern, for good or until a time | **changes** | **localhost only** |
 | GET | `/api/queue` | Show the milestone queue: the runner's state and the unfinished items. | reads | anyone who can reach the server |
 | POST | `/api/queue/pause` | Pause the milestone queue without stopping its runner. | **changes** | **localhost only** |
 | POST | `/api/queue/resume` | End the milestone queue's pause: the runner's next poll starts the next item. | **changes** | **localhost only** |

@@ -6,7 +6,9 @@ use serde::Serialize;
 /// Bump it by one in the same PR as any change the app must know about: a new route it
 /// depends on, or a changed or removed response field or shape. An additive change the
 /// app can ignore needs no bump. The level only ever increases.
-pub const API_LEVEL: u32 = 1;
+///
+/// Level 2 has the pool routes and `pools_changed` (#4038).
+pub const API_LEVEL: u32 = 2;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {

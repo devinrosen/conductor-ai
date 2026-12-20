@@ -458,9 +458,11 @@ pr_checks = false   # true (the default): wait for checks to register
 - **Read from the PR's base branch only** (`origin/<base>`, fetched first), never from the worktree,
   the registered checkout or the environment, so a PR can't change it for its own merge. The PR that
   adds the setting still waits.
-- **Reported checks always count.** The setting is looked up only when no checks are reported. A
+- **Reported required checks always count.** verify-and-merge looks the setting up only when none are reported. A
   failing or running required check refuses the merge or is waited for as before, and so does a
   check that was named before a base merge. The "no checks reported" warning stays.
+- **The release run doesn't wait for a check that isn't required** when the setting is there
+  (#4105). The [release gate](#checks-at-the-release-gate) lists such a check as not finished.
 - **Falls back to waiting.** `pr_checks` takes a bare TOML bool under a `[ci]` header. The scripts
   print a note and wait on any other value or when the base can't be fetched; conductor refuses a
   `pipeline.toml` with another value or an unknown `[ci]` key.
@@ -2041,8 +2043,8 @@ stopped it.
 | `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on the tip the tests ran on. Nothing when the branch is HEAD already; refuses when the branch moved during the run. |
 | `fetch-release-changes`, `write-release-notes` | Skipped when the release PR is already open. The script gathers the merged PRs, the issues they close, the previous release's notes and the test results into one file in the git dir; the agent, the only model step the base adds, writes the notes in the previous release's format and lists the breaking changes (schema `release-notes`). |
 | `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD: the step waits up to about a minute for GitHub to show it, then refuses. Resume from this step if GitHub was only slow; run the release again if someone pushed to the branch. |
-| `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR. |
-| `release-gate-prompt`, gate `human_review` | Asks a person. The prompt: the version, the PR link, the head the answer is for, each test result, what to check first, the breaking changes, the hooks' notes and what each answer does. Timeout 72 hours. Nothing reaches the default branch without an approval. |
+| `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR, with `WAIT_ALL_CHECKS = "true"`: waits until every check on the head has finished, required or not, for up to 45 minutes. A required check that fails, or is still running then, stops the run. Any other check doesn't; the gate lists it ([below](#checks-at-the-release-gate)). |
+| `release-gate-prompt`, gate `human_review` | Asks a person. The prompt: the version, the PR link, the head the answer is for, what to check first, the [checks](#checks-at-the-release-gate), each test result, the breaking changes, the hooks' notes and what each answer does. Timeout 72 hours. Nothing reaches the default branch without an approval. |
 | `record-release-rejection` | After a rejection: posts the note on the PR (once), leaves the PR open and stops the run with the note. |
 | `check-release-head` | The PR is open, targets the default branch, and its head and the branch's are the approved head; no required check is failing or running. A PR already merged at that head passes (a resume). |
 | `release-merge` | A [replaceable](#replaceable-workflows) child: the base merges by `[release] merge_method` with `--match-head-commit`. |
@@ -2053,6 +2055,23 @@ stopped it.
 A resumed run skips what is done: the version hook must skip a commit that is already there,
 `push-release` pushes nothing twice, and `open-release-pr` reuses the PR. A second run after the
 PR was opened does the same.
+
+### Checks at the release gate
+
+Above the tests, the gate prompt says how the checks on the release PR's head ended (#4105), from
+the `check_results` that `wait-for-release-checks` puts in its output:
+
+| The prompt says | When |
+|---|---|
+| **Checks:** All 8 checks passed. | None failed and none were unfinished. Skipped ones are counted in brackets. |
+| **Failed checks:** | One line per failed or cancelled check that isn't required, with its name and link. |
+| **Checks not finished:** | One line per check that isn't required and was still running when the wait ended. |
+| **Checks:** None were reported on this head. | The PR has no checks. |
+| **Checks:** Not read in this run; look at the PR. | There is no `check_results`: a dry run, or a repo's own older copy of `wait-for-pr-checks.sh`. |
+
+The prompt is written once, so it doesn't show a check that fails while the gate waits for an
+answer. A repo with no checks, or with [`[ci] pr_checks = false`](#prs-that-run-no-ci), waits no
+longer than it would for the required checks alone.
 
 ### Hooks
 

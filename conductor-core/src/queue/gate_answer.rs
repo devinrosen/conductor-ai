@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use runkon_pool::{Holder, PoolKey, PoolStatus};
+use runkon_ops::PoolView;
+use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
 use super::runkon::item::{merge_pool, pool_of, RunKind, RunPool};
@@ -153,11 +154,11 @@ fn after_answer(conn: &Connection, run_id: &str) -> Result<AfterAnswer> {
             _ => continue,
         };
         let pool = pool_key(pool_of(kind), &row.view);
-        let pools = stores.pool_status(Utc::now())?;
+        let pools = stores.pool_views(Utc::now())?;
         let full = pools
             .iter()
-            .find(|status| status.pool == pool)
-            .is_some_and(|status| is_full(status, &row.view, &tree));
+            .find(|view| view.key == pool)
+            .is_some_and(|view| is_full(view, &row.view, &tree));
         return Ok(if full { waits } else { AfterAnswer::Continues });
     }
     Ok(AfterAnswer::Continues)
@@ -173,16 +174,16 @@ fn pool_key(pool: RunPool, item: &QueueItem) -> PoolKey {
 
 /// Whether `item`'s answered run, whose ancestors are `tree`, finds no place in the pool. A place
 /// it has, or kept while it waited, is its own.
-fn is_full(status: &PoolStatus, item: &QueueItem, tree: &HashSet<String>) -> bool {
+fn is_full(pool: &PoolView, item: &QueueItem, tree: &HashSet<String>) -> bool {
     let own = |holder: &Holder| match holder {
         Holder::Run { run_id, .. } => tree.contains(run_id),
         Holder::QueueItem { item_id, .. } => *item_id == item.id,
     };
-    if status.places.iter().any(|place| own(&place.holder)) {
+    if pool.holders.iter().any(|held| own(&held.holder)) {
         return false;
     }
-    let capacity = usize::try_from(status.capacity).unwrap_or(usize::MAX);
-    status.places.len() >= capacity
+    let capacity = usize::try_from(pool.capacity).unwrap_or(usize::MAX);
+    pool.holders.len() >= capacity
 }
 
 /// The run `run_id` and every run above it.
