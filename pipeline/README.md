@@ -1970,10 +1970,15 @@ below. A child sees only the inputs it is passed and the host variables
   `## Smokes`; without one those sections are left out. That step may also emit `fix_checks`, the
   commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
   [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
-  commit conventional-commit subjects. `precheck-tests` stays in the callers. Resume after a
-  stop with `--from-step workflow:verify`, which restarts the child fresh, also when its
-  `lint-fix` stopped. That step exists only when the resumed run called `verify` itself; when
-  `verify` ran inside another child (under `verify-and-merge`), resume without `--from-step`. A repo with its own `verify.wf` gets only the lint step that file has.
+  commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
+  `verify` or its `lint-fix`, fix the cause (commit any change you make in the worktree) and
+  resume the root run with `--from-step` set to its own step that was running when it stopped,
+  which is the outermost call that led to the stop: `workflow:verify` for ticket-to-pr's own
+  verify, `workflow:iterate-pr` when the stop was inside iterate-pr,
+  `workflow:fix-failed-verification` under `verify-and-merge` (which resets uncommitted
+  changes). That step starts fresh, even when nothing in the worktree changed. A run of
+  `verify` itself has no such call: use `--from-step workflow:lint-fix`, its first step. A repo
+  with its own `verify.wf` gets only the lint step that file has.
 - **`lint-fix`.** The base `verify` reads one optional marker, `lint_fixed`, on the last step:
   lint failed and now passes, so the formatter runs before the checks. A replacement that
   doesn't emit it must leave its fixes formatted. A repo that replaces only `lint-fix` has its
@@ -1982,8 +1987,9 @@ below. A child sees only the inputs it is passed and the host variables
   at the first round where `lint-fix-impl` leaves the worktree unchanged (HEAD, uncommitted
   changes and untracked files, compared by `lint-fix-progress.sh`) while lint still fails,
   with the agent's explanation and the lint failure in the step error (#3667). Resume after
-  a stop with `--from-step workflow:verify` or `--from-step workflow:lint-fix` when the resumed
-  run made that call itself, else without `--from-step`.
+  a stop as for `verify` above: `--from-step` names the root run's own step that was running
+  (`workflow:lint-fix` when that workflow called `lint-fix` itself). A run of `lint-fix` itself
+  uses `--from-step analyze-lint`, its first step.
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
