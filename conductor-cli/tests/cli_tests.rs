@@ -3459,6 +3459,34 @@ fn pipeline_verify_config_errors_name_the_file_and_line() {
         .code(2);
 }
 
+/// The guard that keeps a branch build off the real database asks the build with this command,
+/// so it must not open one (#4110).
+#[test]
+fn pipeline_schema_versions_prints_every_schema_and_opens_no_database() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("conductor.db");
+    let expected: String = conductor_core::db::migrations::supported_schemas()
+        .iter()
+        .map(|s| format!("{}\t{}\t{}\n", s.name, s.table, s.version))
+        .collect();
+
+    conductor_cmd(home.path())
+        .args(["pipeline", "schema-versions"])
+        .assert()
+        .success()
+        .stdout(expected.clone());
+    assert!(!db.exists(), "the command created {}", db.display());
+
+    // Opening this file would fail, so success shows that nothing opens it.
+    std::fs::write(&db, "not a database").unwrap();
+    conductor_cmd(home.path())
+        .args(["pipeline", "schema-versions"])
+        .assert()
+        .success()
+        .stdout(expected);
+    assert_eq!(std::fs::read(&db).unwrap(), b"not a database");
+}
+
 #[test]
 fn pipeline_verify_plan_prints_the_plan_from_paths() {
     let home = tempfile::tempdir().unwrap();

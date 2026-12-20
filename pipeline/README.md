@@ -964,8 +964,10 @@ for the same output: a multi-paragraph Summary loses its blank lines in the squa
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
 subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
-described above. The exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
-directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it. A base
+described above. One exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
+directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it.
+`lib-branch-home.sh` is another: it asks the branch's own build for `schema-versions`, since the
+question is what that build would do to the database, and only in a conductor checkout. A base
 script that starts calling a new subcommand also needs `min_conductor` raised with the next
 release: add the `Raise it to` line ([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
@@ -2023,13 +2025,13 @@ stopped it.
 | `hook-release-version` | The version commit, in the worktree (optional). |
 | `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on the tip the tests ran on. Nothing when the branch is HEAD already; refuses when the branch moved during the run. |
 | `fetch-release-changes`, `write-release-notes` | Skipped when the release PR is already open. The script gathers the merged PRs, the issues they close, the previous release's notes and the test results into one file in the git dir; the agent, the only model step the base adds, writes the notes in the previous release's format and lists the breaking changes (schema `release-notes`). |
-| `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD. |
+| `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD: the step waits up to about a minute for GitHub to show it, then refuses. Resume from this step if GitHub was only slow; run the release again if someone pushed to the branch. |
 | `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR, with `WAIT_ALL_CHECKS = "true"`: waits until every check on the head has finished, required or not, for up to 45 minutes. A required check that fails, or is still running then, stops the run. Any other check doesn't; the gate lists it ([below](#checks-at-the-release-gate)). |
 | `release-gate-prompt`, gate `human_review` | Asks a person. The prompt: the version, the PR link, the head the answer is for, what to check first, the [checks](#checks-at-the-release-gate), each test result, the breaking changes, the hooks' notes and what each answer does. Timeout 72 hours. Nothing reaches the default branch without an approval. |
 | `record-release-rejection` | After a rejection: posts the note on the PR (once), leaves the PR open and stops the run with the note. |
 | `check-release-head` | The PR is open, targets the default branch, and its head and the branch's are the approved head; no required check is failing or running. A PR already merged at that head passes (a resume). |
 | `release-merge` | A [replaceable](#replaceable-workflows) child: the base merges by `[release] merge_method` with `--match-head-commit`. |
-| `confirm-release-merged` | The PR is merged, at the approved head. A merge at another head fails loudly. |
+| `confirm-release-merged` | The PR is merged, at the approved head. It waits up to about a minute for GitHub to report that. A merge at another head fails loudly. |
 | `hook-release-after-merge` | The repo's steps after the merge (optional). |
 | `release-done` | Prints the merge and the steps left by hand: the `[release] after_merge` lines, then each hook's `release_manual_step`, else closing the milestone; removing the worktree last. |
 
@@ -2140,8 +2142,9 @@ in [docs/releasing.md](../docs/releasing.md).
 
 ## Known gaps
 
-Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
-`conductor-core/src/db/migrations.rs` (a no-op elsewhere). A repo without a `Cargo.toml` sets
+Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` looks for
+`conductor-core/src/db/migrations.rs` and, when it is there, compares the schema versions of the
+branch's build with the database's (elsewhere it runs no conductor and uses the real home). A repo without a `Cargo.toml` sets
 `[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
 `fmt-fix.sh` (#3625).
 

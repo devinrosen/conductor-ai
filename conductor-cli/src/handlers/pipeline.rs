@@ -124,6 +124,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             pr,
             head,
         } => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
+        PipelineCommands::SchemaVersions {} => {
+            for s in conductor_core::db::migrations::supported_schemas() {
+                println!("{}\t{}\t{}", s.name, s.table, s.version);
+            }
+            Ok(0)
+        }
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
             bail!(
                 "`pipeline bump` and `pipeline smoke` need the database and are dispatched after \
