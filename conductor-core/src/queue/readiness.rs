@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use runkon_queue::PhaseName;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
@@ -25,9 +26,9 @@ use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_and_start_holds;
-use super::store::{Stores, TicketItems};
+use super::store::{Row, Stores, TicketItems};
 use super::{
-    list_items, list_live_items, live_item_for_ticket, worktree_branch, LiveItem, QueueItem,
+    live_item_for_ticket, worktree_branch, LiveItem, QueueItem,
     QueueState, QueueStatusAfter,
 };
 use crate::config::Config;
@@ -380,6 +381,9 @@ pub struct StatusEntry {
     /// `running`, `merging` or `gated` item, else `None` (#3951). Read from the run each time,
     /// never stored: it can be ahead of the item's state, which only the runner writes.
     pub run_status: Option<WorkflowRunStatus>,
+    /// The phase the item works in next, as runkon's item says; `None` once it has none left.
+    /// The runner records a held start under it.
+    pub next_phase: Option<PhaseName>,
 }
 
 impl StatusEntry {
@@ -858,9 +862,9 @@ pub fn refresh(
     let stores = Stores::on(conn)?;
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
-    let mut items = list_items(conn)?;
-    let mut blockers = Vec::with_capacity(items.len());
-    for item in &mut items {
+    let mut rows = stores.rows(conn)?;
+    let mut blockers = Vec::with_capacity(rows.len());
+    for Row { view: item, .. } in &mut rows {
         let mut waiting_on = Vec::new();
         if is_held(item) {
             waiting_on = evaluate_with(conn, config, item, lookup, &live)?.waiting_on;
@@ -882,7 +886,7 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, items, blockers))
+    Ok(status_entries(conn, rows, blockers))
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
@@ -908,9 +912,9 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
     let stores = Stores::on(conn)?;
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
-    let mut items = list_live_items(conn)?;
-    let mut blockers = Vec::with_capacity(items.len());
-    for item in &mut items {
+    let mut rows = stores.open_rows(conn)?;
+    let mut blockers = Vec::with_capacity(rows.len());
+    for Row { view: item, .. } in &mut rows {
         let mut waiting_on = Vec::new();
         if is_held(item) {
             waiting_on = evaluate_with(conn, config, item, &StoredLookup, &live)?.waiting_on;
@@ -923,19 +927,26 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, items, blockers))
+    Ok(status_entries(conn, rows, blockers))
 }
 
-/// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
+/// Join the items of `rows`, whose states are settled, with their `blockers` (one list per item) and the
 /// gate, merge or slot each waits for, what a retry of a failed one can do, the request a
 /// person has to answer, and the one wait that follows from all of it (#3929). The runner is
 /// read once; a failed lookup is logged, and the waits that depend on it are left out.
 fn status_entries(
     conn: &Connection,
-    items: Vec<QueueItem>,
+    rows: Vec<Row>,
     blockers: Vec<Vec<WaitingOn>>,
 ) -> Vec<StatusEntry> {
     let now = Utc::now();
+    let (items, next_phases): (Vec<QueueItem>, Vec<Option<PhaseName>>) = rows
+        .into_iter()
+        .map(|row| {
+            let next_phase = row.item.next_phase().cloned();
+            (row.view, next_phase)
+        })
+        .unzip();
     let pools = Stores::on(conn)
         .and_then(|stores| stores.pool_status(now))
         .unwrap_or_else(|e| {
@@ -985,7 +996,8 @@ fn status_entries(
         .into_iter()
         .zip(blockers)
         .zip(merges)
-        .map(|((item, waiting_on), waiting_for_merge)| {
+        .zip(next_phases)
+        .map(|(((item, waiting_on), waiting_for_merge), next_phase)| {
             let ItemFacts {
                 waiting_gate,
                 waiting_for_slot,
@@ -1008,6 +1020,7 @@ fn status_entries(
                 waiting_for_merge,
                 wait: None,
                 run_status,
+                next_phase,
             }
         })
         .collect();

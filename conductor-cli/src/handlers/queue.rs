@@ -920,6 +920,7 @@ mod tests {
             person_request: None,
             wait: None,
             run_status: None,
+            next_phase: None,
         })
     }
 

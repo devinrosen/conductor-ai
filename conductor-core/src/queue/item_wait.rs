@@ -22,7 +22,6 @@ use super::check;
 use super::parking::{park_kind_at, ParkKind};
 use super::pause::QueuePause;
 use super::readiness::{snapshot, StatusEntry};
-use super::runkon::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE};
 use super::runner::RunnerStatus;
 use super::{QueueItem, QueueState};
 use crate::config::Config;
@@ -77,27 +76,27 @@ pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
         }
 }
 
-/// The phase the runner starts next for `item`, or `None` when it has none to start: a run of it
-/// goes on, or it is parked or finished.
-fn next_phase(item: &QueueItem) -> Option<&'static str> {
-    if check::is_due(item) {
-        return Some(CHECK_PHASE);
-    }
-    match item.state {
-        QueueState::Pending | QueueState::Ready if !check::awaits_check(item) => Some(RUN_PHASE),
-        QueueState::Approved => Some(MERGE_PHASE),
-        _ => None,
-    }
+/// Whether the runner has a start to make for `item`: not while a run or check of it goes on,
+/// or once it is parked or finished.
+fn has_start(item: &QueueItem) -> bool {
+    check::is_due(item)
+        || (matches!(
+            item.state,
+            QueueState::Pending | QueueState::Ready | QueueState::Approved
+        ) && !check::is_checking(item))
 }
 
-/// The wait of an `item` whose next start the runner holds. `start_holds` may be a poll old, so
-/// one counts only for the phase that `item` starts next.
-fn held_start(item: &QueueItem, start_holds: &[StartHold]) -> Option<ResourceWait> {
-    let phase = next_phase(item)?;
-    let id = item.id.parse::<ItemId>().ok()?;
+/// The wait of an `entry` whose next start the runner holds. `start_holds` may be a poll old, so
+/// one counts only for the phase that the item starts next ([`StatusEntry::next_phase`]).
+fn held_start(entry: &StatusEntry, start_holds: &[StartHold]) -> Option<ResourceWait> {
+    if !has_start(&entry.item) {
+        return None;
+    }
+    let phase = entry.next_phase.as_ref()?;
+    let id = entry.item.id.parse::<ItemId>().ok()?;
     start_holds
         .iter()
-        .find(|hold| hold.item == id && hold.phase.as_str() == phase)
+        .find(|hold| hold.item == id && hold.phase == *phase)
         .map(|hold| ResourceWait::start_held(&hold.reason))
 }
 
@@ -215,7 +214,7 @@ pub(crate) fn resource_wait(
             return Some(hold);
         }
     }
-    held_start(item, start_holds).or(ready.then_some(ResourceWait::InLine { position }))
+    held_start(entry, start_holds).or(ready.then_some(ResourceWait::InLine { position }))
 }
 
 /// The wait of every entry, in queue order and one per entry: an entry with a person request
@@ -277,6 +276,7 @@ impl WaitSource for QueueItemSource<'_> {
 mod tests {
     use super::*;
     use crate::queue::person::person_request;
+    use crate::queue::runkon::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE};
     use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
     use crate::queue::QueueItem;
     use crate::queue::RetryPlan;
@@ -343,6 +343,7 @@ mod tests {
             person_request: None,
             wait: None,
             run_status: None,
+            next_phase: None,
         }
     }
 
@@ -1008,6 +1009,14 @@ mod tests {
         }
     }
 
+    /// `e`, as an item that works in `phase` next.
+    fn planned(e: StatusEntry, phase: &str) -> StatusEntry {
+        StatusEntry {
+            next_phase: Some(phase.into()),
+            ..e
+        }
+    }
+
     /// The only entry's resource wait while `runner` holds its start in each of the phases, with
     /// the phase as the reason.
     fn held_in_every_phase(e: StatusEntry, runner: &RunnerStatus) -> Option<ResourceWait> {
@@ -1026,40 +1035,76 @@ mod tests {
         use crate::queue::CheckState;
         let pending = || held_item("1", QueueState::Pending);
         let ready = || held_item("1", QueueState::Ready);
-        for (item, phase) in [
-            (with_check(pending(), CheckState::Due), Some(CHECK_PHASE)),
-            (with_check(ready(), CheckState::Due), Some(CHECK_PHASE)),
+        for (item, next, held) in [
+            (with_check(pending(), CheckState::Due), CHECK_PHASE, true),
+            (with_check(ready(), CheckState::Due), CHECK_PHASE, true),
             // Its check goes on, so it starts nothing.
-            (with_check(pending(), CheckState::Checking), None),
-            (pending(), Some(RUN_PHASE)),
-            (ready(), Some(RUN_PHASE)),
-            (with_check(ready(), CheckState::Passed), Some(RUN_PHASE)),
-            (held_item("1", QueueState::Approved), Some(MERGE_PHASE)),
-            (held_item("1", QueueState::Running), None),
-            (held_item("1", QueueState::Gated), None),
-            (held_item("1", QueueState::Merging), None),
-            (held_item("1", QueueState::Merged), None),
+            (
+                with_check(pending(), CheckState::Checking),
+                CHECK_PHASE,
+                false,
+            ),
+            (pending(), RUN_PHASE, true),
+            (ready(), RUN_PHASE, true),
+            (with_check(ready(), CheckState::Passed), RUN_PHASE, true),
+            (held_item("1", QueueState::Approved), MERGE_PHASE, true),
+            (held_item("1", QueueState::Running), RUN_PHASE, false),
+            (held_item("1", QueueState::Gated), RUN_PHASE, false),
+            (held_item("1", QueueState::Merging), MERGE_PHASE, false),
+            (held_item("1", QueueState::Merged), MERGE_PHASE, false),
         ] {
             let what = format!("{} {:?}", item.state, item.check_state());
             assert_eq!(
-                held_in_every_phase(entry(item), &running()),
-                phase.map(ResourceWait::start_held),
+                held_in_every_phase(planned(entry(item), next), &running()),
+                held.then(|| ResourceWait::start_held(next)),
                 "{what}"
             );
         }
         // Another item's hold isn't this one's.
         let other = [start_hold("2", RUN_PHASE, "not yet")];
-        let got = waits_held(&[entry(ready())], Some(&running()), &other, &[]);
+        let e = planned(entry(ready()), RUN_PHASE);
+        let got = waits_held(&[e], Some(&running()), &other, &[]);
         assert_eq!(
             got[0].1,
             Wait::Resource(ResourceWait::InLine { position: 1 })
         );
     }
 
+    /// The phase a hold is matched by is the one runkon's stored item gives.
+    #[test]
+    fn a_held_start_is_matched_by_the_stored_items_next_phase() {
+        use crate::queue::{insert_item, seed_runner, seed_start_hold, set_state};
+        let conn = crate::test_helpers::create_test_conn();
+        let id = insert_item(&conn, "r1", "1");
+        for (state, phase) in [
+            (QueueState::Pending, RUN_PHASE),
+            (QueueState::Approved, MERGE_PHASE),
+        ] {
+            set_state(&conn, &id, state, None).unwrap();
+            for held in [CHECK_PHASE, RUN_PHASE, MERGE_PHASE] {
+                // A new runner, so that only this hold is recorded.
+                let lease = chrono::Duration::minutes(5);
+                seed_runner(&conn, std::process::id(), "test", lease);
+                seed_start_hold(&conn, &id, held, "not yet");
+                let entry = snapshot(&conn, &Config::default()).unwrap().remove(0);
+                assert_eq!(
+                    entry.next_phase.as_ref().map(|p| p.as_str()),
+                    Some(phase),
+                    "{state}"
+                );
+                assert_eq!(
+                    entry.wait == Some(Wait::Resource(ResourceWait::start_held("not yet"))),
+                    held == phase,
+                    "{state}, held in {held}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_held_start_comes_after_every_more_specific_wait() {
-        let approved = || entry(held_item("1", QueueState::Approved));
-        let ready = || entry(held_item("1", QueueState::Ready));
+        let approved = || planned(entry(held_item("1", QueueState::Approved)), MERGE_PHASE);
+        let ready = || planned(entry(held_item("1", QueueState::Ready)), RUN_PHASE);
         let merge = ResourceWait::merge_of("alpha#9".into(), Some(7));
 
         let mut blocked = entry(held_item("1", QueueState::Pending));
@@ -1129,8 +1174,8 @@ mod tests {
     #[test]
     fn an_item_whose_start_is_held_takes_no_place_in_line() {
         let entries = [
-            entry(held_item("1", QueueState::Ready)),
-            entry(held_item("2", QueueState::Ready)),
+            planned(entry(held_item("1", QueueState::Ready)), RUN_PHASE),
+            planned(entry(held_item("2", QueueState::Ready)), RUN_PHASE),
         ];
         let holds = [start_hold("1", RUN_PHASE, "alpha#9's run\njust ended")];
         let got: Vec<_> = waits_held(&entries, Some(&running()), &holds, &[])
