@@ -40,10 +40,10 @@ workflow lint-fix {
   // rather than retrying the same tree until max_iterations (#3667). The check
   // runs after reanalyze-lint, so a no-op round whose re-lint passes ends the
   // loop normally. max_iterations still bounds rounds that change the tree
-  // without converging. After a stop, fix the cause (commit any worktree change) and
-  // resume the root run with --from-step set to its own step that was running when it
-  // stopped, the outermost call that led there. A run of lint-fix itself:
-  // --from-step analyze-lint (see lint-fix-progress.sh).
+  // without converging. After a stop, fix the cause and resume the root run with
+  // --from-step set to its own step that was running when it stopped, the outermost
+  // call that led there. A run of lint-fix itself: --from-step analyze-lint (see
+  // lint-fix-progress.sh). Under verify-and-merge, push the fix and start a new run instead.
   //
   // lint-fix-done is the last step only after a successful fix, so a caller reads
   // lint-fix.lint_fixed (#4113). With clean lint, analyze-lint is the last step

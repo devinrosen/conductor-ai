@@ -53,9 +53,10 @@ assert_stderr_contains "made no change in round 1"
 assert_stderr_contains "$IMPL"
 assert_stderr_contains "FAIL: clippy again"
 assert_stderr_contains "the outermost call that led here"
-for step in workflow:verify workflow:iterate-pr workflow:fix-failed-verification analyze-lint workflow:lint-fix; do
+for step in workflow:verify workflow:iterate-pr analyze-lint workflow:lint-fix; do
   assert_stderr_contains "--from-step $step"
 done
+assert_stderr_contains "Under verify-and-merge, push the fix and start a new run instead."
 
 case_begin "check accepts structured_output as an object"
 pc=$({ entry lint-fix-snapshot 0 "$LINT" "$snap"; entry lint-fix-impl 0 "$IMPL"; entry reanalyze-lint 0 "$RELINT"; } | arr | jq -c 'map(if .step == "lint-fix-snapshot" then .structured_output |= fromjson else . end)')

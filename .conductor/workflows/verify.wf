@@ -8,10 +8,10 @@
 //   - lint-fix runs first (#4113), so a lint error is fixed by its cheap agent before any
 //     build or test. Clean lint calls no agent. When it fixed something, its last step
 //     emits `lint_fixed` and the formatter runs before the checks. A lint error it can't
-//     fix fails this workflow. To resume, fix the cause (commit any worktree change) and
-//     resume the root run with --from-step set to its own step that was running when it
-//     stopped, the outermost call that led there (e.g. workflow:verify, workflow:iterate-pr,
-//     workflow:fix-failed-verification). A run of verify itself: workflow:lint-fix.
+//     fix fails this workflow. To resume, fix the cause and resume the root run with
+//     --from-step set to its own step that was running when it stopped, the outermost call
+//     that led there (e.g. workflow:verify, workflow:iterate-pr). A run of verify itself:
+//     workflow:lint-fix. Under verify-and-merge, push the fix and start a new run instead.
 //     Code that doesn't compile is not a lint error here (compile_errors = "defer"):
 //     it goes on to verify and fix-verify.
 //   - A step named `verify` whose structured output has verify.sh's shape (`passed`,

@@ -31,13 +31,12 @@
 #   those of the child's last step). verify.wf runs the formatter on it (#4113).
 #   Needs no PRIOR_CONTEXTS. Always exits 0.
 #
-# After a stop, fix the cause (commit any change you make in the worktree) and resume the
-# root run with --from-step set to its own step that was running when it stopped, which is
-# the outermost call that led to the stop: workflow:verify for ticket-to-pr's own verify,
-# workflow:iterate-pr when the stop was inside iterate-pr, workflow:fix-failed-verification
-# under verify-and-merge. That step starts fresh, even when the worktree didn't change. A
-# run of lint-fix itself has no such call: --from-step analyze-lint, its first step (a run
-# of verify itself: workflow:lint-fix).
+# After a stop, fix the cause and resume the root run with --from-step set to its own step
+# that was running when it stopped, which is the outermost call that led to the stop:
+# workflow:verify for ticket-to-pr's own verify, workflow:iterate-pr when the stop was inside
+# iterate-pr. That step starts fresh, even when the worktree didn't change. A run of lint-fix
+# itself has no such call: --from-step analyze-lint, its first step (a run of verify itself:
+# workflow:lint-fix). Under verify-and-merge, push the fix and start a new run instead.
 #
 # Env: LINT_FIX_MODE (snapshot | check | done), PRIOR_CONTEXTS (JSON array of
 # {step, iteration, context, structured_output, ...}).
@@ -123,7 +122,8 @@ said=$(prior_field '(entries("lint-fix-impl") | last | .context)')
 echo "lint-fix stopped: lint-fix-impl made no change in round ${iteration:-?} while lint still fails, so another round would retry the same tree." >&2
 echo "lint-fix-impl said: ${said:-(no context)}" >&2
 echo "Lint failure: ${relint:-(reanalyze-lint gave no context)}" >&2
-echo "To continue: fix the cause (in the worktree, committing any change, or in the repo's verify config), then resume the root run (conductor_resume_run, from_step) with --from-step set to its own step that was running when it stopped: the outermost call that led here." >&2
-echo "  for example: --from-step workflow:verify (ticket-to-pr's own verify), --from-step workflow:iterate-pr (inside iterate-pr), --from-step workflow:fix-failed-verification (under verify-and-merge)" >&2
+echo "To continue: fix the cause (in the worktree or the repo's verify config), then resume the root run (conductor_resume_run, from_step) with --from-step set to its own step that was running when it stopped: the outermost call that led here." >&2
+echo "  for example: --from-step workflow:verify (ticket-to-pr's own verify), --from-step workflow:iterate-pr (inside iterate-pr)" >&2
 echo "  a run of lint-fix itself: --from-step analyze-lint; of verify itself: --from-step workflow:lint-fix" >&2
+echo "  Under verify-and-merge, push the fix and start a new run instead." >&2
 exit 1

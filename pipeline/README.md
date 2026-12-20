@@ -1971,14 +1971,14 @@ below. A child sees only the inputs it is passed and the host variables
   commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
   [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
   commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
-  `verify` or its `lint-fix`, fix the cause (commit any change you make in the worktree) and
+  `verify` or its `lint-fix`, fix the cause and
   resume the root run with `--from-step` set to its own step that was running when it stopped,
   which is the outermost call that led to the stop: `workflow:verify` for ticket-to-pr's own
-  verify, `workflow:iterate-pr` when the stop was inside iterate-pr,
-  `workflow:fix-failed-verification` under `verify-and-merge` (which resets uncommitted
-  changes). That step starts fresh, even when nothing in the worktree changed. A run of
-  `verify` itself has no such call: use `--from-step workflow:lint-fix`, its first step. A repo
-  with its own `verify.wf` gets only the lint step that file has.
+  verify, `workflow:iterate-pr` when the stop was inside iterate-pr. That step starts fresh,
+  even when nothing in the worktree changed. Under `verify-and-merge`, push the fix and start a
+  new run instead. A run of `verify` itself has no such call: use
+  `--from-step workflow:lint-fix`, its first step. A repo with its own `verify.wf` gets only the
+  lint step that file has.
 - **`lint-fix`.** The base `verify` reads one optional marker, `lint_fixed`, on the last step:
   lint failed and now passes, so the formatter runs before the checks. A replacement that
   doesn't emit it must leave its fixes formatted. A repo that replaces only `lint-fix` has its
