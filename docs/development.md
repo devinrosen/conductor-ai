@@ -85,12 +85,12 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 |---|---|
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Test** | `cargo nextest run` for the changed crates and the crates that depend on them |
+| **Test** | `cargo nextest run` for the changed crates and the crates that depend on them, with the [test time limit](#test-time-limit) |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
-| **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
+| **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
 Rulesets:
 
@@ -170,6 +170,23 @@ Tests never touch the real conductor home (`~/.conductor`).
 - **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
 - **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::open_test_db_file(path)` (a fresh temp file). Both copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
 - **Tests that spawn the `conductor` binary** build the command with `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`. It clears the environment and pins `PATH` to `/usr/bin:/bin`, so output doesn't depend on which tools (`gh`, `tmux`, `claude`) or variables (`TMUX`, `CLAUDE_PID`, `CONDUCTOR_DB_PATH`) the developer has. A test that needs a variable sets it explicitly. Without this, a test can pass locally and fail only in CI.
+
+## Test time limit
+
+A test that hangs is reported as slow (`SLOW`) after 60 seconds, then stopped and failed (`TIMEOUT`) after 5 minutes. The other tests still run. The limit is `slow-timeout` in [`.config/nextest.toml`](../.config/nextest.toml). nextest reads that file without a flag, so the limit applies in verify, the release test suite, CI and a local `cargo nextest run`. Plain `cargo test` has no limit.
+
+verify names the test in its failure list as `<crate> <test> (timed out)`. A test that a signal ended is named with the signal, for example `(SIGKILL)`.
+
+Fix or split a slow test before you give it more time: the slowest one takes about 27 seconds in CI. A test that really needs longer gets an override of its own in `.config/nextest.toml`, with a comment that says why:
+
+```toml
+# Waits for a real 6-minute lease to expire; the lease has no test clock.
+[[profile.default.overrides]]
+filter = 'test(=lease::tests::expires_after_six_minutes)'
+slow-timeout = { period = "60s", terminate-after = 8 }  # 8 minutes
+```
+
+A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run.
 
 ## Pipeline changes
 

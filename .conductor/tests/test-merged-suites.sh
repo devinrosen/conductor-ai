@@ -297,6 +297,8 @@ Test Case '-[App.LoginTests testSignIn]' failed (1.2 seconds).
 test tests::cargo_case ... FAILED
 test tests::cargo_ok ... ok
         FAIL [   0.1s] (1/3) crate tests::nextest_case
+     TIMEOUT [ 300.0s] (2/3) crate tests::nextest_hangs
+     SIGKILL [   0.1s] (3/3) crate tests::nextest_killed
 FAILED tests/t.py::test_y - AssertionError: msg
   ✕ renders the card (12 ms)
   × renders the list
@@ -304,6 +306,7 @@ FAILED tests/t.py::test_y - AssertionError: msg
 FAILED tests/t.py::test_y - AssertionError: msg
 LOG
 expected=$(printf '%s\n' 'App.LoginTests testSignIn' 'signIn()' 'tests::cargo_case' 'crate tests::nextest_case' \
+  'crate tests::nextest_hangs (timed out)' 'crate tests::nextest_killed (SIGKILL)' \
   'tests/t.py::test_y' 'renders the card' 'renders the list' 'Suite › renders the title' | LC_ALL=C sort)
 for locale in C en_US.UTF-8; do
   names=$(LC_ALL=$locale bash -c 'source "$1"; tw_failing_tests "$2"' _ "$SCRIPTS/lib-test-when.sh" "$log" | LC_ALL=C sort)

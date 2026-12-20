@@ -3,13 +3,23 @@
 # verify.sh and merged-suites.sh (#3980). Source it; it defines functions and runs nothing.
 #
 #   cmd_errors LOG          the first error-like lines of a command's log, else its tail
+#   nextest_failing LOG     every test nextest counts as failed in LOG, one per line, sorted,
+#                           unique, not capped (#4131). A test that didn't just fail carries
+#                           the reason:
+#                             FAIL, FAIL + LEAK, LEAK-FAIL   crate path::name
+#                             TIMEOUT                        crate path::name (timed out)
+#                             SIGTERM, SIGKILL, SIGABRT, …   crate path::name (SIGTERM)
+#                             ABORT SIG 40                   crate path::name (signal 40)
+#                             ABORT (Windows)                crate path::name (aborted)
+#                             XFAIL                          crate path::name (could not execute)
+#                           No duration: verify-progress.sh compares these names between runs.
 #   tw_failing_tests LOG    the failing test names a test runner printed in LOG, one per
 #                           line, sorted, unique, at most 20 (best effort; nothing when no
 #                           format below is recognised):
 #                             xcodebuild/XCTest  Test Case '-[Suite test]' failed
 #                             Swift Testing      ✘ Test name() failed
 #                             cargo test         test path::name ... FAILED
-#                             nextest            FAIL [ 0.1s] crate path::name
+#                             nextest            FAIL [ 0.1s] crate path::name (nextest_failing)
 #                             pytest             FAILED path::name
 #                             jest/vitest        ✕ name, or ● Suite › name
 #   tw_run NAME CMD REPEAT LOGDIR N
@@ -36,6 +46,25 @@ cmd_errors() {
   printf '%s' "${out}"
 }
 
+# nextest_failing LOG — see the header. SLOW, TERMINATING, LEAK and TIMEOUT-PASS aren't failures.
+# nextest prints a failing test again after its Summary line, hence the sort -u. LC_ALL=C so
+# that bytes which aren't UTF-8 in a test's output don't stop BSD sed.
+nextest_failing() {
+  LC_ALL=C sed -n -E \
+    -e 's/^[[:space:]]*(FAIL|FAIL [+] LEAK|LEAK-FAIL|TIMEOUT|XFAIL|SIG[A-Z0-9]+|ABORT SIG [0-9]+|ABORT) \[[^]]*\][[:space:]]*(\([[:space:]]*[0-9]+\/[0-9]+\)[[:space:]]*)?/\1|/' \
+    -e 't hit' \
+    -e 'd' \
+    -e ':hit' \
+    -e 's/[[:space:]]+$//' \
+    -e 's/^(FAIL|FAIL [+] LEAK|LEAK-FAIL)[|]//' \
+    -e 's/^TIMEOUT[|](.*)$/\1 (timed out)/' \
+    -e 's/^XFAIL[|](.*)$/\1 (could not execute)/' \
+    -e 's/^(SIG[A-Z0-9]+)[|](.*)$/\2 (\1)/' \
+    -e 's/^ABORT SIG ([0-9]+)[|](.*)$/\2 (signal \1)/' \
+    -e 's/^ABORT[|](.*)$/\1 (aborted)/' \
+    -e 'p' "$1" | LC_ALL=C sort -u
+}
+
 # tw_failing_tests LOG — see the header.
 tw_failing_tests() {
   {
@@ -45,8 +74,8 @@ tw_failing_tests() {
     sed -n -E 's/.*✘ Test ([^ ].*\)) (failed|recorded).*/\1/p' "$1"
     # cargo test (libtest): test tests::foo ... FAILED
     sed -n -E 's/^test ([^ ]+) \.\.\. FAILED.*/\1/p' "$1"
-    # nextest: FAIL [   0.1s] crate tests::foo (and its (1/3) retry counter)
-    sed -n -E 's/^[[:space:]]*FAIL \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//p' "$1"
+    # nextest: FAIL [   0.1s] (1/3) crate tests::foo, and its other failing statuses
+    nextest_failing "$1"
     # pytest: FAILED tests/test_x.py::test_y - AssertionError
     sed -n -E 's/^FAILED ([^ ]+::[^ ]+).*/\1/p' "$1"
     # jest/vitest: ✕ renders the card (12 ms) / × renders, and ● Suite › renders the card

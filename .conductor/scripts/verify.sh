@@ -73,6 +73,9 @@
 # failing test, validate FAIL line, failed smoke or failing script test case; the
 # check name alone for fmt, the schema tripwire and any failure whose log yields
 # no item), capped at 200 entries, and `failure_count`, the full entry count.
+# Every test nextest counts as failed is named, in the context and the signature (#4131): one
+# that ran out of time (.config/nextest.toml's slow-timeout) with ` (timed out)`, one that a
+# signal ended with the signal, e.g. ` (SIGKILL)` (nextest_failing in lib-test-when.sh).
 # Leaky tests (#3535): the names of tests nextest reports as LEAK (they left a child
 # process or handle behind) are added to that nextest check's summary, e.g.
 # `3 passed (1 leaky: conductor-cli tests::foo)` (at most 5, then `+K more`), and all
@@ -503,8 +506,13 @@ $(printf '%s\n' "${leaks}" | sed "s/^/cargo nextest -p ${crate}: /")"
       record "cargo nextest -p ${crate}" pass "${summary:-passed}"
       nextest_passed="${nextest_passed} ${crate}"
     else
-      all_failing=$(grep -E '^\s*(FAIL|LEAK-FAIL|TIMEOUT|SIGSEGV|SIGABRT) \[' "${log}" | sed -E 's/^[[:space:]]*[A-Z-]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//' | sort -u)
-      failing=$(printf '%s\n' "${all_failing}" | head -n 20 | grep . || true)
+      all_failing=$(nextest_failing "${log}")
+      # The detail shows 20 names, those with a reason (timed out, a signal) first, so that a
+      # hung test is never among the ones cut off (#4131).
+      failing=$({
+        printf '%s\n' "${all_failing}" | grep -E ' \([^()]+\)$'
+        printf '%s\n' "${all_failing}" | grep -vE ' \([^()]+\)$'
+      } | grep . | head -n 20 || true)
       if [ -n "${failing}" ]; then
         panics=$(grep -E "panicked at|assertion .* failed|left: |right: " "${log}" | head -n 20)
         record "cargo nextest -p ${crate}" fail "${summary:-tests failed}" "Failing tests:
@@ -569,7 +577,7 @@ ${panics}}" "${all_failing}"
         cargo nextest run -p "${crate}" --no-fail-fast --retries 0 "${features[@]+"${features[@]}"}" -E "${rerun_exprs[${idx}]}" > "${log}" 2>&1 || rerun_status=$?
         [ "${rerun_status}" -eq 0 ] && continue
         rerun_fail_at=${i}
-        failing=$(grep -E '^\s*(FAIL|TIMEOUT|SIGSEGV|SIGABRT) \[' "${log}" | sed -E 's/^[[:space:]]*[A-Z]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//' | sort -u | grep . || true)
+        failing=$(nextest_failing "${log}")
         if [ -n "${failing}" ]; then
           rerun_fail_names="${rerun_fail_names:+${rerun_fail_names}
 }${failing}"

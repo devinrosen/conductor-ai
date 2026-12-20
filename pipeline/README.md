@@ -1405,7 +1405,8 @@ repeat = 3                      # default 1
   other check, with that run's `Command:`, a `Failing tests:` line and its error lines, and the
   check name as its failure signature entry, so it reaches the fixing agent. The failing tests
   are picked out of the output when it has a known format (xcodebuild/XCTest, Swift Testing,
-  `cargo test`, nextest, pytest, jest/vitest); otherwise the line says they weren't recognised,
+  `cargo test`, nextest, pytest, jest/vitest), and a nextest test that timed out or that a signal
+  ended carries the reason, as in `(timed out)` or `(SIGKILL)`; otherwise the line says they weren't recognised,
   and the error lines still show the failure. A failed build (`build`, or `cargo build`)
   skips it. In command mode a PR that changes only `.conductor/` or Markdown runs no `build`,
   so a suite that needs a build does it itself (`xcodebuild test` builds).
@@ -1599,7 +1600,7 @@ isn't a member is an error). If `cargo metadata` fails, a configured `crates` li
 to directory = name with a warning, and with no list verify fails closed. conductor-ai's
 `verify.toml` reproduces its own behaviour: its four crates,
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
-and the `.conductor/` and `pipeline/` path mappings.
+and the `.conductor/`, `pipeline/` and `.config/` path mappings.
 
 `[path_crates]` covers tests that read repo files outside any crate. conductor-ai's
 `replaceable_verify.rs` loads the real `.conductor/workflows/verify.wf`, and a PR that changed
@@ -1613,7 +1614,8 @@ analyze-lint adds them to its scoped clippy runs; when no crate changed it still
 workspace. Every crate listed must be a checked crate: a non-member, or a member that `crates`
 leaves out, is an error naming the file and the crate. The cost is those crates' tests on every
 matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-core` and
-`conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR. Without the table,
+`conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR, and `.config/`, whose
+`nextest.toml` limits every test's time, to all four crates. Without the table,
 crate selection is unchanged.
 
 `[review]` decides which changed files set `has_code_changes` (all the code reviewers) and
