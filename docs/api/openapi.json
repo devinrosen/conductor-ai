@@ -875,6 +875,9 @@
             "$ref": "#/components/schemas/RunFigures"
           },
           {
+            "$ref": "#/components/schemas/RunWaitsSoFar"
+          },
+          {
             "properties": {
               "default_bot_name": {
                 "type": [
@@ -3204,6 +3207,27 @@
           "default"
         ],
         "type": "string"
+      },
+      "RunWaitsSoFar": {
+        "description": "How long a run in progress has waited so far, by the same rules as `active_duration_ms`: for a\nperson at a gate, for a free queue slot, or for a usage limit to reset, child runs included.\nThe time it has worked so far is `(waiting_since ?? now) - started_at - waited_ms`, which\nstands still while the run waits. Both fields are `null` once the run has ended.",
+        "properties": {
+          "waited_ms": {
+            "description": "The time the run has waited, in milliseconds, up to `waiting_since`, or up to now when it\nisn't waiting. Overlapping waits count once. 0 for a run that hasn't waited, `null` for a\nrun that has ended or when a time can't be read.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "waiting_since": {
+            "description": "When the wait the run is in now started (RFC 3339): the earliest one, when several are\nopen. `null` when the run isn't waiting, has ended, or when a time can't be read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "RunnerStatus": {
         "description": "The queue runner's lease and whether its process is live, as `queue status` shows it.",
