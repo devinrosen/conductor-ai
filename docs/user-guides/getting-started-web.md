@@ -60,6 +60,15 @@ A run is compared with the completed, failed and stopped runs of the same workfl
 
 **Runs from before 0.35.0:** the upgrade fills in the figures for finished runs of the last 30 days. Waits for a slot or a usage limit weren't recorded then, so `active_duration_ms` of those runs still includes them. Only the time at gates is left out.
 
+**While a run is in progress,** the same routes give two other fields, so a client can show the time it has worked so far. They count the same waits as `active_duration_ms`, child runs included, and are `null` once the run has ended.
+
+| Field | Meaning |
+|---|---|
+| `waited_ms` | How long the run has waited, up to `waiting_since`, or up to now when it isn't waiting. Overlapping waits count once |
+| `waiting_since` | When the wait it is in now started, or `null` when it isn't waiting. With several open waits, the earliest start |
+
+The working time so far is `(waiting_since ?? now) - started_at - waited_ms`. It ticks without another request and stands still while the run waits. When the run ends, use `active_duration_ms`.
+
 ### An agent step's timeline
 
 `GET /api/agent/runs/{id}/timeline` shows where an agent step's time goes, with the same numbers as the MCP server. The ID is the step's `child_run_id`. For a step that calls another workflow, `child_run_id` is a workflow run, so this route answers 404.

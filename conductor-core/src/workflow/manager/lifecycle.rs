@@ -113,6 +113,7 @@ pub fn create_workflow_run_with_targets(
         usage_limit: None,
         stop_reason: None,
         figures: Default::default(),
+        waits_so_far: Default::default(),
     })
 }
 

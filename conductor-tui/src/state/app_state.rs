@@ -1352,6 +1352,7 @@ mod tests {
             usage_limit: None,
             stop_reason: None,
             figures: Default::default(),
+            waits_so_far: Default::default(),
         }
     }
 
