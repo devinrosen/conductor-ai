@@ -19,7 +19,7 @@ use crate::state::AppState;
 /// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A
 /// gate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is
 /// asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and
-/// `pools_changed` when to fetch `/api/pools` again.
+/// `pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.
 ///
 /// A client that falls too far behind loses events and gets a `lagged` event with the data
 /// `{"missed":true}`: fetch everything again. Events aren't replayed after a reconnect either.

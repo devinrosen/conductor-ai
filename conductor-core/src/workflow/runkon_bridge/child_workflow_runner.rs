@@ -239,9 +239,11 @@ pub(crate) struct ConductorChildWorkflowRunner {
     /// The parent run's pin follower: the runner follows the worktree's pin explicitly
     /// before it resolves a child, and names a failed adoption in a miss (#3618, #3663).
     follower: Option<Arc<crate::pipeline::PinFollower>>,
-    /// The parent run's pool store, which its children take their places in. `None` outside a
-    /// queue.
+    /// The parent run's pool store, which its children take their places in. `None` for a run
+    /// with no pool.
     pools: Option<Arc<dyn runkon_pool::PoolStore>>,
+    /// The run tree was started outside the queue ([`ParentRun::outside`]).
+    outside: bool,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -262,12 +264,18 @@ impl ConductorChildWorkflowRunner {
             smoke: None,
             follower: None,
             pools: None,
+            outside: false,
         }
     }
 
-    /// The parent run's pool store.
-    pub(crate) fn with_pools(mut self, pools: Option<Arc<dyn runkon_pool::PoolStore>>) -> Self {
+    /// The parent run's pool store, and whether its run tree was started outside the queue.
+    pub(crate) fn with_pools(
+        mut self,
+        pools: Option<Arc<dyn runkon_pool::PoolStore>>,
+        outside: bool,
+    ) -> Self {
         self.pools = pools;
+        self.outside = outside;
         self
     }
 
@@ -276,6 +284,7 @@ impl ConductorChildWorkflowRunner {
         ParentRun {
             ctx,
             pools: self.pools.clone(),
+            outside: self.outside,
         }
     }
 
@@ -372,6 +381,9 @@ impl ConductorChildWorkflowRunner {
             smoke: self.smoke.clone(),
             // Set by `execute_child` from the parent run's recorded pipeline.
             pipeline: None,
+            // A child uses its root's pool, so neither is read.
+            started_by: crate::queue::assignments::Runs::Outside,
+            github_repo: None,
         }
     }
 

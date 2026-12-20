@@ -62,6 +62,7 @@ impl QueueLauncher for CliQueueLauncher {
             inputs: request.inputs.clone(),
             target_label: Some(repo.slug.clone()),
             db_path: conductor_core::db::connection_db_path(conn),
+            started_by: conductor_core::queue::assignments::Runs::Queue,
             usage_admission: match request.admitted {
                 Some(decision) => UsageAdmission::Admitted(Box::new(decision.clone())),
                 None => UsageAdmission::Check { force: false },

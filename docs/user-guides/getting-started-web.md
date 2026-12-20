@@ -145,7 +145,8 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 
 - **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. Both are accepted only from localhost (403 otherwise).
 - **Errors** have `code`, `message` and `ids`, unlike those of the other routes: decide by `code`, show `message`.
-- **`/api/events` sends `pools_changed`** within a few seconds of a change by any process. Like `queue_changed` it has no details: fetch `/api/pools` again.
+- **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes (`error`).
+- **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
 - **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. Behind a proxy, [list the proxy's name](#allow-the-tailscale-name-for-the-pool-routes).
 

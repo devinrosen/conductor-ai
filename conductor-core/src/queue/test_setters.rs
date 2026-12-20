@@ -253,6 +253,13 @@ pub fn stop_seeded_runner(conn: &Connection) {
     let _stale_when_it_exited_before = stores.queue.release_runner(&lease, Utc::now()).unwrap();
 }
 
+/// The process `pid` of conductor `build` serves the runs started outside the queue, for `lease`
+/// from now.
+pub fn seed_outside_server(conn: &Connection, pid: u32, build: &str, lease: Duration) {
+    let now = Utc::now();
+    super::outside::record_server(conn, pid, build, now, lease, now).unwrap();
+}
+
 /// The runner holds new runs for the usage limit until `until`, with `message`.
 pub fn seed_usage_hold(conn: &Connection, until: DateTime<Utc>, message: &str) {
     let mut notes = read_notes(conn).unwrap();

@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
@@ -26,29 +26,72 @@ use crate::events::{ConductorEvent, EventBus};
 use crate::fallback::not_found;
 use crate::origin::localhost_origins;
 
-/// Who may call the pool routes: whoever has the token, when there is one, and a change only
-/// from this machine. A proxy here, such as `tailscale serve`, counts as this machine.
+/// Why [`may_call`] refuses a request.
+pub(crate) enum CallRefusal {
+    /// The server has a token, and the request doesn't bring it.
+    NoToken,
+    /// A change from another machine.
+    NotLocal,
+}
+
+pub(crate) const NOT_LOCAL_MESSAGE: &str = "a pool change is only permitted from localhost";
+
+/// Who may see and change the pools and their assignments: whoever has the token, when there is
+/// one, and a change only from this machine. A proxy here, such as `tailscale serve`, counts as
+/// this machine.
+pub(crate) fn may_call(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    is_read: bool,
+    token: Option<&BearerToken>,
+) -> Result<(), CallRefusal> {
+    if let Some(token) = token {
+        if !bearer_from(headers).is_some_and(|given| token.matches(given)) {
+            return Err(CallRefusal::NoToken);
+        }
+    }
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>();
+    if !is_read && !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
+        return Err(CallRefusal::NotLocal);
+    }
+    Ok(())
+}
+
+/// [`may_call`] for runkon's routes.
 struct PoolAccess {
     token: Option<BearerToken>,
 }
 
 impl Authorizer for PoolAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
-        if let Some(token) = &self.token {
-            if !bearer_from(&request.headers).is_some_and(|given| token.matches(given)) {
-                return Err(Denied::unauthenticated("this server needs its web token"));
+        let token = self.token.as_ref();
+        match may_call(
+            &request.headers,
+            &request.extensions,
+            action.is_read(),
+            token,
+        ) {
+            Ok(()) => Ok(Actor::new("web")),
+            Err(CallRefusal::NoToken) => {
+                Err(Denied::unauthenticated("this server needs its web token"))
             }
-        }
-        if action.is_read() {
-            return Ok(Actor::new("web"));
-        }
-        match request.extensions.get::<ConnectInfo<SocketAddr>>() {
-            Some(ConnectInfo(peer)) if peer.ip().is_loopback() => Ok(Actor::new("web")),
-            _ => Err(Denied::forbidden(
-                "a pool change is only permitted from localhost",
-            )),
+            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(NOT_LOCAL_MESSAGE)),
         }
     }
+}
+
+/// The host names a server bound to `bind` answers for: this machine's, the bind address when it
+/// is a single one, and `hosts`.
+pub(crate) fn host_names(bind: IpAddr, hosts: &[String]) -> impl Iterator<Item = String> + '_ {
+    let bind = (!bind.is_unspecified()).then(|| match bind {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    });
+    LOOPBACK_HOSTS
+        .iter()
+        .map(|host| host.to_string())
+        .chain(bind)
+        .chain(hosts.iter().cloned())
 }
 
 /// Under which host names the routes answer on a server bound to `bind`: this machine's, the
@@ -57,15 +100,7 @@ impl Authorizer for PoolAccess {
 ///
 /// Refused, with a message that names the setting, when one of `hosts` can't be a host.
 pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConfig, String> {
-    let bind = (!bind.is_unspecified()).then(|| match bind {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    });
-    let names = LOOPBACK_HOSTS
-        .iter()
-        .map(|host| host.to_string())
-        .chain(bind)
-        .chain(hosts.iter().cloned());
+    let names = host_names(bind, hosts);
     let origins = localhost_origins(port);
     let origins = origins.iter().filter_map(|origin| origin.to_str().ok());
     HttpConfig::default()
@@ -106,11 +141,18 @@ async fn forward(routes: Router, request: Request) -> Response {
 }
 
 /// The host the request names.
-fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+pub(crate) fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     match headers.get(header::HOST) {
         Some(host) => Some(String::from_utf8_lossy(host.as_bytes()).into_owned()),
         None => uri.authority().map(|authority| authority.to_string()),
     }
+}
+
+pub(crate) fn foreign_host_message(host: &str) -> String {
+    format!(
+        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
+         config.toml and restart conductor-web"
+    )
 }
 
 /// The largest refusal read, in bytes. The host it names is as long as a header may be.
@@ -127,10 +169,7 @@ async fn explain_foreign_host(refusal: Response, host: &str) -> Response {
     let Some(mut error) = error.filter(|error| error.code == "foreign_host") else {
         return Response::from_parts(parts, Body::from(bytes));
     };
-    error.message = format!(
-        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
-         config.toml and restart conductor-web"
-    );
+    error.message = foreign_host_message(host);
     match serde_json::to_vec(&error) {
         Ok(json) => {
             parts.headers.remove(header::CONTENT_LENGTH);

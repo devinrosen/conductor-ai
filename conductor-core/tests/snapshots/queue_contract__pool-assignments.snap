@@ -1,0 +1,60 @@
+{
+  "assignments": [
+    {
+      "pool": "agent",
+      "repo": null,
+      "runs": "outside",
+      "source": "live",
+      "until": "<time>",
+      "workflow": "review-pr"
+    },
+    {
+      "pool": null,
+      "repo": "alpha",
+      "runs": "outside",
+      "source": "live",
+      "until": null,
+      "workflow": "review-pr"
+    },
+    {
+      "pool": "agent",
+      "repo": null,
+      "runs": "queue",
+      "source": "built_in",
+      "until": null,
+      "workflow": "ticket-to-pr"
+    },
+    {
+      "pool": "check",
+      "repo": null,
+      "runs": "queue",
+      "source": "built_in",
+      "until": null,
+      "workflow": "qualify-ticket-comment"
+    },
+    {
+      "pool": "merge:{repo}/{base}",
+      "repo": null,
+      "runs": "queue",
+      "source": "built_in",
+      "until": null,
+      "workflow": "verify-and-merge"
+    },
+    {
+      "pool": "agent",
+      "repo": null,
+      "runs": "queue",
+      "source": "built_in",
+      "until": null,
+      "workflow": "*"
+    },
+    {
+      "pool": null,
+      "repo": null,
+      "runs": "outside",
+      "source": "built_in",
+      "until": null,
+      "workflow": "*"
+    }
+  ]
+}

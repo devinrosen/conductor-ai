@@ -379,7 +379,7 @@ run that gave its place back (one merge per repo and base) takes it again before
 ticket run goes on until its next step that needs a place, such as an agent step (`[queue]
 max_concurrent`). If the pool has no free place then, the run is suspended until the queue runner
 gives it one, and that wait doesn't count towards `timeout`. A run outside the queue continues
-straight away ([Gates and slots](../queue.md#gates-and-slots)).
+straight away, unless it has [a pool assigned](../queue.md#runs-outside-the-queue-in-a-pool) ([Gates and slots](../queue.md#gates-and-slots)).
 
 ### `always`
 

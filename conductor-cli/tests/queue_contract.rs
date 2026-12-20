@@ -473,19 +473,30 @@ fn queue_pools() {
     const LIST: &str = "conductor_queue_pool_list";
     const SET: &str = "conductor_queue_pool_set";
     const RESET: &str = "conductor_queue_pool_reset";
+    const ASSIGN: &str = "conductor_queue_pool_assign";
+    const UNASSIGN: &str = "conductor_queue_pool_unassign";
     let home = Home::new();
     fx::pools(&home.conn, &home.fixture);
+    fx::assignments(&home.conn);
     let mut goldens = goldens();
     let mut core = core_goldens();
     goldens.know(&home.fixture.names);
     core.know(&home.fixture.names);
 
+    // The pools have the golden of `GET /api/pools`, and the assignments beside them that of
+    // `GET /api/pool-assignments`.
+    let mut check_list = |surface: &str, list: &Value| {
+        let part = |key: &str| json!({ key: list[key] });
+        assert_eq!(list.as_object().unwrap().len(), 2, "{surface}: {list}");
+        core.check("pools", surface, &part("pools"));
+        core.check("pool-assignments", surface, &part("assignments"));
+    };
     let list = home.queue_json(&["pool", "list", "--json"], 0);
-    core.check("pools", "conductor queue pool list --json", &list);
+    check_list("conductor queue pool list --json", &list);
     let mut mcp = Mcp::start(&home);
     let reply = mcp.call(LIST, json!({}));
     assert_eq!(reply["isError"], false, "{reply}");
-    core.check("pools", &surface(LIST, "pools"), &reply["content"][0]);
+    check_list(&surface(LIST, "pools"), &reply["content"][0]);
     core.finish();
 
     // The agents' size comes with the usage reading, so the golden has another pool's.
@@ -497,6 +508,21 @@ fn queue_pools() {
         ),
         ("mcp-pool-reset", RESET, json!({"pool": "agent"})),
         ("mcp-pool-refused", RESET, json!({"pool": "release"})),
+        (
+            "mcp-pool-assign",
+            ASSIGN,
+            json!({"workflow": "*", "pool": "people", "capacity": 2}),
+        ),
+        (
+            "mcp-pool-unassign",
+            UNASSIGN,
+            json!({"workflow": "review-pr"}),
+        ),
+        (
+            "mcp-pool-assign-refused",
+            ASSIGN,
+            json!({"workflow": "*", "pool": "none", "runs": "all"}),
+        ),
     ] {
         let reply = mcp.call(tool, args);
         goldens.check(name, &surface(tool, name), &reply);

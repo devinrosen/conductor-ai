@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use conductor_core::config::Config;
 use conductor_core::notify::{
     fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready, NotReadyTicket,
     QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs, SqliteDedupStore,
@@ -115,4 +116,23 @@ fn queue_pools() {
     goldens.check("pools", "the queue's pools", &list);
     goldens.finish();
     assert_every_field_seen("the queue's pools", &[&list], &[]);
+}
+
+#[test]
+fn pool_assignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&dir.path().join("conductor.db"));
+    let fixture = fx::seed(&conn);
+    fx::pools(&conn, &fixture);
+    fx::assignments(&conn);
+    let mut goldens = Goldens::new(env!("CARGO_MANIFEST_DIR"), "queue_contract");
+
+    let queue = Config::default().queue;
+    let overview = pools::pool_overview(&conn, &queue, chrono::Utc::now()).unwrap();
+    let mut overview = serde_json::to_value(&overview).unwrap();
+    assert!(overview["pools"].is_array(), "the pools are beside them");
+    overview.as_object_mut().unwrap().remove("pools");
+    goldens.check("pool-assignments", "the pools' workflows", &overview);
+    goldens.finish();
+    assert_every_field_seen("the pools' workflows", &[&overview], &[]);
 }

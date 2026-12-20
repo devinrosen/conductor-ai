@@ -20,6 +20,7 @@ pub(crate) mod gate_plan;
 mod helpers;
 pub(crate) mod lease;
 pub(crate) mod lifecycle;
+pub(crate) mod place;
 pub(crate) mod queries;
 pub(crate) mod recovery;
 pub(crate) mod steps;

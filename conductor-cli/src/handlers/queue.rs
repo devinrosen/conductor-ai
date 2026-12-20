@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
+use conductor_core::queue::assignments::AssignRequest;
+use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
@@ -199,6 +201,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         ),
         QueueCommands::Resume => println!("{}", crate::queue_host::resume(conn)?),
         QueueCommands::Pool { command } => handle_pool(command, conn, config)?,
+        QueueCommands::ServeOutside => serve_outside(conn, config)?,
     }
     Ok(())
 }
@@ -206,12 +209,11 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
 fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Result<()> {
     let text = match command {
         PoolCommands::List { json } => {
-            let ops = queue::pools::open_pools_of(conn)?;
-            let list = queue::pools::list_pools(&ops, Utc::now())?;
+            let overview = queue::pools::pool_overview(conn, &config.queue, Utc::now())?;
             if json {
-                serde_json::to_string_pretty(&list)?
+                serde_json::to_string_pretty(&overview)?
             } else {
-                crate::queue_host::render_pools(&list.pools)
+                crate::queue_host::render_overview(&overview)
             }
         }
         PoolCommands::Set {
@@ -223,6 +225,33 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
             crate::queue_host::set_pool(conn, config, &pool, capacity, for_.as_deref(), &prober)?
         }
         PoolCommands::Reset { pool } => crate::queue_host::reset_pool(conn, &pool)?,
+        PoolCommands::Assign {
+            workflow,
+            pool,
+            repo,
+            runs,
+            capacity,
+            for_,
+        } => {
+            let request = AssignRequest {
+                workflow,
+                pool,
+                repo,
+                runs: Some(runs.into()),
+                capacity,
+                for_,
+            };
+            crate::queue_host::assign_pool(conn, config, &request)?.message
+        }
+        PoolCommands::Unassign {
+            workflow,
+            repo,
+            runs,
+        } => {
+            let repo = repo.as_deref();
+            crate::queue_host::unassign_pool(conn, config, &workflow, repo, Some(runs.into()))?
+                .message
+        }
     };
     println!("{text}");
     Ok(())
@@ -264,6 +293,36 @@ fn render_clear_report(report: &queue::ClearReport, repo: Option<&str>) -> Strin
 /// How often a new runner tries again while a dead one's lease lasts.
 const DEAD_RUNNER_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The build this process records as the runner's or the server's.
+fn this_build() -> String {
+    format!(
+        "{} {}",
+        conductor_core::build_info::VERSION,
+        conductor_core::build_info::get().git_sha
+    )
+}
+
+/// `queue serve-outside`: give waiting runs started outside the queue their places, in this
+/// process, until none waits or a queue runner does it.
+fn serve_outside(conn: &Connection, config: &Config) -> Result<()> {
+    let db = conductor_core::db::connection_db_path(conn)
+        .context("serving waiting runs needs a database file")?;
+    // As in `run_foreground`.
+    crate::background::launch::pin_run_exe();
+    let (pid, build) = (std::process::id(), this_build());
+    println!("Serving waiting runs started outside the queue (pid {pid}, conductor {build})");
+    let end = outside::serve(&db, config, &CliQueueLauncher, pid, &build)?;
+    println!(
+        "{}",
+        match end {
+            ServeEnd::NobodyWaits => "No run started outside the queue waits any more.",
+            ServeEnd::QueueRunner => "A queue runner is running, and serves them.",
+            ServeEnd::AlreadyServed => "Another process already serves them.",
+        }
+    );
+    Ok(())
+}
+
 /// `queue run --foreground`: the runner loop, in this process.
 fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
     let _guard = conductor_core::process_registry::register_or_warn(
@@ -272,11 +331,7 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
     // Runs start from the binary this runner started from, even after a reinstall.
     crate::background::launch::pin_run_exe();
     let pid = std::process::id();
-    let build = format!(
-        "{} {}",
-        conductor_core::build_info::VERSION,
-        conductor_core::build_info::get().git_sha
-    );
+    let build = this_build();
     println!("Queue runner starting (pid {pid}, conductor {build})");
     let mut said = false;
     loop {
@@ -335,6 +390,19 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
               lag behind their runs until it runs"
             .to_string(),
     };
+    if let (Some(since), false) = (&r.queue_stopped_at, r.running) {
+        out.push_str(&format!(
+            "\nQueue stopped since {since}: nothing queued starts until `conductor queue run`"
+        ));
+    }
+    if let Some(server) = &r.outside_runner {
+        out.push_str(&format!(
+            "\nRuns started outside the queue get their pool places from pid {} (heartbeat {}), \
+             which starts nothing queued",
+            server.pid,
+            age(&Some(server.heartbeat_at.clone()))
+        ));
+    }
     if let Some(pause) = &r.pause {
         out.push_str(&format!(
             "\nQueue paused {}; runs in flight go on, {}; nothing new starts (`conductor queue \
@@ -838,6 +906,36 @@ mod tests {
             "{text}"
         );
         assert!(!render_runner(&RunnerStatus::default(), Utc::now()).contains("Pool "));
+    }
+
+    #[test]
+    fn status_names_a_stopped_queue_and_who_serves_the_other_runs() {
+        let now = Utc::now();
+        let mut status = RunnerStatus {
+            queue_stopped_at: Some("2026-12-17T12:00:00+00:00".into()),
+            outside_runner: Some(conductor_core::queue::outside::OutsideRunner {
+                pid: 77,
+                build: "test".into(),
+                started_at: now.to_rfc3339(),
+                heartbeat_at: now.to_rfc3339(),
+            }),
+            ..Default::default()
+        };
+        let text = render_runner(&status, now);
+        assert!(
+            text.contains("\nQueue stopped since 2026-12-17T12:00:00+00:00: nothing queued starts"),
+            "{text}"
+        );
+        assert!(text.contains("from pid 77 (heartbeat 0s ago)"), "{text}");
+
+        // A runner that still has to exit is shown as stopping.
+        status.running = true;
+        status.pid = Some(1);
+        assert!(!render_runner(&status, now).contains("Queue stopped"));
+        assert_eq!(
+            render_runner(&RunnerStatus::default(), now).lines().count(),
+            1
+        );
     }
 
     #[test]

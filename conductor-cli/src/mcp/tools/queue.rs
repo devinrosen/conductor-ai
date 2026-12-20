@@ -1,3 +1,4 @@
+use conductor_core::queue::assignments::{AssignRequest, RunsChoice};
 use conductor_core::queue::pools;
 use conductor_core::queue::runner;
 use conductor_core::queue::{
@@ -140,12 +141,14 @@ fn json_reply(value: conductor_core::error::Result<impl serde::Serialize>) -> Ca
     }
 }
 
-/// The queue's pools (#4038). Same JSON as `conductor queue pool list --json`.
+/// The queue's pools and which workflows use them (#4038, #4086). Same JSON as `conductor queue pool list --json`.
 pub(super) fn tool_queue_pool_list(conductor: &Conductor) -> CallToolResult {
-    json_reply(
-        pools::open_pools_of(&conductor.conn)
-            .and_then(|ops| pools::list_pools(&ops, chrono::Utc::now())),
-    )
+    let now = chrono::Utc::now();
+    json_reply(pools::pool_overview(
+        &conductor.conn,
+        &conductor.config.queue,
+        now,
+    ))
 }
 
 /// Set a pool's size live. Same as `conductor queue pool set`, with the stored usage reading for
@@ -192,6 +195,72 @@ pub(super) fn tool_queue_pool_reset(
         pools::open_pools_of(&conductor.conn)
             .and_then(|ops| pools::reset_pool_size(&ops, pool, chrono::Utc::now())),
     )
+}
+
+/// The `runs` argument, if one is given.
+fn runs_arg(args: &serde_json::Map<String, Value>) -> Result<Option<RunsChoice>, String> {
+    get_arg(args, "runs")
+        .filter(|runs| !runs.trim().is_empty())
+        .map(|runs| runs.trim().parse())
+        .transpose()
+}
+
+/// Choose the pool of a workflow's runs. Same as `conductor queue pool assign`.
+pub(super) fn tool_queue_pool_assign(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let workflow = require_arg!(args, "workflow");
+    let pool = require_arg!(args, "pool");
+    let runs = match runs_arg(args) {
+        Ok(runs) => runs,
+        Err(e) => return tool_err(e),
+    };
+    let capacity = match args.get("capacity").filter(|given| !given.is_null()) {
+        None => None,
+        Some(_) => match get_arg_usize(args, "capacity").and_then(|n| u32::try_from(n).ok()) {
+            Some(capacity) => Some(capacity),
+            None => return tool_err("capacity must be a whole number, 0 or more"),
+        },
+    };
+    let given = |name: &str| {
+        get_arg(args, name)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let request = AssignRequest {
+        workflow: workflow.to_string(),
+        pool: pool.to_string(),
+        repo: given("repo"),
+        runs,
+        capacity,
+        for_: given("for"),
+    };
+    json_reply(crate::queue_host::assign_pool(
+        &conductor.conn,
+        &conductor.config,
+        &request,
+    ))
+}
+
+/// Remove a live assignment. Same as `conductor queue pool unassign`.
+pub(super) fn tool_queue_pool_unassign(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let workflow = require_arg!(args, "workflow");
+    let runs = match runs_arg(args) {
+        Ok(runs) => runs,
+        Err(e) => return tool_err(e),
+    };
+    let repo = get_arg(args, "repo").filter(|repo| !repo.trim().is_empty());
+    json_reply(crate::queue_host::unassign_pool(
+        &conductor.conn,
+        &conductor.config,
+        workflow,
+        repo,
+        runs,
+    ))
 }
 
 pub(super) fn tool_queue_add(

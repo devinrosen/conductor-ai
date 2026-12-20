@@ -491,19 +491,25 @@ pub enum QueueCommands {
     /// End the queue pause: the runner's next poll starts the next item
     Resume,
     /// See the queue's pools, with who holds and who waits for a place, and change how many
-    /// places one has while the runner goes on
+    /// places one has, and which workflows use it, while the runner goes on
     Pool {
         #[command(subcommand)]
         command: PoolCommands,
     },
+    /// Give the runs started outside the queue their pool places while no queue runner is
+    /// running, until none waits (internal: conductor starts it itself)
+    #[command(hide = true)]
+    ServeOutside,
 }
 
 #[derive(Subcommand)]
 pub enum PoolCommands {
     /// Show every pool: its size and where that comes from, and who has or waits for a place,
-    /// each with its ticket or workflow. Needs no running queue runner
+    /// each with its ticket or workflow, and which workflows use it: set live, by the config or
+    /// built in. Needs no running queue runner
     List {
-        /// Output JSON, the same as `GET /api/pools`
+        /// Output JSON: `pools`, as in `GET /api/pools`, and `assignments`, as in
+        /// `GET /api/pool-assignments`
         #[arg(long)]
         json: bool,
     },
@@ -530,6 +536,79 @@ pub enum PoolCommands {
         /// The pool or pattern whose size was set live
         pool: String,
     },
+    /// Choose the pool in which a workflow's runs take their places, for the runs that start
+    /// from now on. It outlasts `queue stop` + `queue run` and wins over the config until `queue
+    /// pool unassign` or the end of `--for`. A run keeps the pool it started with. Of several
+    /// assignments the most specific wins: a workflow in one repo, a workflow, `*` in one repo,
+    /// `*`. Prints those that still win over the new one, with the command that changes them
+    Assign {
+        /// The workflow, such as `review-pr`, or `*` (quote it) for every workflow without an
+        /// assignment of its own
+        workflow: String,
+        /// The pool, or `none`: those runs take no place. Runs that the queue starts always have
+        /// a pool
+        pool: String,
+        /// Only for runs in this repo
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
+        /// Which runs: those the queue starts, those started outside it, or all. A run started
+        /// outside the queue takes one place per agent step, ahead of the queue's own
+        #[arg(long, value_enum, default_value_t = conductor_core::queue::assignments::RunsChoice::ASSIGN_DEFAULT.into())]
+        runs: RunsArg,
+        /// Give the pool this many places. Needed for a pool that doesn't exist yet; on another
+        /// it is `queue pool set`, with the same `--for`
+        #[arg(long, value_name = "N")]
+        capacity: Option<u32>,
+        /// Go back to the config's or the built-in assignment by itself after this long: 30m,
+        /// 2h, 1d (at most 30 days). Without it the assignment lasts until `queue pool unassign`
+        #[arg(long = "for", value_name = "DURATION")]
+        for_: Option<String>,
+    },
+    /// Remove a live assignment, so that the one of the config or the built-in one counts again
+    /// for the runs that start from now on. Without `--repo` the assignments for single repos
+    /// stay, and are printed
+    Unassign {
+        /// The workflow, or `*` (quote it)
+        workflow: String,
+        /// Remove the assignment for this repo
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
+        /// For which runs to remove it
+        #[arg(long, value_enum, default_value_t = conductor_core::queue::assignments::RunsChoice::UNASSIGN_DEFAULT.into())]
+        runs: RunsArg,
+    },
+}
+
+/// `--runs` of the pool assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RunsArg {
+    /// The runs the queue starts
+    Queue,
+    /// The runs started in any other way
+    Outside,
+    /// Both
+    All,
+}
+
+impl From<conductor_core::queue::assignments::RunsChoice> for RunsArg {
+    fn from(runs: conductor_core::queue::assignments::RunsChoice) -> Self {
+        use conductor_core::queue::assignments::RunsChoice;
+        match runs {
+            RunsChoice::Queue => Self::Queue,
+            RunsChoice::Outside => Self::Outside,
+            RunsChoice::All => Self::All,
+        }
+    }
+}
+
+impl From<RunsArg> for conductor_core::queue::assignments::RunsChoice {
+    fn from(runs: RunsArg) -> Self {
+        match runs {
+            RunsArg::Queue => Self::Queue,
+            RunsArg::Outside => Self::Outside,
+            RunsArg::All => Self::All,
+        }
+    }
 }
 
 #[derive(Subcommand)]

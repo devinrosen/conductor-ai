@@ -724,12 +724,11 @@ fn evaluate(
         return Ok(Some(build_summary(conn, &run, outcome, opts, started)?));
     }
 
-    // A run suspended for a pool place has no engine. It goes on while a queue runner runs.
-    let in_line = || -> Result<bool> {
-        Ok(crate::queue::waits_for_place(conn, run_id)?
-            && crate::queue::runner::runner_status(conn)?.running)
-    };
-    if age.is_some_and(|a| a > opts.stall_after.as_secs() as i64) && !in_line()? {
+    // A run suspended for a pool place has no engine. It goes on while a queue runner runs, or
+    // for one started outside the queue, while its server does (#4086), which this starts.
+    let in_line = crate::queue::waits_for_place(conn, run_id)?
+        && crate::queue::outside::serves_run(conn, &crate::waits::root_run_id(conn, run_id)?)?;
+    if age.is_some_and(|a| a > opts.stall_after.as_secs() as i64) && !in_line {
         return Ok(Some(build_summary(
             conn,
             &run,

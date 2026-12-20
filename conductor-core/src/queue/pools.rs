@@ -19,9 +19,10 @@ pub use runkon_ops::{
     RefusalCode, SetCapacity, Topic,
 };
 
+use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
 use super::pause::parse_length;
 use super::runkon::item::AGENT_POOL;
-use crate::config::Config;
+use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
 use crate::needs_you::{queue_item_about, run_about, RequestAbout};
@@ -32,6 +33,15 @@ use crate::waits::root_run_id;
 pub struct PoolList {
     /// Every pool in use, and every key and pattern with a size, each once, ordered by key.
     pub pools: Vec<PoolView>,
+}
+
+/// Every pool, and which workflows use which: `conductor queue pool list --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolOverview {
+    #[serde(flatten)]
+    pub pools: PoolList,
+    /// The assignments in force, as [`list_assignments`] has them.
+    pub assignments: Vec<Assignment>,
 }
 
 /// A pool whose size was set live, for `queue status`.
@@ -107,6 +117,55 @@ pub fn list_pools(pools: &PoolOps, now: DateTime<Utc>) -> Result<PoolList> {
     Ok(PoolList {
         pools: pools.list(now)?,
     })
+}
+
+/// Every pool and every assignment at `now`.
+pub fn pool_overview(
+    conn: &Connection,
+    config: &QueueConfig,
+    now: DateTime<Utc>,
+) -> Result<PoolOverview> {
+    Ok(PoolOverview {
+        pools: list_pools(&open_pools_of(conn)?, now)?,
+        assignments: list_assignments(conn, config, now)?,
+    })
+}
+
+/// What to tell a person who starts a run of `workflow` outside the queue at `now` when its pool
+/// has no free place: that the run waits, for which pool, and who has the places. `None` when the
+/// run has no pool, or a place is free.
+pub fn full_pool_note(
+    conn: &Connection,
+    config: &QueueConfig,
+    workflow: &str,
+    repo_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let Some(pool) = resolve(conn, config, workflow, repo_id, Runs::Outside, now)?.key() else {
+        return Ok(None);
+    };
+    let (places, holders) = places_of(conn, config, &pool, now)?;
+    if u32::try_from(holders.len()).is_ok_and(|held| held < places) {
+        return Ok(None);
+    }
+    let why = if places == 0 {
+        "is held, with no places".to_string()
+    } else {
+        let labels = Config::default();
+        let holders: Vec<String> = holders
+            .iter()
+            .map(|h| {
+                let label = holder_label(conn, &labels, &h.holder);
+                let label = label.unwrap_or_else(|| h.label.clone());
+                format!("{label} since {}", h.since.to_rfc3339())
+            })
+            .collect();
+        format!("is full ({})", holders.join(", "))
+    };
+    Ok(Some(format!(
+        "The pool {pool} {why}: the run waits for a place before its first agent step, ahead of \
+         queued items. `conductor queue pool list` shows the line."
+    )))
 }
 
 /// Give the pool or pattern `key` `capacity` places from `now`, for as long as `for_` says (`1h`)
@@ -228,7 +287,8 @@ mod tests {
     use runkon_pool::{PoolSpec, PoolStore as _};
 
     use super::*;
-    use crate::queue::{insert_item, item_id};
+    use crate::queue::assignments::{assign, AssignRequest, AssignmentConfig, RunsChoice};
+    use crate::queue::{fill_pool, insert_item, item_id};
     use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
     use crate::tickets::TicketSyncer;
 
@@ -330,6 +390,62 @@ mod tests {
         assert_eq!(db.label(Holder::run("gone", "lint")), "run gone");
         let gone = Holder::queue_item("gone", "merge");
         assert_eq!(db.label(gone), "queue_item gone");
+    }
+
+    #[test]
+    fn a_run_is_told_of_its_pool_only_when_there_is_no_free_place() {
+        let db = sized();
+        let config = QueueConfig::default();
+        let request = AssignRequest {
+            workflow: "review-pr".into(),
+            pool: "one".into(),
+            repo: None,
+            runs: None,
+            capacity: Some(1),
+            for_: None,
+        };
+        assign(&db.conn, &config, &request, Utc::now()).unwrap();
+        let note =
+            |workflow: &str| full_pool_note(&db.conn, &config, workflow, None, Utc::now()).unwrap();
+        assert_eq!(note("review-pr"), None, "the place is free");
+
+        insert_test_wf_run(&db.conn, "plain", "quality", "running", None);
+        fill_pool(
+            &db.conn,
+            &PoolKey::new("one"),
+            &Holder::run("plain", "lint"),
+        );
+        assert_eq!(note("iterate-pr"), None, "it has no pool");
+        let full = note("review-pr").expect("the pool is full");
+        assert!(
+            full.contains("The pool one is full (quality since "),
+            "{full}"
+        );
+
+        set_pool_size(&db.pools, "one", 0, None, Utc::now()).unwrap();
+        let held = note("review-pr").expect("the pool is held");
+        assert!(
+            held.contains("The pool one is held, with no places"),
+            "{held}"
+        );
+    }
+
+    /// `[queue.pools]` gives a pool at least one place, so one that nothing has used has room.
+    #[test]
+    fn a_pool_of_the_config_that_nothing_has_used_has_room() {
+        let db = db(&[]);
+        let config = QueueConfig {
+            pools: [("small".to_string(), 0)].into(),
+            pool_assignments: vec![AssignmentConfig {
+                workflow: "review-pr".into(),
+                repo: None,
+                runs: RunsChoice::Outside,
+                pool: "small".into(),
+            }],
+            ..QueueConfig::default()
+        };
+        let note = full_pool_note(&db.conn, &config, "review-pr", None, db.now).unwrap();
+        assert_eq!(note, None);
     }
 
     #[test]

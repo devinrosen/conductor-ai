@@ -1,7 +1,8 @@
 //! What the pools make the queue's runs wait for, read from the runs and the pools.
 //!
 //! A ticket run needs a place in the `agent` pool for each agent step, and a merge run one in
-//! its `merge:{repo}/{base}` pool, which it gives back while a person is asked something. Either
+//! its `merge:{repo}/{base}` pool, which it gives back while a person is asked something. An
+//! assignment can give either another pool ([`super::assignments`]). Either
 //! also needs one in the pool that its repo's `[resources]` name for a script step (#4094). A run
 //! that finds its pool full suspends: it is `waiting`, and its `waiting_on` names the pool. The
 //! queue runner resumes it once it has a place. The item of such a run isn't told apart in
@@ -17,7 +18,7 @@ use super::{QueueItem, QueueState};
 use crate::error::Result;
 use crate::waits::{named_pool, ResourceWait};
 use crate::workflow::helpers::person_gate_sql;
-use crate::workflow::{get_workflow_run, WaitingOn, WorkflowRunStatus};
+use crate::workflow::{get_run_place, get_workflow_run, WaitingOn, WorkflowRunStatus};
 
 /// The step of `verify-and-merge` that merges a moved base into the branch after a gate. A
 /// workflow without it would merge on a base it never saw, so its runs keep their merge place
@@ -142,12 +143,22 @@ pub(crate) fn item_slot_wait(
         return Ok(None);
     };
     let wait = slot_wait(conn, run_id)?;
-    Ok(wait.filter(|w| item.state == QueueState::Gated || !is_merge_pool(&PoolKey::new(&*w.pool))))
+    let Some(wait) = wait else { return Ok(None) };
+    if item.state == QueueState::Merging
+        && is_own_merge_pool(conn, run_id, &PoolKey::new(&*wait.pool))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(wait))
 }
 
-/// Whether the places in `pool` are for merges.
-fn is_merge_pool(pool: &PoolKey) -> bool {
-    pool.name() == MERGE_POOL
+/// Whether the merge run `run_id` has its merge place in `pool`: the pool it started with, or for
+/// one from before that was stored (#4086), a merge pool.
+fn is_own_merge_pool(conn: &Connection, run_id: &str, pool: &PoolKey) -> Result<bool> {
+    Ok(match get_run_place(conn, run_id)?.pool {
+        Some(own) => own == *pool,
+        None => pool.name() == MERGE_POOL,
+    })
 }
 
 /// The step and time of the gate that a person answered last in the waiting run, when no other
@@ -249,9 +260,12 @@ pub(crate) fn held_merge<'a>(
     let Some(run_id) = item.merge_run_id.as_deref() else {
         return Ok(None);
     };
-    let Some(wait) = pool_wait(conn, run_id)?.filter(|wait| is_merge_pool(&wait.pool)) else {
+    let Some(wait) = pool_wait(conn, run_id)? else {
         return Ok(None);
     };
+    if !is_own_merge_pool(conn, run_id, &wait.pool)? {
+        return Ok(None);
+    }
     let Some(ahead) = merge_ahead_in_pool(items, pools, &wait.pool, item) else {
         return Ok(None);
     };
