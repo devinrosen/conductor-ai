@@ -413,4 +413,36 @@ mod tests {
             message: "over the 5-hour threshold".into(),
         }
     }
+
+    /// A refusal by the 7-day window, with no 5-hour check.
+    fn seven_day_refusal(
+        resets_at: Option<DateTime<Utc>>,
+    ) -> super::super::admission::AdmissionDecision {
+        use super::super::admission::*;
+        AdmissionDecision {
+            reason: AdmissionReason::SevenDayOver,
+            five_hour: None,
+            seven_day: Some(WindowCheck {
+                estimated_pct: 96.0,
+                k: 0.5,
+                projected_points: 0.5,
+                projected_pct: 96.5,
+                threshold_pct: 95.0,
+                resets_at: resets_at.map(|t| t.to_rfc3339()),
+                resets_at_local: None,
+            }),
+            message: "over the 7-day threshold".into(),
+            ..refusal()
+        }
+    }
+
+    #[test]
+    fn refusal_reset_is_the_seven_day_reset_without_a_five_hour_check() {
+        let reset = at(400_000);
+        assert_eq!(
+            refusal_reset(&seven_day_refusal(Some(reset)), at(0)),
+            Some(reset)
+        );
+        assert_eq!(refusal_reset(&seven_day_refusal(None), at(0)), None);
+    }
 }

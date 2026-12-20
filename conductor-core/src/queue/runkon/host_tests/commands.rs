@@ -5,7 +5,7 @@ use super::retries::{already_fixed_with_a_dependent, first_run_failed, parked_ch
 use super::*;
 use crate::queue::runner::{
     clear_holds, empty_summary, request_stop, runner_status, start_failure_is_transient,
-    withdraw_stop, ParkedBuckets, StopWithdrawn,
+    withdraw_stop, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
 };
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
@@ -134,6 +134,49 @@ fn clearing_the_holds_makes_the_next_launch_checked_again() {
     f.fake().refuse.clear();
     f.settle();
     assert_eq!(f.state(1), QueueState::Running);
+}
+
+#[test]
+fn a_seven_day_refusal_without_a_five_hour_reading_holds_until_the_seven_day_reset() {
+    let f = Fixture::new(1);
+    let reset = f.now.get() + Duration::days(4);
+    f.fake().seven_day_only = true;
+    f.fake().refuse.insert(DEFAULT_WORKFLOW.into(), Some(reset));
+    f.settle();
+    let held_until = || runner_status(&f.conn).unwrap().admission_hold_until;
+    assert_eq!(held_until(), Some(reset.to_rfc3339()));
+
+    f.advance(Duration::days(3).num_seconds());
+    f.settle();
+    assert_eq!(held_until(), Some(reset.to_rfc3339()));
+    assert_eq!(
+        f.asked_about(DEFAULT_WORKFLOW),
+        1,
+        "not asked while it holds"
+    );
+    assert_eq!(f.state(1), QueueState::Ready);
+    assert_eq!(f.runs(), 0);
+
+    f.fake().refuse.clear();
+    f.advance(Duration::days(1).num_seconds());
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+}
+
+#[test]
+fn a_seven_day_refusal_without_any_reset_time_holds_for_the_default_time() {
+    let f = Fixture::new(1);
+    f.fake().seven_day_only = true;
+    f.fake().refuse.insert(DEFAULT_WORKFLOW.into(), None);
+    let report = f.poll();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let until = f.now.get() + Duration::seconds(DEFAULT_HOLD_SECS);
+    assert_eq!(
+        runner_status(&f.conn).unwrap().admission_hold_until,
+        Some(until.to_rfc3339())
+    );
+    assert_eq!(f.state(1), QueueState::Ready);
+    assert_eq!(f.runs(), 0);
 }
 
 #[test]

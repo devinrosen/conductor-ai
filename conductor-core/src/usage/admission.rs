@@ -45,8 +45,12 @@ pub enum AdmissionReason {
     /// `[usage] enabled = false`.
     Disabled,
     NoAgentSteps,
-    /// No usage reading and no probe result: admitted rather than blocking all work.
+    /// Neither window has a reading and the probe gave none: admitted rather than
+    /// blocking all work.
     UnknownUsage,
+    /// The 7-day estimate is within its threshold and there is no 5-hour figure to
+    /// project against.
+    NoFiveHourReading,
     FiveHourOver,
     SevenDayOver,
 }
@@ -306,6 +310,14 @@ fn message(
             AdmissionReason::UnknownUsage => {
                 "usage is unknown (no reading and the probe gave none); admitted".to_string()
             }
+            AdmissionReason::NoFiveHourReading => match seven {
+                Some(w) => format!(
+                    "there is no 5-hour reading; 7-day usage is ~{}%, within the {}% \
+                     threshold; admitted",
+                    w.estimated_pct, w.threshold_pct
+                ),
+                None => "there is no 5-hour reading; admitted".to_string(),
+            },
             AdmissionReason::ResetsBeforeEnd => match five {
                 Some(w) => format!(
                     "5-hour projection {}% is over {}%, but the window resets {} before \
@@ -356,9 +368,11 @@ fn unchecked(
 
 /// Decide whether the run fits. Pure of side effects except a probe's recorded
 /// reading. See the module docs and the ticket for the rules, applied in order:
-/// disabled, no agent steps, unknown usage (fail open), 7-day estimate over its
-/// threshold, 5-hour projection over its threshold unless the window resets
-/// before the run would end. `force` turns a refusal into `forced`.
+/// disabled, no agent steps, 7-day estimate over its threshold (with or without a
+/// 5-hour reading), 5-hour projection over its threshold unless the window resets
+/// before the run would end. With no 5-hour reading, a 7-day estimate within its
+/// threshold admits the run; with neither, usage is unknown (fail open). `force`
+/// turns a refusal into `forced`.
 pub fn decide(
     conn: &Connection,
     config: &Config,
@@ -401,13 +415,9 @@ pub fn decide(
     );
 
     let reason = match (&five, &seven) {
-        (None, _) => AdmissionReason::UnknownUsage,
-        (Some(f), s) => {
-            if s.as_ref()
-                .is_some_and(|s| s.estimated_pct > cfg.seven_day_max)
-            {
-                AdmissionReason::SevenDayOver
-            } else if f.projected_pct > cfg.five_hour_max {
+        (_, Some(s)) if s.estimated_pct > cfg.seven_day_max => AdmissionReason::SevenDayOver,
+        (Some(f), _) => {
+            if f.projected_pct > cfg.five_hour_max {
                 let resets = f.resets_at.as_deref().and_then(parse_time);
                 let end = now + Duration::seconds(size.duration_secs);
                 // A reset already in the past has been folded into the estimate.
@@ -420,6 +430,8 @@ pub fn decide(
                 AdmissionReason::Fits
             }
         }
+        (None, Some(_)) => AdmissionReason::NoFiveHourReading,
+        (None, None) => AdmissionReason::UnknownUsage,
     };
 
     let would_refuse = matches!(
@@ -655,12 +667,16 @@ pub fn render_run_admission(d: &AdmissionDecision) -> String {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
     let forced = if d.forced { ", forced" } else { "" };
-    match &d.five_hour {
-        Some(w) => format!(
+    match (&d.five_hour, &d.seven_day) {
+        (Some(w), _) => format!(
             "usage admission: {what}{forced} ({}% projected, threshold {}%)",
             w.projected_pct, w.threshold_pct
         ),
-        None => format!("usage admission: {what}{forced}"),
+        (None, Some(w)) => format!(
+            "usage admission: {what}{forced} (7-day ~{}%, threshold {}%)",
+            w.estimated_pct, w.threshold_pct
+        ),
+        (None, None) => format!("usage admission: {what}{forced}"),
     }
 }
 
@@ -922,6 +938,69 @@ mod tests {
         let d = run_decide(&conn, &config(), &req("wf", None, false), 10);
         assert!(d.admitted && !d.forced);
         assert_eq!(d.reason, AdmissionReason::UnknownUsage);
+        assert!(d.five_hour.is_none() && d.seven_day.is_none());
+        assert!(d.message.contains("usage is unknown"), "{}", d.message);
+    }
+
+    /// A reading with a 7-day figure and no 5-hour window.
+    fn setup_seven_day_only(conn: &Connection, seven: f64) {
+        let reading = parse_rate_limit_event(&json!({
+            "type":"rate_limit_event","rate_limit_info":{
+                "status":"allowed","unifiedWindows":{
+                    "seven_day":{"utilization":seven,"resetsAt":BASE + 400_000}}}}))
+        .unwrap();
+        record_reading(conn, None, &reading, at(0)).unwrap();
+    }
+
+    #[test]
+    fn refuses_over_seven_day_estimate_without_a_five_hour_reading() {
+        let conn = create_test_conn();
+        setup_seven_day_only(&conn, 0.96);
+        let d = run_decide(&conn, &config(), &req("wf", Some("r1"), false), 10);
+        assert!(!d.admitted && !d.forced);
+        assert_eq!(d.reason, AdmissionReason::SevenDayOver);
+        assert!(d.five_hour.is_none());
+        let w = d.seven_day.as_ref().unwrap();
+        assert_eq!(w.resets_at, Some(at(400_000).to_rfc3339()));
+        assert!(d.message.contains("7-day usage is ~96%"), "{}", d.message);
+        assert!(
+            d.message.contains(w.resets_at_local.as_ref().unwrap()),
+            "{}",
+            d.message
+        );
+    }
+
+    #[test]
+    fn force_admits_over_seven_day_estimate_without_a_five_hour_reading() {
+        let conn = create_test_conn();
+        setup_seven_day_only(&conn, 0.96);
+        let d = run_decide(&conn, &config(), &req("wf", Some("r1"), true), 10);
+        assert!(d.admitted && d.forced);
+        assert_eq!(d.reason, AdmissionReason::SevenDayOver);
+        assert_eq!(
+            render_run_admission(&d),
+            "usage admission: seven_day_over, forced (7-day ~96%, threshold 95%)"
+        );
+    }
+
+    #[test]
+    fn admits_under_seven_day_threshold_without_a_five_hour_reading() {
+        let conn = create_test_conn();
+        add_run(&conn, "r", "wf", "r1", 1.0, -100, 10);
+        setup_seven_day_only(&conn, 0.20);
+        let d = run_decide(&conn, &config(), &req("wf", Some("r1"), false), 10);
+        assert!(d.admitted && !d.forced);
+        assert_eq!(d.reason, AdmissionReason::NoFiveHourReading);
+        assert!(d.message.contains("no 5-hour reading"), "{}", d.message);
+        assert!(d.message.contains("~20%"), "{}", d.message);
+        assert!(!d.message.contains("unknown"), "{}", d.message);
+
+        set_run_admission(&conn, "r", &d).unwrap();
+        assert_eq!(get_run_admission(&conn, "r").unwrap(), Some(d.clone()));
+        assert_eq!(
+            render_run_admission(&d),
+            "usage admission: no_five_hour_reading (7-day ~20%, threshold 95%)"
+        );
     }
 
     #[test]
