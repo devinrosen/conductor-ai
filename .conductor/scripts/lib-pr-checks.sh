@@ -31,48 +31,51 @@
 #   failed fetch or any other value with a note on stderr.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
 
-read_required_checks() {
-  local pr="$1" repo="${2:-}" err_file rc=0
+# _read_pr_checks PR_NUMBER REPO LABEL GH_ARGS...
+#   The gh call and error handling both readers share. GH_ARGS go to gh pr checks and LABEL
+#   names the list in the error. Sets _PR_CHECKS, _PR_CHECKS_ERROR and _PR_CHECKS_NONE (true
+#   when gh said "no checks reported"), and returns as read_required_checks does.
+_read_pr_checks() {
+  local pr="$1" repo="$2" label="$3" err_file rc=0
+  shift 3
   local repo_args=()
   [ -z "${repo}" ] || repo_args=(--repo "${repo}")
-  CHECKS="[]"
-  CHECKS_ERROR=""
-  CHECKS_EMPTY_REASON="no required checks reported"
+  _PR_CHECKS="[]"
+  _PR_CHECKS_ERROR=""
+  _PR_CHECKS_NONE=false
   err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_err.XXXXXX")
-  CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} --required --json name,bucket 2>"${err_file}") || rc=$?
-  if ! printf '%s' "${CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
-    CHECKS="[]"
+  _PR_CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} "$@" 2>"${err_file}") || rc=$?
+  if ! printf '%s' "${_PR_CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    _PR_CHECKS="[]"
     if [ "${rc}" -ne 0 ] && ! grep -qiE '^no (required )?checks reported' "${err_file}"; then
-      CHECKS_ERROR="could not read required checks for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
+      _PR_CHECKS_ERROR="could not read ${label} for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
       rm -f "${err_file}"
       return 1
     fi
     if grep -qi '^no checks reported' "${err_file}"; then
-      CHECKS_EMPTY_REASON="no checks reported"
+      _PR_CHECKS_NONE=true
     fi
   fi
   rm -f "${err_file}"
   return 0
 }
 
+read_required_checks() {
+  local rc=0
+  _read_pr_checks "$1" "${2:-}" "required checks" --required --json name,bucket || rc=$?
+  CHECKS="${_PR_CHECKS}"
+  CHECKS_ERROR="${_PR_CHECKS_ERROR}"
+  CHECKS_EMPTY_REASON="no required checks reported"
+  [ "${_PR_CHECKS_NONE}" = false ] || CHECKS_EMPTY_REASON="no checks reported"
+  return "${rc}"
+}
+
 read_all_checks() {
-  local pr="$1" repo="${2:-}" err_file rc=0
-  local repo_args=()
-  [ -z "${repo}" ] || repo_args=(--repo "${repo}")
-  ALL_CHECKS="[]"
-  ALL_CHECKS_ERROR=""
-  err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_err.XXXXXX")
-  ALL_CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} --json name,bucket,link 2>"${err_file}") || rc=$?
-  if ! printf '%s' "${ALL_CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
-    ALL_CHECKS="[]"
-    if [ "${rc}" -ne 0 ] && ! grep -qiE '^no checks reported' "${err_file}"; then
-      ALL_CHECKS_ERROR="could not read all checks for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
-      rm -f "${err_file}"
-      return 1
-    fi
-  fi
-  rm -f "${err_file}"
-  return 0
+  local rc=0
+  _read_pr_checks "$1" "${2:-}" "all checks" --json name,bucket,link || rc=$?
+  ALL_CHECKS="${_PR_CHECKS}"
+  ALL_CHECKS_ERROR="${_PR_CHECKS_ERROR}"
+  return "${rc}"
 }
 
 pr_runs_no_ci() {
