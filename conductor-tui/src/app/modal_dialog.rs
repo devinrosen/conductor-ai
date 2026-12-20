@@ -133,6 +133,10 @@ impl App {
                             Ok(res) => {
                                 if res.all_succeeded {
                                     "Workflow resumed and completed successfully".to_string()
+                                } else if let Some(wait) =
+                                    conductor_core::workflow::result_wait(&res)
+                                {
+                                    format!("Workflow resumed; it {wait}")
                                 } else if let Some(reason) =
                                     conductor_core::workflow::result_stop_reason(&res)
                                 {

@@ -243,6 +243,7 @@ pub fn run_workflow_on_pr(
         runtime: runtime.map(String::from),
         inputs,
         target_label: Some(pr_target_label),
+        github_repo: Some(pr_ref.repo_slug()),
         conductor_bin_dir,
         ..WorkflowExecStandalone::new(
             config.clone(),

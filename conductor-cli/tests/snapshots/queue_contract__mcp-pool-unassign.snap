@@ -1,0 +1,41 @@
+{
+  "content": [
+    {
+      "message": "From now on, review-pr runs started outside the queue use the pool people (set live).\nRuns that have started keep their pool.\nAssignments for single repos stay:\n  review-pr runs started outside the queue in alpha use no pool. To remove it: conductor queue pool unassign review-pr --repo alpha",
+      "now": [
+        {
+          "pool": "people",
+          "repo": null,
+          "runs": "outside",
+          "source": "live",
+          "until": null,
+          "workflow": "*"
+        }
+      ],
+      "remaining": [
+        {
+          "assignment": {
+            "pool": null,
+            "repo": "alpha",
+            "runs": "outside",
+            "source": "live",
+            "until": null,
+            "workflow": "review-pr"
+          },
+          "command": "conductor queue pool unassign review-pr --repo alpha"
+        }
+      ],
+      "removed": [
+        {
+          "pool": "agent",
+          "repo": null,
+          "runs": "outside",
+          "source": "live",
+          "until": "<time>",
+          "workflow": "review-pr"
+        }
+      ]
+    }
+  ],
+  "isError": false
+}

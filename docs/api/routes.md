@@ -15,6 +15,9 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/agent/runs/{id}/timeline` | Show where an agent run's time goes. | reads | anyone who can reach the server |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
 | GET | `/api/needs-you` | List what a person is asked to answer, oldest first. | reads | anyone who can reach the server |
+| DELETE | `/api/pool-assignments` | Remove a live assignment, so that the config's or the built-in one counts again. | **changes** | **localhost only** |
+| GET | `/api/pool-assignments` | List which workflows take their places in which pool. | reads | anyone who can reach the server |
+| PUT | `/api/pool-assignments` | Choose the pool in which a workflow's runs take their places. | **changes** | **localhost only** |
 | GET | `/api/pools` | Every pool in use, and every configured key and pattern | reads | anyone who can reach the server |
 | GET | `/api/pools/{pool}` | One pool or pattern | reads | anyone who can reach the server |
 | DELETE | `/api/pools/{pool}/capacity` | Clear the size set on a pool or pattern, so its default applies again | **changes** | **localhost only** |

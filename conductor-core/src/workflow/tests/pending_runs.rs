@@ -8,18 +8,19 @@ use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::*;
+use crate::queue::assignments::Runs;
 use crate::workflow::types::{PendingRunStart, WorkflowExecStandalone, WorkflowResumeStandalone};
 use crate::workflow::{
     claim_pending_run, create_pending_run, drive_pending_run, resume_run_in_pools,
 };
 
-struct Env {
+pub(super) struct Env {
     _tmp: tempfile::NamedTempFile,
-    db_path: std::path::PathBuf,
-    ws: tempfile::TempDir,
+    pub(super) db_path: std::path::PathBuf,
+    pub(super) ws: tempfile::TempDir,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let (tmp, db_path) = make_standalone_db();
     let ws = tempfile::tempdir().unwrap();
     {
@@ -37,13 +38,13 @@ fn env() -> Env {
     }
 }
 
-fn write(e: &Env, path: &str, body: &str) {
+pub(super) fn write(e: &Env, path: &str, body: &str) {
     let path = e.ws.path().join(".conductor").join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, body).unwrap();
 }
 
-fn params(e: &Env, body: &str) -> WorkflowExecStandalone {
+pub(super) fn params(e: &Env, body: &str) -> WorkflowExecStandalone {
     let def = runkon_flow::dsl::parse_workflow_str(
         &format!(
             "workflow w {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n \
@@ -58,6 +59,7 @@ fn params(e: &Env, body: &str) -> WorkflowExecStandalone {
         repo_id: Some("r1".to_string()),
         db_path: Some(e.db_path.clone()),
         inputs: HashMap::from([("who".to_string(), "queue".to_string())]),
+        started_by: Runs::Queue,
         ..WorkflowExecStandalone::new(
             Config::default(),
             def,
@@ -87,7 +89,7 @@ fn pending(e: &Env, run_id: &str, agent_pool: Option<PoolKey>) -> PendingRunStar
     }
 }
 
-fn resume_params(e: &Env, run_id: &str) -> WorkflowResumeStandalone {
+pub(super) fn resume_params(e: &Env, run_id: &str) -> WorkflowResumeStandalone {
     WorkflowResumeStandalone {
         config: Config::default(),
         workflow_run_id: run_id.to_string(),
@@ -103,7 +105,7 @@ fn resume_params(e: &Env, run_id: &str) -> WorkflowResumeStandalone {
     }
 }
 
-fn conn(e: &Env) -> Connection {
+pub(super) fn conn(e: &Env) -> Connection {
     crate::db::open_database(&e.db_path).unwrap()
 }
 
@@ -368,11 +370,11 @@ fn a_resumed_child_run_at_a_gate_gives_the_items_place_back() {
     assert_eq!(children, 1, "the child run is resumed, not started again");
 }
 
-const VERIFY_STEP: &str = "script verify { run = \".conductor/scripts/verify.sh\" }";
+pub(super) const VERIFY_STEP: &str = "script verify { run = \".conductor/scripts/verify.sh\" }";
 
 /// Give the checkout at `root` a `verify.sh` that appends a line to `started` and ends once
 /// `go` exists, and a `pipeline.toml` that gives the step `verify` the pool `simulator`.
-fn verify_in_a_pool(e: &Env, root: &std::path::Path) {
+pub(super) fn verify_in_a_pool(e: &Env, root: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     let script = root.join(".conductor/scripts/verify.sh");
     std::fs::create_dir_all(script.parent().unwrap()).unwrap();
@@ -392,7 +394,7 @@ fn verify_in_a_pool(e: &Env, root: &std::path::Path) {
 }
 
 /// How often `verify.sh` was started.
-fn verifies_started(e: &Env) -> usize {
+pub(super) fn verifies_started(e: &Env) -> usize {
     std::fs::read_to_string(e.ws.path().join("started")).map_or(0, |text| text.lines().count())
 }
 

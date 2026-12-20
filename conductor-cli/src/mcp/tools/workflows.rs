@@ -318,6 +318,7 @@ pub(super) fn tool_run_workflow(
 
     // The run executes in its own process on the installed binary (#3124); this
     // call waits for that process to report the run ID, or the startup error.
+    let repo_id = repo.id.clone();
     let spec = crate::background::LaunchSpec::Run {
         workflow_name: workflow_name.to_string(),
         worktree_id,
@@ -331,17 +332,42 @@ pub(super) fn tool_run_workflow(
         db_path: Some(conductor.conn_db_path()),
         usage_admission,
     };
+    let full_pool = if dry_run {
+        None
+    } else {
+        full_pool_note(conductor, workflow_name, &repo_id)
+    };
     let launched = match crate::background::launch::launch(&spec) {
         Ok(l) => l,
         Err(e) => return tool_err(format!("Workflow failed to start: {e:#}")),
     };
 
-    tool_ok(format_run_started(
+    let mut started = format_run_started(
         workflow_name,
         &launched.run_id,
         dry_run,
         &launched.build_line(),
-    ))
+    );
+    if let Some(note) = full_pool {
+        started.push_str(&format!("\n{note}"));
+    }
+    tool_ok(started)
+}
+
+/// That the run waits for a place, as `conductor workflow run` says it. Only a note, so a lookup
+/// that fails is no error.
+fn full_pool_note(conductor: &Conductor, workflow: &str, repo_id: &str) -> Option<String> {
+    conductor_core::queue::pools::full_pool_note(
+        &conductor.conn,
+        &conductor.config.queue,
+        workflow,
+        Some(repo_id),
+        chrono::Utc::now(),
+    )
+    .unwrap_or_else(|e| {
+        tracing::warn!("looking up the run's pool failed: {e}");
+        None
+    })
 }
 
 fn format_run_started(

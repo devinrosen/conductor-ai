@@ -50,7 +50,8 @@ pub enum ConductorEvent {
     /// The queue runner's state or an unfinished item changed: fetch `/api/queue` again.
     #[serde(rename = "queue_changed")]
     QueueChanged {},
-    /// A pool's size, holders or waiters changed: fetch `/api/pools` again.
+    /// A pool's size, holders or waiters changed, or which workflows use which pool: fetch
+    /// `/api/pools` and `/api/pool-assignments` again.
     #[serde(rename = "pools_changed")]
     PoolsChanged {},
 }

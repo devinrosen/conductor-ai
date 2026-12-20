@@ -33,7 +33,7 @@ pub fn localhost_origins(port: u16) -> Vec<HeaderValue> {
 /// Whether a request with this method and these headers is a cross-origin browser write.
 /// GET, HEAD and OPTIONS always pass. Any other method is refused when `Origin` is present and
 /// not exactly one of `allowed` (`null` included), or when `Sec-Fetch-Site` is `cross-site`.
-fn is_refused(method: &Method, headers: &HeaderMap, allowed: &[HeaderValue]) -> bool {
+pub(crate) fn is_refused(method: &Method, headers: &HeaderMap, allowed: &[HeaderValue]) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return false;
     }

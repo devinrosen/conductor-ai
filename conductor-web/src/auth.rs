@@ -44,7 +44,7 @@ pub(crate) fn bearer_from(headers: &HeaderMap) -> Option<&str> {
     Some(token.trim())
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],

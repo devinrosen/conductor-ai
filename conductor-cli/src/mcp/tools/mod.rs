@@ -107,6 +107,9 @@ const OTHER_TOOLS: &[&str] = &[
     // Writes or clears a pool's live size.
     "conductor_queue_pool_set",
     "conductor_queue_pool_reset",
+    // Writes or deletes which pool a workflow's runs use.
+    "conductor_queue_pool_assign",
+    "conductor_queue_pool_unassign",
     // Shells out to git, and may clone or fetch conductor-ai over the network.
     "conductor_pipeline_drift",
     // Creates a worktree, runs validate and the smokes as subprocesses, pushes and opens a PR.
@@ -1187,7 +1190,9 @@ fn all_tools() -> Vec<Tool> {
             "Ask the queue runner to stop starting items and exit at its next poll. Runs \
              already started keep going in their own processes, but no runner records them \
              ending or merges approved PRs until `conductor_queue_run` starts a new runner, \
-             which picks them up again. To hold the queue and keep the runner up, use \
+             which picks them up again. Nothing queued starts until then, while runs started \
+             outside the queue still get their pool places. To hold the queue and keep the runner \
+             up, use \
              conductor_queue_pause.",
             schema(&[]),
         ),
@@ -1238,9 +1243,13 @@ fn all_tools() -> Vec<Tool> {
              config's), `override_capacity` and `override_until` (a size set live, null when there \
              is none), `sized_by` (the key or pattern the size comes from), and `holders` and \
              `waiters` (the next one first), each with `label` (its ticket or workflow), `holder` \
-             and `since`. There can be more holders than places after a size was lowered. Reads \
-             only the database, also with no runner running. Same JSON as `conductor queue pool \
-             list --json` and `GET /api/pools`.",
+             and `since`. There can be more holders than places after a size was lowered. \
+             `assignments` says which runs use which pool: `workflow` (`*` for every workflow \
+             without an assignment of its own), `repo` (null for all), `runs` (`queue`: the runs \
+             the queue starts; `outside`: all others), `pool` (null: they take no place), `source` \
+             (`live`, `config` or `built_in`) and `until` (when a live one ends by itself). Of \
+             several that fit a run the most specific counts. Reads only the database, also with \
+             no runner running. Same JSON as `conductor queue pool list --json`.",
             schema(&[]),
         ),
         Tool::new(
@@ -1288,6 +1297,80 @@ fn all_tools() -> Vec<Tool> {
                 "The `key` of the pool or pattern whose size was set live",
                 true,
             )]),
+        ),
+        Tool::new(
+            "conductor_queue_pool_assign",
+            "Choose the pool in which a workflow's runs take their places, for the runs that \
+             start from now on; a run keeps the pool it started with. It outlasts \
+             conductor_queue_stop + conductor_queue_run and wins over the config until \
+             conductor_queue_pool_unassign or the end of `for`. Of several assignments the most \
+             specific wins: a workflow in one repo, a workflow, `*` in one repo, `*`. A run \
+             started outside the queue then takes one place per agent step, ahead of the queue's \
+             own items, and waits for it when the pool is full, also with no runner running. \
+             Returns `assigned`, `still_win` (the more specific assignments this doesn't change, \
+             each with the `command` that would), `capacity`, `warnings` and `message`, all of it \
+             in words. Same as `conductor queue pool assign`.",
+            schema_typed(&[
+                (
+                    "workflow",
+                    "string",
+                    "The workflow, or `*` for every workflow without an assignment of its own",
+                    true,
+                ),
+                (
+                    "pool",
+                    "string",
+                    "The pool's `key` from conductor_queue_pool_list, a new name (with \
+                     `capacity`), or `none`: the runs take no place. `none` isn't possible for \
+                     the runs the queue starts",
+                    true,
+                ),
+                (
+                    "repo",
+                    "string",
+                    "Only for runs in this repo (its slug)",
+                    false,
+                ),
+                (
+                    "runs",
+                    "string",
+                    "`queue` (the runs the queue starts), `outside` (all others, the default) or \
+                     `all`",
+                    false,
+                ),
+                (
+                    "capacity",
+                    "integer",
+                    "How many places the pool gets. Needed for a pool that doesn't exist yet; on \
+                     another it is conductor_queue_pool_set, with the same `for`",
+                    false,
+                ),
+                (
+                    "for",
+                    "string",
+                    "Go back to the config's or the built-in assignment by itself after this \
+                     long: 30m, 2h, 1d (at most 30 days). Without it the assignment lasts until \
+                     conductor_queue_pool_unassign",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_pool_unassign",
+            "Remove a live pool assignment, so that the config's or the built-in one counts again \
+             for the runs that start from now on. Returns `removed`, `now` (what those runs use \
+             instead), `remaining` (without `repo`: the live assignments of the workflow for \
+             single repos, which stay, each with the `command` that removes it) and `message`. \
+             Same as `conductor queue pool unassign`.",
+            schema(&[
+                ("workflow", "The workflow, or `*`", true),
+                ("repo", "Remove the assignment for this repo (its slug)", false),
+                (
+                    "runs",
+                    "`queue`, `outside` or `all` (the default): for which runs to remove it",
+                    false,
+                ),
+            ]),
         ),
         Tool::new(
             "conductor_usage",
@@ -1698,6 +1781,8 @@ pub(super) fn dispatch_tool(
         "conductor_queue_pool_list" => queue::tool_queue_pool_list(conductor),
         "conductor_queue_pool_set" => queue::tool_queue_pool_set(conductor, args),
         "conductor_queue_pool_reset" => queue::tool_queue_pool_reset(conductor, args),
+        "conductor_queue_pool_assign" => queue::tool_queue_pool_assign(conductor, args),
+        "conductor_queue_pool_unassign" => queue::tool_queue_pool_unassign(conductor, args),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),

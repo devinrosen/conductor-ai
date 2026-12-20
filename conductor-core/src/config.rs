@@ -511,6 +511,10 @@ impl Config {
 ///
 /// [queue.pools]
 /// simulator = 1
+///
+/// [[queue.pool_assignments]]
+/// workflow = "review-pr"
+/// pool = "agent"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
@@ -554,6 +558,12 @@ pub struct QueueConfig {
     /// `queue wait` reports a step that stays stalled again after this long.
     #[serde(default = "default_stall_repeat_minutes")]
     pub stall_repeat_minutes: u32,
+    /// `[[queue.pool_assignments]]`: which pool a workflow's runs take their places in (#4086),
+    /// instead of the built-in one. Each entry has a `workflow` (or `*`), a `pool` (or `none`),
+    /// and maybe a `repo` and `runs` (`outside` when left out, `queue` or `all`). Read when a
+    /// process starts; `conductor queue pool assign` changes one live and wins over this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_assignments: Vec<crate::queue::assignments::AssignmentConfig>,
 }
 
 impl QueueConfig {
@@ -589,7 +599,8 @@ impl QueueConfig {
         Ok(())
     }
 
-    /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool.
+    /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool,
+    /// and a `[[queue.pool_assignments]]` entry that can't count.
     fn validate_pools(&self) -> Result<()> {
         use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL};
         for name in self.pools.keys() {
@@ -610,7 +621,7 @@ impl QueueConfig {
                 )));
             }
         }
-        Ok(())
+        crate::queue::assignments::validate_config(self).map_err(ConductorError::Config)
     }
 }
 
@@ -663,6 +674,7 @@ impl Default for QueueConfig {
             stall_min_samples: default_stall_min_samples(),
             stall_default_minutes: default_stall_default_minutes(),
             stall_repeat_minutes: default_stall_repeat_minutes(),
+            pool_assignments: Vec::new(),
         }
     }
 }
@@ -2124,6 +2136,32 @@ mod tests {
             let e = load_text(&format!("[queue]\n{line}\n")).unwrap_err();
             assert!(e.to_string().contains(says), "{line}: {e}");
         }
+    }
+
+    #[test]
+    fn pool_assignments_are_for_outside_runs_unless_said_otherwise() {
+        use crate::queue::assignments::RunsChoice;
+        let config = load_text(
+            "[queue.pools]\nreviews = 2\n\
+             [[queue.pool_assignments]]\nworkflow = \"review-pr\"\npool = \"reviews\"\n\
+             [[queue.pool_assignments]]\nworkflow = \"*\"\nrepo = \"alpha\"\n\
+             runs = \"queue\"\npool = \"reviews\"\n",
+        )
+        .unwrap();
+        let [reviews, all] = &config.queue.pool_assignments[..] else {
+            panic!("{:?}", config.queue.pool_assignments);
+        };
+        assert_eq!((&reviews.repo, reviews.runs), (&None, RunsChoice::Outside));
+        assert_eq!(all.repo.as_deref(), Some("alpha"));
+        assert_eq!(all.runs, RunsChoice::Queue);
+    }
+
+    #[test]
+    fn a_pool_assignment_that_can_not_count_is_refused() {
+        let e = load_text("[[queue.pool_assignments]]\nworkflow = \"w\"\npool = \"huge\"\n");
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("[[queue.pool_assignments]]"), "{e}");
+        assert!(e.contains("[queue.pools]"), "{e}");
     }
 
     #[test]

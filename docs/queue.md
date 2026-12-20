@@ -30,7 +30,9 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue stop` asks the runner to stop starting items and exit at its next poll.
   Runs already started live in their own processes and keep going. `queue run` starts a new
   runner, which picks them up again. Until then nothing records a run that ends or merges an
-  approved PR; to hold the queue and keep the runner up, pause it instead.
+  approved PR; to hold the queue and keep the runner up, pause it instead. `queue status` says since
+  when the queue is stopped. Runs started outside the queue still get their places in a pool (see
+  [Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)).
 - `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish]` holds the
   queue without stopping the runner, and `conductor queue resume` ends the pause (see
   [Pause and resume](#pause-and-resume)).
@@ -38,6 +40,9 @@ already fixed is `closed`: finished, with no PR merged.
   `conductor queue pool set <pool> <n> [--for <duration>]` and `conductor queue pool reset <pool>`
   change how many places one has while the runner goes on (see
   [Changing a pool's size live](#changing-a-pools-size-live)).
+- `conductor queue pool assign <workflow> <pool>` and `conductor queue pool unassign <workflow>`
+  choose the pool that a workflow's runs use (see
+  [Which workflows use which pool](#which-workflows-use-which-pool)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
   admission hold, the last error) above the items. A refused merge's hold shows on the
@@ -187,7 +192,9 @@ already fixed is `closed`: finished, with no PR merged.
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
   `let_merges_finish`), `conductor_queue_resume`, `conductor_queue_wait`,
   `conductor_queue_pool_list`, `conductor_queue_pool_set` (`pool`, `capacity`, `for`),
-  `conductor_queue_pool_reset` (`pool`), `conductor_queue_clear`
+  `conductor_queue_pool_reset` (`pool`), `conductor_queue_pool_assign` (`workflow`, `pool`, `repo`,
+  `runs`, `capacity`, `for`), `conductor_queue_pool_unassign` (`workflow`, `repo`, `runs`),
+  `conductor_queue_clear`
   (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
   `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
@@ -291,6 +298,68 @@ conductor queue pool reset agent               # back to the config's size
   /api/pools/{pool}/capacity`, with the event `pools_changed` (see the
   [web guide](user-guides/getting-started-web.md#the-pools)). The list has the same JSON everywhere.
   The routes name a pool by its `id`, in which a `/` is `~2F`; the commands and tools take its `key`.
+
+## Which workflows use which pool
+
+A run takes its places in the pool that its workflow is assigned to (#4086). Without any change the
+queue's runs use the pools in the table [below](#how-it-is-built), and a run started outside the
+queue, by a person or a session, uses none.
+
+```bash
+conductor queue pool assign review-pr agent                  # your own reviews take turns with the queue's agents
+conductor queue pool assign review-pr reviews --capacity 2   # or get a new pool with two places
+conductor queue pool assign '*' agent --repo alpha --for 2h  # every other run you start in alpha, for two hours
+conductor queue pool assign ticket-to-pr big --runs queue --capacity 1
+conductor queue pool unassign review-pr                      # back to the config's or the built-in pool
+conductor queue pool list                                    # each pool with the workflows that use it
+```
+
+- **Which runs.** `--runs outside`, the default of `assign`, is for the runs started outside the queue,
+  `--runs queue` for those the queue starts, and `--runs all` for both. `unassign` removes both unless
+  `--runs` says otherwise.
+- **Which assignment counts.** The most specific one: the workflow in the run's repo, the workflow, `*`
+  in the repo, `*`. Of two that are equally specific, the one set live wins over the config's, and that
+  over the built-in one. `assign` lists the more specific ones that it doesn't change, with the command
+  for each.
+- **A run keeps its pool.** It has the pool that was assigned when it started until its end, also when
+  it is resumed or retried from a step. Its child runs use the same one. A change counts for runs that
+  start later.
+- **How long it lasts.** Until `pool unassign`, or until `--for` is over. Then the config's or the
+  built-in assignment counts again, not an earlier live one.
+- **`none`** means no pool, and only runs started outside the queue can have it. To let the queue run
+  more at once, raise a pool's size.
+- **A new pool** needs `--capacity`. It keeps that size until `pool set` changes it. With an existing
+  pool, `--capacity` is `pool set`, with the same `--for`.
+- **In the config**, `[[queue.pool_assignments]]` has the same choices ([Config](#config)).
+- **Agent steps only.** An assignment covers the agent steps of a run. A queued item's merge run has its
+  place from start to end, whatever its pool. The pools that a repo's `[resources]` name stay for the
+  queue's runs: a run started outside the queue ignores them, with a pool or without.
+- **Merges need a pool with one place.** The built-in `merge:{repo}/{base}` is one pool per repo and base
+  branch. In a pool with more places two PRs can merge into the same base at the same time, untested
+  together. `assign` warns about that. Only `--runs queue` can use `{repo}` and `{base}`.
+- **MCP and web.** `conductor_queue_pool_assign` and `conductor_queue_pool_unassign`; `GET`, `PUT` and
+  `DELETE /api/pool-assignments` (see the [web guide](user-guides/getting-started-web.md#the-pools)).
+  `pool list --json` and `conductor_queue_pool_list` have the list in `assignments`, beside `pools`.
+
+### Runs outside the queue in a pool
+
+A run started outside the queue that has a pool takes a place before each agent step and gives it back
+after it, as a ticket run does. When the pool is full:
+
+- **`conductor workflow run` says so at once,** on stderr, with who has the places.
+  `conductor_run_workflow` says it in its reply.
+- **The run waits ahead of every queued item,** because a person waits for it. Several go in the order in
+  which they started to wait. It takes no place away from a step that is under way.
+- **It is suspended** and goes on by itself. A foreground `workflow run` follows it until its end; Ctrl-C
+  then stops only the watching.
+- **The queue needn't run.** The queue's runner gives these runs their places, also while the queue is
+  paused. When no runner is live, conductor starts a small process for them (`conductor queue
+  serve-outside`, log in `~/.conductor/logs/serve-outside.log`). It starts, checks and merges nothing
+  queued, and ends when no such run waits or when a queue runner is live. `queue status` shows it, and
+  the JSON has it in `runner.outside_runner`.
+- **A run on a PR without a worktree** (`workflow run --pr` in a temporary checkout) can't be suspended.
+  It waits in its own process. Cancelling it takes it out of line at once. When its process is killed, it
+  leaves the line once its lease has run out, within about a minute.
 
 ## Waiting for the queue
 
@@ -412,6 +481,12 @@ stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays s
 [queue.pools]        # places in the pools that repos name for their own steps
 simulator = 1        # 0 counts as 1; a pool that isn't listed has one place
 
+[[queue.pool_assignments]]  # the pool that a workflow's runs use
+workflow = "review-pr"      # or "*" for every workflow without an entry of its own
+pool = "agent"              # one of the queue's own pools, one of [queue.pools], or "none"
+runs = "outside"            # "outside" (the default), "queue" or "all"
+repo = "my-repo"            # only for this repo; leave it out for all
+
 [general]
 auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0: never
 
@@ -424,9 +499,11 @@ status` read them, not the runner, so a change applies from the next command or 
 reads the config when it starts. A margin below 1, a 0 in any other of them, or a
 `stall_min_samples` above `stall_max_samples` is an error in the config.
 
-The runner reads the rest of `[queue]`, `[queue.pools]` and `auto_resume_limit` when it starts: stop it and start
-it again after a change. To change a size without a restart, set it
-[live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool taken
+The runner reads the rest of `[queue]`, `[queue.pools]`, `[[queue.pool_assignments]]` and `auto_resume_limit` when
+it starts: stop it and start it again after a change. `conductor-web` and the MCP server read them when
+they start too. To change a size without a restart, set it
+[live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool is assigned
+live the same way ([Which workflows use which pool](#which-workflows-use-which-pool)). A pool taken
 out of `[queue.pools]` has one place again from then on.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
@@ -455,6 +532,9 @@ An item goes through up to three **phases**, each with a workflow run of its own
 | `check` (only an item that is checked) | `qualify-ticket-comment` | `check` | 1 |
 | `run` | the item's workflow, `ticket-to-pr` by default | `agent` | `[queue] max_concurrent` |
 | `merge` | `verify-and-merge` | `merge:<repo>/<base>`, one per repo and base branch | 1 |
+
+The pools are the built-in ones: [an assignment](#which-workflows-use-which-pool) can give each
+workflow another.
 
 A script step that a repo gives a pool of its own ([below](#a-pool-for-a-repos-own-step)) also takes
 a place in that one; its size is `[queue.pools]`, one place by default.
@@ -509,8 +589,8 @@ until live engines had time to renew theirs. Then, at each poll:
 6. **Notices.** Announces the tickets held as not ready together (`queue.items_not_ready`), and,
    when the queue goes from something to run to nothing, fires `queue.empty`.
 
-**Starting a `ready` item** takes the usage admission check (#3491), a place in the `agent` pool, and
-a worktree cut from the freshly fetched `origin/<base>`. An item is skipped while another one with the
+**Starting a `ready` item** takes the usage admission check (#3491), a place in the `agent` pool (or the
+assigned one), and a worktree cut from the freshly fetched `origin/<base>`. An item is skipped while another one with the
 same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A
 usage refusal leaves the item `ready` and holds ticket runs and checks, not merges, until the window
 resets (15 minutes when the refusal names no reset time); see [Admission holds](#admission-holds). An
@@ -552,8 +632,9 @@ agents at work.
   gate's timeout isn't checked any more. Cancelling the run works as usual.
 - **A usage admission hold doesn't apply:** the run was admitted when it started.
 - **Child runs** take their places as part of the item's run.
-- **A run started outside the queue takes no place,** and neither waits for the queue nor holds it
-  up. The queue doesn't see it, except through the usage check.
+- **A run started outside the queue takes no place by default,** and neither waits for the queue nor
+  holds it up. The queue doesn't see it, except through the usage check. With
+  [a pool assigned](#runs-outside-the-queue-in-a-pool) it takes turns in that one.
 - **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
 
 `queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
@@ -592,7 +673,9 @@ else: the TUI and the web server don't resume runs any more (#4021). Start the r
 (`conductor queue run`). Until then a dead run stays as it is, `running` or `waiting`;
 `conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand.
 
-- **Runs started outside the queue** are resumed too, while the runner runs. They take no place.
+- **Runs started outside the queue** are resumed too, while the runner runs. They take places only in
+  the pool they started with, if any. After a reboot `conductor-web` and `conductor workflow wait`
+  see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
   failed and its item parked with `run <id> died after <n> resumes`. With `0` a run that died at a

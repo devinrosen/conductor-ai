@@ -1591,9 +1591,11 @@
     "build": "test-build",
     "heartbeat_at": "<time>",
     "last_error": "could not list merged PRs",
+    "outside_runner": null,
     "pause": null,
     "pid": 1,
     "pools_set_live": [],
+    "queue_stopped_at": null,
     "running": true,
     "started_at": "<time>",
     "stop_requested_at": null

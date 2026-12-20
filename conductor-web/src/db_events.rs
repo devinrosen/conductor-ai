@@ -12,7 +12,7 @@
 //!
 //! The milestone queue is changed by its runner, the CLI and the MCP server. [`QueueWatcher`]
 //! compares it with the previous tick, in memory only: a client that connects fetches the queue
-//! anyway.
+//! anyway. [`PoolKeeper`] does the same for the pools the workflows use.
 
 use std::collections::HashSet;
 
@@ -24,7 +24,8 @@ use conductor_core::notify::{
     is_recent, try_claim_notification, NotifyHooks, PendingNotifier, WaitingGate,
     NOTIFY_MAX_AGE_SECS,
 };
-use conductor_core::queue::{self, runner, QueueStatus};
+use conductor_core::queue::assignments::{list_assignments, Assignment};
+use conductor_core::queue::{self, outside, runner, QueueStatus};
 use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
 use rusqlite::Connection;
@@ -229,9 +230,53 @@ impl QueueWatcher {
             delay.last_change_secs = None;
             delay.description.clear();
         }
+        // The other process that serves pools has a heartbeat of its own.
+        if let Some(server) = &mut status.runner.outside_runner {
+            server.heartbeat_at = String::new();
+        }
         let changed = self.last.as_ref().is_some_and(|last| *last != status);
         self.last = Some(status);
         Ok(changed.then_some(ConductorEvent::QueueChanged {}))
+    }
+}
+
+/// How long [`PoolKeeper`] leaves a process it started alone before it starts another.
+const ENSURE_AGAIN_SECS: i64 = 30;
+
+/// Notices when a workflow got another pool (#4086), and keeps the process alive that gives
+/// waiting runs their places while no queue runner does. After a restart of the machine no other
+/// process may be there to start it.
+#[derive(Default)]
+pub struct PoolKeeper {
+    last: Option<Vec<Assignment>>,
+    started: Option<DateTime<Utc>>,
+}
+
+impl PoolKeeper {
+    /// The event to emit when an assignment changed, also because its time ended. The first poll
+    /// only records them.
+    pub fn poll(
+        &mut self,
+        conn: &Connection,
+        config: &Config,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConductorEvent>> {
+        if self
+            .started
+            .is_none_or(|at| now - at >= Duration::seconds(ENSURE_AGAIN_SECS))
+        {
+            match outside::ensure_server_beside(conn) {
+                Ok(started) => self.started = started.then_some(now),
+                Err(e) => {
+                    self.started = Some(now);
+                    tracing::warn!("a run may wait for a pool place, and nothing serves it: {e}");
+                }
+            }
+        }
+        let assignments = list_assignments(conn, &config.queue, now)?;
+        let changed = self.last.as_ref().is_some_and(|last| *last != assignments);
+        self.last = Some(assignments);
+        Ok(changed.then_some(ConductorEvent::PoolsChanged {}))
     }
 }
 
@@ -693,5 +738,34 @@ mod tests {
         conn.execute_batch("ALTER TABLE hidden RENAME TO runkon_queue_runner")
             .unwrap();
         assert!(watcher.poll(&conn, &cfg).unwrap().is_some());
+    }
+
+    /// A change by any process gives one event, and so does the end of a time limit.
+    #[test]
+    fn a_changed_pool_assignment_gives_one_event() {
+        use conductor_core::queue::assignments::{assign, AssignRequest, RunsChoice};
+        let (_tmp, conn) = open();
+        let config = Config::default();
+        let now = Utc::now();
+        let mut keeper = PoolKeeper::default();
+        let mut poll = |minutes: i64| {
+            let at = now + Duration::minutes(minutes);
+            let event = keeper.poll(&conn, &config, at).unwrap();
+            matches!(event, Some(ConductorEvent::PoolsChanged {}))
+        };
+        assert!(!poll(0), "the first poll only looks");
+        let request = AssignRequest {
+            workflow: "review-pr".into(),
+            pool: "agent".into(),
+            repo: None,
+            runs: Some(RunsChoice::Outside),
+            capacity: None,
+            for_: Some("1h".into()),
+        };
+        assign(&conn, &config.queue, &request, now).unwrap();
+        assert!(poll(1));
+        assert!(!poll(2));
+        assert!(poll(61));
+        assert!(!poll(62));
     }
 }
