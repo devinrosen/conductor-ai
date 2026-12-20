@@ -1,0 +1,142 @@
+# Verify in stages
+
+Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: **draft, not agreed yet.**
+
+Today `verify` runs every check of a repo in one script step, and one agent fixes whatever failed. Then everything runs again. This design runs the checks in stages, cheapest first. A stage that fails is fixed before a dearer one starts. A stage that passes calls no agent.
+
+## What it costs today
+
+Verify workflows from 2026-12-05 to 2026-12-19, in five repos:
+
+| Repo | Verifies | First attempt failed | On lint alone | Minutes spent verifying again |
+|---|---|---|---|---|
+| conductor-ai | 404 | 84 | 19 | 271 |
+| runkon | 104 | 27 | 11 | 11 |
+| iOS app A | 92 | 21 | **21** | 110 |
+| iOS app B | 84 | 12 | 0 | 225 |
+| another Rust repo | 6 | 2 | 0 | 1 |
+
+- **Time is the cost, not agents.** 144 `fix-verify` runs cost $31 together, about $0.21 and 25 seconds each. A passing verify calls no agent today either.
+- **Lint has a cheaper agent already.** `lint-fix-impl` runs on Haiku and costs about $0.012, against $0.21 for `fix-verify` on Sonnet. It hardly ever runs (6 times in all), because verify finds the lint errors first.
+- **Lint first helps some repos a lot and others not at all.** It would have saved app A nearly all of its 110 minutes. App B never failed on lint alone: its time goes to UI tests that fail and run again.
+
+## The stages
+
+| Stage | `verify.toml` today | Cargo repo | Fixed by |
+|---|---|---|---|
+| `verify-lint` | `lint` | fmt, clippy | `lint-fix-impl` (Haiku) |
+| `verify-build` | `build` | build, `workflow validate` | `fix-verify` |
+| `verify-test` | `test` | nextest, flaky rerun, pipeline script tests, smokes | `fix-verify` |
+| `verify-suites` | `[[test_when]]` | `[[test_when]]` | `fix-verify` |
+
+The stages are fixed, and a repo fills them with the keys it already has. So no repo has to change its `verify.toml`, the step names are the same everywhere, and runkon needs no new feature. A stage with nothing to run passes at once.
+
+```
+do {
+  script verify-lint
+  unless verify-lint.has_failures {
+    script verify-build
+    unless verify-build.has_failures {
+      script verify-test
+      unless verify-test.has_failures { script verify-suites }
+    }
+  }
+  script verify                       // adds up the stages; runs no check itself
+  if verify.out_of_fixes { script fail-verify }
+  if verify.lint_failed  { call lint-fix-impl }
+  if verify.check_failed { call fix-verify }
+  if verify.has_failures { script fmt-fix-after-fix }
+} while verify.has_failures
+```
+
+The loop has `max_iterations` as a backstop only. `verify` decides when to stop, below.
+
+### Three cases
+
+| Case | What runs |
+|---|---|
+| Everything passes | lint, build, test, suites. No agent. |
+| Only lint fails | lint ✗, lint fix (Haiku), lint, build, test, suites |
+| A UI test fails, and its fix breaks lint | lint, build, test, suites ✗, fix, lint ✗, lint fix, lint, build, test, suites |
+
+## Decisions
+
+### 1. After a fix, start again at lint, and skip what still holds
+
+A stage that passed is remembered with a fingerprint of the files it covers. On the next round it is skipped when the fingerprint is the same, and its result says so. `verify-suites` covers the `paths` of its `[[test_when]]` entries. The other stages cover every file that counts as code. A file that no rule mentions counts as covered, so a doubt runs the check.
+
+The last commit has then passed every stage, or has the same covered files as a commit that did. `tested_sha` names that commit, as today.
+
+Turned down: carrying on from the stage that failed. It is faster, but a fix for a UI test could leave a lint or unit test failure in the PR.
+
+### 2. Three fixes for a whole verify, and only while it gets better
+
+One limit for the sequence, not one for each stage. A lint fix counts separately, at most 2, because it costs a few seconds and must not use up the attempts for a real failure.
+
+`verify-progress`'s rule stays: no further fix when the same stage fails with the same list, or with a longer one. Getting to a later stage counts as progress.
+
+### 3. Stop at the first stage that fails, but finish that stage
+
+Every check inside the stage runs, so the agent sees all lint errors, or all failing unit tests, at once. Later stages wait.
+
+The price: 23 of the 146 first failures had more than one kind of check failing, and those may need one more fix. At $0.21 and 25 seconds, that is less than a repeated slow stage.
+
+### 4. Pools go to the stage that needs them
+
+`[resources]` already works by step name, so a repo with one simulator writes:
+
+```toml
+[resources]
+verify-test = "simulator"
+verify-suites = "simulator"
+```
+
+Lint and the build then hold no simulator. The old `verify = "simulator"` would hold one for the step that adds up the results, and no longer for the tests, so a repo changes this line when it moves to the new base. `conductor workflow validate` warns about it.
+
+### 5. The `verify` step keeps its name and its output
+
+It merges the stages' results into the shape that `verify.sh` gives now: `passed`, `checks`, `smokes`, `failures`, `failure_count`, `leaky`, `fix_checks`, `tested_sha`. So these don't change: the PR body, `verified-sha`, the skip in `verify-and-merge`, the `hook_verify_*` values and `fix-verify`'s brief.
+
+The check of the real database's schema runs around every stage, not once around all of them.
+
+### 6. One script, called by stage
+
+`verify.sh` gets `--stage <name>`. It is not split into four scripts, because the plan, the config, the failure lists and the logs are shared. Run by hand without `--stage`, it runs every stage in order and stops at the first that fails.
+
+It stays a shell script. The fastest repo's whole verify takes under 30 seconds with its build and tests, so another language would save next to nothing.
+
+### 7. What goes away
+
+- **`lint-fix` after verify** in `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`: `verify-lint` does its work. `iterate-pr` keeps it after a rebase.
+- **`precheck-tests`** moves into `verify-build`, which compiles every test target. Its check for unaccepted snapshots moves with it.
+- **`fmt-fix` before verify** stays. It is what keeps most lint errors from ever reaching an agent.
+
+### 8. A repo with its own `verify.wf` is not affected
+
+It replaces the whole workflow, as now. What callers rely on doesn't change: success means that the checks pass and the fixes are committed.
+
+## Still open
+
+1. **The order of lint and build in cargo repos.** Clippy and the build compile separately, so clippy first may not be cheaper. Part 2 measures both orders, cold and warm. In the two Rust repos 30 of 111 first failures were clippy or fmt alone, so finding them early is worth something even at equal cost.
+2. **App B's UI tests.** Stages don't make a failing UI suite cheaper. Running only the tests that failed, then the whole suite once at the end, might. That is a design of its own.
+
+A better order suggested from recorded step times can come later. Conductor would suggest it and not apply it.
+
+## What it saves
+
+| | Per two weeks, at December's rate |
+|---|---|
+| App A | up to 110 minutes, and $4 of its $4.66 in fixes |
+| conductor-ai | up to 59 of 271 minutes |
+| runkon | about 5 minutes |
+| App B | nothing yet (open point 2) |
+
+Also, the simulator is free during lint and builds, and the app and the TUI show which check is running. Those need no estimate.
+
+## Parts
+
+1. **Run the existing `lint-fix` before `verify` as well.** One line in each of `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`. It already runs a repo's own lint commands, and fixes with the cheap agent. This gives most of the time saved, with no new code.
+2. **`verify.sh --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
+3. **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
+4. **Skip stages whose files haven't changed.**
+5. **Downstream repos** move `[resources]` to the stage that needs the pool.
