@@ -65,6 +65,8 @@ exclude = [
   "tests/test-pipeline-base.sh",
   # Tests conductor-ai's root scripts/prune-cargo-target.sh (the shared cargo target dir prune, #3685).
   "tests/test-prune-cargo-target.sh",
+  # Tests conductor-ai's own .config/nextest.toml with the real nextest (#4131).
+  "tests/test-nextest-limit.sh",
   # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
   "tests/test-fetch-pipeline-base.sh",
   # conductor-ai's fillings of the release workflow's hook points (#3842): no migration in a
