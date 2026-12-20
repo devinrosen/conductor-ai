@@ -543,7 +543,7 @@
         "type": "object"
       },
       "AlreadyFixed": {
-        "description": "What a ticket run found when its plan said the ticket is already fixed. Stored as JSON in\n`queue_items.already_fixed`.",
+        "description": "What a ticket run found when its plan said the ticket is already fixed. Stored as JSON in\nthe queue item's payload.",
         "properties": {
           "base": {
             "description": "The base branch the plan checked.",

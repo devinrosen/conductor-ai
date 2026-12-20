@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (105 migrations)
+%% Entity-relationship diagram for conductor.db (106 migrations)
 erDiagram
 
     _conductor_meta {
@@ -106,41 +106,6 @@ erDiagram
         text updated_at
     }
 
-    queue_items {
-        text id PK
-        text repo_id FK
-        text ticket_id FK
-        text base_branch
-        text workflow
-        int position
-        text state
-        text workflow_run_id FK
-        text worktree_id FK
-        int pr_number
-        text parked_reason
-        text created_at
-        text updated_at
-        text merge_run_id FK
-        text sign_off
-        text parked_from
-        text parked_on FK
-        text resume_from_step
-        text already_fixed
-        text after_item_id
-        text after_ticket_id
-        text after_action
-        text fixing_note
-        text fixing_since
-        text fixing_until
-        text check_state
-        text check_run_id
-        text check_note
-        text check_fingerprint
-        text hold_item_id
-        text hold_ticket_id
-        text hold_ended
-    }
-
     queue_pool_assignments {
         text id PK
         text workflow
@@ -154,18 +119,6 @@ erDiagram
     queue_pool_sizes {
         text pool PK
         int capacity
-    }
-
-    queue_runner {
-        int id PK
-        int pid
-        text started_at
-        text heartbeat_at
-        text build
-        text stop_requested_at
-        text admission_hold_until
-        text admission_message
-        text last_error
     }
 
     repo_issue_sources {
@@ -191,15 +144,6 @@ erDiagram
         text slow_reported_at
         text stalled_reported_at
         text stalled_last_change_at
-    }
-
-    ticket_checks {
-        text ticket_id FK
-        text fingerprint
-        text verdict
-        text questions
-        text run_id
-        text checked_at
     }
 
     ticket_dependencies {

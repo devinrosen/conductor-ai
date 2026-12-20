@@ -1,9 +1,8 @@
 //! One queue database with an item in every state the queue shows (#4017), for the golden tests
 //! of its outward shapes in `conductor-core`, `conductor-cli` and `conductor-web`.
 //!
-//! [`seed_old`] writes the rows, as conductor 0.34 stored them, and [`seed`] moves them to the queue
-//! that runs, as the upgrade does. A change of how the queue stores its items changes those two,
-//! never the golden files.
+//! [`seed_items`] queues the items and puts each in its state, and [`seed`] adds a live runner. A
+//! change of how the queue stores its items changes those two, never the golden files.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,20 +10,22 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use runkon_pool::{Holder, PoolKey, PoolStore as _};
-use rusqlite::{Connection, ToSql};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::golden::IdNames;
-use super::old_queue;
 use super::{
     insert_blocks_edge, insert_test_pushback_gate, insert_test_repo, insert_test_step_output,
     insert_test_wf_run, insert_test_wf_step, insert_test_worktree, make_ticket,
 };
 use crate::config::{Config, HookConfig};
-use crate::queue::check::{StoredVerdict, Verdict};
+use crate::queue::check::{upsert_verdict, StoredVerdict, Verdict};
 use crate::queue::runkon::item::{AGENT_POOL, MERGE_PHASE};
 use crate::queue::runner::{ParkedBuckets, QueueEmptySummary};
-use crate::queue::{self, QueueItem, MERGE_HOLD_PREFIX};
+use crate::queue::{
+    self, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom, QueueItem,
+    QueueState, RetryAction, RetryAfter, SignOff, MERGE_HOLD_PREFIX,
+};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::PersonRequestKind;
@@ -122,6 +123,8 @@ pub const UNSET_WITHOUT_PAUSE: &[&str] = &[
 pub struct QueueFixture {
     /// What each ID shows as in a golden file.
     pub names: IdNames,
+    /// Every item as it was seeded, in queue order.
+    pub rows: Vec<QueueItem>,
     items: BTreeMap<String, String>,
 }
 
@@ -137,6 +140,7 @@ impl QueueFixture {
 struct Seeder<'a> {
     conn: &'a Connection,
     names: IdNames,
+    rows: Vec<QueueItem>,
     items: BTreeMap<String, String>,
 }
 
@@ -170,12 +174,21 @@ impl Seeder<'_> {
         ticket
     }
 
-    /// Queue a new ticket `n` of `repo` onto `base`, then set `columns` on its item. Items keep
-    /// the order they are added in.
-    fn item(&mut self, repo: &Repo, n: &str, base: &str, columns: &[(&str, &dyn ToSql)]) -> String {
+    /// Queue a new ticket `n` of `repo` onto `base`, then make its `pending` item what `change`
+    /// says. Items keep the order they are added in. What the item's state depends on (its runs,
+    /// their steps and gates, its worktree) has to be there already.
+    fn item(
+        &mut self,
+        repo: &Repo,
+        n: &str,
+        base: &str,
+        change: impl Fn(&mut QueueItem),
+    ) -> String {
         let ticket = self.ticket(repo, "github", n);
         let label = format!("{}#{n}", repo.slug);
-        let id = old_queue::insert(self.conn, &repo.id, &ticket.id, base, columns);
+        let id = crate::new_id();
+        queue::insert_item_in_state(self.conn, &id, &repo.id, &ticket.id, base, change).unwrap();
+        self.rows.push(queue::get_item(self.conn, &id).unwrap());
         self.names.insert(id.clone(), format!("<item {label}>"));
         self.items.insert(label, id.clone());
         id
@@ -253,21 +266,14 @@ impl Seeder<'_> {
 
     /// The ticket ID of the item `item_id`.
     fn ticket_of(&self, item_id: &str) -> String {
-        self.conn
-            .query_row(
-                "SELECT ticket_id FROM queue_items WHERE id = ?1",
-                [item_id],
-                |r| r.get(0),
-            )
-            .unwrap()
+        queue::get_item(self.conn, item_id).unwrap().ticket_id
     }
 }
 
 /// Fill the empty database `conn` with the fixture. Like [`insert_test_wf_run`], it leaves
 /// foreign keys off on `conn`.
 pub fn seed(conn: &Connection) -> QueueFixture {
-    let fixture = seed_old(conn);
-    old_queue::copy(conn);
+    let fixture = seed_items(conn);
 
     let answered = queue::get_item(conn, fixture.item(ANSWERED)).unwrap();
     let run = answered.workflow_run_id.unwrap();
@@ -283,11 +289,12 @@ pub fn seed(conn: &Connection) -> QueueFixture {
     fixture
 }
 
-/// [`seed`], as 0.34 left the database. No runner is live.
-pub fn seed_old(conn: &Connection) -> QueueFixture {
+/// The items of [`seed`]. No runner is live.
+pub fn seed_items(conn: &Connection) -> QueueFixture {
     let mut s = Seeder {
         conn,
         names: IdNames::new(),
+        rows: Vec::new(),
         items: BTreeMap::new(),
     };
     let failed = seed_alpha(&mut s);
@@ -295,6 +302,7 @@ pub fn seed_old(conn: &Connection) -> QueueFixture {
 
     QueueFixture {
         names: s.names,
+        rows: s.rows,
         items: s.items,
     }
 }
@@ -308,82 +316,68 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
     let alpha = s.repo("alpha");
     let main = "main";
 
-    s.item(&alpha, "1", main, &[("check_state", &"due")]);
+    s.item(&alpha, "1", main, |item| {
+        item.check = Some(check(CheckState::Due));
+    });
 
     let check_run = s.run("check run", BLOCKED, queue::CHECK_WORKFLOW, "completed");
-    let blocked = s.item(
-        &alpha,
-        "2",
-        main,
-        &[("check_state", &"passed"), ("check_run_id", &check_run)],
-    );
+    let blocked = s.item(&alpha, "2", main, |item| {
+        item.check = Some(ItemCheck {
+            run_id: some(&check_run),
+            ..check(CheckState::Passed)
+        });
+    });
     let blocker = s.ticket(&alpha, "jira", "PROJ-7");
     insert_blocks_edge(conn, &blocker.id, &s.ticket_of(&blocked));
 
-    s.item(&alpha, "3", main, &[("state", &"ready")]);
-    s.item(&alpha, "4", "release/9.9", &[("state", &"ready")]);
+    s.item(&alpha, "3", main, |item| {
+        item.state = QueueState::Ready;
+    });
+    s.item(&alpha, "4", "release/9.9", |item| {
+        item.state = QueueState::Ready;
+    });
 
     let run = s.run("run", RUNNING, "ticket-to-pr", "running");
     let worktree = s.worktree(&alpha, "5");
-    s.item(
-        &alpha,
-        "5",
-        main,
-        &[
-            ("state", &"running"),
-            ("workflow_run_id", &run),
-            ("worktree_id", &worktree),
-            ("hold_ended", &"alpha#14 failed"),
-        ],
-    );
+    s.item(&alpha, "5", main, |item| {
+        item.state = QueueState::Running;
+        item.workflow_run_id = some(&run);
+        item.worktree_id = some(&worktree);
+        item.hold_ended = some("alpha#14 failed");
+    });
 
     for (n, label, answered) in [("6", GATED, false), ("7", ANSWERED, true)] {
         let run = s.run("run", label, "ticket-to-pr", "waiting");
         s.gate(label, &run, answered);
         let worktree = s.worktree(&alpha, n);
-        s.item(
-            &alpha,
-            n,
-            main,
-            &[
-                ("state", &"gated"),
-                ("workflow_run_id", &run),
-                ("worktree_id", &worktree),
-            ],
-        );
+        s.item(&alpha, n, main, |item| {
+            item.state = QueueState::Gated;
+            item.workflow_run_id = some(&run);
+            item.worktree_id = some(&worktree);
+        });
     }
 
-    let approved = s.item(
-        &alpha,
-        "8",
-        main,
-        &[("state", &"approved"), ("pr_number", &108)],
-    );
+    let approved = s.item(&alpha, "8", main, |item| {
+        item.state = QueueState::Approved;
+        item.pr_number = Some(108);
+    });
     let approved_ticket = s.ticket_of(&approved);
-    s.item(
-        &alpha,
-        "9",
-        main,
-        &[
-            ("state", &"approved"),
-            ("pr_number", &109),
-            ("sign_off", &"given"),
-            ("hold_item_id", &approved),
-            ("hold_ticket_id", &approved_ticket),
-        ],
-    );
+    s.item(&alpha, "9", main, |item| {
+        item.state = QueueState::Approved;
+        item.pr_number = Some(109);
+        item.sign_off = Some(SignOff::Given);
+        item.hold = Some(ItemHold {
+            item_id: approved.clone(),
+            ticket_id: approved_ticket.clone(),
+        });
+    });
 
     let merge_run = s.run("merge run", MERGING, "verify-and-merge", "running");
-    let merging = s.item(
-        &alpha,
-        "10",
-        main,
-        &[
-            ("state", &"merging"),
-            ("pr_number", &110),
-            ("merge_run_id", &merge_run),
-        ],
-    );
+    let merging = s.item(&alpha, "10", main, |item| {
+        item.state = QueueState::Merging;
+        item.pr_number = Some(110);
+        item.merge_run_id = some(&merge_run);
+    });
 
     let merge_run = s.run("merge run", MERGE_GATED, "verify-and-merge", "waiting");
     // Only a run whose definition can take a moved base gives the merge lane up at its gate.
@@ -407,51 +401,34 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
         r#"{"asked_sign_off": "true", "shown_criteria": "[\"one\", \"two\"]"}"#,
     );
     s.gate(MERGE_GATED, &merge_run, false);
-    s.item(
-        &alpha,
-        "11",
-        main,
-        &[
-            ("state", &"merging"),
-            ("pr_number", &111),
-            ("merge_run_id", &merge_run),
-        ],
-    );
+    s.item(&alpha, "11", main, |item| {
+        item.state = QueueState::Merging;
+        item.pr_number = Some(111);
+        item.merge_run_id = some(&merge_run);
+    });
 
-    s.item(
-        &alpha,
-        "12",
-        main,
-        &[("state", &"merged"), ("pr_number", &112)],
-    );
+    s.item(&alpha, "12", main, |item| {
+        item.state = QueueState::Merged;
+        item.pr_number = Some(112);
+    });
     let run = s.run("run", CLOSED, "ticket-to-pr", "completed");
-    s.item(
-        &alpha,
-        "13",
-        main,
-        &[
-            ("state", &"closed"),
-            ("workflow_run_id", &run),
-            ("already_fixed", &already_fixed(&run)),
-        ],
-    );
+    s.item(&alpha, "13", main, |item| {
+        item.state = QueueState::Closed;
+        item.workflow_run_id = some(&run);
+        item.already_fixed = Some(already_fixed(&run));
+    });
 
     let run = s.run("run", FAILED, "ticket-to-pr", "failed");
     s.failed_step(FAILED, &run, "verify");
     let worktree = s.worktree(&alpha, "14");
-    let failed = s.item(
-        &alpha,
-        "14",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"failed at verify: boom"),
-            ("workflow_run_id", &run),
-            ("worktree_id", &worktree),
-            ("pr_number", &114),
-        ],
-    );
+    let failed = s.item(&alpha, "14", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Run);
+        item.parked_reason = some("failed at verify: boom");
+        item.workflow_run_id = some(&run);
+        item.worktree_id = some(&worktree);
+        item.pr_number = Some(114);
+    });
 
     for (n, label, reason, sign_off) in [
         ("15", MERGE_FAILED, "not merged: a check failed", None),
@@ -459,131 +436,95 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
             "16",
             SIGN_OFF,
             "not merged: the review was a comment",
-            Some("needed"),
+            Some(SignOff::Needed),
         ),
     ] {
         let run = s.run("merge run", label, "verify-and-merge", "failed");
         let worktree = s.worktree(&alpha, n);
         let pr = 100 + n.parse::<i64>().unwrap();
-        s.item(
-            &alpha,
-            n,
-            main,
-            &[
-                ("state", &"parked"),
-                ("parked_from", &"merge"),
-                ("parked_reason", &reason),
-                ("sign_off", &sign_off),
-                ("merge_run_id", &run),
-                ("worktree_id", &worktree),
-                ("pr_number", &pr),
-            ],
-        );
+        s.item(&alpha, n, main, |item| {
+            item.state = QueueState::Parked;
+            item.parked_from = Some(ParkedFrom::Merge);
+            item.parked_reason = some(reason);
+            item.sign_off = sign_off;
+            item.merge_run_id = some(&run);
+            item.worktree_id = some(&worktree);
+            item.pr_number = Some(pr);
+        });
     }
 
-    let dependent = s.item(
-        &alpha,
-        "17",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"dependency"),
-            ("parked_reason", &format!("waiting on {FAILED}")),
-            ("parked_on", &failed),
-        ],
-    );
+    let dependent = s.item(&alpha, "17", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Dependency);
+        item.parked_reason = Some(format!("waiting on {FAILED}"));
+        item.parked_on = some(&failed);
+    });
     insert_blocks_edge(conn, &s.ticket_of(&failed), &s.ticket_of(&dependent));
 
     let run = s.run("run", ALREADY_FIXED, "ticket-to-pr", "completed");
-    s.item(
-        &alpha,
-        "18",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"already fixed on main by abc1234"),
-            ("workflow_run_id", &run),
-            ("already_fixed", &already_fixed(&run)),
-        ],
-    );
+    s.item(&alpha, "18", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Run);
+        item.parked_reason = some("already fixed on main by abc1234");
+        item.workflow_run_id = some(&run);
+        item.already_fixed = Some(already_fixed(&run));
+    });
 
     let check_run = s.run("check run", NOT_READY, queue::CHECK_WORKFLOW, "completed");
-    let fingerprint = "f1".repeat(32);
-    let not_ready = s.item(
-        &alpha,
-        "19",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"not ready: Which repos does this cover?"),
-            ("check_state", &"held"),
-            ("check_run_id", &check_run),
-            ("check_note", &"the ticket couldn't be read again"),
-            ("check_fingerprint", &fingerprint),
-        ],
-    );
-    old_queue::store_verdict(
-        conn,
-        &s.ticket_of(&not_ready),
-        &StoredVerdict {
-            fingerprint: fingerprint.clone(),
-            verdict: Verdict::NotReady,
-            questions: Some("Which repos does this cover?\nIs a migration allowed?".into()),
-            run_id: Some(check_run),
-            checked_at: now_text.clone(),
-        },
-    );
+    let questions = "Which repos does this cover?\nIs a migration allowed?";
+    let verdict = StoredVerdict {
+        fingerprint: "f1".repeat(32),
+        verdict: Verdict::NotReady,
+        questions: some(questions),
+        run_id: some(&check_run),
+        checked_at: now_text.clone(),
+    };
+    let ticket = s.ticket(&alpha, "github", "19");
+    upsert_verdict(conn, &ticket.id, &verdict).unwrap();
+    s.item(&alpha, "19", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Run);
+        item.parked_reason = some("not ready: Which repos does this cover?");
+        item.check = Some(ItemCheck {
+            note: some("the ticket couldn't be read again"),
+            ..check_of(CheckState::Held, &verdict)
+        });
+    });
 
-    s.item(
-        &alpha,
-        "20",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"merge"),
-            (
-                "parked_reason",
-                &format!("{MERGE_HOLD_PREFIX}QA merges this PR"),
-            ),
-            ("pr_number", &120),
-        ],
-    );
+    s.item(&alpha, "20", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Merge);
+        item.parked_reason = Some(format!("{MERGE_HOLD_PREFIX}QA merges this PR"));
+        item.pr_number = Some(120);
+    });
 
     let run = s.run("run", BEING_FIXED, "ticket-to-pr", "failed");
-    s.item(
-        &alpha,
-        "21",
-        main,
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"failed at build: boom"),
-            ("workflow_run_id", &run),
-            ("fixing_note", &"fixing the build by hand"),
-            ("fixing_since", &now_text),
-            ("fixing_until", &ahead),
-        ],
-    );
+    s.item(&alpha, "21", main, |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Run);
+        item.parked_reason = some("failed at build: boom");
+        item.workflow_run_id = some(&run);
+        item.being_fixed = Some(BeingFixed {
+            note: "fixing the build by hand".to_string(),
+            since: now_text.clone(),
+            until: ahead.clone(),
+        });
+    });
 
     let run = s.run("run", RETRY_AFTER, "ticket-to-pr", "failed");
     s.failed_step(RETRY_AFTER, &run, "verify");
     let worktree = s.worktree(&alpha, "22");
     let merging_ticket = s.ticket_of(&merging);
-    s.item(
-        &alpha,
-        "22",
-        main,
-        &[
-            ("workflow_run_id", &run),
-            ("worktree_id", &worktree),
-            ("resume_from_step", &"verify"),
-            ("after_item_id", &merging),
-            ("after_ticket_id", &merging_ticket),
-            ("after_action", &"resume"),
-        ],
-    );
+    s.item(&alpha, "22", main, |item| {
+        item.workflow_run_id = some(&run);
+        item.worktree_id = some(&worktree);
+        item.resume_from_step = some("verify");
+        item.after = Some(RetryAfter {
+            item_id: merging.clone(),
+            ticket_id: merging_ticket.clone(),
+            action: RetryAction::Resume,
+        });
+    });
 
     for n in UNQUEUED {
         s.ticket(&alpha, "github", n);
@@ -596,50 +537,35 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
 fn seed_others(s: &mut Seeder<'_>, failed: &str) {
     let beta = s.repo("beta");
     let run = s.run("run", BETA_FAILED, "ticket-to-pr", "failed");
-    s.item(
-        &beta,
-        "1",
-        "main",
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"failed at plan: boom"),
-            ("workflow_run_id", &run),
-        ],
-    );
+    s.item(&beta, "1", "main", |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Run);
+        item.parked_reason = some("failed at plan: boom");
+        item.workflow_run_id = some(&run);
+    });
 
     let gamma = s.repo("gamma");
     let run = s.run("run", GAMMA_RUNNING, "ticket-to-pr", "running");
-    let running = s.item(
-        &gamma,
-        "1",
-        "main",
-        &[("state", &"running"), ("workflow_run_id", &run)],
-    );
+    let running = s.item(&gamma, "1", "main", |item| {
+        item.state = QueueState::Running;
+        item.workflow_run_id = some(&run);
+    });
     let running_ticket = s.ticket_of(&running);
-    s.item(
-        &gamma,
-        "2",
-        "main",
-        &[
-            ("after_item_id", &running),
-            ("after_ticket_id", &running_ticket),
-            ("after_action", &"start_over"),
-        ],
-    );
+    s.item(&gamma, "2", "main", |item| {
+        item.after = Some(RetryAfter {
+            item_id: running.clone(),
+            ticket_id: running_ticket.clone(),
+            action: RetryAction::StartOver,
+        });
+    });
 
     let delta = s.repo("delta");
-    let dependent = s.item(
-        &delta,
-        "1",
-        "main",
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"dependency"),
-            ("parked_reason", &format!("waiting on {FAILED}")),
-            ("parked_on", &failed),
-        ],
-    );
+    let dependent = s.item(&delta, "1", "main", |item| {
+        item.state = QueueState::Parked;
+        item.parked_from = Some(ParkedFrom::Dependency);
+        item.parked_reason = Some(format!("waiting on {FAILED}"));
+        item.parked_on = some(failed);
+    });
     insert_blocks_edge(s.conn, &s.ticket_of(failed), &s.ticket_of(&dependent));
 
     let epsilon = s.repo("epsilon");
@@ -657,12 +583,10 @@ fn seed_others(s: &mut Seeder<'_>, failed: &str) {
         None,
         None,
     );
-    s.item(
-        &epsilon,
-        "1",
-        "main",
-        &[("state", &"running"), ("workflow_run_id", &run)],
-    );
+    s.item(&epsilon, "1", "main", |item| {
+        item.state = QueueState::Running;
+        item.workflow_run_id = some(&run);
+    });
 }
 
 /// `value` with the parts of each `delayed_step` in it that grow with time replaced (#4003), for
@@ -691,15 +615,54 @@ pub fn mask_delays(value: &Value) -> Value {
     }
 }
 
-/// The `already_fixed` column for run `run_id`.
-fn already_fixed(run_id: &str) -> String {
-    serde_json::json!({
-        "run_id": run_id,
-        "base": "main",
-        "fixed_by": "abc1234",
-        "comment_url": "https://example.test/alpha/issues/13#comment-1",
-    })
-    .to_string()
+fn some(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+/// A check in `state` that says nothing else.
+pub fn check(state: CheckState) -> ItemCheck {
+    ItemCheck {
+        state,
+        note: None,
+        run_id: None,
+        fingerprint: None,
+        verdict: None,
+        questions: None,
+        checked_at: None,
+    }
+}
+
+/// A check in `state` that shows the answer `verdict`, with no note.
+pub fn check_of(state: CheckState, verdict: &StoredVerdict) -> ItemCheck {
+    ItemCheck {
+        run_id: verdict.run_id.clone(),
+        fingerprint: Some(verdict.fingerprint.clone()),
+        verdict: Some(verdict.verdict),
+        questions: verdict.questions.clone(),
+        checked_at: Some(verdict.checked_at.clone()),
+        ..check(state)
+    }
+}
+
+/// The answer that `check` shows: the inverse of [`check_of`]. Panics when it shows none.
+pub fn verdict_of(check: &ItemCheck) -> StoredVerdict {
+    StoredVerdict {
+        fingerprint: check.fingerprint.clone().unwrap(),
+        verdict: check.verdict.unwrap(),
+        questions: check.questions.clone(),
+        run_id: check.run_id.clone(),
+        checked_at: check.checked_at.clone().unwrap(),
+    }
+}
+
+/// What run `run_id` found.
+fn already_fixed(run_id: &str) -> AlreadyFixed {
+    AlreadyFixed {
+        run_id: run_id.to_string(),
+        base: "main".to_string(),
+        fixed_by: some("abc1234"),
+        comment_url: some("https://example.test/alpha/issues/13#comment-1"),
+    }
 }
 
 /// Leave the runner record as a runner that exited does: no process holds the claim.
@@ -916,7 +879,7 @@ impl HookCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::{park_kind, ParkKind, QueueState};
+    use crate::queue::{park_kind, ParkKind};
     use crate::test_helpers::create_test_conn;
     use crate::waits::{ResourceWait, Wait};
 

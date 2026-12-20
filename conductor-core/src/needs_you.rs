@@ -168,9 +168,9 @@ type Collect = fn(&Connection, &[&dyn WaitSource]) -> Result<Vec<(Subject, Wait)
 
 /// The waits of every source a person's list is made of.
 fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(Subject, Wait)>> {
-    let queue_items = QueueItemSource::new(config);
+    let item_source = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
-    collect(conn, &[&GateSource, &queue_items, &AgentQuestionSource])
+    collect(conn, &[&GateSource, &item_source, &AgentQuestionSource])
 }
 
 /// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
@@ -483,9 +483,9 @@ mod tests {
         let (conn, config) = seeded();
         let got = needs_you(&conn, &config).unwrap();
 
-        let queue_items = QueueItemSource::new(&config);
+        let item_source = QueueItemSource::new(&config);
         let waits =
-            collect_waits(&conn, &[&GateSource, &queue_items, &AgentQuestionSource]).unwrap();
+            collect_waits(&conn, &[&GateSource, &item_source, &AgentQuestionSource]).unwrap();
         assert!(
             waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
             "the fixture has a resource wait: {waits:?}"

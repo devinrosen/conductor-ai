@@ -281,9 +281,10 @@ mod tests {
     use crate::queue::QueueItem;
     use crate::queue::RetryPlan;
     use crate::queue::{
-        AlreadyFixed, BeingFixed, ItemCheck, ParkedFrom, QueueStatusAfter, RetryAction,
-        RetryOption, SignOff, WaitingForSlot,
+        AlreadyFixed, BeingFixed, ParkedFrom, QueueStatusAfter, RetryAction, RetryOption, SignOff,
+        WaitingForSlot,
     };
+    use crate::test_helpers::queue_fixture::check;
     use crate::waits::{ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind};
     use crate::workflow::WaitGateSummary;
 
@@ -550,7 +551,7 @@ mod tests {
         assert!(r.actions[0].does.contains("--close-as-fixed"));
 
         let held = QueueItem {
-            check: Some(held_check()),
+            check: Some(check(crate::queue::CheckState::Held)),
             ..parked("i2", "2", ParkedFrom::Run)
         };
         let r = request(&held).unwrap();
@@ -567,18 +568,6 @@ mod tests {
         assert!(r.actions[1]
             .does
             .contains("conductor queue approve alpha#2"));
-    }
-
-    fn held_check() -> ItemCheck {
-        ItemCheck {
-            state: crate::queue::CheckState::Held,
-            note: None,
-            run_id: None,
-            fingerprint: None,
-            verdict: None,
-            questions: None,
-            checked_at: None,
-        }
     }
 
     #[test]
@@ -1002,10 +991,7 @@ mod tests {
 
     fn with_check(item: QueueItem, state: crate::queue::CheckState) -> QueueItem {
         QueueItem {
-            check: Some(ItemCheck {
-                state,
-                ..held_check()
-            }),
+            check: Some(check(state)),
             ..item
         }
     }

@@ -36,14 +36,14 @@ use crate::queue::pools;
 use crate::queue::runner::{clear_holds, runner_status, MERGE_WORKFLOW};
 use crate::queue::store::Stores;
 use crate::queue::{
-    add_items_checked, answer_gate, find_repo, get_item, list_items, move_items_to, run_wait_for,
-    snapshot, wait_for_queue, AfterAnswer, GateAnswer, QueueItem, QueuePlace, QueueState,
-    QueueWaitOptions, QueueWaitOutcome, StatusEntry, DEFAULT_WORKFLOW,
+    add_items_checked, answer_gate, find_repo, get_item, insert_item_in_state, list_items,
+    move_items_to, run_wait_for, snapshot, wait_for_queue, AfterAnswer, GateAnswer, QueueItem,
+    QueuePlace, QueueState, QueueWaitOptions, QueueWaitOutcome, StatusEntry, DEFAULT_WORKFLOW,
 };
 use crate::repo::Repo;
 use crate::test_helpers::{
     insert_blocks_edge, insert_test_repo, insert_test_step_output, insert_test_worktree,
-    make_ticket, old_queue, open_test_db_file, seed_workflow_run_on_worktree,
+    make_ticket, open_test_db_file, seed_workflow_run_on_worktree,
 };
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::usage::admission::AdmissionDecision;
@@ -1059,8 +1059,8 @@ impl World {
 // The upgrade
 // ---------------------------------------------------------------------------------------
 
-/// A queue that 0.34 left behind goes on: its dead run is resumed, its gate still takes an
-/// answer, its approved PR is merged, and nothing starts over.
+/// A queue that the release before left behind goes on: its dead run is resumed, its gate still
+/// takes an answer, its approved PR is merged, and nothing starts over.
 #[test]
 fn the_queue_of_the_release_before_goes_on_after_the_upgrade() {
     let mut runs = Vec::new();
@@ -1069,43 +1069,37 @@ fn the_queue_of_the_release_before_goes_on_after_the_upgrade() {
     let mut config = Config::default();
     config.queue.max_concurrent = 1;
     let w = World::with(config, |conn, engines| {
-        old_queue::not_copied_yet(conn);
         engines.at(Utc::now() - Duration::hours(1));
-        let mut queue = |n: &str, state: &str, run: Option<&str>| {
+        let mut queue = |n: &str, state: QueueState, run: Option<&str>| {
             let ticket = ticket(conn, n);
             let worktree = run.map(|_| worktree(conn, n));
-            let pr = (state == "approved").then_some(42_i64);
-            let id = old_queue::insert(
-                conn,
-                "r1",
-                &ticket.id,
-                "main",
-                &[
-                    ("state", &state),
-                    ("workflow_run_id", &run),
-                    ("worktree_id", &worktree),
-                    ("pr_number", &pr),
-                ],
-            );
+            let id = crate::new_id();
+            insert_item_in_state(conn, &id, "r1", &ticket.id, "main", |item| {
+                item.state = state;
+                item.workflow_run_id = run.map(str::to_string);
+                item.worktree_id = worktree.clone();
+                item.pr_number = (state == QueueState::Approved).then_some(42);
+            })
+            .unwrap();
             items.push(id);
         };
 
         let died = new_run(conn, "1", DEFAULT_WORKFLOW, None);
         engines.take(&died, None, Places::default());
-        queue("1", "running", Some(&died));
+        queue("1", QueueState::Running, Some(&died));
 
         let gated = new_run(conn, "2", DEFAULT_WORKFLOW, None);
         engines.take(&gated, None, Places::default());
         gate = engines.open_gate(&gated, "plan-approval");
-        queue("2", "gated", Some(&gated));
+        queue("2", QueueState::Gated, Some(&gated));
 
         let approved = new_run(conn, "3", DEFAULT_WORKFLOW, None);
         engines.take(&approved, None, Places::default());
         approve_review(conn, &worktree(conn, "3"), &approved);
         engines.finish(&approved);
-        queue("3", "approved", Some(&approved));
+        queue("3", QueueState::Approved, Some(&approved));
 
-        queue("4", "pending", None);
+        queue("4", QueueState::Pending, None);
         // The machine restarted for the upgrade.
         engines.kill(&[&died, &gated]);
         runs = vec![died, gated];
@@ -1116,8 +1110,8 @@ fn the_queue_of_the_release_before_goes_on_after_the_upgrade() {
     let [one, two, three, four] = &items[..] else {
         panic!("{items:?}");
     };
-    let copied = list_items(&w.conn).unwrap().into_iter();
-    assert_eq!(copied.map(|i| i.id).collect::<Vec<_>>(), items);
+    let kept = list_items(&w.conn).unwrap().into_iter();
+    assert_eq!(kept.map(|i| i.id).collect::<Vec<_>>(), items);
 
     w.settle();
 

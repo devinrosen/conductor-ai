@@ -704,6 +704,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
 #[cfg(test)]
 mod tests {
     use crate::queue::list_items;
+    use crate::test_helpers::queue_fixture::check;
     use runkon_pool::PoolKey;
 
     use super::*;
@@ -1267,13 +1268,8 @@ mod tests {
         let f = Fixture::new();
         edit_item(&f.conn, &f.id("alpha#1"), |item| {
             item.check = Some(ItemCheck {
-                state: CheckState::Checking,
-                note: None,
                 run_id: Some("check1".into()),
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
+                ..check(CheckState::Checking)
             });
         })
         .unwrap();

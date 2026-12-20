@@ -7,7 +7,7 @@ description: Stop, clear or unpause conductor's milestone queue with supported c
 
 Stop, clear or unpause the milestone queue through conductor's own commands, and report what happened. Each section below stands alone: do only what the user asked for.
 
-**Never write to `~/.conductor/conductor.db`.** No `sqlite3`, no `UPDATE` or `DELETE` on the `runkon_queue_*` and `runkon_pool_*` tables. (The old `queue_items` and `queue_runner` tables are unused leftovers: they don't show the queue.) Every step here has a command; if one seems missing, stop and say so instead of improvising a write.
+**Never write to `~/.conductor/conductor.db`.** No `sqlite3`, no `UPDATE` or `DELETE` on the `runkon_queue_*` and `runkon_pool_*` tables. Every step here has a command; if one seems missing, stop and say so instead of improvising a write.
 
 **Never cancel a run** (`conductor_cancel_run`) to make a stop or a clear complete, unless the user asks for that run by name or explicitly says to cancel in-flight work.
 
