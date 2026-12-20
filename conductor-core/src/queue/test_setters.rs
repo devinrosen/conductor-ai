@@ -76,6 +76,19 @@ pub fn insert_ticket_item(conn: &Connection, id: &str, repo_id: &str, ticket_id:
         .unwrap();
 }
 
+/// [`insert_ticket_item`], then make the item what `change` says.
+pub fn insert_item_in_state(
+    conn: &Connection,
+    id: &str,
+    repo_id: &str,
+    ticket_id: &str,
+    base: &str,
+    change: impl Fn(&mut QueueItem),
+) -> Result<()> {
+    insert_ticket_item(conn, id, repo_id, ticket_id, base);
+    edit_item(conn, id, change)
+}
+
 /// Change the item `item_id` as it is shown, and store it where its new state is kept.
 pub fn edit_item(conn: &Connection, item_id: &str, change: impl Fn(&mut QueueItem)) -> Result<()> {
     edit_item_at(conn, item_id, Utc::now(), change)

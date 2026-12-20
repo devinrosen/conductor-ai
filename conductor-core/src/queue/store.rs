@@ -607,15 +607,7 @@ mod tests {
         let id = crate::queue::insert_item(&conn, "r1", "1");
         // An item with a check has a remembered answer to read.
         crate::queue::edit_item(&conn, &id, |item| {
-            item.check = Some(crate::queue::ItemCheck {
-                state: crate::queue::CheckState::Due,
-                note: None,
-                run_id: None,
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
-            });
+            item.check = Some(crate::test_helpers::queue_fixture::check(crate::queue::CheckState::Due));
         })
         .unwrap();
         lose_the_answers(&conn);
@@ -647,15 +639,7 @@ mod tests {
         crate::queue::edit_item(&conn, &id, |item| {
             item.state = crate::queue::QueueState::Parked;
             item.parked_from = Some(crate::queue::ParkedFrom::Run);
-            item.check = Some(crate::queue::ItemCheck {
-                state: crate::queue::CheckState::Held,
-                note: None,
-                run_id: None,
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
-            });
+            item.check = Some(crate::test_helpers::queue_fixture::check(crate::queue::CheckState::Held));
         })
         .unwrap();
         lose_the_answers(&conn);
@@ -699,20 +683,12 @@ mod tests {
     /// one ahead of it, and an approved item whose merge is held after the first. Returns their
     /// tickets.
     fn checked_queue(conn: &Connection, n: usize) -> Vec<String> {
-        use crate::queue::{edit_item, insert_item, CheckState, ItemCheck, ItemHold};
+        use crate::queue::{edit_item, insert_item, CheckState, ItemHold};
         let mut tickets: Vec<String> = Vec::new();
         for i in 1..=n {
             let id = insert_item(conn, "r1", &i.to_string());
             edit_item(conn, &id, |item| {
-                item.check = Some(ItemCheck {
-                    state: CheckState::Due,
-                    note: None,
-                    run_id: None,
-                    fingerprint: None,
-                    verdict: None,
-                    questions: None,
-                    checked_at: None,
-                });
+                item.check = Some(crate::test_helpers::queue_fixture::check(CheckState::Due));
             })
             .unwrap();
             let ticket = remember_ready(conn, &id);

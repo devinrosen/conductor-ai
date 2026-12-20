@@ -520,6 +520,7 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
 
 #[cfg(test)]
 mod tests {
+    use crate::test_helpers::queue_fixture::check;
     use chrono::Duration;
     use runkon_queue::{ClaimOutcome, Claimant};
 
@@ -568,13 +569,8 @@ mod tests {
     fn set_check(conn: &Connection, item_id: &str, state: CheckState, run_id: Option<&str>) {
         edit_item(conn, item_id, |item| {
             item.check = Some(ItemCheck {
-                state,
-                note: None,
                 run_id: run_id.map(str::to_string),
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
+                ..check(state)
             });
         })
         .unwrap();

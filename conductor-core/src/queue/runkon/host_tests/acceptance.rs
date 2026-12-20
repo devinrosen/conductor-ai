@@ -36,7 +36,7 @@ use crate::queue::pools;
 use crate::queue::runner::{clear_holds, runner_status, MERGE_WORKFLOW};
 use crate::queue::store::Stores;
 use crate::queue::{
-    add_items_checked, answer_gate, edit_item, find_repo, get_item, insert_ticket_item, list_items,
+    add_items_checked, answer_gate, find_repo, get_item, insert_item_in_state, list_items,
     move_items_to, run_wait_for, snapshot, wait_for_queue, AfterAnswer, GateAnswer, QueueItem,
     QueuePlace, QueueState, QueueWaitOptions, QueueWaitOutcome, StatusEntry, DEFAULT_WORKFLOW,
 };
@@ -1074,8 +1074,7 @@ fn the_queue_of_the_release_before_goes_on_after_the_upgrade() {
             let ticket = ticket(conn, n);
             let worktree = run.map(|_| worktree(conn, n));
             let id = crate::new_id();
-            insert_ticket_item(conn, &id, "r1", &ticket.id, "main");
-            edit_item(conn, &id, |item| {
+            insert_item_in_state(conn, &id, "r1", &ticket.id, "main", |item| {
                 item.state = state;
                 item.workflow_run_id = run.map(str::to_string);
                 item.worktree_id = worktree.clone();

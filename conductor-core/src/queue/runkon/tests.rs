@@ -646,14 +646,9 @@ fn every_state_and_check_state_round_trips() {
             let row = db.copied_row(&n.to_string(), |item| {
                 state(item);
                 item.check = check.map(|state| ItemCheck {
-                    state,
                     note: matches!(state, CheckState::Failed | CheckState::Held)
                         .then(|| "n".to_string()),
-                    run_id: verdict.run_id.clone(),
-                    fingerprint: some(&verdict.fingerprint),
-                    verdict: Some(verdict.verdict),
-                    questions: verdict.questions.clone(),
-                    checked_at: some(&verdict.checked_at),
+                    ..fx::check_of(state, &verdict)
                 });
             });
             if check.is_some() {
@@ -679,15 +674,7 @@ fn a_run_going_without_a_recorded_run_starts_its_phase_again() {
     let db = Db::with_matrix_repo();
     let in_state = |n: &str, state| db.copied_row(n, |item| item.state = state);
     let checking = db.copied_row("4", |item| {
-        item.check = Some(ItemCheck {
-            state: CheckState::Checking,
-            note: None,
-            run_id: None,
-            fingerprint: None,
-            verdict: None,
-            questions: None,
-            checked_at: None,
-        });
+        item.check = Some(fx::check(CheckState::Checking));
     });
     let cases = [
         (
@@ -790,16 +777,7 @@ fn every_ticket_check_reads_back_the_same() {
     let id = fixture.item(fx::NOT_READY);
     let row = fixture.rows.iter().find(|row| row.id == id).unwrap();
     let check = row.check.clone().unwrap();
-    verdicts.push((
-        row.ticket_id.clone(),
-        StoredVerdict {
-            fingerprint: check.fingerprint.unwrap(),
-            verdict: check.verdict.unwrap(),
-            questions: check.questions,
-            run_id: check.run_id,
-            checked_at: check.checked_at.unwrap(),
-        },
-    ));
+    verdicts.push((row.ticket_id.clone(), fx::verdict_of(&check)));
 
     let store = db.store();
     for (id, mut old) in verdicts {

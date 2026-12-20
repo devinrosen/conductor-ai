@@ -187,14 +187,8 @@ impl Seeder<'_> {
         let ticket = self.ticket(repo, "github", n);
         let label = format!("{}#{n}", repo.slug);
         let id = crate::new_id();
-        queue::insert_ticket_item(self.conn, &id, &repo.id, &ticket.id, base);
-        let mut row = queue::get_item(self.conn, &id).unwrap();
-        assert_eq!(row.state, QueueState::Pending);
-        change(&mut row);
-        let now = Utc::now();
-        row.updated_at = now.to_rfc3339();
-        queue::edit_item_at(self.conn, &id, now, change).unwrap();
-        self.rows.push(row);
+        queue::insert_item_in_state(self.conn, &id, &repo.id, &ticket.id, base, change).unwrap();
+        self.rows.push(queue::get_item(self.conn, &id).unwrap());
         self.names.insert(id.clone(), format!("<item {label}>"));
         self.items.insert(label, id.clone());
         id
@@ -492,13 +486,8 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
         item.parked_from = Some(ParkedFrom::Run);
         item.parked_reason = some("not ready: Which repos does this cover?");
         item.check = Some(ItemCheck {
-            state: CheckState::Held,
             note: some("the ticket couldn't be read again"),
-            run_id: some(&check_run),
-            fingerprint: some(&verdict.fingerprint),
-            verdict: Some(verdict.verdict),
-            questions: verdict.questions.clone(),
-            checked_at: some(&verdict.checked_at),
+            ..check_of(CheckState::Held, &verdict)
         });
     });
 
@@ -631,7 +620,7 @@ fn some(text: &str) -> Option<String> {
 }
 
 /// A check in `state` that says nothing else.
-fn check(state: CheckState) -> ItemCheck {
+pub fn check(state: CheckState) -> ItemCheck {
     ItemCheck {
         state,
         note: None,
@@ -640,6 +629,29 @@ fn check(state: CheckState) -> ItemCheck {
         verdict: None,
         questions: None,
         checked_at: None,
+    }
+}
+
+/// A check in `state` that shows the answer `verdict`, with no note.
+pub fn check_of(state: CheckState, verdict: &StoredVerdict) -> ItemCheck {
+    ItemCheck {
+        run_id: verdict.run_id.clone(),
+        fingerprint: Some(verdict.fingerprint.clone()),
+        verdict: Some(verdict.verdict),
+        questions: verdict.questions.clone(),
+        checked_at: Some(verdict.checked_at.clone()),
+        ..check(state)
+    }
+}
+
+/// The answer that `check` shows: the inverse of [`check_of`]. Panics when it shows none.
+pub fn verdict_of(check: &ItemCheck) -> StoredVerdict {
+    StoredVerdict {
+        fingerprint: check.fingerprint.clone().unwrap(),
+        verdict: check.verdict.unwrap(),
+        questions: check.questions.clone(),
+        run_id: check.run_id.clone(),
+        checked_at: check.checked_at.clone().unwrap(),
     }
 }
 
