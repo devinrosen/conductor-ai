@@ -378,7 +378,8 @@ impl Engines {
         };
         self.wait(engine, run_id, &WaitingOn::Person(gate.clone()));
         if let Some(item_place) = &engine.places.gate {
-            let held = self.places(&item_place.pool).into_iter();
+            let pool = self.pool_at(&item_place.pool, now);
+            let held = pool.into_iter().flat_map(|pool| pool.places);
             for place in held.filter(|place| place.holder.same_as(&item_place.holder)) {
                 assert!(self.pools.release(&place).unwrap().is_applied());
             }
@@ -512,7 +513,13 @@ impl Engines {
     }
 
     fn pool(&self, pool: &PoolKey) -> Option<PoolStatus> {
-        let status = self.pools.status().unwrap();
+        let now = self.state().now;
+        self.pool_at(pool, now)
+    }
+
+    /// [`Self::pool`] for a caller that has the state locked, at `now`.
+    fn pool_at(&self, pool: &PoolKey, now: DateTime<Utc>) -> Option<PoolStatus> {
+        let status = self.pools.status(now).unwrap();
         status.into_iter().find(|status| status.pool == *pool)
     }
 
@@ -874,7 +881,7 @@ impl World {
 
     /// No pool has more places taken than it has.
     fn assert_pools_fit(&self) {
-        for status in self.engines.pools.status().unwrap() {
+        for status in self.engines.pools.status(self.now.get()).unwrap() {
             let capacity = usize::try_from(status.capacity).unwrap();
             assert!(status.places.len() <= capacity, "{status:?}");
         }

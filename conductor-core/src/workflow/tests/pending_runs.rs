@@ -301,8 +301,8 @@ fn approve_at_gate(
                 )
                 .optional()
                 .unwrap();
-            given_back =
-                gate.is_some() && store.status().unwrap().iter().all(|p| p.places.is_empty());
+            let pools = store.status(chrono::Utc::now()).unwrap();
+            given_back = gate.is_some() && pools.iter().all(|p| p.places.is_empty());
         }
         // Answered also when the place was kept, so that the run ends.
         if let Some(gate) = gate {

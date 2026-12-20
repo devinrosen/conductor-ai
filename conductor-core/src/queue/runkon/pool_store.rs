@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::{
-    Fenced, Holder, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore, SqlitePoolStore,
+    Fenced, Holder, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus, PoolStore,
+    SqlitePoolStore,
 };
 
 use super::item::{is_reserved_pool, pool_size};
@@ -42,14 +43,15 @@ fn record(db: &Path, specs: Vec<PoolSpec>) -> Result<(), PoolError> {
 
 /// Give each recorded pool that `[queue.pools]` doesn't list (any more) its one place back. The
 /// store keeps a size until another is recorded. The queue's own pools and sizes that were set
-/// live are left alone.
+/// live are left alone. `now` decides which of those still count.
 pub(crate) fn reset_unlisted_pools(
     db: &Path,
     pools: &dyn PoolStore,
     config: &QueueConfig,
+    now: DateTime<Utc>,
 ) -> Result<(), PoolError> {
     let stale: Vec<PoolSpec> = pools
-        .status()?
+        .status(now)?
         .into_iter()
         .filter(|status| {
             !is_reserved_pool(&status.pool)
@@ -141,24 +143,34 @@ impl PoolStore for RunPoolStore {
         self.inner.set_priority(pool, holder, priority, now)
     }
 
-    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
-        self.inner.grantable(pool)
+    fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>, PoolError> {
+        self.inner.grantable(pool, now)
     }
 
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
         self.inner.reap_expired(now)
     }
 
-    fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
-        self.inner.status()
+    fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
+        self.inner.status(now)
     }
 
-    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
-        self.inner.set_capacity(key, capacity)
+    fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        self.inner.sizes(now)
     }
 
-    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
-        self.inner.reset_capacity(key)
+    fn set_capacity(
+        &self,
+        key: &PoolKey,
+        capacity: u32,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), PoolError> {
+        self.inner.set_capacity(key, capacity, until, now)
+    }
+
+    fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError> {
+        self.inner.reset_capacity(key, now)
     }
 }
 
@@ -188,7 +200,7 @@ mod tests {
     /// What a starting runner does.
     fn start(db: &Path, config: &QueueConfig) {
         let store = SqlitePoolStore::open(db, pool_specs(config)).unwrap();
-        reset_unlisted_pools(db, &store, config).unwrap();
+        reset_unlisted_pools(db, &store, config, Utc::now()).unwrap();
     }
 
     fn take(store: &dyn PoolStore, pool: &PoolKey, run: &str) -> Result<bool, PoolError> {
@@ -200,7 +212,7 @@ mod tests {
 
     fn size(db: &Path, pool: &PoolKey) -> Option<u32> {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
-        let status = store.status().unwrap().into_iter();
+        let status = store.status(Utc::now()).unwrap().into_iter();
         status
             .filter(|s| s.pool == *pool)
             .map(|s| s.capacity)
@@ -251,17 +263,19 @@ mod tests {
         let (simulator, board) = (PoolKey::new("simulator"), PoolKey::new("board"));
         let merge = merge_pool("alpha", "main");
         let store = SqlitePoolStore::open(&db, Vec::new()).unwrap();
-        store.set_capacity(&board, 4).unwrap();
+        store.set_capacity(&board, 4, None, Utc::now()).unwrap();
         assert!(take(&store, &merge, "m1").unwrap());
 
         start(&db, &config(&[]));
 
         assert_eq!(size(&db, &simulator), Some(1));
         assert_eq!(size(&db, &board), Some(4), "a size set live stays");
-        store.reset_capacity(&board).unwrap();
+        store.reset_capacity(&board, Utc::now()).unwrap();
         assert_eq!(size(&db, &board), Some(1));
         // The merge pools are still sized by their pattern.
-        store.set_capacity(&PoolKey::new("merge:*"), 2).unwrap();
+        store
+            .set_capacity(&PoolKey::new("merge:*"), 2, None, Utc::now())
+            .unwrap();
         assert_eq!(size(&db, &merge), Some(2));
     }
 }

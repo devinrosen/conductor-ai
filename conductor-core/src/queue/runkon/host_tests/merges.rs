@@ -6,6 +6,7 @@ use runkon_pool::PoolKey;
 use super::*;
 use crate::queue::{snapshot, WaitingForMerge};
 use crate::test_helpers::write_merge_def_that_asks;
+use crate::waits::{ResourceWait, Wait};
 use crate::workflow::WorkflowStepStatus;
 
 const REFUSED: &str = "verify-and-merge: required checks failing: Test";
@@ -75,7 +76,9 @@ fn a_merge_holds_only_items_with_its_repo_and_base() {
     f.add("alpha", "3", "release/1.0", None);
     f.add_beta();
     f.settle();
-    f.pools.set_capacity(&PoolKey::from("agent"), 2).unwrap();
+    f.pools
+        .set_capacity(&PoolKey::from("agent"), 2, None, f.now.get())
+        .unwrap();
     f.finish_approved(1);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
@@ -467,6 +470,49 @@ fn a_usage_refusal_holds_the_merge_and_leaves_the_item_approved() {
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
     assert_eq!(f.notices(PARKED), 0);
+}
+
+impl Fixture {
+    /// What `queue status` says item `n` waits on. It reads another connection than the runner's.
+    fn shown_wait(&self, n: usize) -> Option<Wait> {
+        let id = self.item(n).id;
+        let entries = snapshot(&self.conn, &self.config).unwrap();
+        entries.into_iter().find(|e| e.item.id == id).unwrap().wait
+    }
+}
+
+#[test]
+fn a_held_merge_shows_the_reason_until_it_starts() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.refuse(MERGE_WORKFLOW, 3600);
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Approved);
+    let held = Some(Wait::Resource(ResourceWait::StartHeld {
+        reason: "over the 5-hour threshold".into(),
+    }));
+    assert_eq!(f.shown_wait(1), held);
+
+    f.fake().refuse.clear();
+    f.advance(3700);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.shown_wait(1), None);
+}
+
+#[test]
+fn a_stopped_runner_holds_no_merge() {
+    let f = Fixture::new(1);
+    f.settle();
+    f.refuse(MERGE_WORKFLOW, 3600);
+    f.finish_approved(1);
+    f.settle();
+    assert!(f.shown_wait(1).is_some());
+    let now = f.now.get();
+    f.driver.borrow().runner().shutdown(now).unwrap();
+    assert_eq!(f.state(1), QueueState::Approved);
+    assert_eq!(f.shown_wait(1), None);
 }
 
 #[test]

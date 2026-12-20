@@ -980,6 +980,106 @@ fn newer_queue_schema(path: &Path) {
 }
 
 // ---------------------------------------------------------------------------------------
+// A database of an earlier release on runkon
+// ---------------------------------------------------------------------------------------
+
+/// Opening it brings runkon's own tables up to date and changes nothing that is in them.
+#[test]
+fn a_database_of_0_35_opens_with_its_queue_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conductor.db");
+    let made = Connection::open(&path).unwrap();
+    made.execute_batch(include_str!("fixtures/v0_35_0.sql"))
+        .unwrap();
+    let versions = |conn: &Connection| {
+        ["queue", "pool"].map(|store| {
+            let sql = format!("SELECT MAX(version) FROM runkon_{store}_schema_versions");
+            conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        })
+    };
+    assert_eq!(versions(&made), [7, 2]);
+    let kept = [
+        "runkon_queue_items",
+        "runkon_queue_parks",
+        "runkon_queue_results",
+    ];
+    let before = kept.map(|table| dump(&made, table));
+    drop(made);
+
+    let conn = crate::db::open_database(&path).unwrap();
+
+    assert_eq!(
+        versions(&conn),
+        [
+            runkon_queue::QUEUE_SCHEMA_VERSION,
+            runkon_pool::POOL_SCHEMA_VERSION
+        ]
+    );
+    assert_eq!(kept.map(|table| dump(&conn, table)), before);
+
+    let items = queue::list_items(&conn).unwrap();
+    let shown: Vec<_> = items
+        .iter()
+        .map(|i| (i.label(), i.state, i.check_state()))
+        .collect();
+    let due = Some(CheckState::Due);
+    assert_eq!(
+        shown,
+        [
+            ("alpha#5".to_string(), QueueState::Pending, due),
+            ("alpha#1".to_string(), QueueState::Parked, None),
+            ("alpha#2".to_string(), QueueState::Pending, due),
+            (
+                "alpha#3".to_string(),
+                QueueState::Parked,
+                Some(CheckState::Held)
+            ),
+            ("alpha#4".to_string(), QueueState::Pending, due),
+        ]
+    );
+    assert!(items
+        .iter()
+        .all(|i| i.base_branch == "main" && i.workflow == "ticket-to-pr"));
+    assert_eq!(items[1].parked_from, Some(ParkedFrom::Run));
+    let reason = items[1].parked_reason.as_deref().unwrap();
+    assert!(reason.starts_with("couldn't start: admission check"));
+    assert_eq!(
+        items[3].parked_reason.as_deref(),
+        Some("not ready: Which repos does this cover?")
+    );
+    let check = items[3].check.as_ref().unwrap();
+    assert_eq!(check.verdict, Some(Verdict::NotReady));
+    assert_eq!(
+        check.questions.as_deref(),
+        Some("Which repos does this cover?\nIs a migration allowed?")
+    );
+    let check = items[4].check.as_ref().unwrap();
+    assert_eq!(check.verdict, Some(Verdict::Ready));
+    assert_eq!(check.questions.as_deref(), Some("looked at the ticket"));
+
+    use runkon_pool::PoolStore as _;
+    let pools = queue::store::Stores::on(&conn).unwrap().pools().unwrap();
+    let sizes = pools.sizes(Utc::now()).unwrap();
+    let sizes: Vec<_> = sizes
+        .iter()
+        .map(|s| {
+            let (default, live) = (s.default_capacity, s.override_capacity);
+            (s.key.as_str(), default, live, s.override_until)
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            ("agent", Some(1), Some(3), None),
+            ("check", Some(1), None, None),
+            ("merge:*", Some(1), None, None),
+            ("merge:alpha/main", None, Some(0), None),
+            ("simulator", Some(1), Some(2), None),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // Phases and pools
 // ---------------------------------------------------------------------------------------
 

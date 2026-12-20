@@ -721,7 +721,7 @@ impl Fixture {
 
     /// An engine gives its agent place back when its run ends or waits for a person.
     fn free_ended_places(&self) {
-        for pool in self.pools.status().unwrap() {
+        for pool in self.pools.status(self.now.get()).unwrap() {
             for place in &pool.places {
                 let Holder::Run { run_id, .. } = &place.holder else {
                     continue;
@@ -1066,7 +1066,7 @@ impl Fixture {
     /// Whether item `n` has the place to merge in.
     fn has_merge_place(&self, n: usize) -> bool {
         let id = self.item(n).id;
-        let pools = self.pools.status().unwrap();
+        let pools = self.pools.status(self.now.get()).unwrap();
         let mut places = pools.iter().flat_map(|pool| &pool.places);
         places.any(|p| matches!(&p.holder, Holder::QueueItem { item_id, .. } if *item_id == id))
     }
@@ -1097,7 +1097,7 @@ impl Fixture {
         let Some(given) = self.gate_place(run_id) else {
             return;
         };
-        for pool in self.pools.status().unwrap() {
+        for pool in self.pools.status(self.now.get()).unwrap() {
             for place in pool.places.iter().filter(|p| p.holder == given.holder) {
                 assert!(self.pools.release(place).unwrap().is_applied());
             }
