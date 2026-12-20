@@ -28,8 +28,7 @@ use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_and_start_holds;
 use super::store::{Row, Stores, TicketItems};
 use super::{
-    live_item_for_ticket, worktree_branch, LiveItem, QueueItem,
-    QueueState, QueueStatusAfter,
+    live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
 };
 use crate::config::Config;
 use crate::db::query_collect;

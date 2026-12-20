@@ -276,8 +276,8 @@ impl WaitSource for QueueItemSource<'_> {
 mod tests {
     use super::*;
     use crate::queue::person::person_request;
-    use crate::queue::runkon::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE};
     use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
+    use crate::queue::runkon::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE};
     use crate::queue::QueueItem;
     use crate::queue::RetryPlan;
     use crate::queue::{
