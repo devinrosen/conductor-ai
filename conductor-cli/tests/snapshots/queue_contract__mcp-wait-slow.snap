@@ -1,0 +1,66 @@
+{
+  "content": [
+    {
+      "items": [
+        {
+          "being_fixed": null,
+          "cause": "slow",
+          "check": null,
+          "delayed_step": {
+            "description": "verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
+            "elapsed_secs": 0,
+            "last_change_at": null,
+            "last_change_secs": null,
+            "level": "slow",
+            "limit_secs": 2700,
+            "limit_source": "default",
+            "p95_secs": null,
+            "run_id": "<run epsilon#1>",
+            "samples": 0,
+            "started_at": "<time>",
+            "step_id": "<slow step epsilon#1>",
+            "step_name": "verify",
+            "workflow": "ticket-to-pr"
+          },
+          "id": "<item epsilon#1>",
+          "merge_run_id": null,
+          "parked_from": null,
+          "parked_reason": null,
+          "pr_number": null,
+          "repo": "epsilon",
+          "retry": null,
+          "run_id": "<run epsilon#1>",
+          "run_status": "running",
+          "sign_off": null,
+          "state": "running",
+          "ticket": "1",
+          "title": "epsilon ticket 1",
+          "url": "https://example.test/epsilon/issues/1",
+          "waiting_after": null,
+          "waiting_gate": null,
+          "workflow_run_id": "<run epsilon#1>"
+        }
+      ],
+      "outcome": "slow",
+      "remaining": 1,
+      "repos": [
+        "epsilon"
+      ],
+      "runner": {
+        "admission_hold_until": "<time>",
+        "admission_message": "the 5-hour window is at 93%",
+        "build": "test-build",
+        "heartbeat_at": "<time>",
+        "last_error": "could not list merged PRs",
+        "pause": null,
+        "pid": 1,
+        "pools_set_live": [],
+        "running": true,
+        "started_at": "<time>",
+        "stop_requested_at": null
+      },
+      "waited_secs": 0
+    }
+  ],
+  "isError": false
+}

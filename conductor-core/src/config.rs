@@ -507,6 +507,7 @@ impl Config {
 /// [queue]
 /// max_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs
 /// poll_secs = 10
+/// stall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)
 ///
 /// [queue.pools]
 /// simulator = 1
@@ -529,9 +530,65 @@ pub struct QueueConfig {
     /// changes a size live (#4038). The queue's own pools (`agent`, `check`, `merge`) are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pools: BTreeMap<String, u32>,
+    /// A running step is `slow` once it takes longer than the p95 of its recent runs times this
+    /// (#4003, [`crate::workflow::step_delay`]).
+    #[serde(default = "default_stall_margin")]
+    pub stall_margin: f64,
+    /// A step's limit is never below this. An agent step past its limit that made no progress for
+    /// this long is `stalled`.
+    #[serde(default = "default_stall_floor_minutes")]
+    pub stall_floor_minutes: u32,
+    /// Only runs that started in this many days count toward a step's usual time.
+    #[serde(default = "default_stall_window_days")]
+    pub stall_window_days: u32,
+    /// At most this many of a step's latest runs count.
+    #[serde(default = "default_stall_max_samples")]
+    pub stall_max_samples: u32,
+    /// With fewer runs than this in its repo, a step is compared with its runs in all repos; with
+    /// fewer there too, `stall_default_minutes` applies.
+    #[serde(default = "default_stall_min_samples")]
+    pub stall_min_samples: u32,
+    /// The limit of a step with too little history.
+    #[serde(default = "default_stall_default_minutes")]
+    pub stall_default_minutes: u32,
+    /// `queue wait` reports a step that stays stalled again after this long.
+    #[serde(default = "default_stall_repeat_minutes")]
+    pub stall_repeat_minutes: u32,
 }
 
 impl QueueConfig {
+    /// Refuse `stall_*` values that give no usable limit (#4003).
+    fn validate_stall(&self) -> Result<()> {
+        if !self.stall_margin.is_finite() || self.stall_margin < 1.0 {
+            return Err(ConductorError::Config(format!(
+                "`[queue] stall_margin` must be 1 or more, not {}",
+                self.stall_margin
+            )));
+        }
+        for (key, value) in [
+            ("stall_floor_minutes", self.stall_floor_minutes),
+            ("stall_window_days", self.stall_window_days),
+            ("stall_max_samples", self.stall_max_samples),
+            ("stall_min_samples", self.stall_min_samples),
+            ("stall_default_minutes", self.stall_default_minutes),
+            ("stall_repeat_minutes", self.stall_repeat_minutes),
+        ] {
+            if value == 0 {
+                return Err(ConductorError::Config(format!(
+                    "`[queue] {key}` must be 1 or more"
+                )));
+            }
+        }
+        if self.stall_min_samples > self.stall_max_samples {
+            return Err(ConductorError::Config(format!(
+                "`[queue] stall_min_samples` ({}) is above `stall_max_samples` ({}), so no step \
+                 would ever have enough runs",
+                self.stall_min_samples, self.stall_max_samples
+            )));
+        }
+        Ok(())
+    }
+
     /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool.
     fn validate_pools(&self) -> Result<()> {
         use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL};
@@ -565,12 +622,47 @@ fn default_queue_poll_secs() -> u64 {
     10
 }
 
+fn default_stall_margin() -> f64 {
+    2.0
+}
+
+fn default_stall_floor_minutes() -> u32 {
+    10
+}
+
+fn default_stall_window_days() -> u32 {
+    90
+}
+
+fn default_stall_max_samples() -> u32 {
+    50
+}
+
+fn default_stall_min_samples() -> u32 {
+    20
+}
+
+fn default_stall_default_minutes() -> u32 {
+    45
+}
+
+fn default_stall_repeat_minutes() -> u32 {
+    30
+}
+
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
             max_concurrent: default_queue_max_concurrent(),
             poll_secs: default_queue_poll_secs(),
             pools: BTreeMap::new(),
+            stall_margin: default_stall_margin(),
+            stall_floor_minutes: default_stall_floor_minutes(),
+            stall_window_days: default_stall_window_days(),
+            stall_max_samples: default_stall_max_samples(),
+            stall_min_samples: default_stall_min_samples(),
+            stall_default_minutes: default_stall_default_minutes(),
+            stall_repeat_minutes: default_stall_repeat_minutes(),
         }
     }
 }
@@ -1255,6 +1347,7 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
     let mut config: Config =
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     config.queue.validate_pools()?;
+    config.queue.validate_stall()?;
 
     // Parse raw TOML once for migration checks and github.app validation.
     let raw: toml::Value =
@@ -1985,6 +2078,52 @@ mod tests {
         assert_eq!(config.queue.max_concurrent, 1);
         let text = toml::to_string(&Config::default()).unwrap();
         assert!(!text.contains("pools"), "{text}");
+    }
+
+    #[test]
+    fn queue_stall_keys_have_defaults_and_can_be_set() {
+        let keys = |q: &QueueConfig| {
+            (
+                q.stall_margin,
+                [
+                    q.stall_floor_minutes,
+                    q.stall_window_days,
+                    q.stall_max_samples,
+                    q.stall_min_samples,
+                    q.stall_default_minutes,
+                    q.stall_repeat_minutes,
+                ],
+            )
+        };
+        let defaults = (2.0, [10, 90, 50, 20, 45, 30]);
+        assert_eq!(keys(&QueueConfig::default()), defaults);
+        assert_eq!(keys(&load_text("[queue]\n").unwrap().queue), defaults);
+        let set = load_text(
+            "[queue]\nstall_margin = 1.5\nstall_floor_minutes = 1\nstall_window_days = 2\n\
+             stall_max_samples = 4\nstall_min_samples = 3\nstall_default_minutes = 5\n\
+             stall_repeat_minutes = 6\n",
+        )
+        .unwrap();
+        assert_eq!(keys(&set.queue), (1.5, [1, 2, 4, 3, 5, 6]));
+    }
+
+    #[test]
+    fn queue_stall_values_without_a_usable_limit_are_refused() {
+        for (line, says) in [
+            ("stall_margin = 0.9", "stall_margin"),
+            ("stall_margin = nan", "stall_margin"),
+            ("stall_margin = inf", "stall_margin"),
+            ("stall_floor_minutes = 0", "stall_floor_minutes"),
+            ("stall_window_days = 0", "stall_window_days"),
+            ("stall_max_samples = 0", "stall_max_samples"),
+            ("stall_min_samples = 0", "stall_min_samples"),
+            ("stall_default_minutes = 0", "stall_default_minutes"),
+            ("stall_repeat_minutes = 0", "stall_repeat_minutes"),
+            ("stall_min_samples = 51", "above `stall_max_samples`"),
+        ] {
+            let e = load_text(&format!("[queue]\n{line}\n")).unwrap_err();
+            assert!(e.to_string().contains(says), "{line}: {e}");
+        }
     }
 
     #[test]

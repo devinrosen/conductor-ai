@@ -97,7 +97,7 @@ SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-se
 | Repos and worktrees | `repos`, `repo_issue_sources`, `worktrees` |
 | Tickets | `tickets`, `ticket_labels`, `ticket_dependencies` |
 | Agent runs | `agent_runs`, `agent_run_events`, `agent_created_issues` |
-| Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_run_waits` (a run's waits for a queue slot or a usage limit, which its working time leaves out) |
+| Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_run_waits` (a run's waits for a queue slot or a usage limit, which its working time leaves out), `step_delay_reports` (the slow and stalled steps that `queue wait` has reported) |
 | Queue ([runkon-queue](queue.md#how-it-is-built)) | `runkon_queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`, with conductor's data in `payload`), `runkon_queue_parks`, `runkon_queue_after` (`queue retry --after`), `runkon_queue_claims`, `runkon_queue_attempts` (failed starts), `runkon_queue_results` (the verdicts of the ticket checks), `runkon_queue_runner` (one row: the runner's lease, heartbeat and stop request, and the items whose start it holds, with the reasons), `runkon_queue_runner_pause`, `runkon_queue_run_resumes` and `runkon_queue_gate_deaths` (how often a dead run was resumed). The usage hold and last error that `queue status` shows are in `_conductor_meta`, under `queue_runner_notes` |
 | Pools (runkon-pool) | `runkon_pool_specs` (each pool's size), `runkon_pool_places` (who has a place), `runkon_pool_waiters` (who waits for one) |
 | Other | `notification_log`, `usage_readings` |

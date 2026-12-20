@@ -752,7 +752,8 @@ fn evaluate(
 /// Where a run stands right now, for a caller that polls many runs without blocking (the
 /// milestone queue runner, #3495). The rules match [`wait_for_workflow_run`]'s, except that
 /// there is no stall rule: a run whose engine died without a terminal status stays
-/// [`RunClass::Live`].
+/// [`RunClass::Live`]. A live run whose step takes longer than usual, or stopped making progress,
+/// is found by [`crate::workflow::step_delay`] (#4003).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunClass {
     /// The run, or a descendant still driven by a live engine, is not finished. `gated` is

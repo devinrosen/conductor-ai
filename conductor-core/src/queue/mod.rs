@@ -46,8 +46,8 @@
 //!
 //! [`pools`] shows the pools with their holders and waiters, and sizes them live (#4038).
 //!
-//! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
-//! reads.
+//! [`wait`] blocks until an item needs a person, a step takes longer than usual or nothing is left
+//! to run (#3794, #4003). It writes only which slow and stalled steps it has reported.
 //!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
@@ -72,7 +72,7 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
-use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
+use crate::workflow::{DelayLevel, LimitSource, StepDelay, WaitGateSummary, WorkflowRunStatus};
 
 pub mod after;
 pub mod already_fixed;
@@ -126,8 +126,8 @@ pub use person::{
 pub(crate) use pool_wait::waits_for_place;
 pub use pool_wait::WaitingForSlot;
 pub use readiness::{
-    evaluate, refresh, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
-    WaitingForMerge, WaitingOn,
+    evaluate, refresh, run_lag, snapshot, snapshot_with_limits, GhMergeLookup, MergeLookup,
+    Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use retry::{
     retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,
@@ -1027,6 +1027,10 @@ pub struct QueueStatusItem {
     /// item, or `running` on a `gated` item whose gate was answered, means the runner hasn't
     /// recorded what the run did yet.
     pub run_status: Option<WorkflowRunStatus>,
+    /// The step of the item's run, or of a run below it, that takes longer than usual in its repo
+    /// (#4003); the worst one when there are several, `null` when there is none. `state` and
+    /// `needs_person` don't change for it.
+    pub delayed_step: Option<QueueStatusDelay>,
     pub sign_off: Option<SignOff>,
     pub parked_from: Option<ParkedFrom>,
     /// The parked item a `dependency` park waits on.
@@ -1154,6 +1158,42 @@ pub struct QueueStatusSlot {
     pub answered_gate: Option<String>,
 }
 
+/// A running step that is past its limit, also in `queue wait` (#4003). Time the step waited for
+/// a place in a pool, a usage limit or a person doesn't count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusDelay {
+    /// `slow` is past its limit. `stalled` is an agent step that has also made no progress for
+    /// `[queue] stall_floor_minutes`; a script step is never `stalled`.
+    pub level: DelayLevel,
+    /// The run that has the step (a child's, maybe).
+    pub run_id: String,
+    /// That run's workflow.
+    pub workflow: String,
+    pub step_id: String,
+    pub step_name: String,
+    pub started_at: String,
+    /// The step's time so far, without its waits.
+    pub elapsed_secs: i64,
+    /// The time from which it counts as slow.
+    pub limit_secs: i64,
+    /// Where the limit comes from: the step's recent runs in the same repo (`repo`) or in all
+    /// repos (`all_repos`), or the fixed `default` when there are too few.
+    pub limit_source: LimitSource,
+    /// The 95th percentile of those runs; `null` for the default.
+    pub p95_secs: Option<i64>,
+    /// How many runs `limit_source` had; for the default, the too few in all repos.
+    pub samples: usize,
+    /// When the agent last made progress: an event or a line in its log. `null` for a script,
+    /// whose output shows only when it ends.
+    pub last_change_at: Option<String>,
+    /// How long ago that was, leaving out time the machine slept just before now.
+    pub last_change_secs: Option<i64>,
+    /// All of it in words, such as `implement 41 min, limit 36.4 min (p95 18.2 × 2 from 46 alpha
+    /// runs)`.
+    pub description: String,
+}
+
 impl QueueStatus {
     /// Every entry given, finished or not: a caller that hides some leaves them out first.
     pub fn new(entries: &[StatusEntry], runner: &RunnerStatus) -> Self {
@@ -1185,6 +1225,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             person_request,
             wait,
             run_status,
+            delayed_step,
             next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
@@ -1240,6 +1281,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             parked_reason,
             merge_run_id,
             run_status: run_status.clone(),
+            delayed_step: delayed_step.as_ref().map(QueueStatusDelay::from),
             sign_off,
             parked_from,
             parked_on,
@@ -1346,6 +1388,39 @@ impl From<&WaitingForSlot> for QueueStatusSlot {
             pool,
             step,
             answered_gate,
+        }
+    }
+}
+
+impl From<&StepDelay> for QueueStatusDelay {
+    fn from(d: &StepDelay) -> Self {
+        let description = d.describe();
+        let StepDelay {
+            level,
+            run_id,
+            workflow,
+            step_id,
+            step_name,
+            started_at,
+            elapsed_ms,
+            limit,
+            last_change,
+        } = d.clone();
+        QueueStatusDelay {
+            level,
+            run_id,
+            workflow,
+            step_id,
+            step_name,
+            started_at,
+            elapsed_secs: elapsed_ms / 1000,
+            limit_secs: limit.limit_ms / 1000,
+            limit_source: limit.source,
+            p95_secs: limit.p95_ms.map(|ms| ms / 1000),
+            samples: limit.samples,
+            last_change_at: last_change.map(|c| c.at.to_rfc3339()),
+            last_change_secs: last_change.map(|c| c.age_ms / 1000),
+            description,
         }
     }
 }

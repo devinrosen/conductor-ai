@@ -37,7 +37,12 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {
-    [fx::UNSET_WITHOUT_PAUSE, UNSET_ONLY_IN_WAIT].concat()
+    [
+        fx::UNSET_WITHOUT_PAUSE,
+        UNSET_ONLY_IN_WAIT,
+        &fx::UNSET_IN_DELAY,
+    ]
+    .concat()
 }
 
 /// A conductor home with the seeded fixture, and a `gh` that knows no merged PR.
@@ -81,7 +86,7 @@ impl Home {
             .get_output()
             .stdout
             .clone();
-        serde_json::from_slice(&out).unwrap()
+        fx::mask_delays(&serde_json::from_slice(&out).unwrap())
     }
 }
 
@@ -113,11 +118,12 @@ fn queue_status_json() {
 }
 
 /// `(golden, repo, exit code)` of each `queue wait` outcome. The last needs a stopped runner.
-const WAITS: [(&str, &str, i32); 5] = [
+const WAITS: [(&str, &str, i32); 6] = [
     ("gate-waiting", "alpha", 4),
     ("parked", "beta", 5),
     ("timeout", "gamma", 2),
     ("nothing-to-run", "delta", 0),
+    ("slow", "epsilon", 7),
     ("runner-gone", "gamma", 6),
 ];
 
@@ -232,7 +238,7 @@ impl Mcp {
                 }
             })
             .collect();
-        json!({"isError": result["isError"], "content": content})
+        fx::mask_delays(&json!({"isError": result["isError"], "content": content}))
     }
 }
 

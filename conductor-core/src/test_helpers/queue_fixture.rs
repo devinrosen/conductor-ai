@@ -79,6 +79,8 @@ pub const GAMMA_RUNNING: &str = "gamma#1";
 pub const GAMMA_RETRY_AFTER: &str = "gamma#2";
 /// The only item of `delta`: parked behind alpha's [`FAILED`].
 pub const DELTA_DEPENDENT: &str = "delta#1";
+/// The only item of `epsilon`: `running`, its script step far past the default limit (#4003).
+pub const EPSILON_SLOW: &str = "epsilon#1";
 
 /// Tickets of `alpha` that aren't queued, for `queue add`. The merged-PR check of the second
 /// fails without asking GitHub, because its number isn't one.
@@ -89,10 +91,21 @@ const AHEAD_HOURS: i64 = 4;
 
 /// The fields of a queue status that are null in every golden, for
 /// [`assert_every_field_seen`](super::golden::assert_every_field_seen). Nobody can set them:
-/// `queue fixing` doesn't record who set the mark.
+/// `queue fixing` doesn't record who set the mark. [`UNSET_IN_DELAY`] is the rest.
 pub const UNSET_IN_STATUS: &[&str] = &[
     "items[].person_request.claim.by.name",
     "items[].wait.person.claim.by.name",
+    UNSET_IN_DELAY[0],
+    UNSET_IN_DELAY[1],
+    UNSET_IN_DELAY[2],
+];
+
+/// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows
+/// no progress, and has no history to give a p95.
+pub const UNSET_IN_DELAY: [&str; 3] = [
+    "items[].delayed_step.last_change_at",
+    "items[].delayed_step.last_change_secs",
+    "items[].delayed_step.p95_secs",
 ];
 
 /// The runner fields that only [`pause`] sets, for the same check of outputs
@@ -576,7 +589,8 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
     failed
 }
 
-/// `beta`, `gamma` and `delta`: the repos whose items give the other outcomes of `queue wait`.
+/// `beta`, `gamma`, `delta` and `epsilon`: the repos whose items give the other outcomes of
+/// `queue wait`.
 fn seed_others(s: &mut Seeder<'_>, failed: &str) {
     let beta = s.repo("beta");
     let run = s.run("run", BETA_FAILED, "ticket-to-pr", "failed");
@@ -625,6 +639,54 @@ fn seed_others(s: &mut Seeder<'_>, failed: &str) {
         ],
     );
     insert_blocks_edge(s.conn, &s.ticket_of(failed), &s.ticket_of(&dependent));
+
+    let epsilon = s.repo("epsilon");
+    let run = s.run("run", EPSILON_SLOW, "ticket-to-pr", "running");
+    let step = s.id(&format!("slow step {EPSILON_SLOW}"));
+    insert_test_wf_step(
+        s.conn,
+        &step,
+        &run,
+        "verify",
+        "script",
+        "running",
+        1,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    );
+    s.item(
+        &epsilon,
+        "1",
+        "main",
+        &[("state", &"running"), ("workflow_run_id", &run)],
+    );
+}
+
+/// `value` with the parts of each `delayed_step` in it that grow with time replaced (#4003), for
+/// the golden files.
+pub fn mask_delays(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => items.iter().map(mask_delays).collect(),
+        Value::Object(fields) => {
+            let mut masked = serde_json::Map::new();
+            for (key, value) in fields {
+                let mut value = mask_delays(value);
+                if key == "delayed_step" && value.is_object() {
+                    value["elapsed_secs"] = 0.into();
+                    let text = value["description"].as_str().unwrap_or_default();
+                    let (so_far, why) = text
+                        .split_once(" min, ")
+                        .unwrap_or_else(|| panic!("no time so far in {text:?}"));
+                    let (step, _) = so_far.rsplit_once(' ').unwrap_or_default();
+                    value["description"] = format!("{step} <n> min, {why}").into();
+                }
+                masked.insert(key.clone(), value);
+            }
+            Value::Object(masked)
+        }
+        other => other.clone(),
+    }
 }
 
 /// The `already_fixed` column for run `run_id`.
@@ -907,5 +969,11 @@ mod tests {
         assert!(!entry(RETRY_AFTER).waiting_after.as_ref().unwrap().hold);
         assert!(entry(BEING_FIXED).item.being_fixed_now().is_some());
         assert_eq!(entry(FAILED).retry.as_ref().unwrap().options.len(), 2);
+        let delayed: Vec<String> = entries
+            .iter()
+            .filter(|e| e.delayed_step.is_some())
+            .map(|e| e.item.label())
+            .collect();
+        assert_eq!(delayed, [EPSILON_SLOW]);
     }
 }
