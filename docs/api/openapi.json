@@ -202,6 +202,7 @@
           "disabled",
           "no_agent_steps",
           "unknown_usage",
+          "no_five_hour_reading",
           "five_hour_over",
           "seven_day_over"
         ],

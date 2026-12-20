@@ -83,6 +83,8 @@ struct Fake {
     admitted: Vec<String>,
     /// Workflows admission refuses, with the window's reset.
     refuse: HashMap<String, Option<DateTime<Utc>>>,
+    /// The refusals are by the 7-day window, with no 5-hour reading.
+    seven_day_only: bool,
     missing_workflows: HashSet<String>,
     /// How many of the next calls fail.
     create_failures: u32,
@@ -153,6 +155,25 @@ fn decision(workflow: &str, admitted: bool, resets_at: Option<DateTime<Utc>>) ->
     }
 }
 
+/// [`decision`] for a refusal by the 7-day window, with no 5-hour reading.
+fn seven_day_refusal(workflow: &str, resets_at: Option<DateTime<Utc>>) -> AdmissionDecision {
+    AdmissionDecision {
+        reason: AdmissionReason::SevenDayOver,
+        five_hour: None,
+        seven_day: Some(WindowCheck {
+            estimated_pct: 96.0,
+            k: 0.5,
+            projected_points: 0.5,
+            projected_pct: 96.5,
+            threshold_pct: 95.0,
+            resets_at: resets_at.map(|t| t.to_rfc3339()),
+            resets_at_local: None,
+        }),
+        message: "over the 7-day threshold".into(),
+        ..decision(workflow, false, None)
+    }
+}
+
 /// Count `left` down. True while it lasts.
 fn fails(left: &mut u32) -> bool {
     let fail = *left > 0;
@@ -183,12 +204,16 @@ impl FakeLauncher {
     }
 
     fn refused(&self, key: &str) -> Result<()> {
-        match self.fake().refuse.get(key) {
-            Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(decision(
-                key, false, *resets_at,
-            )))),
-            None => Ok(()),
-        }
+        let fake = self.fake();
+        let Some(resets_at) = fake.refuse.get(key) else {
+            return Ok(());
+        };
+        let refused = if fake.seven_day_only {
+            seven_day_refusal(key, *resets_at)
+        } else {
+            decision(key, false, *resets_at)
+        };
+        Err(ConductorError::UsageAdmissionRefused(Box::new(refused)))
     }
 }
 
