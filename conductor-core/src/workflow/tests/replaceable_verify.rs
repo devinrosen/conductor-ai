@@ -369,7 +369,10 @@ fn failed_in_lint_fix(version: &str) -> Env {
 
     let caller = &runs_of(&e, "caller")[0];
     assert_eq!(caller.status, WorkflowRunStatus::Failed);
-    let error = caller.error.as_deref().unwrap_or_default();
+    // The run's `error` only names the failed step; the explanation is on the step.
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    let steps = crate::workflow::get_workflow_steps(&conn, &caller.id).unwrap();
+    let error = steps[0].result_text.as_deref().unwrap_or_default();
     assert!(error.contains("unfixable lint error"), "{error}");
     let verify_runs = runs_of(&e, "verify");
     assert_eq!(verify_runs.len(), 1);

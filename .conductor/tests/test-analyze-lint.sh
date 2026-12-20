@@ -236,7 +236,7 @@ no_cargo
 
 case_begin "commands: a lint failure is found without calling the build or test command"
 new_repo '[commands]
-build = ["lint-ok build"]
+build = "lint-ok build"
 test = ["lint-ok test"]
 lint = ["lint-fail swiftlint"]'
 commit_file "$repo" Sources/App.swift "let x = 1" change
