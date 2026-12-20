@@ -148,7 +148,7 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
 ///   [`super::failure_chain::run_stop_reason`]).
 ///
 /// Other runs are left as they are.
-pub(super) fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
+fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
     match run.status {
         WorkflowRunStatus::Stopped => {
             run.stop_reason = super::failure_chain::first_nonempty([run.error.as_deref()])
@@ -163,32 +163,38 @@ pub(super) fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun
     }
 }
 
-/// Run a list query that selects run rows, and fill `stop_reason` on each `Failed` or
-/// `Stopped` one and `waits_so_far` on each one in progress.
+/// Fill `stop_reason` on each `Failed` or `Stopped` run and `waits_so_far` on each one in
+/// progress.
 ///
-/// Every run-list query goes through here so none can forget the enrichment. Each `Failed`
-/// row costs a last-failed-step lookup plus one per child run below it (at most
-/// `MAX_DEPTH`), on every poll of the TUI and web lists; a `Stopped` row reads its own
+/// Run lists and the single-run lookup both enrich through here. Each `Failed`
+/// run costs a last-failed-step lookup plus one per child run below it (at most
+/// `MAX_DEPTH`), on every poll of the TUI and web lists; a `Stopped` run reads its own
 /// `error`. The waits of all runs in progress take one query together, and none when the list
 /// has no such run.
+fn enrich_runs(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
+    for run in runs.iter_mut() {
+        fill_stop_reason(conn, run);
+    }
+    fill_waits_so_far(conn, runs);
+}
+
+/// Run a list query that selects run rows, and enrich them with [`enrich_runs`].
+///
+/// Every run-list query goes through here so none can forget the enrichment.
 fn query_runs<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
     params: P,
 ) -> Result<Vec<ConductorWorkflowRun>> {
     let mut runs = query_collect(conn, sql, params, row_to_conductor_run)?;
-    for run in &mut runs {
-        fill_stop_reason(conn, run);
-    }
-    fill_waits_so_far(conn, &mut runs);
+    enrich_runs(conn, &mut runs);
     Ok(runs)
 }
 
 pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorWorkflowRun>> {
     let mut run = get_workflow_run_unenriched(conn, id)?;
     if let Some(r) = run.as_mut() {
-        fill_stop_reason(conn, r);
-        fill_waits_so_far(conn, std::slice::from_mut(r));
+        enrich_runs(conn, std::slice::from_mut(r));
     }
     Ok(run)
 }
