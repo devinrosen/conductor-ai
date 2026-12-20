@@ -130,6 +130,16 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 | 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close_as_fixed` the issue may already be closed, which `error` says |
 | 502 | (none) | `close_as_fixed` couldn't close the GitHub issue; nothing changed |
 
+### The pools
+
+`GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
+
+- **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. Both are accepted only from localhost (403 otherwise).
+- **Errors** have `code`, `message` and `ids`, unlike those of the other routes: decide by `code`, show `message`.
+- **`/api/events` sends `pools_changed`** within a few seconds of a change by any process. Like `queue_changed` it has no details: fetch `/api/pools` again.
+- **Servers with these routes** have an `api` of 2 or more in `GET /health`.
+- **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. Behind a proxy, [list the proxy's name](#allow-the-tailscale-name-for-the-pool-routes).
+
 ## Upgrading to 0.30.0
 
 - **Install iPhone app 1.1.0 or later first.** Older builds call routes that conductor 0.30.0 removed.
@@ -179,6 +189,17 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 > # Or add an alias to ~/.zshrc
 > alias tailscale="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 > ```
+
+### Allow the Tailscale name for the pool routes
+
+`tailscale serve` passes your Tailscale hostname on, and the [pool routes](#the-pools) (`/api/pools`) answer only under names they know: `localhost`, `127.0.0.1`, `[::1]` and the address in `CONDUCTOR_HOST`. Add the hostname to `~/.conductor/config.toml`, without `https://`, and restart conductor-web:
+
+```toml
+[web]
+hosts = ["mac.example.ts.net"]
+```
+
+Without it these routes answer 403 with the code `foreign_host`, and a `message` that names the host to add. The other routes don't check the name. An entry that can't be a host name stops conductor-web at its start. The same goes for any other proxy that passes its own name on, such as Caddy. With `CONDUCTOR_HOST=0.0.0.0`, list the names and addresses your devices use.
 
 To stop serving:
 

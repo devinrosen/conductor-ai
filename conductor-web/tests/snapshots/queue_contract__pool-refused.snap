@@ -1,0 +1,13 @@
+{
+  "body": {
+    "code": "unknown_pool",
+    "ids": [
+      {
+        "id": "release",
+        "kind": "pool"
+      }
+    ],
+    "message": "unknown pool \"release\": it is neither configured nor in use"
+  },
+  "status": 404
+}

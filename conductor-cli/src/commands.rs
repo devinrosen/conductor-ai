@@ -488,6 +488,46 @@ pub enum QueueCommands {
     },
     /// End the queue pause: the runner's next poll starts the next item
     Resume,
+    /// See the queue's pools, with who holds and who waits for a place, and change how many
+    /// places one has while the runner goes on
+    Pool {
+        #[command(subcommand)]
+        command: PoolCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PoolCommands {
+    /// Show every pool: its size and where that comes from, and who has or waits for a place,
+    /// each with its ticket or workflow. Needs no running queue runner
+    List {
+        /// Output JSON, the same as `GET /api/pools`
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a pool another number of places, from the runner's next poll on. The size outlasts
+    /// `queue stop` + `queue run` and wins over the config until `queue pool reset` or the end
+    /// of `--for`. Lowering it stops nothing: whoever has a place keeps it until it is done.
+    /// More `agent` places use up the Claude usage window faster, so that one also prints the
+    /// latest usage reading
+    Set {
+        /// The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a
+        /// pattern such as `merge:*` (quote it), whose size each pool it sizes gets
+        pool: String,
+        /// The number of places. 0 holds the pool: nobody gets a new place. (Only in the config
+        /// does 0 count as 1)
+        capacity: u32,
+        /// Go back to the config's size by itself after this long: 30m, 2h, 1d (at most 30
+        /// days). Without it the size lasts until `queue pool reset`
+        #[arg(long = "for", value_name = "DURATION")]
+        for_: Option<String>,
+    },
+    /// Give a pool its size from the config back, as the queue runner last recorded it when it
+    /// started
+    Reset {
+        /// The pool or pattern whose size was set live
+        pool: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1549,6 +1589,47 @@ mod tests {
         }
         assert!(matches!(queue_command(&["resume"]), QueueCommands::Resume));
         assert!(Cli::try_parse_from(["conductor", "queue", "resume", "--reason", "x"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_pool_parses() {
+        let pool_command = |argv: &[&str]| {
+            let argv = [&["pool"][..], argv].concat();
+            match queue_command(&argv) {
+                QueueCommands::Pool { command } => command,
+                _ => panic!("expected pool"),
+            }
+        };
+        for (argv, as_json) in [(&["list"][..], false), (&["list", "--json"][..], true)] {
+            match pool_command(argv) {
+                PoolCommands::List { json } => assert_eq!(json, as_json),
+                _ => panic!("expected pool list"),
+            }
+        }
+        match pool_command(&["set", "merge:alpha/main", "0", "--for", "1h"]) {
+            PoolCommands::Set {
+                pool,
+                capacity,
+                for_,
+            } => {
+                assert_eq!((pool.as_str(), capacity), ("merge:alpha/main", 0));
+                assert_eq!(for_.as_deref(), Some("1h"));
+            }
+            _ => panic!("expected pool set"),
+        }
+        match pool_command(&["reset", "agent"]) {
+            PoolCommands::Reset { pool } => assert_eq!(pool, "agent"),
+            _ => panic!("expected pool reset"),
+        }
+        for bad in [
+            &["set", "agent"][..],
+            &["set", "agent", "-1"][..],
+            &["set", "agent", "two"][..],
+            &["reset"][..],
+        ] {
+            let argv = [&["conductor", "queue", "pool"][..], bad].concat();
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

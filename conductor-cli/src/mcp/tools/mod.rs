@@ -33,6 +33,7 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_run_stats",
     "conductor_usage",
     "conductor_needs_you",
+    "conductor_queue_pool_list",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -103,6 +104,9 @@ const OTHER_TOOLS: &[&str] = &[
     // Writes or deletes the stored queue pause.
     "conductor_queue_pause",
     "conductor_queue_resume",
+    // Writes or clears a pool's live size.
+    "conductor_queue_pool_set",
+    "conductor_queue_pool_reset",
     // Shells out to git, and may clone or fetch conductor-ai over the network.
     "conductor_pipeline_drift",
     // Creates a worktree, runs validate and the smokes as subprocesses, pushes and opens a PR.
@@ -759,6 +763,9 @@ fn all_tools() -> Vec<Tool> {
              `let_merges_finish`; conductor_queue_pause), null when the queue isn't paused: \
              nothing new starts, and an item it holds has `wait` `queue_paused`. An item whose \
              start the runner holds for another reason has `wait` `start_held`, with the `reason`. \
+             `runner.pools_set_live` has each pool whose size was set live (`pool`, `capacity`, \
+             `default_capacity`, the config's, and `until`; conductor_queue_pool_set), empty when \
+             all have the config's. \
              `in_flight` is \
              true while an item is running or merging, a ticket check is running, or an approved \
              one can still merge; wait \
@@ -1216,6 +1223,66 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
+            "conductor_queue_pool_list",
+            "The queue's pools, in which runs and queue items take turns: `agent` (agent steps), \
+             `check` (ticket checks), one `merge:<repo>/<base>` per merge lane and the repos' own. \
+             Each of `pools` has `key` (the name the other pool tools take), `id` (for the web \
+             routes), `is_pattern`, `capacity` (its places now), `default_capacity` (the \
+             config's), `override_capacity` and `override_until` (a size set live, null when there \
+             is none), `sized_by` (the key or pattern the size comes from), and `holders` and \
+             `waiters` (the next one first), each with `label` (its ticket or workflow), `holder` \
+             and `since`. There can be more holders than places after a size was lowered. Reads \
+             only the database, also with no runner running. Same JSON as `conductor queue pool \
+             list --json` and `GET /api/pools`.",
+            schema(&[]),
+        ),
+        Tool::new(
+            "conductor_queue_pool_set",
+            "Change how many places a pool has while the queue runner goes on: it applies at its \
+             next poll, wins over the config, and outlasts conductor_queue_stop + \
+             conductor_queue_run until conductor_queue_pool_reset or the end of `for`. Lowering a \
+             size stops nothing: whoever has a place keeps it until it is done. Returns `pools`, \
+             the pools the change touched as they are now. More `agent` places use up the Claude \
+             usage window faster, so a change of `agent` also returns `usage`, the latest \
+             reading (as conductor_usage). Same as `conductor queue pool set`.",
+            schema_typed(&[
+                (
+                    "pool",
+                    "string",
+                    "The pool's `key` from conductor_queue_pool_list: `agent`, \
+                     `merge:<repo>/<base>`, or a pattern such as `merge:*`, whose size each pool \
+                     it sizes gets",
+                    true,
+                ),
+                (
+                    "capacity",
+                    "integer",
+                    "The number of places; 0 holds the pool, so nobody gets a new place",
+                    true,
+                ),
+                (
+                    "for",
+                    "string",
+                    "Go back to the config's size by itself after this long: 30m, 2h, 1d (at most \
+                     30 days). Without it the size lasts until conductor_queue_pool_reset",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_pool_reset",
+            "Give a pool its size from the config back, as the queue runner last recorded it when \
+             it started. Returns `pools`, the pools it touched as they are now, and \
+             `had_override`, false when no live size was set on that key (when a pattern's live \
+             size applies, `sized_by` names the pattern to reset). Same as `conductor queue pool \
+             reset`.",
+            schema(&[(
+                "pool",
+                "The `key` of the pool or pattern whose size was set live",
+                true,
+            )]),
+        ),
+        Tool::new(
             "conductor_usage",
             "Latest Claude usage-window reading recorded from conductor's agent runs: 5-hour and \
              7-day utilization, resets_at for each, and the reading's age in seconds, plus an \
@@ -1621,6 +1688,9 @@ pub(super) fn dispatch_tool(
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_queue_pause" => queue::tool_queue_pause(conductor, args),
         "conductor_queue_resume" => queue::tool_queue_resume(conductor),
+        "conductor_queue_pool_list" => queue::tool_queue_pool_list(conductor),
+        "conductor_queue_pool_set" => queue::tool_queue_pool_set(conductor, args),
+        "conductor_queue_pool_reset" => queue::tool_queue_pool_reset(conductor, args),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),

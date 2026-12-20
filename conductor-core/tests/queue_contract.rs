@@ -1,4 +1,5 @@
-//! The payloads of the `queue.*` notifications, as a hook receives them (#4017).
+//! The payloads of the `queue.*` notifications, as a hook receives them (#4017), and the list of
+//! the queue's pools (#4038), which the CLI, the MCP tool and the web API are also compared with.
 //!
 //! `conductor-cli`'s `queue_host` tests compare what the runner's host sends for the same
 //! scenarios with the same golden files. See *Queue contract goldens* in `docs/development.md`.
@@ -11,7 +12,8 @@ use conductor_core::notify::{
     fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready, NotReadyTicket,
     QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs, SqliteDedupStore,
 };
-use conductor_core::test_helpers::golden::Goldens;
+use conductor_core::queue::pools;
+use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
 
@@ -96,4 +98,21 @@ fn queue_notification_payloads() {
     );
     goldens.check("empty", "queue.empty", &hook.take());
     goldens.finish();
+}
+
+#[test]
+fn queue_pools() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&dir.path().join("conductor.db"));
+    let fixture = fx::seed(&conn);
+    fx::pools(&conn, &fixture);
+    let mut goldens = Goldens::new(env!("CARGO_MANIFEST_DIR"), "queue_contract");
+    goldens.know(&fixture.names);
+
+    let ops = pools::open_pools_of(&conn).unwrap();
+    let list = pools::list_pools(&ops, chrono::Utc::now()).unwrap();
+    let list = serde_json::to_value(&list).unwrap();
+    goldens.check("pools", "the queue's pools", &list);
+    goldens.finish();
+    assert_every_field_seen("the queue's pools", &[&list], &[]);
 }

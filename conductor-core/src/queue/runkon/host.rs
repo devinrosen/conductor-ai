@@ -1256,11 +1256,12 @@ impl ConductorQueueHost {
     /// runkon gets it only once the runner has seen its run.
     fn has_merge_place(&self, conn: &Connection, id: &str, now: DateTime<Utc>) -> HostResult<bool> {
         let pools = Stores::on(conn)
-            .and_then(|stores| stores.pool_status(now))
+            .and_then(|stores| stores.pool_views(now))
             .map_err(host_error)?;
-        Ok(pools.iter().flat_map(|pool| &pool.places).any(
-            |place| matches!(&place.holder, Holder::QueueItem { item_id, .. } if item_id == id),
-        ))
+        Ok(pools
+            .iter()
+            .flat_map(|pool| &pool.holders)
+            .any(|held| matches!(&held.holder, Holder::QueueItem { item_id, .. } if item_id == id)))
     }
 
     fn merge_waits(

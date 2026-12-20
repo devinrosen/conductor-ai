@@ -739,6 +739,43 @@
           }
         ]
       },
+      "CapacityReset": {
+        "description": "What [`PoolOps::reset_capacity`] did.",
+        "properties": {
+          "had_override": {
+            "description": "Whether there was an override to clear. `false` also when its end time had passed.",
+            "type": "boolean"
+          },
+          "pools": {
+            "description": "As [`CapacitySet::pools`]. The pool or pattern that was reset is left out when nothing\nknows it any more: it had no default, isn't in use, and no pattern sizes it.",
+            "items": {
+              "$ref": "#/components/schemas/PoolView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pools",
+          "had_override"
+        ],
+        "type": "object"
+      },
+      "CapacitySet": {
+        "description": "What [`PoolOps::set_capacity`] did.",
+        "properties": {
+          "pools": {
+            "description": "The pool or pattern that was set, then every other pool in use that it sizes or sized\nbefore, ordered by key. All as they are after the change.",
+            "items": {
+              "$ref": "#/components/schemas/PoolView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pools"
+        ],
+        "type": "object"
+      },
       "CheckState": {
         "description": "Where an item's check stands.",
         "enum": [
@@ -910,6 +947,32 @@
           "either"
         ],
         "type": "string"
+      },
+      "ErrorBody": {
+        "description": "The body of every error the routes answer with, except axum's own 404 and 405.\n\nPrograms decide by `code`, which is stable. The wording of `message` may change in any\nrelease.",
+        "properties": {
+          "code": {
+            "description": "What went wrong, such as `unknown_pool`. A release may add codes.",
+            "type": "string"
+          },
+          "ids": {
+            "description": "The ids the error is about, as the caller gave them. Empty for an error that isn't an\noperation's refusal.",
+            "items": {
+              "$ref": "#/components/schemas/RefusedId"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "What went wrong, for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "ids"
+        ],
+        "type": "object"
       },
       "ErrorResponse": {
         "description": "The JSON body of every error a handler answers.",
@@ -1238,6 +1301,92 @@
         ],
         "type": "object"
       },
+      "Holder": {
+        "description": "Who holds or waits for a place.\n\nA holder's identity is its kind and id (`run` and `run_id`, or `queue_item` and\n`item_id`). The step or phase is carried with it but is not part of the identity, so a\nrun holds at most one place in a pool whichever step asks.",
+        "oneOf": [
+          {
+            "description": "A workflow run, at one of its steps.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "run"
+                ],
+                "type": "string"
+              },
+              "run_id": {
+                "description": "The run's id.",
+                "type": "string"
+              },
+              "step": {
+                "description": "The step that asked for the place, or that uses it now.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "step",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A queue item, in one of its phases.",
+            "properties": {
+              "item_id": {
+                "description": "The queue item's id.",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "queue_item"
+                ],
+                "type": "string"
+              },
+              "phase": {
+                "description": "The phase that asked for the place, or that uses it now.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item_id",
+              "phase",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HolderView": {
+        "description": "A holder of a place, or a waiter for one.",
+        "properties": {
+          "holder": {
+            "$ref": "#/components/schemas/Holder",
+            "description": "The run or queue item, with its step or phase."
+          },
+          "label": {
+            "description": "The host's name for it, else its kind and id.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When it got its place, or when it began to wait. Renewing a place doesn't change it.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "holder",
+          "label",
+          "since"
+        ],
+        "type": "object"
+      },
+      "IdKind": {
+        "description": "What a [`RefusedId`] names. A release may add kinds.",
+        "enum": [
+          "pool"
+        ],
+        "type": "string"
+      },
       "ItemCheck": {
         "description": "An item's check, as `queue status --json`, `conductor_queue_status` and `GET /api/queue`\nshow it. `null` on an item that isn't checked (the check was off when it was added).",
         "properties": {
@@ -1293,6 +1442,42 @@
         },
         "required": [
           "state"
+        ],
+        "type": "object"
+      },
+      "LivePoolSize": {
+        "description": "A pool whose size was set live, for `queue status`.",
+        "properties": {
+          "capacity": {
+            "description": "How many places it has now. 0 holds it.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default_capacity": {
+            "description": "How many it has after a reset: the size the runner last recorded from the config. `null`\nwhen the config gives it none of its own.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pool": {
+            "description": "The pool or pattern that was set, such as `agent` or `merge:*`.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the size ends by itself (RFC 3339); `null` until `queue pool reset`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pool",
+          "capacity"
         ],
         "type": "object"
       },
@@ -1705,6 +1890,131 @@
             "type": "object"
           }
         ]
+      },
+      "PoolId": {
+        "description": "An id for a pool, worked out from its [`PoolKey`] and turned back into it, so a route\ncan name a pool whose key contains a `/`.\n\nASCII letters, digits and `:`, `.`, `_`, `-`, `*` stand for themselves. Every other\nbyte of the key's UTF-8 text, `~` included, is written as `~` and two upper-case hex\ndigits: `merge:shop/release/1.2` has the id `merge:shop~2Frelease~2F1.2`. A pattern\nsuch as `merge:*` has an id too.\n\nEach key has exactly one id: [`parse`](Self::parse), `FromStr`, `TryFrom<String>` and\ndeserializing all refuse text that isn't what encoding a key gives, with\n[`PoolError::InvalidPoolId`]. Nothing about an id is stored.\n\nThe keys `.` and `..` are their own ids, and URL clients collapse such path segments,\nso a host that puts ids in paths shouldn't name a pool that way. The empty key has the\nempty id; no store accepts it as a pool to size.",
+        "type": "string"
+      },
+      "PoolKey": {
+        "description": "The name of a pool, with an optional scope after the first `:`.\n\n`agent`, `check` and `simulator` are plain names; `merge:conductor-ai/release/0.34.0`\nis the `merge` pool scoped to one target branch. In a [`PoolSpec`] the key may also be\na pattern ending in `*`, such as `merge:*`, which sizes every concrete key it matches.",
+        "type": "string"
+      },
+      "PoolList": {
+        "description": "The body of `GET /pools`.",
+        "properties": {
+          "pools": {
+            "description": "Every pool in use, and every key and pattern with a size, each once, ordered by key.",
+            "items": {
+              "$ref": "#/components/schemas/PoolView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pools"
+        ],
+        "type": "object"
+      },
+      "PoolRef": {
+        "description": "A pool or pattern named by another view.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/PoolId",
+            "description": "The id to pass to an operation."
+          },
+          "key": {
+            "$ref": "#/components/schemas/PoolKey",
+            "description": "The key."
+          }
+        },
+        "required": [
+          "id",
+          "key"
+        ],
+        "type": "object"
+      },
+      "PoolView": {
+        "description": "A pool, or a pattern that sizes pools, as a person sees it.",
+        "properties": {
+          "capacity": {
+            "description": "The number of places: the override if there is one, else the default. 0 when nothing\nsizes the pool any more. There may be more holders than this.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default_capacity": {
+            "description": "The configured size of the key or pattern in `sized_by`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "holders": {
+            "description": "Who has a place, ordered by kind and id.",
+            "items": {
+              "$ref": "#/components/schemas/HolderView"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/components/schemas/PoolId",
+            "description": "The id to pass back to an operation. It fits in a URL path."
+          },
+          "is_pattern": {
+            "description": "Whether this is a pattern such as `merge:*`. Its capacity is what each pool it sizes\ngets, and it never has holders or waiters itself.",
+            "type": "boolean"
+          },
+          "key": {
+            "$ref": "#/components/schemas/PoolKey",
+            "description": "The key the host chose, such as `merge:shop/main`."
+          },
+          "override_capacity": {
+            "description": "The size set live on the key or pattern in `sized_by`, while it counts.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "override_until": {
+            "description": "When the override ends, or `None` when it doesn't or there is none.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sized_by": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PoolRef",
+                "description": "The key or pattern the size comes from: the one to set or reset to change it for\nevery pool it sizes. A pattern names itself. `None` when nothing sizes the pool."
+              }
+            ]
+          },
+          "waiters": {
+            "description": "Who waits for a place, the next one first.",
+            "items": {
+              "$ref": "#/components/schemas/HolderView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "is_pattern",
+          "capacity",
+          "holders",
+          "waiters"
+        ],
+        "type": "object"
       },
       "QueueMoveRequest": {
         "additionalProperties": false,
@@ -2369,6 +2679,24 @@
         ],
         "type": "object"
       },
+      "RefusedId": {
+        "description": "An id a [`Refusal`] is about.",
+        "properties": {
+          "id": {
+            "description": "The id as the caller gave it, which for `invalid_pool_id` isn't a valid id.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/IdKind",
+            "description": "What the id names."
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
       "Repo": {
         "properties": {
           "allow_agent_issue_creation": {
@@ -2929,6 +3257,13 @@
               "null"
             ]
           },
+          "pools_set_live": {
+            "description": "The pools whose size was set live (`conductor queue pool set`, #4038), with the time limit\nof each: empty when every pool has its size from the config. Such a size also holds with\nno runner running, and outlasts `queue stop` + `queue run`.",
+            "items": {
+              "$ref": "#/components/schemas/LivePoolSize"
+            },
+            "type": "array"
+          },
           "running": {
             "description": "A process holds the claim, is alive and has heartbeated recently.",
             "type": "boolean"
@@ -2947,7 +3282,8 @@
           }
         },
         "required": [
-          "running"
+          "running",
+          "pools_set_live"
         ],
         "type": "object"
       },
@@ -2971,6 +3307,30 @@
         "required": [
           "handle",
           "live"
+        ],
+        "type": "object"
+      },
+      "SetCapacity": {
+        "additionalProperties": false,
+        "description": "What [`PoolOps::set_capacity`] sets.\n\nUnknown fields are refused when it is deserialized: a misspelled `until` would otherwise\nset a size that never ends.",
+        "properties": {
+          "capacity": {
+            "description": "The number of places. 0 holds the pool.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "until": {
+            "description": "When the size ends and the default applies again, or `None` for no end.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "capacity"
         ],
         "type": "object"
       },
@@ -3873,7 +4233,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`. They also answer only under this machine's names and those in `[web] hosts` of conductor's config: another `Host` gets a 403 with the code `foreign_host`. A write by a page of another origin gets a 403 with an `ErrorResponse` from every route.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -4109,7 +4469,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step`, `queue_changed` and\n`pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -4159,6 +4519,519 @@
         "tags": [
           "needs-you"
         ]
+      }
+    },
+    "/api/pools": {
+      "get": {
+        "operationId": "pools.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolList"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Every pool in use, and every configured key and pattern",
+        "tags": [
+          "pools"
+        ]
+      }
+    },
+    "/api/pools/{pool}": {
+      "get": {
+        "operationId": "pools.get",
+        "parameters": [
+          {
+            "description": "The id of a pool or pattern, as `id` in a pool gives it",
+            "in": "path",
+            "name": "pool",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolView"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unknown_pool": {
+                    "value": {
+                      "code": "unknown_pool",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_pool_id": {
+                    "value": {
+                      "code": "invalid_pool_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "One pool or pattern",
+        "tags": [
+          "pools"
+        ]
+      }
+    },
+    "/api/pools/{pool}/capacity": {
+      "delete": {
+        "operationId": "pools.reset_capacity",
+        "parameters": [
+          {
+            "description": "The id of a pool or pattern, as `id` in a pool gives it",
+            "in": "path",
+            "name": "pool",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityReset"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unknown_pool": {
+                    "value": {
+                      "code": "unknown_pool",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_pool_id": {
+                    "value": {
+                      "code": "invalid_pool_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Clear the size set on a pool or pattern, so its default applies again",
+        "tags": [
+          "pools"
+        ],
+        "x-localhost-only": true
+      },
+      "put": {
+        "operationId": "pools.set_capacity",
+        "parameters": [
+          {
+            "description": "The id of a pool or pattern, as `id` in a pool gives it",
+            "in": "path",
+            "name": "pool",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCapacity"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacitySet"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unknown_pool": {
+                    "value": {
+                      "code": "unknown_pool",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "capacity_too_large": {
+                    "value": {
+                      "code": "capacity_too_large",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_pool_id": {
+                    "value": {
+                      "code": "invalid_pool_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_until": {
+                    "value": {
+                      "code": "invalid_until",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Set the size of a pool or pattern, for good or until a time",
+        "tags": [
+          "pools"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/queue": {
