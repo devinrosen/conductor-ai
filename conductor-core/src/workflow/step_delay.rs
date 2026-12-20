@@ -1158,7 +1158,7 @@ mod tests {
     fn time_asleep_is_not_a_stall() {
         let f = Fixture::new();
         f.agent(600.0);
-        let awake = |minutes| Some(StdDuration::from_secs(minutes * 60));
+        let awake = |minutes: u64| Some(StdDuration::from_secs(minutes * 60));
         let delay = f.delays_when(f.now, awake(2)).remove(0);
         assert_eq!(delay.level, DelayLevel::Slow);
         assert_eq!(delay.last_change.unwrap().age_ms, min(2.0));
