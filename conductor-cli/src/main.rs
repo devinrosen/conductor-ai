@@ -74,7 +74,8 @@ fn main() -> Result<()> {
     // `pipeline drift` needs no database unless `--repo` names a slug, and `pipeline
     // verify-config`, `verify-plan`, `changed`, `review-state`, `hook-context`,
     // `commit-message` and `pr-body` never do (the pipeline scripts call them on every vc_load,
-    // every verify, review and hook call, every PR body and squash merge). `pipeline review-acceptance`
+    // every verify, review and hook call, every PR body and squash merge). Nor does `pipeline
+    // schema-versions`, which tells them whether this build may open it. `pipeline review-acceptance`
     // reads it, opened read-only. Dispatch them all
     // before `Conductor::open()` so they run in CI and never migrate the real database.
     // `pipeline bump` and `pipeline smoke` create worktrees, so they take the normal path below.

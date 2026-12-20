@@ -77,9 +77,9 @@ Background: [Test isolation](docs/development.md#test-isolation).
 
 ### Schema compatibility
 
-A binary refuses to open a database whose schema version is newer than it knows. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, web server and the `conductor` that workflow script steps call.
+A binary refuses to open a database whose schema version is newer than it knows. That covers conductor's own schema and those of runkon-queue and runkon-pool, which keep tables in the same file with versions of their own. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, web server and the `conductor` that workflow script steps call.
 
-- **Never run a new-migration branch's build against the real home.** Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([it wins](docs/architecture.md#schema-compatibility)).
+- **Never run a new-migration branch's build against the real home.** A branch that only moves to a runkon with a newer schema is one too. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([it wins](docs/architecture.md#schema-compatibility)).
 - Upgrade all installed binaries together.
 - **Don't drop the unused tables and columns:** `conversations`, `agent_runs.conversation_id`, `agent_run_steps`, `agent_runs.plan`, `push_subscriptions`. Dropping `conversations` makes every insert into `agent_runs` fail. [Why each stays](docs/architecture.md#unused-tables-and-columns-that-stay).
 

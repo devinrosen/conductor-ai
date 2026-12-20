@@ -194,11 +194,14 @@ rm -f "$plan_file"
 
 # --- stub conductor -----------------------------------------------------------------
 # The stub logs its args and prints the contents of $SMOKE_STUB_DIR/<workflow>.out
-# (default: a JSON pass object), exiting with <workflow>.rc (default 0).
+# (default: a JSON pass object), exiting with <workflow>.rc (default 0). It answers the
+# guard's `pipeline schema-versions` without logging it: `calls` holds only the smokes.
 STUB_DIR=$(scratch_dir)
 export SMOKE_STUB_DIR="$STUB_DIR"
+write_schema_versions_stub "$STUB_DIR/versions"
 cat > "$STUB_DIR/conductor" <<'STUB'
 #!/usr/bin/env bash
+[ "$*" != "pipeline schema-versions" ] || exec "$SMOKE_STUB_DIR/versions"
 echo "$*" >> "$SMOKE_STUB_DIR/calls"
 echo "${CONDUCTOR_HOME:-}|${CONDUCTOR_DB_PATH-unset}" > "$SMOKE_STUB_DIR/env"
 [ -f "$CONDUCTOR_HOME/conductor.db" ] && sqlite3 -readonly "$CONDUCTOR_HOME/conductor.db" "SELECT v FROM marker" > "$SMOKE_STUB_DIR/marker"
@@ -420,6 +423,22 @@ assert_eq "real-data" "$(cat "$STUB_DIR/marker" 2>/dev/null)" "copy holds the re
 [ ! -e "$env_home" ] || fail "the copy was not removed: $env_home"
 assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
 smokes_jq '.smokes | length == 2 and all(.status == "pass") and all(.db_note | contains("89 to 90"))'
+
+case_begin "branch raises only runkon-queue's schema: smokes run on a copy, and the real database is untouched"
+new_repo
+stub_reset
+with_schema 89
+home=$(scratch_conductor_home 89 7 3)
+before=$(cksum < "$home/conductor.db")
+export STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3
+smoke_home "$home" .conductor/workflows/child-x.wf
+unset STUB_QUEUE_SCHEMA STUB_POOL_SCHEMA
+assert_exit 0
+env_home=$(cut -d'|' -f1 < "$STUB_DIR/env")
+[ "$env_home" != "$home" ] || fail "the smoke ran on the real home"
+assert_eq "real-data" "$(cat "$STUB_DIR/marker" 2>/dev/null)" "copy holds the real data"
+assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
+smokes_jq '.smokes | length == 2 and all(.status == "pass") and all(.db_note | contains("runkon-queue schema 7 to 8"))'
 
 case_begin "real database newer than the branch: every smoke skipped with the reason, no call"
 new_repo

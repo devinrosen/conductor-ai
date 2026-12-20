@@ -57,10 +57,11 @@
 #
 # The branch build must not migrate the real conductor database (#3469): the static
 # validate opens the database read-only and never migrates it (#3470), so it needs
-# no isolation, the smokes go through lib-branch-home.sh (a copy when this branch adds a migration), and a tripwire reads
-# the real database's schema_version (read-only) before and after the checks. When it
-# changed, verify fails: every installed binary older than this branch now refuses
-# to open the database.
+# no isolation, the smokes go through lib-branch-home.sh (a copy when this branch raises
+# conductor's schema or a runkon store's), and a tripwire reads every schema version in
+# the real database, conductor's and the runkon stores' (#4110), read-only, before and
+# after the checks. When one changed, verify fails and names it: every installed binary
+# older than this branch now refuses to open the database.
 #
 # Emits has_failures when any check failed or couldn't run, with a context
 # that names the failing checks, test names and the first compiler or clippy
@@ -355,10 +356,12 @@ fi
 logs=$(mktemp -d)
 trap 'rm -rf "${logs}"' EXIT
 
-# Tripwire: the real database's schema version before the checks (read-only).
+# Tripwire: every schema version in the real database before the checks (read-only). The
+# tables are found in the database, not through this branch's build, which doesn't exist
+# yet and may fail to compile.
 schema_before=""
-if ! schema_before=$(real_schema_version); then
-  echo "WARNING: could not read the schema version of $(real_db_path) (${schema_before}); the schema tripwire is off" >&2
+if ! schema_before=$(real_schema_versions); then
+  echo "WARNING: could not read the schema versions of $(real_db_path) (${schema_before}); the schema tripwire is off" >&2
   schema_before=""
 fi
 
@@ -720,11 +723,14 @@ fi
 # --- schema tripwire -----------------------------------------------------------
 # Recorded only when it trips.
 if [ -n "${schema_before}" ]; then
-  if ! schema_after=$(real_schema_version); then
-    schema_after="unreadable"
+  schema_change=""
+  if ! schema_after=$(real_schema_versions); then
+    schema_change="its schema versions can't be read any more (${schema_after})"
+  elif [ "${schema_after}" != "${schema_before}" ]; then
+    schema_change=$(schema_changes "${schema_before}" "${schema_after}")
   fi
-  if [ "${schema_after}" != "${schema_before}" ]; then
-    record "conductor database schema" fail "the real conductor database went from schema ${schema_before} to ${schema_after} during verify" \
+  if [ -n "${schema_change}" ]; then
+    record "conductor database schema" fail "the real conductor database changed during verify: ${schema_change}" \
       "Something in this verify opened $(real_db_path) with this branch's build and migrated it. Every installed conductor older than this branch (the MCP server, TUI, web, and the conductor that running workflows' script steps call) now refuses to open it. Find the caller that ran this branch's build outside lib-branch-home.sh, and tell the user: they must install this branch's build or restore the database."
   fi
 fi
