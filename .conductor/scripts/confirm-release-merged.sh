@@ -5,8 +5,8 @@
 # loudly and says what to check; nothing after it runs.
 #
 # Env: PR_NUMBER, REPO (owner/name), APPROVED_HEAD, DEFAULT_BRANCH, DRY_RUN.
-#      MERGE_POLL_INTERVAL (seconds, default 5) and MERGE_POLL_LIMIT (default 6): how long to
-#      wait for GitHub to report the merge.
+#      MERGE_POLL_INTERVAL (seconds, default 5) and MERGE_POLL_LIMIT (default 12): how long to
+#      wait for GitHub to report the merge, at the approved head.
 # Emits release_merge_commit (the PR's merge commit; for a rebase merge, the last rebased
 # commit on the default branch).
 set -euo pipefail
@@ -28,7 +28,7 @@ APPROVED_HEAD=$(clean APPROVED_HEAD)
 DEFAULT_BRANCH=$(clean DEFAULT_BRANCH)
 DRY_RUN=$(clean DRY_RUN)
 INTERVAL=$(clean MERGE_POLL_INTERVAL); [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
-LIMIT=$(clean MERGE_POLL_LIMIT); [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=6
+LIMIT=$(clean MERGE_POLL_LIMIT); [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
 
 emit() { # CONTEXT MERGE_COMMIT
   jq -n --arg c "$1" --arg s "$2" '{markers: [], context: $c, release_merge_commit: $s}' \
@@ -49,11 +49,16 @@ while :; do
   PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${REPO}" --json state,headRefOid,mergeCommit) \
     || fail "could not read PR #${PR_NUMBER}"
   STATE=$(jq -r '.state' <<< "${PR}")
-  [ "${STATE}" = "OPEN" ] && [ "${i}" -lt "${LIMIT}" ] || break
+  PR_HEAD=$(jq -r '.headRefOid // ""' <<< "${PR}")
+  case "${STATE}" in
+    OPEN) ;;
+    MERGED) [ "${PR_HEAD}" != "${APPROVED_HEAD}" ] || break ;;
+    *) break ;;
+  esac
+  [ "${i}" -lt "${LIMIT}" ] || break
   i=$((i + 1))
   sleep "${INTERVAL}"
 done
-PR_HEAD=$(jq -r '.headRefOid // ""' <<< "${PR}")
 MERGE_SHA=$(jq -r '.mergeCommit.oid // ""' <<< "${PR}")
 
 case "${STATE}" in
