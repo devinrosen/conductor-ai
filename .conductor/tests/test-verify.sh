@@ -52,13 +52,14 @@ conductor-web conductor-web"
     ;;
   nextest)
     # A call with -E is a rerun of changed tests (#3485): count it, and fail on the
-    # rerun numbered in flaky_on, naming the test in flaky_name.
+    # rerun numbered in flaky_on, naming the test in flaky_name with the status in
+    # flaky_status (default FAIL).
     case "$*" in
       *" -E "*)
         n=$(( $(cat "$CARGO_STUB_DIR/rerun_count" 2>/dev/null || echo 0) + 1 ))
         echo "$n" > "$CARGO_STUB_DIR/rerun_count"
         if [ -f "$CARGO_STUB_DIR/flaky_on" ] && [ "$(cat "$CARGO_STUB_DIR/flaky_on")" = "$n" ]; then
-          echo "        FAIL [   0.1s] conductor-core m::tests::$(cat "$CARGO_STUB_DIR/flaky_name" 2>/dev/null || echo new_test)"
+          echo "        $(cat "$CARGO_STUB_DIR/flaky_status" 2>/dev/null || echo FAIL) [   0.1s] conductor-core m::tests::$(cat "$CARGO_STUB_DIR/flaky_name" 2>/dev/null || echo new_test)"
           echo "assertion \`left == right\` failed"
           exit 100
         fi
@@ -135,7 +136,7 @@ templates = "conductor-core/templates"
 conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -375,6 +376,67 @@ assert_marker has_failures
 assert_jq '.failure_count == 2'
 assert_jq '.failures == ["cargo nextest -p conductor-core: conductor-core mod::test_a", "cargo nextest -p conductor-core: conductor-core mod::test_b"]'
 
+case_begin "time limit: a test that timed out is named once, with the reason (#4131)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
+cat > "$STUB_DIR/fail_nextest" <<'LOG'
+        PASS [   0.100s] (1/3) conductor-core mod::ok
+        FAIL [   0.100s] (2/3) conductor-core mod::plain
+        SLOW [> 60.000s] (---) conductor-core mod::hangs
+        SLOW [>240.000s] (---) conductor-core mod::hangs
+ TERMINATING [>300.000s] (---) conductor-core mod::hangs
+     TIMEOUT [ 300.010s] (3/3) conductor-core mod::hangs
+     Summary [ 300.020s] 3 tests run: 1 passed, 1 failed, 1 timed out, 0 skipped
+        FAIL [   0.100s] (2/3) conductor-core mod::plain
+     TIMEOUT [ 300.010s] (3/3) conductor-core mod::hangs
+LOG
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+assert_context_contains "conductor-core mod::hangs (timed out)"
+assert_context_contains "conductor-core mod::plain"
+assert_jq '.failure_count == 2'
+assert_jq '.failures == ["cargo nextest -p conductor-core: conductor-core mod::hangs (timed out)", "cargo nextest -p conductor-core: conductor-core mod::plain"]'
+
+case_begin "time limit: as many tests are named as nextest counts failed, each with its signal (#4131)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
+cat > "$STUB_DIR/fail_nextest" <<'LOG'
+        PASS [   0.100s] ( 1/10) conductor-core mod::ok
+     SIGTERM [   9.100s] ( 2/10) conductor-core mod::termed
+     SIGKILL [   9.100s] ( 3/10) conductor-core mod::killed
+     SIGABRT [   0.100s] ( 4/10) conductor-core mod::aborted
+        FAIL [   0.100s] ( 5/10) conductor-core mod::plain
+ FAIL + LEAK [   0.100s] ( 6/10) conductor-core mod::plain_leak
+ABORT SIG 40 [   0.100s] ( 7/10) conductor-core mod::odd_signal
+       XFAIL [   0.100s] ( 8/10) conductor-core mod::no_exec
+TIMEOUT-PASS [   9.100s] ( 9/10) conductor-core mod::allowed_timeout
+        LEAK [   0.100s] (10/10) conductor-core mod::leaks
+     Summary [   9.200s] 10 tests run: 3 passed (1 leaky), 7 failed, 0 skipped
+     SIGKILL [   9.100s] ( 3/10) conductor-core mod::killed
+LOG
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+counted=$(sed -n -E 's/.* ([0-9]+) failed.*/\1/p' "$STUB_DIR/fail_nextest")
+assert_eq "$counted" "$(flow_output | jq -r '.failure_count')" "tests named"
+assert_jq '[.failures[] | sub("^cargo nextest -p conductor-core: conductor-core mod::"; "")] | sort == ["aborted (SIGABRT)", "killed (SIGKILL)", "no_exec (could not execute)", "odd_signal (signal 40)", "plain", "plain_leak", "termed (SIGTERM)"]'
+assert_context_contains "conductor-core mod::termed (SIGTERM)"
+assert_context_contains "conductor-core mod::killed (SIGKILL)"
+assert_context_contains "conductor-core mod::aborted (SIGABRT)"
+
+case_begin "time limit: a timed-out test is named even after more than 20 failures (#4131)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
+{
+  for n in $(seq 10 34); do echo "        FAIL [   0.100s] conductor-core mod::t$n"; done
+  echo "     TIMEOUT [ 300.010s] conductor-core mod::zz_hangs"
+  echo "     Summary [ 300.020s] 26 tests run: 0 passed, 25 failed, 1 timed out, 0 skipped"
+} > "$STUB_DIR/fail_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+assert_context_contains "conductor-core mod::zz_hangs (timed out)"
+assert_jq '.context | contains("mod::t28") and (contains("mod::t29") | not)'
+assert_jq '.failure_count == 26'
+
 case_begin "leaky: a passing run names the leaky test"
 new_repo "$PASSING"
 commit_file "$repo" conductor-cli/src/lib.rs "pub fn f() {}" change
@@ -547,6 +609,24 @@ assert_context_contains "new_test"
 assert_jq '[.checks[] | select(.name == "flaky tests") | .summary][0] | contains("rerun 3 of 5")'
 assert_jq '.failures | index("flaky tests: conductor-core m::tests::new_test") != null'
 assert_eq "3" "$(rerun_calls)" "the loop stops at the failing rerun"
+
+case_begin "flaky: a rerun that times out names the test with the reason (#4131)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/x.rs "fn helper() {}" base
+base_on_main
+commit_file "$repo" conductor-core/src/x.rs "fn helper() {}
+
+#[test]
+fn new_test() {
+    assert!(true);
+}" change
+echo 2 > "$STUB_DIR/flaky_on"
+echo TIMEOUT > "$STUB_DIR/flaky_status"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_eq "fail" "$(flaky_status)" "flaky status"
+assert_jq '.failures | index("flaky tests: conductor-core m::tests::new_test (timed out)") != null'
+assert_context_contains "m::tests::new_test (timed out)"
 
 case_begin "flaky: an edited line inside an existing test selects only that test"
 new_repo "$PASSING"

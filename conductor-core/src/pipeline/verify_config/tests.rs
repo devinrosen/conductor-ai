@@ -1286,6 +1286,15 @@ fn downstream_conductor_ai() {
         vec![
             kl(".conductor", &["conductor-core", "conductor-cli"]),
             kl("pipeline", &["conductor-core", "conductor-cli"]),
+            kl(
+                ".config",
+                &[
+                    "conductor-core",
+                    "conductor-cli",
+                    "conductor-tui",
+                    "conductor-web"
+                ]
+            ),
         ]
     );
 }

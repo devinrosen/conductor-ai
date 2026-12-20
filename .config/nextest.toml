@@ -1,0 +1,8 @@
+# cargo-nextest's config. nextest reads this file by itself, so verify.sh, the release test
+# suite and CI all use it without a flag (#4131). Plain `cargo test` doesn't.
+
+[profile.default]
+# A test is reported as SLOW after 60 seconds, and stopped and failed (TIMEOUT) after 5 periods,
+# 5 minutes. The slowest test takes about 27 seconds in CI. A test that really needs longer gets
+# an override of its own, with a comment that says why: docs/development.md, "Test time limit".
+slow-timeout = { period = "60s", terminate-after = 5 }
