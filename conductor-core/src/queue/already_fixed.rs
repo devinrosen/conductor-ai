@@ -21,7 +21,7 @@ pub const PLAN_STEP: &str = "plan";
 pub const MARKER: &str = "already_fixed";
 
 /// What a ticket run found when its plan said the ticket is already fixed. Stored as JSON in
-/// `queue_items.already_fixed`.
+/// the queue item's payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AlreadyFixed {
@@ -145,11 +145,6 @@ impl AlreadyFixed {
             self.evidence_link(ticket_url)
         )
     }
-
-    /// The JSON stored in `queue_items.already_fixed`.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("AlreadyFixed serializes")
-    }
 }
 
 #[cfg(test)]
@@ -192,7 +187,7 @@ mod tests {
     #[test]
     fn json_round_trips_and_omits_missing_fields() {
         let f = fixed(None, Some("abc"));
-        let json = f.to_json();
+        let json = serde_json::to_string(&f).unwrap();
         assert!(!json.contains("comment_url"));
         assert_eq!(serde_json::from_str::<AlreadyFixed>(&json).unwrap(), f);
     }

@@ -5,8 +5,6 @@
 //!   pool each item merges in ([`item_merge_pool`]).
 //! - [`mapping`]: a queue item to runkon's and back, and a ticket's stored verdict to runkon's
 //!   remembered result and back.
-//! - [`migrate_queue_to_runkon`]: copies the queue of 0.34 into runkon's tables once, at the
-//!   first start after the upgrade. The old tables stay as they are.
 //! - [`host`]: the [`ConductorQueueHost`], what each of runkon's questions answers for a ticket.
 //! - [`passes`]: the [`QueueDriver`], which polls the runner and does what runkon doesn't ask
 //!   about around each poll.
@@ -14,7 +12,6 @@
 //! - [`launcher`]: the [`QueueLauncher`], the side effects of both, which `conductor-cli`
 //!   implements and tests fake.
 
-mod copy;
 pub mod host;
 #[cfg(test)]
 mod host_tests;
@@ -28,8 +25,6 @@ pub(crate) mod run_loop;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use copy::{already_ran, prepare, refuse_while_old_runner_lives};
-pub use copy::{migrate_queue_to_runkon, QueueCopyReport};
 pub use host::ConductorQueueHost;
 pub use item::{
     item_merge_pool, merge_pool, phases, plan, pool_specs, ticket_blockers, ConductorItem,

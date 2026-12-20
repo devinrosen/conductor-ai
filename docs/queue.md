@@ -4,8 +4,8 @@ Part of the milestone queue ([#3146](https://github.com/devinrosen/conductor-ai/
 `conductor queue add|status|remove|move|clear` manage the queue; this page covers the runner
 (#3495) that works through it, the merges (#3496) of what it approves, and the retry (#3497) of
 what fails. [How it is built](#how-it-is-built) says which parts are runkon's and which are
-conductor's, and [Upgrading from 0.34](#upgrading-from-034) what to do before the first start of
-0.35.0.
+conductor's, and [Upgrading from 0.34](#upgrading-from-034) how to get from there to 0.36.0 or
+later.
 
 **Words and stored values.** An item that stopped is shown as *failed* (something broke or didn't
 pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `verify-and-merge`
@@ -1271,8 +1271,9 @@ again).
 
 ## Upgrading from 0.34
 
-0.35.0 moves the queue to new tables (#4021). The first 0.35.0 binary that opens `conductor.db`
-migrates it and copies the queue once. Before that:
+0.34 can't be upgraded to 0.36.0 or later directly: go through 0.35.x. 0.35 moves the queue to new
+tables (#4021), and 0.36.0 drops the old ones (#4033). The first 0.35.x binary that opens
+`conductor.db` migrates it and copies the queue once. Before that:
 
 1. **Let the queue drain.** `conductor queue pause --let-merges-finish`, and wait until `in_flight` in
    `conductor queue status --json` is false. Then see that no workflow run is live at all
@@ -1289,8 +1290,16 @@ migrates it and copies the queue once. Before that:
    and reconnect the MCP server.
 5. **Start the runner:** `conductor queue run`, then `conductor queue resume`.
 
-**The refusal.** While a 0.34 runner is alive, every 0.35.0 command that opens the database says
-`the queue runner of an earlier conductor still runs (PID …)` and changes nothing. Stop that runner
+Then upgrade to 0.36.0 or later, again with all binaries together. `conductor queue status` run once
+with 0.35.x is enough to record the move.
+
+**The refusal of 0.36.0 and later.** When the move isn't recorded in `conductor.db`, every command
+that opens it says `this database's queue was never moved to runkon-queue's tables …` and changes
+nothing, also when the old queue is empty. Install conductor 0.35.x, follow the steps above, then
+upgrade again.
+
+**The refusal of 0.35.x.** While a 0.34 runner is alive, every 0.35.x command that opens the
+database says `the queue runner of an earlier conductor still runs (PID …)` and changes nothing. Stop that runner
 with the conductor it was started with (`conductor queue stop`) or, when that binary is already
 replaced, with `kill <pid>`. Runs that were started go on.
 
@@ -1299,15 +1308,14 @@ verdicts of the ticket checks, and a pause in force. `cancelled` items are not: 
 state any more. An item that said a run was going but had none recorded starts that phase again. A
 usage hold isn't copied; the next start asks again.
 
-**The old tables stay.** `queue_items`, `queue_runner` and `ticket_checks` are only read for the copy.
-They are kept, unused, through 0.35.x and dropped in 0.36.0. They don't follow what the queue does
-after the copy.
-
 **Going back to 0.34** needs the backup: a 0.34 binary refuses the migrated database. Stop the runner
 (`conductor queue stop`) and everything else that uses the database, move `conductor.db`,
 `conductor.db-wal` and `conductor.db-shm` away, put the backup in place as `conductor.db`, and install
 the old binaries. What happened since the backup isn't in it, so check by hand: PRs that merged or
 were opened, worktrees that were made, and tickets that were queued.
+
+**Going back from 0.36 to 0.35** needs a backup taken before that upgrade, in the same way: a 0.35
+binary refuses the migrated database, and the dropped tables don't come back.
 
 ## Running a build from a branch with a new migration
 

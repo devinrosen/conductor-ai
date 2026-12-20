@@ -8,6 +8,7 @@
 //! 502 of `close_as_fixed`, whose text comes from `gh`. Both have the body of the ones here.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,8 +18,8 @@ use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
-use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
+use conductor_core::test_helpers::{database_of_0_35, open_test_db_file};
 use conductor_web::db_events::QueueWatcher;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
@@ -34,20 +35,30 @@ conductor_core::isolate_test_home!();
 const LOCALHOST: &str = "127.0.0.1:4000";
 const OTHER_MACHINE: &str = "192.168.1.100:4000";
 
-/// The API over a freshly seeded fixture database.
-struct Server {
+/// The API over a database, by default a freshly seeded fixture one.
+struct Server<F = QueueFixture> {
     _dir: tempfile::TempDir,
     conn: Connection,
-    fixture: QueueFixture,
+    fixture: F,
     state: AppState,
 }
 
 impl Server {
     fn new() -> Self {
+        Server::over(|db_path| {
+            let conn = open_test_db_file(db_path);
+            let fixture = fx::seed(&conn);
+            (conn, fixture)
+        })
+    }
+}
+
+impl<F> Server<F> {
+    /// The API over the database that `seed` makes at the path it is given.
+    fn over(seed: impl FnOnce(&Path) -> (Connection, F)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("conductor.db");
-        let conn = open_test_db_file(&db_path);
-        let fixture = fx::seed(&conn);
+        let (conn, fixture) = seed(&db_path);
         let state_conn = conductor_core::db::open_database(&db_path).unwrap();
         Server {
             _dir: dir,
@@ -114,6 +125,34 @@ async fn get_queue() {
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
     goldens.finish();
     assert_every_field_seen("GET /api/queue", &[&queue, &paused], fx::UNSET_IN_STATUS);
+}
+
+/// The queue that 0.35 left shows the same after the upgrade that drops the tables of 0.34 (#4033).
+#[tokio::test]
+async fn get_queue_of_a_database_of_0_35() {
+    let server = Server::over(|db_path| {
+        drop(database_of_0_35(db_path));
+        (conductor_core::db::open_database(db_path).unwrap(), ())
+    });
+    let (status, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{queue}");
+
+    let shown: Vec<_> = queue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!([item["ticket"], item["state"]]))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!(["5", "pending"]),
+            json!(["1", "parked"]),
+            json!(["2", "pending"]),
+            json!(["3", "parked"]),
+            json!(["4", "pending"]),
+        ]
+    );
 }
 
 /// One retry on a fresh database.

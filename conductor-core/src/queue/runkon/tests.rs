@@ -1,38 +1,35 @@
-//! The mapping and the copy, on the fixture database of the queue's golden tests (#4017) and on
-//! rows it doesn't have.
+//! The mapping, on the fixture database of the queue's golden tests (#4017) and on rows it doesn't
+//! have.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, SubsecRound, Utc};
 use runkon_queue::{
-    after_status, wait_for, Blocker, ItemRef, PersonRequest, PhaseState, QueueStore,
-    SchemaStore as _, SqliteQueueStore, StoredItem, Wait, WaitFacts,
+    after_status, wait_for, Blocker, ItemRef, NewItem, PersonRequest, PhaseState, QueueStore,
+    SqliteQueueStore, StoredItem, Wait, WaitFacts,
 };
 use rusqlite::types::Value;
-use rusqlite::{Connection, ToSql};
+use rusqlite::Connection;
 
-use super::copy::new_item;
 use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
 use super::mapping::{retry_actions, to_runkon, RunkonItem};
 use super::*;
 use crate::config::{Config, QueueConfig};
-use crate::error::ConductorError;
-use crate::queue::check::StoredVerdict;
+use crate::queue::check::{upsert_verdict, StoredVerdict};
 use crate::queue::readiness::{evaluate, item_facts, GateLookup, StoredLookup};
 use crate::queue::store::after_label;
 use crate::queue::{
-    self, old_tables, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom,
-    QueueItem, QueuePause, QueueState, RetryAfter, Verdict,
+    self, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom, QueueItem,
+    QueueState, RetryAction, RetryAfter, SignOff, Verdict,
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
-    self, create_test_conn, insert_test_repo, make_ticket, old_queue, open_test_db_file,
-    queue_fixture as fx,
+    self, database_of_0_35, insert_test_repo, make_ticket, open_test_db_file, queue_fixture as fx,
 };
 use crate::tickets::TicketSyncer;
 
-/// A database file that 0.34 last used, and the connection the test writes it with.
+/// A database file, and the connection the test writes it with.
 struct Db {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -46,7 +43,6 @@ impl Db {
         let conn = open_test_db_file(&path);
         // The rows name runs and worktrees that don't exist.
         conn.pragma_update(None, "foreign_keys", "off").unwrap();
-        old_queue::not_copied_yet(&conn);
         Db {
             _dir: dir,
             path,
@@ -54,30 +50,38 @@ impl Db {
         }
     }
 
+    /// The fixture's items, each copied again now that all of them are there.
     fn with_fixture() -> (Self, fx::QueueFixture) {
         let db = Db::new();
-        let fixture = fx::seed_old(&db.conn);
-        // The answered run, as an engine of this version leaves it while its pool is full.
-        let answered = db.old(fixture.item(fx::ANSWERED));
+        let fixture = fx::seed_items(&db.conn);
+        // The answered run, as an engine leaves it while its pool is full.
+        let answered = queue::get_item(&db.conn, fixture.item(fx::ANSWERED)).unwrap();
         let run = answered.workflow_run_id.unwrap();
         let pool = runkon_queue::PoolKey::new(AGENT_POOL);
         queue::suspend_for_place(&db.conn, &run, &pool, "implement");
+        for row in &fixture.rows {
+            db.copy(row);
+        }
         (db, fixture)
     }
 
-    /// Every item as 0.34 stored it, in queue order.
-    fn rows(&self) -> Vec<QueueItem> {
-        old_tables::list_items(&self.conn).unwrap()
-    }
-
-    /// The item `id` as 0.34 stored it.
-    fn old(&self, id: &str) -> QueueItem {
-        let mut rows = self.rows().into_iter();
-        rows.find(|row| row.id == id).unwrap()
-    }
-
-    fn copy(&self) -> QueueCopyReport {
-        migrate_queue_to_runkon(&self.conn).unwrap()
+    /// Store `row` as the mapping puts it into runkon: enqueued, then moved to where it is.
+    fn copy(&self, row: &QueueItem) {
+        let facts = item_facts(&self.conn, row, GateLookup::Strict, Utc::now()).unwrap();
+        let item = to_runkon(row, &facts).unwrap();
+        let new = NewItem::new(item.payload.clone(), item.phases.clone())
+            .with_id(item.id)
+            .at_position(item.position)
+            .depending_on(item.depends_on.clone())
+            .with_max_attempts(item.max_attempts)
+            .with_unique_key(&item.payload.ticket_id)
+            .encode()
+            .unwrap();
+        let store = self.store();
+        let mut full = item.encode().unwrap();
+        full.revision = store.enqueue(new, item.created_at).unwrap().revision;
+        let stored = store.update(&full, item.updated_at).unwrap();
+        assert!(stored.is_applied(), "{}", row.label());
     }
 
     fn store(&self) -> SqliteQueueStore {
@@ -127,8 +131,9 @@ impl Db {
             .ready
     }
 
-    /// Queue ticket `n` of `repo` and set `columns` on its row.
-    fn row(&self, n: &str, columns: &[(&str, &dyn ToSql)]) -> QueueItem {
+    /// The item of a new ticket `n`, in place `n` of the queue: `pending`, then changed by
+    /// `change`. Not stored yet.
+    fn row(&self, n: &str, change: impl Fn(&mut QueueItem)) -> QueueItem {
         let repo = RepoManager::new(&self.conn, &Config::default())
             .get_by_slug("matrix")
             .unwrap();
@@ -137,8 +142,46 @@ impl Db {
             .upsert_tickets(&repo.id, &[make_ticket(n, &format!("ticket {n}"))])
             .unwrap();
         let ticket = syncer.get_by_source_id(&repo.id, n).unwrap();
-        let id = old_queue::insert(&self.conn, &repo.id, &ticket.id, "main", columns);
-        self.old(&id)
+        let now = Utc::now().to_rfc3339();
+        let mut row = QueueItem {
+            id: crate::new_id(),
+            repo_id: repo.id,
+            repo_slug: repo.slug,
+            ticket_id: ticket.id,
+            ticket_source_id: ticket.source_id,
+            ticket_title: ticket.title,
+            ticket_url: ticket.url,
+            base_branch: "main".into(),
+            workflow: queue::DEFAULT_WORKFLOW.into(),
+            position: n.parse().unwrap(),
+            state: QueueState::Pending,
+            workflow_run_id: None,
+            worktree_id: None,
+            pr_number: None,
+            parked_reason: None,
+            created_at: now.clone(),
+            updated_at: now,
+            merge_run_id: None,
+            sign_off: None,
+            parked_from: None,
+            parked_on: None,
+            resume_from_step: None,
+            already_fixed: None,
+            after: None,
+            being_fixed: None,
+            check: None,
+            hold: None,
+            hold_ended: None,
+        };
+        change(&mut row);
+        row
+    }
+
+    /// [`Self::row`], stored.
+    fn copied_row(&self, n: &str, change: impl Fn(&mut QueueItem)) -> QueueItem {
+        let row = self.row(n, change);
+        self.copy(&row);
+        row
     }
 
     fn with_matrix_repo() -> Self {
@@ -280,46 +323,14 @@ fn dump(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
     rows.collect::<rusqlite::Result<_>>().unwrap()
 }
 
-fn dump_old_tables(conn: &Connection) -> Vec<Vec<Vec<Value>>> {
-    ["queue_items", "queue_runner", "ticket_checks"]
-        .map(|t| dump(conn, t))
-        .into()
-}
-
-/// Every table of runkon-queue and runkon-pool, by name.
-fn runkon_tables(conn: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
-    let names: Vec<String> = crate::db::query_collect(
-        conn,
-        "SELECT name FROM sqlite_master WHERE type = 'table' \
-         AND (name LIKE 'runkon_queue_%' OR name LIKE 'runkon_pool_%')",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap();
-    assert!(names.iter().any(|n| n == "runkon_queue_items"));
-    assert!(names.iter().any(|n| n.starts_with("runkon_pool_")));
-    names
-        .into_iter()
-        .map(|name| {
-            let rows = dump(conn, &name);
-            (name, rows)
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------------------
 // The fixture
 // ---------------------------------------------------------------------------------------
 
 #[test]
 fn every_fixture_item_round_trips_with_every_field() {
-    let (db, _) = Db::with_fixture();
-    let rows = db.rows();
-    let report = db.copy();
-    assert_eq!(report.items_copied, rows.len());
-    assert_eq!(report.items_restarted, 0);
-    assert_eq!(report.cancelled_left, 0);
-    for row in &rows {
+    let (db, fixture) = Db::with_fixture();
+    for row in &fixture.rows {
         let back = db.back(row, db.blocked(row));
         assert_eq!(fields(&back), fields(row), "{}", row.label());
     }
@@ -327,8 +338,7 @@ fn every_fixture_item_round_trips_with_every_field() {
 
 #[test]
 fn the_copy_keeps_the_queue_order() {
-    let (db, _) = Db::with_fixture();
-    db.copy();
+    let (db, fixture) = Db::with_fixture();
     let copied: Vec<String> = db
         .store()
         .list()
@@ -336,7 +346,7 @@ fn the_copy_keeps_the_queue_order() {
         .iter()
         .map(|i| i.id.to_string())
         .collect();
-    let rows: Vec<String> = db.rows().into_iter().map(|i| i.id).collect();
+    let rows: Vec<String> = fixture.rows.into_iter().map(|i| i.id).collect();
     assert_eq!(copied, rows);
 }
 
@@ -388,7 +398,6 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
         (fx::EPSILON_SLOW, "nothing"),
     ];
     let (db, fixture) = Db::with_fixture();
-    db.copy();
     let entries = queue::snapshot(&db.conn, &Config::default()).unwrap();
     assert_eq!(entries.len(), expected.len());
     let store = db.store();
@@ -444,7 +453,6 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
 #[test]
 fn a_copied_gate_is_the_one_the_run_waits_at() {
     let (db, fixture) = Db::with_fixture();
-    db.copy();
     for label in [fx::GATED, fx::MERGE_GATED] {
         let row = queue::get_item(&db.conn, fixture.item(label)).unwrap();
         let open = item_facts(&db.conn, &row, GateLookup::Strict, Utc::now())
@@ -470,182 +478,185 @@ fn a_copied_gate_is_the_one_the_run_waits_at() {
 // Rows the fixture doesn't have
 // ---------------------------------------------------------------------------------------
 
+fn some(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+/// `item` is parked by the lane `from` for `reason`.
+fn park(item: &mut QueueItem, from: ParkedFrom, reason: &str) {
+    item.state = QueueState::Parked;
+    item.parked_from = Some(from);
+    item.parked_reason = some(reason);
+}
+
 #[test]
 fn every_state_and_check_state_round_trips() {
     let db = Db::with_matrix_repo();
-    let other = db.row("1", &[]);
+    let other = db.copied_row("1", |_| {});
     let now = Utc::now().to_rfc3339();
-    let passed_mark = "2026-01-01T04:00:00+00:00";
-    let found = r#"{"run_id":"run-x","base":"main"}"#;
+    let found = AlreadyFixed {
+        run_id: "run-x".into(),
+        base: "main".into(),
+        fixed_by: None,
+        comment_url: None,
+    };
     let held_for = format!("{}QA merges it", queue::MERGE_HOLD_PREFIX);
-    let states: &[&[(&str, &dyn ToSql)]] = &[
-        &[("state", &"pending")],
-        &[("state", &"ready")],
+    let hold = ItemHold {
+        item_id: other.id.clone(),
+        ticket_id: other.ticket_id.clone(),
+    };
+    let after = |action| {
+        Some(RetryAfter {
+            item_id: other.id.clone(),
+            ticket_id: other.ticket_id.clone(),
+            action,
+        })
+    };
+    let states: &[&dyn Fn(&mut QueueItem)] = &[
+        &|_: &mut QueueItem| {},
+        &|item: &mut QueueItem| item.state = QueueState::Ready,
         // A retry that resumes the run.
-        &[
-            ("state", &"ready"),
-            ("workflow_run_id", &"run-a"),
-            ("resume_from_step", &"verify"),
-        ],
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Ready;
+            item.workflow_run_id = some("run-a");
+            item.resume_from_step = some("verify");
+        },
         // A step without a run to resume.
-        &[("state", &"ready"), ("resume_from_step", &"verify")],
-        &[("state", &"running"), ("workflow_run_id", &"run-b")],
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Ready;
+            item.resume_from_step = some("verify");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Running;
+            item.workflow_run_id = some("run-b");
+        },
         // Resuming: the step stays until the run goes on.
-        &[
-            ("state", &"running"),
-            ("workflow_run_id", &"run-c"),
-            ("resume_from_step", &"verify"),
-            ("merge_run_id", &"old-merge"),
-        ],
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Running;
+            item.workflow_run_id = some("run-c");
+            item.resume_from_step = some("verify");
+            item.merge_run_id = some("old-merge");
+        },
         // At a gate no person answers.
-        &[("state", &"gated"), ("workflow_run_id", &"run-d")],
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Gated;
+            item.workflow_run_id = some("run-d");
+        },
         // Approved by a person after an earlier merge run asked for the sign-off.
-        &[
-            ("state", &"approved"),
-            ("workflow_run_id", &"run-e"),
-            ("merge_run_id", &"merge-e"),
-            ("sign_off", &"given"),
-            ("hold_ended", &"matrix#9 failed"),
-        ],
-        &[
-            ("state", &"merging"),
-            ("workflow_run_id", &"run-f"),
-            ("merge_run_id", &"merge-f"),
-        ],
-        &[
-            ("state", &"merged"),
-            ("workflow_run_id", &"run-g"),
-            ("merge_run_id", &"merge-g"),
-        ],
-        &[
-            ("state", &"closed"),
-            ("workflow_run_id", &"run-h"),
-            ("already_fixed", &found),
-        ],
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Approved;
+            item.workflow_run_id = some("run-e");
+            item.merge_run_id = some("merge-e");
+            item.sign_off = Some(SignOff::Given);
+            item.hold_ended = some("matrix#9 failed");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Merging;
+            item.workflow_run_id = some("run-f");
+            item.merge_run_id = some("merge-f");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Merged;
+            item.workflow_run_id = some("run-g");
+            item.merge_run_id = some("merge-g");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Closed;
+            item.workflow_run_id = some("run-h");
+            item.already_fixed = Some(found.clone());
+        },
         // Failed before it had a run.
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"couldn't start"),
-        ],
+        &|item: &mut QueueItem| park(item, ParkedFrom::Run, "couldn't start"),
         // Its merge hold stays while it is parked.
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"failed"),
-            ("workflow_run_id", &"run-i"),
-            ("hold_item_id", &other.id),
-            ("hold_ticket_id", &other.ticket_id),
-        ],
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Run, "failed");
+            item.workflow_run_id = some("run-i");
+            item.hold = Some(hold.clone());
+        },
         // A mark that ran out before the runner cleared it.
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"merge"),
-            ("parked_reason", &"not merged"),
-            ("workflow_run_id", &"run-j"),
-            ("merge_run_id", &"merge-j"),
-            ("fixing_note", &"on it"),
-            ("fixing_since", &"2026-01-01T00:00:00+00:00"),
-            ("fixing_until", &passed_mark),
-        ],
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"merge"),
-            ("parked_reason", &"the review was a comment"),
-            ("merge_run_id", &"merge-k"),
-            ("sign_off", &"needed"),
-        ],
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"merge"),
-            ("parked_reason", &held_for),
-            ("workflow_run_id", &"run-l"),
-        ],
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"run"),
-            ("parked_reason", &"already fixed"),
-            ("workflow_run_id", &"run-m"),
-            ("already_fixed", &found),
-        ],
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"dependency"),
-            ("parked_reason", &"waiting on matrix#1"),
-            ("parked_on", &other.id),
-        ],
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Merge, "not merged");
+            item.workflow_run_id = some("run-j");
+            item.merge_run_id = some("merge-j");
+            item.being_fixed = Some(BeingFixed {
+                note: "on it".into(),
+                since: "2026-01-01T00:00:00+00:00".into(),
+                until: "2026-01-01T04:00:00+00:00".into(),
+            });
+        },
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Merge, "the review was a comment");
+            item.merge_run_id = some("merge-k");
+            item.sign_off = Some(SignOff::Needed);
+        },
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Merge, &held_for);
+            item.workflow_run_id = some("run-l");
+        },
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Run, "already fixed");
+            item.workflow_run_id = some("run-m");
+            item.already_fixed = Some(found.clone());
+        },
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Dependency, "waiting on matrix#1");
+            item.parked_on = some(&other.id);
+        },
         // The item it was behind left the queue.
-        &[
-            ("state", &"parked"),
-            ("parked_from", &"dependency"),
-            ("parked_reason", &"waiting on matrix#7"),
-            ("workflow_run_id", &"run-n"),
-            ("resume_from_step", &"verify"),
-        ],
-        &[
-            ("state", &"pending"),
-            ("workflow_run_id", &"run-o"),
-            ("merge_run_id", &"merge-o"),
-            ("after_item_id", &other.id),
-            ("after_ticket_id", &other.ticket_id),
-            ("after_action", &"merge_again"),
-            ("hold_item_id", &other.id),
-            ("hold_ticket_id", &other.ticket_id),
-        ],
-        &[
-            ("state", &"pending"),
-            ("workflow_run_id", &"run-p"),
-            ("resume_from_step", &"verify"),
-            ("after_item_id", &other.id),
-            ("after_ticket_id", &other.ticket_id),
-            ("after_action", &"resume"),
-        ],
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Dependency, "waiting on matrix#7");
+            item.workflow_run_id = some("run-n");
+            item.resume_from_step = some("verify");
+        },
+        &|item: &mut QueueItem| {
+            item.workflow_run_id = some("run-o");
+            item.merge_run_id = some("merge-o");
+            item.after = after(RetryAction::MergeAgain);
+            item.hold = Some(hold.clone());
+        },
+        &|item: &mut QueueItem| {
+            item.workflow_run_id = some("run-p");
+            item.resume_from_step = some("verify");
+            item.after = after(RetryAction::Resume);
+        },
         // A step from an earlier resume doesn't turn it into one.
-        &[
-            ("state", &"pending"),
-            ("workflow_run_id", &"run-q"),
-            ("resume_from_step", &"verify"),
-            ("after_item_id", &other.id),
-            ("after_ticket_id", &other.ticket_id),
-            ("after_action", &"start_over"),
-        ],
+        &|item: &mut QueueItem| {
+            item.workflow_run_id = some("run-q");
+            item.resume_from_step = some("verify");
+            item.after = after(RetryAction::StartOver);
+        },
     ];
     let mut n = 1;
     let mut rows = Vec::new();
-    for columns in states {
+    for state in states {
         for check in std::iter::once(None).chain(CheckState::ALL.map(Some)) {
             n += 1;
-            let mut columns = columns.to_vec();
-            let note = matches!(check, Some(CheckState::Failed | CheckState::Held)).then_some("n");
+            let verdict = StoredVerdict {
+                fingerprint: "f1".into(),
+                verdict: if check == Some(CheckState::Held) {
+                    Verdict::NotReady
+                } else {
+                    Verdict::Ready
+                },
+                // Answers with and without text.
+                questions: (n % 2 == 0).then(|| format!("read the body of #{n}\nand more")),
+                run_id: some("check-run"),
+                checked_at: now.clone(),
+            };
+            let row = db.copied_row(&n.to_string(), |item| {
+                state(item);
+                item.check = check.map(|state| ItemCheck {
+                    note: matches!(state, CheckState::Failed | CheckState::Held)
+                        .then(|| "n".to_string()),
+                    ..fx::check_of(state, &verdict)
+                });
+            });
             if check.is_some() {
-                columns.push(("check_state", &check));
-                columns.push(("check_run_id", &"check-run"));
-                columns.push(("check_fingerprint", &"f1"));
-                columns.push(("check_note", &note));
+                upsert_verdict(&db.conn, &row.ticket_id, &verdict).unwrap();
             }
-            let row = db.row(&n.to_string(), &columns);
-            // Answers with and without text.
-            let questions = (n % 2 == 0).then(|| format!("read the body of #{n}\nand more"));
-            if check.is_some() {
-                let verdict = StoredVerdict {
-                    fingerprint: "f1".into(),
-                    verdict: if check == Some(CheckState::Held) {
-                        Verdict::NotReady
-                    } else {
-                        Verdict::Ready
-                    },
-                    questions,
-                    run_id: Some("check-run".into()),
-                    checked_at: now.clone(),
-                };
-                old_queue::store_verdict(&db.conn, &row.ticket_id, &verdict);
-            }
-            rows.push(db.old(&row.id));
+            rows.push(row);
         }
     }
-    let report = db.copy();
-    assert_eq!(report.items_copied, rows.len() + 1);
-    assert_eq!(report.items_restarted, 0);
     for row in &rows {
         // `pending` or `ready` is the blockers' answer, not the item's.
         let back = db.back(row, row.state == QueueState::Pending);
@@ -658,55 +669,54 @@ fn every_state_and_check_state_round_trips() {
     }
 }
 
-/// The columns to set on a row, the phase it restarts and the state it reads back as.
-type RestartCase<'a> = (&'a [(&'a str, &'a dyn ToSql)], &'a str, QueueState);
-
 #[test]
 fn a_run_going_without_a_recorded_run_starts_its_phase_again() {
     let db = Db::with_matrix_repo();
-    let cases: [RestartCase; 4] = [
-        (&[("state", &"running")], RUN_PHASE, QueueState::Ready),
-        (&[("state", &"gated")], RUN_PHASE, QueueState::Ready),
-        (&[("state", &"merging")], MERGE_PHASE, QueueState::Approved),
+    let in_state = |n: &str, state| db.copied_row(n, |item| item.state = state);
+    let checking = db.copied_row("4", |item| {
+        item.check = Some(fx::check(CheckState::Checking));
+    });
+    let cases = [
         (
-            &[("check_state", &"checking")],
-            CHECK_PHASE,
-            QueueState::Pending,
+            in_state("1", QueueState::Running),
+            RUN_PHASE,
+            QueueState::Ready,
         ),
+        (
+            in_state("2", QueueState::Gated),
+            RUN_PHASE,
+            QueueState::Ready,
+        ),
+        (
+            in_state("3", QueueState::Merging),
+            MERGE_PHASE,
+            QueueState::Approved,
+        ),
+        (checking, CHECK_PHASE, QueueState::Pending),
     ];
-    let rows: Vec<QueueItem> = (1..)
-        .zip(&cases)
-        .map(|(n, (columns, ..))| db.row(&n.to_string(), columns))
-        .collect();
-    assert_eq!(db.copy().items_restarted, cases.len());
-    for (row, (_, phase, state)) in rows.iter().zip(cases) {
+    for (row, phase, state) in &cases {
         let item = db.copied(&row.id);
         assert_eq!(
             item.phase,
-            PhaseState::in_phase(phase, runkon_queue::PhaseStep::Waiting)
+            PhaseState::in_phase(*phase, runkon_queue::PhaseStep::Waiting)
         );
         let back = db.back(row, false);
-        assert_eq!(back.state, state);
-        if phase == CHECK_PHASE {
+        assert_eq!(back.state, *state);
+        if *phase == CHECK_PHASE {
             assert_eq!(back.check_state(), Some(CheckState::Due));
         }
     }
 }
 
 #[test]
-fn a_failed_row_becomes_a_failed_park_and_a_cancelled_one_stays_behind() {
+fn a_failed_row_becomes_a_failed_park() {
     let db = Db::with_matrix_repo();
-    let with_reason = db.row("1", &[("state", &"failed"), ("parked_reason", &"boom")]);
-    let without = db.row("2", &[("state", &"failed")]);
-    let cancelled = db.row("3", &[("state", &"cancelled")]);
+    let with_reason = db.copied_row("1", |item| {
+        item.state = QueueState::Failed;
+        item.parked_reason = some("boom");
+    });
+    let without = db.copied_row("2", |item| item.state = QueueState::Failed);
 
-    let report = db.copy();
-    assert_eq!((report.items_copied, report.cancelled_left), (2, 1));
-    assert!(db
-        .store()
-        .get(&cancelled.id.parse().unwrap())
-        .unwrap()
-        .is_none());
     for (row, reason) in [(&with_reason, "boom"), (&without, "failed before the move")] {
         let back = db.back(row, false);
         assert_eq!(back.state, QueueState::Parked);
@@ -722,7 +732,7 @@ fn a_failed_row_becomes_a_failed_park_and_a_cancelled_one_stays_behind() {
 
 #[test]
 fn every_ticket_check_reads_back_the_same() {
-    let (db, _) = Db::with_fixture();
+    let (db, fixture) = Db::with_fixture();
     let now = Utc::now().to_rfc3339();
     let verdict = |verdict, questions: Option<&str>, run: Option<&str>| StoredVerdict {
         fingerprint: "ab".repeat(32),
@@ -742,7 +752,7 @@ fn every_ticket_check_reads_back_the_same() {
         syncer.get_by_source_id(&repo.id, n).unwrap().id
     };
     // Tickets with no queue item, with and without text and run.
-    for (n, v) in [
+    let mut verdicts: Vec<(String, StoredVerdict)> = [
         (
             "201",
             verdict(
@@ -757,13 +767,18 @@ fn every_ticket_check_reads_back_the_same() {
             verdict(Verdict::NotReady, Some("Which page?"), Some("r3")),
         ),
         ("204", verdict(Verdict::NotReady, None, None)),
-    ] {
-        old_queue::store_verdict(&db.conn, &ticket(n), &v);
+    ]
+    .map(|(n, v)| (ticket(n), v))
+    .into();
+    for (id, v) in &verdicts {
+        upsert_verdict(&db.conn, id, v).unwrap();
     }
+    // And the fixture's own.
+    let id = fixture.item(fx::NOT_READY);
+    let row = fixture.rows.iter().find(|row| row.id == id).unwrap();
+    let check = row.check.clone().unwrap();
+    verdicts.push((row.ticket_id.clone(), fx::verdict_of(&check)));
 
-    let verdicts = old_tables::list_verdicts(&db.conn).unwrap();
-    assert_eq!(verdicts.len(), 5);
-    assert_eq!(db.copy().answers_copied, verdicts.len());
     let store = db.store();
     for (id, mut old) in verdicts {
         old.checked_at = micros(&old.checked_at);
@@ -775,7 +790,6 @@ fn every_ticket_check_reads_back_the_same() {
 #[test]
 fn a_held_item_is_parked_on_its_remembered_answer() {
     let (db, fixture) = Db::with_fixture();
-    db.copy();
     let item = db.copied(fixture.item(fx::NOT_READY));
     let PhaseState::InPhase { name, memo, .. } = &item.phase else {
         panic!("in phase");
@@ -794,193 +808,6 @@ fn a_held_item_is_parked_on_its_remembered_answer() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Running the copy
-// ---------------------------------------------------------------------------------------
-
-#[test]
-fn a_second_run_changes_nothing_and_the_old_tables_stay() {
-    let (db, _) = Db::with_fixture();
-    let before = dump_old_tables(&db.conn);
-    let first = db.copy();
-    assert!(!first.already_ran);
-    let copied = runkon_tables(&db.conn);
-
-    assert_eq!(
-        db.copy(),
-        QueueCopyReport {
-            already_ran: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(runkon_tables(&db.conn), copied);
-    assert_eq!(dump_old_tables(&db.conn), before);
-}
-
-#[test]
-fn a_copy_that_stopped_before_its_marker_finishes() {
-    let (db, _) = Db::with_fixture();
-    let first = db.copy();
-    let copied = runkon_tables(&db.conn);
-    old_queue::not_copied_yet(&db.conn);
-
-    let second = db.copy();
-    assert_eq!(
-        second,
-        QueueCopyReport {
-            items_already_there: first.items_copied,
-            answers_already_there: first.answers_copied,
-            ..Default::default()
-        }
-    );
-    assert_eq!(runkon_tables(&db.conn), copied);
-    assert!(db.copy().already_ran);
-}
-
-#[test]
-fn a_copy_that_stopped_between_an_items_two_writes_finishes_it() {
-    let (db, fixture) = Db::with_fixture();
-    let row = db.old(fixture.item(fx::FAILED));
-    let facts = item_facts(&db.conn, &row, GateLookup::Strict, Utc::now()).unwrap();
-    let mapped = to_runkon(&row, &facts).unwrap().item;
-    let store = db.store();
-    store.migrate().unwrap();
-    store
-        .enqueue(new_item(&mapped).unwrap(), mapped.created_at)
-        .unwrap();
-    assert_eq!(db.copied(&row.id).phase, PhaseState::Pending);
-
-    let report = db.copy();
-    assert_eq!(report.items_copied, db.rows().len());
-    assert_eq!(report.items_already_there, 0);
-    assert_eq!(
-        fields(&db.back(&row, false)),
-        fields(&row),
-        "the half-copied item"
-    );
-}
-
-#[test]
-fn a_copy_inside_a_transaction_is_refused() {
-    let (db, _) = Db::with_fixture();
-    let tx = db.conn.unchecked_transaction().unwrap();
-    let err = migrate_queue_to_runkon(&tx).unwrap_err();
-    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
-    drop(tx);
-    assert!(!db.copy().already_ran);
-}
-
-/// The copy works on the caller's connection, so it needs no file.
-#[test]
-fn an_in_memory_queue_is_copied() {
-    let conn = create_test_conn();
-    insert_test_repo(&conn, "r1", "matrix", "/nonexistent/matrix");
-    let syncer = TicketSyncer::new(&conn);
-    syncer
-        .upsert_tickets("r1", &[make_ticket("1", "One")])
-        .unwrap();
-    let ticket = syncer.get_by_source_id("r1", "1").unwrap();
-    let id = old_queue::insert(&conn, "r1", &ticket.id, "main", &[("state", &"approved")]);
-
-    assert_eq!(old_queue::copy(&conn).items_copied, 1);
-    let items = queue::list_items(&conn).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(
-        (items[0].id.as_str(), items[0].state),
-        (id.as_str(), QueueState::Approved)
-    );
-}
-
-/// After the copy the old rows are only a record: an item that left the queue stays out of it,
-/// and one that was added stays in.
-#[test]
-fn opening_the_database_again_copies_nothing_again() {
-    let db = Db::with_matrix_repo();
-    let removed = db.row("1", &[]);
-    let kept = db.row("2", &[]);
-    db.copy();
-    queue::remove_item(&db.conn, &removed.id).unwrap();
-
-    let conn = crate::db::open_database(&db.path).unwrap();
-    let ids: Vec<String> = queue::list_items(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
-    assert_eq!(ids, [kept.id]);
-    assert_eq!(db.rows().len(), 2);
-}
-
-fn old_pause(until: Option<&str>, let_merges_finish: bool) -> QueuePause {
-    QueuePause {
-        reason: Some("release day".into()),
-        since: "2026-12-18T10:00:00+00:00".into(),
-        until: until.map(str::to_string),
-        let_merges_finish,
-    }
-}
-
-#[test]
-fn a_pause_in_force_is_carried_over() {
-    let no_reason = QueuePause {
-        reason: None,
-        ..old_pause(None, false)
-    };
-    for pause in [
-        old_pause(None, false),
-        old_pause(Some("2099-01-01T00:00:00+00:00"), true),
-        no_reason,
-    ] {
-        let db = Db::new();
-        old_queue::set_pause(&db.conn, &pause);
-        assert!(db.copy().pause_copied);
-        assert_eq!(queue::read_pause(&db.conn).unwrap(), Some(pause));
-    }
-}
-
-#[test]
-fn a_pause_that_ended_is_not_carried_over() {
-    let db = Db::new();
-    old_queue::set_pause(
-        &db.conn,
-        &old_pause(Some("2026-12-18T12:00:00+00:00"), false),
-    );
-    assert!(!db.copy().pause_copied);
-    assert_eq!(queue::read_pause(&db.conn).unwrap(), None);
-}
-
-/// `queue resume` ends a pause that came from the old queue for good.
-#[test]
-fn a_pause_resumed_after_the_copy_does_not_come_back() {
-    let db = Db::new();
-    old_queue::set_pause(&db.conn, &old_pause(None, false));
-    db.copy();
-    queue::resume_queue(&db.conn, Utc::now()).unwrap();
-
-    let conn = crate::db::open_database(&db.path).unwrap();
-    assert_eq!(queue::read_pause(&conn).unwrap(), None);
-}
-
-#[test]
-fn a_newer_runkon_schema_stops_the_copy() {
-    let db = Db::new();
-    newer_queue_schema(&db.path);
-    let err = migrate_queue_to_runkon(&db.conn).unwrap_err();
-    assert!(matches!(err, ConductorError::Schema(_)), "{err}");
-}
-
-fn newer_queue_schema(path: &Path) {
-    SqliteQueueStore::open(path).unwrap().migrate().unwrap();
-    Connection::open(path)
-        .unwrap()
-        .execute(
-            "INSERT INTO runkon_queue_schema_versions (version, description, applied_at) \
-             VALUES (?1, 'newer', '2031-01-01T00:00:00.000000Z')",
-            [runkon_queue::QUEUE_SCHEMA_VERSION + 1],
-        )
-        .unwrap();
-}
-
-// ---------------------------------------------------------------------------------------
 // A database of an earlier release on runkon
 // ---------------------------------------------------------------------------------------
 
@@ -989,9 +816,7 @@ fn newer_queue_schema(path: &Path) {
 fn a_database_of_0_35_opens_with_its_queue_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("conductor.db");
-    let made = Connection::open(&path).unwrap();
-    made.execute_batch(include_str!("fixtures/v0_35_0.sql"))
-        .unwrap();
+    let made = database_of_0_35(&path);
     let versions = |conn: &Connection| {
         ["queue", "pool"].map(|store| {
             let sql = format!("SELECT MAX(version) FROM runkon_{store}_schema_versions");
@@ -1078,6 +903,13 @@ fn a_database_of_0_35_opens_with_its_queue_unchanged() {
             ("simulator", Some(1), Some(2), None),
         ]
     );
+
+    // And its failed item can be retried.
+    let request = queue::RetryRequest::StartOver;
+    queue::retry_item(&conn, "alpha#1", &request, &queue::GhIssueCloser).unwrap();
+    let retried = queue::get_item(&conn, &items[1].id).unwrap();
+    assert_eq!(retried.state, QueueState::Pending);
+    assert_eq!(retried.parked_reason, None);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1106,7 +938,6 @@ fn only_an_item_whose_check_counts_has_the_check_phase() {
 #[test]
 fn each_repo_and_base_merges_in_a_pool_of_its_own() {
     let (db, fixture) = Db::with_fixture();
-    db.copy();
     let pool = |label: &str| {
         let item = db.copied(fixture.item(label));
         item_merge_pool(&db.conn, &item.payload).unwrap()
@@ -1144,8 +975,7 @@ fn each_repo_and_base_merges_in_a_pool_of_its_own() {
 #[test]
 fn a_payload_leaves_out_what_is_not_set() {
     let db = Db::with_matrix_repo();
-    let row = db.row("1", &[]);
-    db.copy();
+    let row = db.copied_row("1", |_| {});
     assert_eq!(
         db.stored(&row.id).payload,
         serde_json::json!({
@@ -1155,5 +985,5 @@ fn a_payload_leaves_out_what_is_not_set() {
             "workflow": "ticket-to-pr",
         })
     );
-    assert_eq!(test_helpers::count_rows(&db.conn, "queue_items"), 1);
+    assert_eq!(test_helpers::count_rows(&db.conn, "runkon_queue_items"), 1);
 }

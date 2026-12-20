@@ -62,22 +62,11 @@ const LEGACY_FAILED: &str = "failed before the move";
 /// A runkon queue item with conductor's payload.
 pub type RunkonItem = runkon_queue::QueueItem<ConductorItem>;
 
-/// A queue item mapped onto runkon's.
-#[derive(Debug, Clone)]
-pub(in crate::queue) struct Mapped {
-    /// `claim`, `claim_generation` and `revision` belong to the store and are empty.
-    pub(in crate::queue) item: RunkonItem,
-    /// The row said a run was going but had none recorded, because the runner died in between.
-    /// runkon never moves a running item without a run, so its phase starts again.
-    pub(in crate::queue) restarted: bool,
-}
-
 /// Where an item is: everything of runkon's item that follows from the row's state.
 struct Place {
     phase: PhaseState,
     park: Option<Park>,
     after: Option<After>,
-    restarted: bool,
 }
 
 impl Place {
@@ -86,23 +75,21 @@ impl Place {
             phase,
             park: None,
             after: None,
-            restarted: false,
         }
     }
 }
 
 /// `item` in runkon-queue, with what `facts` read of its run, gate and retry. Its gate is the
-/// one thing that isn't in the row and is kept in runkon.
+/// one thing that isn't in the row and is kept in runkon. `claim`, `claim_generation` and
+/// `revision` belong to the store and are empty.
+///
+/// An item that says a run is going but has none recorded starts its phase again: runkon never
+/// moves a running item without a run.
 ///
 /// Not for a `cancelled` row, which has no place there.
-pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<Mapped> {
+pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<RunkonItem> {
     let id = item_id(&item.id)?;
-    let Place {
-        phase,
-        park,
-        after,
-        restarted,
-    } = place(item, facts)?;
+    let Place { phase, park, after } = place(item, facts)?;
 
     let run_of = |phase_name: &str, run_id: &Option<String>| {
         let held = run_in_phase(&phase, after.as_ref())
@@ -161,10 +148,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
     };
     mapped.payload.check = item.check.as_ref().and_then(|c| check_record(c, &mapped));
-    Ok(Mapped {
-        item: mapped,
-        restarted,
-    })
+    Ok(mapped)
 }
 
 /// What `item`'s phase doesn't say about `check`; `None` when it says everything.
@@ -257,7 +241,7 @@ fn not_started(item: &QueueItem) -> Result<Place> {
         }
         if check.state == CheckState::Checking {
             let mut place = with_run(CHECK_PHASE, check.run_id.as_deref(), PhaseStep::Running);
-            if !place.restarted {
+            if check.run_id.is_some() {
                 set_memo(&mut place.phase, check.fingerprint.clone(), false);
             }
             return Ok(place);
@@ -294,7 +278,7 @@ fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result
         // A row from before lanes were recorded counts as its run's.
         _ => (RUN_PHASE, item.workflow_run_id.as_ref()),
     };
-    // Without a run it waits in the phase. That isn't a restart: nothing starts a parked item.
+    // Without a run it waits in the phase, and nothing starts a parked item.
     let mut phase = with_run(name, run_id.map(String::as_str), PhaseStep::Running).phase;
     if kind == ParkKind::NotReady {
         set_memo(
@@ -359,10 +343,7 @@ fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result
 /// In phase `name` at `step` with run `run_id`; without a run, waiting to start (again).
 fn with_run(name: &str, run_id: Option<&str>, step: PhaseStep) -> Place {
     let Some(run_id) = run_id else {
-        return Place {
-            restarted: true,
-            ..Place::at(waiting(name))
-        };
+        return Place::at(waiting(name));
     };
     Place::at(PhaseState::InPhase {
         name: name.into(),
@@ -692,7 +673,7 @@ pub(in crate::queue) fn to_view(item: &RunkonItem, facts: RowFacts) -> Result<Qu
     let mut view = from_runkon(item, facts)?;
     if stored_park_kind(&view) == Some(ParkKind::NotReady) {
         let reason = view.parked_reason.or(questions).unwrap_or_default();
-        // A copied item has the old queue's reason, which is made already.
+        // An item that 0.35 copied from the queue of 0.34 has its reason, which is made already.
         view.parked_reason = Some(if reason.starts_with(NOT_READY_PREFIX) {
             reason
         } else {
@@ -777,7 +758,7 @@ fn park_columns(
 }
 
 /// A park's reason in words. `after` is `<repo>#<n>` of the ticket the item waited for, when it
-/// did. The copy makes only the first two kinds; runkon's runner makes the others.
+/// did. The mapping makes only the first two kinds; runkon's runner makes the others.
 pub(super) fn park_text(reason: &ParkReason, after: Option<&str>) -> String {
     match reason {
         ParkReason::Failed { error, .. } => error.clone(),

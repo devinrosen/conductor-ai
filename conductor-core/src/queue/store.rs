@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use runkon_ops::{PoolOps, PoolView};
-use runkon_pool::{PoolSpec, SqlitePoolStore};
+use runkon_pool::{PoolSpec, SchemaStore as _, SqlitePoolStore};
 use runkon_queue::{
     Fenced, ItemId, ItemRevision, ParkReason, PhaseState, PhaseStep, QueueStore, RemoveOutcome,
-    SqliteQueueStore, StoredItem,
+    SchemaStore as _, SqliteQueueStore, StoredItem,
 };
 use rusqlite::Connection;
 
@@ -28,6 +28,18 @@ use super::runkon::mapping::{
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
+
+/// Bring runkon-queue's and runkon-pool's own tables in `conn`'s database up to date. Writes
+/// nothing when they are, so it takes no write lock at every start.
+pub(crate) fn prepare(conn: &Connection) -> Result<()> {
+    if crate::db::migrations::runkon_schemas_are_current(conn)? {
+        return Ok(());
+    }
+    let stores = Stores::on(conn)?;
+    stores.queue.migrate()?;
+    stores.pools()?.migrate()?;
+    Ok(())
+}
 
 /// The answers the ready check remembered for the tickets of a list of items, read together.
 pub(super) struct Answers(HashMap<String, std::result::Result<StoredVerdict, String>>);
@@ -239,7 +251,7 @@ fn remap(
     now: DateTime<Utc>,
 ) -> Result<RunkonItem> {
     let facts = item_facts(conn, view, GateLookup::Strict, now)?;
-    let mapped = to_runkon(view, &facts)?.item;
+    let mapped = to_runkon(view, &facts)?;
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),
@@ -595,15 +607,9 @@ mod tests {
         let id = crate::queue::insert_item(&conn, "r1", "1");
         // An item with a check has a remembered answer to read.
         crate::queue::edit_item(&conn, &id, |item| {
-            item.check = Some(crate::queue::ItemCheck {
-                state: crate::queue::CheckState::Due,
-                note: None,
-                run_id: None,
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
-            });
+            item.check = Some(crate::test_helpers::queue_fixture::check(
+                crate::queue::CheckState::Due,
+            ));
         })
         .unwrap();
         lose_the_answers(&conn);
@@ -635,15 +641,9 @@ mod tests {
         crate::queue::edit_item(&conn, &id, |item| {
             item.state = crate::queue::QueueState::Parked;
             item.parked_from = Some(crate::queue::ParkedFrom::Run);
-            item.check = Some(crate::queue::ItemCheck {
-                state: crate::queue::CheckState::Held,
-                note: None,
-                run_id: None,
-                fingerprint: None,
-                verdict: None,
-                questions: None,
-                checked_at: None,
-            });
+            item.check = Some(crate::test_helpers::queue_fixture::check(
+                crate::queue::CheckState::Held,
+            ));
         })
         .unwrap();
         lose_the_answers(&conn);
@@ -687,20 +687,12 @@ mod tests {
     /// one ahead of it, and an approved item whose merge is held after the first. Returns their
     /// tickets.
     fn checked_queue(conn: &Connection, n: usize) -> Vec<String> {
-        use crate::queue::{edit_item, insert_item, CheckState, ItemCheck, ItemHold};
+        use crate::queue::{edit_item, insert_item, CheckState, ItemHold};
         let mut tickets: Vec<String> = Vec::new();
         for i in 1..=n {
             let id = insert_item(conn, "r1", &i.to_string());
             edit_item(conn, &id, |item| {
-                item.check = Some(ItemCheck {
-                    state: CheckState::Due,
-                    note: None,
-                    run_id: None,
-                    fingerprint: None,
-                    verdict: None,
-                    questions: None,
-                    checked_at: None,
-                });
+                item.check = Some(crate::test_helpers::queue_fixture::check(CheckState::Due));
             })
             .unwrap();
             let ticket = remember_ready(conn, &id);

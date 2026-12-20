@@ -1,3 +1,4 @@
+use crate::test_helpers::queue_fixture::check;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2274,13 +2275,8 @@ fn in_flight_says_whether_anything_is_still_under_way() {
     set_state(&f.conn, &first.id, QueueState::Pending, None).unwrap();
     edit_item(&f.conn, &first.id, |item| {
         item.check = Some(ItemCheck {
-            state: CheckState::Checking,
-            note: None,
             run_id: Some("check1".into()),
-            fingerprint: None,
-            verdict: None,
-            questions: None,
-            checked_at: None,
+            ..check(CheckState::Checking)
         });
     })
     .unwrap();
