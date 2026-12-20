@@ -399,9 +399,7 @@ fn set_live(until: Option<&str>, from: &str, config: Option<u32>) -> String {
     let until = until
         .map(|until| format!(" until {until}"))
         .unwrap_or_default();
-    let config = config
-        .map(|n| format!("; config: {n}"))
-        .unwrap_or_default();
+    let config = config.map(|n| format!("; config: {n}")).unwrap_or_default();
     format!("set live{until}{from}{config}")
 }
 

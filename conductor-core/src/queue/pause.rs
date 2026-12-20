@@ -358,7 +358,10 @@ mod tests {
         for (length, words) in [
             ("soon", "can't read the pause length \"soon\""),
             ("0m", "the pause length must be more than zero"),
-            ("31d", "a pause lasts at most 30 days; leave out --for to pause until"),
+            (
+                "31d",
+                "a pause lasts at most 30 days; leave out --for to pause until",
+            ),
         ] {
             let message = parse_pause_for(length).unwrap_err().to_string();
             assert!(message.contains(words), "{words:?} in {message}");
