@@ -942,6 +942,19 @@ mod tests {
         assert!(d.message.contains("usage is unknown"), "{}", d.message);
     }
 
+    #[test]
+    fn reading_with_neither_window_is_unknown_usage() {
+        let conn = create_test_conn();
+        let reading = parse_rate_limit_event(&json!({
+            "type":"rate_limit_event","rate_limit_info":{
+                "status":"allowed","unifiedWindows":{}}}))
+        .unwrap();
+        record_reading(&conn, None, &reading, at(0)).unwrap();
+        let d = run_decide(&conn, &config(), &req("wf", None, false), 10);
+        assert!(d.admitted && !d.forced);
+        assert_eq!(d.reason, AdmissionReason::UnknownUsage);
+    }
+
     /// A reading with a 7-day figure and no 5-hour window.
     fn setup_seven_day_only(conn: &Connection, seven: f64) {
         let reading = parse_rate_limit_event(&json!({
