@@ -314,10 +314,12 @@ pub enum QueueCommands {
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
     },
-    /// Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left
-    /// to run, the runner is gone, or the wait times out. Reads only the database
+    /// Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes
+    /// longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the
+    /// runner is gone, or the wait times out. Reads the database, and writes only which slow and
+    /// stalled steps it has reported
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a failed item when there are both; the output lists them all. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: an agent step is past its usual time and makes no progress\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every 30 minutes (`[queue] stall_repeat_minutes`) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]

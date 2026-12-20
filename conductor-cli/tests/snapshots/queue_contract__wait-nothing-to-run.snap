@@ -4,6 +4,7 @@
       "being_fixed": null,
       "cause": "dependency",
       "check": null,
+      "delayed_step": null,
       "id": "<item delta#1>",
       "merge_run_id": null,
       "parked_from": "dependency",

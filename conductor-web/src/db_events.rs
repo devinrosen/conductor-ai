@@ -215,6 +215,13 @@ impl QueueWatcher {
         status.runner.heartbeat_at = None;
         // So does the time of a pending stop, which is the runner's last heartbeat.
         status.runner.stop_requested_at = status.runner.stop_requested_at.map(|_| String::new());
+        // And how long a delayed step has taken (#4003). Its level and its limit stay.
+        for delay in status.items.iter_mut().filter_map(|i| i.delayed_step.as_mut()) {
+            delay.elapsed_secs = 0;
+            delay.last_change_at = None;
+            delay.last_change_secs = None;
+            delay.description.clear();
+        }
         let changed = self.last.as_ref().is_some_and(|last| *last != status);
         self.last = Some(status);
         Ok(changed.then_some(ConductorEvent::QueueChanged {}))
@@ -603,6 +610,65 @@ mod tests {
         queue::remove_item(&conn, &item).unwrap();
         assert!(changed(), "an item removed");
         assert!(!changed());
+    }
+
+    #[test]
+    fn queue_watcher_reports_a_delayed_step_but_not_its_time_passing() {
+        use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        let started = |minutes: i64| (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
+        insert_test_wf_step(
+            &conn,
+            "step1",
+            "run1",
+            "implement",
+            "actor",
+            "running",
+            0,
+            &started(60),
+            None,
+            None,
+        );
+        let event = |minutes: i64| {
+            conn.execute(
+                "INSERT OR REPLACE INTO agent_run_events (id, run_id, kind, summary, started_at) \
+                 VALUES ('e1', 'ar1', 'tool', 'x', ?1)",
+                [started(minutes)],
+            )
+            .unwrap();
+        };
+        conn.execute(
+            "UPDATE workflow_run_steps SET child_run_id = 'ar1' WHERE id = 'step1'",
+            [],
+        )
+        .unwrap();
+        event(2);
+        queue::set_run(&conn, &item, "run1").unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Running, None).unwrap();
+
+        let cfg = Config::default();
+        let mut watcher = QueueWatcher::default();
+        let mut level = || {
+            let changed = watcher.poll(&conn, &cfg).unwrap().is_some();
+            let entries = queue::snapshot(&conn, &cfg).unwrap();
+            let delay = entries[0].delayed_step.clone().expect("a delayed step");
+            (changed, delay.level.as_str(), delay.describe())
+        };
+        let (changed, first, before) = level();
+        assert!(!changed, "the first poll is the baseline");
+        assert_eq!(first, "slow");
+        // Two minutes without progress became five.
+        event(5);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let (changed, second, _) = level();
+        assert!(!changed, "time alone: {before}");
+        assert_eq!(second, "slow");
+
+        conn.execute("UPDATE workflow_run_steps SET status = 'completed'", [])
+            .unwrap();
+        assert!(watcher.poll(&conn, &cfg).unwrap().is_some(), "it ended");
     }
 
     #[test]

@@ -38,6 +38,7 @@ use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
 };
+use crate::workflow::step_delay::{StepDelay, StepDelays};
 use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRunStatus};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
@@ -380,6 +381,9 @@ pub struct StatusEntry {
     /// `running`, `merging` or `gated` item, else `None` (#3951). Read from the run each time,
     /// never stored: it can be ahead of the item's state, which only the runner writes.
     pub run_status: Option<WorkflowRunStatus>,
+    /// The item's worst step past its usual time, in its own run or one below it (#4003). Worked
+    /// out each time, whether or not `queue wait` reported it; the item's state doesn't change.
+    pub delayed_step: Option<StepDelay>,
     /// The phase the item works in next, as runkon's item says; `None` once it has none left.
     /// The runner records a held start under it.
     pub next_phase: Option<PhaseName>,
@@ -757,6 +761,27 @@ pub(super) fn own_run_id(item: &QueueItem) -> Option<&str> {
     }
 }
 
+/// The steps past their limit in [`own_run_id`]'s run and the runs below it, the worst first
+/// (#4003). A failed lookup is logged and gives none: it never fails `queue status` or
+/// `queue wait`.
+pub(super) fn delayed_steps(
+    conn: &Connection,
+    item: &QueueItem,
+    delays: &mut StepDelays<'_>,
+    now: DateTime<Utc>,
+    awake: Option<std::time::Duration>,
+) -> Vec<StepDelay> {
+    let Some(run_id) = own_run_id(item) else {
+        return Vec::new();
+    };
+    delays
+        .of_run(conn, run_id, now, awake)
+        .unwrap_or_else(|e| {
+            tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
+            Vec::new()
+        })
+}
+
 /// The status of [`own_run_id`]'s run (#3951). A failed lookup or an unknown status is logged
 /// and gives `None`: it never fails `queue status` or `queue wait`.
 fn own_run_status(conn: &Connection, item: &QueueItem) -> Option<WorkflowRunStatus> {
@@ -885,7 +910,7 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, rows, blockers))
+    Ok(status_entries(conn, config, rows, blockers))
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
@@ -926,7 +951,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, rows, blockers))
+    Ok(status_entries(conn, config, rows, blockers))
 }
 
 /// Join the items of `rows`, whose states are settled, with their `blockers` (one list per item) and the
@@ -935,6 +960,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
 /// read once; a failed lookup is logged, and the waits that depend on it are left out.
 fn status_entries(
     conn: &Connection,
+    config: &Config,
     rows: Vec<Row>,
     blockers: Vec<Vec<WaitingOn>>,
 ) -> Vec<StatusEntry> {
@@ -991,6 +1017,8 @@ fn status_entries(
         .iter()
         .map(|item| own_run_usage_limit(conn, item))
         .collect();
+    let mut delays = StepDelays::new(&config.queue);
+    let awake = crate::process_utils::awake_for();
     let mut entries: Vec<StatusEntry> = items
         .into_iter()
         .zip(blockers)
@@ -1008,6 +1036,9 @@ fn status_entries(
                 tracing::warn!("queue item {} lookup failed: {e}", item.label());
                 ItemFacts::default()
             });
+            let delayed_step = delayed_steps(conn, &item, &mut delays, now, awake)
+                .into_iter()
+                .next();
             StatusEntry {
                 waiting_for_slot,
                 waiting_after: waiting_after(conn, &item),
@@ -1019,6 +1050,7 @@ fn status_entries(
                 waiting_for_merge,
                 wait: None,
                 run_status,
+                delayed_step,
                 next_phase,
             }
         })

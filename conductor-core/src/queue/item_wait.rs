@@ -343,6 +343,7 @@ mod tests {
             person_request: None,
             wait: None,
             run_status: None,
+            delayed_step: None,
             next_phase: None,
         }
     }

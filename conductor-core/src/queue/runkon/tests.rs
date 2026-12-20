@@ -385,6 +385,7 @@ fn copied_items_wait_for_what_the_queue_status_shows() {
         (fx::GAMMA_RUNNING, "nothing"),
         (fx::GAMMA_RETRY_AFTER, "after"),
         (fx::DELTA_DEPENDENT, "blocker"),
+        (fx::EPSILON_SLOW, "nothing"),
     ];
     let (db, fixture) = Db::with_fixture();
     db.copy();

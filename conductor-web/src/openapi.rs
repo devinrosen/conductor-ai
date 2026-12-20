@@ -464,7 +464,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 14] = [
+        let expected: [(&str, &[&str]); 15] = [
             (
                 "LivePoolSize",
                 &["pool", "capacity", "default_capacity", "until"],
@@ -501,6 +501,21 @@ mod tests {
                     "being_fixed",
                     "check",
                     "run_status",
+                    "delayed_step",
+                ],
+            ),
+            (
+                "QueueStatusDelay",
+                &[
+                    "level",
+                    "run_id",
+                    "step_id",
+                    "step_name",
+                    "elapsed_secs",
+                    "limit_secs",
+                    "limit_source",
+                    "last_change_secs",
+                    "description",
                 ],
             ),
             (

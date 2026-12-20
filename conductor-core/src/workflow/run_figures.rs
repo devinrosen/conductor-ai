@@ -401,7 +401,7 @@ fn active_ms(conn: &Connection, run: &EndedRun) -> Result<Option<i64>> {
 }
 
 /// How much of `start..end` the intervals cover. Time in several of them counts once.
-fn time_covered(
+pub(crate) fn time_covered(
     mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,

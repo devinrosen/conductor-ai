@@ -570,6 +570,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                 (CheckState::Checking, None) => "checking that the ticket is ready".to_string(),
                 _ => "its check that the ticket is ready".to_string(),
             }
+        } else if let Some(d) = &e.delayed_step {
+            format!("{}: {}", d.level.as_str(), d.describe())
         } else if e.waiting_on.is_empty() {
             match (
                 i.state,
@@ -981,6 +983,7 @@ mod tests {
             person_request: None,
             wait: None,
             run_status: None,
+            delayed_step: None,
             next_phase: None,
         })
     }
@@ -1110,6 +1113,50 @@ mod tests {
         let mut live = entry(QueueState::Running, None);
         live.run_status = Some(WorkflowRunStatus::Running);
         assert!(!plain_text(&[live]).contains("the runner will update it"));
+    }
+
+    #[test]
+    fn status_text_shows_a_slow_and_a_stalled_step() {
+        use conductor_core::workflow::step_delay::LastChange;
+        use conductor_core::workflow::{DelayLevel, LimitSource, StepDelay, StepLimit};
+
+        let mut e = entry(QueueState::Running, None);
+        let mut delay = StepDelay {
+            level: DelayLevel::Slow,
+            run_id: "TICKETRUN1".into(),
+            workflow: "ticket-to-pr".into(),
+            step_id: "s".into(),
+            step_name: "implement".into(),
+            started_at: "2026-12-16T11:00:00Z".into(),
+            elapsed_ms: 41 * 60_000,
+            limit: StepLimit {
+                limit_ms: 2_184_000,
+                source: LimitSource::Repo,
+                p95_ms: Some(1_092_000),
+                samples: 46,
+                repo: Some(("alpha".into(), 46)),
+                min_samples: 20,
+                margin: 2.0,
+                floored: false,
+            },
+            last_change: Some(LastChange {
+                at: Utc::now(),
+                age_ms: 14 * 60_000,
+            }),
+        };
+        const WHY: &str = "implement 41 min, limit 36.4 min (p95 18.2 × 2 from 46 alpha runs)";
+        e.delayed_step = Some(delay.clone());
+        let text = plain_text(std::slice::from_ref(&e));
+        assert!(text.ends_with(&format!("slow: {WHY}")), "{text}");
+        assert!(text.contains(" running   main"), "the state stays: {text}");
+
+        delay.level = DelayLevel::Stalled;
+        e.delayed_step = Some(delay);
+        let text = plain_text(&[e]);
+        assert!(
+            text.ends_with(&format!("stalled: {WHY}, no change for 14 min")),
+            "{text}"
+        );
     }
 
     fn merging_at_a_gate() -> StatusEntry {
