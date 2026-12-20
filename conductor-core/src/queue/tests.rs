@@ -2331,6 +2331,7 @@ fn status_json_has_exactly_these_keys() {
             "being_fixed",
             "check",
             "created_at",
+            "delayed_step",
             "id",
             "merge_run_id",
             "needs_person",
