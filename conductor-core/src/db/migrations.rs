@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{ConductorError, Result};
 
@@ -187,6 +187,39 @@ const RUNKON_SCHEMAS: [(&str, &str, i64); 2] = [
         runkon_pool::POOL_SCHEMA_VERSION,
     ),
 ];
+
+/// A schema in conductor's database and the newest version of it this binary knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SupportedSchema {
+    /// Whose schema it is: `conductor`, or the runkon crate.
+    pub name: &'static str,
+    /// The table that holds its version in the database.
+    pub table: &'static str,
+    /// The newest version this binary knows, the one it migrates a database to.
+    pub version: i64,
+}
+
+/// Every schema this binary migrates and checks: conductor's own, then each runkon store's.
+/// Needs no database. Opening one migrates any schema that is older there, and is refused when
+/// any is newer (#4110).
+pub fn supported_schemas() -> Vec<SupportedSchema> {
+    let own = SupportedSchema {
+        name: "conductor",
+        table: "_conductor_meta",
+        version: i64::from(LATEST_SCHEMA_VERSION),
+    };
+    std::iter::once(own)
+        .chain(
+            RUNKON_SCHEMAS
+                .into_iter()
+                .map(|(name, table, version)| SupportedSchema {
+                    name,
+                    table,
+                    version,
+                }),
+        )
+        .collect()
+}
 
 /// The version in a runkon store's version table, `None` without the store's tables.
 fn runkon_version(conn: &Connection, table: &str) -> Result<Option<i64>> {
@@ -2665,6 +2698,21 @@ mod tests {
                 "{column}"
             );
         }
+    }
+
+    #[test]
+    fn supported_schemas_lists_conductor_and_every_runkon_store() {
+        let listed: Vec<(&str, &str, i64)> = supported_schemas()
+            .into_iter()
+            .map(|s| (s.name, s.table, s.version))
+            .collect();
+        let mut expected = vec![(
+            "conductor",
+            "_conductor_meta",
+            i64::from(LATEST_SCHEMA_VERSION),
+        )];
+        expected.extend(RUNKON_SCHEMAS);
+        assert_eq!(listed, expected);
     }
 
     #[test]

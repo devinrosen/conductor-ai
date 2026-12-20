@@ -1,12 +1,32 @@
 #!/usr/bin/env bash
 # lib-branch-home.sh (#3469): whether a branch build may open the real conductor
-# database, gets a copy, or must not run. Uses sqlite3 on scratch databases.
+# database, gets a copy, or must not run. Uses sqlite3 on scratch databases, and a stub
+# conductor for the versions the build supports (#4110).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 command -v sqlite3 > /dev/null 2>&1 || die "sqlite3 is required"
 
-make_home() { scratch_conductor_home "$1"; }
+make_home() { scratch_conductor_home "$@"; }
+
+# The branch's build: logs each call, then answers from the checkout's migrations.rs and
+# STUB_QUEUE_SCHEMA / STUB_POOL_SCHEMA. STUB_OUTPUT replaces the answer, and STUB_OLD=1
+# makes it a conductor without the subcommand.
+STUB_DIR=$(scratch_dir)
+export STUB_DIR
+write_schema_versions_stub "$STUB_DIR/versions"
+cat > "$STUB_DIR/conductor" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_DIR/calls"
+if [ -n "${STUB_OLD:-}" ]; then
+  echo "error: unrecognized subcommand 'schema-versions'" >&2
+  exit 2
+fi
+if [ -n "${STUB_OUTPUT+x}" ]; then printf '%s\n' "$STUB_OUTPUT"; exit 0; fi
+exec "$STUB_DIR/versions"
+STUB
+chmod +x "$STUB_DIR/conductor"
+export SMOKE_CONDUCTOR="$STUB_DIR/conductor"
 
 # make_checkout VERSION — a scratch checkout whose migrations.rs declares VERSION
 # (no file when VERSION is empty); print its path.
@@ -37,6 +57,14 @@ setup() {
     echo "$BRANCH_HOME_NOTE"
     echo "$BRANCH_HOME_DIR" > "$CLEANUP_LIST"
   ' 2>&1)
+}
+# setup_with VAR=VALUE HOME CHECKOUT — setup with one or more stub variables set:
+# setup_with "A=1 B=2" HOME CHECKOUT (values without spaces).
+setup_with() {
+  local kv
+  for kv in $1; do export "${kv?}"; done
+  setup "$2" "$3"
+  for kv in $1; do unset "${kv%%=*}"; done
 }
 field() { printf '%s\n' "$STDOUT" | head -n 1 | cut -d'|' -f"$1"; }
 note() { printf '%s\n' "$STDOUT" | sed -n 2p; }
@@ -89,11 +117,85 @@ mkdir -p "$d/conductor-core/src/db" && echo "// nothing" > "$d/conductor-core/sr
 setup "$home" "$d"
 assert_eq "1|unknown" "$(field 1)|$(field 2)" "rc|mode"
 
-case_begin "no real database, or a checkout that isn't conductor, uses the real home"
+# --- runkon's schemas (#4110) ---------------------------------------------------------
+
+case_begin "an older runkon-queue schema gets a copy, though conductor's version is equal"
+home=$(make_home 89 7 3)
+before=$(cksum < "$home/conductor.db")
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 89)"
+assert_eq "0|copy" "$(field 1)|$(field 2)" "rc|mode"
+[ "$(field 3)" != "$home" ] || fail "CONDUCTOR_HOME still points at the real home"
+assert_eq "real-data" "$(field 5)" "copy marker"
+assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
+case "$(note)" in *"runkon-queue schema 7 to 8"*) ;; *) fail "note: $(note)" ;; esac
+case "$(note)" in *"runkon-pool"* | *"conductor schema"*) fail "note names an equal schema: $(note)" ;; esac
+
+case_begin "an older runkon-pool schema gets a copy, though conductor's version is equal"
+home=$(make_home 89 8 2)
+before=$(cksum < "$home/conductor.db")
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 89)"
+assert_eq "0|copy" "$(field 1)|$(field 2)" "rc|mode"
+[ "$(field 3)" != "$home" ] || fail "CONDUCTOR_HOME still points at the real home"
+assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
+case "$(note)" in *"runkon-pool schema 2 to 3"*) ;; *) fail "note: $(note)" ;; esac
+
+case_begin "a runkon schema the database lacks gets a copy"
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3" "$(make_home 89 8)" "$(make_checkout 89)"
+assert_eq "0|copy" "$(field 1)|$(field 2)" "rc|mode"
+case "$(note)" in *"runkon-pool schema none to 3"*) ;; *) fail "note: $(note)" ;; esac
+
+case_begin "a runkon schema newer in the database must not run"
+home=$(make_home 89 8 3)
+setup_with "STUB_QUEUE_SCHEMA=7 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 89)"
+assert_eq "1|behind|$home" "$(field 1)|$(field 2)|$(field 3)" "queue: rc|mode|home"
+case "$(note)" in *"runkon-queue schema 8"*"schema 7"*"merge the base"*) ;; *) fail "note: $(note)" ;; esac
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=2" "$home" "$(make_checkout 89)"
+assert_eq "1|behind|$home" "$(field 1)|$(field 2)|$(field 3)" "pool: rc|mode|home"
+
+case_begin "one schema newer and one older in the database: behind wins"
+home=$(make_home 89 8 3)
+setup_with "STUB_QUEUE_SCHEMA=7 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 90)"
+assert_eq "1|behind|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
+
+case_begin "every version equal uses the real home; a runkon table the build doesn't know is ignored"
+home=$(make_home 89 8 3)
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 89)"
+assert_eq "0|real|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
+setup_with "STUB_QUEUE_SCHEMA=8" "$home" "$(make_checkout 89)"
+assert_eq "0|real|$home" "$(field 1)|$(field 2)|$(field 3)" "unlisted table: rc|mode|home"
+
+case_begin "a runkon version table that can't be read is unknown"
+home=$(make_home 89 8)
+sqlite3 "$home/conductor.db" "CREATE TABLE runkon_pool_schema_versions (other TEXT)"
+setup_with "STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3" "$home" "$(make_checkout 89)"
+assert_eq "1|unknown|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
+case "$(note)" in *"could not read"*"runkon_pool_schema_versions"*) ;; *) fail "note: $(note)" ;; esac
+
+case_begin "a conductor without schema-versions is unknown, not \"not ahead\""
+home=$(make_home 89)
+setup_with "STUB_OLD=1" "$home" "$(make_checkout 89)"
+assert_eq "1|unknown|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
+case "$(note)" in *"could not read"*"unrecognized subcommand"*) ;; *) fail "note: $(note)" ;; esac
+
+case_begin "an answer that isn't a list of versions is unknown"
+home=$(make_home 89)
+tab=$(printf '\t')
+for out in "" "nonsense" "conductor${tab}_conductor_meta${tab}x" "runkon-queue${tab}runkon_queue_schema_versions${tab}8" \
+  "conductor${tab}_conductor_meta${tab}89
+runkon-queue${tab}8"; do
+  export STUB_OUTPUT="$out"
+  setup "$home" "$(make_checkout 89)"
+  unset STUB_OUTPUT
+  assert_eq "1|unknown|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home for [$out]"
+done
+
+case_begin "no real database, or a checkout that isn't conductor, uses the real home without asking the build"
+rm -f "$STUB_DIR/calls"
 setup "$(scratch_dir)" "$(make_checkout 90)"
 assert_eq "0|real" "$(field 1)|$(field 2)" "no database"
 setup "$(make_home 89)" "$(make_checkout "")"
 assert_eq "0|real" "$(field 1)|$(field 2)" "no migrations.rs"
+[ ! -e "$STUB_DIR/calls" ] || fail "the build was asked: $(cat "$STUB_DIR/calls")"
 
 case_begin "a config.toml that can't be copied is unknown, and the copy is removed"
 home=$(make_home 89)

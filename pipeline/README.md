@@ -962,8 +962,10 @@ for the same output: a multi-paragraph Summary loses its blank lines in the squa
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
 subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
-described above. The exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
-directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it. A base
+described above. One exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
+directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it.
+`lib-branch-home.sh` is another: it asks the branch's own build for `schema-versions`, since the
+question is what that build would do to the database, and only in a conductor checkout. A base
 script that starts calling a new subcommand also needs `min_conductor` raised with the next
 release: add the `Raise it to` line ([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
@@ -2121,8 +2123,9 @@ in [docs/releasing.md](../docs/releasing.md).
 
 ## Known gaps
 
-Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
-`conductor-core/src/db/migrations.rs` (a no-op elsewhere). A repo without a `Cargo.toml` sets
+Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` looks for
+`conductor-core/src/db/migrations.rs` and, when it is there, compares the schema versions of the
+branch's build with the database's (elsewhere it runs no conductor and uses the real home). A repo without a `Cargo.toml` sets
 `[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
 `fmt-fix.sh` (#3625).
 

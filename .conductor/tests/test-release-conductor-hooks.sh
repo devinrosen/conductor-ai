@@ -2,7 +2,8 @@
 # conductor-ai's fillings of the `release` workflow's hooks (#3842): release-check-migration.sh (no
 # migration in a patch release, and the gate note), release-bump.sh (bump.sh once, skipped when the
 # version commit is there, its refusals as a stop, and a dry run that leaves nothing),
-# release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966) and
+# release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
+# release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110) and
 # release-after-merge.sh (the finish.sh step). Not in the pipeline base, like the scripts.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -249,6 +250,43 @@ smokes DRY_RUN=true CONDUCTOR_DB_PATH="$DB" TICKET_ID= REPO_ID="$REPO_A"
 assert_exit 0
 assert_context_contains "[dry run] the smokes did not run."
 [ ! -e "$SMOKE_LOG" ] || fail "the smokes ran in a dry run"
+
+# ---------------------------------------------------------------- release-test-downstream.sh
+
+case_begin "release-test-downstream: a branch that raises only runkon-queue's schema smokes on a copy"
+d=$(scratch_dir)
+mkdir -p "$d/bin" "$d/target/debug"
+printf '#!/usr/bin/env bash\n' > "$d/target/debug/conductor"
+chmod +x "$d/target/debug/conductor"
+write_schema_versions_stub "$d/versions"
+cat > "$d/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  build*) ;;
+  metadata*) jq -n --arg t "$DOWNSTREAM_STUB/target" '{target_directory: $t}' ;;
+  run*"pipeline schema-versions") exec "$DOWNSTREAM_STUB/versions" ;;
+  *) echo "cargo stub: unexpected call: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$d/bin/cargo"
+wt=$(scratch_dir)
+mkdir -p "$wt/conductor-core/src/db" "$wt/scripts/release"
+echo 'pub const LATEST_SCHEMA_VERSION: u32 = 89;' > "$wt/conductor-core/src/db/migrations.rs"
+cat > "$wt/scripts/release/smoke-downstream.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "$CONDUCTOR_HOME|$(sqlite3 -readonly "$CONDUCTOR_HOME/conductor.db" "SELECT v FROM marker")" > "$DOWNSTREAM_STUB/env"
+echo "1 repo passed"
+EOF
+cd "$wt" || die "cd failed"
+home=$(scratch_conductor_home 89 7 3)
+before=$(cksum < "$home/conductor.db")
+run_script release-test-downstream.sh DRY_RUN=false DOWNSTREAM_STUB="$d" CONDUCTOR_HOME="$home" \
+  STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3 PATH="$d/bin:$PATH"
+assert_exit 0
+assert_context_contains "runkon-queue schema 7 to 8"
+assert_eq "real-data" "$(cut -d'|' -f2 < "$d/env")" "the copy holds the real data"
+[ "$(cut -d'|' -f1 < "$d/env")" != "$home" ] || fail "the downstream smokes ran on the real home"
+assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
 
 # ---------------------------------------------------------------- release-after-merge.sh
 
