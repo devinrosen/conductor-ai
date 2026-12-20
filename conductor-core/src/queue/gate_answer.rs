@@ -18,8 +18,8 @@ use super::store::Stores;
 use super::{QueueItem, QueueState};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
-use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::waits::root_run_id;
+use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::{get_run_place, get_workflow_run_status, GateRefusalReason};
 
 /// A person's answer to a gate.

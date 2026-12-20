@@ -135,9 +135,8 @@ pub(super) fn start_driver(
     let queue = Arc::new(SqliteQueueStore::open(&path)?);
     let sized = SqlitePoolStore::open(&path, pool_specs(&config.queue))?;
     reset_unlisted_pools(&path, &sized, &config.queue, now)?;
-    let pools: Arc<dyn PoolStore> = Arc::new(
-        RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?),
-    );
+    let pools: Arc<dyn PoolStore> =
+        Arc::new(RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?));
     let runs = Arc::new(Mutex::new(db::open_database(&path)?));
     let host = Arc::new(ConductorQueueHost::new(
         path,

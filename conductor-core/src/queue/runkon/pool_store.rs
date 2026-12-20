@@ -94,10 +94,7 @@ impl RunPoolStore {
 
     /// What `look` finds with the runner's connection. A failed lookup is logged and gives
     /// `None`, as for any other user: runkon's own rule applies then.
-    fn as_runner<T>(
-        &self,
-        look: impl FnOnce(&Connection) -> crate::error::Result<T>,
-    ) -> Option<T> {
+    fn as_runner<T>(&self, look: impl FnOnce(&Connection) -> crate::error::Result<T>) -> Option<T> {
         let User::Runner(conn) = &self.user else {
             return None;
         };
@@ -256,7 +253,8 @@ impl PoolStore for RunPoolStore {
     }
 
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
-        let waits = self.as_runner(|conn| outside::waits_in_process(conn, pool, holder, Utc::now()));
+        let waits =
+            self.as_runner(|conn| outside::waits_in_process(conn, pool, holder, Utc::now()));
         if waits == Some(true) {
             return Ok(false);
         }

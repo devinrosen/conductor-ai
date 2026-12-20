@@ -35,8 +35,12 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
 fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
     let bind = [127, 0, 0, 1].into();
     let config = pools::http_config(bind, port, &[]).unwrap();
-    pools::router(open_pools(db).unwrap(), config, token)
-        .merge(pool_assignments::router(bind, port, &[], token))
+    pools::router(open_pools(db).unwrap(), config, token).merge(pool_assignments::router(
+        bind,
+        port,
+        &[],
+        token,
+    ))
 }
 
 /// A running test server and the database it serves.

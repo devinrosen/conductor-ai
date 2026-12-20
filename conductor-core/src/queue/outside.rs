@@ -131,11 +131,7 @@ fn outside_root(conn: &Connection, holder: &Holder) -> Result<Option<String>> {
 }
 
 /// The runs started outside the queue that stand in line.
-fn waiters(
-    conn: &Connection,
-    statuses: &[PoolStatus],
-    now: DateTime<Utc>,
-) -> Result<Vec<Waiter>> {
+fn waiters(conn: &Connection, statuses: &[PoolStatus], now: DateTime<Utc>) -> Result<Vec<Waiter>> {
     let mut found = Vec::new();
     for status in statuses {
         for waiter in &status.waiters {
@@ -398,9 +394,7 @@ fn spawn(db: &Path, bin_dir: Option<&Path>) -> Result<()> {
         .append(true)
         .open(&log_path)
         .map_err(|e| failed("opening its log", e))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|e| failed("opening its log", e))?;
+    let log_err = log.try_clone().map_err(|e| failed("opening its log", e))?;
     let mut cmd = Command::new(&exe);
     cmd.args(["queue", "serve-outside"])
         .env("CONDUCTOR_DB_PATH", db)
@@ -594,12 +588,7 @@ impl<'a> OutsideServer<'a> {
 
     /// Put each suspended run back in line that has neither a place nor a place in line: the one
     /// it was given ran out before its process took it, or a queue runner took it out.
-    fn rejoin(
-        &self,
-        conn: &Connection,
-        pools: &SqlitePoolStore,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
+    fn rejoin(&self, conn: &Connection, pools: &SqlitePoolStore, now: DateTime<Utc>) -> Result<()> {
         let statuses = pools.status(now)?;
         for run in suspended(conn, now)? {
             let known = statuses.iter().filter(|s| s.pool == run.pool).any(|s| {

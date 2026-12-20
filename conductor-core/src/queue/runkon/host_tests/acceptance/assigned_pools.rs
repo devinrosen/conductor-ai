@@ -56,7 +56,10 @@ impl World {
 
     /// The ids of who waits for `pool`, the next one first.
     fn line(&self, pool: &PoolKey) -> Vec<String> {
-        let waiters = self.engines.pool(pool).map_or_else(Vec::new, |pool| pool.waiters);
+        let waiters = self
+            .engines
+            .pool(pool)
+            .map_or_else(Vec::new, |pool| pool.waiters);
         let ids = waiters.iter().map(|w| w.holder.id().to_string());
         ids.collect()
     }
@@ -153,10 +156,7 @@ fn a_run_that_waits_in_its_process_keeps_its_place_in_line() {
     let waits = w.outside_run("9", &agent_pool());
     assert!(!w.ask_in_process(&waits, &agent_pool()));
     w.wait(60);
-    assert_eq!(
-        w.line(&agent_pool()),
-        [waits.as_str(), queued.as_str()]
-    );
+    assert_eq!(w.line(&agent_pool()), [waits.as_str(), queued.as_str()]);
 
     w.engines.leave(&first);
     w.settle();
@@ -215,7 +215,10 @@ fn a_ticket_run_keeps_its_pool_and_the_next_one_gets_the_new_one() {
     let run = w.run_of(&first);
     assert_eq!(w.engines.holders(&before), [run.as_str()]);
     let place = get_run_place(&w.conn, &run).unwrap();
-    assert_eq!((place.started_by, place.pool), (Some(Runs::Queue), Some(before.clone())));
+    assert_eq!(
+        (place.started_by, place.pool),
+        (Some(Runs::Queue), Some(before.clone()))
+    );
 
     let after = w.assign_queue(DEFAULT_WORKFLOW, "after");
     let second = w.add("2");
@@ -252,7 +255,10 @@ fn a_run_from_before_the_upgrade_stays_in_the_built_in_pool() {
     w.settle();
     let run = w.run_of(&item);
     w.conn
-        .execute("UPDATE workflow_runs SET place_pool = NULL, started_by = NULL", [])
+        .execute(
+            "UPDATE workflow_runs SET place_pool = NULL, started_by = NULL",
+            [],
+        )
         .unwrap();
     w.assign_queue(DEFAULT_WORKFLOW, "after");
     assert_stays_in(&w, &run, &agent_pool());
@@ -306,7 +312,10 @@ fn after_a_stop_only_runs_outside_the_queue_go_on() {
     assert_eq!(w.serve(&mut server), None);
     let status = runner_status(&w.conn).unwrap();
     assert!(!status.running);
-    assert_eq!(status.outside_runner.map(|s| s.pid), Some(std::process::id()));
+    assert_eq!(
+        status.outside_runner.map(|s| s.pid),
+        Some(std::process::id())
+    );
     assert_eq!(w.engines.holders(&agent_pool()), [first.as_str()]);
 
     w.engines.leave(&first);

@@ -637,7 +637,12 @@ pub fn unassign(
         })
         .collect();
     for runs in runs.each() {
-        delete(&tx, workflow, repo.as_ref().map(|(id, _)| id.as_str()), *runs)?;
+        delete(
+            &tx,
+            workflow,
+            repo.as_ref().map(|(id, _)| id.as_str()),
+            *runs,
+        )?;
     }
     tx.commit()?;
 

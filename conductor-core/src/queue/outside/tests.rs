@@ -45,7 +45,8 @@ impl Db {
 
     /// `run` asks for a place and gets in line, a second after the last one.
     fn join(&self, run: &str) {
-        self.asked.set(self.asked.get() + chrono::Duration::seconds(1));
+        self.asked
+            .set(self.asked.get() + chrono::Duration::seconds(1));
         let joined = pool_store(&self.conn, &[]).join(
             &PoolKey::new(POOL),
             &Holder::run(run, "review"),

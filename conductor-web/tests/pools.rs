@@ -438,7 +438,9 @@ async fn the_assignments_need_the_token() {
         (Some("Bearer wrong"), 401),
         (Some("Bearer test-token-4038"), 200),
     ] {
-        let mut request = Request::builder().uri(ASSIGNMENTS).header("host", "localhost");
+        let mut request = Request::builder()
+            .uri(ASSIGNMENTS)
+            .header("host", "localhost");
         if let Some(auth) = auth {
             request = request.header("authorization", auth);
         }

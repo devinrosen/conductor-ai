@@ -24,8 +24,8 @@ use runkon_flow::types::WorkflowRun;
 use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
-    PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
-    RunStart, RunVerdict, StartGate, StartVerdict,
+    PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore,
+    RunResume, RunStart, RunVerdict, StartGate, StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
 

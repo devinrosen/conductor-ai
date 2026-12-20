@@ -931,7 +931,10 @@ mod tests {
         status.running = true;
         status.pid = Some(1);
         assert!(!render_runner(&status, now).contains("Queue stopped"));
-        assert_eq!(render_runner(&RunnerStatus::default(), now).lines().count(), 1);
+        assert_eq!(
+            render_runner(&RunnerStatus::default(), now).lines().count(),
+            1
+        );
     }
 
     #[test]

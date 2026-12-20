@@ -144,7 +144,11 @@ fn json_reply(value: conductor_core::error::Result<impl serde::Serialize>) -> Ca
 /// The queue's pools and which workflows use them (#4038, #4086). Same JSON as `conductor queue pool list --json`.
 pub(super) fn tool_queue_pool_list(conductor: &Conductor) -> CallToolResult {
     let now = chrono::Utc::now();
-    json_reply(pools::pool_overview(&conductor.conn, &conductor.config.queue, now))
+    json_reply(pools::pool_overview(
+        &conductor.conn,
+        &conductor.config.queue,
+        now,
+    ))
 }
 
 /// Set a pool's size live. Same as `conductor queue pool set`, with the stored usage reading for

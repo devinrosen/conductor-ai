@@ -153,7 +153,10 @@ fn a_run_suspends_while_its_pool_is_full() {
     let suspended = result.suspended.expect("the pool is full");
     assert_eq!(suspended.pool.as_str(), POOL);
     let run_id = last_run(&e).unwrap();
-    assert_eq!(run_status_of(&conn(&e), &run_id).as_deref(), Some("waiting"));
+    assert_eq!(
+        run_status_of(&conn(&e), &run_id).as_deref(),
+        Some("waiting")
+    );
     let status = store(&e).status(Utc::now()).unwrap();
     let line = status.iter().flat_map(|pool| &pool.waiters);
     let line: Vec<_> = line.map(|w| (w.holder.id(), w.priority)).collect();
@@ -235,7 +238,10 @@ fn a_run_in_a_temporary_checkout_waits_in_its_process() {
     });
     assert_eq!(waiters(&e), 0);
     let run_id = last_run(&e).unwrap();
-    assert_ne!(run_status_of(&conn(&e), &run_id).as_deref(), Some("waiting"));
+    assert_ne!(
+        run_status_of(&conn(&e), &run_id).as_deref(),
+        Some("waiting")
+    );
 }
 
 /// The engine drives a run that waits in its process as if it were a child run. Its row still says

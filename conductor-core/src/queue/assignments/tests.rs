@@ -52,7 +52,15 @@ fn refused(conn: &Connection, request: &AssignRequest) -> String {
 
 /// The pool and source for a run of `workflow` in `r1`, started outside the queue.
 fn outside(conn: &Connection, config: &QueueConfig, workflow: &str) -> (String, Source) {
-    let found = resolve(conn, config, workflow, Some("r1"), Runs::Outside, Utc::now()).unwrap();
+    let found = resolve(
+        conn,
+        config,
+        workflow,
+        Some("r1"),
+        Runs::Outside,
+        Utc::now(),
+    )
+    .unwrap();
     (found.pool_name().to_string(), found.source)
 }
 
@@ -78,7 +86,11 @@ fn without_a_change_every_run_has_the_pool_it_always_had() {
         (MERGE_WORKFLOW, "merge:alpha/main"),
         ("my-own-workflow", "agent"),
     ] {
-        assert_eq!(key(workflow, Runs::Queue).as_deref(), Some(pool), "{workflow}");
+        assert_eq!(
+            key(workflow, Runs::Queue).as_deref(),
+            Some(pool),
+            "{workflow}"
+        );
         assert_eq!(key(workflow, Runs::Outside), None, "{workflow}");
     }
 }
@@ -115,11 +127,7 @@ fn the_most_specific_assignment_wins_and_then_the_nearest_source() {
         }
     }
     let all = || ranked.to_vec();
-    let pool = |workflow: &str, repo| {
-        winner(all(), workflow, repo, Runs::Outside)
-            .pool
-            .unwrap()
-    };
+    let pool = |workflow: &str, repo| winner(all(), workflow, repo, Runs::Outside).pool.unwrap();
     assert_eq!(pool("w", Some("beta")), "live-named");
     assert_eq!(pool("w", None), "live-named");
     assert_eq!(pool("other", Some("alpha")), "live-all-repo");
@@ -224,7 +232,11 @@ fn assigning_every_workflow_names_what_it_does_not_change() {
     expected.sort_by_key(|(workflow, _)| *workflow);
     assert_eq!(workflows, expected);
     for (workflow, _, command) in &kept {
-        assert!(set.message.contains(*workflow), "{workflow}: {}", set.message);
+        assert!(
+            set.message.contains(*workflow),
+            "{workflow}: {}",
+            set.message
+        );
         assert!(set.message.contains(*command), "{command}: {}", set.message);
     }
     let review = kept.iter().find(|(w, ..)| *w == "review-pr").unwrap();
@@ -284,7 +296,15 @@ fn each_kind_of_run_is_assigned_and_unassigned_alone() {
     assert_eq!(set(&conn, &all).assigned.len(), 2);
     let config = config(&[]);
     let now = Utc::now();
-    unassign(&conn, &config, DEFAULT_WORKFLOW, None, RunsChoice::Queue, now).unwrap();
+    unassign(
+        &conn,
+        &config,
+        DEFAULT_WORKFLOW,
+        None,
+        RunsChoice::Queue,
+        now,
+    )
+    .unwrap();
     let pool = |runs| {
         let found = resolve(&conn, &config, DEFAULT_WORKFLOW, None, runs, now).unwrap();
         found.pool_name().to_string()
@@ -370,7 +390,9 @@ fn a_new_pool_is_made_with_its_capacity_and_resized_later() {
     assert!(resized.message.contains("now has 5 places"));
     assert_eq!(capacity(&conn, "reviews"), Some(5));
     assert_eq!(created_size(&conn, &reviews).unwrap(), Some(3));
-    let ops = PoolOps::new(std::sync::Arc::new(Stores::on(&conn).unwrap().pools().unwrap()));
+    let ops = PoolOps::new(std::sync::Arc::new(
+        Stores::on(&conn).unwrap().pools().unwrap(),
+    ));
     pools::reset_pool_size(&ops, "reviews", Utc::now()).unwrap();
     assert_eq!(capacity(&conn, "reviews"), Some(3));
 }
@@ -386,7 +408,9 @@ fn merges_in_a_pool_with_several_places_give_a_warning() {
     };
     let warned = set(&conn, &merges("lane", Some(2)));
     assert_eq!(warned.warnings.len(), 1);
-    assert!(warned.message.contains("Warning: the pool lane has 2 places"));
+    assert!(warned
+        .message
+        .contains("Warning: the pool lane has 2 places"));
     assert!(set(&conn, &merges("single", Some(1))).warnings.is_empty());
     let template = set(&conn, &merges("merge:{repo}/{base}", None));
     assert!(template.warnings.is_empty());
@@ -407,7 +431,10 @@ fn config_entries_that_can_not_count_are_refused() {
     for (entries, says) in [
         (vec![("", None, Outside, "agent")], "needs a name"),
         (vec![("w", None, All, "none")], "can't be `none`"),
-        (vec![("w", None, Outside, "huge")], "give it one in `[queue.pools]`"),
+        (
+            vec![("w", None, Outside, "huge")],
+            "give it one in `[queue.pools]`",
+        ),
         (vec![("w", None, Outside, "merge")], "there is no pool"),
         (
             vec![("w", None, All, "agent"), ("w", None, Queue, "small")],
@@ -432,6 +459,7 @@ fn the_assignments_of_a_removed_repo_go_with_it() {
             ..request("review-pr", "agent")
         },
     );
-    conn.execute("DELETE FROM repos WHERE id = 'r2'", []).unwrap();
+    conn.execute("DELETE FROM repos WHERE id = 'r2'", [])
+        .unwrap();
     assert!(live(&conn, Utc::now()).unwrap().is_empty());
 }

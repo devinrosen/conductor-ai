@@ -31,12 +31,7 @@ use crate::state::AppState;
 
 /// The routes, for a server bound to `bind` and `port` that also answers for `hosts`
 /// (`[web] hosts`) and needs `token` when there is one.
-pub fn router(
-    bind: IpAddr,
-    port: u16,
-    hosts: &[String],
-    token: Option<&str>,
-) -> Router<AppState> {
+pub fn router(bind: IpAddr, port: u16, hosts: &[String], token: Option<&str>) -> Router<AppState> {
     let guard = Arc::new(Guard {
         hosts: host_names(bind, hosts)
             .filter_map(|host| HostName::parse(&host))

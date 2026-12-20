@@ -284,7 +284,11 @@ async fn get_pool_assignments() {
     let path = "/api/pool-assignments";
     let (status, assignments) = server.json("GET", path, LOCALHOST, "").await;
     assert_eq!(status, 200, "{assignments}");
-    goldens.check("pool-assignments", "GET /api/pool-assignments", &assignments);
+    goldens.check(
+        "pool-assignments",
+        "GET /api/pool-assignments",
+        &assignments,
+    );
     goldens.finish();
 }
 

@@ -775,7 +775,13 @@ pub fn assignments(conn: &Connection) {
             capacity: None,
             for_: for_.map(str::to_string),
         };
-        assign(conn, &crate::config::QueueConfig::default(), &request, Utc::now()).unwrap();
+        assign(
+            conn,
+            &crate::config::QueueConfig::default(),
+            &request,
+            Utc::now(),
+        )
+        .unwrap();
     }
 }
 
