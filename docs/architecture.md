@@ -57,7 +57,7 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
 | `conductor-web` | axum API server: the `/api` routes and live events the iPhone app uses. It serves no pages |
 
-The runkon crates, all versioned together (conductor builds on the unreleased `release/0.21.0-alpha` branch until #4099, see [development.md](development.md#building-on-an-unreleased-runkon)):
+The runkon crates, all versioned together:
 
 | Crate | Role |
 |---|---|
