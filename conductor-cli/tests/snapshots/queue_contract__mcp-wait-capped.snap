@@ -47,6 +47,7 @@
         "last_error": "could not list merged PRs",
         "pause": null,
         "pid": null,
+        "pools_set_live": [],
         "running": false,
         "started_at": "<time>",
         "stop_requested_at": null

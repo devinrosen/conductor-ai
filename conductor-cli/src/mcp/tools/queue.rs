@@ -1,3 +1,4 @@
+use conductor_core::queue::pools;
 use conductor_core::queue::runner;
 use conductor_core::queue::{
     self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
@@ -128,6 +129,69 @@ pub(super) fn tool_queue_resume(conductor: &Conductor) -> CallToolResult {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
+}
+
+/// `value`, or why there is none, as the tool's reply.
+fn json_reply(value: conductor_core::error::Result<impl serde::Serialize>) -> CallToolResult {
+    match value.map(|v| serde_json::to_string_pretty(&v)) {
+        Ok(Ok(json)) => tool_ok(json),
+        Ok(Err(e)) => tool_err(e),
+        Err(e) => tool_err(e),
+    }
+}
+
+/// The queue's pools (#4038). Same JSON as `conductor queue pool list --json`.
+pub(super) fn tool_queue_pool_list(conductor: &Conductor) -> CallToolResult {
+    json_reply(
+        pools::open_pools_of(&conductor.conn)
+            .and_then(|ops| pools::list_pools(&ops, chrono::Utc::now())),
+    )
+}
+
+/// Set a pool's size live. Same as `conductor queue pool set`, with the stored usage reading for
+/// the agents' pool: a tool doesn't probe.
+pub(super) fn tool_queue_pool_set(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let pool = require_arg!(args, "pool");
+    let capacity = match get_arg_usize(args, "capacity").and_then(|n| u32::try_from(n).ok()) {
+        Some(capacity) => capacity,
+        None => return tool_err("capacity must be a whole number, 0 or more"),
+    };
+    let for_ = get_arg(args, "for").filter(|f| !f.trim().is_empty());
+    let set = pools::open_pools_of(&conductor.conn)
+        .and_then(|ops| pools::set_pool_size(&ops, pool, capacity, for_, chrono::Utc::now()));
+    let set = match set.map(serde_json::to_value) {
+        Ok(Ok(set)) => set,
+        Ok(Err(e)) => return tool_err(e),
+        Err(e) => return tool_err(e),
+    };
+    json_reply(Ok(with_usage(conductor, pool, set)))
+}
+
+/// `set`, with `usage` when `pool` is the agents'. The size is set already, so a reading that
+/// fails leaves it null.
+fn with_usage(conductor: &Conductor, pool: &str, mut set: Value) -> Value {
+    if pools::is_agent_pool(pool) {
+        set["usage"] = super::runs::stored_usage(conductor)
+            .ok()
+            .and_then(|report| serde_json::to_value(report).ok())
+            .unwrap_or_default();
+    }
+    set
+}
+
+/// Give a pool its size from the config back. Same as `conductor queue pool reset`.
+pub(super) fn tool_queue_pool_reset(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let pool = require_arg!(args, "pool");
+    json_reply(
+        pools::open_pools_of(&conductor.conn)
+            .and_then(|ops| pools::reset_pool_size(&ops, pool, chrono::Utc::now())),
+    )
 }
 
 pub(super) fn tool_queue_add(
@@ -425,6 +489,56 @@ mod tests {
         assert!(text(&tool_queue_resume(&c)).starts_with("Queue resumed"));
         assert_eq!(status_json(&c, false)["runner"]["pause"], Value::Null);
         assert_eq!(text(&tool_queue_resume(&c)), "The queue wasn't paused.");
+    }
+
+    /// [`seeded`], with the pools of the contract fixture.
+    fn with_pools() -> (tempfile::NamedTempFile, Conductor) {
+        use conductor_core::test_helpers::queue_fixture as fx;
+        let (file, c) = make_test_conductor();
+        let fixture = fx::seed(&c.conn);
+        fx::pools(&c.conn, &fixture);
+        (file, c)
+    }
+
+    #[test]
+    fn a_live_size_shows_in_the_status_until_it_is_reset() {
+        let (_f, c) = with_pools();
+        let json = |r: &CallToolResult| serde_json::from_str::<Value>(&text(r)).unwrap();
+        let live = || status_json(&c, false)["runner"]["pools_set_live"].clone();
+
+        let set = tool_queue_pool_set(&c, &args(json!({"pool": "agent", "capacity": 3})));
+        let set = json(&set);
+        assert_eq!(set["pools"][0]["capacity"], 3);
+        assert!(set["usage"].get("estimate").is_some(), "{set}");
+        assert_eq!(
+            live(),
+            json!([{"pool": "agent", "capacity": 3, "default_capacity": 2, "until": null}])
+        );
+        let list = json(&tool_queue_pool_list(&c));
+        assert_eq!(list["pools"][0], set["pools"][0]);
+
+        let reset = json(&tool_queue_pool_reset(&c, &args(json!({"pool": "agent"}))));
+        assert_eq!(reset["had_override"], true);
+        assert_eq!(live(), json!([]));
+
+        let set = tool_queue_pool_set(&c, &args(json!({"pool": "check", "capacity": 2})));
+        assert!(json(&set).get("usage").is_none());
+    }
+
+    #[test]
+    fn a_bad_pool_size_is_refused() {
+        let (_f, c) = with_pools();
+        for (bad, says) in [
+            (json!({"pool": "agent"}), "whole number"),
+            (json!({"pool": "agent", "capacity": -1}), "whole number"),
+            (
+                json!({"pool": "agent", "capacity": 2, "for": "soon"}),
+                "how long the size lasts",
+            ),
+        ] {
+            let refused = tool_queue_pool_set(&c, &args(bad));
+            assert!(err_text(&refused).contains(says), "{refused:?}");
+        }
     }
 
     #[test]

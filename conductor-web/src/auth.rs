@@ -35,7 +35,7 @@ impl BearerToken {
 }
 
 /// The token from an `Authorization: Bearer <token>` header, the scheme in any case.
-fn bearer_from(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_from(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {

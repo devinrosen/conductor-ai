@@ -7,7 +7,8 @@
 //! queue runner resumes it once it has a place. The item of such a run isn't told apart in
 //! runkon-queue, so the readers ask here.
 
-use runkon_pool::{Holder, PoolKey, PoolStatus};
+use runkon_ops::PoolView;
+use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::readiness::try_waiting_gate;
@@ -210,25 +211,23 @@ fn names_base_sync(json: &str) -> bool {
 /// pool's line ahead of it. `None` when its turn has come.
 pub(crate) fn merge_ahead_in_pool<'a>(
     items: &'a [QueueItem],
-    pools: &[PoolStatus],
+    pools: &[PoolView],
     pool: &PoolKey,
     item: &QueueItem,
 ) -> Option<&'a QueueItem> {
-    let status = pools.iter().find(|s| s.pool == *pool)?;
+    let pool = pools.iter().find(|view| view.key == *pool)?;
     let of = |holder: &Holder| match holder {
         Holder::QueueItem { item_id, .. } => items.iter().find(|i| i.id == *item_id),
         Holder::Run { run_id, .. } => items
             .iter()
             .find(|i| i.merge_run_id.as_deref() == Some(run_id.as_str())),
     };
-    status
-        .places
+    pool.holders
         .iter()
-        .filter_map(|place| of(&place.holder))
+        .filter_map(|held| of(&held.holder))
         .find(|other| other.id != item.id)
         .or_else(|| {
-            status
-                .waiters
+            pool.waiters
                 .iter()
                 .filter_map(|waiter| of(&waiter.holder))
                 .next()
@@ -241,7 +240,7 @@ pub(crate) fn merge_ahead_in_pool<'a>(
 pub(crate) fn held_merge<'a>(
     conn: &Connection,
     items: &'a [QueueItem],
-    pools: &[PoolStatus],
+    pools: &[PoolView],
     item: &QueueItem,
 ) -> Result<Option<(String, &'a QueueItem)>> {
     if item.state != QueueState::Merging {

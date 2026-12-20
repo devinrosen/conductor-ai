@@ -1,0 +1,427 @@
+//! The queue's pools as a person sees and sizes them (#4038): who has a place, who waits for one,
+//! and how many places there are.
+//!
+//! What can be done with a pool is runkon's ([`runkon_ops::PoolOps`]), for `conductor queue pool`,
+//! the MCP tools and the web routes alike. Conductor adds what runkon can't know: the ticket or
+//! workflow a holder stands for, and pools named by the key a person types (`merge:alpha/main`)
+//! instead of runkon's id, which the web routes take.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_pool::{Holder, PoolError, PoolKey, SqlitePoolStore};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+pub use runkon_ops::{
+    CapacityReset, CapacitySet, ChangeWatcher, HolderView, OpError, PoolOps, PoolView, Refusal,
+    RefusalCode, SetCapacity, Topic,
+};
+
+use super::pause::parse_length;
+use super::runkon::item::AGENT_POOL;
+use crate::config::Config;
+use crate::db::{connection_db_path, open_database_read_only};
+use crate::error::{ConductorError, Result};
+use crate::needs_you::{queue_item_about, run_about, RequestAbout};
+use crate::waits::root_run_id;
+
+/// Every pool, in the shape `GET /api/pools` answers with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolList {
+    /// Every pool in use, and every key and pattern with a size, each once, ordered by key.
+    pub pools: Vec<PoolView>,
+}
+
+/// A pool whose size was set live, for `queue status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct LivePoolSize {
+    /// The pool or pattern that was set, such as `agent` or `merge:*`.
+    pub pool: String,
+    /// How many places it has now. 0 holds it.
+    pub capacity: u32,
+    /// How many it has after a reset: the size the runner last recorded from the config. `null`
+    /// when the config gives it none of its own.
+    pub default_capacity: Option<u32>,
+    /// When the size ends by itself (RFC 3339); `null` until `queue pool reset`.
+    pub until: Option<String>,
+}
+
+/// The pool operations on the database file `db`, with holders labelled by their ticket or
+/// workflow. They see what every other process sees, and need no live runner.
+pub fn open_pools(db: &Path) -> Result<PoolOps> {
+    // Read-only, and a connection of its own: a label is looked up after the store call returned.
+    let labels = open_database_read_only(db)?.ok_or_else(|| {
+        ConductorError::InvalidInput(format!("there is no database at {}", db.display()))
+    })?;
+    // No sizes, so that opening the store records none as the config's.
+    let store = SqlitePoolStore::open(db, Vec::new())?;
+    let labels = Mutex::new(labels);
+    let config = Config::default();
+    Ok(PoolOps::new(Arc::new(store)).with_labels(move |holder| {
+        let conn = labels.lock().unwrap_or_else(PoisonError::into_inner);
+        holder_label(&conn, &config, holder)
+    }))
+}
+
+/// [`open_pools`] on the file `conn` is open on.
+pub fn open_pools_of(conn: &Connection) -> Result<PoolOps> {
+    let db = connection_db_path(conn)
+        .ok_or_else(|| ConductorError::InvalidInput("the pools need a database file".into()))?;
+    open_pools(&db)
+}
+
+/// What `holder` stands for: `alpha#41` for a queue item, `alpha#41 (ticket-to-pr)` for a run,
+/// with the workflow at the root of its tree. `None`, which shows runkon's kind and id, when
+/// nothing is known about it.
+///
+/// No times in it: a watcher compares labels, and one that moves would be a change each time.
+fn holder_label(conn: &Connection, config: &Config, holder: &Holder) -> Option<String> {
+    match holder {
+        Holder::QueueItem { item_id, .. } => ticket_of(&queue_item_about(conn, item_id, None)),
+        Holder::Run { run_id, .. } => {
+            let root = root_run_id(conn, run_id).unwrap_or_else(|e| {
+                tracing::warn!("pools: looking up the root of run {run_id} failed: {e}");
+                run_id.clone()
+            });
+            let about = run_about(conn, config, &root);
+            match (ticket_of(&about), about.workflow, about.repo) {
+                (Some(ticket), Some(workflow), _) => Some(format!("{ticket} ({workflow})")),
+                (Some(ticket), None, _) => Some(ticket),
+                (None, Some(workflow), Some(repo)) => Some(format!("{workflow} in {repo}")),
+                (None, workflow, _) => workflow,
+            }
+        }
+    }
+}
+
+fn ticket_of(about: &RequestAbout) -> Option<String> {
+    let (repo, ticket) = (about.repo.as_ref()?, about.ticket.as_ref()?);
+    Some(format!("{repo}#{ticket}"))
+}
+
+/// Every pool at `now`.
+pub fn list_pools(pools: &PoolOps, now: DateTime<Utc>) -> Result<PoolList> {
+    Ok(PoolList {
+        pools: pools.list(now)?,
+    })
+}
+
+/// Give the pool or pattern `key` `capacity` places from `now`, for as long as `for_` says (`1h`)
+/// or until it is reset.
+pub fn set_pool_size(
+    pools: &PoolOps,
+    key: &str,
+    capacity: u32,
+    for_: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<CapacitySet> {
+    let until = for_
+        .map(|length| Ok::<_, ConductorError>(now + Duration::seconds(parse_size_for(length)?)))
+        .transpose()?;
+    let request = SetCapacity { capacity, until };
+    let key = pool_key(key);
+    pools
+        .set_capacity(key.id().as_str(), &request, now)
+        .map_err(|e| in_words(pools, &key, e, now))
+}
+
+/// Give the pool or pattern `key` its size from the config back.
+pub fn reset_pool_size(pools: &PoolOps, key: &str, now: DateTime<Utc>) -> Result<CapacityReset> {
+    let key = pool_key(key);
+    pools
+        .reset_capacity(key.id().as_str(), now)
+        .map_err(|e| in_words(pools, &key, e, now))
+}
+
+/// Whether `key`, as a person types it, is the pool of the queue's agent steps.
+pub fn is_agent_pool(key: &str) -> bool {
+    pool_key(key).as_str() == AGENT_POOL
+}
+
+fn pool_key(key: &str) -> PoolKey {
+    PoolKey::new(key.trim())
+}
+
+/// The seconds of a `--for` of a size.
+fn parse_size_for(length: &str) -> Result<i64> {
+    parse_length(length).map_err(|e| {
+        e.in_words(
+            length,
+            "how long the size lasts",
+            "a size with a time limit",
+            "keep it until `conductor queue pool reset`",
+        )
+    })
+}
+
+/// `error` about the pool `key`, with the key where runkon names its id.
+fn in_words(pools: &PoolOps, key: &PoolKey, error: OpError, now: DateTime<Utc>) -> ConductorError {
+    let code = error.refusal().map(|refusal| refusal.code);
+    let message = match code {
+        Some(RefusalCode::UnknownPool) => {
+            let known = match pools.list(now) {
+                Ok(known) => known,
+                Err(e) => return e.into(),
+            };
+            unknown_pool(key, &known)
+        }
+        Some(RefusalCode::InvalidPoolId) => format!(
+            "{:?} can't be a pool: give its name, with a `*` only at the end of a pattern such as \
+             `merge:*`",
+            key.as_str()
+        ),
+        _ => return error.into(),
+    };
+    ConductorError::InvalidInput(message)
+}
+
+fn unknown_pool(key: &PoolKey, known: &[PoolView]) -> String {
+    let key = key.as_str();
+    if known.is_empty() {
+        return format!(
+            "unknown pool {key:?}: no pool has a size yet; start the queue runner once \
+             (`conductor queue run`), which records the sizes from the config"
+        );
+    }
+    let known: Vec<&str> = known.iter().map(|pool| pool.key.as_str()).collect();
+    format!(
+        "unknown pool {key:?}: it is neither in the config nor in use; the pools are {}",
+        known.join(", ")
+    )
+}
+
+/// The sizes set live among `views`, each under the key or pattern it was set on.
+pub(super) fn live_sizes(views: &[PoolView]) -> Vec<LivePoolSize> {
+    views
+        .iter()
+        .filter(|view| view.sized_by.as_ref().is_some_and(|by| by.key == view.key))
+        .filter_map(|view| {
+            Some(LivePoolSize {
+                pool: view.key.to_string(),
+                capacity: view.override_capacity?,
+                default_capacity: view.default_capacity,
+                until: view.override_until.map(|until| until.to_rfc3339()),
+            })
+        })
+        .collect()
+}
+
+/// A refusal is the caller's to fix, and a failure keeps the store's own error.
+impl From<OpError> for ConductorError {
+    fn from(error: OpError) -> Self {
+        match error {
+            OpError::Refused(refusal) => Self::InvalidInput(refusal.message),
+            OpError::Failed(source) => match source.downcast::<PoolError>() {
+                Ok(source) => (*source).into(),
+                Err(source) => Self::Workflow(source.to_string()),
+            },
+            other => Self::Workflow(other.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runkon_pool::{PoolSpec, PoolStore as _};
+
+    use super::*;
+    use crate::queue::{insert_item, item_id};
+    use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
+    use crate::tickets::TicketSyncer;
+
+    /// A database file as a runner left it, with the sizes of the queue's own pools.
+    struct Db {
+        _dir: tempfile::TempDir,
+        conn: Connection,
+        store: SqlitePoolStore,
+        pools: PoolOps,
+        now: DateTime<Utc>,
+    }
+
+    fn db(sizes: &[(&str, u32)]) -> Db {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&path);
+        let specs = sizes.iter().map(|(key, n)| PoolSpec::new(*key, *n));
+        let store = SqlitePoolStore::open(&path, specs.collect()).unwrap();
+        Db {
+            pools: open_pools_of(&conn).unwrap(),
+            _dir: dir,
+            conn,
+            store,
+            now: "2026-12-01T10:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn sized() -> Db {
+        db(&[("agent", 1), ("check", 1), ("merge:*", 1)])
+    }
+
+    impl Db {
+        fn view(&self, key: &str) -> PoolView {
+            let list = list_pools(&self.pools, self.now).unwrap();
+            let found = list.pools.into_iter().find(|p| p.key.as_str() == key);
+            found.unwrap_or_else(|| panic!("no pool {key}"))
+        }
+
+        /// The label of `holder`.
+        fn label(&self, holder: Holder) -> String {
+            let pool = PoolKey::new("check");
+            let lease = Duration::minutes(5);
+            let place = self.store.acquire(&pool, &holder, 0, lease, self.now);
+            let place = place.unwrap().expect("the pool is full");
+            let label = self.view("check").holders[0].label.clone();
+            assert!(self.store.release(&place).unwrap().is_applied());
+            label
+        }
+
+        fn refused(&self, key: &str) -> String {
+            let set = set_pool_size(&self.pools, key, 2, None, self.now).unwrap_err();
+            let reset = reset_pool_size(&self.pools, key, self.now).unwrap_err();
+            assert!(matches!(set, ConductorError::InvalidInput(_)), "{set:?}");
+            assert_eq!(set.to_string(), reset.to_string());
+            set.to_string()
+        }
+    }
+
+    #[test]
+    fn holders_are_named_by_their_ticket_or_workflow() {
+        let db = sized();
+        insert_item(&db.conn, "r1", "41");
+        let ticket = TicketSyncer::new(&db.conn)
+            .get_by_source_id("r1", "41")
+            .unwrap();
+        for (run, workflow) in [("root", "ticket-to-pr"), ("child", "review-pr")] {
+            insert_test_wf_run(&db.conn, run, workflow, "running", None);
+        }
+        for (run, repo) in [("plain", None), ("repos", Some("r1"))] {
+            insert_test_wf_run(&db.conn, run, "quality", "running", None);
+            db.conn
+                .execute(
+                    "UPDATE workflow_runs SET repo_id = ?2 WHERE id = ?1",
+                    rusqlite::params![run, repo],
+                )
+                .unwrap();
+        }
+        db.conn
+            .execute(
+                "UPDATE workflow_runs SET ticket_id = ?1 WHERE id = 'root'",
+                [&ticket.id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'root' WHERE id = 'child'",
+                [],
+            )
+            .unwrap();
+
+        let item = Holder::queue_item(item_id("41"), "merge");
+        assert_eq!(db.label(item), "repo-r1#41");
+        for run in ["root", "child"] {
+            let label = db.label(Holder::run(run, "implement"));
+            assert_eq!(label, "repo-r1#41 (ticket-to-pr)", "{run}");
+        }
+        assert_eq!(db.label(Holder::run("repos", "lint")), "quality in repo-r1");
+        assert_eq!(db.label(Holder::run("plain", "lint")), "quality");
+        assert_eq!(db.label(Holder::run("gone", "lint")), "run gone");
+        let gone = Holder::queue_item("gone", "merge");
+        assert_eq!(db.label(gone), "queue_item gone");
+    }
+
+    #[test]
+    fn a_pool_is_named_by_its_key() {
+        let db = sized();
+        let typed = " merge:alpha/release/1.2 ";
+        let set = set_pool_size(&db.pools, typed, 3, None, db.now).unwrap();
+        assert_eq!(set.pools[0].key.as_str(), "merge:alpha/release/1.2");
+        assert_eq!(db.view("merge:alpha/release/1.2").capacity, 3);
+        assert_eq!(db.view("merge:*").capacity, 1);
+
+        let key = "merge:alpha/release/1.2";
+        let reset = reset_pool_size(&db.pools, key, db.now).unwrap();
+        assert!(reset.had_override);
+        let again = reset_pool_size(&db.pools, key, db.now).unwrap();
+        assert!(!again.had_override);
+    }
+
+    #[test]
+    fn a_size_lasts_as_long_as_it_says() {
+        let db = sized();
+        set_pool_size(&db.pools, "agent", 2, Some("1h"), db.now).unwrap();
+        let view = db.view("agent");
+        let until = view.override_until.unwrap();
+        assert_eq!((until - db.now).num_minutes(), 60);
+        assert_eq!((view.capacity, view.default_capacity), (2, Some(1)));
+        let after = db.pools.get("agent", until).unwrap();
+        assert_eq!((after.capacity, after.override_capacity), (1, None));
+
+        for length in ["0m", "soon", "31d", ""] {
+            let refused = set_pool_size(&db.pools, "agent", 3, Some(length), db.now);
+            let Err(ConductorError::InvalidInput(message)) = refused else {
+                panic!("{length:?}: {refused:?}");
+            };
+            assert!(message.contains("size"), "{message}");
+            assert!(!message.contains("pause"), "{message}");
+        }
+        assert_eq!(db.view("agent").capacity, 2);
+    }
+
+    #[test]
+    fn a_refusal_names_the_key_and_the_pools_there_are() {
+        let db = sized();
+        assert_eq!(
+            db.refused("merg:alpha/main"),
+            "invalid input: unknown pool \"merg:alpha/main\": it is neither in the config nor in \
+             use; the pools are agent, check, merge:*"
+        );
+        for key in ["", "a*/b"] {
+            let message = db.refused(key);
+            assert!(message.contains("can't be a pool"), "{message}");
+            assert!(message.contains(&format!("{key:?}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn before_the_first_runner_a_refusal_says_to_start_one() {
+        let db = db(&[]);
+        let message = db.refused("agent");
+        assert!(message.contains("`conductor queue run`"), "{message}");
+    }
+
+    #[test]
+    fn opening_the_pools_records_no_size() {
+        let db = db(&[("agent", 4)]);
+        assert_eq!(db.view("agent").default_capacity, Some(4));
+        assert_eq!(list_pools(&db.pools, db.now).unwrap().pools.len(), 1);
+        let missing = db._dir.path().join("none.db");
+        assert!(open_pools(&missing).is_err());
+        assert!(!missing.exists(), "opening made a database");
+    }
+
+    #[test]
+    fn a_live_size_is_listed_under_the_key_it_was_set_on() {
+        let db = sized();
+        let lane = PoolKey::new("merge:alpha/main");
+        let holder = Holder::queue_item("i1", "merge");
+        let lease = Duration::minutes(5);
+        let place = db.store.acquire(&lane, &holder, 0, lease, db.now).unwrap();
+        assert!(place.is_some());
+        set_pool_size(&db.pools, "merge:*", 2, None, db.now).unwrap();
+        // The lane has the pattern's size, and isn't one that was set itself.
+        assert_eq!(db.view("merge:alpha/main").capacity, 2);
+        let views = list_pools(&db.pools, db.now).unwrap().pools;
+        assert_eq!(
+            live_sizes(&views),
+            [LivePoolSize {
+                pool: "merge:*".into(),
+                capacity: 2,
+                default_capacity: Some(1),
+                until: None,
+            }]
+        );
+    }
+}

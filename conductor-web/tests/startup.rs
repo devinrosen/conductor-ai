@@ -1,29 +1,28 @@
-//! Starting the conductor-web binary: a web token on a non-loopback plain-HTTP bind is refused.
+//! Starting the conductor-web binary: a web token on a non-loopback plain-HTTP bind is refused,
+//! and so is a `[web] hosts` entry that can't be a host.
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 conductor_core::isolate_test_home!();
 
-#[test]
-fn token_on_non_loopback_bind_is_refused_without_allow_plain_http() {
-    let home = tempfile::tempdir().unwrap();
+/// Start conductor-web in `home` with `env`, which has to fail. Returns what it says.
+fn refused_start(home: &Path, env: &[(&str, &str)]) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_conductor-web"))
         .env_clear()
-        .env("CONDUCTOR_HOME", home.path())
-        .env("HOME", home.path())
-        .env("CONDUCTOR_HOST", "0.0.0.0")
+        .env("CONDUCTOR_HOME", home)
+        .env("HOME", home)
         .env("CONDUCTOR_PORT", "0")
-        .env("CONDUCTOR_WEB_TOKEN", "x")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start conductor-web");
 
-    // The check runs before the database opens and before the bind, so the process exits at
-    // once. Kill it if it doesn't, so a regression can't hang the suite.
+    // The process exits at once. Kill it if it doesn't, so a regression can't hang the suite.
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -32,7 +31,7 @@ fn token_on_non_loopback_bind_is_refused_without_allow_plain_http() {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("conductor-web started instead of refusing the token on 0.0.0.0");
+            panic!("conductor-web started instead of refusing {env:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -45,7 +44,29 @@ fn token_on_non_loopback_bind_is_refused_without_allow_plain_http() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(!status.success(), "exited successfully; stderr: {stderr}");
+    stderr
+}
+
+#[test]
+fn token_on_non_loopback_bind_is_refused_without_allow_plain_http() {
+    let home = tempfile::tempdir().unwrap();
+    let env = [("CONDUCTOR_HOST", "0.0.0.0"), ("CONDUCTOR_WEB_TOKEN", "x")];
+    let stderr = refused_start(home.path(), &env);
     assert!(stderr.contains("--allow-plain-http"), "stderr: {stderr}");
-    // Nothing was opened: the refused start leaves no database behind.
+    // The check runs before the database opens and before the bind: the refused start leaves no
+    // database behind.
     assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn a_web_host_that_can_never_match_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[web]\nhosts = [\"https://mac.example.ts.net\"]\n";
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let stderr = refused_start(home.path(), &[]);
+    assert!(stderr.contains("`[web] hosts`"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("https://mac.example.ts.net"),
+        "stderr: {stderr}"
+    );
 }

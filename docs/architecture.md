@@ -68,6 +68,8 @@ The runkon crates, all versioned together (conductor builds on the unreleased `r
 | `runkon-google` | Gemini executors |
 | `runkon-notify` | Notification primitives: event envelope, shell and HTTP hooks, web-push subscriptions |
 | `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are in it: the ticket checks, the agent steps of ticket runs (`max_concurrent`), and the merges into each repo and base |
+| `runkon-ops` | What a person can do with the pools (list them, set a size live, reset it), with refusals by code, and a watcher that finds changes. `conductor-core/src/queue/pools.rs` opens it for the CLI, the MCP tools and the web routes |
+| `runkon-http` | Those operations as axum routes. `conductor-web/src/pools.rs` mounts them under `/api/pools` |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, the mapping of an item and the one-time copy of the queue of 0.34. `conductor-cli/src/queue_launcher.rs` starts the runs |
 
 ### Why the engine is a separate project

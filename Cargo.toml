@@ -21,3 +21,5 @@ runkon-google = { git = "https://github.com/runkon/runkon", branch = "release/0.
 runkon-notify = { git = "https://github.com/runkon/runkon", branch = "release/0.21.0-alpha" }
 runkon-pool = { git = "https://github.com/runkon/runkon", branch = "release/0.21.0-alpha" }
 runkon-queue = { git = "https://github.com/runkon/runkon", branch = "release/0.21.0-alpha" }
+runkon-ops = { git = "https://github.com/runkon/runkon", branch = "release/0.21.0-alpha" }
+runkon-http = { git = "https://github.com/runkon/runkon", branch = "release/0.21.0-alpha" }

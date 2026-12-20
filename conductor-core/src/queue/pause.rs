@@ -23,7 +23,7 @@ use crate::usage::parse_time;
 /// The longest reason a pause may have.
 pub const PAUSE_REASON_MAX_CHARS: usize = 200;
 
-/// The longest `--for` a pause may have: 30 days.
+/// The longest `--for` a pause, or a pool size set live, may have: 30 days.
 pub const PAUSE_MAX_SECS: i64 = 30 * 24 * 3600;
 
 /// The reason runkon stores for a pause without one, which it requires.
@@ -93,9 +93,41 @@ pub struct PauseRequest {
     pub let_merges_finish: bool,
 }
 
-/// `s` (`30m`, `2h`, `1d`, `90s` or plain seconds) in seconds. Refused when it can't be read, is
-/// zero or is longer than [`PAUSE_MAX_SECS`].
-pub fn parse_pause_for(s: &str) -> Result<i64> {
+/// Why [`parse_length`] refuses a length. [`LengthError::in_words`] words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LengthError {
+    Unreadable,
+    /// Zero or less.
+    NotPositive,
+    /// Over [`PAUSE_MAX_SECS`].
+    TooLong,
+}
+
+impl LengthError {
+    /// The refusal of the length `given`. `length` names what it is the length of, `limited` what
+    /// has at most that long, and `without` what leaving `--for` out does.
+    pub(super) fn in_words(
+        self,
+        given: &str,
+        length: &str,
+        limited: &str,
+        without: &str,
+    ) -> ConductorError {
+        ConductorError::InvalidInput(match self {
+            Self::Unreadable => {
+                format!("can't read {length} {given:?}; give it like 30m, 2h or 1d")
+            }
+            Self::NotPositive => format!("{length} must be more than zero"),
+            Self::TooLong => {
+                format!("{limited} lasts at most 30 days; leave out --for to {without}")
+            }
+        })
+    }
+}
+
+/// A `--for` (`30m`, `2h`, `1d`, `90s` or plain seconds) in seconds. Refused when it can't be
+/// read, is zero or is longer than [`PAUSE_MAX_SECS`].
+pub(super) fn parse_length(s: &str) -> std::result::Result<i64, LengthError> {
     let trimmed = s.trim();
     let secs = match trimmed.strip_suffix('d') {
         Some(days) => days
@@ -104,24 +136,24 @@ pub fn parse_pause_for(s: &str) -> Result<i64> {
             .and_then(|d| d.checked_mul(24 * 3600)),
         None => crate::workflow::helpers::parse_gate_timeout_secs(trimmed),
     };
-    let Some(secs) = secs else {
-        return Err(ConductorError::InvalidInput(format!(
-            "can't read the pause length {s:?}; give it like 30m, 2h or 1d"
-        )));
-    };
-    if secs <= 0 {
-        return Err(ConductorError::InvalidInput(
-            "a pause length must be more than zero".to_string(),
-        ));
+    match secs {
+        None => Err(LengthError::Unreadable),
+        Some(secs) if secs <= 0 => Err(LengthError::NotPositive),
+        Some(secs) if secs > PAUSE_MAX_SECS => Err(LengthError::TooLong),
+        Some(secs) => Ok(secs),
     }
-    if secs > PAUSE_MAX_SECS {
-        return Err(ConductorError::InvalidInput(
-            "a pause lasts at most 30 days; leave out --for to pause until `conductor queue \
-             resume`"
-                .to_string(),
-        ));
-    }
-    Ok(secs)
+}
+
+/// [`parse_length`] of a pause.
+pub fn parse_pause_for(s: &str) -> Result<i64> {
+    parse_length(s).map_err(|e| {
+        e.in_words(
+            s,
+            "the pause length",
+            "a pause",
+            "pause until `conductor queue resume`",
+        )
+    })
 }
 
 /// The pause in force at `now`: `None` when there is none or its `until` has passed.
@@ -319,6 +351,21 @@ mod tests {
             Err(ConductorError::InvalidInput(_))
         ));
         assert_eq!(read_pause_at(&conn, now).unwrap(), None, "nothing stored");
+    }
+
+    #[test]
+    fn a_refused_pause_length_says_why() {
+        for (length, words) in [
+            ("soon", "can't read the pause length \"soon\""),
+            ("0m", "the pause length must be more than zero"),
+            (
+                "31d",
+                "a pause lasts at most 30 days; leave out --for to pause until",
+            ),
+        ] {
+            let message = parse_pause_for(length).unwrap_err().to_string();
+            assert!(message.contains(words), "{words:?} in {message}");
+        }
     }
 
     #[test]
