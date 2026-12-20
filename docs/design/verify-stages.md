@@ -26,10 +26,12 @@ Verify workflows from 2026-12-05 to 2026-12-19, in five repos:
 |---|---|---|---|
 | `verify-lint` | `lint` | fmt, clippy | `lint-fix-impl` (Haiku) |
 | `verify-build` | `build` | build, `workflow validate` | `fix-verify` |
-| `verify-test` | `test` | nextest, flaky rerun, pipeline script tests, smokes | `fix-verify` |
-| `verify-suites` | `[[test_when]]` | `[[test_when]]` | `fix-verify` |
+| `verify-test` | `test`, `[[test_when]]` | nextest, flaky rerun, pipeline script tests, smokes | `fix-verify` |
+| `verify-device` | new: `device`, and `stage = "device"` on a `[[test_when]]` entry | empty | `fix-verify` |
 
-The stages are fixed, and a repo fills them with the keys it already has. So no repo has to change its `verify.toml`, the step names are the same everywhere, and runkon needs no new feature. A stage with nothing to run passes at once.
+**`verify-device` is for every check that needs something scarce:** a simulator, a phone, a GPU. The owner asked for this split on 2026-12-19. It goes by what a check needs, not by what kind of test it is. App A's unit tests run on a simulator too, so they belong here with its UI tests, and the simulator is taken once, for both. Tests that need no simulator stay in `verify-test`.
+
+The stages are fixed, and a repo fills them. A repo that changes nothing keeps its checks in the first three, the step names are the same everywhere, and runkon needs no new feature. A stage with nothing to run passes at once.
 
 ```
 do {
@@ -38,7 +40,7 @@ do {
     script verify-build
     unless verify-build.has_failures {
       script verify-test
-      unless verify-test.has_failures { script verify-suites }
+      unless verify-test.has_failures { script verify-device }
     }
   }
   script verify                       // adds up the stages; runs no check itself
@@ -55,15 +57,15 @@ The loop has `max_iterations` as a backstop only. `verify` decides when to stop,
 
 | Case | What runs |
 |---|---|
-| Everything passes | lint, build, test, suites. No agent. |
-| Only lint fails | lint ✗, lint fix (Haiku), lint, build, test, suites |
-| A UI test fails, and its fix breaks lint | lint, build, test, suites ✗, fix, lint ✗, lint fix, lint, build, test, suites |
+| Everything passes | lint, build, test, device. No agent. |
+| Only lint fails | lint ✗, lint fix (Haiku), lint, build, test, device |
+| A UI test fails, and its fix breaks lint | lint, build, test, device ✗, fix, lint ✗, lint fix, lint, build, test, device |
 
 ## Decisions
 
 ### 1. After a fix, start again at lint, and skip what still holds
 
-A stage that passed is remembered with a fingerprint of the files it covers. On the next round it is skipped when the fingerprint is the same, and its result says so. `verify-suites` covers the `paths` of its `[[test_when]]` entries. The other stages cover every file that counts as code. A file that no rule mentions counts as covered, so a doubt runs the check.
+A stage that passed is remembered with a fingerprint of the files it covers. On the next round it is skipped when the fingerprint is the same, and its result says so. A `[[test_when]]` entry covers its `paths`. The other stages cover every file that counts as code. A file that no rule mentions counts as covered, so a doubt runs the check.
 
 The last commit has then passed every stage, or has the same covered files as a commit that did. `tested_sha` names that commit, as today.
 
@@ -87,11 +89,10 @@ The price: 24 of the 146 first failures had more than one kind of check failing,
 
 ```toml
 [resources]
-verify-test = "simulator"
-verify-suites = "simulator"
+verify-device = "simulator"
 ```
 
-Lint and the build then hold no simulator. The old `verify = "simulator"` would hold one for the step that adds up the results, and no longer for the tests, so a repo changes this line when it moves to the new base. `conductor workflow validate` warns about it.
+Lint, the build and the plain tests then hold no simulator. The old `verify = "simulator"` would hold one for the step that adds up the results, and no longer for the tests, so a repo changes this line, and names its device checks, when it moves to the new base. `conductor workflow validate` warns about it.
 
 ### 5. The `verify` step keeps its name and its output
 
@@ -115,10 +116,27 @@ It stays a shell script. The fastest repo's whole verify takes under 30 seconds 
 
 It replaces the whole workflow, as now. What callers rely on doesn't change: success means that the checks pass and the fixes are committed.
 
+### 9. After review fixes, the device stage runs once, at the end
+
+Today every review round runs the whole verify. Since 2026-12-05:
+
+| | Verifies with UI tests before the PR | failed on them | After review fixes | failed on them |
+|---|---|---|---|---|
+| App A | 11 (155 min) | 0 | 6 (77 min) | 0 |
+| App B | 30 (475 min) | 11 | 22 (319 min) | 5 |
+
+- **Before the PR opens:** all four stages. App B's failures there are too many to send to reviewers.
+- **After each round of review fixes:** lint, build and test only.
+- **When the review approves:** `verify-device` once, if any file it covers changed since it last passed. If it fails, the fix is verified and goes through one more incremental review, as any new commit does.
+
+The PR is approved and merged only after `verify-device` passed on its last commit, or on one with the same covered files. A push in between says in the PR body which commit the device stage last passed on.
+
+Turned down: **a hook after verify.** A hook's failure would need its own fix loop, and the fix would have to go back through lint, build and tests, which the stages already do. Also turned down: **the device stage only at the end.** It saves more, but reviewers would read code that doesn't work, 11 times out of 30 in app B.
+
 ## Still open
 
 1. **The order of lint and build in cargo repos.** Clippy and the build compile separately, so clippy first may not be cheaper. Part 2 measures both orders, cold and warm. In the two Rust repos 30 of 111 first failures were clippy or fmt alone, so finding them early is worth something even at equal cost.
-2. **App B's UI tests.** Stages don't make a failing UI suite cheaper. Running only the tests that failed, then the whole suite once at the end, might. That is a design of its own.
+2. **App B's failing UI tests.** Decision 9 runs them less often, but a failing suite still costs a whole rerun. Running only the tests that failed, then the whole suite once at the end, might. That is a design of its own.
 
 A better order suggested from recorded step times can come later. Conductor would suggest it and not apply it.
 
@@ -126,10 +144,10 @@ A better order suggested from recorded step times can come later. Conductor woul
 
 | | Per two weeks, at December's rate |
 |---|---|
-| App A | up to 110 minutes, and $4 of its $4.66 in fixes |
+| App A | up to 110 minutes, and $4 of its $4.66 in fixes; part of 77 more from decision 9 |
 | conductor-ai | up to 59 of 271 minutes |
 | runkon | about 5 minutes |
-| App B | nothing yet (open point 2) |
+| App B | part of 319 minutes, from decision 9: the rounds before the last |
 
 Also, the simulator is free during lint and builds, and the app and the TUI show which check is running. Those need no estimate.
 
@@ -139,4 +157,5 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 2. **`verify.sh --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
 3. **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
 4. **Skip stages whose files haven't changed.**
-5. **Downstream repos** move `[resources]` to the stage that needs the pool.
+5. **The device stage once per review,** in `iterate-pr` (decision 9).
+6. **Downstream repos** name their device checks, and move `[resources]` to `verify-device`.
