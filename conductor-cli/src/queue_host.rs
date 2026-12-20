@@ -390,12 +390,16 @@ fn size_source(pool: &PoolView) -> String {
     if pool.override_capacity.is_none() {
         return format!("config{from}");
     }
-    let until = pool
-        .override_until
-        .map(|until| format!(" until {}", until.to_rfc3339()))
+    let until = pool.override_until.map(|until| until.to_rfc3339());
+    set_live(until.as_deref(), &from, pool.default_capacity)
+}
+
+/// A size set live in words: when it ends, the pattern it is `from` and the config's size.
+fn set_live(until: Option<&str>, from: &str, config: Option<u32>) -> String {
+    let until = until
+        .map(|until| format!(" until {until}"))
         .unwrap_or_default();
-    let config = pool
-        .default_capacity
+    let config = config
         .map(|n| format!("; config: {n}"))
         .unwrap_or_default();
     format!("set live{until}{from}{config}")
@@ -498,15 +502,6 @@ fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<Strin
 /// The line `queue status` has for a pool whose size was set live.
 pub fn describe_live_size(size: &LivePoolSize) -> String {
     let pool = &size.pool;
-    let until = size
-        .until
-        .as_ref()
-        .map(|until| format!(" until {until}"))
-        .unwrap_or_default();
-    let config = size
-        .default_capacity
-        .map(|n| format!("config: {n}; "))
-        .unwrap_or_default();
     // Quoted, because the shell expands a pattern's `*`.
     let key = if pool.contains('*') {
         format!("'{pool}'")
@@ -514,8 +509,9 @@ pub fn describe_live_size(size: &LivePoolSize) -> String {
         pool.clone()
     };
     format!(
-        "Pool {pool}: {}, set live{until} ({config}`conductor queue pool reset {key}`)",
-        places(size.capacity)
+        "Pool {pool}: {}, {} (`conductor queue pool reset {key}`)",
+        places(size.capacity),
+        set_live(size.until.as_deref(), "", size.default_capacity)
     )
 }
 

@@ -829,7 +829,7 @@ mod tests {
         let text = render_runner(&status, Utc::now());
         assert!(
             text.ends_with(
-                "\nPool agent: 2 places, set live until 2026-12-17T12:00:00+00:00 (config: 1; \
+                "\nPool agent: 2 places, set live until 2026-12-17T12:00:00+00:00; config: 1 (\
                  `conductor queue pool reset agent`)\n\
                  Pool merge:*: 0 places, set live (`conductor queue pool reset 'merge:*'`)"
             ),

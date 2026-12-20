@@ -19,7 +19,7 @@ pub use runkon_ops::{
     RefusalCode, SetCapacity, Topic,
 };
 
-use super::pause::{parse_length, LengthError};
+use super::pause::parse_length;
 use super::runkon::item::AGENT_POOL;
 use crate::config::Config;
 use crate::db::{connection_db_path, open_database_read_only};
@@ -148,17 +148,12 @@ fn pool_key(key: &str) -> PoolKey {
 /// The seconds of a `--for` of a size.
 fn parse_size_for(length: &str) -> Result<i64> {
     parse_length(length).map_err(|e| {
-        ConductorError::InvalidInput(match e {
-            LengthError::Unreadable => {
-                format!("can't read how long the size lasts {length:?}; give it like 30m, 2h or 1d")
-            }
-            LengthError::NotPositive => {
-                "how long the size lasts must be more than zero".to_string()
-            }
-            LengthError::TooLong => "a size with a time limit lasts at most 30 days; leave out \
-                                     --for to keep it until `conductor queue pool reset`"
-                .to_string(),
-        })
+        e.in_words(
+            length,
+            "how long the size lasts",
+            "a size with a time limit",
+            "keep it until `conductor queue pool reset`",
+        )
     })
 }
 

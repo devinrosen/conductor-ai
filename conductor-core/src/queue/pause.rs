@@ -93,7 +93,7 @@ pub struct PauseRequest {
     pub let_merges_finish: bool,
 }
 
-/// Why [`parse_length`] refuses a length. Each caller words it for what the length is of.
+/// Why [`parse_length`] refuses a length. [`LengthError::in_words`] words it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LengthError {
     Unreadable,
@@ -101,6 +101,28 @@ pub(super) enum LengthError {
     NotPositive,
     /// Over [`PAUSE_MAX_SECS`].
     TooLong,
+}
+
+impl LengthError {
+    /// The refusal of the length `given`. `length` names what it is the length of, `limited` what
+    /// has at most that long, and `without` what leaving `--for` out does.
+    pub(super) fn in_words(
+        self,
+        given: &str,
+        length: &str,
+        limited: &str,
+        without: &str,
+    ) -> ConductorError {
+        ConductorError::InvalidInput(match self {
+            Self::Unreadable => {
+                format!("can't read {length} {given:?}; give it like 30m, 2h or 1d")
+            }
+            Self::NotPositive => format!("{length} must be more than zero"),
+            Self::TooLong => {
+                format!("{limited} lasts at most 30 days; leave out --for to {without}")
+            }
+        })
+    }
 }
 
 /// A `--for` (`30m`, `2h`, `1d`, `90s` or plain seconds) in seconds. Refused when it can't be
@@ -125,15 +147,12 @@ pub(super) fn parse_length(s: &str) -> std::result::Result<i64, LengthError> {
 /// [`parse_length`] of a pause.
 pub fn parse_pause_for(s: &str) -> Result<i64> {
     parse_length(s).map_err(|e| {
-        ConductorError::InvalidInput(match e {
-            LengthError::Unreadable => {
-                format!("can't read the pause length {s:?}; give it like 30m, 2h or 1d")
-            }
-            LengthError::NotPositive => "a pause length must be more than zero".to_string(),
-            LengthError::TooLong => "a pause lasts at most 30 days; leave out --for to pause \
-                                     until `conductor queue resume`"
-                .to_string(),
-        })
+        e.in_words(
+            s,
+            "the pause length",
+            "a pause",
+            "pause until `conductor queue resume`",
+        )
     })
 }
 
@@ -332,6 +351,18 @@ mod tests {
             Err(ConductorError::InvalidInput(_))
         ));
         assert_eq!(read_pause_at(&conn, now).unwrap(), None, "nothing stored");
+    }
+
+    #[test]
+    fn a_refused_pause_length_says_why() {
+        for (length, words) in [
+            ("soon", "can't read the pause length \"soon\""),
+            ("0m", "the pause length must be more than zero"),
+            ("31d", "a pause lasts at most 30 days; leave out --for to pause until"),
+        ] {
+            let message = parse_pause_for(length).unwrap_err().to_string();
+            assert!(message.contains(words), "{words:?} in {message}");
+        }
     }
 
     #[test]

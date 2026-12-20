@@ -205,6 +205,29 @@ async fn the_pool_router_alone_needs_the_token_too() {
     }
 }
 
+/// A server bound to one address answers under it, and one bound to every address under no
+/// address but loopback.
+#[tokio::test]
+async fn the_bind_address_is_a_host_name() {
+    let db = Db::new();
+    for (bind, host, expected) in [
+        ("10.0.0.5", "10.0.0.5:3000", 200),
+        ("fd00::5", "[fd00::5]:3000", 200),
+        ("0.0.0.0", "10.0.0.5:3000", 403),
+        ("::", "[fd00::5]:3000", 403),
+    ] {
+        let config = pools::http_config(bind.parse().unwrap(), 3000, &[]).unwrap();
+        let app: Router = pools::router(db.pools(), config, None);
+        let request = Request::builder()
+            .uri("/api/pools")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{host} on {bind}");
+    }
+}
+
 /// `tailscale serve` forwards from loopback, with the tailnet's name in `Host`.
 #[tokio::test]
 async fn another_host_name_needs_web_hosts() {

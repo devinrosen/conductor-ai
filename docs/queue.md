@@ -282,7 +282,7 @@ conductor queue pool reset agent               # back to the config's size
 - **Names.** Holders and waiters are shown by their ticket (`alpha#41`), a run with its workflow
   (`alpha#41 (ticket-to-pr)`), and a run without a ticket by its workflow and repo.
 - **Where a live size shows.** `queue status` prints a line for each, such as ``Pool agent: 2 places,
-  set live until <time> (config: 1; `conductor queue pool reset agent`)``. The JSON (`--json`,
+  set live until <time>; config: 1 (`conductor queue pool reset agent`)``. The JSON (`--json`,
   `conductor_queue_status`, `GET /api/queue`) has them in `runner.pools_set_live` (`pool`,
   `capacity`, `default_capacity`, `until`), empty when there are none.
 - **MCP and web.** `conductor_queue_pool_list`, `conductor_queue_pool_set` and
