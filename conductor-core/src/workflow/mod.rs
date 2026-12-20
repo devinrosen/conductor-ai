@@ -101,6 +101,7 @@ pub use manager::lifecycle::{
     set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,
     FailedRunWrite, RecordedPipeline,
 };
+pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
     find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
@@ -215,6 +216,16 @@ pub fn result_stop_reason(result: &WorkflowResult) -> Option<String> {
         .extensions
         .get::<runkon_flow::RunStopCause>()
         .map(|c| c.reason.clone())
+}
+
+/// What a run that didn't end but waits for a place in a pool does, to follow "the workflow".
+/// `None` for a run that ended. Check it before `all_succeeded`, which is false for such a run.
+pub fn result_wait(result: &WorkflowResult) -> Option<String> {
+    let wait = result.suspended.as_ref()?;
+    Some(format!(
+        "waits for a place in the pool {} for the step {}, and goes on by itself once it has one",
+        wait.pool, wait.step
+    ))
 }
 
 /// Convert a DSL `AgentRef` to the `agent_config` layer's `AgentSpec`.

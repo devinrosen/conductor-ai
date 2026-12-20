@@ -298,6 +298,39 @@ fn a_run_that_died_without_a_failed_step_resumes_at_its_newest_unfinished_one() 
     );
 }
 
+/// A retry that resumes a run goes on in the pool the run started with (#4086).
+#[test]
+fn a_resumed_run_keeps_its_pool_when_another_is_assigned() {
+    use crate::queue::assignments::{assign, AssignRequest, RunsChoice};
+    let f = Fixture::new(0);
+    let assign_tickets = |pool: &str| {
+        let request = AssignRequest {
+            workflow: crate::queue::DEFAULT_WORKFLOW.into(),
+            pool: pool.into(),
+            repo: None,
+            runs: Some(RunsChoice::Queue),
+            capacity: Some(1),
+            for_: None,
+        };
+        assign(&f.conn, &f.config.queue, &request, f.now.get()).unwrap();
+    };
+    assign_tickets("before");
+    f.add("alpha", "1", "main", None);
+    f.settle();
+    let run = f.run_of(1);
+    f.fail_step(&run, "implement", "boom", 0);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+
+    assign_tickets("after");
+    let resume = RetryRequest::Resume(None);
+    retry_item_by_id(&f.conn, &f.item(1).id, &resume, &NoClose).unwrap();
+    f.settle();
+    assert_eq!(f.fake().resumes, [(run, Some("implement".to_string()))]);
+    let agent_pool = f.fake().last_resume.clone().unwrap().agent_pool;
+    assert_eq!(agent_pool.unwrap().as_str(), "before");
+}
+
 #[test]
 fn a_run_that_cannot_be_resumed_only_starts_over() {
     type Lose = fn(&Fixture);

@@ -538,8 +538,10 @@ verify = "simulator"
 - **Checked by `conductor workflow validate`.** A name that an agent `call` has is an error, because
   that step would take no agent slot. A name that no `script` step of the repo's workflows has is a
   warning.
-- **Runs outside the queue take no place,** and neither does the `verify-acceptance` agent of a merge,
-  which runs suites itself. Keep a lock in the script for those.
+- **Runs outside the queue take no place here,** also when `conductor queue pool assign` gives them a
+  pool: that one is for their agent steps
+  ([docs/queue.md](../docs/queue.md#which-workflows-use-which-pool)). Neither does the
+  `verify-acceptance` agent of a merge, which runs suites itself. Keep a lock in the script for those.
 - A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
 - It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
   table, so upgrade every installed binary before committing one. No base script reads it.

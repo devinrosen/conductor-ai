@@ -289,6 +289,16 @@ impl<'a> RepoManager<'a> {
             .max_by_key(|r| r.local_path.len()))
     }
 
+    /// Find the registered repo whose remote is `owner_repo` (`owner/repo`) on GitHub, ignoring
+    /// case.
+    pub fn find_by_github(&self, owner_repo: &str) -> Result<Option<Repo>> {
+        Ok(self.list()?.into_iter().find(|repo| {
+            crate::github::parse_github_remote(&repo.remote_url).is_some_and(|(owner, name)| {
+                format!("{owner}/{name}").eq_ignore_ascii_case(owner_repo)
+            })
+        }))
+    }
+
     pub fn get_by_id(&self, id: &str) -> Result<Repo> {
         self.conn
             .query_row(
@@ -1591,6 +1601,22 @@ mod tests {
     fn register_at(mgr: &RepoManager, slug: &str, path: &str) {
         mgr.register(slug, path, &format!("https://example.com/{slug}.git"), None)
             .unwrap();
+    }
+
+    #[test]
+    fn test_find_by_github_ignores_case_and_url_form() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'git@github.com:Acme/Alpha.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        let mgr = RepoManager::new(&conn, &config);
+        let find = |name: &str| mgr.find_by_github(name).unwrap().map(|r| r.id);
+        assert_eq!(find("acme/alpha").as_deref(), Some("r1"));
+        assert_eq!(find("acme/other"), None);
     }
 
     #[test]

@@ -15,12 +15,16 @@ use chrono::Utc;
 use runkon_ops::PoolView;
 use rusqlite::{named_params, Connection};
 
-use super::pool_wait::{held_merge, item_slot_wait};
+use super::pool_wait::{held_merge, item_slot_wait, slot_wait};
 use super::store::Stores;
 use super::{list_live_items, QueueItem, QueueState};
 use crate::error::Result;
-use crate::waits::{person_request_for_run, run_usage_limit, run_wait, ResourceWait, Wait};
-use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus};
+use crate::waits::{
+    person_request_for_run, root_run_id, run_usage_limit, run_wait, ResourceWait, Wait,
+};
+use crate::workflow::{
+    get_run_place, ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus,
+};
 
 /// The live queue items, the pools, and the item each run in their trees belongs to.
 #[derive(Debug, Default)]
@@ -77,7 +81,7 @@ impl QueueHolds {
     /// The slot or merge the queue holds `run_id` for.
     fn hold(&self, conn: &Connection, run_id: &str) -> Result<Option<ResourceWait>> {
         let Some((item_id, item_run)) = self.owners.get(run_id) else {
-            return Ok(None);
+            return outside_hold(conn, run_id);
         };
         let Some(item) = self.items.iter().find(|i| i.id == *item_id) else {
             return Ok(None);
@@ -95,6 +99,15 @@ impl QueueHolds {
             _ => Ok(None),
         }
     }
+}
+
+/// The slot that a run started outside the queue waits for (#4086).
+fn outside_hold(conn: &Connection, run_id: &str) -> Result<Option<ResourceWait>> {
+    let Some(wait) = slot_wait(conn, run_id)? else {
+        return Ok(None);
+    };
+    let place = get_run_place(conn, &root_run_id(conn, run_id)?)?;
+    Ok(place.is_outside().then(|| ResourceWait::from(&wait)))
 }
 
 /// What holds runs, for a list of them. The live queue is read once, on the first run that
@@ -123,7 +136,8 @@ impl RunWaits {
     /// `run`'s one wait. A finished run can only wait for its usage limit (a failed run that
     /// resumes later). A live run waits for a person if one has to answer something about it;
     /// else for a slot when it is in the tree of a `gated` or `merging` item whose run waits for
-    /// one, or for another merge when the item is a held `merging` one; else for its usage
+    /// one, or of a run started outside the queue that does, or for another merge when the item
+    /// is a held `merging` one; else for its usage
     /// limit, if it has one. A failed lookup is logged and leaves that part out.
     pub fn wait(&self, conn: &Connection, run: &ConductorWorkflowRun) -> Option<Wait> {
         if run.status.is_terminal() {

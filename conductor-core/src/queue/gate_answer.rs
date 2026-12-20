@@ -3,7 +3,8 @@
 //! The answer is the engine's: it goes to the gate's step, and the run's engine acts on it. A
 //! run of the queue then needs a place in its pool again, because it gave the one it had back
 //! while it waited. When the pool is full the run suspends, and the queue runner resumes it once
-//! it has a place. A run outside the queue takes no place and goes straight on.
+//! it has a place. A run started outside the queue goes straight on, unless it was assigned a pool
+//! (#4086) and that is full.
 
 use std::collections::HashSet;
 
@@ -12,13 +13,14 @@ use runkon_ops::PoolView;
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::runkon::item::{merge_pool, pool_of, RunKind, RunPool};
+use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
 use super::{QueueItem, QueueState};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
+use crate::waits::root_run_id;
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
-use crate::workflow::{get_workflow_run_status, GateRefusalReason};
+use crate::workflow::{get_run_place, get_workflow_run_status, GateRefusalReason};
 
 /// A person's answer to a gate.
 #[derive(Debug, Clone)]
@@ -45,7 +47,7 @@ pub struct AnsweredGate {
 pub enum AfterAnswer {
     /// It continues straight away.
     Continues,
-    /// No queue slot is free: it continues when one is, in queue order.
+    /// No place in its pool is free: it continues when one is.
     WaitsForSlot,
     /// Another merge is running: this one continues after it.
     WaitsForMerge,
@@ -153,31 +155,54 @@ fn after_answer(conn: &Connection, run_id: &str) -> Result<AfterAnswer> {
             }
             _ => continue,
         };
-        let pool = pool_key(pool_of(kind), &row.view);
-        let pools = stores.pool_views(Utc::now())?;
-        let full = pools
-            .iter()
-            .find(|view| view.key == pool)
-            .is_some_and(|view| is_full(view, &row.view, &tree));
+        let pool = item_pool(conn, kind, &row.view)?;
+        let full = finds_no_place(&stores, &pool, Some(&row.view), &tree)?;
         return Ok(if full { waits } else { AfterAnswer::Continues });
+    }
+    let place = get_run_place(conn, &root_run_id(conn, run_id)?)?;
+    if let Some(pool) = place.pool.as_ref().filter(|_| place.is_outside()) {
+        if finds_no_place(&stores, pool, None, &tree)? {
+            return Ok(AfterAnswer::WaitsForSlot);
+        }
     }
     Ok(AfterAnswer::Continues)
 }
 
-fn pool_key(pool: RunPool, item: &QueueItem) -> PoolKey {
-    if pool.per_base {
-        merge_pool(&item.repo_slug, &item.base_branch)
-    } else {
-        PoolKey::new(pool.name)
-    }
+/// The pool that `item`'s run of `kind` started with. One from before that was stored (#4086) has
+/// the pool of its kind.
+fn item_pool(conn: &Connection, kind: RunKind, item: &QueueItem) -> Result<PoolKey> {
+    let run_id = match kind {
+        RunKind::Merge => item.merge_run_id.as_deref(),
+        _ => item.workflow_run_id.as_deref(),
+    };
+    let kept = match run_id {
+        Some(run_id) => get_run_place(conn, run_id)?.pool,
+        None => None,
+    };
+    Ok(kept.unwrap_or_else(|| match kind {
+        RunKind::Merge => merge_pool(&item.repo_slug, &item.base_branch),
+        _ => PoolKey::new(pool_of(kind).name),
+    }))
 }
 
-/// Whether `item`'s answered run, whose ancestors are `tree`, finds no place in the pool. A place
-/// it has, or kept while it waited, is its own.
-fn is_full(pool: &PoolView, item: &QueueItem, tree: &HashSet<String>) -> bool {
+/// [`is_full`] of the pool `key`. A pool that nobody has used or sized has room.
+fn finds_no_place(
+    stores: &Stores<'_>,
+    key: &PoolKey,
+    item: Option<&QueueItem>,
+    tree: &HashSet<String>,
+) -> Result<bool> {
+    let pools = stores.pool_views(Utc::now())?;
+    let pool = pools.iter().find(|view| view.key == *key);
+    Ok(pool.is_some_and(|view| is_full(view, item, tree)))
+}
+
+/// Whether an answered run, `item`'s if it is one, whose ancestors are `tree`, finds no place in
+/// the pool. A place it has, or kept while it waited, is its own.
+fn is_full(pool: &PoolView, item: Option<&QueueItem>, tree: &HashSet<String>) -> bool {
     let own = |holder: &Holder| match holder {
         Holder::Run { run_id, .. } => tree.contains(run_id),
-        Holder::QueueItem { item_id, .. } => *item_id == item.id,
+        Holder::QueueItem { item_id, .. } => item.is_some_and(|item| *item_id == item.id),
     };
     if pool.holders.iter().any(|held| own(&held.holder)) {
         return false;

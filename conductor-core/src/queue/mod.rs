@@ -45,6 +45,9 @@
 //! in flight go on and are recorded, but nothing new starts until `conductor queue resume`.
 //!
 //! [`pools`] shows the pools with their holders and waiters, and sizes them live (#4038).
+//! [`assignments`] says which workflow's runs use which pool, and changes it live (#4086).
+//! [`outside`] serves the runs started outside the queue that wait for a place while no queue
+//! runner is live.
 //!
 //! [`wait`] blocks until an item needs a person, a step takes longer than usual or nothing is left
 //! to run (#3794, #4003). It writes only which slow and stalled steps it has reported.
@@ -76,6 +79,7 @@ use crate::workflow::{DelayLevel, LimitSource, StepDelay, WaitGateSummary, Workf
 
 pub mod after;
 pub mod already_fixed;
+pub mod assignments;
 pub mod base_check;
 pub mod check;
 mod commands;
@@ -84,6 +88,7 @@ pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
 pub(crate) mod old_tables;
+pub mod outside;
 pub mod parking;
 pub mod pause;
 pub mod person;

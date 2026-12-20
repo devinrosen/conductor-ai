@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::QueueConfig;
 use crate::error::Result;
+use crate::queue::assignments::NO_POOL;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::MERGE_WORKFLOW;
 use crate::queue::{AlreadyFixed, ItemHold, SignOff, DEFAULT_WORKFLOW};
@@ -39,6 +40,8 @@ pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
         Some("has whitespace")
     } else if name.contains('*') {
         Some("has a `*`: name one pool, not a pattern")
+    } else if name == NO_POOL {
+        Some("stands for no pool")
     } else {
         None
     }
@@ -52,38 +55,47 @@ pub enum RunKind {
     Merge,
 }
 
-/// Where a run of the queue takes its places.
+/// How a run of the queue uses its place. Which pool that is in, an assignment says
+/// ([`crate::queue::assignments`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunPool {
-    /// The pool's name, or the first part of it when there is one pool per repo and base.
+    /// The name of the pool without any assignment, or the first part of it for a merge, which
+    /// has one pool per repo and base.
     pub name: &'static str,
     /// The place is for one agent step at a time, and given back in between. Otherwise the run
-    /// has its place from its start to its end.
+    /// has its place from its start to its end. It goes with the phase, whatever the pool.
     pub per_agent_step: bool,
-    /// There is one pool per repo and base branch ([`merge_pool`]).
-    pub per_base: bool,
 }
 
-/// Which pool the queue's runs of `kind` use. Everything that decides it asks here. A run
-/// started outside the queue takes no place at all.
+/// How the queue's runs of `kind` use their place.
 pub fn pool_of(kind: RunKind) -> RunPool {
     match kind {
         RunKind::Check => RunPool {
             name: CHECK_POOL,
             per_agent_step: true,
-            per_base: false,
         },
         RunKind::Ticket => RunPool {
             name: AGENT_POOL,
             per_agent_step: true,
-            per_base: false,
         },
         // Its agent steps take no `agent` place, so one can run beside a ticket run's.
         RunKind::Merge => RunPool {
             name: MERGE_POOL,
             per_agent_step: false,
-            per_base: true,
         },
+    }
+}
+
+/// The pool that `item`'s runs of `kind` had before pools could be assigned (#4086). A run that
+/// started then has none stored, and is still in this one.
+pub(crate) fn unassigned_pool(
+    conn: &Connection,
+    item: &ConductorItem,
+    kind: RunKind,
+) -> Result<PoolKey> {
+    match kind {
+        RunKind::Merge => item_merge_pool(conn, item),
+        _ => Ok(PoolKey::new(pool_of(kind).name)),
     }
 }
 
@@ -228,9 +240,9 @@ impl ConductorItem {
 
 /// Conductor's phases, the same for every item.
 ///
-/// The `merge` phase's own pool is only a default that the host always overrides: each item
-/// merges in [`item_merge_pool`], which the host gives from `QueueHost::pool`. No spec of
-/// [`pool_specs`] sizes the default, so a host that forgets to gets an unknown-pool error
+/// The phases' own pools are only defaults that the host always overrides from
+/// `QueueHost::pool`: a merge's is [`item_merge_pool`] unless another is assigned. No spec of
+/// [`pool_specs`] sizes the `merge` default, so a host that forgets to gets an unknown-pool error
 /// instead of one merge at a time across all repos.
 pub fn phases() -> Phases {
     let phase = |name: &str, workflow: &str| {
@@ -307,7 +319,7 @@ pub fn merge_pool(repo_slug: &str, base_branch: &str) -> PoolKey {
     PoolKey::scoped(MERGE_POOL, format!("{repo_slug}/{base_branch}"))
 }
 
-/// [`merge_pool`] for `item`: what a host's `QueueHost::pool` answers for the `merge` phase.
+/// [`merge_pool`] for `item`: where it merges unless another pool is assigned.
 pub fn item_merge_pool(conn: &Connection, item: &ConductorItem) -> Result<PoolKey> {
     let slug = slug_by_id(conn, &item.repo_id)?;
     Ok(merge_pool(&slug, &item.base_branch))

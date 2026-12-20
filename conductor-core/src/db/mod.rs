@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::error::{ConductorError, Result};
 
 /// How long a connection waits for a conflicting lock before returning `SQLITE_BUSY`.
-const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Apply connection pragmas. The busy timeout is set first so that every later
 /// statement that takes a lock (notably `journal_mode=wal`) waits instead of

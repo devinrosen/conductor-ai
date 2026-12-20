@@ -12,14 +12,15 @@ use super::host::ConductorQueueHost;
 use super::item::pool_specs;
 use super::launcher::QueueLauncher;
 use super::passes::QueueDriver;
-use super::pool_store::reset_unlisted_pools;
+use super::pool_store::{reset_unlisted_pools, RunPoolStore};
 use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
 use crate::process_utils::awake_for;
+use crate::queue::outside::ensure_server_beside;
 use crate::queue::readiness::{GhMergeLookup, MergeLookup};
 use crate::queue::runner::{
-    runner_info, runner_lease_secs, runner_of_label, write_notes, RunnerNotes,
+    clear_stopped, runner_info, runner_lease_secs, runner_of_label, write_notes, RunnerNotes,
 };
 use crate::queue::store::forget_deleted_tickets;
 use crate::workflow::engine_store::ConductorPersistence;
@@ -75,6 +76,12 @@ pub fn run_loop(
     if let Err(e) = driver.runner().shutdown(Utc::now()) {
         tracing::warn!("queue runner: giving its lease up: {e}");
     }
+    if end == LoopEnd::Stopped {
+        // Runs started outside the queue don't wait for the next `queue run` (#4086).
+        if let Err(e) = ensure_server_beside(conn) {
+            tracing::warn!("queue runner: handing over the runs started outside the queue: {e}");
+        }
+    }
     Ok(end)
 }
 
@@ -102,7 +109,7 @@ fn finish(driver: &mut QueueDriver) {
 /// Whether the machine is awake for long enough that an expired lease means a dead engine. Right
 /// after it wakes from sleep every lease has run out, and a live engine renews its own within
 /// [`lease_confirm_window`] (#3551). A poll before that would resume runs that go on.
-fn settled(awake: Option<Duration>) -> bool {
+pub(crate) fn settled(awake: Option<Duration>) -> bool {
     awake.is_none_or(|awake| awake >= lease_confirm_window())
 }
 
@@ -126,9 +133,10 @@ pub(super) fn start_driver(
     })?;
     let now = Utc::now();
     let queue = Arc::new(SqliteQueueStore::open(&path)?);
+    let sized = SqlitePoolStore::open(&path, pool_specs(&config.queue))?;
+    reset_unlisted_pools(&path, &sized, &config.queue, now)?;
     let pools: Arc<dyn PoolStore> =
-        Arc::new(SqlitePoolStore::open(&path, pool_specs(&config.queue))?);
-    reset_unlisted_pools(&path, pools.as_ref(), &config.queue, now)?;
+        Arc::new(RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?));
     let runs = Arc::new(Mutex::new(db::open_database(&path)?));
     let host = Arc::new(ConductorQueueHost::new(
         path,
@@ -160,6 +168,7 @@ pub(super) fn start_driver(
     };
     // A new runner holds nothing: it asks the usage check again.
     write_notes(conn, &RunnerNotes::default())?;
+    clear_stopped(conn)?;
     // An item that was in flight when its ticket was deleted is still there.
     forget_deleted_tickets(conn, "the runner's start");
     Ok(Started::Runner(Box::new(QueueDriver::new(host, runner))))

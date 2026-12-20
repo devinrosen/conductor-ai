@@ -18,8 +18,8 @@ use conductor_web::auth::with_auth;
 use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
 use conductor_web::origin::{localhost_origins, with_origin_check};
-use conductor_web::pools;
 use conductor_web::state::AppState;
+use conductor_web::{pool_assignments, pools};
 
 /// Spawn a test server on a random port and return the base URL.
 async fn spawn_test_server() -> String {
@@ -33,8 +33,14 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
 
 /// The pool routes over the database file `db`, as `main.rs` mounts them on a loopback `port`.
 fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
-    let config = pools::http_config([127, 0, 0, 1].into(), port, &[]).unwrap();
-    pools::router(open_pools(db).unwrap(), config, token)
+    let bind = [127, 0, 0, 1].into();
+    let config = pools::http_config(bind, port, &[]).unwrap();
+    pools::router(open_pools(db).unwrap(), config, token).merge(pool_assignments::router(
+        bind,
+        port,
+        &[],
+        token,
+    ))
 }
 
 /// A running test server and the database it serves.
@@ -2269,6 +2275,9 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/pools/{pool}"),
     ("put", "/api/pools/{pool}/capacity"),
     ("delete", "/api/pools/{pool}/capacity"),
+    ("get", "/api/pool-assignments"),
+    ("put", "/api/pool-assignments"),
+    ("delete", "/api/pool-assignments"),
     ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
@@ -2392,8 +2401,9 @@ async fn localhost_only_marks_match_the_server() {
             "{method} {path}: left: refused, right: marked {LOCALHOST_ONLY}"
         );
         if refused {
-            // The pool routes are runkon's, which answers a refused caller with a 403.
-            let expected = if path.starts_with("/api/pools") {
+            // The pool routes are runkon's, which answers a refused caller with a 403. The
+            // assignments beside them do the same.
+            let expected = if path.starts_with("/api/pool") {
                 403
             } else {
                 400
@@ -2554,6 +2564,60 @@ async fn documented_errors_match_the_server() {
             }
             assert!(body["error"].is_string(), "{case}: {body}");
         }
+    }
+}
+
+/// The same for the pool assignments, whose errors have conductor's body.
+#[tokio::test]
+async fn documented_assignment_errors_match_the_server() {
+    const PATH: &str = "/api/pool-assignments";
+    let server = TestServer::spawn(|_| {}).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}{PATH}", server.base);
+    let put = |body: &str| client.put(&url).body(body.to_string());
+    let delete = |query: &str| client.delete(format!("{url}{query}"));
+    let doc = api_document();
+    for (method, request, status, content_type) in [
+        (
+            "get",
+            client.get(&url).header("host", "example.com"),
+            403,
+            "application/json",
+        ),
+        ("put", put("{"), 400, "application/json"),
+        (
+            "put",
+            put(r#"{"workflow":"w","pool":"agent","size":1}"#),
+            400,
+            "application/json",
+        ),
+        (
+            "put",
+            put(r#"{"workflow":"w","pool":"unknown"}"#),
+            400,
+            "application/json",
+        ),
+        (
+            "put",
+            put(r#"{"workflow":"w","pool":"agent","repo":"nope"}"#),
+            404,
+            "application/json",
+        ),
+        ("delete", delete(""), 400, "text/plain"),
+        (
+            "delete",
+            delete("?workflow=w&repo=nope"),
+            404,
+            "application/json",
+        ),
+    ] {
+        let case = format!("{method} {PATH}: {request:?}");
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{case}");
+        let given = response.headers()["content-type"].to_str().unwrap();
+        assert!(given.starts_with(content_type), "{case}: {given}");
+        let documented = &doc["paths"][PATH][method]["responses"][status.to_string()];
+        assert!(documented["content"][content_type].is_object(), "{case}");
     }
 }
 

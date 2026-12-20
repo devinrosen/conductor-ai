@@ -906,7 +906,7 @@ fn build_rk_execution_state(args: RkStateArgs) -> runkon_flow::engine::Execution
         lease_generation: None,
         // The engine replaces this with its own gate resolver registry.
         gate_resolvers: Default::default(),
-        // The engine fills in its pool store, which only a queue's run has ([`run_pool_store`]).
+        // The engine fills in its pool store, if the run has one ([`run_pool_store`]).
         pools: Default::default(),
     }
 }
@@ -1083,8 +1083,8 @@ fn finalize_driver(
     }
 }
 
-/// The pool store of a run started by a queue, or `None` for any other run, whose steps then take
-/// no places. A queue's run names the pool of its agent steps, or says with
+/// The pool store of a run that takes places, or `None` for any other. A run with a pool assigned
+/// (#4086) names it for its agent steps. A queue's run also can say with
 /// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) that they use none, as a merge does. Both
 /// open the store, because a step can name a pool of its own (`resource`). So does a place the run
 /// brings, or one it gives back at its gates. A child run uses its parent's store ([`ParentRun`]).
@@ -1095,16 +1095,94 @@ fn run_pool_store(
     db: &std::path::Path,
     exec_config: &runkon_flow::types::WorkflowExecConfig,
     queue: &crate::config::QueueConfig,
-) -> Result<Option<Arc<dyn runkon_pool::PoolStore>>> {
+) -> Result<Option<crate::queue::runkon::pool_store::RunPoolStore>> {
     if exec_config.agent_pool.is_none()
         && exec_config.start_place.is_none()
         && exec_config.gate_place.is_none()
     {
         return Ok(None);
     }
-    let store = crate::queue::runkon::pool_store::RunPoolStore::open(db, queue)
-        .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))?;
-    Ok(Some(Arc::new(store)))
+    crate::queue::runkon::pool_store::RunPoolStore::open(db, queue)
+        .map(Some)
+        .map_err(|e| ConductorError::Workflow(format!("opening the pool store: {e}")))
+}
+
+/// How a run tree takes its places.
+struct TreePools {
+    store: Option<Arc<dyn runkon_pool::PoolStore>>,
+    /// It was started outside the queue: only its agent steps take places.
+    outside: bool,
+}
+
+/// The pools of the run `run_id`: its parent's, or for a root the ones `exec_config` names. A root
+/// started outside the queue has its pool on its row, also when it is resumed, and that is filled
+/// in here. In a tree started outside the queue the step resources of `def` are cleared, as only
+/// its agent steps take places.
+#[allow(clippy::too_many_arguments)]
+fn tree_pools(
+    shared_conn: &Arc<std::sync::Mutex<Connection>>,
+    db: &std::path::Path,
+    run_id: &str,
+    parent: Option<&ParentRun<'_>>,
+    def: &mut WorkflowDef,
+    exec_config: &mut runkon_flow::types::WorkflowExecConfig,
+    config: &Config,
+    bin_dir: Option<&std::path::Path>,
+) -> Result<TreePools> {
+    if let Some(parent) = parent {
+        if parent.outside {
+            crate::pipeline::clear_step_resources(def);
+        }
+        return Ok(TreePools {
+            store: parent.pools.clone(),
+            outside: parent.outside,
+        });
+    }
+    // Held until the store is open.
+    let conn = lock_shared(shared_conn)?;
+    let place = crate::workflow::get_run_place(&conn, run_id)?;
+    let outside = place.is_outside();
+    if outside {
+        crate::pipeline::clear_step_resources(def);
+        exec_config.agent_pool = place.pool;
+        exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
+    }
+    let store = run_pool_store(db, exec_config, &config.queue)?;
+    Ok(TreePools {
+        store: store.map(|store| -> Arc<dyn runkon_pool::PoolStore> {
+            if outside {
+                Arc::new(store.of_outside_run(bin_dir))
+            } else {
+                Arc::new(store)
+            }
+        }),
+        outside,
+    })
+}
+
+/// The pool of a new run started outside the queue.
+fn outside_pool(
+    conn: &Connection,
+    params: &WorkflowExecStandalone,
+    workflow: &str,
+    repo_id: Option<&str>,
+) -> Result<Option<runkon_pool::PoolKey>> {
+    let repo_id = match (repo_id, params.github_repo.as_deref()) {
+        (Some(id), _) => Some(id.to_string()),
+        (None, Some(github)) => crate::repo::RepoManager::new(conn, &params.config)
+            .find_by_github(github)?
+            .map(|repo| repo.id),
+        (None, None) => None,
+    };
+    let assignment = crate::queue::assignments::resolve(
+        conn,
+        &params.config.queue,
+        workflow,
+        repo_id.as_deref(),
+        crate::queue::assignments::Runs::Outside,
+        chrono::Utc::now(),
+    )?;
+    Ok(assignment.key())
 }
 
 /// The run that starts or resumes a child run, in the same process.
@@ -1114,6 +1192,8 @@ pub(crate) struct ParentRun<'a> {
     pub ctx: &'a runkon_flow::engine::ChildWorkflowContext,
     /// The parent's pool store ([`run_pool_store`]).
     pub pools: Option<Arc<dyn runkon_pool::PoolStore>>,
+    /// The run tree was started outside the queue, so only its agent steps take places.
+    pub outside: bool,
 }
 
 /// Run `state` as a child of `parent`. `FlowEngine::run` would lose the places the parent's run
@@ -1300,7 +1380,7 @@ fn build_rk_engine_components(
     fresh_children: super::runkon_bridge::FreshChildren,
     smoke: Option<&super::SmokeStop>,
     follower: Arc<crate::pipeline::PinFollower>,
-    pools: Option<Arc<dyn runkon_pool::PoolStore>>,
+    pools: &TreePools,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::engine_store::ConductorPersistence::new(Arc::clone(shared_conn)),
@@ -1325,7 +1405,7 @@ fn build_rk_engine_components(
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
         .with_pin_follower(Some(follower))
-        .with_pools(pools),
+        .with_pools(pools.store.clone(), pools.outside),
     );
     RkEngineComponents {
         persistence,
@@ -1859,6 +1939,19 @@ fn create_run(
     // Record the pipeline base the run resolved; children and resumes rebuild from it.
     crate::workflow::set_workflow_run_pipeline(conn, &wf_run.id, pipeline)?;
 
+    // The pool the run takes its places in, which it keeps (#4086). The queue stores its own
+    // run's once this returns: it knows which pool the item has its place in.
+    if top_level_real_run {
+        use crate::queue::assignments::Runs;
+        let pool = match params.started_by {
+            Runs::Queue => None,
+            Runs::Outside => {
+                outside_pool(conn, params, &workflow.name, effective_repo_id.as_deref())?
+            }
+        };
+        crate::workflow::set_run_place(conn, &wf_run.id, params.started_by, pool.as_ref())?;
+    }
+
     // Write child run ID back to parent step immediately so TUI can drill in while running.
     if let Some(ref step_id) = params.parent_step_id {
         crate::workflow::update_step_child_run_id(conn, step_id, &wf_run.id)?;
@@ -1946,7 +2039,7 @@ fn create_run(
 }
 
 /// Build the engine of the run in `setup` and drive it to its end. `start` is what a queue
-/// hands over with the run (#4020); without it the run takes no places.
+/// hands over with the run (#4020); a run started outside it takes its places as its row says.
 fn run_engine(
     params: &WorkflowExecStandalone,
     start: Option<&runkon_queue::RunStart>,
@@ -1973,16 +2066,29 @@ fn run_engine(
     // -----------------------------------------------------------------------
 
     // Reuse the snapshot JSON already computed during setup to avoid a second serialization.
-    let rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
+    let mut rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
 
     let mut rk_exec_config = params.exec_config.clone();
     if let Some(start) = start {
         start.apply(&mut rk_exec_config);
     }
-    let pools = match parent {
-        Some(parent) => parent.pools.clone(),
-        None => run_pool_store(db, &rk_exec_config, &config.queue)?,
-    };
+    let pools = tree_pools(
+        shared_conn,
+        db,
+        &wf_run_id,
+        parent,
+        &mut rk_def,
+        &mut rk_exec_config,
+        config,
+        params.conductor_bin_dir.as_deref(),
+    )?;
+    // A run without a worktree, repo and ticket can't be resumed: its checkout is temporary. So
+    // it waits for a place in its own process.
+    let waits_in_process = parent.is_none()
+        && pools.store.is_some()
+        && params.worktree_id.is_none()
+        && effective_repo_id_owned.is_none()
+        && run_ticket_id.is_none();
 
     let follower = new_pin_follower(
         &pipeline,
@@ -2005,7 +2111,7 @@ fn run_engine(
         super::runkon_bridge::FreshChildren::None,
         params.smoke.as_ref(),
         follower.clone(),
-        pools.clone(),
+        &pools,
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2089,7 +2195,7 @@ fn run_engine(
         &workflow.name,
         repo_owner,
         params.smoke.as_ref(),
-        pools,
+        pools.store,
     )?;
 
     let smoke_stop = params.smoke.as_ref().and_then(|s| s.stopped_at());
@@ -2106,6 +2212,21 @@ fn run_engine(
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
     let ran = match parent {
         Some(parent) => run_as_child(&engine, &rk_def, rk_state, parent.ctx),
+        None if waits_in_process => {
+            // Only a context makes the engine wait in the process. The run stays a root: the
+            // rest of this one is empty, or the run's own.
+            let ctx = runkon_flow::engine::ChildWorkflowContext::new(
+                rk_state.run_ctx.clone(),
+                Vec::new(),
+                parent_run_id.clone(),
+                None,
+                Default::default(),
+                Default::default(),
+                Arc::from(Vec::new()),
+            )
+            .with_never_suspend(true);
+            run_as_child(&engine, &rk_def, rk_state, &ctx)
+        }
         None => engine.run(&rk_def, &mut rk_state),
     };
     let rk_result = match ran {
@@ -2146,7 +2267,8 @@ fn run_engine(
         }
     };
 
-    // Waiting for a pool place isn't an ending: the queue's runner resumes the run.
+    // Waiting for a pool place isn't an ending: the queue's runner resumes the run, or the one
+    // that serves outside runs ([`crate::queue::outside`]).
     if rk_result.suspended.is_some() {
         return Ok(rk_result);
     }
@@ -2281,7 +2403,8 @@ pub(crate) fn resume_child_workflow(
 }
 
 /// [`resume_workflow`], taking the run's pool settings (`agent_pool`, `pool_priority`,
-/// `start_place` and `gate_place`) from `pools`. Its other fields aren't read.
+/// `start_place` and `gate_place`) from `pools`. Its other fields aren't read. A run started
+/// outside the queue takes the first two from its row instead.
 fn resume_workflow_with(
     input: &WorkflowResumeInput<'_>,
     pools: &runkon_flow::types::WorkflowExecConfig,
@@ -2558,7 +2681,7 @@ fn resume_workflow_with(
     // Build the FlowEngine and execution state.
     // -----------------------------------------------------------------------
 
-    let rk_def = deserialize_workflow_snapshot(&snapshot_string)?;
+    let mut rk_def = deserialize_workflow_snapshot(&snapshot_string)?;
 
     // Fill declared defaults missing from the stored inputs (runs started
     // before defaults were applied at run start). No required check, so an old
@@ -2595,10 +2718,24 @@ fn resume_workflow_with(
         crate::workflow::set_workflow_run_inputs(&guard, &wf_run.id, &resume_inputs)?;
     }
 
-    let pool_store = match parent {
-        Some(parent) => parent.pools.clone(),
-        None => run_pool_store(&db, pools, &config.queue)?,
+    let mut exec_config = runkon_flow::types::WorkflowExecConfig {
+        shutdown: input.shutdown.clone(),
+        agent_pool: pools.agent_pool.clone(),
+        pool_priority: pools.pool_priority,
+        start_place: pools.start_place.clone(),
+        gate_place: pools.gate_place.clone(),
+        ..runkon_flow::types::WorkflowExecConfig::default()
     };
+    let tree = tree_pools(
+        &shared_conn,
+        &db,
+        &wf_run.id,
+        parent,
+        &mut rk_def,
+        &mut exec_config,
+        config,
+        input.conductor_bin_dir.as_deref(),
+    )?;
     let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,
@@ -2614,7 +2751,7 @@ fn resume_workflow_with(
         fresh_children,
         None,
         follower.clone(),
-        pool_store.clone(),
+        &tree,
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2665,14 +2802,7 @@ fn resume_workflow_with(
         run_ctx,
         extra_plugin_dirs: vec![],
         model: input.model.map(String::from),
-        exec_config: runkon_flow::types::WorkflowExecConfig {
-            shutdown: input.shutdown.clone(),
-            agent_pool: pools.agent_pool.clone(),
-            pool_priority: pools.pool_priority,
-            start_place: pools.start_place.clone(),
-            gate_place: pools.gate_place.clone(),
-            ..runkon_flow::types::WorkflowExecConfig::default()
-        },
+        exec_config,
         inputs: resume_inputs,
         parent_run_id: wf_run.parent_run_id.clone(),
         depth: 0,
@@ -2695,7 +2825,7 @@ fn resume_workflow_with(
         &wf_run.workflow_name,
         repo_owner,
         None,
-        pool_store,
+        tree.store,
     )?;
 
     let exec_started = chrono::Utc::now();

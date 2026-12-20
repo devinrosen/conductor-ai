@@ -13,6 +13,7 @@
 //! 5. A being-fixed mark that ran out is announced again (#3877).
 //! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
 //! 7. The base checks after a merge go on (#3934).
+//! 8. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
 //!
 //! After it: base checks are queued for the merges it recorded, what the poll found of each item's
 //! blockers is stored for the readers that may not ask GitHub, and the two notices about the whole
@@ -37,6 +38,7 @@ use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
+use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::retry::{close_issue, unavailable};
 use crate::queue::runner::{
@@ -231,7 +233,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 7] = [
+        let before: [(&str, Pass); 8] = [
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -251,6 +253,10 @@ impl QueueDriver {
             ("ending being-fixed marks", Self::expire_fixing_marks),
             ("holding the PRs a person merges", Self::hold_merges),
             ("running the base checks", Self::run_base_checks),
+            (
+                "taking runs that are gone out of line",
+                Self::drop_dead_waiters,
+            ),
         ];
         for (what, pass) in before {
             if let Err(e) = pass(self, &conn, now, &mut report) {
@@ -323,6 +329,15 @@ impl QueueDriver {
         if let Err(e) = noted {
             tracing::warn!("queue: noting the failed poll: {e}");
         }
+    }
+
+    fn drop_dead_waiters(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        drop_dead_waiters(conn, now).map(|_| ()).map_err(host_error)
     }
 
     /// Act on the base check in flight, if any, and start no other. False once there is none: a

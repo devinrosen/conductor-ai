@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 105;
+pub const LATEST_SCHEMA_VERSION: u32 = 106;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1803,6 +1803,25 @@ fn run_own(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/105_step_delay_reports.sql"))?;
         }
         bump_version(conn, 105)?;
+    }
+
+    // 106: which workflow runs use which pool, the sizes of the pools made for that, and the
+    // pool each run keeps (#4086). One transaction that checks the version again, as 104.
+    if version < 106 {
+        let tx = crate::db::immediate(conn)?;
+        if read_schema_version(&tx)? < 106 {
+            let sql = include_str!("migrations/106_pool_assignments.sql");
+            let creates: Vec<&str> = sql
+                .lines()
+                .filter(|l| !l.starts_with("ALTER TABLE"))
+                .collect();
+            tx.execute_batch(&creates.join("\n"))?;
+            if table_exists(&tx, "workflow_runs")? {
+                add_missing_columns(&tx, "workflow_runs", sql)?;
+            }
+            bump_version(&tx, 106)?;
+        }
+        tx.commit()?;
     }
 
     Ok(())
@@ -4697,6 +4716,49 @@ mod tests {
             read_schema_version(&conn).unwrap(),
             LATEST_SCHEMA_VERSION as i64
         );
+    }
+
+    #[test]
+    fn test_migration_106_finishes_a_half_applied_run_and_is_idempotent() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 106) };
+        let assert_schema = |conn: &Connection| {
+            for column in ["place_pool", "started_by"] {
+                assert!(
+                    column_exists(conn, "workflow_runs", column).unwrap(),
+                    "{column}"
+                );
+            }
+            for table in ["queue_pool_assignments", "queue_pool_sizes"] {
+                assert!(table_exists(conn, table).unwrap(), "{table}");
+            }
+            assert_eq!(
+                read_schema_version(conn).unwrap(),
+                LATEST_SCHEMA_VERSION as i64
+            );
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema(&conn);
+
+        // A run that stopped half way adds only what is missing.
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs DROP COLUMN started_by;
+             DROP TABLE queue_pool_sizes;
+             UPDATE _conductor_meta SET value = '105' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        run(&conn).expect("106 must add what is missing");
+        assert_schema(&conn);
+
+        let sql_before = table_sql(&conn, "workflow_runs");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '105' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("106 must tolerate the existing columns, tables and index");
+        assert_eq!(table_sql(&conn, "workflow_runs"), sql_before);
+        assert_schema(&conn);
     }
 
     const FIGURE_COLUMNS: [&str; 5] = [

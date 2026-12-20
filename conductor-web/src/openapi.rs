@@ -29,9 +29,10 @@ localhost, so the requests it forwards are accepted.
 framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its \
-`code`, show its `message`, and find what it is about in `ids`. They also answer only under this \
-machine's names and those in `[web] hosts` of conductor's config: another `Host` gets a 403 with \
-the code `foreign_host`. A write by a page of another origin gets a 403 with an `ErrorResponse` \
+`code`, show its `message`, and find what it is about in `ids`. They and \
+`/api/pool-assignments` answer only under this machine's names and those in `[web] hosts` of \
+conductor's config: another `Host` gets a 403, from the pool routes with the code `foreign_host`. \
+A write by a page of another origin gets a 403 with an `ErrorResponse` \
 from every route.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
@@ -70,6 +71,10 @@ from every route.";
         crate::routes::queue::move_queue_item,
         crate::routes::queue::pause_queue,
         crate::routes::queue::resume_queue,
+        // Which workflows use which pool; the pools themselves are runkon's, added below
+        crate::pool_assignments::list_assignments,
+        crate::pool_assignments::assign,
+        crate::pool_assignments::unassign,
         // What a person is asked to answer
         crate::routes::needs_you::get_needs_you,
         // Workflows
@@ -354,10 +359,12 @@ mod tests {
         let (pools, documented): (BTreeSet<_>, BTreeSet<_>) = documented
             .into_iter()
             .partition(|(_, path)| is_pool_path(path));
-        let served = routes_in(include_str!("routes/mod.rs")).unwrap();
+        let mut served = routes_in(include_str!("routes/mod.rs")).unwrap();
+        served.extend(routes_in(include_str!("pool_assignments.rs")).unwrap());
         assert_eq!(
             served, documented,
-            "left: the router in routes/mod.rs, right: the paths in openapi.rs"
+            "left: the routers in routes/mod.rs and pool_assignments.rs, right: the paths in \
+             openapi.rs"
         );
 
         // `pools::router` forwards every path under `/api/pools` to runkon's router, which is

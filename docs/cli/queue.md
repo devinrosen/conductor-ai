@@ -22,7 +22,7 @@ Commands:
   stop     Ask the queue runner to stop starting items and exit. Runs already started keep going, but a stopped runner records none of them ending and merges nothing. To hold the queue and keep the runner up, use `queue pause`
   pause    Pause the queue: the runner keeps running, records the runs that end, resumes runs after a usage limit or a dead engine and keeps its claim, but starts no ticket run and no ticket check. Runs in flight keep going. Stored, so it outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused queue replaces the pause
   resume   End the queue pause: the runner's next poll starts the next item
-  pool     See the queue's pools, with who holds and who waits for a place, and change how many places one has while the runner goes on
+  pool     See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -358,15 +358,17 @@ Options:
 ## conductor queue pool
 
 ```text
-See the queue's pools, with who holds and who waits for a place, and change how many places one has while the runner goes on
+See the queue's pools, with who holds and who waits for a place, and change how many places one has, and which workflows use it, while the runner goes on
 
 Usage: conductor queue pool <COMMAND>
 
 Commands:
-  list   Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow. Needs no running queue runner
-  set    Give a pool another number of places, from the runner's next poll on. The size outlasts `queue stop` + `queue run` and wins over the config until `queue pool reset` or the end of `--for`. Lowering it stops nothing: whoever has a place keeps it until it is done. More `agent` places use up the Claude usage window faster, so that one also prints the latest usage reading
-  reset  Give a pool its size from the config back, as the queue runner last recorded it when it started
-  help   Print this message or the help of the given subcommand(s)
+  list      Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow, and which workflows use it: set live, by the config or built in. Needs no running queue runner
+  set       Give a pool another number of places, from the runner's next poll on. The size outlasts `queue stop` + `queue run` and wins over the config until `queue pool reset` or the end of `--for`. Lowering it stops nothing: whoever has a place keeps it until it is done. More `agent` places use up the Claude usage window faster, so that one also prints the latest usage reading
+  reset     Give a pool its size from the config back, as the queue runner last recorded it when it started
+  assign    Choose the pool in which a workflow's runs take their places, for the runs that start from now on. It outlasts `queue stop` + `queue run` and wins over the config until `queue pool unassign` or the end of `--for`. A run keeps the pool it started with. Of several assignments the most specific wins: a workflow in one repo, a workflow, `*` in one repo, `*`. Prints those that still win over the new one, with the command that changes them
+  unassign  Remove a live assignment, so that the one of the config or the built-in one counts again for the runs that start from now on. Without `--repo` the assignments for single repos stay, and are printed
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help
@@ -376,13 +378,13 @@ Options:
 ## conductor queue pool list
 
 ```text
-Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow. Needs no running queue runner
+Show every pool: its size and where that comes from, and who has or waits for a place, each with its ticket or workflow, and which workflows use it: set live, by the config or built in. Needs no running queue runner
 
 Usage: conductor queue pool list [OPTIONS]
 
 Options:
       --json
-          Output JSON, the same as `GET /api/pools`
+          Output JSON: `pools`, as in `GET /api/pools`, and `assignments`, as in `GET /api/pool-assignments`
 
   -h, --help
           Print help
@@ -424,4 +426,71 @@ Arguments:
 Options:
   -h, --help
           Print help
+```
+
+## conductor queue pool assign
+
+```text
+Choose the pool in which a workflow's runs take their places, for the runs that start from now on. It outlasts `queue stop` + `queue run` and wins over the config until `queue pool unassign` or the end of `--for`. A run keeps the pool it started with. Of several assignments the most specific wins: a workflow in one repo, a workflow, `*` in one repo, `*`. Prints those that still win over the new one, with the command that changes them
+
+Usage: conductor queue pool assign [OPTIONS] <WORKFLOW> <POOL>
+
+Arguments:
+  <WORKFLOW>
+          The workflow, such as `review-pr`, or `*` (quote it) for every workflow without an assignment of its own
+
+  <POOL>
+          The pool, or `none`: those runs take no place. Runs that the queue starts always have a pool
+
+Options:
+      --repo <REPO>
+          Only for runs in this repo
+
+      --runs <RUNS>
+          Which runs: those the queue starts, those started outside it, or all. A run started outside the queue takes one place per agent step, ahead of the queue's own
+
+          Possible values:
+          - queue:   The runs the queue starts
+          - outside: The runs started in any other way
+          - all:     Both
+
+          [default: outside]
+
+      --capacity <N>
+          Give the pool this many places. Needed for a pool that doesn't exist yet; on another it is `queue pool set`, with the same `--for`
+
+      --for <DURATION>
+          Go back to the config's or the built-in assignment by itself after this long: 30m, 2h, 1d (at most 30 days). Without it the assignment lasts until `queue pool unassign`
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor queue pool unassign
+
+```text
+Remove a live assignment, so that the one of the config or the built-in one counts again for the runs that start from now on. Without `--repo` the assignments for single repos stay, and are printed
+
+Usage: conductor queue pool unassign [OPTIONS] <WORKFLOW>
+
+Arguments:
+  <WORKFLOW>
+          The workflow, or `*` (quote it)
+
+Options:
+      --repo <REPO>
+          Remove the assignment for this repo
+
+      --runs <RUNS>
+          For which runs to remove it
+
+          Possible values:
+          - queue:   The runs the queue starts
+          - outside: The runs started in any other way
+          - all:     Both
+
+          [default: all]
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
