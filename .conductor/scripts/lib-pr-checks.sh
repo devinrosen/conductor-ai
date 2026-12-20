@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read a PR's required checks. Source this file after lib-gh-retry.sh:
+# Read a PR's checks. Source this file after lib-gh-retry.sh:
 #   source "$(lib_path lib-pr-checks.sh)"
 #
 # read_required_checks PR_NUMBER [REPO]
@@ -12,40 +12,70 @@
 #   caller's warning; it is only meaningful when CHECKS is empty. Any other failure with no
 #   JSON returns 1 with the reason in CHECKS_ERROR.
 #
+# read_all_checks PR_NUMBER [REPO]
+#   Reads every check, required or not (#4105). Sets ALL_CHECKS to a JSON array of
+#   {name, bucket, link} and returns 0, or returns 1 with the reason in ALL_CHECKS_ERROR, by the
+#   same rules as read_required_checks, whose variables it leaves alone.
+#
 # pr_runs_no_ci BASE_BRANCH
 #   Returns 0 only when .conductor/pipeline.toml on origin/BASE_BRANCH says that the repo's
 #   PRs run no CI (#3812):
 #     [ci]
 #     pr_checks = false   # default: true
-#   The caller then doesn't wait for checks to register. Call it only once the check list was
-#   read and is empty: checks that are reported always count. The base branch is fetched and is
+#   The caller then doesn't wait for checks to register. Call it only once the required checks
+#   were read and either none are reported, or all have passed and only checks that aren't
+#   required would be waited for (the release run's WAIT_ALL_CHECKS, #4105): a required check
+#   that is reported always counts. The base branch is fetched and is
 #   the only place read, never the worktree or the environment, so a PR can't change the setting
 #   for its own merge. Anything else returns 1 (wait): no file, no key or true silently, a
 #   failed fetch or any other value with a note on stderr.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
 
-read_required_checks() {
-  local pr="$1" repo="${2:-}" err_file rc=0
+# _read_pr_checks PR_NUMBER REPO LABEL GH_ARGS...
+#   The gh call and error handling both readers share. GH_ARGS go to gh pr checks and LABEL
+#   names the list in the error. Sets _PR_CHECKS, _PR_CHECKS_ERROR and _PR_CHECKS_NONE (true
+#   when gh said "no checks reported"), and returns as read_required_checks does.
+_read_pr_checks() {
+  local pr="$1" repo="$2" label="$3" err_file rc=0
+  shift 3
   local repo_args=()
   [ -z "${repo}" ] || repo_args=(--repo "${repo}")
-  CHECKS="[]"
-  CHECKS_ERROR=""
-  CHECKS_EMPTY_REASON="no required checks reported"
+  _PR_CHECKS="[]"
+  _PR_CHECKS_ERROR=""
+  _PR_CHECKS_NONE=false
   err_file=$(mktemp "${TMPDIR:-/tmp}/pr_checks_err.XXXXXX")
-  CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} --required --json name,bucket 2>"${err_file}") || rc=$?
-  if ! printf '%s' "${CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
-    CHECKS="[]"
+  _PR_CHECKS=$(gh_retry gh pr checks "${pr}" ${repo_args[@]+"${repo_args[@]}"} "$@" 2>"${err_file}") || rc=$?
+  if ! printf '%s' "${_PR_CHECKS}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    _PR_CHECKS="[]"
     if [ "${rc}" -ne 0 ] && ! grep -qiE '^no (required )?checks reported' "${err_file}"; then
-      CHECKS_ERROR="could not read required checks for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
+      _PR_CHECKS_ERROR="could not read ${label} for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
       rm -f "${err_file}"
       return 1
     fi
     if grep -qi '^no checks reported' "${err_file}"; then
-      CHECKS_EMPTY_REASON="no checks reported"
+      _PR_CHECKS_NONE=true
     fi
   fi
   rm -f "${err_file}"
   return 0
+}
+
+read_required_checks() {
+  local rc=0
+  _read_pr_checks "$1" "${2:-}" "required checks" --required --json name,bucket || rc=$?
+  CHECKS="${_PR_CHECKS}"
+  CHECKS_ERROR="${_PR_CHECKS_ERROR}"
+  CHECKS_EMPTY_REASON="no required checks reported"
+  [ "${_PR_CHECKS_NONE}" = false ] || CHECKS_EMPTY_REASON="no checks reported"
+  return "${rc}"
+}
+
+read_all_checks() {
+  local rc=0
+  _read_pr_checks "$1" "${2:-}" "all checks" --json name,bucket,link || rc=$?
+  ALL_CHECKS="${_PR_CHECKS}"
+  ALL_CHECKS_ERROR="${_PR_CHECKS_ERROR}"
+  return "${rc}"
 }
 
 pr_runs_no_ci() {
