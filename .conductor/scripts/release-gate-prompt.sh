@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # release-gate-prompt.sh — writes the prompt of the `release` workflow's human_review gate (#3842),
 # short enough to decide from on a phone: the version, the PR link, the head the answer is for,
-# each test result, what to check first, the breaking changes, the repo hooks' notes and what
+# the PR's checks (#4105), each test result, what to check first, the breaking changes, the repo hooks' notes and what
 # each answer does. Pure: it reads only the environment and PRIOR_CONTEXTS.
 #
 # Env: VERSION, PR_NUMBER, PR_URL, HEAD_SHA (open-release-pr's release_head_sha), DEFAULT_BRANCH,
 #      MERGE_METHOD, CHECK_BEFORE_MERGE ("" for the default), PRIOR_CONTEXTS, DRY_RUN.
 # Emits release_gate_prompt and release_approved_head (HEAD_SHA): the merge happens only at that
 # head (check-release-head.sh, merge-release.sh, confirm-release-merged.sh).
+# The checks come from the last wait-for-release-checks entry (release_check_lines).
 # Breaking changes come from the last write-release-notes entry; when it didn't run (the PR was
 # already open), the prompt says they weren't checked this time.
 set -euo pipefail
@@ -36,6 +37,7 @@ if [ "${DRY_RUN}" != "true" ]; then
   [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
 fi
 
+CHECKS=$(release_check_lines "${PRIOR_CONTEXTS:-[]}")
 TESTS=$(release_test_lines "${PRIOR_CONTEXTS:-[]}")
 NOTES=$(release_gate_notes "${PRIOR_CONTEXTS:-[]}" | sed 's/^/- /')
 BREAKING=$(jq -r '
@@ -56,6 +58,8 @@ PROMPT=$(cat <<EOF
 Head \`${HEAD_SHA:0:7}\`, to merge into \`${DEFAULT_BRANCH:-the default branch}\` by ${MERGE_METHOD}.
 
 **Check first:** $(release_flat "${CHECK_FIRST}")
+
+${CHECKS}
 
 **Tests:**
 ${TESTS}

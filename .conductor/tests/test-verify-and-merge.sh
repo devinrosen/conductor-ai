@@ -17,9 +17,11 @@ source "$(dirname "$0")/lib.sh"
 #   pr.json       what `gh pr view` prints (merged: state/mergeCommit are overridden once `gh pr merge` ran)
 #   reviews.json  one JSON array: the PR's reviews
 #   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (printed one per line)
-#   checks.json   what `gh pr checks` prints (checks.rc: its exit code, checks.err: its stderr)
+#   checks.json   what `gh pr checks --required` prints (checks.rc: its exit code, checks.err: its stderr)
 #   checks.seq/   instead of checks.json: numbered files (N, N.rc, N.err: its stderr), one consumed per call, the last repeating
-#   checks.calls  written: one line per `gh pr checks`
+#   checks.calls  written: one line per `gh pr checks --required`
+#   all_checks.json, .rc, .err, .seq/, .calls  the same for `gh pr checks` without --required
+#                 (default []), with a counter of its own, all_checks.n
 #   issues/N      the state of issue N (OPEN unless the file says CLOSED)
 #   comments.json existing PR comments (default [])
 #   comment       written: the body of `gh pr comment` (comment_fail makes it fail)
@@ -74,20 +76,22 @@ case "$1 $2" in
     fi
     exit 0 ;;
   "pr checks")
-    echo "$*" >> "$d/checks.calls"
-    if [ -d "$d/checks.seq" ]; then
-      n=$(cat "$d/checks.n" 2>/dev/null || echo 0)
-      last=$(ls "$d/checks.seq" | grep -vE '\.(rc|err)$' | sort -n | tail -1)
+    case " $* " in *" --required "*) f=checks ;; *) f=all_checks ;; esac
+    echo "$*" >> "$d/$f.calls"
+    if [ -d "$d/$f.seq" ]; then
+      n=$(cat "$d/$f.n" 2>/dev/null || echo 0)
+      last=$(ls "$d/$f.seq" | grep -vE '\.(rc|err)$' | sort -n | tail -1)
       [ "$n" -gt "$last" ] && n=$last
-      cat "$d/checks.seq/$n"
-      [ -f "$d/checks.seq/$n.err" ] && cat "$d/checks.seq/$n.err" >&2
-      rc=$(cat "$d/checks.seq/$n.rc" 2>/dev/null || echo 0)
-      echo $((n + 1)) > "$d/checks.n"
+      cat "$d/$f.seq/$n"
+      [ -f "$d/$f.seq/$n.err" ] && cat "$d/$f.seq/$n.err" >&2
+      rc=$(cat "$d/$f.seq/$n.rc" 2>/dev/null || echo 0)
+      echo $((n + 1)) > "$d/$f.n"
       exit "$rc"
     fi
-    cat "$d/checks.json"
-    [ -f "$d/checks.err" ] && cat "$d/checks.err" >&2
-    exit "$(cat "$d/checks.rc" 2>/dev/null || echo 0)" ;;
+    if [ "$f" = all_checks ] && [ ! -f "$d/$f.json" ]; then echo '[]'; exit 0; fi
+    cat "$d/$f.json"
+    [ -f "$d/$f.err" ] && cat "$d/$f.err" >&2
+    exit "$(cat "$d/$f.rc" 2>/dev/null || echo 0)" ;;
   "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
   "api --paginate")
     case "$*" in
@@ -2383,6 +2387,204 @@ new_case
 run_wait DRY_RUN=true
 assert_exit 0
 assert_marker checks_green
+
+# --- wait-for-pr-checks.sh: checks that aren't required (#4105) ---
+
+# The required checks (new_case's checks.json) pass in all of these unless a case says otherwise.
+REQ='{"name":"Clippy","bucket":"pass","link":"https://ci/clippy"},{"name":"Test","bucket":"pass","link":"https://ci/test"},{"name":"Docs","bucket":"skipping","link":"https://ci/docs"}'
+# other NAME BUCKET — one entry for a check that isn't required.
+other() { printf '{"name":"%s","bucket":"%s","link":"https://ci/%s"}' "$1" "$2" "$1"; }
+# all_checks JSON [RC] — every `gh pr checks` without --required answers this.
+all_checks() { echo "$1" > "$stub/all_checks.json"; echo "${2:-0}" > "$stub/all_checks.rc"; }
+# all_seq N JSON — all_checks.seq/N
+all_seq() { mkdir -p "$stub/all_checks.seq"; echo "$2" > "$stub/all_checks.seq/$1"; }
+all_reads() { if [ -f "$stub/all_checks.calls" ]; then wc -l < "$stub/all_checks.calls" | tr -d ' '; else echo 0; fi; }
+run_wait_all() { run_wait WAIT_ALL_CHECKS=true WAIT_TIMEOUT=60 "$@"; }
+
+case_begin "wait: a failing check that isn't required: passes and names it, no wait (#4105)"
+new_case
+all_checks "[$REQ,$(other Schema fail),$(other Preview cancel)]" 1
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 0
+assert_marker checks_green
+assert_context_contains "required checks green on ${head:0:7}; failing, not required: Schema (https://ci/Schema), Preview (https://ci/Preview)"
+assert_jq 'has("check_results") | not'
+assert_eq "1" "$(all_reads)" "reads of all checks"
+assert_no_sleep
+
+case_begin "wait: a pending check that isn't required: passes at once (#4105)"
+new_case
+all_checks "[$REQ,$(other Preview pending)]" 8
+run_wait
+assert_exit 0
+assert_jq ".context == \"required checks green on ${head:0:7}\""
+assert_eq "1" "$(all_reads)" "reads of all checks"
+assert_no_sleep
+
+case_begin "wait: the full list can't be read: a note, and passes (#4105)"
+new_case
+all_checks "" 1
+echo "HTTP 401: bad credentials" > "$stub/all_checks.err"
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_jq ".context == \"required checks green on ${head:0:7}\""
+assert_stderr_contains "Note: could not read all checks for PR #7"
+assert_no_stop_marker
+
+case_begin "wait: no required checks but another one fails: passes after the grace and names it (#4105)"
+new_case
+no_checks "no required checks reported on the 'x' branch"
+all_checks "[$(other Schema fail)]" 1
+run_wait EMPTY_GRACE=0
+assert_exit 0
+assert_marker checks_green
+assert_context_contains "no required checks reported for ${head:0:7}; failing, not required: Schema (https://ci/Schema)"
+assert_stderr_contains "Warning: no required checks reported for PR #7; continuing."
+
+case_begin "wait all: every check passes: the counts, after two equal reads (#4105)"
+new_case
+all_checks "[$REQ,$(other Schema pass)]"
+run_wait_all
+assert_exit 0
+assert_marker checks_green
+assert_jq '.check_results == {total: 4, passed: 3, skipped: 1, failed: [], unfinished: []}'
+assert_eq "2" "$(all_reads)" "reads of all checks"
+
+case_begin "wait all: a failing check that isn't required: passes and reports it (#4105)"
+new_case
+all_checks "[$REQ,$(other Schema fail)]" 1
+run_wait_all
+assert_exit 0
+assert_marker checks_green
+assert_jq '.check_results.failed == [{name: "Schema", link: "https://ci/Schema", bucket: "fail"}] and .check_results.unfinished == []'
+assert_jq '.check_results.total == 4 and .check_results.passed == 2'
+assert_context_contains "failing, not required: Schema (https://ci/Schema)"
+
+case_begin "wait all: a pending check that isn't required is waited for (#4105)"
+new_case
+all_seq 0 "[$REQ,$(other Preview pending)]"
+all_seq 1 "[$REQ,$(other Preview pass)]"
+run_wait_all
+assert_exit 0
+assert_jq '.check_results == {total: 4, passed: 3, skipped: 1, failed: [], unfinished: []}'
+assert_eq "3" "$(all_reads)" "reads of all checks"
+assert_slept
+
+case_begin "wait all: still pending at the time limit: passes and reports it as unfinished (#4105)"
+new_case
+all_checks "[$REQ,$(other Preview pending),$(other Schema fail)]" 8
+run_wait_all WAIT_TIMEOUT=2 POLL_INTERVAL=1
+assert_exit 0
+assert_marker checks_green
+assert_jq '.check_results.unfinished == [{name: "Preview", link: "https://ci/Preview"}]'
+assert_jq '[.check_results.failed[].name] == ["Schema"]'
+assert_context_contains "not finished, not required: Preview (https://ci/Preview)"
+[ "$(all_reads)" -gt 1 ] || fail "expected more than one poll, got $(all_reads)"
+assert_no_stop_marker
+
+case_begin "wait all: a check that registers after the others finished is included (#4105)"
+new_case
+all_seq 0 "[$REQ,$(other Build pending)]"
+all_seq 1 "[$REQ,$(other Build pass)]"
+all_seq 2 "[$REQ,$(other Build pass),$(other Deploy pending)]"
+all_seq 3 "[$REQ,$(other Build pass),$(other Deploy fail)]"
+run_wait_all
+assert_exit 0
+assert_jq '.check_results.total == 5 and [.check_results.failed[].name] == ["Deploy"]'
+assert_eq "5" "$(all_reads)" "reads of all checks"
+
+case_begin "wait all: a failing required check is refused (#4105)"
+new_case
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+run_wait_all
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stop_marker
+assert_eq "0" "$(all_reads)" "reads of all checks"
+
+case_begin "wait all: a required check that fails by the time all are read is refused (#4105)"
+new_case
+all_checks '[{"name":"Clippy","bucket":"pass","link":""},{"name":"Test","bucket":"fail","link":""}]' 1
+run_wait_all
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stop_marker
+
+case_begin "wait all: a required check still running at the time limit is refused (#4105)"
+new_case
+all_checks '[{"name":"Clippy","bucket":"pass","link":""},{"name":"Test","bucket":"pending","link":""}]' 8
+run_wait_all WAIT_TIMEOUT=0
+assert_exit 1
+assert_stderr_contains "required checks still running on ${head:0:7} after"
+assert_stop_marker
+echo '[{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+echo 8 > "$stub/checks.rc"
+run_wait_all WAIT_TIMEOUT=0
+assert_exit 1
+assert_stderr_contains "required checks still running on ${head:0:7} after"
+assert_stop_marker
+
+case_begin "wait all: the base says PRs run no CI and no checks: one read, no wait (#4105)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+no_checks "$NO_CI"
+run_wait_all EMPTY_GRACE=300
+assert_exit 0
+assert_jq '.check_results == {total: 0, passed: 0, skipped: 0, failed: [], unfinished: []}'
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "reads of the required checks"
+assert_eq "0" "$(all_reads)" "reads of all checks"
+assert_no_sleep
+
+case_begin "wait all: the base says PRs run no CI: a pending check that isn't required isn't waited for (#4105)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+no_checks "no required checks reported on the 'x' branch"
+all_checks "[$(other Preview pending)]" 8
+run_wait_all EMPTY_GRACE=300
+assert_exit 0
+assert_jq '[.check_results.unfinished[].name] == ["Preview"]'
+assert_no_sleep
+# The same with required checks that passed.
+rm -f "$stub/checks.rc" "$stub/checks.err"
+echo "$ALL_PASS" > "$stub/checks.json"
+run_wait_all
+assert_exit 0
+assert_jq '[.check_results.unfinished[].name] == ["Preview"]'
+assert_stderr_contains "pr_checks = false; not waiting for checks that aren't required"
+assert_no_sleep
+
+case_begin "wait all: no checks at all: passes after the grace (#4105)"
+new_case
+no_checks "$NO_CI"
+run_wait_all EMPTY_GRACE=1 POLL_INTERVAL=1
+assert_exit 0
+assert_jq '.check_results.total == 0'
+assert_slept
+assert_stderr_contains "Warning: no checks reported for PR #7; continuing."
+
+case_begin "wait all: the full list can't be read: fails, not a refusal (#4105)"
+new_case
+all_checks "" 1
+echo "HTTP 401: bad credentials" > "$stub/all_checks.err"
+run_wait_all
+assert_exit 1
+assert_stderr_contains "could not read all checks for PR #7"
+assert_no_stop_marker
+
+case_begin "wait all: an invalid WAIT_ALL_CHECKS fails; a placeholder is false; a dry run has no check_results (#4105)"
+new_case
+run_wait WAIT_ALL_CHECKS=yes
+assert_exit 1
+assert_stderr_contains "WAIT_ALL_CHECKS must be true or false, got 'yes'"
+assert_no_stop_marker
+run_wait WAIT_ALL_CHECKS='{{wait_all}}'
+assert_exit 0
+assert_jq 'has("check_results") | not'
+run_wait_all DRY_RUN=true
+assert_exit 0
+assert_jq 'has("check_results") | not'
 
 # --- post-verification.sh ---
 
