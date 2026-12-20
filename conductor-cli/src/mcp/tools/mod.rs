@@ -705,6 +705,8 @@ fn all_tools() -> Vec<Tool> {
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
              (any repo; for an item held as not ready, the ones it will wait for once started). Finished (merged, closed and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
+             `delayed_step` is a step of the item's run that takes longer than usual (`level` \
+             `slow`) or also makes no progress (`stalled`), with the reason in `description`. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
              to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
              false otherwise: an answered gate \
@@ -782,17 +784,22 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_queue_wait",
-            "Block until the milestone queue needs a person or has nothing left to run. Reads \
-             only the database. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
+            "Block until the milestone queue needs a person, a step takes longer than \
+             usual, or nothing is left to run. Reads the database, and writes only which slow and \
+             stalled steps it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
              waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
              ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
-             another doesn't count), nothing_to_run, runner_gone (items are left but no runner is \
+             another doesn't count), nothing_to_run, stalled (an agent step is past its usual time \
+             and makes no progress), slow (a step takes longer than usual for its repo), runner_gone (items are left but no runner is \
              running: conductor_queue_run) or timeout (call again). `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
              conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
-             `step_id`; for a failed item \
+             `step_id`; for a stalled or slow one look at `delayed_step` (the step, its time so \
+             far, its limit and why in `description`): nothing was stopped, and each slow step is \
+             returned once, a stalled one again after `[queue] stall_repeat_minutes` (default 30) or after it made progress; for a \
+             failed item \
              conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
              item left failed or unsigned makes the next wait return at once. An item marked as \
              being fixed (conductor_queue_fixing) or waiting for another to merge \

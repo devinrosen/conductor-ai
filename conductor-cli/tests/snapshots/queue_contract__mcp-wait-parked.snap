@@ -6,6 +6,7 @@
           "being_fixed": null,
           "cause": "parked",
           "check": null,
+          "delayed_step": null,
           "id": "<item beta#1>",
           "merge_run_id": null,
           "parked_from": "run",

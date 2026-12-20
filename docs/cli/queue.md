@@ -10,7 +10,7 @@ Usage: conductor queue <COMMAND>
 Commands:
   add      Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
   status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
-  wait     Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left to run, the runner is gone, or the wait times out. Reads only the database
+  wait     Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps it has reported
   remove   Remove tickets from the queue (refused while a run, gate or merge is in flight)
   clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
   move     Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
@@ -107,7 +107,7 @@ Options:
 ## conductor queue wait
 
 ```text
-Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left to run, the runner is gone, or the wait times out. Reads only the database
+Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps it has reported
 
 Usage: conductor queue wait [OPTIONS]
 
@@ -127,11 +127,13 @@ Options:
 Exit codes:
   0  nothing left to run
   2  timeout
+  3  stalled: an agent step is past its usual time and makes no progress
   4  an item's run or merge waits at a gate for a person
   5  an item failed or needs a sign-off (items that only wait behind it don't count)
   6  items are left to run, but the queue runner is not running
+  7  slow: a step takes longer than usual for its repo
 
-A gate goes before a failed item when there are both; the output lists them all. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.
+A gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json

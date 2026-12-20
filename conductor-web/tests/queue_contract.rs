@@ -88,7 +88,8 @@ impl Server {
         let response = self.send(method, path, peer, body).await;
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (status, fx::mask_delays(&body))
     }
 }
 

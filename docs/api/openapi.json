@@ -942,6 +942,14 @@
         ],
         "type": "string"
       },
+      "DelayLevel": {
+        "description": "How far past its usual time a step is.",
+        "enum": [
+          "slow",
+          "stalled"
+        ],
+        "type": "string"
+      },
       "Eligible": {
         "description": "Who may act on a request: only a person, only an agent, or either. Generic: it names no\nconductor type. Nothing claims an `Agent` or `Either` request yet (#3941).",
         "enum": [
@@ -1447,6 +1455,15 @@
           "state"
         ],
         "type": "object"
+      },
+      "LimitSource": {
+        "description": "Where a step's limit comes from.",
+        "enum": [
+          "repo",
+          "all_repos",
+          "default"
+        ],
+        "type": "string"
       },
       "LivePoolSize": {
         "description": "A pool whose size was set live, for `queue status`.",
@@ -2312,6 +2329,92 @@
         ],
         "type": "object"
       },
+      "QueueStatusDelay": {
+        "description": "A running step that is past its limit, also in `queue wait` (#4003). Time the step waited for\na place in a pool, a usage limit or a person doesn't count.",
+        "properties": {
+          "description": {
+            "description": "All of it in words, such as `implement 41 min, limit 36.4 min (p95 18.2 × 2 from 46 alpha\nruns)`.",
+            "type": "string"
+          },
+          "elapsed_secs": {
+            "description": "The step's time so far, without its waits.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_change_at": {
+            "description": "When the agent last made progress: an event or a line in its log. `null` for a script,\nwhose output shows only when it ends.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_change_secs": {
+            "description": "How long ago that was, leaving out time the machine slept just before now.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/components/schemas/DelayLevel",
+            "description": "`slow` is past its limit. `stalled` is an agent step that has also made no progress for\n`[queue] stall_floor_minutes`; a script step is never `stalled`."
+          },
+          "limit_secs": {
+            "description": "The time from which it counts as slow.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "limit_source": {
+            "$ref": "#/components/schemas/LimitSource",
+            "description": "Where the limit comes from: the step's recent runs in the same repo (`repo`) or in all\nrepos (`all_repos`), or the fixed `default` when there are too few."
+          },
+          "p95_secs": {
+            "description": "The 95th percentile of those runs; `null` for the default.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run that has the step (a child's, maybe).",
+            "type": "string"
+          },
+          "samples": {
+            "description": "How many runs `limit_source` had; for the default, the too few in all repos.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "workflow": {
+            "description": "That run's workflow.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "run_id",
+          "workflow",
+          "step_id",
+          "step_name",
+          "started_at",
+          "elapsed_secs",
+          "limit_secs",
+          "limit_source",
+          "samples",
+          "description"
+        ],
+        "type": "object"
+      },
       "QueueStatusGate": {
         "description": "A gate that waits for a person, also in `queue wait`.",
         "properties": {
@@ -2391,6 +2494,17 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "delayed_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusDelay",
+                "description": "The step of the item's run, or of a run below it, that takes longer than usual in its repo\n(#4003); the worst one when there are several, `null` when there is none. `state` and\n`needs_person` don't change for it."
+              }
+            ]
           },
           "id": {
             "type": "string"

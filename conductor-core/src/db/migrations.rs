@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 104;
+pub const LATEST_SCHEMA_VERSION: u32 = 105;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1794,6 +1794,15 @@ fn run_own(conn: &Connection) -> Result<()> {
             bump_version(&tx, 104)?;
         }
         tx.commit()?;
+    }
+
+    // 105: step_delay_reports holds which slow and stalled steps `queue wait` has reported
+    // (#4003). Only a partial schema (in a test) lacks the steps table.
+    if version < 105 {
+        if table_exists(conn, "workflow_run_steps")? {
+            conn.execute_batch(include_str!("migrations/105_step_delay_reports.sql"))?;
+        }
+        bump_version(conn, 105)?;
     }
 
     Ok(())
@@ -4825,5 +4834,42 @@ mod tests {
         assert_eq!(figures("old3"), (Some(3.0), Some(3 * 60_000), None, None));
         assert_eq!(figures("ancient"), (None, None, None, None));
         assert_eq!(figures("broken").1, None);
+    }
+
+    #[test]
+    fn test_migration_105_adds_the_step_delay_reports_idempotently() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 105) };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE step_delay_reports;
+             UPDATE _conductor_meta SET value = '104' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        run(&conn).expect("105 must add the table");
+        let sql_before = table_sql(&conn, "step_delay_reports");
+        for column in [
+            "step_id",
+            "slow_reported_at",
+            "stalled_reported_at",
+            "stalled_last_change_at",
+        ] {
+            assert!(
+                column_exists(&conn, "step_delay_reports", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '104' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("105 must tolerate the existing table");
+        assert_eq!(table_sql(&conn, "step_delay_reports"), sql_before);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 }

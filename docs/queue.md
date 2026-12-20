@@ -295,30 +295,35 @@ conductor queue pool reset agent               # back to the config's size
 ## Waiting for the queue
 
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
-happens that a person or session should know about. It only reads the database: no `gh` calls,
-and no changes to the items. It returns `gate_waiting` or `parked` for exactly the items whose
+happens that a person or session should know about. It makes no `gh` calls and doesn't change the
+items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
+reported. It returns `gate_waiting` or `parked` for exactly the items whose
 `needs_person` is true in `queue status --json`, so an answered gate never makes it return.
 
 | Exit | `outcome` | Returned when |
 |---|---|---|
 | 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person. Items held by the queue pause don't count as left to run (see [Pause and resume](#pause-and-resume)) |
 | 2 | `timeout` | `--timeout` seconds passed |
+| 3 | `stalled` | an agent step is past its usual time and makes no progress (see [Slow and stalled steps](#slow-and-stalled-steps)) |
 | 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
 | 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
+| 7 | `slow` | a step takes longer than usual for its repo |
 
-Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Any other code is an error,
+Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Its 3 is also "stalled", but there
+the run's engine died, and here the engine is alive and a step makes no progress. Any other code is an error,
 such as an unknown repo.
 
 - **Order.** When several apply, a gate goes first, then a failed item or a sign-off, then nothing to
-  run, then the runner, then the timeout. `items` lists all of the first three either way, each
-  with its own `cause`.
+  run, then a stalled step, then a slow one, then the runner, then the timeout. `items` lists all of
+  the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
-  `parked`, `dependency`, `left_to_run` or `paused`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
-  `run_status`, as in `queue status`. The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
+  `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
+  The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
   `already fixed:` instead of `failed:` for the last.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
@@ -344,6 +349,50 @@ such as an unknown repo.
 The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`) returns the same JSON. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
+### Slow and stalled steps
+
+A run can be alive and still get nowhere: an agent that hangs, or a script that waits for something
+that never comes. So each running step is compared with how long it usually takes (#4003).
+
+- **Its limit** is the 95th percentile (p95) of the step's recent runs, times `stall_margin`, and
+  never below `stall_floor_minutes`. Its recent runs are those of the same step in the same workflow
+  and repo, from the last `stall_window_days`, at most the last `stall_max_samples`. Each retry and
+  loop round counts on its own. Failed, stopped, dry and resumed runs, and runs that hit a usage
+  limit, are left out.
+- **With little history,** under `stall_min_samples` runs in the repo, the step's runs in all repos
+  count. With too few there too, the limit is `stall_default_minutes`.
+- **`slow`** is a step past its limit. **`stalled`** is an agent step past its limit that has also
+  made no progress for `stall_floor_minutes`: no agent event, and nothing written to its log. A
+  script's output shows only when it ends, so a script is only ever `slow`.
+- **Waiting doesn't count.** Time spent waiting for a place in a pool, a usage limit or a person is
+  in neither the step's time nor its history, and a step that waits for a person isn't reported.
+- **One hang gives one report.** A `call workflow` step isn't checked itself, only the steps of the
+  child run, and the report names the inner step and its run.
+- **The machine's sleep** is never taken for a stall. It does count in a step's time so far, so a
+  step can be `slow` after the machine slept through it.
+
+`queue wait` returns for a `slow` step once, and for a `stalled` one again every
+`stall_repeat_minutes` while it lasts, or when the step made progress and then stalled again. What was
+reported is stored, so all watchers, CLI and MCP, share it, and two of them don't report the same
+thing. An item with several such steps is listed with the worst one; the next wait returns the next.
+A gate, a failure or an empty queue goes first and uses up no report.
+
+The wait only reports: the run goes on, and stopping or resuming it is up to you. Every report says
+which limit applied and why:
+
+```text
+slow: my-repo#41 (running): implement 41 min, limit 36.4 min (p95 18.2 × 2 from 46 my-repo runs)
+  run: 01KKFYDVE7F0X5KPR9Q7CX6SJ3
+  step ID: 01KKFYE0B2M7T4W8ZC5N9HQJRD
+  next: conductor workflow step-log 01KKFYDVE7F0X5KPR9Q7CX6SJ3 implement
+```
+
+`queue status` shows the delay of each item in the WAITS ON column, reported or not, and in the
+JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `step_id`, `step_name`,
+`started_at`, `elapsed_secs`, `limit_secs`, `limit_source` (`repo`, `all_repos` or `default`),
+`p95_secs`, `samples`, `last_change_at`, `last_change_secs` and `description`. The item's `state` and
+`needs_person` don't change.
+
 ## Config
 
 ```toml
@@ -352,6 +401,13 @@ max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its
                      # its agent steps and while it waits at a human gate. 0 counts as 1.
                      # Change it without a restart: conductor queue pool set agent <n>
 poll_secs = 10       # seconds between polls
+stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
+stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
+stall_window_days = 90      # runs older than this don't count toward the usual time
+stall_max_samples = 50      # nor do any but the latest this many
+stall_min_samples = 20      # with fewer in the repo use all repos, and with fewer there the default
+stall_default_minutes = 45  # the limit of a step with too little history
+stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays stalled
 
 [queue.pools]        # places in the pools that repos name for their own steps
 simulator = 1        # 0 counts as 1; a pool that isn't listed has one place
@@ -363,7 +419,12 @@ auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0
 queue_check = false  # don't check this repo's tickets before they start (default: checked)
 ```
 
-The runner reads `[queue]`, `[queue.pools]` and `auto_resume_limit` when it starts: stop it and start
+The `stall_*` keys are for [slow and stalled steps](#slow-and-stalled-steps). `queue wait` and `queue
+status` read them, not the runner, so a change applies from the next command or MCP call; the web server
+reads the config when it starts. A margin below 1, a 0 in any other of them, or a
+`stall_min_samples` above `stall_max_samples` is an error in the config.
+
+The runner reads the rest of `[queue]`, `[queue.pools]` and `auto_resume_limit` when it starts: stop it and start
 it again after a change. To change a size without a restart, set it
 [live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool taken
 out of `[queue.pools]` has one place again from then on.

@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (103 migrations)
+%% Entity-relationship diagram for conductor.db (104 migrations)
 erDiagram
 
     _conductor_meta {
@@ -169,6 +169,13 @@ erDiagram
         text created_at
         bool allow_agent_issue_creation
         text runtime_overrides
+    }
+
+    step_delay_reports {
+        text step_id FK
+        text slow_reported_at
+        text stalled_reported_at
+        text stalled_last_change_at
     }
 
     ticket_checks {
@@ -373,3 +380,4 @@ erDiagram
     workflow_runs ||--o{ workflow_run_waits : "waits"
     workflow_runs ||--o| workflow_runs : "parent"
     workflow_run_steps ||--o| agent_runs : "spawns"
+    workflow_run_steps ||--o| step_delay_reports : "reported as"
