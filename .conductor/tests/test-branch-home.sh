@@ -43,9 +43,11 @@ make_checkout() {
 # setup HOME CHECKOUT — run branch_home_setup there; STDOUT holds
 # "rc|mode|CONDUCTOR_HOME|copy schema|copy marker|copy config" then the note, and
 # the copy is left in place for the case to inspect (it is under the scratch tmp).
+# STUB_VC, when set, is split into the VC_CONDUCTOR array (arrays can't be exported).
 setup() {
   STDOUT=$(cd "$2" && CONDUCTOR_HOME="$1" bash -c '
     source "$SCRIPTS/lib-branch-home.sh"
+    [ -z "${STUB_VC:-}" ] || read -ra VC_CONDUCTOR <<< "$STUB_VC"
     branch_home_setup; rc=$?
     v=""; m=""; c=""
     if [ "$BRANCH_HOME_MODE" = copy ]; then
@@ -176,6 +178,24 @@ home=$(make_home 89)
 setup_with "STUB_OLD=1" "$home" "$(make_checkout 89)"
 assert_eq "1|unknown|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
 case "$(note)" in *"could not read"*"unrecognized subcommand"*) ;; *) fail "note: $(note)" ;; esac
+
+# The two answer differently, so the mode tells which one was asked.
+vc_raised="env STUB_QUEUE_SCHEMA=8 STUB_POOL_SCHEMA=3 $STUB_DIR/conductor"
+smoke_equal="env STUB_QUEUE_SCHEMA=7 STUB_POOL_SCHEMA=3 $STUB_DIR/conductor"
+
+case_begin "without SMOKE_CONDUCTOR, VC_CONDUCTOR is asked for the build's versions"
+home=$(make_home 89 7 3)
+unset SMOKE_CONDUCTOR
+STUB_VC="$vc_raised" setup "$home" "$(make_checkout 89)"
+export SMOKE_CONDUCTOR="$STUB_DIR/conductor"
+assert_eq "0|copy" "$(field 1)|$(field 2)" "rc|mode"
+case "$(note)" in *"runkon-queue schema 7 to 8"*) ;; *) fail "note: $(note)" ;; esac
+rm -rf "$(cat "$CLEANUP_LIST")"
+
+case_begin "SMOKE_CONDUCTOR wins over VC_CONDUCTOR"
+home=$(make_home 89 7 3)
+SMOKE_CONDUCTOR="$smoke_equal" STUB_VC="$vc_raised" setup "$home" "$(make_checkout 89)"
+assert_eq "0|real|$home" "$(field 1)|$(field 2)|$(field 3)" "rc|mode|home"
 
 case_begin "an answer that isn't a list of versions is unknown"
 home=$(make_home 89)
