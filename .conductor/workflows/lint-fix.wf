@@ -7,9 +7,18 @@ workflow lint-fix {
     group       = "Development"
   }
 
+  // "defer": analyze-lint leaves code that doesn't compile to the caller's checks.
+  // verify.wf passes it (#4113); every other caller fixes all failures here.
+  inputs {
+    compile_errors default = ""
+  }
+
   script analyze-lint {
     run = ".conductor/scripts/analyze-lint.sh"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+    env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      LINT_COMPILE_ERRORS = "{{compile_errors}}"
+    }
   }
 
   // Each iteration fixes, then re-analyzes, so the `while` condition (and the
@@ -31,7 +40,14 @@ workflow lint-fix {
   // rather than retrying the same tree until max_iterations (#3667). The check
   // runs after reanalyze-lint, so a no-op round whose re-lint passes ends the
   // loop normally. max_iterations still bounds rounds that change the tree
-  // without converging. Resume after a stop with --from-step workflow:lint-fix.
+  // without converging. After a stop, fix the cause and resume the root run with
+  // --from-step set to its own step that was running when it stopped, the outermost
+  // call that led there. A run of lint-fix itself: --from-step analyze-lint (see
+  // lint-fix-progress.sh). Under verify-and-merge, push the fix and start a new run instead.
+  //
+  // lint-fix-done is the last step only after a successful fix, so a caller reads
+  // lint-fix.lint_fixed (#4113). With clean lint, analyze-lint is the last step
+  // and the marker is absent.
   if analyze-lint.has_lint_errors {
     do {
       max_iterations = 3
@@ -51,7 +67,10 @@ workflow lint-fix {
 
       script reanalyze-lint {
         run = ".conductor/scripts/analyze-lint.sh"
-        env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+        env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      LINT_COMPILE_ERRORS = "{{compile_errors}}"
+    }
       }
 
       if reanalyze-lint.has_lint_errors {
@@ -64,5 +83,10 @@ workflow lint-fix {
         }
       }
     } while reanalyze-lint.has_lint_errors
+
+    script lint-fix-done {
+      run = ".conductor/scripts/lint-fix-progress.sh"
+      env = { LINT_FIX_MODE = "done" }
+    }
   }
 }

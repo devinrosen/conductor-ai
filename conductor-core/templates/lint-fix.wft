@@ -1,7 +1,7 @@
 ---
 name: lint-fix
 description: Run the repo's linter, analyze errors, apply fixes, and re-verify until clean
-version: "1.0.0"
+version: "1.1.0"
 target_types:
   - worktree
 hints:
@@ -10,6 +10,8 @@ hints:
   - Check package.json scripts, Makefile, or justfile for existing lint/fix targets the script can delegate to
   - Look at CI config to find the exact lint flags used (e.g. -D warnings for Rust) so the script matches CI behavior exactly
   - If the repo has auto-fixable lint rules (eslint --fix, ruff --fix, cargo clippy --fix), consider running auto-fix before calling the agent
+  - 'Write .conductor/scripts/lint-fix-done.sh to exit 0 and print a <<<FLOW_OUTPUT>>> block holding {"markers": ["lint_fixed"], "context": "lint passes"} and <<<END_FLOW_OUTPUT>>>. The base verify workflow reads lint-fix.lint_fixed and runs the formatter before its checks'
+  - 'The base verify workflow passes the input compile_errors = "defer". For a compiled language, declare it and have analyze-lint report no lint error when the code does not compile, so the fix-verify agent gets it'
   - Consider whether max_iterations = 3 is sufficient — some repos with generated code may need more passes
 ---
 workflow lint-fix {
@@ -41,5 +43,10 @@ workflow lint-fix {
         run = ".conductor/scripts/analyze-lint.sh"
       }
     } while reanalyze-lint.has_lint_errors
+
+    // The last step only after a successful fix: emits lint_fixed.
+    script lint-fix-done {
+      run = ".conductor/scripts/lint-fix-done.sh"
+    }
   }
 }
