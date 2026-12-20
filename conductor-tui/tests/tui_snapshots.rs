@@ -382,6 +382,7 @@ fn snap_workflow_run_detail_with_steps() {
         usage_limit: None,
         stop_reason: None,
         figures: Default::default(),
+        waits_so_far: Default::default(),
     };
 
     let steps = vec![
@@ -527,6 +528,7 @@ fn snap_workflow_run_detail_ticket_targeted() {
         usage_limit: None,
         stop_reason: None,
         figures: Default::default(),
+        waits_so_far: Default::default(),
     };
 
     state.selected_workflow_run_id = Some(run.id.clone());

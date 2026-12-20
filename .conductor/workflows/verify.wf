@@ -1,10 +1,19 @@
-// Verify: run the checks, fix what fails, and stop the run when failures remain.
+// Verify: fix lint, run the checks, fix what fails, and stop the run when failures remain.
 //
 // Contract (a repo replaces this whole workflow by shipping its own
 // .conductor/workflows/verify.wf; see pipeline/README.md, "Replaceable workflows"):
 //   - Success means the checks pass and every fix is committed.
 //   - Unfixed failures FAIL the workflow, which fails the caller's step and so the run.
 //     Callers read no marker, so a replacement needs no `has_failures` of its own.
+//   - lint-fix runs first (#4113), so a lint error is fixed by its cheap agent before any
+//     build or test. Clean lint calls no agent. When it fixed something, its last step
+//     emits `lint_fixed` and the formatter runs before the checks. A lint error it can't
+//     fix fails this workflow. To resume, fix the cause and resume the root run with
+//     --from-step set to its own step that was running when it stopped, the outermost call
+//     that led there (e.g. workflow:verify, workflow:iterate-pr). A run of verify itself:
+//     workflow:lint-fix. Under verify-and-merge, push the fix and start a new run instead.
+//     Code that doesn't compile is not a lint error here (compile_errors = "defer"):
+//     it goes on to verify and fix-verify.
 //   - A step named `verify` whose structured output has verify.sh's shape (`passed`,
 //     `checks`, `smokes`) feeds the PR body's ## Verification and ## Smokes. Optional.
 //   - That step may also emit `fix_checks` (#3990), the Markdown list of build, lint and
@@ -17,10 +26,23 @@
 workflow verify {
   meta {
     title       = "Verify"
-    description = "Run the checks, fix failures with up to two fix-verify attempts, and fail the run when failures remain"
+    description = "Fix lint errors, run the checks, fix failures with up to two fix-verify attempts, and fail the run when failures remain"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
+  }
+
+  call workflow lint-fix {
+    inputs { compile_errors = "defer" }
+  }
+
+  if lint-fix.lint_fixed {
+    script fmt-fix-post-lint {
+      run = ".conductor/scripts/fmt-fix.sh"
+      env = {
+        FMT_FIX_ALLOW_FAILURE = "1"
+      }
+    }
   }
 
   script verify {

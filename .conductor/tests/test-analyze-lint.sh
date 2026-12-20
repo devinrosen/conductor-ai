@@ -18,6 +18,9 @@ case "$1" in
     # the configured conductor command: fails while run_fail exists
     [ -f "$STUB_DIR/run_fail" ] && { echo "run failed"; exit 1; }
     ;;
+  check)
+    [ -f "$STUB_DIR/check_fail" ] && { echo "error[E0308]: mismatched types"; exit 101; }
+    ;;
   clippy)
     [ -f "$STUB_DIR/clippy_fail" ] && { echo "error: clippy stub failure"; exit 1; }
     ;;
@@ -37,7 +40,7 @@ export PATH="$STUB_DIR/bin:$PATH"
 # then a feature branch; cd's into it.
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/calls" "$STUB_DIR/run_fail" "$STUB_DIR/clippy_fail" "$STUB_DIR/conductor_fail"
+  rm -f "$STUB_DIR/calls" "$STUB_DIR/run_fail" "$STUB_DIR/clippy_fail" "$STUB_DIR/check_fail" "$STUB_DIR/conductor_fail"
   printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
   commit_file "$repo" README.md base init
   [ "$1" = NONE ] || commit_file "$repo" .conductor/verify.toml "$1" config
@@ -98,6 +101,42 @@ touch "$STUB_DIR/clippy_fail"
 lint
 assert_marker has_lint_errors
 assert_context_contains "clippy:beta"
+
+defer_lint() { run_script analyze-lint.sh FEATURE_BASE_BRANCH=main LINT_COMPILE_ERRORS=defer; }
+
+case_begin "defer: clippy failing on code that doesn't compile is left to verify"
+new_repo NONE
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+touch "$STUB_DIR/clippy_fail" "$STUB_DIR/check_fail"
+defer_lint
+assert_exit 0
+assert_no_markers
+assert_context_contains "does not compile (clippy:beta)"
+has_call "cargo check -p beta --all-targets" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "defer: a lint error in code that compiles is still has_lint_errors"
+new_repo NONE
+commit_file "$repo" docs/x.md "docs" change
+touch "$STUB_DIR/clippy_fail"
+defer_lint
+assert_marker has_lint_errors
+has_call "cargo check --workspace --all-targets" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "defer: cargo check gets clippy_args without --no-deps"
+new_repo 'clippy_args = ["--all-features", "--no-deps"]'
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+touch "$STUB_DIR/clippy_fail" "$STUB_DIR/check_fail"
+defer_lint
+assert_no_markers
+has_call "cargo check -p beta --all-targets --all-features" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "without defer, code that doesn't compile is has_lint_errors and cargo check doesn't run"
+new_repo NONE
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+touch "$STUB_DIR/clippy_fail" "$STUB_DIR/check_fail"
+lint
+assert_marker has_lint_errors
+if grep -q '^cargo check' "$STUB_DIR/calls"; then fail "cargo check ran"; fi
 
 PRE_MISSING='[prebuild]
 command = "touch built-marker"
@@ -232,6 +271,19 @@ assert_marker has_lint_errors
 assert_context_contains "lint: lint-fail swiftlint --strict"
 assert_context_contains "Command: lint-fail swiftlint --strict"
 assert_context_contains "Trailing Whitespace Violation"
+no_cargo
+
+case_begin "commands: a lint failure is found without calling the build or test command"
+new_repo '[commands]
+build = "lint-ok build"
+test = ["lint-ok test"]
+lint = ["lint-fail swiftlint"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_marker has_lint_errors
+has_call "lint-fail swiftlint" || fail "calls: $(cat "$STUB_DIR/calls")"
+if has_call "lint-ok build"; then fail "the build command ran"; fi
+if has_call "lint-ok test"; then fail "the test command ran"; fi
 no_cargo
 
 case_begin "commands: a report-only lint command (|| true) passes"

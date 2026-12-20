@@ -52,7 +52,11 @@ assert_exit_nonzero
 assert_stderr_contains "made no change in round 1"
 assert_stderr_contains "$IMPL"
 assert_stderr_contains "FAIL: clippy again"
-assert_stderr_contains "--from-step workflow:lint-fix"
+assert_stderr_contains "the outermost call that led here"
+for step in workflow:verify workflow:iterate-pr analyze-lint workflow:lint-fix; do
+  assert_stderr_contains "--from-step $step"
+done
+assert_stderr_contains "Under verify-and-merge, push the fix and start a new run instead."
 
 case_begin "check accepts structured_output as an object"
 pc=$({ entry lint-fix-snapshot 0 "$LINT" "$snap"; entry lint-fix-impl 0 "$IMPL"; entry reanalyze-lint 0 "$RELINT"; } | arr | jq -c 'map(if .step == "lint-fix-snapshot" then .structured_output |= fromjson else . end)')
@@ -115,6 +119,14 @@ for input in "" "not json" "null" '{"step":"lint-fix-snapshot"}'; do
   run_script lint-fix-progress.sh LINT_FIX_MODE=check PRIOR_CONTEXTS="$input"
   assert_exit 0
   assert_no_markers
+done
+
+case_begin "done emits lint_fixed, whatever PRIOR_CONTEXTS holds"
+for input in "$(entry analyze-lint 0 "$LINT" | arr)" "" "not json"; do
+  run_script lint-fix-progress.sh LINT_FIX_MODE=done PRIOR_CONTEXTS="$input"
+  assert_exit 0
+  assert_marker lint_fixed
+  assert_context_contains "lint passes"
 done
 
 case_begin "an unknown mode fails"
