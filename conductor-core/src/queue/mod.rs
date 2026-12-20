@@ -126,8 +126,8 @@ pub use person::{
 pub(crate) use pool_wait::waits_for_place;
 pub use pool_wait::WaitingForSlot;
 pub use readiness::{
-    evaluate, refresh, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
-    WaitingForMerge, WaitingOn,
+    evaluate, refresh, run_lag, snapshot, snapshot_with_limits, GhMergeLookup, MergeLookup,
+    Readiness, StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use retry::{
     retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,

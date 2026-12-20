@@ -56,7 +56,7 @@ use super::{
 use crate::config::{Config, QueueConfig};
 use crate::error::Result;
 use crate::waits::PersonRequest;
-use crate::workflow::step_delay::{self, DelayLevel, StepDelay, StepDelays};
+use crate::workflow::step_delay::{self, DelayLevel, StepDelay, StepDelays, StepLimits};
 use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 /// How a wait ended. Maps to the `conductor queue wait` exit code.
@@ -71,10 +71,9 @@ pub enum QueueWaitOutcome {
     Parked,
     /// Items are left to run, but no runner is running.
     RunnerGone,
-    /// A running agent step is past its usual time and stopped making progress (#4003).
-    Stalled,
-    /// A running step is past its usual time (#4003).
-    Slow,
+    /// A running step is past its usual time (#4003): `stalled` or `slow`.
+    #[serde(untagged)]
+    Delayed(DelayLevel),
 }
 
 impl QueueWaitOutcome {
@@ -84,11 +83,11 @@ impl QueueWaitOutcome {
         match self {
             Self::NothingToRun => 0,
             Self::Timeout => 2,
-            Self::Stalled => 3,
+            Self::Delayed(DelayLevel::Stalled) => 3,
             Self::GateWaiting => 4,
             Self::Parked => 5,
             Self::RunnerGone => 6,
-            Self::Slow => 7,
+            Self::Delayed(DelayLevel::Slow) => 7,
         }
     }
 
@@ -99,8 +98,7 @@ impl QueueWaitOutcome {
             Self::GateWaiting => "gate_waiting",
             Self::Parked => "parked",
             Self::RunnerGone => "runner_gone",
-            Self::Stalled => "stalled",
-            Self::Slow => "slow",
+            Self::Delayed(level) => level.as_str(),
         }
     }
 }
@@ -146,10 +144,9 @@ pub enum QueueWaitCause {
     LeftToRun,
     /// Held by the queue pause (#4040): it goes on once the queue is resumed.
     Paused,
-    /// A step of its run is past its usual time with no progress (#4003).
-    Stalled,
-    /// A step of its run is past its usual time (#4003).
-    Slow,
+    /// A step of its run is past its usual time (#4003): `stalled` or `slow`.
+    #[serde(untagged)]
+    Delayed(DelayLevel),
 }
 
 impl QueueWaitCause {
@@ -197,7 +194,7 @@ pub struct QueueWaitItem {
     pub run_status: Option<WorkflowRunStatus>,
     /// The place that the item's run waits for, as `queue status` reports it (#3801).
     pub waiting_for_slot: Option<WaitingForSlot>,
-    /// The reported step, for [`QueueWaitCause::Stalled`] and [`QueueWaitCause::Slow`].
+    /// The reported step, for [`QueueWaitCause::Delayed`].
     pub delayed_step: Option<StepDelay>,
 }
 
@@ -331,8 +328,7 @@ fn evaluate(
             QueueWaitCause::Dependency
             | QueueWaitCause::LeftToRun
             | QueueWaitCause::Paused
-            | QueueWaitCause::Stalled
-            | QueueWaitCause::Slow => &mut others,
+            | QueueWaitCause::Delayed(_) => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
         list.push(QueueWaitItem {
@@ -408,14 +404,11 @@ fn claim_delays(
             })
         });
         let Some(step) = step else { continue };
-        item.cause = match step.level {
-            DelayLevel::Stalled => QueueWaitCause::Stalled,
-            DelayLevel::Slow => QueueWaitCause::Slow,
-        };
+        item.cause = QueueWaitCause::Delayed(step.level);
         item.delayed_step = Some(step);
         reported.push(item);
     }
-    reported.sort_by_key(|item| item.cause != QueueWaitCause::Stalled);
+    reported.sort_by_key(|item| item.cause != QueueWaitCause::Delayed(DelayLevel::Stalled));
     reported
 }
 
@@ -467,7 +460,8 @@ fn wait_with(
     // `Instant` doesn't advance while the host sleeps, so the grace only counts time the
     // runner could have written a heartbeat.
     let mut silent_since: Option<Instant> = None;
-    let mut delays = StepDelays::new(&config.queue);
+    let mut limits = StepLimits::default();
+    let mut delays = StepDelays::new(&config.queue, &mut limits);
     loop {
         // The items are read before the runner. A runner that ends between the two reads leaves
         // them as they are here, or the next poll sees them.
@@ -485,12 +479,8 @@ fn wait_with(
         let timed_out = opts.timeout.is_some_and(|t| started.elapsed() >= t);
         let (outcome, items) = match evaluation.outcome {
             _ if !reported.is_empty() => {
-                let outcome = if reported[0].cause == QueueWaitCause::Stalled {
-                    QueueWaitOutcome::Stalled
-                } else {
-                    QueueWaitOutcome::Slow
-                };
-                (Some(outcome), reported)
+                let level = reported[0].delayed_step.as_ref().map(|d| d.level);
+                (level.map(QueueWaitOutcome::Delayed), reported)
             }
             Some(outcome) if !held || outcome != QueueWaitOutcome::RunnerGone => {
                 (Some(outcome), evaluation.items)
@@ -628,7 +618,7 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 let lag = w.run_lag().map(|l| format!("; {l}")).unwrap_or_default();
                 out.push_str(&format!("left to run: {label} ({}{lag})\n", w.item.state));
             }
-            (QueueWaitCause::Stalled | QueueWaitCause::Slow, _) => {
+            (QueueWaitCause::Delayed(_), _) => {
                 // Both always have their step.
                 if let Some(d) = &w.delayed_step {
                     out.push_str(&format!(
@@ -859,11 +849,11 @@ mod tests {
         let codes = [
             (QueueWaitOutcome::NothingToRun, 0),
             (QueueWaitOutcome::Timeout, 2),
-            (QueueWaitOutcome::Stalled, 3),
+            (QueueWaitOutcome::Delayed(DelayLevel::Stalled), 3),
             (QueueWaitOutcome::GateWaiting, 4),
             (QueueWaitOutcome::Parked, 5),
             (QueueWaitOutcome::RunnerGone, 6),
-            (QueueWaitOutcome::Slow, 7),
+            (QueueWaitOutcome::Delayed(DelayLevel::Slow), 7),
         ];
         for (outcome, code) in codes {
             assert_eq!(outcome.exit_code(), code);
@@ -1536,8 +1526,8 @@ mod tests {
         // Another repo's wait neither returns it nor uses up its report.
         assert_eq!(f.wait(&["beta"]).outcome, QueueWaitOutcome::Timeout);
         let s = f.wait(&[]);
-        assert_eq!(s.outcome, QueueWaitOutcome::Slow);
-        assert_eq!(causes(&s), [("alpha#2".to_string(), QueueWaitCause::Slow)]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
+        assert_eq!(causes(&s), [("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Slow))]);
         assert_eq!(s.items[0].run_id(), Some("run2"));
 
         let json = wait_json(&s);
@@ -1584,12 +1574,12 @@ mod tests {
         working(&f, "alpha#1", "run1", "script", 600);
         working(&f, "alpha#2", "run2", "actor", 60);
         let s = f.wait(&[]);
-        assert_eq!(s.outcome, QueueWaitOutcome::Stalled);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
         assert_eq!(
             causes(&s),
             [
-                ("alpha#2".to_string(), QueueWaitCause::Stalled),
-                ("alpha#1".to_string(), QueueWaitCause::Slow),
+                ("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Stalled)),
+                ("alpha#1".to_string(), QueueWaitCause::Delayed(DelayLevel::Slow)),
             ]
         );
         let json = wait_json(&s);
@@ -1615,7 +1605,7 @@ mod tests {
         let s = f.wait(&[]);
         assert_eq!(
             causes(&s),
-            [("alpha#2".to_string(), QueueWaitCause::Stalled)]
+            [("alpha#2".to_string(), QueueWaitCause::Delayed(DelayLevel::Stalled))]
         );
     }
 
@@ -1637,7 +1627,7 @@ mod tests {
         );
         for step in ["build", "verify"] {
             let s = f.wait(&[]);
-            assert_eq!(s.outcome, QueueWaitOutcome::Slow);
+            assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
             assert_eq!(s.items.len(), 1);
             assert_eq!(s.items[0].delayed_step.as_ref().unwrap().step_name, step);
         }
@@ -1656,7 +1646,7 @@ mod tests {
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::GateWaiting);
 
         f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
-        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Stalled);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
     }
 
     #[test]
@@ -1664,7 +1654,7 @@ mod tests {
         let f = Fixture::new();
         working(&f, "alpha#1", "run1", "actor", 600);
         f.no_runner();
-        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Stalled);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
         assert!(wait_json(&s)["items"][0]["delayed_step"].is_null());
@@ -1684,7 +1674,7 @@ mod tests {
             .execute_batch("ALTER TABLE hidden RENAME TO step_delay_reports")
             .unwrap();
         let s = f.wait(&[]);
-        assert_eq!(s.outcome, QueueWaitOutcome::Slow);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
         assert_eq!(wait_json(&s)["items"][0]["state"], "merging");
     }
 

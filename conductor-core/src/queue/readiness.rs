@@ -38,7 +38,7 @@ use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
 };
-use crate::workflow::step_delay::{StepDelay, StepDelays};
+use crate::workflow::step_delay::{StepDelay, StepDelays, StepLimits};
 use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRunStatus};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
@@ -908,7 +908,13 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, config, rows, blockers))
+    Ok(status_entries(
+        conn,
+        config,
+        rows,
+        blockers,
+        &mut StepLimits::default(),
+    ))
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
@@ -931,6 +937,16 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 /// whether it was closed as completed isn't stored.) An item the ready check held as not ready
 /// gets its `waiting_on` the same way, and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
+    snapshot_with_limits(conn, config, &mut StepLimits::default())
+}
+
+/// [`snapshot`] for a caller that polls: it keeps `limits` between calls, so that the history of
+/// a long-running step isn't read every time.
+pub fn snapshot_with_limits(
+    conn: &Connection,
+    config: &Config,
+    limits: &mut StepLimits,
+) -> Result<Vec<StatusEntry>> {
     let stores = Stores::on(conn)?;
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
@@ -949,7 +965,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, config, rows, blockers))
+    Ok(status_entries(conn, config, rows, blockers, limits))
 }
 
 /// Join the items of `rows`, whose states are settled, with their `blockers` (one list per item) and the
@@ -961,6 +977,7 @@ fn status_entries(
     config: &Config,
     rows: Vec<Row>,
     blockers: Vec<Vec<WaitingOn>>,
+    limits: &mut StepLimits,
 ) -> Vec<StatusEntry> {
     let now = Utc::now();
     let (items, next_phases): (Vec<QueueItem>, Vec<Option<PhaseName>>) = rows
@@ -1015,7 +1032,7 @@ fn status_entries(
         .iter()
         .map(|item| own_run_usage_limit(conn, item))
         .collect();
-    let mut delays = StepDelays::new(&config.queue);
+    let mut delays = StepDelays::new(&config.queue, limits);
     let awake = crate::process_utils::awake_for();
     let mut entries: Vec<StatusEntry> = items
         .into_iter()

@@ -171,7 +171,7 @@ pub use step_attempts::{
     step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
     step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
-pub use step_delay::{DelayLevel, LimitSource, StepDelay, StepLimit};
+pub use step_delay::{DelayLevel, LimitSource, StepDelay, StepLimit, StepLimits};
 pub use step_log::{
     render_step_log, resolve_step_log_target, running_step_progress, StepLogMode, StepLogSource,
     StepLogTarget,

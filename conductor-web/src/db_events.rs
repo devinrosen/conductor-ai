@@ -26,6 +26,7 @@ use conductor_core::notify::{
 };
 use conductor_core::queue::{self, runner, QueueStatus};
 use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
+use conductor_core::workflow::StepLimits;
 use rusqlite::Connection;
 
 use crate::events::ConductorEvent;
@@ -201,6 +202,8 @@ fn gate_kind(
 #[derive(Default)]
 pub struct QueueWatcher {
     last: Option<QueueStatus>,
+    /// Kept between polls, so that step history isn't read on each one.
+    limits: StepLimits,
 }
 
 impl QueueWatcher {
@@ -208,7 +211,7 @@ impl QueueWatcher {
     /// poll only records the queue, and a failed one keeps the last record. Nothing is stored.
     pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
         let mut status = QueueStatus::new(
-            &queue::snapshot(conn, config)?,
+            &queue::snapshot_with_limits(conn, config, &mut self.limits)?,
             &runner::runner_status(conn)?,
         );
         // It moves on every poll of a live runner; `running` says when it gets too old.

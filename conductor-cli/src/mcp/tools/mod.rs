@@ -798,7 +798,7 @@ fn all_tools() -> Vec<Tool> {
              conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
              `step_id`; for a stalled or slow one look at `delayed_step` (the step, its time so \
              far, its limit and why in `description`): nothing was stopped, and each slow step is \
-             returned once, a stalled one again after 30 minutes or after it made progress; for a \
+             returned once, a stalled one again after `[queue] stall_repeat_minutes` (default 30) or after it made progress; for a \
              failed item \
              conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
              item left failed or unsigned makes the next wait return at once. An item marked as \

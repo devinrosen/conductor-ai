@@ -196,19 +196,26 @@ fn minutes_ms(minutes: u32) -> i64 {
     i64::from(minutes) * 60_000
 }
 
-/// Finds the delayed steps of runs. It keeps each step's limit, so a caller that polls reads a
-/// step's history once.
+/// How long, in minutes, a step's limit is kept before its history is read again.
+const LIMIT_TTL_MINUTES: i64 = 5;
+
+/// The repo ID, workflow and step name that a limit is worked out for.
+type LimitKey = (Option<String>, String, String);
+
+/// The limits worked out so far, each with when. A caller that polls keeps one, so that a step's
+/// history isn't read on every poll.
+#[derive(Debug, Default)]
+pub struct StepLimits(HashMap<LimitKey, (DateTime<Utc>, StepLimit)>);
+
+/// Finds the delayed steps of runs.
 pub(crate) struct StepDelays<'a> {
     config: &'a QueueConfig,
-    limits: HashMap<String, StepLimit>,
+    limits: &'a mut StepLimits,
 }
 
 impl<'a> StepDelays<'a> {
-    pub(crate) fn new(config: &'a QueueConfig) -> Self {
-        Self {
-            config,
-            limits: HashMap::new(),
-        }
+    pub(crate) fn new(config: &'a QueueConfig, limits: &'a mut StepLimits) -> Self {
+        Self { config, limits }
     }
 
     /// The steps past their limit in `run_id` and the runs below it, the worst first: a stalled
@@ -241,14 +248,7 @@ impl<'a> StepDelays<'a> {
             if time.working_ms <= floor_ms {
                 continue;
             }
-            let limit = match self.limits.get(&step.id) {
-                Some(limit) => limit.clone(),
-                None => {
-                    let limit = step_limit(conn, &step, self.config, now)?;
-                    self.limits.insert(step.id.clone(), limit.clone());
-                    limit
-                }
-            };
+            let limit = self.limit(conn, &step, now)?;
             if time.working_ms <= limit.limit_ms {
                 continue;
             }
@@ -281,6 +281,28 @@ impl<'a> StepDelays<'a> {
         }
         delays.sort_by_key(|d| (d.level != DelayLevel::Stalled, -d.over_ms()));
         Ok(delays)
+    }
+
+    /// The limit of `step`: the kept one, unless it is `LIMIT_TTL_MINUTES` old.
+    fn limit(
+        &mut self,
+        conn: &Connection,
+        step: &RunningStep,
+        now: DateTime<Utc>,
+    ) -> Result<StepLimit> {
+        let key = (
+            step.repo.as_ref().map(|(id, _)| id.clone()),
+            step.workflow.clone(),
+            step.name.clone(),
+        );
+        if let Some((at, limit)) = self.limits.0.get(&key) {
+            if now - *at < Duration::minutes(LIMIT_TTL_MINUTES) {
+                return Ok(limit.clone());
+            }
+        }
+        let limit = step_limit(conn, step, self.config, now)?;
+        self.limits.0.insert(key, (now, limit.clone()));
+        Ok(limit)
     }
 }
 
@@ -828,7 +850,7 @@ mod tests {
         }
 
         fn delays_when(&self, now: DateTime<Utc>, awake: Option<StdDuration>) -> Vec<StepDelay> {
-            StepDelays::new(&self.config)
+            StepDelays::new(&self.config, &mut StepLimits::default())
                 .of_run(&self.conn, "live", now, awake)
                 .unwrap()
         }
@@ -899,6 +921,33 @@ mod tests {
             delay.describe(),
             "verify 41 min, limit 38 min (p95 19 × 2 from 20 alpha runs)"
         );
+    }
+
+    #[test]
+    fn a_kept_limit_is_read_again_once_it_is_old() {
+        let f = Fixture::new();
+        f.history("ticket-to-pr", "r1", "verify", 20, |i| i as f64);
+        f.script("verify", 41.0);
+        let mut limits = StepLimits::default();
+        let mut limit_after = |age: Duration| {
+            let delays = StepDelays::new(&f.config, &mut limits)
+                .of_run(&f.conn, "live", f.now + age, None)
+                .unwrap();
+            delays.first().map(|d| d.limit.limit_ms)
+        };
+        assert_eq!(limit_after(Duration::zero()), Some(min(38.0)));
+
+        for i in 0..20 {
+            let id = format!("longer-{i}");
+            f.sample(&id, "ticket-to-pr", "r1", "verify", 0.5, 100.0);
+        }
+        let ttl = Duration::minutes(LIMIT_TTL_MINUTES);
+        assert_eq!(
+            limit_after(ttl - Duration::seconds(1)),
+            Some(min(38.0)),
+            "the history isn't read again"
+        );
+        assert_eq!(limit_after(ttl), None, "the new limit is 200 min");
     }
 
     #[test]

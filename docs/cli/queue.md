@@ -133,7 +133,7 @@ Exit codes:
   6  items are left to run, but the queue runner is not running
   7  slow: a step takes longer than usual for its repo
 
-A gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every 30 minutes (`[queue] stall_repeat_minutes`) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.
+A gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json
