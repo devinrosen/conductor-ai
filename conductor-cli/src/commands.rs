@@ -2075,6 +2075,17 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "SHA", requires = "for_run")]
         head: Option<String>,
     },
+    /// Print the database schema versions this conductor supports, one per line (#4110), for
+    /// lib-branch-home.sh.
+    ///
+    /// Each line is `<name>`, `<table>` and `<version>`, separated by tabs: conductor's own
+    /// schema first, then each runkon store that keeps tables in conductor's database. The table
+    /// is the one that holds the version there. Opening a database migrates every schema that is
+    /// older in it, and is refused when one is newer, so the pipeline compares these versions
+    /// with the real database before it runs a branch's build.
+    ///
+    /// Reads no database and no config, and creates nothing.
+    SchemaVersions {},
 }
 
 /// The output of `pipeline commit-message`.

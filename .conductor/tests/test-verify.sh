@@ -10,6 +10,7 @@ source "$(dirname "$0")/lib.sh"
 STUB_DIR=$(scratch_dir)
 export CARGO_STUB_DIR="$STUB_DIR"
 mkdir -p "$STUB_DIR/bin"
+write_schema_versions_stub "$STUB_DIR/versions"
 cat > "$STUB_DIR/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$CARGO_STUB_DIR/calls"
@@ -34,6 +35,10 @@ conductor-web conductor-web"
     # ran the branch build without isolation (#3469).
     if [ -f "$CARGO_STUB_DIR/bump_schema" ]; then
       sqlite3 "$CONDUCTOR_HOME/conductor.db" "UPDATE _conductor_meta SET value = '90' WHERE key = 'schema_version'"
+    fi
+    # bump_runkon_schema: the same, raising only runkon-queue's schema (#4110).
+    if [ -f "$CARGO_STUB_DIR/bump_runkon_schema" ]; then
+      sqlite3 "$CONDUCTOR_HOME/conductor.db" "INSERT INTO runkon_queue_schema_versions VALUES (8)"
     fi
     if [ -f "$CARGO_STUB_DIR/fail_build" ]; then
       # build_errors: the file's content is the compiler output (several errors)
@@ -78,6 +83,7 @@ conductor-web conductor-web"
     ;;
   run)
     case "$*" in
+      *"pipeline schema-versions") exec "$CARGO_STUB_DIR/versions" ;;
       *--dry-run*)
         # workflow validate <name> --dry-run: the smoke call from smoke-workflows.sh
         name=$(printf '%s\n' "$*" | sed -n -E 's/.* validate ([^ ]+) --dry-run.*/\1/p')
@@ -129,7 +135,7 @@ templates = "conductor-core/templates"
 conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -324,10 +330,19 @@ assert_marker has_failures
 assert_jq '[.checks[] | select(.name == "conductor database schema")][0] | .status == "fail" and (.summary | contains("89 to 90"))'
 assert_context_contains "refuses to open"
 
+case_begin "tripwire: verify fails when only a runkon schema changes, and names it"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+home=$(scratch_conductor_home 89 7 3)
+touch "$STUB_DIR/bump_runkon_schema"
+run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_HOME="$home"
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "conductor database schema")][0] | .status == "fail" and (.summary | contains("runkon-queue schema 7 to 8") and (contains("conductor schema") or contains("runkon-pool") | not))'
+
 case_begin "tripwire: quiet and unrecorded when the schema is unchanged"
 new_repo "$PASSING"
 commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
-run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_HOME="$(scratch_conductor_home 89)"
+run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_HOME="$(scratch_conductor_home 89 7 3)"
 assert_no_markers
 assert_jq '[.checks[] | select(.name == "conductor database schema")] | length == 0'
 

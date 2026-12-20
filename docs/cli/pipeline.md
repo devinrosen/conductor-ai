@@ -21,6 +21,7 @@ Commands:
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
   removed-tests      List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step
   review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON
+  schema-versions    Print the database schema versions this conductor supports, one per line (#4110), for lib-branch-home.sh
   help               Print this message or the help of the given subcommand(s)
 
 Options:
@@ -482,6 +483,22 @@ Options:
       --head <SHA>
           The reviewed commit, the full SHA
 
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline schema-versions
+
+```text
+Print the database schema versions this conductor supports, one per line (#4110), for lib-branch-home.sh.
+
+Each line is `<name>`, `<table>` and `<version>`, separated by tabs: conductor's own schema first, then each runkon store that keeps tables in conductor's database. The table is the one that holds the version there. Opening a database migrates every schema that is older in it, and is refused when one is newer, so the pipeline compares these versions with the real database before it runs a branch's build.
+
+Reads no database and no config, and creates nothing.
+
+Usage: conductor pipeline schema-versions
+
+Options:
   -h, --help
           Print help (see a summary with '-h')
 ```
