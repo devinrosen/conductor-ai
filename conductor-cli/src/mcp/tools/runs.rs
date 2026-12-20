@@ -471,19 +471,26 @@ pub(super) fn tool_run_stats(
     }
 }
 
-/// `conductor_usage`: the same JSON as `conductor usage --json`, with the
-/// estimate but without probing (`ProbeMode::Off`; the tool is read-only).
-pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
+/// The latest stored usage reading with its estimate. Never probes.
+pub(super) fn stored_usage(
+    conductor: &Conductor,
+) -> conductor_core::error::Result<conductor_core::usage::UsageReport> {
     use conductor_core::usage::{usage_report_with_estimate, ClaudeProber, ProbeMode};
-    let report = usage_report_with_estimate(
+    usage_report_with_estimate(
         &conductor.conn,
         &conductor.config.usage,
         chrono::Utc::now(),
         ProbeMode::Off,
         &ClaudeProber::from_config(&conductor.config),
     )
-    .map_err(|e| e.to_string())
-    .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
+}
+
+/// `conductor_usage`: the same JSON as `conductor usage --json`, with the
+/// estimate but without probing (`ProbeMode::Off`; the tool is read-only).
+pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
+    let report = stored_usage(conductor)
+        .map_err(|e| e.to_string())
+        .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
     match report {
         Ok(t) => tool_ok(t),
         Err(e) => tool_err(e),

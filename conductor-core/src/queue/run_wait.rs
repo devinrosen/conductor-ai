@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use chrono::Utc;
-use runkon_pool::PoolStatus;
+use runkon_ops::PoolView;
 use rusqlite::{named_params, Connection};
 
 use super::pool_wait::{held_merge, item_slot_wait};
@@ -26,7 +26,7 @@ use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStat
 #[derive(Debug, Default)]
 struct QueueHolds {
     items: Vec<QueueItem>,
-    pools: Vec<PoolStatus>,
+    pools: Vec<PoolView>,
     /// Run id to `(item id, the item's run it descends from)`, for every run in the tree of a
     /// live item's ticket run or merge run. The nearest such ancestor wins, then queue order,
     /// as in [`crate::waits::person_request_for_run`].
@@ -36,7 +36,7 @@ struct QueueHolds {
 impl QueueHolds {
     fn read(conn: &Connection) -> Result<Self> {
         let items = list_live_items(conn)?;
-        let pools = Stores::on(conn)?.pool_status(Utc::now())?;
+        let pools = Stores::on(conn)?.pool_views(Utc::now())?;
         let mut tree = conn.prepare(
             "WITH RECURSIVE down(run_id, depth) AS (
                SELECT :root, 0

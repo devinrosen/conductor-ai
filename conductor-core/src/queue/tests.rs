@@ -2318,6 +2318,7 @@ fn status_json_has_exactly_these_keys() {
             "admission_hold_until": null,
             "admission_message": null,
             "last_error": null,
+            "pools_set_live": [],
             "pause": null,
         })
     );

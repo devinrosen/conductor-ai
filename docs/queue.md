@@ -34,8 +34,13 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue pause [--reason <text>] [--for <duration>] [--let-merges-finish]` holds the
   queue without stopping the runner, and `conductor queue resume` ends the pause (see
   [Pause and resume](#pause-and-resume)).
+- `conductor queue pool list [--json]` shows the pools with who has and who waits for a place, and
+  `conductor queue pool set <pool> <n> [--for <duration>]` and `conductor queue pool reset <pool>`
+  change how many places one has while the runner goes on (see
+  [Changing a pool's size live](#changing-a-pools-size-live)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
-  pause, a ticket-run admission hold, the last error) above the items. A refused merge's hold shows on the
+  pause, the pool sizes set live, a ticket-run
+  admission hold, the last error) above the items. A refused merge's hold shows on the
   approved items it holds (see **Held starts** below). `--json` and `conductor_queue_status` carry the same in
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
@@ -181,7 +186,9 @@ already fixed is `closed`: finished, with no PR merged.
   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
   `let_merges_finish`), `conductor_queue_resume`, `conductor_queue_wait`,
-  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
+  `conductor_queue_pool_list`, `conductor_queue_pool_set` (`pool`, `capacity`, `for`),
+  `conductor_queue_pool_reset` (`pool`), `conductor_queue_clear`
+  (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
   `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
@@ -240,6 +247,51 @@ going; the queue stops starting new work.
 
 The pause holds the queue, not its runs: a run in flight goes on to its end.
 
+## Changing a pool's size live
+
+A pool is a number of places that runs and items take turns in: `agent` (the agent steps of ticket
+runs), `check` (ticket checks), one `merge:<repo>/<base>` for each repo and base, and the pools of
+the repos' own steps ([How it is built](#how-it-is-built)). Their sizes come from the config. They
+can also be changed while the runner goes on (#4038):
+
+```bash
+conductor queue pool list                      # every pool: its size, who has a place, who waits
+conductor queue pool set agent 2 --for 1h      # two agent steps at once, for an hour
+conductor queue pool set 'merge:*' 0           # start no merge, in any repo
+conductor queue pool reset agent               # back to the config's size
+```
+
+- **When it applies.** A higher size lets the next ones start at the runner's next poll. Lowering a
+  size stops no step that runs, so `list` can show more holders than places for a while. Between two
+  steps a run asks for its place again: when the pool has more holders than places, the run gives its
+  place back and waits. **0** holds the pool: nobody starts another step there. (Only in the config
+  does 0 count as 1.)
+- **How long it lasts.** Until `pool reset`, or until `--for` (`30m`, `2h`, `1d`, at most 30 days)
+  runs out. It is stored, so it outlasts `queue stop` + `queue run`, holds with no runner running,
+  and wins over the config meanwhile.
+- **What a reset goes back to** is the size the runner last recorded, which it does when it starts. A
+  changed `max_concurrent` or `[queue.pools]` still needs `queue stop` and `queue run`.
+- **Patterns.** The merge lanes have their size from the pattern `merge:*`. Setting the pattern
+  changes every lane without a size of its own. Setting `merge:alpha/main` gives that lane its own,
+  until it is reset. `list` says which pattern a size comes from. Quote a pattern in the shell.
+- **The pools have to be known.** The first start of the runner records them. Before that, and for a
+  misspelled name, `set` and `reset` are refused, with the names there are.
+- **Claude usage.** More agent steps at once use up the 5-hour window faster. So `pool set agent`
+  also prints the reading of `conductor usage`, and the MCP tool returns the latest stored one as
+  `usage`. Nothing is refused for it. Each ticket run still goes through the
+  [usage admission check](#admission-holds).
+- **Names.** Holders and waiters are shown by their ticket (`alpha#41`), a run with its workflow
+  (`alpha#41 (ticket-to-pr)`), and a run without a ticket by its workflow and repo.
+- **Where a live size shows.** `queue status` prints a line for each, such as ``Pool agent: 2 places,
+  set live until <time>; config: 1 (`conductor queue pool reset agent`)``. The JSON (`--json`,
+  `conductor_queue_status`, `GET /api/queue`) has them in `runner.pools_set_live` (`pool`,
+  `capacity`, `default_capacity`, `until`), empty when there are none.
+- **MCP and web.** `conductor_queue_pool_list`, `conductor_queue_pool_set` and
+  `conductor_queue_pool_reset`; `GET /api/pools`, `GET /api/pools/{pool}`, and `PUT` and `DELETE
+  /api/pools/{pool}/capacity`, with the event `pools_changed` (see the
+  [web guide](user-guides/getting-started-web.md#the-pools)). The list has the same JSON everywhere.
+  The routes name a pool by its `id`, in which a `/` is `~2F`; the commands and tools take its `key`.
+
 ## Waiting for the queue
 
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
@@ -297,7 +349,8 @@ default and caps are those of `conductor_wait_run`; a `note` says when a cap app
 ```toml
 [queue]
 max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its slot back between
-                     # its agent steps and while it waits at a human gate. 0 counts as 1
+                     # its agent steps and while it waits at a human gate. 0 counts as 1.
+                     # Change it without a restart: conductor queue pool set agent <n>
 poll_secs = 10       # seconds between polls
 
 [queue.pools]        # places in the pools that repos name for their own steps
@@ -311,11 +364,13 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
 ```
 
 The runner reads `[queue]`, `[queue.pools]` and `auto_resume_limit` when it starts: stop it and start
-it again after a change. A pool taken out of `[queue.pools]` has one place again from then on.
+it again after a change. To change a size without a restart, set it
+[live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool taken
+out of `[queue.pools]` has one place again from then on.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
-`max_concurrent`, and `check` and `merge` always have one place. Such a name is an error in the
-config, so every `conductor` command reports it until it is fixed.
+`max_concurrent`, and `check` and `merge` have one place unless they are set live. Such a name is an
+error in the config, so every `conductor` command reports it until it is fixed.
 
 ## How it is built
 
@@ -415,9 +470,11 @@ runner whose lease ran out.
 
 ## Gates and slots
 
-`max_concurrent` counts **agent steps**, not items. A ticket run takes a slot (a place in the `agent`
-pool) before each agent step and gives it back after it, so while it runs a script or waits at a gate,
-another run's agent step or the next `ready` item can have it. A run that needs a slot when none is
+`max_concurrent`, or the size [set live](#changing-a-pools-size-live), counts **agent steps**, not
+items. A ticket run takes a slot (a place in the `agent`
+pool) before an agent step. It keeps the slot for an agent step that follows directly, unless the pool
+has become too small, and gives it back before anything else. So while it runs a script or waits at a
+gate, another run's agent step or the next `ready` item can have it. A run that needs a slot when none is
 free is **suspended**: its process ends, the run is `waiting`, and the queue runner resumes it once it
 has its place. So more than `max_concurrent` items can be `running` or `gated`, with at most that many
 agents at work.

@@ -268,13 +268,18 @@ pub fn seed_runner_error(conn: &Connection, error: &str) {
     write_notes(conn, &notes).unwrap();
 }
 
-/// `holder` has a place in `pool`, which has room for one.
-pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
+/// The pools on `conn`, as a runner opens them that has `sizes` in its config. Not to be used
+/// after `conn` is closed.
+pub(crate) fn pool_store(conn: &Connection, sizes: &[(&str, u32)]) -> SqlitePoolStore {
     // SAFETY: as in `Stores::on`.
     let shared = unsafe { Connection::from_handle(conn.handle()) }.unwrap();
-    let spec = PoolSpec::new(pool.clone(), 1);
-    let place = SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), vec![spec])
-        .unwrap()
+    let specs = sizes.iter().map(|(key, n)| PoolSpec::new(*key, *n));
+    SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), specs.collect()).unwrap()
+}
+
+/// `holder` has a place in `pool`, which has room for one.
+pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
+    let place = pool_store(conn, &[(pool.as_str(), 1)])
         .acquire(pool, holder, 0, Duration::hours(4), Utc::now())
         .unwrap();
     assert!(place.is_some(), "the pool {pool} is full");

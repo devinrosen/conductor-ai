@@ -1,0 +1,328 @@
+//! The pool routes (#4038) as `main.rs` mounts them: who may call them, under which host names,
+//! and the `pools_changed` event. runkon's own tests cover what the routes do.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::Request;
+use axum::Router;
+use conductor_core::config::Config;
+use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, PoolOps};
+use conductor_core::test_helpers::open_test_db_file;
+use conductor_core::test_helpers::queue_fixture as fx;
+use conductor_web::auth::with_auth;
+use conductor_web::events::ConductorEvent;
+use conductor_web::fallback::app_router;
+use conductor_web::origin::{localhost_origins, with_origin_check};
+use conductor_web::pools;
+use conductor_web::state::AppState;
+use http_body_util::BodyExt;
+use reqwest::{Method, StatusCode};
+use runkon_http::LiveUpdates;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+conductor_core::isolate_test_home!();
+
+const TOKEN: &str = "test-token-4038";
+const AGENT: &str = "/api/pools/agent/capacity";
+const TAILSCALE_HOST: &str = "mac.example.ts.net";
+
+/// A database with the pools of the contract fixture, and the server's state on it.
+struct Db {
+    dir: tempfile::TempDir,
+    state: AppState,
+}
+
+impl Db {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = open_test_db_file(&path);
+        let fixture = fx::seed(&conn);
+        fx::pools(&conn, &fixture);
+        let state = AppState::new(conn, Config::default(), path, 64);
+        Db { dir, state }
+    }
+
+    /// The pools as another process sees them.
+    fn pools(&self) -> PoolOps {
+        open_pools(&self.dir.path().join("conductor.db")).unwrap()
+    }
+
+    fn agent_places(&self) -> u32 {
+        let agent = self.pools().get("agent", chrono::Utc::now()).unwrap();
+        agent.capacity
+    }
+
+    /// The app on `port`, wired as in `main.rs`.
+    fn app(&self, port: u16, hosts: &[&str], token: Option<&str>) -> Router {
+        let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+        let config = pools::http_config([127, 0, 0, 1].into(), port, &hosts).unwrap();
+        let routes = pools::router(self.pools(), config, token);
+        let app = with_auth(app_router().merge(routes), token.map(str::to_string));
+        with_origin_check(app, localhost_origins(port)).with_state(self.state.clone())
+    }
+
+    /// Serve the app on a loopback socket. Returns its address.
+    async fn serve(&self, hosts: &[&str], token: Option<&str>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = self.app(addr.port(), hosts, token);
+        tokio::spawn(async move {
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+}
+
+/// Ask for three agent places, with `headers`.
+async fn set_agent(addr: SocketAddr, headers: &[(&str, &str)]) -> (StatusCode, String) {
+    let mut request = reqwest::Client::new()
+        .put(format!("http://{addr}{AGENT}"))
+        .json(&json!({"capacity": 3}));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text:?}"))
+}
+
+#[tokio::test]
+async fn a_size_is_set_and_reset_from_this_machine() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    let origin = format!("http://{addr}");
+    let (status, body) = set_agent(addr, &[("origin", &origin)]).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_of(&body)["pools"][0]["capacity"], 3);
+    assert_eq!(db.agent_places(), 3);
+
+    let reset = reqwest::Client::new().delete(format!("http://{addr}{AGENT}"));
+    let reset = reset.send().await.unwrap();
+    assert_eq!(reset.status(), 200);
+    let reset: Value = reset.json().await.unwrap();
+    assert_eq!(reset["had_override"], true);
+    assert_eq!(db.agent_places(), 2);
+}
+
+#[tokio::test]
+async fn a_change_from_another_machine_is_refused() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    for (method, path, peer, expected) in [
+        (Method::PUT, AGENT, Some(other), 403),
+        (Method::DELETE, AGENT, Some(other), 403),
+        // Nothing says where it comes from.
+        (Method::PUT, AGENT, None, 403),
+        (Method::GET, "/api/pools", Some(other), 200),
+    ] {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", "localhost:3000")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"capacity": 3}).to_string()))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        let case = format!("{method} {path} from {peer:?}");
+        assert_eq!(response.status(), expected, "{case}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        if expected == 403 {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], "forbidden", "{case}");
+            assert_eq!(
+                body["message"], "a pool change is only permitted from localhost",
+                "{case}"
+            );
+        }
+    }
+    assert_eq!(db.agent_places(), 1);
+}
+
+#[tokio::test]
+async fn a_change_by_a_foreign_page_is_refused() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    for header in [
+        ("origin", "https://example.com"),
+        ("origin", "http://localhost:1"),
+        ("sec-fetch-site", "cross-site"),
+    ] {
+        let (status, body) = set_agent(addr, &[header]).await;
+        assert_eq!(status, 403, "{header:?}: {body}");
+    }
+    assert_eq!(db.agent_places(), 1);
+}
+
+#[tokio::test]
+async fn the_token_guards_reads_and_changes() {
+    let db = Db::new();
+    let addr = db.serve(&[], Some(TOKEN)).await;
+    for auth in [None, Some("Bearer wrong")] {
+        let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("authorization", *a)).collect();
+        let (status, _) = set_agent(addr, &headers).await;
+        assert_eq!(status, 401, "{auth:?}");
+        let mut read = reqwest::Client::new().get(format!("http://{addr}/api/pools"));
+        if let Some(auth) = auth {
+            read = read.header("authorization", auth);
+        }
+        assert_eq!(read.send().await.unwrap().status(), 401, "{auth:?}");
+    }
+    assert_eq!(db.agent_places(), 1);
+    let right = format!("Bearer {TOKEN}");
+    let (status, body) = set_agent(addr, &[("authorization", &right)]).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// The router asks for the token itself, also when nothing in front of it does.
+#[tokio::test]
+async fn the_pool_router_alone_needs_the_token_too() {
+    let db = Db::new();
+    let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
+    let app: Router = pools::router(db.pools(), config, Some(TOKEN));
+    for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
+        let request = Request::builder()
+            .uri("/api/pools")
+            .header("host", "localhost")
+            .header("authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{auth}");
+    }
+}
+
+/// A server bound to one address answers under it, and one bound to every address under no
+/// address but loopback.
+#[tokio::test]
+async fn the_bind_address_is_a_host_name() {
+    let db = Db::new();
+    for (bind, host, expected) in [
+        ("10.0.0.5", "10.0.0.5:3000", 200),
+        ("fd00::5", "[fd00::5]:3000", 200),
+        ("0.0.0.0", "10.0.0.5:3000", 403),
+        ("::", "[fd00::5]:3000", 403),
+    ] {
+        let config = pools::http_config(bind.parse().unwrap(), 3000, &[]).unwrap();
+        let app: Router = pools::router(db.pools(), config, None);
+        let request = Request::builder()
+            .uri("/api/pools")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{host} on {bind}");
+    }
+}
+
+/// `tailscale serve` forwards from loopback, with the tailnet's name in `Host`.
+#[tokio::test]
+async fn another_host_name_needs_web_hosts() {
+    let db = Db::new();
+    let host = [("host", TAILSCALE_HOST)];
+
+    let addr = db.serve(&[], None).await;
+    let (status, body) = set_agent(addr, &host).await;
+    assert_eq!(status, 403, "{body}");
+    let body = json_of(&body);
+    assert_eq!(body["code"], "foreign_host");
+    assert_eq!(body["ids"], json!([]));
+    let message = body["message"].as_str().unwrap();
+    for part in [TAILSCALE_HOST, "`[web] hosts`", "restart"] {
+        assert!(message.contains(part), "{part:?} in {message}");
+    }
+    assert_eq!(db.agent_places(), 1);
+
+    // Conductor's other routes don't look at the name.
+    let queue = reqwest::Client::new().get(format!("http://{addr}/api/queue"));
+    let queue = queue.header("host", TAILSCALE_HOST).send().await.unwrap();
+    assert_eq!(queue.status(), 200);
+
+    let addr = db.serve(&[TAILSCALE_HOST], None).await;
+    let (status, body) = set_agent(addr, &host).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(db.agent_places(), 3);
+}
+
+#[tokio::test]
+async fn only_the_pool_paths_are_runkons() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    let get = |path: &str| reqwest::get(format!("http://{addr}{path}"));
+    for path in ["/api/pools/agent/nope", "/api/pools/agent/capacity/x"] {
+        let response = get(path).await.unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"], format!("no such API route: GET {path}"));
+    }
+    let lane = get("/api/pools/merge:alpha~2Fmain").await.unwrap();
+    let lane: Value = lane.json().await.unwrap();
+    assert_eq!(lane["key"], "merge:alpha/main");
+}
+
+/// Read events from `stream` until the one named `name`. Returns what came before it too.
+async fn events_until(stream: &mut reqwest::Response, name: &str) -> String {
+    let mut text = String::new();
+    while !(text.contains(&format!("event: {name}\n")) && text.ends_with("\n\n")) {
+        let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk())
+            .await
+            .unwrap_or_else(|_| panic!("no {name} on /api/events: {text:?}"))
+            .unwrap()
+            .expect("/api/events ended");
+        text.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    text
+}
+
+fn set_size(db: &Path, capacity: u32) {
+    let pools = open_pools(db).unwrap();
+    set_pool_size(&pools, "agent", capacity, None, chrono::Utc::now()).unwrap();
+}
+
+#[tokio::test]
+async fn a_size_set_by_another_process_reaches_the_event_stream() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    let mut stream = reqwest::get(format!("http://{addr}/api/events"))
+        .await
+        .unwrap();
+
+    let watcher = ChangeWatcher::new(db.pools());
+    let live = LiveUpdates::with_interval(watcher, Duration::from_millis(100));
+    let forwarder = tokio::spawn(pools::forward_pool_changes(
+        live.clone(),
+        db.state.events.clone(),
+    ));
+    // The pools were read once, so a change from here on is seen.
+    assert!(live.subscribe().next().await.is_some());
+
+    set_size(&db.dir.path().join("conductor.db"), 4);
+    let seen = events_until(&mut stream, "pools_changed").await;
+    assert!(
+        seen.contains(r#"{"event":"pools_changed","data":{}}"#),
+        "{seen}"
+    );
+
+    // It is still conductor's stream.
+    db.state.events.emit(ConductorEvent::QueueChanged {});
+    events_until(&mut stream, "queue_changed").await;
+
+    live.close();
+    tokio::time::timeout(Duration::from_secs(30), forwarder)
+        .await
+        .expect("the forwarder ends with its source")
+        .unwrap();
+}

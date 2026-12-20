@@ -37,6 +37,7 @@ pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
 };
+pub(crate) use run_gate::root_run_id;
 #[cfg(test)]
 pub(crate) use run_gate::test_support;
 pub use run_gate::GateSource;

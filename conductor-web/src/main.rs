@@ -4,6 +4,7 @@ use anyhow::Result;
 use axum::http::{header, Method};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
+use conductor_core::queue::pools::{open_pools, ChangeWatcher};
 use conductor_core::Conductor;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -13,7 +14,9 @@ use conductor_web::auth::{check_bind, with_auth};
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::origin::{localhost_origins, with_origin_check};
+use conductor_web::pools;
 use conductor_web::state::AppState;
+use runkon_http::LiveUpdates;
 
 /// A plain function, not `#[tokio::main]`: the environment may only change before the
 /// runtime starts its worker threads.
@@ -97,6 +100,8 @@ async fn serve(options: Options) -> Result<()> {
     bind_check.log(host);
 
     let conductor = Conductor::open()?;
+    let pool_config = pools::http_config(host, port, &conductor.config.web.hosts)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let _process_guard = conductor_core::process_registry::register_or_warn(
         conductor_core::process_registry::ProcessKind::Web,
     );
@@ -633,17 +638,27 @@ async fn serve(options: Options) -> Result<()> {
         }
     });
 
+    // A pool's size, holders and waiters can change in any process. This polls every 2 seconds
+    // and passes a change on to the EventBus.
+    let pool_ops = open_pools(&state.db_path)?;
+    let pool_changes = LiveUpdates::new(ChangeWatcher::new(pool_ops.clone()));
+    tokio::spawn(pools::forward_pool_changes(
+        pool_changes,
+        state.events.clone(),
+    ));
+    let pool_routes = pools::router(pool_ops, pool_config, token.as_deref());
+
     let origins = localhost_origins(port);
 
     let cors = CorsLayer::new()
         .allow_origin(origins.clone())
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
     // cross-origin write check runs inside it and ahead of the token check, so a cross-site
     // browser write gets a 403 whether or not a token is configured.
-    let app = with_origin_check(with_auth(app_router(), token), origins)
+    let app = with_origin_check(with_auth(app_router().merge(pool_routes), token), origins)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);

@@ -16,10 +16,14 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::Result as CoreResult;
+use conductor_core::queue::pools::{self, HolderView, LivePoolSize, PoolView};
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
 use conductor_core::queue::{self, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
+use conductor_core::usage::{
+    render_usage_text, usage_report_with_estimate, ProbeMode, UsageProber,
+};
 
 /// The usage admission check for starting `workflow` in `repo`. The worktree may not exist yet:
 /// the repo checkout locates the definition and any workflows it calls.
@@ -337,6 +341,178 @@ pub fn paused_note(conn: &Connection) -> anyhow::Result<Option<String>> {
     }))
 }
 
+/// "1 place", "2 places".
+fn places(n: u32) -> String {
+    if n == 1 {
+        "1 place".to_string()
+    } else {
+        format!("{n} places")
+    }
+}
+
+/// `queue pool list` (#4038): per pool its size and where it comes from, then who has a place and
+/// who waits for one, the next one first.
+pub fn render_pools(pools: &[PoolView]) -> String {
+    if pools.is_empty() {
+        return "No pools yet: the queue runner records them when it first starts (`conductor \
+                queue run`)."
+            .to_string();
+    }
+    pools.iter().map(render_pool).collect::<Vec<_>>().join("\n")
+}
+
+fn render_pool(pool: &PoolView) -> String {
+    let each = if pool.is_pattern { " each" } else { "" };
+    let mut out = format!(
+        "{}: {}{each} ({})",
+        pool.key,
+        places(pool.capacity),
+        size_source(pool)
+    );
+    for (what, holders) in [("has a place", &pool.holders), ("waits", &pool.waiters)] {
+        for holder in holders {
+            out.push_str(&format!("\n  {what}: {}", describe_holder(holder)));
+        }
+    }
+    out
+}
+
+/// Where `pool`'s size comes from: the config, or set live, and by which pattern.
+fn size_source(pool: &PoolView) -> String {
+    let Some(by) = &pool.sized_by else {
+        return "nothing sizes it any more".to_string();
+    };
+    let from = if by.key == pool.key {
+        String::new()
+    } else {
+        format!(", from `{}`", by.key)
+    };
+    if pool.override_capacity.is_none() {
+        return format!("config{from}");
+    }
+    let until = pool.override_until.map(|until| until.to_rfc3339());
+    set_live(until.as_deref(), &from, pool.default_capacity)
+}
+
+/// A size set live in words: when it ends, the pattern it is `from` and the config's size.
+fn set_live(until: Option<&str>, from: &str, config: Option<u32>) -> String {
+    let until = until
+        .map(|until| format!(" until {until}"))
+        .unwrap_or_default();
+    let config = config.map(|n| format!("; config: {n}")).unwrap_or_default();
+    format!("set live{until}{from}{config}")
+}
+
+fn describe_holder(view: &HolderView) -> String {
+    format!(
+        "{} at {} since {}",
+        view.label,
+        view.holder.part(),
+        view.since.to_rfc3339()
+    )
+}
+
+/// `queue pool set` (#4038): give the pool or pattern `key` `capacity` places, for as long as
+/// `for_` says. Returns the message to print. For the agents' pool it ends with the usage
+/// reading, asked of `prober` when the stored one is old.
+pub fn set_pool(
+    conn: &Connection,
+    config: &Config,
+    key: &str,
+    capacity: u32,
+    for_: Option<&str>,
+    prober: &dyn UsageProber,
+) -> anyhow::Result<String> {
+    let now = Utc::now();
+    let ops = pools::open_pools_of(conn)?;
+    let set = pools::set_pool_size(&ops, key, capacity, for_, now)?;
+    let key = key.trim();
+    let mut message = if capacity == 0 {
+        format!("`{key}` is held: nobody gets a new place in it.")
+    } else {
+        format!("`{key}` has {} now.", places(capacity))
+    };
+    message.push_str(if for_.is_some() {
+        " The size ends by itself."
+    } else {
+        " The size stays until `conductor queue pool reset`."
+    });
+    message.push_str(&after_a_change(conn, &set.pools)?);
+    if pools::is_agent_pool(key) {
+        // The size is set already, so a reading that fails is only a note.
+        let reading = usage_report_with_estimate(conn, &config.usage, now, ProbeMode::Auto, prober);
+        message.push_str(&match reading {
+            Ok(report) => format!("\n{}", render_usage_text(&report, now)),
+            Err(e) => format!("\nNo usage reading: {e}"),
+        });
+    }
+    Ok(message)
+}
+
+/// `queue pool reset` (#4038): give the pool or pattern `key` its size from the config back.
+/// Returns the message to print.
+pub fn reset_pool(conn: &Connection, key: &str) -> anyhow::Result<String> {
+    let ops = pools::open_pools_of(conn)?;
+    let reset = pools::reset_pool_size(&ops, key, Utc::now())?;
+    let key = key.trim();
+    let mut message = if reset.had_override {
+        format!("`{key}` has its size from the config again.")
+    } else {
+        // The size may be that of the pattern over it.
+        let by = reset.pools.first().and_then(|pool| {
+            let by = pool.sized_by.as_ref()?;
+            (pool.override_capacity.is_some() && by.key != pool.key).then_some(&by.key)
+        });
+        match by {
+            Some(by) => format!(
+                "`{key}` had no live size of its own: it has that of `{by}` (`conductor queue pool \
+                 reset '{by}'`)."
+            ),
+            None => format!("`{key}` had no live size."),
+        }
+    };
+    message.push_str(&after_a_change(conn, &reset.pools)?);
+    Ok(message)
+}
+
+/// What follows the first line of a change: the pools it touched, as they are now, and what the
+/// change waits for.
+fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<String> {
+    let mut text = String::new();
+    if !pools.is_empty() {
+        text.push_str(&format!("\n{}", render_pools(pools)));
+    }
+    for pool in pools {
+        let holders = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
+        if holders > pool.capacity {
+            text.push_str(&format!(
+                "\n`{}` has more holders ({holders}) than places: each keeps its place until it is done.",
+                pool.key
+            ));
+        }
+    }
+    if !runner::runner_status(conn)?.running {
+        text.push_str("\nNo queue runner is running; the size applies when one starts.");
+    }
+    Ok(text)
+}
+
+/// The line `queue status` has for a pool whose size was set live.
+pub fn describe_live_size(size: &LivePoolSize) -> String {
+    let pool = &size.pool;
+    // Quoted, because the shell expands a pattern's `*`.
+    let key = if pool.contains('*') {
+        format!("'{pool}'")
+    } else {
+        pool.clone()
+    };
+    format!(
+        "Pool {pool}: {}, {} (`conductor queue pool reset {key}`)",
+        places(size.capacity),
+        set_live(size.until.as_deref(), "", size.default_capacity)
+    )
+}
+
 /// How long to wait for a started runner to claim the queue, and for one that was told to stop
 /// to exit.
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
@@ -468,6 +644,7 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::test_helpers::queue_fixture as fx;
 
     #[test]
     fn describe_reports_each_outcome_and_which_ones_fail() {
@@ -596,6 +773,94 @@ mod tests {
         // It stopped, and gave its process ID up.
         assert_eq!(dead_runner(&at(5, false, None), &config, now), None);
         assert_eq!(dead_runner(&RunnerStatus::default(), &config, now), None);
+    }
+
+    /// Counts its calls, and has no reading.
+    #[derive(Default)]
+    struct NoReading(std::cell::Cell<u32>);
+
+    impl UsageProber for NoReading {
+        fn probe(&self) -> CoreResult<conductor_core::usage::UsageReading> {
+            self.0.set(self.0.get() + 1);
+            Err(conductor_core::error::ConductorError::InvalidInput(
+                "claude isn't there".into(),
+            ))
+        }
+    }
+
+    /// The contract fixture with its pools: `agent` has one place, set live, with one holder and
+    /// one waiter, and the runner is live.
+    fn pools_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conductor.db");
+        let conn = conductor_core::test_helpers::open_test_db_file(&db);
+        let fixture = fx::seed(&conn);
+        fx::pools(&conn, &fixture);
+        (dir, conn)
+    }
+
+    fn set(conn: &Connection, key: &str, capacity: u32, for_: Option<&str>) -> (String, u32) {
+        let prober = NoReading::default();
+        let text = set_pool(conn, &Config::default(), key, capacity, for_, &prober).unwrap();
+        (text, prober.0.get())
+    }
+
+    #[test]
+    fn the_pool_list_shows_sizes_holders_and_waiters() {
+        let (_dir, conn) = pools_db();
+        let ops = pools::open_pools_of(&conn).unwrap();
+        let text = render_pools(&pools::list_pools(&ops, Utc::now()).unwrap().pools);
+        for part in [
+            "agent: 1 place (set live until ",
+            "; config: 2)\n  has a place: alpha#5 (ticket-to-pr) at implement since ",
+            "\n  waits: alpha#7 (ticket-to-pr) at implement since ",
+            "\ncheck: 1 place (config)",
+            "\nmerge:*: 1 place each (config)",
+            "\nmerge:alpha/main: 1 place (config, from `merge:*`)\n  has a place: alpha#10 at merge",
+        ] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
+        assert!(render_pools(&[]).contains("`conductor queue run`"));
+    }
+
+    #[test]
+    fn only_a_size_of_the_agents_pool_comes_with_the_usage_reading() {
+        let (_dir, conn) = pools_db();
+        let (text, probes) = set(&conn, "merge:alpha/main", 2, Some("1h"));
+        assert!(text.starts_with("`merge:alpha/main` has 2 places now. The size ends by itself."));
+        assert_eq!(probes, 0);
+
+        // Nothing is stored, so the reading is asked for. Without one the size is still set.
+        let (text, probes) = set(&conn, "agent", 3, None);
+        assert!(
+            text.contains("agent: 3 places (set live; config: 2)"),
+            "{text}"
+        );
+        assert!(!text.contains("No queue runner"), "{text}");
+        assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn a_held_pool_says_that_its_holders_keep_their_places() {
+        let (_dir, conn) = pools_db();
+        let (text, _) = set(&conn, "agent", 0, None);
+        assert!(text.starts_with("`agent` is held"), "{text}");
+        assert!(text.contains("more holders (1) than places"), "{text}");
+
+        fx::stop_runner(&conn);
+        let text = reset_pool(&conn, "agent").unwrap();
+        assert!(text.contains("size from the config again"), "{text}");
+        assert!(text.contains("No queue runner is running"), "{text}");
+    }
+
+    #[test]
+    fn a_reset_of_nothing_names_the_pattern_with_the_live_size() {
+        let (_dir, conn) = pools_db();
+        let text = reset_pool(&conn, "check").unwrap();
+        assert!(text.starts_with("`check` had no live size."), "{text}");
+        set(&conn, "merge:*", 2, None);
+        let text = reset_pool(&conn, "merge:alpha/main").unwrap();
+        assert!(text.contains("reset 'merge:*'"), "{text}");
     }
 
     #[test]

@@ -34,6 +34,24 @@ impl RunPoolStore {
             config: config.clone(),
         })
     }
+
+    /// Ask the store for a place in `pool`, again with the pool's size recorded when nobody
+    /// sized it yet.
+    fn sized(
+        &self,
+        pool: &PoolKey,
+        ask: impl Fn() -> Result<Option<Place>, PoolError>,
+    ) -> Result<Option<Place>, PoolError> {
+        match ask() {
+            Err(PoolError::UnknownPool(_)) if !is_reserved_pool(pool) => {
+                // The configured size, if any: a runner that starts meanwhile records the same.
+                let spec = PoolSpec::new(pool.clone(), pool_size(&self.config, pool));
+                record(&self.db, vec![spec])?;
+                ask()
+            }
+            other => other,
+        }
+    }
 }
 
 /// Record `specs` as the sizes of their pools, which only opening a store does.
@@ -75,15 +93,22 @@ impl PoolStore for RunPoolStore {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Option<Place>, PoolError> {
-        match self.inner.acquire(pool, holder, priority, lease, now) {
-            Err(PoolError::UnknownPool(_)) if !is_reserved_pool(pool) => {
-                // The configured size, if any: a runner that starts meanwhile records the same.
-                let spec = PoolSpec::new(pool.clone(), pool_size(&self.config, pool));
-                record(&self.db, vec![spec])?;
-                self.inner.acquire(pool, holder, priority, lease, now)
-            }
-            other => other,
-        }
+        self.sized(pool, || {
+            self.inner.acquire(pool, holder, priority, lease, now)
+        })
+    }
+
+    fn reacquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        self.sized(pool, || {
+            self.inner.reacquire(pool, holder, priority, lease, now)
+        })
     }
 
     fn reinstate(
@@ -243,6 +268,25 @@ mod tests {
             assert!(take(&store, &PoolKey::new("board"), "r1").unwrap());
             assert!(!take(&store, &PoolKey::new("board"), "r2").unwrap());
         }
+    }
+
+    /// What runkon asks between two steps on one pool.
+    #[test]
+    fn a_run_keeps_its_place_between_steps_until_the_pool_shrinks() {
+        let (_dir, db) = started(&config(&[]));
+        let store = RunPoolStore::open(&db, &config(&[])).unwrap();
+        let agent = PoolKey::new("agent");
+        let next = |step: &str| {
+            let holder = Holder::run("r1", step);
+            let place = store.reacquire(&agent, &holder, 0, Duration::minutes(5), Utc::now());
+            place.unwrap().is_some()
+        };
+        assert!(take(&store, &agent, "r1").unwrap());
+        assert!(next("implement"));
+        store.set_capacity(&agent, 0, None, Utc::now()).unwrap();
+        assert!(!next("check-plan"));
+        store.reset_capacity(&agent, Utc::now()).unwrap();
+        assert!(next("check-plan"));
     }
 
     #[test]

@@ -947,7 +947,7 @@ fn status_entries(
         })
         .unzip();
     let pools = Stores::on(conn)
-        .and_then(|stores| stores.pool_status(now))
+        .and_then(|stores| stores.pool_views(now))
         .unwrap_or_else(|e| {
             tracing::warn!("queue pool lookup failed: {e}");
             Vec::new()
