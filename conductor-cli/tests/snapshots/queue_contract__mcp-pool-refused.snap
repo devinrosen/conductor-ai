@@ -1,0 +1,6 @@
+{
+  "content": [
+    "invalid input: unknown pool \"release\": it is neither in the config nor in use; the pools are agent, check, merge:*, merge:alpha/main"
+  ],
+  "isError": true
+}

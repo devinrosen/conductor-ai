@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::already_fixed::AlreadyFixed;
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
+use super::pools::{live_sizes, LivePoolSize};
 use super::store::Stores;
 use super::{readiness, MergeLookup, ParkKind, QueueItem, QueueState, SignOff};
 use crate::config::Config;
@@ -139,6 +140,10 @@ pub struct RunnerStatus {
     /// `queue stop` + `queue run`. While it is in force the runner starts no ticket run and no
     /// ticket check, and no merge unless `let_merges_finish` is set; runs in flight go on.
     pub pause: Option<QueuePause>,
+    /// The pools whose size was set live (`conductor queue pool set`, #4038), with the time limit
+    /// of each: empty when every pool has its size from the config. Such a size also holds with
+    /// no runner running, and outlasts `queue stop` + `queue run`.
+    pub pools_set_live: Vec<LivePoolSize>,
 }
 
 /// How long the runner's lease lasts. The runner renews it at every poll and during a long one,
@@ -215,13 +220,15 @@ pub(super) fn runner_and_start_holds(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<(RunnerStatus, Vec<StartHold>)> {
-    let record = Stores::on(conn)?.queue.runner()?;
+    let stores = Stores::on(conn)?;
+    let record = stores.queue.runner()?;
     let notes = read_notes(conn)?;
     let mut status = RunnerStatus {
         admission_hold_until: notes.hold_until,
         admission_message: notes.hold_message,
         last_error: notes.last_error,
         pause: read_pause_at(conn, now)?,
+        pools_set_live: live_sizes(&stores.pool_views(now)?),
         ..RunnerStatus::default()
     };
     let mut start_holds = Vec::new();

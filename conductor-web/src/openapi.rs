@@ -1,3 +1,4 @@
+use utoipa::openapi::extensions::ExtensionsBuilder;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
@@ -7,6 +8,8 @@ use conductor_core::workflow::{
     WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
+
+use crate::api_docs::LOCALHOST_ONLY;
 
 /// The introduction of the document: who may call the API, and what errors look like.
 const DESCRIPTION: &str = "\
@@ -25,7 +28,11 @@ localhost, so the requests it forwards are accepted.
 **Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web \
 framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
-with an empty body.";
+with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its \
+`code`, show its `message`, and find what it is about in `ids`. They also answer only under this \
+machine's names and those in `[web] hosts` of conductor's config: another `Host` gets a 403 with \
+the code `foreign_host`. A write by a page of another origin gets a 403 with an `ErrorResponse` \
+from every route.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -37,7 +44,7 @@ with an empty body.";
         title = "Conductor API",
         description = DESCRIPTION
     ),
-    modifiers(&BearerAuth),
+    modifiers(&BearerAuth, &PoolRoutes),
     paths(
         // Health
         crate::routes::health::health,
@@ -115,6 +122,41 @@ impl Modify for BearerAuth {
     }
 }
 
+/// Adds runkon's description of the pool routes, as [`crate::pools::router`] serves them.
+struct PoolRoutes;
+
+impl Modify for PoolRoutes {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let mut pools = runkon_http::openapi::with_changes();
+        // Conductor has an event stream of its own, at the same path.
+        pools.paths.paths.remove("/events");
+        if let Some(components) = &mut pools.components {
+            for name in ["Changes", "Topic"] {
+                components.schemas.remove(name);
+            }
+        }
+        let paths = std::mem::take(&mut pools.paths.paths);
+        for (path, mut item) in paths {
+            let reads = item.get.iter_mut().map(|operation| (operation, false));
+            let changes = [&mut item.put, &mut item.delete]
+                .into_iter()
+                .flatten()
+                .map(|operation| (operation, true));
+            for (operation, localhost_only) in reads.chain(changes) {
+                operation.tags = Some(vec!["pools".to_string()]);
+                // The token check in front of every route answers first, with an empty body.
+                operation.responses.responses.remove("401");
+                if localhost_only {
+                    let mark = ExtensionsBuilder::new().add(LOCALHOST_ONLY, true).build();
+                    operation.extensions = Some(mark);
+                }
+            }
+            pools.paths.paths.insert(format!("/api{path}"), item);
+        }
+        openapi.merge(pools);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -122,6 +164,10 @@ mod tests {
     use super::*;
     use crate::api_docs::operations;
     use serde_json::{json, Value};
+
+    fn is_pool_path(path: &str) -> bool {
+        path == "/api/pools" || path.starts_with("/api/pools/")
+    }
 
     /// What the document leaves out about its operations, one line per problem.
     fn problems(doc: &Value) -> Vec<String> {
@@ -159,11 +205,17 @@ mod tests {
                         problem(format!("{status} {content_type} has no schema"));
                     }
                     let is_error = status.starts_with('4') || status.starts_with('5');
+                    // runkon's routes have its error body.
+                    let error = if is_pool_path(op.path) {
+                        "ErrorBody"
+                    } else {
+                        "ErrorResponse"
+                    };
                     if is_error
                         && content_type == "application/json"
-                        && schema["$ref"] != "#/components/schemas/ErrorResponse"
+                        && schema["$ref"] != format!("#/components/schemas/{error}")
                     {
-                        problem(format!("{status} isn't an ErrorResponse"));
+                        problem(format!("{status} isn't an {error}"));
                     }
                 }
             }
@@ -196,8 +248,18 @@ mod tests {
                     "404": {"content": {"application/json": text}},
                 },
             }},
+            "/api/pools": {"get": {
+                "summary": "Pools",
+                "responses": {
+                    "200": {"content": {"text/plain": text}},
+                    "403": {"content": {"application/json": {
+                        "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                    }}},
+                },
+            }},
         }});
         let expected = [
+            "get /api/pools: 403 isn't an ErrorBody",
             "get /bare: no summary",
             "get /bare: no 2xx response",
             "get /echo: the summary repeats the path",
@@ -288,11 +350,41 @@ mod tests {
         let documented: BTreeSet<(String, String)> = operations(&doc)
             .map(|op| (op.method.to_string(), op.path.to_string()))
             .collect();
+        let (pools, documented): (BTreeSet<_>, BTreeSet<_>) = documented
+            .into_iter()
+            .partition(|(_, path)| is_pool_path(path));
         let served = routes_in(include_str!("routes/mod.rs")).unwrap();
         assert_eq!(
             served, documented,
             "left: the router in routes/mod.rs, right: the paths in openapi.rs"
         );
+
+        // `pools::router` forwards every path under `/api/pools` to runkon's router, which is
+        // made from the same table as this description.
+        let runkon = serde_json::to_value(runkon_http::openapi::with_changes()).unwrap();
+        let served: BTreeSet<(String, String)> = operations(&runkon)
+            .filter(|op| op.path != "/events")
+            .map(|op| (op.method.to_string(), format!("/api{}", op.path)))
+            .collect();
+        assert_eq!(served, pools, "left: runkon's routes, right: ours");
+    }
+
+    #[test]
+    fn pool_routes_are_marked_as_they_are_served() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let pools = operations(&doc).filter(|op| is_pool_path(op.path));
+        let mut changes = 0;
+        for op in pools {
+            let name = format!("{} {}", op.method, op.path);
+            assert_eq!(op.value["tags"], json!(["pools"]), "{name}");
+            assert!(op.value["responses"].get("401").is_none(), "{name}");
+            assert_eq!(op.value[LOCALHOST_ONLY] == true, op.method != "get", "{name}");
+            changes += usize::from(op.method != "get");
+        }
+        assert_eq!(changes, 2);
+        // The event stream is conductor's.
+        let events = &doc["paths"]["/api/events"]["get"];
+        assert_eq!(events["tags"], json!(["events"]));
     }
 
     #[test]
@@ -368,7 +460,11 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 13] = [
+        let expected: [(&str, &[&str]); 14] = [
+            (
+                "LivePoolSize",
+                &["pool", "capacity", "default_capacity", "until"],
+            ),
             ("QueueStatus", &["runner", "items", "in_flight"]),
             (
                 "RunnerStatus",
@@ -377,6 +473,7 @@ mod tests {
                     "admission_hold_until",
                     "admission_message",
                     "pause",
+                    "pools_set_live",
                 ],
             ),
             (

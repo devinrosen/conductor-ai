@@ -1,5 +1,6 @@
 //! The outward shapes of the milestone queue in the web API (#4017): `GET /api/queue`, the retry
-//! route with its refusals and the `queue_changed` event, over one fixture database, against
+//! route with its refusals, the pool routes (#4038) and the `queue_changed` and `pools_changed`
+//! events, over one fixture database, against
 //! golden files in `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
 //!
 //! Two refusals have no golden: `queue_item_changed`, which only a race gives
@@ -13,14 +14,17 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 use conductor_core::config::Config;
+use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_web::db_events::QueueWatcher;
 use conductor_web::fallback::app_router;
+use conductor_web::pools;
 use conductor_web::state::AppState;
 use http_body_util::BodyExt;
+use runkon_http::LiveUpdates;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -63,12 +67,16 @@ impl Server {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
+            .header("host", LOCALHOST)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
         let peer: SocketAddr = peer.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
+        let config = pools::http_config([127, 0, 0, 1].into(), 4000, &[]).unwrap();
+        let pool_routes = pools::router(open_pools(&self.state.db_path).unwrap(), config, None);
         app_router()
+            .merge(pool_routes)
             .with_state(self.state.clone())
             .oneshot(request)
             .await
@@ -243,6 +251,79 @@ async fn queue_changed_event() {
     goldens.check(
         "event-queue-changed",
         "/api/events queue_changed",
+        &next_event(&mut body).await,
+    );
+    goldens.finish();
+}
+
+/// `GET /api/pools` has the golden of `conductor-core`, which the CLI and the MCP tool match too.
+#[tokio::test]
+async fn get_pools() {
+    let server = Server::new();
+    fx::pools(&server.conn, &server.fixture);
+    let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-core");
+    let mut goldens = Goldens::compare_only(core, "queue_contract");
+    goldens.know(&server.fixture.names);
+    let (status, pools) = server.json("GET", "/api/pools", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{pools}");
+    goldens.check("pools", "GET /api/pools", &pools);
+    goldens.finish();
+}
+
+#[tokio::test]
+async fn change_pool_size() {
+    let server = Server::new();
+    fx::pools(&server.conn, &server.fixture);
+    let mut goldens = goldens();
+    goldens.know(&server.fixture.names);
+    let until = chrono::Utc::now() + chrono::Duration::hours(1);
+    let size = json!({"capacity": 2, "until": until}).to_string();
+    for (golden, method, path, body, expected) in [
+        (
+            "pool-set",
+            "PUT",
+            "/api/pools/merge:alpha~2Fmain/capacity",
+            size.as_str(),
+            200,
+        ),
+        ("pool-reset", "DELETE", "/api/pools/agent/capacity", "", 200),
+        ("pool-refused", "DELETE", "/api/pools/release/capacity", "", 404),
+    ] {
+        let (status, body) = server.json(method, path, LOCALHOST, body).await;
+        assert_eq!(status, expected, "{golden}: {body}");
+        goldens.check(
+            golden,
+            &format!("{method} /api/pools/{{pool}}/capacity ({golden})"),
+            &json!({"status": status, "body": body}),
+        );
+    }
+    goldens.finish();
+}
+
+#[tokio::test]
+async fn pools_changed_event() {
+    let mut goldens = goldens();
+    let server = Server::new();
+    fx::pools(&server.conn, &server.fixture);
+    let mut body = server
+        .send("GET", "/api/events", LOCALHOST, "")
+        .await
+        .into_body();
+
+    let pools = open_pools(&server.state.db_path).unwrap();
+    let watcher = ChangeWatcher::new(pools.clone());
+    let live = LiveUpdates::with_interval(watcher, Duration::from_millis(100));
+    tokio::spawn(pools::forward_pool_changes(
+        live.clone(),
+        server.state.events.clone(),
+    ));
+    // The pools were read once, so a change from here on is seen.
+    assert!(live.subscribe().next().await.is_some());
+    set_pool_size(&pools, "check", 2, None, chrono::Utc::now()).unwrap();
+
+    goldens.check(
+        "event-pools-changed",
+        "/api/events pools_changed",
         &next_event(&mut body).await,
     );
     goldens.finish();

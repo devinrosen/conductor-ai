@@ -11,7 +11,8 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use runkon_pool::{PoolStatus, PoolStore as _, SqlitePoolStore};
+use runkon_ops::{PoolOps, PoolView};
+use runkon_pool::SqlitePoolStore;
 use runkon_queue::{
     Fenced, ItemId, ItemRevision, ParkReason, PhaseState, PhaseStep, QueueStore, RemoveOutcome,
     SqliteQueueStore, StoredItem,
@@ -145,9 +146,10 @@ impl<'c> Stores<'c> {
         Ok(Some(read_row(conn, &self.queue, item, None, answer)?))
     }
 
-    /// The state at `now` of every pool that has a size.
-    pub(crate) fn pool_status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>> {
-        Ok(self.pools()?.status(now)?)
+    /// Every pool at `now`, for the queue's own rules: the holders have no names of their tickets
+    /// ([`open_pools`](super::pools::open_pools) gives them).
+    pub(crate) fn pool_views(&self, now: DateTime<Utc>) -> Result<Vec<PoolView>> {
+        Ok(PoolOps::new(Arc::new(self.pools()?)).list(now)?)
     }
 
     /// Change the item `id` with `change`, again on its newer state when the runner wrote it
@@ -805,6 +807,6 @@ mod tests {
     #[test]
     fn reading_the_pools_needs_no_write_lock() {
         let (_dir, conn, _writer) = held_by_a_writer();
-        Stores::on(&conn).unwrap().pool_status(Utc::now()).unwrap();
+        Stores::on(&conn).unwrap().pool_views(Utc::now()).unwrap();
     }
 }

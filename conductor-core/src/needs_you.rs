@@ -226,7 +226,7 @@ fn found<T>(what: &str, id: &str, result: Result<Option<T>>) -> Option<T> {
         Ok(row) => row,
         Err(e) if is_not_found(&e) => None,
         Err(e) => {
-            tracing::warn!("needs-you: looking up {what} {id} failed: {e}");
+            tracing::warn!("looking up {what} {id} failed: {e}");
             None
         }
     }
@@ -248,7 +248,11 @@ fn workflow_name(conn: &Connection, run_id: &str) -> Option<String> {
 
 /// A queue item's request is about its ticket, and the run that asks: the gate's run (the
 /// `asker`), else its merge run, else its ticket run.
-fn queue_item_about(conn: &Connection, item_id: &str, asker: Option<&Subject>) -> RequestAbout {
+pub(crate) fn queue_item_about(
+    conn: &Connection,
+    item_id: &str,
+    asker: Option<&Subject>,
+) -> RequestAbout {
     let Some(item) = found("queue item", item_id, queue::find_item(conn, item_id)) else {
         return RequestAbout::default();
     };
@@ -272,7 +276,7 @@ fn queue_item_about(conn: &Connection, item_id: &str, asker: Option<&Subject>) -
 }
 
 /// A run's request is about the run, its ticket (the run's, else its worktree's) and its repo.
-fn run_about(conn: &Connection, config: &Config, run_id: &str) -> RequestAbout {
+pub(crate) fn run_about(conn: &Connection, config: &Config, run_id: &str) -> RequestAbout {
     let run = found(
         "workflow run",
         run_id,

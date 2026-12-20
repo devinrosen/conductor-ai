@@ -417,6 +417,9 @@ pub struct Config {
     /// `[queue]`: the milestone queue runner (#3495).
     #[serde(default)]
     pub queue: QueueConfig,
+    /// `[web]`: the web API server, `conductor-web`.
+    #[serde(default)]
+    pub web: WebConfig,
     /// Named runtime configurations for non-Claude agent runtimes (RFC 007).
     /// The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -425,6 +428,23 @@ pub struct Config {
     /// `[[notify.hooks]]` a repo commits (see `docs/notification-hooks.md`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub repos: HashMap<String, RepoUserSettings>,
+}
+
+/// `[web]` in `~/.conductor/config.toml`: the web API server. It reads them when it starts.
+///
+/// ```toml
+/// [web]
+/// hosts = ["mac.example.ts.net"]
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebConfig {
+    /// More host names under which the pool routes (`/api/pools`) answer, such as the name that
+    /// `tailscale serve` gives this machine. Always allowed: `localhost`, `127.0.0.1`, `[::1]`
+    /// and the address the server is bound to. A name or address as in a URL, without a scheme;
+    /// with a port, only that port. Under another name the routes answer 403, which keeps a web
+    /// page that points its own domain at this machine out.
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 /// `[repos.<slug>]` in `~/.conductor/config.toml`: settings the user makes for one
@@ -485,7 +505,7 @@ impl Config {
 ///
 /// ```toml
 /// [queue]
-/// max_concurrent = 1
+/// max_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs
 /// poll_secs = 10
 ///
 /// [queue.pools]
@@ -496,6 +516,8 @@ pub struct QueueConfig {
     /// Most agent steps of queued ticket runs going at once. A run gives its slot back between its
     /// agent steps and while it waits at a human gate, and waits for a free one when it needs it
     /// again. `0` is treated as `1`. The runner reads it when it starts.
+    /// `conductor queue pool set agent <n>` changes the size live (#4038), and wins over this one
+    /// until it is reset.
     #[serde(default = "default_queue_max_concurrent")]
     pub max_concurrent: u32,
     /// Seconds between the runner's polls.
@@ -503,8 +525,8 @@ pub struct QueueConfig {
     pub poll_secs: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in
     /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, and
-    /// `0` is treated as `1`. The runner reads it when it starts. The queue's own pools
-    /// (`agent`, `check`, `merge`) are refused.
+    /// `0` is treated as `1`. The runner reads it when it starts, and `conductor queue pool set`
+    /// changes a size live (#4038). The queue's own pools (`agent`, `check`, `merge`) are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pools: BTreeMap<String, u32>,
 }
@@ -1963,6 +1985,16 @@ mod tests {
         assert_eq!(config.queue.max_concurrent, 1);
         let text = toml::to_string(&Config::default()).unwrap();
         assert!(!text.contains("pools"), "{text}");
+    }
+
+    #[test]
+    fn web_hosts_are_read_and_empty_by_default() {
+        assert!(load_text("").unwrap().web.hosts.is_empty());
+        let config = load_text("[web]\nhosts = [\"mac.example.ts.net\"]\n").unwrap();
+        assert_eq!(config.web.hosts, ["mac.example.ts.net"]);
+        // Browser push is gone; its section may still be there.
+        let config = load_text("[web.push]\nvapid_subject = \"mailto:me\"\n").unwrap();
+        assert!(config.web.hosts.is_empty());
     }
 
     #[test]

@@ -419,6 +419,7 @@ dependencies = [
  "runkon-flow-executors",
  "runkon-google",
  "runkon-notify",
+ "runkon-ops",
  "runkon-pool",
  "runkon-queue",
  "runkon-runtimes",
@@ -474,6 +475,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "reqwest",
+ "runkon-http",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2384,6 +2386,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-http"
+version = "0.20.0-alpha"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures-util",
+ "runkon-ops",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
 name = "runkon-notify"
 version = "0.20.0-alpha"
 source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
@@ -2393,6 +2412,18 @@ dependencies = [
  "thiserror",
  "tracing",
  "ureq",
+]
+
+[[package]]
+name = "runkon-ops"
+version = "0.20.0-alpha"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.21.0-alpha#ab251bb15c5252bf41d79e94b1a5afe7067ff325"
+dependencies = [
+ "chrono",
+ "runkon-pool",
+ "serde",
+ "thiserror",
+ "utoipa",
 ]
 
 [[package]]

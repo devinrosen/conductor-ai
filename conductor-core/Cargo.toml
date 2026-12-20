@@ -16,6 +16,8 @@ runkon-notify = "0.20.0-alpha"
 # The milestone queue runs on these two (`queue::runkon`).
 runkon-pool = { version = "0.20.0-alpha", features = ["sqlite"] }
 runkon-queue = { version = "0.20.0-alpha", features = ["sqlite"] }
+# What a person does with the pools (`queue::pools`).
+runkon-ops = "0.20.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

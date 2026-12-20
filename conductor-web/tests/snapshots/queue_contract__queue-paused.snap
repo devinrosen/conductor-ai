@@ -1530,6 +1530,14 @@
       "until": "<time>"
     },
     "pid": 1,
+    "pools_set_live": [
+      {
+        "capacity": 1,
+        "default_capacity": 2,
+        "pool": "agent",
+        "until": "<time>"
+      }
+    ],
     "running": true,
     "started_at": "<time>",
     "stop_requested_at": "<time>"

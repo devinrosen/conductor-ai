@@ -1,0 +1,182 @@
+//! The pool routes (#4038): `GET /api/pools`, `GET /api/pools/{pool}` and
+//! `PUT`/`DELETE /api/pools/{pool}/capacity`.
+//!
+//! The routes are runkon's ([`runkon_http::with_changes`]). Conductor decides who may call them,
+//! under which host names, and how a change reaches its own event stream. runkon has an event
+//! stream too, which isn't reachable here: [`router`] forwards the pool paths only.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{ConnectInfo, Request};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::Response;
+use axum::routing::any;
+use axum::Router;
+use conductor_core::queue::pools::{PoolOps, Topic};
+use runkon_http::{
+    Action, Actor, Authorizer, ConfigError, Denied, ErrorBody, HttpConfig, LiveUpdates,
+    LOOPBACK_HOSTS,
+};
+use tower::ServiceExt;
+
+use crate::auth::{bearer_from, BearerToken};
+use crate::events::{ConductorEvent, EventBus};
+use crate::fallback::not_found;
+use crate::origin::localhost_origins;
+
+/// Who may call the pool routes: whoever has the token, when there is one, and a change only
+/// from this machine. A proxy here, such as `tailscale serve`, counts as this machine.
+struct PoolAccess {
+    token: Option<BearerToken>,
+}
+
+impl Authorizer for PoolAccess {
+    fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
+        if let Some(token) = &self.token {
+            if !bearer_from(&request.headers).is_some_and(|given| token.matches(given)) {
+                return Err(Denied::unauthenticated("this server needs its web token"));
+            }
+        }
+        if action.is_read() {
+            return Ok(Actor::new("web"));
+        }
+        match request.extensions.get::<ConnectInfo<SocketAddr>>() {
+            Some(ConnectInfo(peer)) if peer.ip().is_loopback() => Ok(Actor::new("web")),
+            _ => Err(Denied::forbidden(
+                "a pool change is only permitted from localhost",
+            )),
+        }
+    }
+}
+
+/// Under which host names the routes answer on a server bound to `bind`: this machine's, the
+/// bind address when it is a single one, and `hosts` (`[web] hosts`). Pages that the server on
+/// `port` serves may make changes.
+///
+/// Refused, with a message that names the setting, when one of `hosts` can't be a host.
+pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConfig, String> {
+    let bind = (!bind.is_unspecified()).then(|| match bind {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    });
+    let names = LOOPBACK_HOSTS
+        .iter()
+        .map(|host| host.to_string())
+        .chain(bind)
+        .chain(hosts.iter().cloned());
+    let origins = localhost_origins(port);
+    let origins = origins.iter().filter_map(|origin| origin.to_str().ok());
+    HttpConfig::default()
+        .with_hosts(names)
+        .and_then(|config| config.with_origins(origins))
+        .map_err(|e: ConfigError| format!("`[web] hosts` in config.toml: {e}"))
+}
+
+/// The pool routes over `pools`, which need `token` when there is one.
+pub fn router<S>(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let access = PoolAccess {
+        token: token.map(BearerToken::new),
+    };
+    let routes: Router = Router::new()
+        .nest("/api", runkon_http::with_changes(pools, config, access))
+        .fallback(not_found);
+    let forward = move |request: Request| forward(routes.clone(), request);
+    Router::new()
+        .route("/api/pools", any(forward.clone()))
+        .route("/api/pools/{*rest}", any(forward))
+}
+
+async fn forward(routes: Router, request: Request) -> Response {
+    let host = host_of(request.uri(), request.headers());
+    let response = match routes.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    match host {
+        Some(host) if response.status() == StatusCode::FORBIDDEN => {
+            explain_foreign_host(response, &host).await
+        }
+        _ => response,
+    }
+}
+
+/// The host the request names.
+fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+    match headers.get(header::HOST) {
+        Some(host) => Some(String::from_utf8_lossy(host.as_bytes()).into_owned()),
+        None => uri.authority().map(|authority| authority.to_string()),
+    }
+}
+
+/// The largest refusal read, in bytes. The host it names is as long as a header may be.
+const REFUSAL_LIMIT: usize = 64 * 1024;
+
+/// `refusal`, with a message that says how to allow `host` when it was refused for that: runkon
+/// can't know conductor's setting. Anything else stays as it is.
+async fn explain_foreign_host(refusal: Response, host: &str) -> Response {
+    let (mut parts, body) = refusal.into_parts();
+    let Ok(bytes) = to_bytes(body, REFUSAL_LIMIT).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let error = serde_json::from_slice::<ErrorBody>(&bytes).ok();
+    let Some(mut error) = error.filter(|error| error.code == "foreign_host") else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    error.message = format!(
+        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
+         config.toml and restart conductor-web"
+    );
+    match serde_json::to_vec(&error) {
+        Ok(json) => {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Response::from_parts(parts, Body::from(json))
+        }
+        Err(_) => Response::from_parts(parts, Body::from(bytes)),
+    }
+}
+
+/// Emit [`ConductorEvent::PoolsChanged`] on `events` for each change of the pools that `live`
+/// finds, whichever process made it. Ends when `live` is closed.
+pub async fn forward_pool_changes(live: LiveUpdates, events: EventBus) {
+    let mut changes = live.subscribe();
+    // The first one names every topic, to say that the pools were read.
+    if changes.next().await.is_none() {
+        return;
+    }
+    while let Some(changed) = changes.next().await {
+        if changed.topics.contains(&Topic::Pools) {
+            events.emit(ConductorEvent::PoolsChanged {});
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(bind: &str, hosts: &[&str]) -> Result<HttpConfig, String> {
+        let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+        http_config(bind.parse().unwrap(), 3000, &hosts)
+    }
+
+    #[test]
+    fn every_bind_address_gives_a_config() {
+        for bind in ["127.0.0.1", "::1", "0.0.0.0", "::", "10.0.0.5", "fd00::5"] {
+            assert!(config(bind, &["mac.example.ts.net"]).is_ok(), "{bind}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_is_no_host_is_refused_by_its_setting() {
+        for bad in ["https://mac.example.ts.net", "*.ts.net", "", "mac/x"] {
+            let error = config("127.0.0.1", &[bad]).unwrap_err();
+            assert!(error.contains("`[web] hosts`"), "{error}");
+            assert!(error.contains(&format!("{bad:?}")), "{error}");
+        }
+    }
+}

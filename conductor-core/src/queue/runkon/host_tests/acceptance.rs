@@ -32,6 +32,7 @@ use crate::db::{open_database, query_collect};
 use crate::error::{ConductorError, Result};
 use crate::needs_you::needs_you;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
+use crate::queue::pools;
 use crate::queue::runner::{clear_holds, runner_status, MERGE_WORKFLOW};
 use crate::queue::store::Stores;
 use crate::queue::{
@@ -682,6 +683,9 @@ struct World {
     engines: Arc<Engines>,
     driver: RefCell<QueueDriver>,
     now: Cell<DateTime<Utc>>,
+    /// The pools whose size goes below what is taken ([`World::expect_over`]), with how many
+    /// places each may still have taken.
+    over: RefCell<HashMap<PoolKey, usize>>,
 }
 
 fn agent_pool() -> PoolKey {
@@ -808,6 +812,7 @@ impl World {
             engines,
             driver: RefCell::new(*driver),
             now: Cell::new(now),
+            over: RefCell::default(),
         }
     }
 
@@ -879,12 +884,42 @@ impl World {
         crate::workflow::reap_stale_workflow_runs(&self.conn, 60).unwrap();
     }
 
-    /// No pool has more places taken than it has.
+    /// No pool has more places taken than it has. One from [`Self::expect_over`] may only have
+    /// fewer taken from poll to poll until it fits again, and has to fit from then on.
     fn assert_pools_fit(&self) {
+        let mut over = self.over.borrow_mut();
         for status in self.engines.pools.status(self.now.get()).unwrap() {
             let capacity = usize::try_from(status.capacity).unwrap();
-            assert!(status.places.len() <= capacity, "{status:?}");
+            let taken = status.places.len();
+            let allowed = over.get(&status.pool).copied().unwrap_or(capacity);
+            assert!(taken <= capacity.max(allowed), "{status:?}");
+            if let Some(allowed) = over.get_mut(&status.pool) {
+                *allowed = taken;
+            }
         }
+    }
+
+    /// The size of `pool` is about to go below what is taken now, which its holders keep.
+    fn expect_over(&self, pool: &PoolKey) {
+        let taken = self.engines.places(pool).len();
+        self.over.borrow_mut().insert(pool.clone(), taken);
+    }
+
+    /// `conductor queue pool set agent <capacity>`, with `--for`.
+    fn set_agents(&self, capacity: u32, for_: Option<&str>) {
+        let ops = pools::open_pools_of(&self.conn).unwrap();
+        pools::set_pool_size(&ops, AGENT_POOL, capacity, for_, self.now.get()).unwrap();
+    }
+
+    /// `conductor queue pool reset agent`.
+    fn reset_agents(&self) {
+        let ops = pools::open_pools_of(&self.conn).unwrap();
+        let reset = pools::reset_pool_size(&ops, AGENT_POOL, self.now.get()).unwrap();
+        assert!(reset.had_override);
+    }
+
+    fn is_started(&self, id: &str) -> bool {
+        self.item(id).workflow_run_id.is_some()
     }
 
     fn item(&self, id: &str) -> QueueItem {
@@ -1182,6 +1217,97 @@ fn one_slot_means_one_agent_step_at_a_time() {
     let waited = |(_, resume): &(String, RunResume)| resume.reason == granted(agent_pool());
     assert!(state.resumes.iter().any(waited), "no run had to wait");
     assert!(state.resumes.iter().all(waited));
+}
+
+/// One slot and three tickets, with a live size of two (`for_`) that lets the second one start.
+/// Returns the items and the two runs at their agent steps.
+fn two_at_once(for_: Option<&str>) -> (World, [String; 3], [String; 2]) {
+    let w = World::new(1);
+    let ids = ["1", "2", "3"].map(|n| w.add(n));
+    w.settle();
+    assert_eq!(w.engines.holders(&agent_pool()), [w.run_of(&ids[0])]);
+    assert!(!w.is_started(&ids[1]));
+
+    // The same runner goes on: nothing tells it.
+    w.set_agents(2, for_);
+    w.settle();
+    let runs = [&ids[0], &ids[1]].map(|id| w.run_of(id));
+    assert!(runs.iter().all(|run| w.engines.has_place(run)));
+    assert!(!w.is_started(&ids[2]));
+    (w, ids, runs)
+}
+
+/// The size of [`two_at_once`] is one again: both steps go on, and the third ticket starts only
+/// once both are done.
+fn assert_back_to_one(w: &World, ids: &[String; 3], runs: &[String; 2]) {
+    w.settle();
+    assert_eq!(w.engines.pool(&agent_pool()).unwrap().capacity, 1);
+    assert!(runs.iter().all(|run| w.engines.has_place(run)));
+
+    w.engines.leave(&runs[0]);
+    w.settle();
+    assert_eq!(w.engines.holders(&agent_pool()), [runs[1].as_str()]);
+    assert!(!w.is_started(&ids[2]));
+
+    w.engines.leave(&runs[1]);
+    w.settle();
+    assert_eq!(w.engines.holders(&agent_pool()), [w.run_of(&ids[2])]);
+}
+
+#[test]
+fn a_live_size_starts_another_agent_step_until_it_is_reset() {
+    let (w, ids, runs) = two_at_once(None);
+    w.expect_over(&agent_pool());
+    w.reset_agents();
+    assert_back_to_one(&w, &ids, &runs);
+}
+
+#[test]
+fn a_live_size_with_a_time_limit_ends_by_itself() {
+    let (w, ids, runs) = two_at_once(Some("10m"));
+    w.expect_over(&agent_pool());
+    w.wait(600);
+    assert_back_to_one(&w, &ids, &runs);
+}
+
+#[test]
+fn a_live_size_of_zero_holds_the_pool_and_lets_its_holder_finish() {
+    let w = World::new(1);
+    let [one, two] = ["1", "2"].map(|n| w.add(n));
+    w.settle();
+    let run = w.run_of(&one);
+    w.expect_over(&agent_pool());
+    w.set_agents(0, None);
+    w.settle();
+    assert!(w.engines.has_place(&run));
+
+    w.engines.leave(&run);
+    w.finish_run(&one);
+    w.settle();
+    assert!(w.engines.holders(&agent_pool()).is_empty());
+    assert!(!w.is_started(&two));
+
+    w.reset_agents();
+    w.settle();
+    assert_eq!(w.engines.holders(&agent_pool()), [w.run_of(&two)]);
+}
+
+#[test]
+fn a_live_size_outlasts_the_runner() {
+    let w = World::new(1);
+    w.set_agents(2, None);
+    w.driver.borrow().runner().shutdown(w.now.get()).unwrap();
+    let Started::Runner(next) = start_runner(&w.conn, &w.config, &w.engines) else {
+        panic!("the first runner stopped");
+    };
+    *w.driver.borrow_mut() = *next;
+
+    let ids = ["1", "2"].map(|n| w.add(n));
+    w.settle();
+    assert!(ids.iter().all(|id| w.engines.has_place(&w.run_of(id))));
+    let pool = w.engines.pool(&agent_pool()).unwrap();
+    assert_eq!(pool.default_capacity, Some(1));
+    assert_eq!(pool.override_capacity, Some(2));
 }
 
 /// A run that finds its pool full is suspended: a hook on `run.suspended` hears of it, the run
