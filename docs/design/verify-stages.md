@@ -1,6 +1,6 @@
 # Verify in stages
 
-Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: **draft, not agreed yet.**
+Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19.
 
 Today `verify` runs every check of a repo in one script step, and one agent fixes whatever failed. Then everything runs again. This design runs the checks in stages, cheapest first. A stage that fails is fixed before a dearer one starts. A stage that passes calls no agent.
 
@@ -153,9 +153,9 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 
 ## Parts
 
-1. **Run the existing `lint-fix` before `verify` as well.** One line in each of `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`. It already runs a repo's own lint commands, and fixes with the cheap agent. This gives most of the time saved, with no new code.
-2. **`verify.sh --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
-3. **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
-4. **Skip stages whose files haven't changed.**
-5. **The device stage once per review,** in `iterate-pr` (decision 9).
+1. [#4113](https://github.com/devinrosen/conductor-ai/issues/4113): **Run the existing `lint-fix` first in `verify.wf`.** One call there covers every workflow that calls verify, and no caller gets two steps with one name. It already runs a repo's own lint commands, and fixes with the cheap agent. This gives most of the time saved, with no new code.
+2. [#4114](https://github.com/devinrosen/conductor-ai/issues/4114): **`verify.sh --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
+3. [#4115](https://github.com/devinrosen/conductor-ai/issues/4115): **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
+4. [#4116](https://github.com/devinrosen/conductor-ai/issues/4116): **Skip stages whose files haven't changed.**
+5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` (decision 9).
 6. **Downstream repos** name their device checks, and move `[resources]` to `verify-device`.
