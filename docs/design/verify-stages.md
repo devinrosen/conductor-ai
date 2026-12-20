@@ -79,7 +79,7 @@ One limit for the sequence, not one for each stage. A lint fix counts separately
 
 Every check inside the stage runs, so the agent sees all lint errors, or all failing unit tests, at once. Later stages wait.
 
-The price: 23 of the 146 first failures had more than one kind of check failing, and those may need one more fix. At $0.21 and 25 seconds, that is less than a repeated slow stage.
+The price: 24 of the 146 first failures had more than one kind of check failing, and those may need one more fix. At $0.21 and 25 seconds, that is less than a repeated slow stage.
 
 ### 4. Pools go to the stage that needs them
 
