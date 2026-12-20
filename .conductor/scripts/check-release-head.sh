@@ -7,6 +7,8 @@
 #   - none of its required checks is failing, cancelled or still running (lib-pr-checks.sh).
 # A PR already merged at APPROVED_HEAD passes: a resume after the merge goes on to the checks
 # after it.
+# The PR's head is read once on purpose: open-release-pr has already seen the approved head on the
+# PR, so a different one here is a real move, not GitHub showing a push late.
 #
 # Env: PR_NUMBER, REPO (owner/name), APPROVED_HEAD, RELEASE_BRANCH, DEFAULT_BRANCH, DRY_RUN.
 # Emits the marker release_already_merged when the PR is merged already.

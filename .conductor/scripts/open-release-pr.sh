@@ -8,10 +8,13 @@
 # `<!-- release-pr-only -->` and `<!-- /release-pr-only -->` with the merge method and the test
 # results, which `conductor pipeline bump` leaves out when it quotes the notes elsewhere.
 # Either way the PR's head must be the worktree's HEAD, which push-release put on the branch.
+# GitHub can show a push late, so another head is read again for a while before it is refused.
 #
 # Env: RELEASE_BRANCH, DEFAULT_BRANCH, VERSION, REPO (owner/name), MERGE_METHOD, NOTES_FILE (the
 #      agent's notes_file; "" when it didn't run), PRIOR_CONTEXTS, DRY_RUN ("true" prints the
 #      body and opens nothing).
+#      HEAD_POLL_INTERVAL (seconds, default 5) and HEAD_POLL_LIMIT (default 12): how long to wait
+#      for GitHub to show HEAD on the PR.
 # Emits release_pr_number, release_pr_url and release_head_sha, and the marker
 # release_pr_created when this step opened the PR.
 set -euo pipefail
@@ -35,6 +38,8 @@ REPO=$(clean REPO)
 MERGE_METHOD=$(clean MERGE_METHOD)
 NOTES_FILE=$(clean NOTES_FILE)
 DRY_RUN=$(clean DRY_RUN)
+INTERVAL=$(clean HEAD_POLL_INTERVAL); [[ "${INTERVAL}" =~ ^[0-9]+$ ]] || INTERVAL=5
+LIMIT=$(clean HEAD_POLL_LIMIT); [[ "${LIMIT}" =~ ^[0-9]+$ ]] || LIMIT=12
 [[ "${RELEASE}" == release/* ]] || fail "no valid release branch (got '${RELEASE}')"
 [ -n "${DEFAULT_BRANCH}" ] || fail "no default branch"
 [ -n "${VERSION}" ] || fail "no version"
@@ -55,12 +60,22 @@ emit() { # MARKERS CONTEXT NUMBER URL
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
-# check_head JSON — the PR's head must be HEAD. GitHub can lag a push by a few seconds.
+# check_head JSON — the PR's head must be HEAD. GitHub can lag a push by a few seconds, so while
+# the head differs, this reads the PR again up to LIMIT times, INTERVAL seconds apart. A read that
+# doesn't list the PR keeps the last head seen.
 check_head() {
-  local pr_head
+  local number pr_head prs seen i=0
+  number=$(jq -r '.number' <<< "$1")
   pr_head=$(jq -r '.headRefOid // ""' <<< "$1")
+  while [ "${pr_head}" != "${HEAD_SHA}" ] && [ "${i}" -lt "${LIMIT}" ]; do
+    i=$((i + 1))
+    sleep "${INTERVAL}"
+    prs=$(find_open) || fail "could not read PR #${number} again"
+    seen=$(jq -r --argjson n "${number}" '.[] | select(.number == $n) | .headRefOid // ""' <<< "${prs}")
+    [ -z "${seen}" ] || pr_head="${seen}"
+  done
   [ "${pr_head}" = "${HEAD_SHA}" ] \
-    || refuse "PR #$(jq -r '.number' <<< "$1")'s head is ${pr_head:0:7}, not the tested and pushed ${HEAD_SHA:0:7}; run the release again"
+    || refuse "PR #${number}'s head is still ${pr_head:0:7} after about $((i * INTERVAL))s, not the tested and pushed ${HEAD_SHA:0:7}. If GitHub was only slow, resume from open-release-pr; if someone pushed to ${RELEASE}, run the release again"
 }
 
 find_open() {
