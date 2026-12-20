@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# wait-for-pr-checks.sh — verify-and-merge, after a base merge (#3436) or a checks_pending result (#3480). Polls the PR's
+# wait-for-pr-checks.sh — verify-and-merge, after a base merge (#3436) or a checks_pending result (#3480), and the release workflow, before its gate (#3842). Polls the PR's
 # required checks until they are green on the local HEAD. Refuses, with a one-line reason
 # on stderr and exit 1, on a failing check, unreadable gh output or the timeout.
 # Env vars: PR_NUMBER (required), REQUIRED_CHECKS (comma-separated names that must be
 # present and passing; the names check-pr-ready saw before the merge, may be empty),
 # WAIT_TIMEOUT (seconds, default 2700), POLL_INTERVAL (seconds, default 30),
 # EMPTY_GRACE (seconds to keep polling when no check is reported and none is named,
-# default 300), DRY_RUN.
+# default 300), WAIT_ALL_CHECKS (true or false, default false; below), DRY_RUN.
 #
 # A name that hasn't appeared yet counts as pending: right after a push only some checks
 # are registered, so "nothing pending" alone would pass too early.
@@ -14,6 +14,17 @@
 # When no check is reported and none is named, and the PR's base branch says `[ci] pr_checks =
 # false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
 # lib-pr-checks.sh), it doesn't wait out EMPTY_GRACE. Reported and named checks always count.
+#
+# Checks that aren't required never refuse (#4105). Once the required ones have settled:
+# - By default it reads all checks once, without waiting for any, and names the failing ones that
+#   aren't required in the context. When they can't be read it prints a note and passes.
+# - With WAIT_ALL_CHECKS=true (the release workflow) it polls until every check has finished, or
+#   WAIT_TIMEOUT passes, and emits what it found for the gate prompt (lib-release-config.sh,
+#   release_check_lines):
+#     check_results: {total, passed, skipped, failed: [{name, link, bucket}], unfinished: [{name, link}]}
+#   Two finished reads in a row must show the same checks, because a job that needs another one
+#   registers only when that one ends. An unreadable list fails the step. With `[ci] pr_checks =
+#   false` it doesn't wait for these checks and reports them as they are.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -52,9 +63,15 @@ number_or_default() { # NAME DEFAULT
 WAIT_TIMEOUT=$(number_or_default WAIT_TIMEOUT 2700)
 POLL_INTERVAL=$(number_or_default POLL_INTERVAL 30)
 EMPTY_GRACE=$(number_or_default EMPTY_GRACE 300)
+WAIT_ALL_CHECKS=$(clean WAIT_ALL_CHECKS)
+case "${WAIT_ALL_CHECKS:=false}" in
+  true|false) ;;
+  *) fail "WAIT_ALL_CHECKS must be true or false, got '${WAIT_ALL_CHECKS}'" ;;
+esac
 
-emit() { # CONTEXT
-  jq -n --arg c "$1" '{markers: ["checks_green"], context: $c}' \
+emit() { # CONTEXT [CHECK_RESULTS_JSON]
+  jq -n --arg c "$1" --argjson r "${2:-null}" \
+    '{markers: ["checks_green"], context: $c} + (if $r == null then {} else {check_results: $r} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -71,8 +88,57 @@ START=$(date +%s)
 LAST=""
 # Whether the base branch says PRs run no CI: looked up at most once ("" until then).
 NO_CI=""
+base_runs_no_ci() { # WHAT_ISN'T_WAITED_FOR
+  if [ -z "${NO_CI}" ]; then
+    NO_CI=false
+    if pr_runs_no_ci "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"; then
+      NO_CI=true
+      echo "Note: the base branch sets [ci] pr_checks = false; not waiting for $1." >&2
+    fi
+  fi
+  ${NO_CI}
+}
+
+# describe_all — ALL_CHECKS as {results, required_failing, required_waiting, names, failed_note,
+# unfinished_note}.
+# results is check_results; a name in CHECKS or REQUIRED_CHECKS is required and is kept out of its
+# failed and unfinished lists. The notes are what the context says about the others.
+describe_all() {
+  printf '%s' "${ALL_CHECKS}" | jq -c --argjson reported "${CHECKS}" --arg named "${REQUIRED_CHECKS}" '
+    def flat: tostring | gsub("[\\r\\n\\t]+"; " ");
+    def listed: map(.name + (if .link == "" then "" else " (" + .link + ")" end)) | join(", ");
+    def names: map(.name) | join(", ");
+    (($reported | map(.name)) + ($named | split(",") | map(sub("^ +"; "") | sub(" +$"; "")))) as $required
+    | map(.name as $n | {
+        name: ($n // "" | flat), link: (.link // "" | flat), bucket: (.bucket // ""),
+        required: any($required[]; . == $n)
+      } | .state = (if .bucket == "pass" then "passed" elif .bucket == "skipping" then "skipped"
+                    elif .bucket == "fail" or .bucket == "cancel" then "failed" else "unfinished" end))
+    | map(select(.state == "failed" and (.required | not))) as $failed
+    | map(select(.state == "unfinished" and (.required | not))) as $unfinished
+    | {
+        results: {
+          total: length,
+          passed: (map(select(.state == "passed")) | length),
+          skipped: (map(select(.state == "skipped")) | length),
+          failed: ($failed | map({name, link, bucket})),
+          unfinished: ($unfinished | map({name, link}))
+        },
+        required_failing: (map(select(.state == "failed" and .required)) | names),
+        required_waiting: (map(select(.state == "unfinished" and .required)) | names),
+        names: (map(.name) | sort),
+        failed_note: (if ($failed | length) == 0 then "" else "; failing, not required: " + ($failed | listed) end),
+        unfinished_note: (if ($unfinished | length) == 0 then "" else "; not finished, not required: " + ($unfinished | listed) end)
+      }'
+}
+field() { printf '%s' "${ALL}" | jq -r "$1"; }
+
+# The names of the last poll's checks when it found them all finished, "" otherwise.
+FINISHED_NAMES=""
 
 while :; do
+  PREV_NAMES="${FINISHED_NAMES}"
+  FINISHED_NAMES=""
   ELAPSED=$(( $(date +%s) - START ))
   TIMED_OUT=false
   [ "${ELAPSED}" -ge "${WAIT_TIMEOUT}" ] && TIMED_OUT=true
@@ -101,29 +167,62 @@ while :; do
     done
     IFS="${OLDIFS}"
 
-    if [ -z "${WAITING}" ]; then
-      if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ]; then
-        emit "required checks green on ${SHORT}"
+    # Settled: the required checks are green, or none are reported and none is to be waited for.
+    SETTLED=""
+    SETTLED_WARNING=""
+    if [ -n "${WAITING}" ]; then
+      LAST="${WAITING}"
+    elif [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ]; then
+      SETTLED="required checks green on ${SHORT}"
+    # Nothing reported and nothing named: the repo may have no required checks or no CI, or
+    # they aren't registered yet. Wait out the grace period, unless the base branch says
+    # that PRs run no CI.
+    elif base_runs_no_ci "checks to register" || [ "${ELAPSED}" -ge "${EMPTY_GRACE}" ]; then
+      SETTLED="${CHECKS_EMPTY_REASON:-no required checks reported} for ${SHORT}"
+      SETTLED_WARNING="Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing."
+    else
+      LAST="${CHECKS_EMPTY_REASON:-no required checks reported} yet"
+    fi
+
+    if [ -n "${SETTLED}" ]; then
+      # With no checks at all there is nothing more to read.
+      ALL_CHECKS="[]"
+      ALL_READ=true
+      if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ] || [ "${CHECKS_EMPTY_REASON:-}" != "no checks reported" ]; then
+        read_all_checks "${PR_NUMBER}" || ALL_READ=false
+      fi
+
+      if [ "${WAIT_ALL_CHECKS}" != "true" ]; then
+        # Only information: nothing here may change the result.
+        NOTE=""
+        if ! ${ALL_READ}; then
+          echo "Note: ${ALL_CHECKS_ERROR:-could not read all checks}; not naming failing checks that aren't required." >&2
+        elif ALL=$(describe_all); then
+          NOTE=$(field '.failed_note') || NOTE=""
+        fi
+        [ -z "${SETTLED_WARNING}" ] || echo "${SETTLED_WARNING}" >&2
+        emit "${SETTLED}${NOTE}"
         exit 0
       fi
-      # Nothing reported and nothing named: the repo may have no required checks or no CI, or
-      # they aren't registered yet. Wait out the grace period, unless the base branch says
-      # that PRs run no CI.
-      if [ -z "${NO_CI}" ]; then
-        NO_CI=false
-        if pr_runs_no_ci "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"; then
-          NO_CI=true
-          echo "Note: the base branch sets [ci] pr_checks = false; not waiting for checks to register." >&2
+
+      ${ALL_READ} || fail "${ALL_CHECKS_ERROR:-could not read all checks for PR #${PR_NUMBER}}"
+      ALL=$(describe_all) || fail "could not parse the checks of PR #${PR_NUMBER}"
+      # A required check can have been re-run since the read above.
+      FAILING=$(field '.required_failing')
+      [ -z "${FAILING}" ] || refuse "required check failing on ${SHORT}: ${FAILING}"
+      LAST=$(field '.required_waiting')
+      if [ -z "${LAST}" ]; then
+        ACCEPT=false
+        if [ "$(field '.results.unfinished | length')" -eq 0 ]; then
+          FINISHED_NAMES=$(field '.names | tojson')
+          if [ "${FINISHED_NAMES}" = "[]" ] || [ "${FINISHED_NAMES}" = "${PREV_NAMES}" ]; then ACCEPT=true; fi
+        fi
+        if ${ACCEPT} || ${TIMED_OUT} || base_runs_no_ci "checks that aren't required"; then
+          [ -z "${SETTLED_WARNING}" ] || echo "${SETTLED_WARNING}" >&2
+          emit "${SETTLED}$(field '.failed_note + .unfinished_note')" "$(field '.results')"
+          exit 0
         fi
       fi
-      if ${NO_CI} || [ "${ELAPSED}" -ge "${EMPTY_GRACE}" ]; then
-        echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
-        emit "${CHECKS_EMPTY_REASON:-no required checks reported} for ${SHORT}"
-        exit 0
-      fi
-      LAST="${CHECKS_EMPTY_REASON:-no required checks reported} yet"
-    else
-      LAST="${WAITING}"
     fi
     ${TIMED_OUT} && refuse "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}"
   fi

@@ -26,6 +26,12 @@
 #   #3966). Without such a step it
 #   prints one line saying no tests ran, and whether the repo has a hook-release-test at all.
 #
+# release_check_lines PRIOR_CONTEXTS
+#   Prints the gate's checks section from the check_results of the last `wait-for-release-checks`
+#   entry (wait-for-pr-checks.sh with WAIT_ALL_CHECKS=true, #4105): all N passed, or the failed and
+#   the unfinished checks with their links, or that none were reported. Without usable
+#   check_results it says that the checks weren't read, never that they passed.
+#
 # release_gate_notes PRIOR_CONTEXTS / release_manual_steps PRIOR_CONTEXTS
 #   Print every non-empty `release_gate_note` / `release_manual_step` string field of a step's
 #   structured output, one per line, in run order and without repeats. Any hook step can export
@@ -159,6 +165,38 @@ release_test_lines() {
         "- No tests ran: this repo has no `hook-release-test`."
       end
   ' <<< "${1:-[]}" 2>/dev/null || echo "- The test results could not be read."
+}
+
+release_check_lines() {
+  local unread="**Checks:** Not read in this run; look at the PR."
+  jq -r --arg unread "${unread}" '
+    def name: (.name // "") | tostring | gsub("[\\r\\n\\t]+"; " ") | gsub("`"; "") | gsub("\\{\\{"; "")
+      | if test("[^ ]") then . else "(unnamed)" end;
+    def link: (.link // "") | tostring
+      | if startswith("https://") and (test("\\s") | not) and (contains("{{") | not) then ": " + . else "." end;
+    [ (if type == "array" then .[] else empty end) | objects | select(.step == "wait-for-release-checks") ] | last
+    | ((.structured_output // "") | if type == "string" then (try fromjson catch {}) else . end) as $out
+    | (if ($out | type) == "object" then $out.check_results else null end) as $r
+    | if ($r | type) != "object" or ($r.total | type) != "number"
+         or ($r.failed | type) != "array" or ($r.unfinished | type) != "array" then $unread
+      elif $r.total == 0 then "**Checks:** None were reported on this head."
+      elif ($r.failed | length) + ($r.unfinished | length) == 0 then
+        if ($r.passed // 0) + ($r.skipped // 0) != $r.total then $unread
+        else "**Checks:** All \($r.total) checks passed"
+          + (if ($r.skipped // 0) > 0 then " (\($r.skipped) of them skipped)." else "." end)
+        end
+      else
+        [ (if ($r.failed | length) > 0 then "**Failed checks:**\n" + ($r.failed
+             | map("- `" + name + "` " + (if .bucket == "cancel" then "was cancelled" else "failed" end)
+                   + ", not required" + link) | join("\n")) else empty end),
+          (if ($r.unfinished | length) > 0 then "**Checks not finished:**\n" + ($r.unfinished
+             | map("- `" + name + "` had not finished when the wait ended, not required" + link)
+             | join("\n")) else empty end),
+          "\($r.passed // 0) of \($r.total) checks passed"
+            + (if ($r.skipped // 0) > 0 then ", \($r.skipped) skipped." else "." end)
+        ] | join("\n\n")
+      end
+  ' <<< "${1:-[]}" 2>/dev/null || echo "${unread}"
 }
 
 # _release_field_lines PRIOR_CONTEXTS FIELD — the shared reader for the two below.

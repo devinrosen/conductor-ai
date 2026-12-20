@@ -89,10 +89,13 @@ workflow release {
     env = { RELEASE_BRANCH = "{{release_branch}}" DEFAULT_BRANCH = "{{release_default_branch}}" VERSION = "{{release_version}}" REPO = "{{release_repo}}" MERGE_METHOD = "{{release_merge_method}}" NOTES_FILE = "{{notes_file}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
   }
 
-  // The PR's CI, where the repo has any.
+  // The PR's CI, where the repo has any. WAIT_ALL_CHECKS: also waits for the checks that aren't
+  // required, up to WAIT_TIMEOUT (2700 s by default, below this step's timeout), and reports the
+  // failed and unfinished ones in check_results, which release-gate-prompt finds by this step's
+  // name (#4105). Only a required check stops the run.
   script wait-for-release-checks {
     run     = ".conductor/scripts/wait-for-pr-checks.sh"
-    env     = { PR_NUMBER = "{{release_pr_number}}" REQUIRED_CHECKS = "" DRY_RUN = "{{dry_run}}" }
+    env     = { PR_NUMBER = "{{release_pr_number}}" REQUIRED_CHECKS = "" WAIT_ALL_CHECKS = "true" DRY_RUN = "{{dry_run}}" }
     timeout = 3000
   }
 
