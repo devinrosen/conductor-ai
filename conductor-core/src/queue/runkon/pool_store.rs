@@ -4,18 +4,25 @@
 //! that has no size there: it gets one place, recorded the first time a run asks for it.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::{
     Fenced, Holder, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus, PoolStore,
     SqlitePoolStore,
 };
+use rusqlite::Connection;
 
 use super::item::{is_reserved_pool, pool_size};
 use crate::config::QueueConfig;
+use crate::db::BUSY_TIMEOUT;
+use crate::error::ConductorError;
+use crate::queue::assignments::own_spec;
+use crate::queue::outside;
 
-/// The pool store of a queue's runs: a pool nobody sized yet gets its size when a run first asks
-/// for a place in it.
+/// The pool store of the runs and of the queue's runner: a pool nobody sized yet gets its size
+/// when a run first asks for a place in it.
 ///
 /// Not a `*` spec, which would also size the bare `merge` pool: that one has no size on purpose
 /// ([`phases`](super::item::phases)).
@@ -23,7 +30,25 @@ pub(crate) struct RunPoolStore {
     inner: SqlitePoolStore,
     db: PathBuf,
     config: QueueConfig,
+    user: User,
 }
+
+/// Who uses a [`RunPoolStore`].
+enum User {
+    /// The engine of a run the queue started.
+    QueueRun,
+    /// The engine of a run started outside the queue. Nothing may be there to give it a place, so
+    /// it sees to that when it has to wait.
+    OutsideRun {
+        bin_dir: Option<PathBuf>,
+        asked: Mutex<Option<Instant>>,
+    },
+    /// The queue's runner, with a connection to look runs up.
+    Runner(Mutex<Connection>),
+}
+
+/// How often a run that waits in its own process looks whether something serves it.
+const SERVER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl RunPoolStore {
     /// Opened with no sizes: the queue's runner recorded those it knows in the database.
@@ -32,20 +57,70 @@ impl RunPoolStore {
             inner: SqlitePoolStore::open(db, Vec::new())?,
             db: db.to_path_buf(),
             config: config.clone(),
+            user: User::QueueRun,
         })
     }
 
-    /// Ask the store for a place in `pool`, again with the pool's size recorded when nobody
-    /// sized it yet.
-    fn sized(
+    /// For a run started outside the queue. `bin_dir` has the `conductor` that serves it.
+    pub(crate) fn of_outside_run(mut self, bin_dir: Option<&Path>) -> Self {
+        self.user = User::OutsideRun {
+            bin_dir: bin_dir.map(Path::to_path_buf),
+            asked: Mutex::new(None),
+        };
+        self
+    }
+
+    /// For the queue's runner, which looks runs up with `conn`.
+    ///
+    /// It treats two kinds of holder other than runkon would. A run that waits in its own process
+    /// keeps its place in line: runkon's runner takes out everyone who isn't suspended. And a run
+    /// started outside the queue goes back in line ahead of the queue's.
+    pub(crate) fn of_runner(mut self, conn: Connection) -> Self {
+        self.user = User::Runner(Mutex::new(conn));
+        self
+    }
+
+    /// Pass `place` on. When an outside run got none, make sure something will give it one.
+    fn served(&self, place: Option<Place>) -> Option<Place> {
+        if let (None, User::OutsideRun { bin_dir, asked }) = (&place, &self.user) {
+            let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+            if asked.is_none_or(|at| at.elapsed() >= SERVER_CHECK_EVERY) {
+                *asked = Some(Instant::now());
+                outside::ensure_server_of(&self.db, bin_dir.as_deref());
+            }
+        }
+        place
+    }
+
+    /// What `look` finds with the runner's connection. A failed lookup is logged and gives
+    /// `None`, as for any other user: runkon's own rule applies then.
+    fn as_runner<T>(
+        &self,
+        look: impl FnOnce(&Connection) -> crate::error::Result<T>,
+    ) -> Option<T> {
+        let User::Runner(conn) = &self.user else {
+            return None;
+        };
+        let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+        look(&conn)
+            .inspect_err(|e| tracing::warn!("queue runner: looking up a waiting run: {e}"))
+            .ok()
+    }
+
+    /// Ask the store about `pool`, again with the pool's size recorded when nobody sized it yet.
+    fn sized<T>(
         &self,
         pool: &PoolKey,
-        ask: impl Fn() -> Result<Option<Place>, PoolError>,
-    ) -> Result<Option<Place>, PoolError> {
+        ask: impl Fn() -> Result<T, PoolError>,
+    ) -> Result<T, PoolError> {
         match ask() {
-            Err(PoolError::UnknownPool(_)) if !is_reserved_pool(pool) => {
-                // The configured size, if any: a runner that starts meanwhile records the same.
-                let spec = PoolSpec::new(pool.clone(), pool_size(&self.config, pool));
+            Err(error @ PoolError::UnknownPool(_)) => {
+                // Its own size, if any: a runner that starts meanwhile records the same.
+                let spec = match own_size(&self.db, &self.config, pool)? {
+                    Some(spec) => spec,
+                    None if is_reserved_pool(pool) => return Err(error),
+                    None => PoolSpec::new(pool.clone(), pool_size(&self.config, pool)),
+                };
                 record(&self.db, vec![spec])?;
                 ask()
             }
@@ -54,30 +129,49 @@ impl RunPoolStore {
     }
 }
 
+/// The size `pool` has when none is set live ([`own_spec`]).
+fn own_size(
+    db: &Path,
+    config: &QueueConfig,
+    pool: &PoolKey,
+) -> Result<Option<PoolSpec>, PoolError> {
+    Connection::open(db)
+        .map_err(ConductorError::from)
+        .and_then(|conn| {
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            own_spec(&conn, config, pool)
+        })
+        .map_err(|e| PoolError::Backend {
+            message: "reading the size of a pool".into(),
+            source: Some(Box::new(e)),
+        })
+}
+
 /// Record `specs` as the sizes of their pools, which only opening a store does.
 fn record(db: &Path, specs: Vec<PoolSpec>) -> Result<(), PoolError> {
     SqlitePoolStore::open(db, specs).map(drop)
 }
 
-/// Give each recorded pool that `[queue.pools]` doesn't list (any more) its one place back. The
-/// store keeps a size until another is recorded. The queue's own pools and sizes that were set
-/// live are left alone. `now` decides which of those still count.
+/// Give each recorded pool that `[queue.pools]` doesn't list (any more) its one place back, or the
+/// size an assignment made it with (#4086). The store keeps a size until another is recorded. The
+/// queue's own pools and sizes that were set live are left alone. `now` decides which of those
+/// still count.
 pub(crate) fn reset_unlisted_pools(
     db: &Path,
     pools: &dyn PoolStore,
     config: &QueueConfig,
     now: DateTime<Utc>,
 ) -> Result<(), PoolError> {
-    let stale: Vec<PoolSpec> = pools
-        .status(now)?
-        .into_iter()
-        .filter(|status| {
-            !is_reserved_pool(&status.pool)
-                && !config.pools.contains_key(status.pool.as_str())
-                && status.default_capacity.is_some_and(|size| size != 1)
-        })
-        .map(|status| PoolSpec::new(status.pool, 1))
-        .collect();
+    let mut stale = Vec::new();
+    for status in pools.status(now)? {
+        if is_reserved_pool(&status.pool) || config.pools.contains_key(status.pool.as_str()) {
+            continue;
+        }
+        let own = own_size(db, config, &status.pool)?.map_or(1, |spec| spec.capacity);
+        if status.default_capacity.is_some_and(|size| size != own) {
+            stale.push(PoolSpec::new(status.pool, own));
+        }
+    }
     if stale.is_empty() {
         return Ok(());
     }
@@ -96,6 +190,7 @@ impl PoolStore for RunPoolStore {
         self.sized(pool, || {
             self.inner.acquire(pool, holder, priority, lease, now)
         })
+        .map(|place| self.served(place))
     }
 
     fn reacquire(
@@ -109,6 +204,7 @@ impl PoolStore for RunPoolStore {
         self.sized(pool, || {
             self.inner.reacquire(pool, holder, priority, lease, now)
         })
+        .map(|place| self.served(place))
     }
 
     fn reinstate(
@@ -141,7 +237,12 @@ impl PoolStore for RunPoolStore {
         priority: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.inner.join(pool, holder, priority, now)
+        let outside = self.as_runner(|conn| outside::is_outside_holder(conn, holder));
+        let priority = match outside {
+            Some(true) => outside::OUTSIDE_PRIORITY,
+            _ => priority,
+        };
+        self.sized(pool, || self.inner.join(pool, holder, priority, now))
     }
 
     fn transfer(
@@ -155,6 +256,10 @@ impl PoolStore for RunPoolStore {
     }
 
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
+        let waits = self.as_runner(|conn| outside::waits_in_process(conn, pool, holder, Utc::now()));
+        if waits == Some(true) {
+            return Ok(false);
+        }
         self.inner.cancel_wait(pool, holder)
     }
 
@@ -321,5 +426,31 @@ mod tests {
             .set_capacity(&PoolKey::new("merge:*"), 2, None, Utc::now())
             .unwrap();
         assert_eq!(size(&db, &merge), Some(2));
+    }
+
+    /// The config doesn't know a pool that `queue pool assign --capacity` made (#4086).
+    #[test]
+    fn a_pool_that_an_assignment_made_keeps_its_size_over_a_runner_start() {
+        use crate::queue::assignments::{assign, AssignRequest, RunsChoice};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("conductor.db");
+        let conn = crate::test_helpers::open_test_db_file(&db);
+        let request = AssignRequest {
+            workflow: "review-pr".into(),
+            pool: "reviews".into(),
+            repo: None,
+            runs: RunsChoice::Outside,
+            capacity: Some(3),
+            for_: None,
+        };
+        assign(&conn, &config(&[]), &request, Utc::now()).unwrap();
+        let reviews = PoolKey::new("reviews");
+        start(&db, &config(&[]));
+        assert_eq!(size(&db, &reviews), Some(3));
+        // One that the config sizes has that size.
+        start(&db, &config(&[("reviews", 2)]));
+        assert_eq!(size(&db, &reviews), Some(2));
+        start(&db, &config(&[]));
+        assert_eq!(size(&db, &reviews), Some(3));
     }
 }

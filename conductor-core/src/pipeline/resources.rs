@@ -91,6 +91,33 @@ fn apply_to(nodes: &mut [WorkflowNode], resources: &BTreeMap<String, String>) {
     }
 }
 
+/// Take every step's own pool away, also one the workflow file wrote: the engine then takes
+/// places for agent steps only. For a run started outside the queue (#4086).
+pub(crate) fn clear_step_resources(def: &mut WorkflowDef) {
+    clear(&mut def.body);
+    clear(&mut def.always);
+}
+
+fn clear(nodes: &mut [WorkflowNode]) {
+    for node in nodes {
+        // Every variant is named, as in [`apply_to`].
+        match node {
+            WorkflowNode::Script(n) => n.resource = None,
+            WorkflowNode::Call(n) => n.resource = None,
+            WorkflowNode::CallWorkflow(n) => n.resource = None,
+            WorkflowNode::Parallel(n) => n.resource = None,
+            WorkflowNode::ForEach(n) => n.resource = None,
+            WorkflowNode::If(n) => clear(&mut n.body),
+            WorkflowNode::Unless(n) => clear(&mut n.body),
+            WorkflowNode::While(n) => clear(&mut n.body),
+            WorkflowNode::DoWhile(n) => clear(&mut n.body),
+            WorkflowNode::Do(n) => clear(&mut n.body),
+            WorkflowNode::Always(n) => clear(&mut n.body),
+            WorkflowNode::Gate(_) | WorkflowNode::Stop(_) => {}
+        }
+    }
+}
+
 /// The names of a workflow's script steps and agent calls.
 #[derive(Default)]
 struct StepNames {

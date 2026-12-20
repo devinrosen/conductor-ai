@@ -55,6 +55,8 @@ use crate::workflow::{
 };
 use crate::worktree::{Worktree, WorktreeManager};
 
+mod assigned_pools;
+
 /// An engine's lease on its run, as in [`runkon_flow::types::WorkflowExecConfig`].
 const LEASE_SECS: i64 = 30;
 
@@ -119,6 +121,8 @@ struct EngineState {
     lose_start: bool,
     /// Resumed runs get no engine until [`Engines::arrive`].
     slow: bool,
+    /// No process can be started for a resume.
+    refuse_resumes: bool,
     on_their_way: Vec<(String, RunResume)>,
     /// Usage refuses every start until then.
     refused_until: Option<DateTime<Utc>>,
@@ -630,6 +634,9 @@ impl QueueLauncher for Engines {
     fn resume_run(&self, conn: &Connection, run_id: &str, resume: &RunResume) -> Result<()> {
         let slow = {
             let mut state = self.state();
+            if state.refuse_resumes {
+                return Err(ConductorError::Workflow("no process".into()));
+            }
             let resumed = (run_id.to_string(), resume.clone());
             state.resumes.push(resumed.clone());
             if state.slow {

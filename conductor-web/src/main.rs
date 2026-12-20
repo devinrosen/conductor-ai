@@ -14,7 +14,7 @@ use conductor_web::auth::{check_bind, with_auth};
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::origin::{localhost_origins, with_origin_check};
-use conductor_web::pools;
+use conductor_web::{pool_assignments, pools};
 use conductor_web::state::AppState;
 use runkon_http::LiveUpdates;
 
@@ -100,7 +100,8 @@ async fn serve(options: Options) -> Result<()> {
     bind_check.log(host);
 
     let conductor = Conductor::open()?;
-    let pool_config = pools::http_config(host, port, &conductor.config.web.hosts)
+    let web_hosts = conductor.config.web.hosts.clone();
+    let pool_config = pools::http_config(host, port, &web_hosts)
         .map_err(|e| anyhow::anyhow!(e))?;
     let _process_guard = conductor_core::process_registry::register_or_warn(
         conductor_core::process_registry::ProcessKind::Web,
@@ -545,12 +546,14 @@ async fn serve(options: Options) -> Result<()> {
 
     // Spawn a task that detects feedback requests and waiting gates written to the database
     // by other processes, fires their hooks and emits them on the EventBus (drives SSE). It
-    // also emits an event when the milestone queue changed.
+    // also emits an event when the milestone queue or a pool assignment changed, and starts the
+    // process that serves runs waiting for a pool place when none is running.
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         let mut detector = conductor_web::db_events::DbEventDetector::default();
         let mut queue_watcher = conductor_web::db_events::QueueWatcher::default();
+        let mut pool_keeper = conductor_web::db_events::PoolKeeper::default();
         // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
         let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
         // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
@@ -590,21 +593,25 @@ async fn serve(options: Options) -> Result<()> {
                     now,
                 );
                 let queue_res = queue_watcher.poll(&conn, &cfg);
+                let pool_res = pool_keeper.poll(&conn, &cfg, now);
                 (
                     detector,
                     queue_watcher,
+                    pool_keeper,
                     pending_notifier,
                     idle_notifier,
                     transcript_ingester,
                     res,
                     queue_res,
+                    pool_res,
                 )
             })
             .await;
             match result {
-                Ok((d, q, p, n, t, res, queue_res)) => {
+                Ok((d, q, k, p, n, t, res, queue_res, pool_res)) => {
                     detector = d;
                     queue_watcher = q;
+                    pool_keeper = k;
                     pending_notifier = p;
                     idle_notifier = n;
                     transcript_ingester = t;
@@ -621,12 +628,18 @@ async fn serve(options: Options) -> Result<()> {
                         Ok(None) => {}
                         Err(e) => tracing::warn!("queue watcher failed: {e}"),
                     }
+                    match pool_res {
+                        Ok(Some(ev)) => events_bus.emit(ev),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("pool assignment watcher failed: {e}"),
+                    }
                 }
                 Err(e) => {
                     // notification_log dedup prevents duplicates with a fresh detector.
                     tracing::warn!("db event detector panicked: {e}");
                     detector = conductor_web::db_events::DbEventDetector::default();
                     queue_watcher = conductor_web::db_events::QueueWatcher::default();
+                    pool_keeper = conductor_web::db_events::PoolKeeper::default();
                     pending_notifier = conductor_core::notify::PendingNotifier::new();
                     idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
                     transcript_ingester =
@@ -646,7 +659,9 @@ async fn serve(options: Options) -> Result<()> {
         pool_changes,
         state.events.clone(),
     ));
-    let pool_routes = pools::router(pool_ops, pool_config, token.as_deref());
+    let assignment_routes = pool_assignments::router(host, port, &web_hosts, token.as_deref());
+    let pool_routes =
+        pools::router(pool_ops, pool_config, token.as_deref()).merge(assignment_routes);
 
     let origins = localhost_origins(port);
 

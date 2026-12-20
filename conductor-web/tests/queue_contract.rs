@@ -21,8 +21,8 @@ use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
 use conductor_web::db_events::QueueWatcher;
 use conductor_web::fallback::app_router;
-use conductor_web::pools;
 use conductor_web::state::AppState;
+use conductor_web::{pool_assignments, pools};
 use http_body_util::BodyExt;
 use runkon_http::LiveUpdates;
 use rusqlite::Connection;
@@ -73,8 +73,10 @@ impl Server {
             .unwrap();
         let peer: SocketAddr = peer.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
-        let config = pools::http_config([127, 0, 0, 1].into(), 4000, &[]).unwrap();
-        let pool_routes = pools::router(open_pools(&self.state.db_path).unwrap(), config, None);
+        let bind = [127, 0, 0, 1].into();
+        let config = pools::http_config(bind, 4000, &[]).unwrap();
+        let pool_routes = pools::router(open_pools(&self.state.db_path).unwrap(), config, None)
+            .merge(pool_assignments::router(bind, 4000, &[], None));
         app_router()
             .merge(pool_routes)
             .with_state(self.state.clone())
@@ -268,6 +270,21 @@ async fn get_pools() {
     let (status, pools) = server.json("GET", "/api/pools", LOCALHOST, "").await;
     assert_eq!(status, 200, "{pools}");
     goldens.check("pools", "GET /api/pools", &pools);
+    goldens.finish();
+}
+
+/// `GET /api/pool-assignments` has the golden of `conductor-core`, as the CLI and the MCP tool.
+#[tokio::test]
+async fn get_pool_assignments() {
+    let server = Server::new();
+    fx::pools(&server.conn, &server.fixture);
+    fx::assignments(&server.conn);
+    let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-core");
+    let mut goldens = Goldens::compare_only(core, "queue_contract");
+    let path = "/api/pool-assignments";
+    let (status, assignments) = server.json("GET", path, LOCALHOST, "").await;
+    assert_eq!(status, 200, "{assignments}");
+    goldens.check("pool-assignments", "GET /api/pool-assignments", &assignments);
     goldens.finish();
 }
 

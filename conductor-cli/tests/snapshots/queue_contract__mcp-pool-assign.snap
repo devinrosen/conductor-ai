@@ -1,0 +1,44 @@
+{
+  "content": [
+    {
+      "assigned": [
+        {
+          "pool": "people",
+          "repo": null,
+          "runs": "outside",
+          "source": "live",
+          "until": null,
+          "workflow": "*"
+        }
+      ],
+      "capacity": 2,
+      "message": "From now on, all other runs started outside the queue use the pool people.\nRuns that have started keep their pool.\nMade the pool people with 2 places.\nNot changed, because a more specific assignment wins:\n  review-pr runs started outside the queue use the pool agent until <time>. To change it: conductor queue pool assign review-pr <pool> --runs outside\n  review-pr runs started outside the queue in alpha use no pool. To change it: conductor queue pool assign review-pr <pool> --runs outside --repo alpha",
+      "still_win": [
+        {
+          "assignment": {
+            "pool": "agent",
+            "repo": null,
+            "runs": "outside",
+            "source": "live",
+            "until": "<time>",
+            "workflow": "review-pr"
+          },
+          "command": "conductor queue pool assign review-pr <pool> --runs outside"
+        },
+        {
+          "assignment": {
+            "pool": null,
+            "repo": "alpha",
+            "runs": "outside",
+            "source": "live",
+            "until": null,
+            "workflow": "review-pr"
+          },
+          "command": "conductor queue pool assign review-pr <pool> --runs outside --repo alpha"
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "isError": false
+}

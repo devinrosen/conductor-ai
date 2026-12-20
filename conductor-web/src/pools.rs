@@ -51,21 +51,27 @@ impl Authorizer for PoolAccess {
     }
 }
 
+/// The host names a server bound to `bind` answers for: this machine's, the bind address when it
+/// is a single one, and `hosts`.
+pub(crate) fn host_names(bind: IpAddr, hosts: &[String]) -> impl Iterator<Item = String> + '_ {
+    let bind = (!bind.is_unspecified()).then(|| match bind {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    });
+    LOOPBACK_HOSTS
+        .iter()
+        .map(|host| host.to_string())
+        .chain(bind)
+        .chain(hosts.iter().cloned())
+}
+
 /// Under which host names the routes answer on a server bound to `bind`: this machine's, the
 /// bind address when it is a single one, and `hosts` (`[web] hosts`). Pages that the server on
 /// `port` serves may make changes.
 ///
 /// Refused, with a message that names the setting, when one of `hosts` can't be a host.
 pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConfig, String> {
-    let bind = (!bind.is_unspecified()).then(|| match bind {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    });
-    let names = LOOPBACK_HOSTS
-        .iter()
-        .map(|host| host.to_string())
-        .chain(bind)
-        .chain(hosts.iter().cloned());
+    let names = host_names(bind, hosts);
     let origins = localhost_origins(port);
     let origins = origins.iter().filter_map(|origin| origin.to_str().ok());
     HttpConfig::default()
@@ -106,11 +112,18 @@ async fn forward(routes: Router, request: Request) -> Response {
 }
 
 /// The host the request names.
-fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
+pub(crate) fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
     match headers.get(header::HOST) {
         Some(host) => Some(String::from_utf8_lossy(host.as_bytes()).into_owned()),
         None => uri.authority().map(|authority| authority.to_string()),
     }
+}
+
+pub(crate) fn foreign_host_message(host: &str) -> String {
+    format!(
+        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
+         config.toml and restart conductor-web"
+    )
 }
 
 /// The largest refusal read, in bytes. The host it names is as long as a header may be.
@@ -127,10 +140,7 @@ async fn explain_foreign_host(refusal: Response, host: &str) -> Response {
     let Some(mut error) = error.filter(|error| error.code == "foreign_host") else {
         return Response::from_parts(parts, Body::from(bytes));
     };
-    error.message = format!(
-        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
-         config.toml and restart conductor-web"
-    );
+    error.message = foreign_host_message(host);
     match serde_json::to_vec(&error) {
         Ok(json) => {
             parts.headers.remove(header::CONTENT_LENGTH);

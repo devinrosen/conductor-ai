@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use runkon_ops::{PoolOps, PoolView};
-use runkon_pool::SqlitePoolStore;
+use runkon_pool::{PoolSpec, SqlitePoolStore};
 use runkon_queue::{
     Fenced, ItemId, ItemRevision, ParkReason, PhaseState, PhaseStep, QueueStore, RemoveOutcome,
     SqliteQueueStore, StoredItem,
@@ -118,6 +118,12 @@ impl<'c> Stores<'c> {
             Arc::clone(&self.shared),
             Vec::new(),
         )?)
+    }
+
+    /// Record `specs` as the sizes their pools have when none is set live.
+    pub(crate) fn record_sizes(&self, specs: Vec<PoolSpec>) -> Result<()> {
+        SqlitePoolStore::open_checked(Arc::clone(&self.shared), specs)?;
+        Ok(())
     }
 
     /// Every item, in queue order.

@@ -574,6 +574,94 @@
         ],
         "type": "object"
       },
+      "Assigned": {
+        "description": "What [`assign`] did.",
+        "properties": {
+          "assigned": {
+            "description": "The assignments that were set, one per kind of run.",
+            "items": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "type": "array"
+          },
+          "capacity": {
+            "description": "How many places the pool was given; `null` when its size wasn't changed.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "All of it in words.",
+            "type": "string"
+          },
+          "still_win": {
+            "description": "The more specific assignments that keep their runs in another pool.",
+            "items": {
+              "$ref": "#/components/schemas/StillWins"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "description": "What may go wrong with this assignment.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assigned",
+          "still_win",
+          "warnings",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Assignment": {
+        "description": "Which pool the runs of a workflow take their places in.",
+        "properties": {
+          "pool": {
+            "description": "The pool. `{repo}` and `{base}` in it stand for the queued item's repo and base branch.\n`null`: these runs take no place.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The slug of the one repo it is for; `null` for all repos.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runs": {
+            "$ref": "#/components/schemas/Runs"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "until": {
+            "description": "When a live assignment ends by itself (RFC 3339); `null` until `queue pool unassign`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "description": "The workflow's name, or `*` for every workflow without an assignment of its own.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow",
+          "runs",
+          "source"
+        ],
+        "type": "object"
+      },
       "BeingFixed": {
         "description": "A failed item marked as being fixed (`queue fixing`).",
         "properties": {
@@ -1639,6 +1727,32 @@
         ],
         "type": "string"
       },
+      "OutsideRunner": {
+        "description": "The process that serves the runs started outside the queue while no queue runner is live.",
+        "properties": {
+          "build": {
+            "type": "string"
+          },
+          "heartbeat_at": {
+            "type": "string"
+          },
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid",
+          "build",
+          "started_at",
+          "heartbeat_at"
+        ],
+        "type": "object"
+      },
       "ParkedFrom": {
         "description": "Which lane parked an item.",
         "enum": [
@@ -1910,6 +2024,75 @@
             "type": "object"
           }
         ]
+      },
+      "PoolAssignRequest": {
+        "additionalProperties": false,
+        "description": "Which pool the runs of a workflow get.",
+        "properties": {
+          "capacity": {
+            "description": "How many places the pool gets. Needed for a pool that doesn't exist yet. On another it is\n`PUT /api/pools/{pool}/capacity`, with the same `for`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "for": {
+            "description": "Go back to the config's or the built-in assignment by itself after this long: `30m`, `2h`,\n`1d` (at most 30 days). Without it the assignment lasts until it is removed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool": {
+            "description": "The pool's `key` in `/api/pools`, a new name (with `capacity`), or `none`: the runs take\nno place. `none` is refused for the runs the queue starts.",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Only for runs in this repo (its slug).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunsChoice",
+                "description": "Which runs. Without it `outside`: those the queue doesn't start."
+              }
+            ]
+          },
+          "workflow": {
+            "description": "The workflow's name, or `*` for every workflow without an assignment of its own.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow",
+          "pool"
+        ],
+        "type": "object"
+      },
+      "PoolAssignments": {
+        "description": "Every assignment in force.",
+        "properties": {
+          "assignments": {
+            "description": "One per workflow, repo and kind of run: the live one, else the config's, else the\nbuilt-in one. Of several that fit a run the most specific counts: a workflow in one repo,\na workflow, `*` in one repo, `*`.",
+            "items": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "assignments"
+        ],
+        "type": "object"
       },
       "PoolId": {
         "description": "An id for a pool, worked out from its [`PoolKey`] and turned back into it, so a route\ncan name a pool whose key contains a `/`.\n\nASCII letters, digits and `:`, `.`, `_`, `-`, `*` stand for themselves. Every other\nbyte of the key's UTF-8 text, `~` included, is written as `~` and two upper-case hex\ndigits: `merge:shop/release/1.2` has the id `merge:shop~2Frelease~2F1.2`. A pattern\nsuch as `merge:*` has an id too.\n\nEach key has exactly one id: [`parse`](Self::parse), `FromStr`, `TryFrom<String>` and\ndeserializing all refuse text that isn't what encoding a key gives, with\n[`PoolError::InvalidPoolId`]. Nothing about an id is stored.\n\nThe keys `.` and `..` are their own ids, and URL clients collapse such path segments,\nso a host that puts ids in paths shouldn't name a pool that way. The empty key has the\nempty id; no store accepts it as a pool to size.",
@@ -3376,6 +3559,17 @@
               "null"
             ]
           },
+          "outside_runner": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OutsideRunner",
+                "description": "The process that serves runs started outside the queue that wait for a place, while no\nqueue runner does (#4086). It starts no queued work. `null` when there is none."
+              }
+            ]
+          },
           "pause": {
             "oneOf": [
               {
@@ -3402,6 +3596,13 @@
             },
             "type": "array"
           },
+          "queue_stopped_at": {
+            "description": "When `conductor queue stop` was given (RFC 3339), until `conductor queue run`: no queued\nticket is checked, started or merged. `null` when the queue wasn't stopped on purpose.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "running": {
             "description": "A process holds the claim, is alive and has heartbeated recently.",
             "type": "boolean"
@@ -3424,6 +3625,23 @@
           "pools_set_live"
         ],
         "type": "object"
+      },
+      "Runs": {
+        "description": "Who starts the runs an assignment is for.",
+        "enum": [
+          "queue",
+          "outside"
+        ],
+        "type": "string"
+      },
+      "RunsChoice": {
+        "description": "`--runs`: which runs a command or a config entry is about. `all` is kept as one assignment of\neach kind.",
+        "enum": [
+          "queue",
+          "outside",
+          "all"
+        ],
+        "type": "string"
       },
       "SessionLinkResponse": {
         "properties": {
@@ -3480,6 +3698,15 @@
         ],
         "type": "string"
       },
+      "Source": {
+        "description": "Where an assignment comes from. Of two for the same workflow and repo, the later one here wins.",
+        "enum": [
+          "built_in",
+          "config",
+          "live"
+        ],
+        "type": "string"
+      },
       "StepLogResponse": {
         "description": "A step's log, as text.",
         "properties": {
@@ -3489,6 +3716,23 @@
         },
         "required": [
           "log"
+        ],
+        "type": "object"
+      },
+      "StillWins": {
+        "description": "An assignment that a change didn't touch because it is more specific, and how to change it.",
+        "properties": {
+          "assignment": {
+            "$ref": "#/components/schemas/Assignment"
+          },
+          "command": {
+            "description": "The command that would change it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment",
+          "command"
         ],
         "type": "object"
       },
@@ -3573,6 +3817,43 @@
           "missing"
         ],
         "type": "string"
+      },
+      "Unassigned": {
+        "description": "What [`unassign`] did.",
+        "properties": {
+          "message": {
+            "description": "All of it in words.",
+            "type": "string"
+          },
+          "now": {
+            "description": "What counts for those runs now.",
+            "items": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "type": "array"
+          },
+          "remaining": {
+            "description": "The live assignments of the workflow for single repos, which stay.",
+            "items": {
+              "$ref": "#/components/schemas/StillWins"
+            },
+            "type": "array"
+          },
+          "removed": {
+            "description": "The live assignments that were removed.",
+            "items": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "removed",
+          "now",
+          "remaining",
+          "message"
+        ],
+        "type": "object"
       },
       "UsageLimitState": {
         "description": "A usage-limit failure waiting for its window to reset.",
@@ -4371,7 +4652,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`. They also answer only under this machine's names and those in `[web] hosts` of conductor's config: another `Host` gets a 403 with the code `foreign_host`. A write by a page of another origin gets a 403 with an `ErrorResponse` from every route.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`. They and `/api/pool-assignments` answer only under this machine's names and those in `[web] hosts` of conductor's config: another `Host` gets a 403, from the pool routes with the code `foreign_host`. A write by a page of another origin gets a 403 with an `ErrorResponse` from every route.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -4607,7 +4888,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step`, `queue_changed` and\n`pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step`, `queue_changed` and\n`pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -4657,6 +4938,214 @@
         "tags": [
           "needs-you"
         ]
+      }
+    },
+    "/api/pool-assignments": {
+      "delete": {
+        "description": "Only requests from localhost are accepted. Same as `conductor queue pool unassign`.",
+        "operationId": "unassign",
+        "parameters": [
+          {
+            "description": "The workflow's name, or `*`.",
+            "in": "query",
+            "name": "workflow",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The assignment for this repo (its slug). Without it, the one for all repos.",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "For which runs. Without it, `all`.",
+            "in": "query",
+            "name": "runs",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunsChoice"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Unassigned"
+                }
+              }
+            },
+            "description": "What was removed (nothing, when no such assignment was set live), what those runs use now, and the assignments for single repos that stay"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Nothing changed: the query is malformed, or the workflow can't be one"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost, by a page of another origin, or under a `Host` the server doesn't answer for"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Remove a live assignment, so that the config's or the built-in one counts again.",
+        "tags": [
+          "pools"
+        ],
+        "x-localhost-only": true
+      },
+      "get": {
+        "description": "Set live, by the config or built in. A run keeps the pool it started with, so a change counts\nfor the runs that start after it.",
+        "operationId": "list_assignments",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolAssignments"
+                }
+              }
+            },
+            "description": "Which runs use which pool. The `pools_changed` event on `/api/events` says when to fetch it again"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The server doesn't answer for this `Host`"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List which workflows take their places in which pool.",
+        "tags": [
+          "pools"
+        ]
+      },
+      "put": {
+        "description": "For the runs that start from now on. Only requests from localhost are accepted. Same as\n`conductor queue pool assign`.",
+        "operationId": "assign",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PoolAssignRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Assigned"
+                }
+              }
+            },
+            "description": "What was set, the more specific assignments that still win, and `message`, all of it in words"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Nothing changed: a malformed body, an unknown field, a pool without a size, a name that can't be a pool, `none` for runs of the queue, or a `for` that isn't a length"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost, by a page of another origin, or under a `Host` the server doesn't answer for"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Choose the pool in which a workflow's runs take their places.",
+        "tags": [
+          "pools"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/pools": {

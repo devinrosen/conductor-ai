@@ -456,6 +456,11 @@ pub struct WorkflowExecStandalone {
     /// The pipeline (pinned base) this run resolves its files from. `None`: resolve it at
     /// start, fetching a pinned base that isn't cached. A child run gets its parent's.
     pub pipeline: Option<crate::pipeline::RunPipeline>,
+    /// Who starts the run, which decides its pool (#4086). Only read for a top-level run.
+    pub started_by: crate::queue::assignments::Runs,
+    /// `owner/repo` on GitHub, for a run that names no registered repo: pool assignments for the
+    /// registered repo with that remote apply to it.
+    pub github_repo: Option<String>,
 }
 
 impl WorkflowExecStandalone {
@@ -498,6 +503,8 @@ impl WorkflowExecStandalone {
             smoke: None,
             usage_admission: UsageAdmission::Skip,
             pipeline: None,
+            started_by: crate::queue::assignments::Runs::Outside,
+            github_repo: None,
         }
     }
 }

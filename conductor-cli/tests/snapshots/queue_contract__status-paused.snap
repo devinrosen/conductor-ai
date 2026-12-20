@@ -1678,6 +1678,12 @@
     "build": "test-build",
     "heartbeat_at": "<time>",
     "last_error": "could not list merged PRs",
+    "outside_runner": {
+      "build": "test-build",
+      "heartbeat_at": "<time>",
+      "pid": 1,
+      "started_at": "<time>"
+    },
     "pause": {
       "let_merges_finish": false,
       "reason": "cutting a release",
@@ -1693,6 +1699,7 @@
         "until": "<time>"
       }
     ],
+    "queue_stopped_at": "<time>",
     "running": true,
     "started_at": "<time>",
     "stop_requested_at": "<time>"

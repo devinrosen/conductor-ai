@@ -141,6 +141,21 @@ erDiagram
         text hold_ended
     }
 
+    queue_pool_assignments {
+        text id PK
+        text workflow
+        text repo_id FK
+        text runs
+        text pool
+        text until
+        text created_at
+    }
+
+    queue_pool_sizes {
+        text pool PK
+        int capacity
+    }
+
     queue_runner {
         int id PK
         int pid
@@ -339,6 +354,8 @@ erDiagram
         real cost_percentile
         real duration_percentile
         text figures_ended_at
+        text place_pool
+        text started_by
     }
 
     worktrees {

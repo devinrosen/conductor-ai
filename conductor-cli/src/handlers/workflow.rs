@@ -90,7 +90,11 @@ fn run_usage_waiter(conn: &Connection, config: &Config, id: &str, after: &str) -
         Ok(WaiterOutcome::Resumed(result)) if result.all_succeeded => {
             println!("Workflow resumed and completed successfully.")
         }
-        Ok(WaiterOutcome::Resumed(_)) => {
+        Ok(WaiterOutcome::Resumed(result)) => {
+            if let Some(wait) = conductor_core::workflow::result_wait(&result) {
+                println!("Workflow resumed; it {wait}.");
+                return Ok(());
+            }
             eprintln!("Workflow resumed but finished with failures.");
             std::process::exit(1);
         }
@@ -1074,6 +1078,11 @@ pub fn handle_workflow(
                     pr_ref.number,
                     pr_ref.repo_slug()
                 );
+                if !dry_run {
+                    let github = pr_ref.repo_slug();
+                    let repo_id = conductor_core::workflow::repo_on_github(conn, config, &github)?;
+                    say_when_pool_is_full(conn, config, &name, repo_id.as_deref());
+                }
 
                 match conductor_core::workflow_ephemeral::run_workflow_on_pr(
                     config,
@@ -1554,6 +1563,7 @@ pub fn handle_workflow(
             }
 
             match conductor_core::workflow::resume_workflow(&resume_input) {
+                Ok(result) if result.suspended.is_some() => follow_suspended(conn, &result)?,
                 Ok(result) => {
                     let metrics = result
                         .extensions
@@ -1899,7 +1909,10 @@ fn launch_run(
     match *mode {
         LaunchMode::Foreground => {
             println!("{header}");
-            run_and_report(exec_params(config, workflow, target, opts))
+            if !opts.exec_config.dry_run {
+                say_when_pool_is_full(conn, config, &workflow.name, target.repo_id.as_deref());
+            }
+            run_and_report(conn, exec_params(config, workflow, target, opts))
         }
         #[cfg(unix)]
         LaunchMode::Child(fd) => crate::background::run_as_background_child(
@@ -1940,6 +1953,9 @@ fn launch_run(
                     extra.push("--usage-admission".into());
                     extra.push(serde_json::to_string(&decision)?.into());
                 }
+            }
+            if !opts.exec_config.dry_run {
+                say_when_pool_is_full(conn, config, &workflow.name, target.repo_id.as_deref());
             }
             let run_id = crate::background::spawn_background_workflow(&extra)?;
             match *mode {
@@ -1991,10 +2007,51 @@ fn wait_and_report(conn: &Connection, run_id: &str, args: WaitArgs) -> Result<()
     Ok(())
 }
 
+/// Say on stderr that the run about to start waits for a place, when its pool is full. The first
+/// line on stdout stays the run ID. Only a note: the run starts also when this can't be read.
+fn say_when_pool_is_full(conn: &Connection, config: &Config, workflow: &str, repo: Option<&str>) {
+    let now = chrono::Utc::now();
+    let pools = &config.queue;
+    match conductor_core::queue::pools::full_pool_note(conn, pools, workflow, repo, now) {
+        Ok(Some(note)) => eprintln!("{note}"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("looking up the run's pool failed: {e}"),
+    }
+}
+
+/// Follow a run that left this process to wait for a pool place, like `workflow wait`, and end
+/// with its result. Whoever gives it the place goes on with it in a process of its own.
+fn follow_suspended(
+    conn: &Connection,
+    result: &conductor_core::workflow::WorkflowResult,
+) -> Result<()> {
+    let run_id = &result.workflow_run_id;
+    if let Some(wait) = conductor_core::workflow::result_wait(result) {
+        eprintln!(
+            "The run {wait}. From here on this only watches it: Ctrl-C doesn't stop it \
+             (`conductor workflow cancel {run_id}` does)."
+        );
+    }
+    let args = WaitArgs {
+        timeout: None,
+        stall_after: None,
+        // As when the run goes on in this process.
+        through_gates: true,
+        json: false,
+    };
+    wait_and_report(conn, run_id, args)
+}
+
 /// Execute a workflow and report the result.
-fn run_and_report(input: conductor_core::workflow::WorkflowExecStandalone) -> Result<()> {
+fn run_and_report(
+    conn: &Connection,
+    input: conductor_core::workflow::WorkflowExecStandalone,
+) -> Result<()> {
     let result = conductor_core::workflow::execute_workflow_standalone(&input)
         .map_err(|e| anyhow::anyhow!("Workflow execution failed: {e}"))?;
+    if result.suspended.is_some() {
+        return follow_suspended(conn, &result);
+    }
     report_workflow_result(result);
     Ok(())
 }

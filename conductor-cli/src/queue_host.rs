@@ -16,7 +16,10 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::Result as CoreResult;
-use conductor_core::queue::pools::{self, HolderView, LivePoolSize, PoolView};
+use conductor_core::queue::assignments::{
+    self, AssignRequest, Assigned, Assignment, RunsChoice, Source, Unassigned,
+};
+use conductor_core::queue::pools::{self, HolderView, LivePoolSize, PoolOverview, PoolView};
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
 use conductor_core::queue::{self, QueueItem};
 use conductor_core::repo::Repo;
@@ -276,7 +279,8 @@ pub fn stop_message(stopped: Option<u32>) -> String {
     match stopped {
         Some(pid) => format!(
             "Stop requested; the queue runner (pid {pid}) exits at its next poll. \
-             Runs already started keep going."
+             Runs already started keep going. Nothing queued starts until `conductor queue run`; \
+             runs started outside the queue still get their places in a pool."
         ),
         None => "No queue runner is running.".to_string(),
     }
@@ -359,6 +363,88 @@ pub fn render_pools(pools: &[PoolView]) -> String {
             .to_string();
     }
     pools.iter().map(render_pool).collect::<Vec<_>>().join("\n")
+}
+
+/// `queue pool list` (#4086): [`render_pools`], with the workflows that use each pool, then those
+/// whose pool nobody has used yet and those that take no place.
+pub fn render_overview(overview: &PoolOverview) -> String {
+    let used_by = |key: &str| -> Vec<&Assignment> {
+        let uses = |a: &&Assignment| a.pool.as_deref().is_some_and(|pool| shown_key(pool) == key);
+        overview.assignments.iter().filter(uses).collect()
+    };
+    let pools = &overview.pools.pools;
+    let mut lines = Vec::new();
+    if pools.is_empty() {
+        lines.push(render_pools(pools));
+    }
+    for pool in pools {
+        lines.push(render_pool(pool));
+        lines.extend(used_by(pool.key.as_str()).into_iter().map(describe_use));
+    }
+    let mut unused: Vec<String> = overview
+        .assignments
+        .iter()
+        .filter_map(|a| a.pool.as_deref())
+        .map(shown_key)
+        .filter(|key| !pools.iter().any(|pool| pool.key.as_str() == key))
+        .collect();
+    unused.sort();
+    unused.dedup();
+    for key in unused {
+        lines.push(format!("{key}: not used yet"));
+        lines.extend(used_by(&key).into_iter().map(describe_use));
+    }
+    let no_pool: Vec<String> = overview
+        .assignments
+        .iter()
+        .filter(|a| a.pool.is_none())
+        .map(describe_use)
+        .collect();
+    if !no_pool.is_empty() {
+        lines.push("no pool:".to_string());
+        lines.extend(no_pool);
+    }
+    lines.join("\n")
+}
+
+/// The pool of an assignment as the list names it: one per repo and base branch is the pattern
+/// that sizes them all.
+fn shown_key(pool: &str) -> String {
+    match pool.split_once('{') {
+        Some((before, _)) => format!("{before}*"),
+        None => pool.to_string(),
+    }
+}
+
+/// `  used by: review-pr runs started outside the queue (set live until …)`.
+fn describe_use(assignment: &Assignment) -> String {
+    let source = match (assignment.source, &assignment.until) {
+        (Source::BuiltIn, _) => "built in".to_string(),
+        (Source::Config, _) => "config".to_string(),
+        (Source::Live, None) => "set live".to_string(),
+        (Source::Live, Some(until)) => format!("set live until {until}"),
+    };
+    format!("  used by: {} ({source})", assignment.runs_in_words())
+}
+
+/// `queue pool assign` (#4086). The one path the CLI and `conductor_queue_pool_assign` share.
+pub fn assign_pool(
+    conn: &Connection,
+    config: &Config,
+    request: &AssignRequest,
+) -> CoreResult<Assigned> {
+    assignments::assign(conn, &config.queue, request, Utc::now())
+}
+
+/// `queue pool unassign` (#4086). The one path the CLI and `conductor_queue_pool_unassign` share.
+pub fn unassign_pool(
+    conn: &Connection,
+    config: &Config,
+    workflow: &str,
+    repo: Option<&str>,
+    runs: RunsChoice,
+) -> CoreResult<Unassigned> {
+    assignments::unassign(conn, &config.queue, workflow, repo, runs, Utc::now())
 }
 
 fn render_pool(pool: &PoolView) -> String {
@@ -492,7 +578,10 @@ fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<Strin
         }
     }
     if !runner::runner_status(conn)?.running {
-        text.push_str("\nNo queue runner is running; the size applies when one starts.");
+        text.push_str(
+            "\nNo queue runner is running; queued items use the size once one starts (`conductor \
+             queue run`).",
+        );
     }
     Ok(text)
 }
@@ -867,7 +956,49 @@ mod tests {
     fn stop_message_names_the_pid_or_says_none_is_running() {
         let msg = stop_message(Some(42));
         assert!(msg.contains("pid 42") && msg.contains("Runs already started keep going"));
+        assert!(msg.contains("Nothing queued starts until `conductor queue run`"));
         assert_eq!(stop_message(None), "No queue runner is running.");
+    }
+
+    #[test]
+    fn the_pool_list_names_the_workflows_of_each_pool() {
+        use conductor_core::queue::assignments::Runs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = conductor_core::test_helpers::open_test_db_file(&path);
+        let config = Config::default();
+        let overview = || {
+            let overview = pools::pool_overview(&conn, &config.queue, Utc::now()).unwrap();
+            render_overview(&overview)
+        };
+        // A merge pool is named by its pattern.
+        let text = overview();
+        for line in [
+            "merge:*",
+            "  used by: verify-and-merge runs started by the queue (built in)",
+            "no pool:\n  used by: all other runs started outside the queue (built in)",
+        ] {
+            assert!(text.contains(line), "{line:?} in {text}");
+        }
+
+        let request = AssignRequest {
+            workflow: "review-pr".into(),
+            pool: "reviews".into(),
+            repo: None,
+            runs: RunsChoice::Outside,
+            capacity: Some(2),
+            for_: None,
+        };
+        let done = assign_pool(&conn, &config, &request).unwrap();
+        assert_eq!(done.assigned[0].runs, Runs::Outside);
+        let text = overview();
+        assert!(text.contains("reviews: 2 places"), "{text}");
+        let used = "  used by: review-pr runs started outside the queue (set live)";
+        assert!(text.contains(used), "{text}");
+
+        let undone = unassign_pool(&conn, &config, "review-pr", None, RunsChoice::All).unwrap();
+        assert_eq!(undone.removed.len(), 1);
+        assert!(!overview().contains("review-pr"));
     }
 
     #[test]

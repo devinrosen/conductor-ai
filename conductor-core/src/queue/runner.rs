@@ -21,6 +21,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::already_fixed::AlreadyFixed;
+use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
 use super::pools::{live_sizes, LivePoolSize};
@@ -144,6 +145,12 @@ pub struct RunnerStatus {
     /// of each: empty when every pool has its size from the config. Such a size also holds with
     /// no runner running, and outlasts `queue stop` + `queue run`.
     pub pools_set_live: Vec<LivePoolSize>,
+    /// When `conductor queue stop` was given (RFC 3339), until `conductor queue run`: no queued
+    /// ticket is checked, started or merged. `null` when the queue wasn't stopped on purpose.
+    pub queue_stopped_at: Option<String>,
+    /// The process that serves runs started outside the queue that wait for a place, while no
+    /// queue runner does (#4086). It starts no queued work. `null` when there is none.
+    pub outside_runner: Option<OutsideRunner>,
 }
 
 /// How long the runner's lease lasts. The runner renews it at every poll and during a long one,
@@ -229,6 +236,8 @@ pub(super) fn runner_and_start_holds(
         last_error: notes.last_error,
         pause: read_pause_at(conn, now)?,
         pools_set_live: live_sizes(&stores.pool_views(now)?),
+        queue_stopped_at: read_stopped(conn)?,
+        outside_runner: outside_runner_with(conn, now, alive)?,
         ..RunnerStatus::default()
     };
     let mut start_holds = Vec::new();
@@ -265,9 +274,35 @@ pub fn runner_status(conn: &Connection) -> Result<RunnerStatus> {
     runner_status_with(conn, Utc::now(), &crate::process_utils::pid_is_alive)
 }
 
-/// Ask the live runner to stop starting items and exit. Returns its PID, or `None` when no
-/// runner is live (then nothing is recorded: the next runner starts without a stop pending).
+/// The `_conductor_meta` key of when the queue was stopped on purpose.
+const STOPPED_KEY: &str = "queue_stopped_at";
+
+fn read_stopped(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM _conductor_meta WHERE key = :key",
+            named_params! { ":key": STOPPED_KEY },
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Forget that the queue was stopped: `queue run` and a starting runner do this.
+pub fn clear_stopped(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM _conductor_meta WHERE key = :key",
+        named_params! { ":key": STOPPED_KEY },
+    )?;
+    Ok(())
+}
+
+/// Ask the live runner to stop starting items and exit, and keep that the queue is stopped.
+/// Returns its PID, or `None` when no runner is live (then no stop is pending for the next one).
 pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _conductor_meta (key, value) VALUES (:key, :now)",
+        named_params! { ":key": STOPPED_KEY, ":now": Utc::now().to_rfc3339() },
+    )?;
     let status = runner_status(conn)?;
     let Some(pid) = status.pid.filter(|_| status.running) else {
         return Ok(None);
@@ -288,6 +323,7 @@ pub enum StopWithdrawn {
 /// Withdraw a stop the live runner hasn't been told of yet (`queue run` on a live runner does
 /// this).
 pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
+    clear_stopped(conn)?;
     let stores = Stores::on(conn)?;
     let now = Utc::now();
     stores.queue.cancel_stop(now)?;

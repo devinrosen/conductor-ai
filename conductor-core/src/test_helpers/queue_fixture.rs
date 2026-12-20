@@ -111,8 +111,10 @@ pub const UNSET_IN_DELAY: [&str; 3] = [
 /// The runner fields that only [`pause`] sets, for the same check of outputs
 /// taken without one.
 pub const UNSET_WITHOUT_PAUSE: &[&str] = &[
+    "runner.outside_runner",
     "runner.pause",
     "runner.pools_set_live",
+    "runner.queue_stopped_at",
     "runner.stop_requested_at",
 ];
 
@@ -747,7 +749,7 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
 }
 
 /// The fixture's paused variant: a queue pause with a reason and an end, a pool size set live,
-/// and a runner asked to stop.
+/// a runner asked to stop, and a process that serves the runs started outside the queue.
 pub fn pause(conn: &Connection) {
     let request = queue::PauseRequest {
         reason: Some("cutting a release".into()),
@@ -757,6 +759,24 @@ pub fn pause(conn: &Connection) {
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
     size_pools(conn);
     queue::runner::request_stop(conn).unwrap();
+    queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));
+}
+
+/// Assignments set live (#4086): `review-pr` runs started outside the queue use the agents' pool
+/// for two hours, and those in `alpha` none.
+pub fn assignments(conn: &Connection) {
+    use queue::assignments::{assign, AssignRequest, RunsChoice};
+    for (pool, repo, for_) in [("agent", None, Some("2h")), ("none", Some("alpha"), None)] {
+        let request = AssignRequest {
+            workflow: "review-pr".to_string(),
+            pool: pool.to_string(),
+            repo: repo.map(str::to_string),
+            runs: RunsChoice::Outside,
+            capacity: None,
+            for_: for_.map(str::to_string),
+        };
+        assign(conn, &crate::config::QueueConfig::default(), &request, Utc::now()).unwrap();
+    }
 }
 
 /// One `queue.item_parked` notification, as the runner asks its host for it.

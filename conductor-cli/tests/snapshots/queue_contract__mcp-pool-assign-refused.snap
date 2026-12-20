@@ -1,0 +1,6 @@
+{
+  "content": [
+    "invalid input: the queue's runs always have a pool, so it can't be `none`; to let more of them run at once, raise the pool's capacity with `conductor queue pool set <pool> <n>`"
+  ],
+  "isError": true
+}

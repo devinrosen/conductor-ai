@@ -24,13 +24,13 @@ use runkon_flow::types::WorkflowRun;
 use runkon_pool::Holder;
 use runkon_queue::{
     Admission, BlockerStatus, Fenced, ItemId, ItemLabel, ItemRef, PhaseDef, PhaseLaunch,
-    PhaseState, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
+    PhaseState, PhaseStep, Phases, PoolKey, QueueError, QueueEvent, QueueHost, QueueStore, RunResume,
     RunStart, RunVerdict, StartGate, StartVerdict,
 };
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
-    item_merge_pool, phases, pool_of, run_kind, CheckRecord, ConductorItem, CHECK_PHASE,
+    phases, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
     MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
@@ -40,6 +40,7 @@ use super::mapping::{
 use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
+use crate::queue::assignments::{resolve, Runs};
 use crate::queue::base_check::lane_key;
 use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
@@ -56,9 +57,9 @@ use crate::queue::{
     merge_def, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem, QueueState, SignOff,
     Verdict,
 };
-use crate::repo::{Repo, RepoManager};
+use crate::repo::{slug_by_id, Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
-use crate::workflow::{classify_run, RunClass};
+use crate::workflow::{classify_run, get_run_place, set_run_place, RunClass};
 
 type HostResult<T> = std::result::Result<T, QueueError>;
 
@@ -320,6 +321,26 @@ fn person_merges(reason: &str) -> String {
 fn resumed_run(item: &RunkonItem) -> Option<&str> {
     match &item.phase {
         PhaseState::InPhase { resume, .. } => resume.as_ref().map(|r| r.run_id.as_str()),
+        _ => None,
+    }
+}
+
+/// The run of `item` whose pool counts for `phase`: the one that goes on, or that a retry
+/// resumes.
+fn kept_run<'a>(item: &'a RunkonItem, phase: &PhaseDef) -> Option<&'a str> {
+    match &item.phase {
+        PhaseState::InPhase {
+            name,
+            step: PhaseStep::Running | PhaseStep::Gated { .. },
+            run_id,
+            ..
+        } if *name == phase.name => run_id.as_deref(),
+        PhaseState::InPhase {
+            name,
+            step: PhaseStep::Waiting,
+            resume,
+            ..
+        } if *name == phase.name => resume.as_ref().map(|r| r.run_id.as_str()),
         _ => None,
     }
 }
@@ -1264,6 +1285,58 @@ impl ConductorQueueHost {
             .any(|held| matches!(&held.holder, Holder::QueueItem { item_id, .. } if item_id == id)))
     }
 
+    /// The pool `item` takes its place in for `phase`. A run that goes on, or that a retry
+    /// resumes, keeps the pool it started with. A new one gets the assigned pool.
+    fn phase_pool(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+    ) -> Result<PoolKey> {
+        let kind = run_kind(&phase.name);
+        let payload = &item.payload;
+        if let Some(run_id) = kept_run(item, phase) {
+            return match get_run_place(conn, run_id)?.pool {
+                Some(pool) => Ok(pool),
+                None => unassigned_pool(conn, payload, kind),
+            };
+        }
+        let workflow = match kind {
+            RunKind::Ticket => payload.workflow.as_str(),
+            RunKind::Check | RunKind::Merge => phase.workflow.as_str(),
+        };
+        let repo_id = Some(payload.repo_id.as_str());
+        let queue = &self.config.queue;
+        let assigned = resolve(conn, queue, workflow, repo_id, Runs::Queue, self.now())?;
+        let slug = slug_by_id(conn, &payload.repo_id)?;
+        match assigned.key_for_item(&slug, &payload.base_branch) {
+            Some(pool) => Ok(pool),
+            None => unassigned_pool(conn, payload, kind),
+        }
+    }
+
+    /// Store on the new run `run_id` the pool that `item` has its place in now. An assignment may
+    /// have changed since it got the place.
+    fn keep_pool(
+        &self,
+        conn: &Connection,
+        item: &ItemId,
+        phase: &PhaseDef,
+        run_id: &str,
+    ) -> Result<()> {
+        let id = item.to_string();
+        let has_place = |holder: &Holder| {
+            matches!(holder, Holder::QueueItem { item_id, phase: held }
+                if *item_id == id && *held == phase.name.as_str())
+        };
+        let pools = Stores::on(conn)?.pool_views(self.now())?;
+        let pool = pools
+            .iter()
+            .find(|pool| pool.holders.iter().any(|held| has_place(&held.holder)))
+            .map(|pool| &pool.key);
+        set_run_place(conn, run_id, Runs::Queue, pool)
+    }
+
     fn merge_waits(
         &self,
         conn: &Connection,
@@ -1346,11 +1419,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
     }
 
     fn pool(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<PoolKey> {
-        if !pool_of(run_kind(&phase.name)).per_base {
-            return Ok(phase.pool.clone());
-        }
         let conn = self.conn()?;
-        item_merge_pool(&conn, &item.payload).map_err(host_error)
+        self.phase_pool(&conn, item, phase).map_err(host_error)
     }
 
     /// A ticket is checked before its blockers are done, and nothing unblocked can block its
@@ -1564,6 +1634,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 }
                 .into_error()
             })?;
+        // As below, this may not fail the start. Not kept on the item: runkon writes the item
+        // next, and only if it is as it was.
+        if let Err(e) = self.keep_pool(&conn, &item.id, phase, &run_id) {
+            tracing::warn!("queue: couldn't keep the pool of run {run_id}: {e}");
+        }
         // The run exists now, so nothing below may fail the start. runkon keeps the id in the
         // phase; this copy outlives it.
         let recorded = self.edit(&item.id, |p| match phase.name.as_str() {

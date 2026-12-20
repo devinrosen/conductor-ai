@@ -1,5 +1,5 @@
-//! The pool routes (#4038) as `main.rs` mounts them: who may call them, under which host names,
-//! and the `pools_changed` event. runkon's own tests cover what the routes do.
+//! The pool routes (#4038) and the pool assignments (#4086) as `main.rs` mounts them: who may call
+//! them, under which host names, and the `pools_changed` event. runkon's own tests cover what the routes do.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,8 +17,8 @@ use conductor_web::auth::with_auth;
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::origin::{localhost_origins, with_origin_check};
-use conductor_web::pools;
 use conductor_web::state::AppState;
+use conductor_web::{pool_assignments, pools};
 use http_body_util::BodyExt;
 use reqwest::{Method, StatusCode};
 use runkon_http::LiveUpdates;
@@ -29,6 +29,7 @@ conductor_core::isolate_test_home!();
 
 const TOKEN: &str = "test-token-4038";
 const AGENT: &str = "/api/pools/agent/capacity";
+const ASSIGNMENTS: &str = "/api/pool-assignments";
 const TAILSCALE_HOST: &str = "mac.example.ts.net";
 
 /// A database with the pools of the contract fixture, and the server's state on it.
@@ -58,11 +59,23 @@ impl Db {
         agent.capacity
     }
 
+    /// The pool of `review-pr` runs started outside the queue.
+    fn review_pool(&self) -> Option<String> {
+        use conductor_core::queue::assignments::{resolve, Runs};
+        let conn = conductor_core::db::open_database(&self.state.db_path).unwrap();
+        let queue = Config::default().queue;
+        let now = chrono::Utc::now();
+        let found = resolve(&conn, &queue, "review-pr", None, Runs::Outside, now);
+        found.unwrap().pool
+    }
+
     /// The app on `port`, wired as in `main.rs`.
     fn app(&self, port: u16, hosts: &[&str], token: Option<&str>) -> Router {
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
-        let config = pools::http_config([127, 0, 0, 1].into(), port, &hosts).unwrap();
-        let routes = pools::router(self.pools(), config, token);
+        let bind = [127, 0, 0, 1].into();
+        let config = pools::http_config(bind, port, &hosts).unwrap();
+        let routes = pools::router(self.pools(), config, token)
+            .merge(pool_assignments::router(bind, port, &hosts, token));
         let app = with_auth(app_router().merge(routes), token.map(str::to_string));
         with_origin_check(app, localhost_origins(port)).with_state(self.state.clone())
     }
@@ -325,4 +338,112 @@ async fn a_size_set_by_another_process_reaches_the_event_stream() {
         .await
         .expect("the forwarder ends with its source")
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// The assignments
+// ---------------------------------------------------------------------------------------
+
+/// Give `review-pr` runs the agents' pool, with `headers`.
+async fn assign_reviews(addr: SocketAddr, headers: &[(&str, &str)]) -> (StatusCode, String) {
+    let mut request = reqwest::Client::new()
+        .put(format!("http://{addr}{ASSIGNMENTS}"))
+        .json(&json!({"workflow": "review-pr", "pool": "agent"}));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.unwrap();
+    (response.status(), response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_pool_is_assigned_and_unassigned_from_this_machine() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    let origin = format!("http://{addr}");
+    let (status, body) = assign_reviews(addr, &[("origin", &origin)]).await;
+    assert_eq!(status, 200, "{body}");
+    let body = json_of(&body);
+    assert_eq!(body["assigned"][0]["runs"], "outside", "the default");
+    assert!(body["message"].as_str().unwrap().contains("review-pr"));
+    assert_eq!(db.review_pool().as_deref(), Some("agent"));
+
+    let url = format!("http://{addr}{ASSIGNMENTS}?workflow=review-pr");
+    let removed = reqwest::Client::new().delete(url).send().await.unwrap();
+    assert_eq!(removed.status(), 200);
+    let removed: Value = removed.json().await.unwrap();
+    assert_eq!(removed["removed"][0]["pool"], "agent");
+    assert_eq!(db.review_pool(), None);
+}
+
+#[tokio::test]
+async fn an_assignment_from_another_machine_is_refused() {
+    let db = Db::new();
+    let app = db.app(3000, &[], None);
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    let remove = format!("{ASSIGNMENTS}?workflow=review-pr");
+    for (method, path, peer, expected) in [
+        (Method::PUT, ASSIGNMENTS, Some(other), 403),
+        (Method::DELETE, remove.as_str(), Some(other), 403),
+        // Nothing says where it comes from.
+        (Method::PUT, ASSIGNMENTS, None, 403),
+        (Method::GET, ASSIGNMENTS, Some(other), 200),
+    ] {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", "localhost:3000")
+            .body(Body::from(
+                json!({"workflow": "review-pr", "pool": "agent"}).to_string(),
+            ))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        let case = format!("{method} {path} from {peer:?}");
+        assert_eq!(response.status(), expected, "{case}");
+    }
+    assert_eq!(db.review_pool(), None);
+}
+
+#[tokio::test]
+async fn a_foreign_page_or_host_name_can_not_assign_a_pool() {
+    let db = Db::new();
+    let addr = db.serve(&[], None).await;
+    for header in [
+        ("origin", "https://example.com"),
+        ("origin", "http://localhost:1"),
+        ("sec-fetch-site", "cross-site"),
+        ("host", TAILSCALE_HOST),
+    ] {
+        let (status, body) = assign_reviews(addr, &[header]).await;
+        assert_eq!(status, 403, "{header:?}: {body}");
+    }
+    assert_eq!(db.review_pool(), None);
+
+    let addr = db.serve(&[TAILSCALE_HOST], None).await;
+    let (status, body) = assign_reviews(addr, &[("host", TAILSCALE_HOST)]).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// As for the pools: the router asks for the token itself.
+#[tokio::test]
+async fn the_assignments_need_the_token() {
+    let db = Db::new();
+    let app = pool_assignments::router([127, 0, 0, 1].into(), 3000, &[], Some(TOKEN))
+        .with_state(db.state.clone());
+    for (auth, expected) in [
+        (None, 401),
+        (Some("Bearer wrong"), 401),
+        (Some("Bearer test-token-4038"), 200),
+    ] {
+        let mut request = Request::builder().uri(ASSIGNMENTS).header("host", "localhost");
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{auth:?}");
+    }
 }

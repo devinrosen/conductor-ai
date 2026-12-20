@@ -19,9 +19,10 @@ pub use runkon_ops::{
     RefusalCode, SetCapacity, Topic,
 };
 
+use super::assignments::{list_assignments, own_spec, resolve, Assignment, Runs};
 use super::pause::parse_length;
 use super::runkon::item::AGENT_POOL;
-use crate::config::Config;
+use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
 use crate::needs_you::{queue_item_about, run_about, RequestAbout};
@@ -32,6 +33,15 @@ use crate::waits::root_run_id;
 pub struct PoolList {
     /// Every pool in use, and every key and pattern with a size, each once, ordered by key.
     pub pools: Vec<PoolView>,
+}
+
+/// Every pool, and which workflows use which: `conductor queue pool list --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolOverview {
+    #[serde(flatten)]
+    pub pools: PoolList,
+    /// The assignments in force, as [`list_assignments`] has them.
+    pub assignments: Vec<Assignment>,
 }
 
 /// A pool whose size was set live, for `queue status`.
@@ -107,6 +117,57 @@ pub fn list_pools(pools: &PoolOps, now: DateTime<Utc>) -> Result<PoolList> {
     Ok(PoolList {
         pools: pools.list(now)?,
     })
+}
+
+/// Every pool and every assignment at `now`.
+pub fn pool_overview(
+    conn: &Connection,
+    config: &QueueConfig,
+    now: DateTime<Utc>,
+) -> Result<PoolOverview> {
+    Ok(PoolOverview {
+        pools: list_pools(&open_pools_of(conn)?, now)?,
+        assignments: list_assignments(conn, config, now)?,
+    })
+}
+
+/// What to tell a person who starts a run of `workflow` outside the queue at `now` when its pool
+/// has no free place: that the run waits, for which pool, and who has the places. `None` when the
+/// run has no pool, or a place is free.
+pub fn full_pool_note(
+    conn: &Connection,
+    config: &QueueConfig,
+    workflow: &str,
+    repo_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let Some(pool) = resolve(conn, config, workflow, repo_id, Runs::Outside, now)?.key() else {
+        return Ok(None);
+    };
+    let views = open_pools_of(conn)?.list(now)?;
+    let (places, holders) = match views.into_iter().find(|view| view.key == pool) {
+        Some(view) => (view.capacity, view.holders),
+        None => {
+            let own = own_spec(conn, config, &pool)?;
+            (own.map_or(1, |spec| spec.capacity), Vec::new())
+        }
+    };
+    if u32::try_from(holders.len()).is_ok_and(|held| held < places) {
+        return Ok(None);
+    }
+    let why = if places == 0 {
+        "is held, with no places".to_string()
+    } else {
+        let holders: Vec<String> = holders
+            .iter()
+            .map(|h| format!("{} since {}", h.label, h.since.to_rfc3339()))
+            .collect();
+        format!("is full ({})", holders.join(", "))
+    };
+    Ok(Some(format!(
+        "The pool {pool} {why}: the run waits for a place before its first agent step, ahead of \
+         queued items. `conductor queue pool list` shows the line."
+    )))
 }
 
 /// Give the pool or pattern `key` `capacity` places from `now`, for as long as `for_` says (`1h`)
