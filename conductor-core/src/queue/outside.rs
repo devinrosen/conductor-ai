@@ -95,7 +95,7 @@ fn how_it_waits(
     let alive = run
         .lease_until
         .as_deref()
-        .and_then(parse_time)
+        .and_then(runkon_flow::types::WorkflowRun::parse_stored_time)
         .is_some_and(|until| until > now);
     Ok(if alive { Waits::InProcess } else { Waits::Gone })
 }
