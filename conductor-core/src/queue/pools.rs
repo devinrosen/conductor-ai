@@ -405,13 +405,16 @@ mod tests {
             for_: None,
         };
         assign(&db.conn, &config, &request, Utc::now()).unwrap();
-        let note = |workflow: &str| {
-            full_pool_note(&db.conn, &config, workflow, None, Utc::now()).unwrap()
-        };
+        let note =
+            |workflow: &str| full_pool_note(&db.conn, &config, workflow, None, Utc::now()).unwrap();
         assert_eq!(note("review-pr"), None, "the place is free");
 
         insert_test_wf_run(&db.conn, "plain", "quality", "running", None);
-        fill_pool(&db.conn, &PoolKey::new("one"), &Holder::run("plain", "lint"));
+        fill_pool(
+            &db.conn,
+            &PoolKey::new("one"),
+            &Holder::run("plain", "lint"),
+        );
         assert_eq!(note("iterate-pr"), None, "it has no pool");
         let full = note("review-pr").expect("the pool is full");
         assert!(
@@ -421,7 +424,10 @@ mod tests {
 
         set_pool_size(&db.pools, "one", 0, None, Utc::now()).unwrap();
         let held = note("review-pr").expect("the pool is held");
-        assert!(held.contains("The pool one is held, with no places"), "{held}");
+        assert!(
+            held.contains("The pool one is held, with no places"),
+            "{held}"
+        );
     }
 
     /// `[queue.pools]` gives a pool at least one place, so one that nothing has used has room.

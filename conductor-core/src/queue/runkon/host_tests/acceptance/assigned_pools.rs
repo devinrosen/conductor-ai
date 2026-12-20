@@ -492,7 +492,8 @@ fn the_server_takes_back_the_places_of_dead_engines_only() {
         let mut server = w.server();
         // Past the end of the place's lease, renewing the live engines' run leases in time.
         for _ in 0..2 {
-            w.now.set(w.now.get() + Duration::seconds(LEASE_SECS * 2 / 3));
+            w.now
+                .set(w.now.get() + Duration::seconds(LEASE_SECS * 2 / 3));
             assert_eq!(w.serve(&mut server), None);
         }
         let case = format!("of_item: {of_item}, dead: {dead}");

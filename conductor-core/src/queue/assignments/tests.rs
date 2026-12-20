@@ -158,7 +158,15 @@ fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
         .collect();
     assert_eq!(of_reviews, [("agent", Source::Live)]);
 
-    let undone = unassign(&conn, &config, "review-pr", None, Some(RunsChoice::All), now).unwrap();
+    let undone = unassign(
+        &conn,
+        &config,
+        "review-pr",
+        None,
+        Some(RunsChoice::All),
+        now,
+    )
+    .unwrap();
     assert_eq!(undone.removed.len(), 1);
     assert_eq!(undone.now[0].source, Source::Config);
     assert!(undone.message.contains("the pool small (from the config)"));
@@ -167,7 +175,15 @@ fn a_live_assignment_wins_over_the_config_until_it_is_removed() {
         ("small".into(), Source::Config)
     );
 
-    let again = unassign(&conn, &config, "review-pr", None, Some(RunsChoice::All), now).unwrap();
+    let again = unassign(
+        &conn,
+        &config,
+        "review-pr",
+        None,
+        Some(RunsChoice::All),
+        now,
+    )
+    .unwrap();
     assert!(again.removed.is_empty() && again.message.contains("nothing changed"));
 }
 
