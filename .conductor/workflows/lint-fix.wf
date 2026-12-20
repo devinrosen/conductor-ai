@@ -7,9 +7,18 @@ workflow lint-fix {
     group       = "Development"
   }
 
+  // "defer": analyze-lint leaves code that doesn't compile to the caller's checks.
+  // verify.wf passes it (#4113); every other caller fixes all failures here.
+  inputs {
+    compile_errors default = ""
+  }
+
   script analyze-lint {
     run = ".conductor/scripts/analyze-lint.sh"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+    env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      LINT_COMPILE_ERRORS = "{{compile_errors}}"
+    }
   }
 
   // Each iteration fixes, then re-analyzes, so the `while` condition (and the
@@ -31,8 +40,9 @@ workflow lint-fix {
   // rather than retrying the same tree until max_iterations (#3667). The check
   // runs after reanalyze-lint, so a no-op round whose re-lint passes ends the
   // loop normally. max_iterations still bounds rounds that change the tree
-  // without converging. Resume after a stop with --from-step workflow:verify
-  // when verify.wf made the call, or workflow:lint-fix when the root run did.
+  // without converging. Resume the root run after a stop: --from-step
+  // workflow:verify or workflow:lint-fix when that call is a step of the root run,
+  // else without --from-step (see lint-fix-progress.sh).
   //
   // lint-fix-done is the last step only after a successful fix, so a caller reads
   // lint-fix.lint_fixed (#4113). With clean lint, analyze-lint is the last step
@@ -56,7 +66,10 @@ workflow lint-fix {
 
       script reanalyze-lint {
         run = ".conductor/scripts/analyze-lint.sh"
-        env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+        env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      LINT_COMPILE_ERRORS = "{{compile_errors}}"
+    }
       }
 
       if reanalyze-lint.has_lint_errors {

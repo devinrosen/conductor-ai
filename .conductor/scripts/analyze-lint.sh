@@ -9,6 +9,11 @@
 # Command mode (#3625): when verify.toml has a [commands] table, no cargo runs. Each
 # `lint` command runs with bash -c from the repo root as check `lint: <command>` (cut to
 # 60 characters), a failure reporting the full command; .wf validation is unchanged.
+#
+# LINT_COMPILE_ERRORS=defer (verify.wf's call, #4113): clippy also fails on code that
+# doesn't compile, which is fix-verify's job, not the lint agent's. When clippy fails and
+# `cargo check` of the same packages fails too, no has_lint_errors is emitted for any
+# check, and verify's own checks report the errors. Unset, every failure is a lint error.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -57,6 +62,23 @@ run_check() {
     excerpt=$(printf '%s\n' "$excerpt" | perl -pe 's/\e\[[0-9;]*m|\e\(B//g')
     FAILURE_DETAILS+="### ${name}"$'\n'"Command: ${CHECK_DISPLAY:-$*}"$'\n'"${excerpt}"$'\n\n'
   fi
+}
+
+# run_clippy <name> <package selection...>
+# A clippy check; in defer mode a failure is then classified with cargo check, which
+# runs no clippy lints. --no-deps is cargo-clippy's own flag, so check doesn't get it.
+DOES_NOT_COMPILE=()
+run_clippy() {
+  local name=$1
+  shift
+  local failed=${#FAILED_CHECKS[@]}
+  run_check "$name" cargo clippy "$@" ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
+  [ "${LINT_COMPILE_ERRORS:-}" = "defer" ] && [ ${#FAILED_CHECKS[@]} -gt "$failed" ] || return 0
+  local arg args=()
+  for arg in ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"}; do
+    [ "$arg" = "--no-deps" ] || args+=("$arg")
+  done
+  cargo check "$@" ${args[@]+"${args[@]}"} || DOES_NOT_COMPILE+=("$name")
 }
 
 # If FEATURE_BASE_BRANCH is set (passed by the workflow), diff against the
@@ -116,7 +138,7 @@ else
         excludes+=(--exclude "$crate")
       fi
     done <<< "$VC_PREBUILD_CRATES"
-    run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
+    run_clippy "clippy:workspace" --workspace --all-targets ${excludes[@]+"${excludes[@]}"}
   else
     # Scope clippy to changed crates only
     for crate in $CHANGED_CRATES; do
@@ -124,7 +146,7 @@ else
         echo "Warning: ${VC_PREBUILD_CREATES} not built, skipping $crate clippy"
         continue
       fi
-      run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
+      run_clippy "clippy:$crate" -p "$crate" --all-targets
     done
   fi
   run_check "fmt" cargo fmt --all --check
@@ -150,7 +172,10 @@ for f in $(git diff --name-only "$DIFF_TARGET" -- '*.wf') $(git ls-files --other
   CHECK_DISPLAY="conductor workflow validate $name --path ." run_check "wf:$name" validate_wf "$name"
 done
 
-if [ ${#FAILED_CHECKS[@]} -gt 0 ]; then
+if [ ${#DOES_NOT_COMPILE[@]} -gt 0 ]; then
+  JOINED=$(IFS=','; echo "${DOES_NOT_COMPILE[*]}")
+  printf '<<<FLOW_OUTPUT>>>\n{"markers": [], "context": "The code does not compile (%s); left to the verify step"}\n<<<END_FLOW_OUTPUT>>>\n' "$JOINED"
+elif [ ${#FAILED_CHECKS[@]} -gt 0 ]; then
   JOINED=$(IFS=','; echo "${FAILED_CHECKS[*]}")
   CONTEXT="Failing checks: ${JOINED}. Rerun each failing check with the exact command below; a broader command (e.g. workspace clippy) can pass where it fails."$'\n\n'"${FAILURE_DETAILS}"
   # jq escapes the excerpts. If it is missing or fails, still emit the

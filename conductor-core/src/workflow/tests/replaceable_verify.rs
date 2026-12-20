@@ -325,6 +325,11 @@ fn clean_lint_runs_before_verify_and_calls_no_agent() {
         completed_steps(&e, &runs_of(&e, "lint-fix")[0].id),
         ["analyze-lint"]
     );
+    // Code that doesn't compile is left to the checks and fix-verify.
+    assert_eq!(
+        runs_of(&e, "lint-fix")[0].inputs.get("compile_errors"),
+        Some(&"defer".to_string())
+    );
     assert_eq!(
         completed_steps(&e, &runs_of(&e, "verify")[0].id),
         ["workflow:lint-fix", "verify"]

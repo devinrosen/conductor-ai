@@ -8,7 +8,10 @@
 //   - lint-fix runs first (#4113), so a lint error is fixed by its cheap agent before any
 //     build or test. Clean lint calls no agent. When it fixed something, its last step
 //     emits `lint_fixed` and the formatter runs before the checks. A lint error it can't
-//     fix fails this workflow; resume the root run with --from-step workflow:verify.
+//     fix fails this workflow; resume the root run, with --from-step workflow:verify only
+//     when the root run called verify itself (under verify-and-merge it didn't).
+//     Code that doesn't compile is not a lint error here (compile_errors = "defer"):
+//     it goes on to verify and fix-verify.
 //   - A step named `verify` whose structured output has verify.sh's shape (`passed`,
 //     `checks`, `smokes`) feeds the PR body's ## Verification and ## Smokes. Optional.
 //   - That step may also emit `fix_checks` (#3990), the Markdown list of build, lint and
@@ -27,7 +30,9 @@ workflow verify {
     group       = "Development"
   }
 
-  call workflow lint-fix
+  call workflow lint-fix {
+    inputs { compile_errors = "defer" }
+  }
 
   if lint-fix.lint_fixed {
     script fmt-fix-post-lint {
