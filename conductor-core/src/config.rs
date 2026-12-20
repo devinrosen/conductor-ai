@@ -443,7 +443,7 @@ pub struct WebConfig {
     /// and the address the server is bound to. A name or address as in a URL, without a scheme;
     /// with a port, only that port. Under another name the routes answer 403, which keeps a web
     /// page that points its own domain at this machine out.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
 }
 

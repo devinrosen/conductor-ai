@@ -1284,6 +1284,9 @@ fn a_live_size_of_zero_holds_the_pool_and_lets_its_holder_finish() {
     w.engines.leave(&run);
     w.finish_run(&one);
     w.settle();
+    // Its merge ends too: until then the next ticket waits for it, whatever the pool's size.
+    w.engines.finish(&w.merge_run_of(&one));
+    w.settle();
     assert!(w.engines.holders(&agent_pool()).is_empty());
     assert!(!w.is_started(&two));
 
