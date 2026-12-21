@@ -60,9 +60,22 @@ The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` 
   asked, and reports what was removed, what is still in flight and the runner's state. It needs
   the conductor MCP server, or uses the CLI equivalents it lists.
 
+- **`/conductor-queue-watch`** (#4175): watches the milestone queue while it works. It runs one
+  `conductor queue wait --exit-on gate,parked,stalled,done,runner-gone --json` in the background
+  (or `conductor_queue_wait` with `exit_on`), never a polling script, and handles what it returns:
+  a review gate or a `human_review` sign-off (`conductor_get_review`, `conductor_approve_gate`,
+  `conductor_reject_gate` with feedback a fix agent can act on), a failed or already-fixed item
+  (`conductor_queue_retry` with an action from `retry.options`, `conductor_queue_fixing` while
+  fixing), a ticket its ready check held (answers checked against the item's base branch, then
+  `check_again`, or `conductor_queue_approve`), a stalled step (`conductor_get_step_log` with
+  `mode=timeline`) and a runner that is gone (`conductor_queue_run`). After each action it reports
+  in one short message and waits again. When to accept an answer, how much to spend on a fix and
+  what the owner keeps for themselves come from the owner's CLAUDE.md and memory, not the skill.
+  It needs the conductor MCP server, or uses the CLI equivalents it lists.
+
 ## Scope
 
-Session hooks and the `conductor-postmortem` and `conductor-queue-reset` skills. The MCP server is still registered by
+Session hooks and the `conductor-postmortem`, `conductor-queue-reset` and `conductor-queue-watch` skills. The MCP server is still registered by
 `conductor setup install`, and the workflow authoring skills (`conductor-workflow-create`,
 `conductor-workflow-update`) stay project-scoped.
 
