@@ -175,7 +175,12 @@ workflow verify-and-merge {
       }
     }
 
-    unless check-acceptance-fix.accept_unverified {
+    script fix-outcome {
+      run = ".conductor/scripts/acceptance-fix"
+      env = { STAGE = "status" PRIOR_CONTEXTS = "{{prior_contexts}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" }
+    }
+
+    unless fix-outcome.accept_unverified {
       script wait-for-fix-checks {
         run     = ".conductor/scripts/wait-for-pr-checks"
         env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }

@@ -33,7 +33,7 @@
 # post-verification found the tree clean before the agent ran), so nothing is pushed and a
 # retry starts clean. A refusal that couldn't restore it says so.
 #
-# Env vars: STAGE (check or push), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
+# Env vars: STAGE (check, push or status; status reads PRIOR_CONTEXTS only), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
 # DRY_RUN; PRIOR_OUTPUT (check: fix-acceptance's output); FIRST_VERIFICATION (check, optional:
 # the failed report, above); FIX_REPORT (push: the check stage's
 # fix_report); TRUSTED_REVIEW_BOTS (push, optional: bot logins whose earlier fix comment counts
@@ -45,7 +45,7 @@ stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' ' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 STAGE="${STAGE:-}"
-case "${STAGE}" in check | push) ;; *) fail "STAGE must be check or push, got '${STAGE}'" ;; esac
+case "${STAGE}" in check | push | status) ;; *) fail "STAGE must be check, push or status, got '${STAGE}'" ;; esac
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
 
@@ -77,6 +77,17 @@ emit() { # JSON — print it as the FLOW_OUTPUT block and exit
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$1"
   exit 0
 }
+
+# STAGE=status (fix-outcome, in verify-and-merge itself): a condition can't name a step of a
+# called workflow, so this repeats check-acceptance-fix's accept_unverified marker from the
+# last such entry of PRIOR_CONTEXTS. Pure: it changes nothing.
+if [ "${STAGE}" = "status" ]; then
+  if printf '%s' "${PRIOR_CONTEXTS:-}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
+      | (.markers // []) | type == "array" and any(.[]; . == "accept_unverified")' >/dev/null 2>&1; then
+    emit '{"markers":["accept_unverified"],"context":"The fix agent declined; a person is asked at human_review."}'
+  fi
+  emit '{"markers":[],"context":"The fix, if any, goes on to its checks."}'
+fi
 
 if [ "${DRY_RUN:-}" = "true" ]; then
   if [ "${STAGE}" = "check" ]; then
