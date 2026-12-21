@@ -20,6 +20,9 @@ pub(crate) struct RkActionExecutorAdapter {
     /// it instead of `agent_def.runtime`. When `None`, the adapter falls
     /// back to deriving a runtime from the step's model.
     runtime_override: Option<String>,
+    /// For tests only: the binary the agent runtime runs instead of `conductor agent run`.
+    /// `None` uses the sibling or installed `conductor`.
+    agent_bin: Option<std::path::PathBuf>,
 }
 
 impl RkActionExecutorAdapter {
@@ -34,7 +37,14 @@ impl RkActionExecutorAdapter {
             conn,
             db_path,
             runtime_override,
+            agent_bin: None,
         }
+    }
+
+    /// Run `agent_bin` as the agent instead of `conductor` (tests only).
+    pub(crate) fn with_agent_bin(mut self, agent_bin: Option<std::path::PathBuf>) -> Self {
+        self.agent_bin = agent_bin;
+        self
     }
 }
 
@@ -345,7 +355,10 @@ impl RkActionExecutorAdapter {
         // `env` reaches the `conductor agent run` subprocess and through it every `claude` turn,
         // including resumes.
         let options = runkon_runtimes::RuntimeOptions {
-            binary_path: crate::agent_runtime::resolve_conductor_bin().into(),
+            binary_path: self
+                .agent_bin
+                .clone()
+                .unwrap_or_else(|| crate::agent_runtime::resolve_conductor_bin().into()),
             env: cache_env,
             log_path_for_run: std::sync::Arc::new(|run_id: &str| {
                 crate::config::agent_log_path(run_id)
@@ -423,7 +436,12 @@ impl RkActionExecutorAdapter {
             plugin_dirs: params.plugin_dirs.clone(),
             workflow_name: ctx.workflow_name().to_string(),
             tracker: host_adapter.clone() as std::sync::Arc<dyn runkon_runtimes::RunTracker>,
-            event_sink: host_adapter as std::sync::Arc<dyn runkon_runtimes::RunEventSink>,
+            // Passes the agent's tool calls on to the engine, which may give the step's pool
+            // place back while they run long (`[queue] give_back_slot_after`, #4152).
+            event_sink: runkon_flow_executors::with_tool_call_reporter(
+                host_adapter as std::sync::Arc<dyn runkon_runtimes::RunEventSink>,
+                &params.extensions,
+            ),
             runtimes: self.config.runtimes.clone(),
             default_runtime: self.config.general.default_runtime.clone(),
             runtime_override,
@@ -590,7 +608,11 @@ fn build_resume_request(p: ResumeRequestParts<'_>) -> runkon_runtimes::RuntimeRe
         plugin_dirs: p.params.plugin_dirs.clone(),
         resume_session_id: Some(p.session_id.to_string()),
         tracker: p.host.clone() as Arc<dyn runkon_runtimes::RunTracker>,
-        event_sink: p.host.clone() as Arc<dyn runkon_runtimes::RunEventSink>,
+        // The resume runs inside the same step, so its tool calls count too (#4152).
+        event_sink: runkon_flow_executors::with_tool_call_reporter(
+            p.host.clone() as Arc<dyn runkon_runtimes::RunEventSink>,
+            &p.params.extensions,
+        ),
     }
 }
 

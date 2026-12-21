@@ -513,6 +513,32 @@ reason = "QA merges this PR after TestFlight testing"
 - It needs conductor 0.33.1 or later: older binaries refuse a `pipeline.toml` with a `[queue]`
   table, so upgrade every installed binary before committing one. No base script reads it.
 
+## Giving the agent slot back during long tool calls: `[queue] give_back_slot_after`
+
+An agent step that runs a long test suite holds its slot in the agent pool while no model works. A
+repo can let it give the slot back while its agent only waits on long tool calls, so that another
+ticket's agent can work meanwhile (#4152). It is off by default:
+
+```toml
+# .conductor/pipeline.toml
+[queue]
+give_back_slot_after = "2m"   # a whole number and s, m or h; at least 10s
+```
+
+- **What counts as long.** Every open tool call of the step's agent has run longer than the
+  setting, and none runs a subagent. The run takes its slot back the moment a call ends or a new
+  one starts, also when the pool is full, so two agents can work at once for a while.
+- **Which slot.** Only the place a run holds itself for one agent step: not a `parallel` block's, a
+  parent's or the gate place.
+- **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for
+  [`[resources]`](#a-pool-for-a-script-step-resources). It is read when a run starts and at each
+  resume. An invalid value is refused like any other `pipeline.toml` error; a file that can't be read
+  at a resume is logged, and the run keeps its slot.
+- More in [docs/queue.md](../docs/queue.md#giving-the-agent-slot-back-during-long-tool-calls).
+- A `pipeline.toml` with only a `[queue]` table (no `base`) is allowed.
+- It needs **conductor 0.37.0** or later: older binaries refuse a `pipeline.toml` with this key, so
+  upgrade every installed binary before committing it. No base script reads it.
+
 ## A pool for a script step: `[resources]`
 
 Some scripts can't run twice at once on a machine: tests that need the one simulator, for example. A
