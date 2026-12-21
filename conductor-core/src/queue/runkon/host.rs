@@ -425,9 +425,9 @@ impl ConductorQueueHost {
             // A moved item makes the lookups old, but polls the wake signal starts must not ask
             // GitHub more often than polls every `poll_secs` did (#4130): `moved` waits for the
             // gap.
-            let due = state.lookup_forgotten.is_none_or(|at| {
-                now - at >= every || (state.moved && now - at >= moved_gap)
-            });
+            let due = state
+                .lookup_forgotten
+                .is_none_or(|at| now - at >= every || (state.moved && now - at >= moved_gap));
             if due {
                 state.moved = false;
                 state.lookup_forgotten = Some(now);

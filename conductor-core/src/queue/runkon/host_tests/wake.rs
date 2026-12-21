@@ -281,7 +281,9 @@ fn an_answered_gate_goes_on_within_2_seconds(answer: Answer, how: &str) {
     assert_eq!(f.state(1), QueueState::Merging);
     assert_eq!(f.state(2), QueueState::Merging);
     let second = f.merge_run_of(2);
-    let gate = f.gate_place(&first).expect("the merge gives its place up at gates");
+    let gate = f
+        .gate_place(&first)
+        .expect("the merge gives its place up at gates");
     let answered = first.clone();
     let driven = f.drive_while(move |w| {
         let since = Instant::now();
@@ -320,7 +322,10 @@ fn queue_stop_ends_the_loop_within_2_seconds() {
         std::thread::sleep(StdDuration::from_millis(700));
         Some(StdDuration::ZERO)
     });
-    assert!(driven.stop_found_runner, "queue stop didn't find the runner");
+    assert!(
+        driven.stop_found_runner,
+        "queue stop didn't find the runner"
+    );
     assert_fast("queue stop to the loop's end", Some(driven.stop_took));
 }
 
@@ -364,7 +369,10 @@ impl std::ops::Sub for Calls {
 }
 
 fn assert_no_more(busy: Calls, quiet: Calls) {
-    assert!(busy.forgets <= quiet.forgets, "busy {busy:?}, quiet {quiet:?}");
+    assert!(
+        busy.forgets <= quiet.forgets,
+        "busy {busy:?}, quiet {quiet:?}"
+    );
     assert!(busy.asked <= quiet.asked, "busy {busy:?}, quiet {quiet:?}");
     assert!(busy.reads <= quiet.reads, "busy {busy:?}, quiet {quiet:?}");
     assert!(
