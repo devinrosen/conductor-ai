@@ -442,25 +442,42 @@ struct GitHub {
     /// `(pr, branch, base)` of each question whether an item's own PR merged.
     asked: Vec<(Option<i64>, Option<String>, String)>,
     forgets: u32,
+    /// The questions that reach GitHub: `GhMergeLookup` answers the others from what it
+    /// remembers since the last forget.
+    fetches: usize,
+    remembered: HashSet<(String, String)>,
+}
+
+impl GitHub {
+    /// Count a fetch unless `what` of `repo` is remembered.
+    fn fetch(&mut self, repo: &Repo, what: String) {
+        if self.remembered.insert((repo.id.clone(), what)) {
+            self.fetches += 1;
+        }
+    }
 }
 
 struct FakeLookup(Arc<Mutex<GitHub>>);
 
 impl MergeLookup for FakeLookup {
-    fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
+    fn merged_pr_into(&self, repo: &Repo, _: &str, base: &str) -> Result<Option<i64>> {
+        self.0.lock().unwrap().fetch(repo, format!("merged {base}"));
         Ok(None)
     }
-    fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+    fn closed_as_completed(&self, repo: &Repo, source_id: &str) -> Result<bool> {
+        let what = format!("closed {source_id}");
+        self.0.lock().unwrap().fetch(repo, what);
         Ok(false)
     }
     fn merged_pr_of(
         &self,
-        _: &Repo,
+        repo: &Repo,
         pr: Option<i64>,
         branch: Option<&str>,
         base: &str,
     ) -> Result<Option<i64>> {
         let mut github = self.0.lock().unwrap();
+        github.fetch(repo, format!("merged {base}"));
         github
             .asked
             .push((pr, branch.map(str::to_string), base.to_string()));
@@ -474,10 +491,15 @@ impl MergeLookup for FakeLookup {
         Ok(by_branch.then(|| pr.unwrap_or(99)))
     }
     fn closed_unmerged_pr(&self, _: &Repo, pr: i64) -> Result<bool> {
-        Ok(self.0.lock().unwrap().closed_prs.contains(&pr))
+        let mut github = self.0.lock().unwrap();
+        // Not remembered by `GhMergeLookup`: every question is a fetch.
+        github.fetches += 1;
+        Ok(github.closed_prs.contains(&pr))
     }
     fn forget(&self) {
-        self.0.lock().unwrap().forgets += 1;
+        let mut github = self.0.lock().unwrap();
+        github.forgets += 1;
+        github.remembered.clear();
     }
 }
 

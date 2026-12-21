@@ -81,7 +81,8 @@ pub fn run_loop(
 }
 
 /// Poll `driver` until it is asked to stop or another runner takes over. Between two polls it
-/// waits for the wake signal, at most `poll_secs` and at least [`MIN_POLL_GAP`]. `awake` says how
+/// waits for the wake signal, at most `poll_secs` and at least [`MIN_POLL_GAP`]; after a poll
+/// that moved an item it waits only the gap. `awake` says how
 /// long the machine has been awake; no poll runs until live engines had time to renew their
 /// leases after a wake from sleep ([`settled`]).
 pub(super) fn drive(driver: &mut QueueDriver, awake: &dyn Fn() -> Option<Duration>) -> LoopEnd {
@@ -95,15 +96,23 @@ pub(super) fn drive(driver: &mut QueueDriver, awake: &dyn Fn() -> Option<Duratio
         // Taken before the poll, so an event written during it starts the next one.
         let mark = driver.runner().wake_mark();
         let started = Instant::now();
+        let mut advanced = false;
         match driver.poll(Utc::now()) {
             Ok(report) if report.poll.stop => return LoopEnd::Stopped,
-            Ok(_) => {}
+            Ok(report) => advanced = report.poll.advanced > 0,
             Err(QueueError::RunnerHeld { .. }) => return LoopEnd::LostClaim,
             // A busy database, say: tried again at the next poll.
             Err(e) => {
                 tracing::warn!("queue runner: a poll failed: {e}");
                 driver.note_failed_poll(&e);
             }
+        }
+        // With one round per poll, what a moved item lets start is granted at the next one, and
+        // no store raises the wake counter for the move itself: poll again after the gap.
+        if advanced {
+            let gap = driver.runner().config().min_poll_gap;
+            std::thread::sleep(gap.saturating_sub(started.elapsed()));
+            continue;
         }
         if driver.runner().wait_for_next_poll(&mark, started) {
             return LoopEnd::Stopped;

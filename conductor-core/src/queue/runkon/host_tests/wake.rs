@@ -339,8 +339,8 @@ fn queue_stop_ends_the_loop_within_2_seconds() {
 struct Calls {
     /// The cached lookups forgotten, so the next ones ask GitHub.
     forgets: u32,
-    /// Whether an item's own PR merged.
-    asked: usize,
+    /// A lookup the runner didn't remember.
+    fetches: usize,
     /// A ticket read from its tracker.
     reads: usize,
     base_fetches: usize,
@@ -351,7 +351,7 @@ fn calls(f: &Fixture) -> Calls {
     let fake = f.fake();
     Calls {
         forgets: github.forgets,
-        asked: github.asked.len(),
+        fetches: github.fetches,
         reads: fake.reads,
         base_fetches: fake.base_fetches.len(),
     }
@@ -362,7 +362,7 @@ impl std::ops::Sub for Calls {
     fn sub(self, before: Calls) -> Calls {
         Calls {
             forgets: self.forgets - before.forgets,
-            asked: self.asked - before.asked,
+            fetches: self.fetches - before.fetches,
             reads: self.reads - before.reads,
             base_fetches: self.base_fetches - before.base_fetches,
         }
@@ -374,7 +374,7 @@ fn assert_no_more(busy: Calls, quiet: Calls) {
         busy.forgets <= quiet.forgets,
         "busy {busy:?}, quiet {quiet:?}"
     );
-    assert!(busy.asked <= quiet.asked, "busy {busy:?}, quiet {quiet:?}");
+    assert!(busy.fetches <= quiet.fetches, "busy {busy:?}, quiet {quiet:?}");
     assert!(busy.reads <= quiet.reads, "busy {busy:?}, quiet {quiet:?}");
     assert!(
         busy.base_fetches <= quiet.base_fetches,
@@ -432,7 +432,7 @@ fn busy_minute(moves: bool) -> Calls {
 #[test]
 fn a_hundred_signals_in_a_minute_ask_github_no_more_than_a_quiet_minute() {
     let (quiet, busy) = (quiet_minute(false), busy_minute(false));
-    assert!(quiet.asked > 0, "the test asks GitHub: {quiet:?}");
+    assert!(quiet.fetches > 0, "the test asks GitHub: {quiet:?}");
     assert_no_more(busy, quiet);
 }
 

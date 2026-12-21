@@ -558,8 +558,9 @@ transaction as the write, and the runner reads it ten times a second while it wa
 start at least half a second apart, so a burst of events costs one poll per half second. `poll_secs`
 is the longest wait when nothing happens: it covers what has no event, such as leases and time
 limits that run out and usage holds that end by themselves. A run's end reaches what follows it in
-two polls, one that moves the item on and one that starts its next step, so the next step starts
-within about a second instead of up to two `poll_secs`.
+two polls, one that moves the item on and one that starts its next step (a poll that moved an item
+is always followed by another, half a second after it started), so the next step starts within about
+a second instead of up to two `poll_secs`.
 
 A woken poll asks GitHub no more often than polls every 10 seconds did: the lookups below keep their
 limit of once a minute, and after an item moved they are asked afresh at most once every 10
