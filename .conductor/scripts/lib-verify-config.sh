@@ -69,9 +69,10 @@
 #                                  # can't be combined with "all-except"
 #   not_code_extensions = ["md"]   # all-except only: extensions without the dot that are
 #                                  # not code
-#   not_code_globs = ["docs/**"]   # all-except only: bash [[ == ]] patterns on the
-#                                  # repo-relative path (`*` also matches `/`) that are not
-#                                  # code; not empty, not absolute
+#   not_code_globs = ["docs/**"]   # all-except only: globs on the repo-relative path that
+#                                  # are not code, matched as [[test_when]] paths are (`*`
+#                                  # stays in one folder, `**` crosses folders); not empty,
+#                                  # not absolute
 #   include_conductor = true       # classify .conductor/ files like any others, in either
 #                                  # mode (a bare TOML bool). Default false: only *.sh there
 #   [fix]                          # the fix-verify agent (#3990), in either mode

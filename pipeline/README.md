@@ -515,7 +515,8 @@ reason = "QA merges this PR after TestFlight testing"
 
 - **Matching.** An item matches a rule when its ticket's tracker is `source_type` (any tracker when
   unset) and its base branch matches `base`. In `base`, `*` is any run of characters, `/` included,
-  `?` is one character, and everything else is literal. The first matching rule's `reason` is
+  `?` is one character, and everything else is literal. This is a glob over a branch name, not the
+  [path glob rule](#path-globs) the path settings use. The first matching rule's `reason` is
   shown. Here a Jira PR into `release/2.9` is held, and one into `feat/mob-796`, or a GitHub issue's
   PR into `release/2.9`, still merges.
 - **Read from the registered checkout** (the repo's `local_path`) each time the queue decides, not
@@ -1168,8 +1169,8 @@ paths = ["app/strings/"]
 - `agent` is the reviewer's agent, found in the usual layers (the worktree, the repo, the pinned
   base). It must be named `review-<name>`, because the aggregator finds reviewers by that name; it
   is also the step name, so there is no separate name key.
-- `paths` are globs on the repo-relative path, with the same rule as
-  [`[[test_when]]`](#a-slow-suite-that-runs-only-when-the-pr-changes-it-test_when).
+- `paths` are globs on the repo-relative path, matched by the [path glob rule](#path-globs), as
+  in [`[[test_when]]`](#a-slow-suite-that-runs-only-when-the-pr-changes-it-test_when).
 
 The declaration is only the trigger. The calls stay in the repo's `hook-reviewers.wf`, which runs
 the script once and guards each declared reviewer with its marker, `run_` plus the agent's name
@@ -1243,8 +1244,8 @@ reported on `hook-reviewers`, or on `review-pr` when only that one is validated 
 `hook-reviewers`.
 
 **`conductor pipeline changed`** does the matching, and any hook can use it to gate a step on
-paths. It reads the changed paths, one per line, from `--paths FILE` (`-` for stdin), and prints
-one line of JSON:
+paths. It reads the changed paths, one per line, from `--paths FILE` (`-` for stdin), matches
+each `--glob` by the [path glob rule](#path-globs), and prints one line of JSON:
 
 ```bash
 git diff --name-only origin/main...HEAD | conductor pipeline changed --paths - --glob 'ui/**' --glob '*.css'
@@ -1375,6 +1376,34 @@ library by its full name. Notes:
   `lib-path.sh`: a repo override that uses them needs that base or later. An older base's
   scripts look up `pr-body.sh` by its full name.
 
+### Path globs
+
+Every setting that takes globs on a file's path uses one rule: `[[test_when]] paths`,
+`[[review.reviewers]] paths`, `[[test_pattern]] paths` and `[review] not_code_globs`. A glob is
+matched against the whole repo-relative path, case-sensitively:
+
+- `**` as a whole segment matches any number of folders, none included: `a/**` is everything
+  under `a/`, and `**/*.swift` is any Swift file.
+- `*` matches within one segment, never across a `/`, and `?` matches one character other than
+  `/`.
+- A trailing `/` means `/**`: `app/strings/` is the same as `app/strings/**`.
+- Everything else is literal. There are no character classes: `[ab]` matches the text `[ab]`.
+- A glob must not be empty or start with `/`.
+
+| Glob | Matches | Doesn't match |
+|---|---|---|
+| `docs/*` | `docs/a.md` | `docs/sub/b.md` |
+| `docs/**` | `docs/a.md`, `docs/sub/b.md` | `src/docs/a.md` |
+| `*.md` | `NOTES.md` | `Sources/notes.md` |
+| `**/*.md` | `NOTES.md`, `Sources/notes.md` | `NOTES.markdown` |
+
+A pattern without a leading `**/` matches from the repo root only. `conductor pipeline changed
+--glob` applies the same rule, so a hook can use it to test a glob against a list of paths
+([`conductor pipeline changed`](#reviewers-triggered-by-paths-reviewreviewers)).
+
+`[[queue.hold_merge]] base` is a glob over a branch name, not a path, and has its own rule: there
+`*` also matches `/` ([PRs a person merges](#prs-a-person-merges-queue-hold_merge)).
+
 ### Repo configuration: `.conductor/verify.toml`
 
 `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh`, `fmt-fix.sh`,
@@ -1416,13 +1445,13 @@ detect_diff = "full"            # default: "scope". "full" decides from the PR's
 include_conductor = true        # default: false. Classify .conductor/ files like any others, in either mode
 # code = "all-except"           # default: "listed" (the two lists above). Deny-list mode (base 0.27.2+):
 # not_code_extensions = ["md"]  #   every file is code unless these extensions or globs exclude it;
-# not_code_globs = ["docs/**"]  #   can't be combined with code_extensions or code_names
+# not_code_globs = ["docs/**"]  #   can't be combined with code_extensions or code_names. Path globs (below)
 
 [fix]                           # the fix-verify agent, in either mode (conductor 0.34.0+)
 run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
 
 [[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
-paths = ["**/*.kt"]             # globs as in [[test_when]]; the files the pattern applies to
+paths = ["**/*.kt"]             # path globs (below); the files the pattern applies to
 pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the test name
 ```
 
@@ -1477,12 +1506,9 @@ run = ".conductor/scripts/ios-ui-test.sh"
 repeat = 3                      # default 1
 ```
 
-- **When it runs.** The `paths` are globs matched against every file the PR changes: the diff
-  from the merge base with `FEATURE_BASE_BRANCH` to the worktree, plus the untracked files.
-  `**` as a whole segment matches any number of directories (`a/**` is everything under `a/`,
-  `**/*.swift` any Swift file), `*` matches within one segment and `?` one character other
-  than `/`, a trailing `/` means `/**`, and anything else is literal and case-sensitive. The
-  whole PR diff counts, so the suite also runs in a verify after a review round that changed
+- **When it runs.** The `paths` are globs, by the [path glob rule](#path-globs), matched against
+  every file the PR changes: the diff from the merge base with `FEATURE_BASE_BRANCH` to the
+  worktree, plus the untracked files. The whole PR diff counts, so the suite also runs in a verify after a review round that changed
   something else. A matching entry also keeps verify from skipping a PR that changes nothing
   else it checks (a `.md` file or a script under `.conductor/` the globs name). When the
   changed files can't be listed, every entry runs.
@@ -1631,7 +1657,7 @@ paths = ["spec/**"]
 pattern = '^\s*it\s+"([^"]+)"'
 ```
 
-- `paths` are globs on the repo-relative path, matched as in `[[test_when]]`. A changed file that
+- `paths` are globs on the repo-relative path, matched by the [path glob rule](#path-globs). A changed file that
   matches one is read on both sides of the PR, even when its language isn't a built-in one.
 - `pattern` is a regex (Rust's `regex` syntax, ASCII classes) matched against each line; its first
   capture group that matched is the test name. Use a TOML literal string (`'…'`) so backslashes
@@ -1749,9 +1775,25 @@ is code unless it ends in `.<ext>` for an entry of `not_code_extensions` (extens
 dot, as for `code_extensions`) or matches a `not_code_globs` pattern. A deny always wins, over
 the `*.sh` and `.githooks/` rules too. Everything else is code: CI files get all the code
 reviewers, not just the security review, and `docs/`, `.github/` and root `*.md` files are code
-unless a deny list says otherwise. A glob is a bash `[[ == ]]` pattern on the repo-relative path,
-matched case-sensitively, and its `*` also matches `/`: `*.md` matches at any depth, and `**`
-means the same as `*`. A glob must not be empty or start with `/`. `not_code_*` without
+unless a deny list says otherwise. The globs follow the [path glob rule](#path-globs): `docs/**`
+is everything under `docs/`, and `**/*.xcassets/**` is any asset catalog. One
+`conductor pipeline changed` call matches them; when it fails, every file counts as code, the code
+reviewers run and the context names the error. Since base 0.37.2 (#4066): before, a bash
+`[[ == ]]` pattern matched them, where `*` also matched `/` and a pattern matched at any depth.
+Write `docs/**` for `docs/*` and a leading `**/` for any depth (`**/*.xcassets/**` for
+`*.xcassets/**`).
+
+**Check your `not_code_globs` when you move to this base.** An unchanged pattern can now match
+fewer files, which then count as code, or more files, which **stop getting code review**. It can
+match more in these cases:
+
+- A trailing `/` now means `/**`: `vendor/` matched no file before and now matches everything
+  under `vendor/`.
+- A leading `**/` now matches at the repo root too: `**/*.md` now matches `NOTES.md`.
+- `/**/` now matches zero folders too: `a/**/b` now matches `a/b`.
+- Brackets are now literal: `app/[id]/**` now matches the files under the folder named `[id]`.
+
+`not_code_*` without
 `code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
 runs the code reviewers on the full diff and names the error. aperture-live-ios's config:
 
@@ -1761,7 +1803,7 @@ code = "all-except"
 include_conductor = true
 detect_diff = "full"
 not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
-not_code_globs = ["docs/**", "*.xcassets/**"]
+not_code_globs = ["docs/**", "**/*.xcassets/**"]
 ```
 
 The classifier reads `verify.toml` on every run, so an override that re-runs it (a
