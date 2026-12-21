@@ -1454,7 +1454,7 @@ code_names = ["Package.swift", "Package.resolved"]
 }
 
 #[test]
-fn downstream_aperture_live_ios() {
+fn downstream_ios_app() {
     let c = ok(r#"[commands]
 lint = ["swift package plugin --allow-writing-to-package-directory swiftlint lint || true", "swift package plugin --allow-writing-to-package-directory swiftformat . --lint"]
 fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]

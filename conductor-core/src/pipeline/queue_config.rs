@@ -210,7 +210,7 @@ mod tests {
     fn rule_matches_on_base_and_optional_source_type() {
         let jira_release = rule(Some("jira"), "release/*");
         assert!(jira_release.matches("jira", "release/2.9"));
-        assert!(!jira_release.matches("jira", "feat/mob-796"));
+        assert!(!jira_release.matches("jira", "feat/tkt-796"));
         assert!(!jira_release.matches("github", "release/2.9"));
         let any_release = rule(None, "release/*");
         assert!(any_release.matches("github", "release/2.9"));

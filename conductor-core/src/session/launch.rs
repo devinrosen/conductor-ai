@@ -606,7 +606,7 @@ pub fn tmux_start_dir(path: &str) -> String {
     out
 }
 
-/// tmux window name: the ticket key lowercased (`mob-367`, `<repo>-<n>` for GitHub),
+/// tmux window name: the ticket key lowercased (`tkt-367`, `<repo>-<n>` for GitHub),
 /// or the worktree slug when no ticket is linked.
 pub fn window_name(ticket: Option<&Ticket>, repo_slug: &str, worktree_slug: &str) -> String {
     let raw = match ticket {
@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn resume_uses_newest_session_and_no_prompt() {
         let (conn, config) = setup();
-        add_ticket(&conn, "jira", "MOB-367");
+        add_ticket(&conn, "jira", "TKT-367");
         add_run(
             &conn,
             "a",
@@ -1522,7 +1522,7 @@ mod tests {
             ..FakeTmux::new()
         };
         run(&conn, &config, &req(false), &tmux, false).unwrap();
-        assert!(tmux.called("new-window:mob-367"));
+        assert!(tmux.called("new-window:tkt-367"));
         assert_eq!(
             *tmux.argv.borrow(),
             vec!["claude", "--resume", "new-session"]
@@ -1532,7 +1532,7 @@ mod tests {
     #[test]
     fn new_flag_overrides_resume() {
         let (conn, config) = setup();
-        add_ticket(&conn, "jira", "MOB-367");
+        add_ticket(&conn, "jira", "TKT-367");
         add_run(
             &conn,
             "a",
@@ -1548,7 +1548,7 @@ mod tests {
         run(&conn, &config, &req(true), &tmux, false).unwrap();
         let argv = tmux.argv.borrow();
         assert_eq!(argv[..3], ["claude", "--name", "fix-1-thing"]);
-        assert!(argv[3].starts_with("Work on MOB-367"));
+        assert!(argv[3].starts_with("Work on TKT-367"));
     }
 
     #[test]
@@ -1849,8 +1849,8 @@ mod tests {
             agent_map: None,
         };
         assert_eq!(
-            window_name(Some(&t("jira", "MOB-367")), "r", "s"),
-            "mob-367"
+            window_name(Some(&t("jira", "TKT-367")), "r", "s"),
+            "tkt-367"
         );
         assert_eq!(
             window_name(Some(&t("github", "12")), "repo", "s"),

@@ -224,7 +224,7 @@ mod tests {
     fn registered_repos() -> Vec<crate::repo::Repo> {
         vec![
             registered("conductor-ai", "git@github.com:devinrosen/conductor-ai.git"),
-            registered("aperture", "https://github.com/devinrosen/aperture"),
+            registered("ios-app", "https://github.com/example/ios-app"),
             registered("runkon", "https://github.com/runkon/runkon.git"),
         ]
     }
@@ -237,19 +237,19 @@ mod tests {
             .iter()
             .map(|r| r.slug.as_str())
             .collect();
-        assert_eq!(slugs, ["aperture", "runkon"]);
+        assert_eq!(slugs, ["ios-app", "runkon"]);
     }
 
     #[test]
     fn smoke_selection_keeps_named_repos_in_order_once() {
         let repos = registered_repos();
-        let named = vec!["runkon".to_string(), "aperture".into(), "runkon".into()];
+        let named = vec!["runkon".to_string(), "ios-app".into(), "runkon".into()];
         let slugs: Vec<&str> = select_smoke_repos(&repos, &named)
             .unwrap()
             .iter()
             .map(|r| r.slug.as_str())
             .collect();
-        assert_eq!(slugs, ["runkon", "aperture"]);
+        assert_eq!(slugs, ["runkon", "ios-app"]);
     }
 
     #[test]
@@ -287,7 +287,7 @@ mod tests {
     }
 
     fn smoke_report() -> SmokeReport {
-        let mut ok = RepoSmoke::new("aperture");
+        let mut ok = RepoSmoke::new("ios-app");
         ok.pin = Some("0.27.6".into());
         ok.validate = Some(ValidateOutcome {
             passed: true,
