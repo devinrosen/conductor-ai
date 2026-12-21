@@ -145,7 +145,8 @@ pub use store::{get_item, list_items};
 pub use test_setters::*;
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
-    QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress, QueueWaitSummary,
+    QueueWaitEvent, QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress,
+    QueueWaitSummary,
 };
 
 /// The workflow a queue item runs when none is given.

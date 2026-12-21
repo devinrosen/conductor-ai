@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # scripts/release/upgrade-remote.sh (#4027), through a fake ssh that runs each remote command
 # locally in a scratch HOME, against stub conductor, curl, launchctl and tmux binaries in that
-# HOME's ~/.cargo/bin and a scratch conductor-ai checkout tagged v0.9.8 and v0.9.9.
+# HOME's ~/.cargo/bin and a scratch conductor-ai checkout tagged v0.9.8 and v0.9.9. The runner
+# is stopped before the install, and started again after a failed one (#4091).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -50,7 +51,9 @@ case "$1 ${2:-}" in
     read -r ver sha < "$s/cli"
     echo "conductor $ver ($sha 2026-12-01T00:00:00Z)" ;;
   "queue stop") [ "${STUB_RUNNER_STUCK:-0}" = 1 ] || rm -f "$s/runner" ;;
-  "queue run") touch "$s/runner" ;;
+  "queue run")
+    [ "${STUB_RUN_FAIL:-0}" != 1 ] || { echo "error: can't start the queue runner" >&2; exit 1; }
+    touch "$s/runner" ;;
   "queue status")
     # STUB_STATUS_BROKEN_AFTER: unreadable once that call has been made.
     if [ -n "${STUB_STATUS_BROKEN_AFTER:-}" ] && grep -F "$STUB_STATUS_BROKEN_AFTER" "$s/calls" >/dev/null; then
@@ -102,12 +105,14 @@ EOF
   cat > "$CO/install-cli.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "install-cli" >> "$STUB_STATE/calls"
+[ "${STUB_INSTALL_CLI_FAIL:-0}" != 1 ] || exit 1
 v=$(git describe --tags --exact-match 2>/dev/null)
 echo "${v#v} $(git rev-parse --short HEAD)" > "$STUB_STATE/cli"
 EOF
   cat > "$CO/install-web.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "install-web" >> "$STUB_STATE/calls"
+[ "${STUB_INSTALL_WEB_FAIL:-0}" != 1 ] || exit 1
 git rev-parse --short HEAD > "$STUB_STATE/web-bin"
 EOF
   chmod +x "$CO/install-cli.sh" "$CO/install-web.sh"
@@ -182,6 +187,14 @@ assert_order() {
   done
 }
 
+# assert_says_how_to_start — a failure after the stop request says nothing was installed and
+# how to start the runner once it has exited.
+assert_says_how_to_start() {
+  assert_stderr_contains "nothing was installed"
+  assert_stderr_contains "it is stopped or may stop later"
+  assert_stderr_contains "Once it has exited, start it on studio with: conductor queue run"
+}
+
 # assert_nothing_signalled — no kill stub ran and no ssh command named kill, pkill or killall.
 assert_nothing_signalled() {
   [ ! -e "$S/kill.log" ] || fail "a process was signalled: $(cat "$S/kill.log")"
@@ -200,7 +213,7 @@ write_conf studio 'web_launchd_label = "com.example.conductor-web"'
 run_upgrade studio 0.9.9
 assert_exit 0
 head_is v0.9.9
-assert_order install-cli install-web "conductor queue stop" "launchctl kickstart -k gui/" \
+assert_order "conductor queue stop" install-cli install-web "launchctl kickstart -k gui/" \
   "conductor queue run" "conductor pipeline fetch 0.9.9" "conductor pipeline smoke --base-dir"
 assert_called "/com.example.conductor-web"
 assert_called "pipeline-base/0.9.9 --json"
@@ -244,17 +257,70 @@ assert_not_called install-cli
 assert_not_called "queue stop"
 [ -f "$S/runner" ] || fail "the runner was stopped"
 
-case_begin "runner won't stop: fails at stop-runner after the timeout, signals nothing"
+case_begin "runner won't stop: fails at stop-runner after the timeout, installs and signals nothing"
 new_fixture
 write_conf studio 'web_launchd_label = "com.example.conductor-web"'
 STUB_RUNNER_STUCK=1 POLL=1 run_upgrade studio 0.9.9
 assert_exit 1
 assert_stderr_contains "error: studio: step stop-runner failed"
 assert_stderr_contains "still running after 2s"
+assert_says_how_to_start
 assert_called "conductor queue stop"
+assert_not_called install-cli
+assert_not_called install-web
+assert_eq "0.9.8 $SHA98" "$(cat "$S/cli")" "installed CLI"
+assert_eq "$SHA98" "$(cat "$S/web-bin")" "installed web build"
 assert_not_called launchctl
 assert_not_called "queue run"
 assert_nothing_signalled
+
+case_begin "install fails after the stop: the runner is started again, no restart or smoke"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_INSTALL_CLI_FAIL=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "error: studio: step install failed: ./install-cli.sh exited 1"
+assert_stderr_contains "the queue runner was started again with the installed conductor (conductor queue run)"
+assert_order "conductor queue stop" install-cli "conductor queue run"
+assert_not_called install-web
+assert_not_called launchctl
+assert_not_called "pipeline smoke"
+assert_eq "0.9.8 $SHA98" "$(cat "$S/cli")" "installed CLI"
+[ -f "$S/runner" ] || fail "the runner was not started again"
+assert_nothing_signalled
+
+case_begin "install-web fails after install-cli: the runner starts on the new CLI"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_INSTALL_WEB_FAIL=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "error: studio: step install failed: ./install-web.sh exited 1"
+assert_order "conductor queue stop" install-cli install-web "conductor queue run"
+assert_not_called launchctl
+[ -f "$S/runner" ] || fail "the runner was not started again"
+
+case_begin "install fails and the restart fails: says the runner is stopped and how to start it"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+STUB_INSTALL_CLI_FAIL=1 STUB_RUN_FAIL=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stderr_contains "error: studio: step install failed: ./install-cli.sh exited 1"
+assert_stderr_contains "the queue runner is stopped; starting it again failed: error: can't start the queue runner"
+assert_stderr_contains "Start it on studio with: conductor queue run"
+[ ! -e "$S/runner" ] || fail "a runner is running"
+assert_nothing_signalled
+
+case_begin "install fails with no runner running: starts none"
+new_fixture
+write_conf studio 'web_launchd_label = "com.example.conductor-web"'
+rm "$S/runner"
+STUB_INSTALL_CLI_FAIL=1 run_upgrade studio 0.9.9
+assert_exit 1
+assert_stdout_contains "no queue runner is running"
+assert_stderr_contains "error: studio: step install failed: ./install-cli.sh exited 1"
+assert_not_called "queue stop"
+assert_not_called "queue run"
+case $STDERR in *"the queue runner"*) fail "stderr names a runner restart: $STDERR" ;; esac
 
 case_begin "health reports the old build: fails at verify-health, names both builds, no smoke"
 new_fixture
@@ -278,7 +344,8 @@ assert_stderr_contains "beta"
 assert_stdout_contains "smoke: 1 smoked, 1 failed, 1 skipped"
 assert_stdout_contains "beta: smoke failed (ticket-to-pr)"
 assert_stdout_contains "verify-health: conductor-web on $SHA99"
-assert_order install-cli install-web "launchctl kickstart" "conductor queue run" "conductor pipeline smoke"
+assert_order "conductor queue stop" install-cli install-web "launchctl kickstart" "conductor queue run" \
+  "conductor pipeline smoke"
 head_is v0.9.9
 assert_eq "$SHA99" "$(cat "$S/web-running")" "running web build"
 [ -f "$S/runner" ] || fail "no runner after the upgrade"
@@ -305,7 +372,9 @@ write_conf studio 'web_launchd_label = "com.example.conductor-web"'
 STUB_STATUS_BROKEN_AFTER="queue stop" run_upgrade studio 0.9.9
 assert_exit 1
 assert_stderr_contains "step stop-runner failed: can't read conductor queue status --json: error: database schema is newer"
+assert_says_how_to_start
 assert_not_called "queue run"
+assert_not_called install-cli
 
 case_begin "status unreadable at verify-runner: names the cause"
 new_fixture
@@ -334,6 +403,15 @@ assert_stdout_contains "conductor queue stop"
 assert_stdout_contains "launchctl kickstart -k"
 assert_stdout_contains "conductor pipeline smoke --base-dir"
 assert_stdout_contains "dry run, nothing changed"
+# stdout_line TEXT — the line number of TEXT's first appearance in $STDOUT.
+stdout_line() { awk -v p="$1" 'index($0, p) { print NR; exit }' <<<"$STDOUT"; }
+l_co=$(stdout_line "studio checkout:")
+l_stop=$(stdout_line "studio stop-runner: conductor queue stop")
+l_inst=$(stdout_line "studio install:")
+if [ -z "$l_co" ] || [ -z "$l_stop" ] || [ -z "$l_inst" ] \
+  || [ "$l_co" -ge "$l_stop" ] || [ "$l_stop" -ge "$l_inst" ]; then
+  fail "dry run not in the order checkout, stop-runner, install: $STDOUT"
+fi
 [ ! -e "$S/ssh.log" ] || fail "ssh ran: $(cat "$S/ssh.log")"
 [ ! -e "$S/calls" ] || fail "a stub ran: $(cat "$S/calls")"
 head_is v0.9.8

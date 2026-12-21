@@ -147,6 +147,10 @@ pub struct CheckRecord {
     /// The ticket's fingerprint when it was checked, once the item left the phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// The check found the ticket ready, but it changed while it was checked, so it is held
+    /// until one more check (#4005). Such a hold isn't announced as not ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited_during_check: bool,
 }
 
 /// The item this one is parked behind (a `dependency` park). runkon's item isn't parked: it
