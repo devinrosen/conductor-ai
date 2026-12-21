@@ -645,8 +645,9 @@ With `delivery = "comment"`:
   (`review_data_jq`, `review_payload_jq`). Like the commit marker, it is read from the last match
   in the body, where `submit-review.sh` puts the real one (#3787). A repo that overrides this
   library must take these functions into its copy;
-- `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
-  reviewer's login, since that login is usually the person whose replies the step collects.
+- `fetch-pr-replies.sh` leaves out only the conductor reviews themselves, with either delivery,
+  never every post by the reviewer's login, since that login is often the person whose replies
+  the step collects (#4164).
 
 The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
 error naming the file. Switching the setting on an open PR makes the next round a full review,
