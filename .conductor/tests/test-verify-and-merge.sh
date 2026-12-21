@@ -979,7 +979,7 @@ run_ready AUTO_REREVIEW=false WAIT_FOR_CHECKS=false EMPTY_CHECKS_POLLS=0
 assert_exit 1
 assert_stop_marker
 assert_stderr_contains "predates head ${fix:0:7}"
-assert_no_marker pr_ready
+assert_eq "" "$STDOUT" "a refusal emits no markers"
 
 case_begin "one non-merge commit with a failing check: refused"
 new_commit_case
