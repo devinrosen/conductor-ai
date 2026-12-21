@@ -93,7 +93,9 @@ impl QueueConfig {
     /// `give_back_slot_after` as a duration: `None` when unset. The file was validated when it
     /// was read, so a value that doesn't parse can't reach here; it counts as unset.
     pub fn give_back_slot_after(&self) -> Option<Duration> {
-        self.give_back_slot_after.as_deref().and_then(parse_duration)
+        self.give_back_slot_after
+            .as_deref()
+            .and_then(parse_duration)
     }
 }
 
@@ -249,7 +251,9 @@ mod tests {
         assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
-        for bad in ["", "s", "2", "2 m", " 2m", "2M", "1.5m", "-2m", "2d", "abc", "m2", "2é"] {
+        for bad in [
+            "", "s", "2", "2 m", " 2m", "2M", "1.5m", "-2m", "2d", "abc", "m2", "2é",
+        ] {
             assert_eq!(parse_duration(bad), None, "{bad:?}");
         }
         assert_eq!(
@@ -265,7 +269,10 @@ mod tests {
         assert!(with_give_back("2m").validate().is_ok());
         for bad in ["9s", "0s", "0m", "abc", "2", "2 m"] {
             let err = with_give_back(bad).validate().unwrap_err();
-            assert!(err.contains("`[queue] give_back_slot_after`"), "{bad:?}: {err}");
+            assert!(
+                err.contains("`[queue] give_back_slot_after`"),
+                "{bad:?}: {err}"
+            );
             assert!(err.contains(bad), "{bad:?}: {err}");
         }
     }

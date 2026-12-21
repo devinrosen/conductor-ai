@@ -5188,7 +5188,9 @@ mod long_tool_calls_tests {
         );
     }
 
-    fn parent_ctx(long_tool_calls: Option<LongToolCalls>) -> runkon_flow::engine::ChildWorkflowContext {
+    fn parent_ctx(
+        long_tool_calls: Option<LongToolCalls>,
+    ) -> runkon_flow::engine::ChildWorkflowContext {
         use runkon_flow::events::EventSink;
         runkon_flow::engine::ChildWorkflowContext::new(
             Arc::new(runkon_flow::traits::run_context::NoopRunContext::with_vars(
@@ -5212,7 +5214,9 @@ mod long_tool_calls_tests {
     fn a_child_run_keeps_its_parents_setting() {
         let dir = tempfile::tempdir().unwrap();
         write_pipeline_toml(dir.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
-        let conn = Arc::new(std::sync::Mutex::new(crate::test_helpers::create_test_conn()));
+        let conn = Arc::new(std::sync::Mutex::new(
+            crate::test_helpers::create_test_conn(),
+        ));
         let mut def = runkon_flow::dsl::parse_workflow_str(
             "workflow w {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call a\n}\n",
             "<test>",
@@ -5252,7 +5256,11 @@ mod long_tool_calls_tests {
         assert_eq!(tree_of(None, None, &mut def), None);
         // A new child: its exec config is a copy of its parent's.
         assert_eq!(
-            tree_of(Some(LongToolCalls::Hold), Some(LongToolCalls::Hold), &mut def),
+            tree_of(
+                Some(LongToolCalls::Hold),
+                Some(LongToolCalls::Hold),
+                &mut def
+            ),
             Some(LongToolCalls::Hold)
         );
     }
