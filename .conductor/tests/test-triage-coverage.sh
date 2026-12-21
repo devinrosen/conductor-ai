@@ -61,7 +61,7 @@ assert_jq '.triage_missing == ""'
 assert_context_contains "all 2 blocking findings"
 
 case_begin "gate feedback naming one of two findings: the other is reported missing"
-# Reproduces aperture-live-ios run 01M9GB2C70TQJC62G2N9GDAVCS round 2: triage emitted one
+# Reproduces a downstream iOS repo's run 01M9GB2C70TQJC62G2N9GDAVCS round 2: triage emitted one
 # finding entry plus the gate-feedback change request and skipped qa-build-report.sh:48.
 run_cov "$( { agg_entry "[$QA, $WF]"
   triage_entry "[$(tr_item Architecture .conductor/workflows/build-and-deploy.wf 84 address finding), $(gate_cr)]"; } | arr)"

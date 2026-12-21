@@ -25,7 +25,7 @@ conductor workflow run <name> --path <dir> [--input k=v] [--dry-run]
 conductor workflow run publish-docs --path .
 
 # Run from an explicit path with inputs
-conductor workflow run publish-docs --path ~/LivelyVideo/umbrella --input force=true
+conductor workflow run publish-docs --path ~/work/umbrella --input force=true
 
 # Dry run
 conductor workflow run ticket-to-pr --path ~/my-project --input ticket_id=123 --dry-run

@@ -451,7 +451,7 @@ pub struct WebConfig {
 /// registered repo. A repo can't set these itself.
 ///
 /// ```toml
-/// [repos.aperture-live-ios]
+/// [repos.ios-app]
 /// trust_hooks = true
 /// isolate_agents = false
 /// short_agent_cache = false
@@ -2330,15 +2330,15 @@ url = "https://example.com/hook"
     fn test_repos_trust_hooks_parses_and_survives_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[repos.aperture]\ntrust_hooks = true\n").unwrap();
+        std::fs::write(&path, "[repos.ios-app]\ntrust_hooks = true\n").unwrap();
         let config = load_config_from(&path).unwrap();
-        assert!(config.repos["aperture"].trust_hooks);
+        assert!(config.repos["ios-app"].trust_hooks);
         assert!(!config.notify_hooks().is_empty());
         assert!(Config::default().notify_hooks().is_empty());
 
         save_config_to(&Config::default(), &path).unwrap();
         let reread = load_config_from(&path).unwrap();
-        assert!(reread.repos["aperture"].trust_hooks);
+        assert!(reread.repos["ios-app"].trust_hooks);
     }
 
     #[test]

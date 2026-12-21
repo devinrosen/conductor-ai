@@ -517,7 +517,7 @@ reason = "QA merges this PR after TestFlight testing"
   unset) and its base branch matches `base`. In `base`, `*` is any run of characters, `/` included,
   `?` is one character, and everything else is literal. This is a glob over a branch name, not the
   [path glob rule](#path-globs) the path settings use. The first matching rule's `reason` is
-  shown. Here a Jira PR into `release/2.9` is held, and one into `feat/mob-796`, or a GitHub issue's
+  shown. Here a Jira PR into `release/2.9` is held, and one into `feat/tkt-796`, or a GitHub issue's
   PR into `release/2.9`, still merges.
 - **Read from the registered checkout** (the repo's `local_path`) each time the queue decides, not
   from the PR or its base branch, so a PR can't lift its own hold. Commit the rules to the branch
@@ -892,8 +892,8 @@ the findings. The hook gets these env vars:
 hook nor text from an agent or a PR reply can plant a conductor marker (#3787). Output past 20000
 characters is cut. A non-zero exit is a warning on stderr: the review goes out without the
 hook's sections. So are two files for the hook (`review-body-sections.sh` and `.py`): neither
-runs, and the warning names both. For example, the base-merge section aperture-live-ios writes from its
-`hook-before-review` result:
+runs, and the warning names both. For example, the base-merge section a downstream iOS repo
+writes from its `hook-before-review` result:
 
 ```bash
 #!/usr/bin/env bash
@@ -1800,7 +1800,7 @@ match more in these cases:
 
 `not_code_*` without
 `code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
-runs the code reviewers on the full diff and names the error. aperture-live-ios's config:
+runs the code reviewers on the full diff and names the error. A downstream iOS repo's config:
 
 ```toml
 [review]
@@ -2167,7 +2167,7 @@ below. A child sees only the inputs it is passed and the host variables
   `merge-release.sh`: `gh pr merge --<merge_method> --match-head-commit <approved_head>`, keeping
   the branch.
 
-aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven loop. How
+A downstream iOS repo replaces `lint-fix` and `verify` with an agent-driven loop. How
 `call workflow` passes markers, context and failure to its caller is in
 [language.md](../docs/workflow/language.md#call-workflow).
 
@@ -2294,11 +2294,12 @@ after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed b
 How the other repos fit, as `test-release.sh`'s fixtures show (their hook files are their own
 follow-up issues):
 
-- **conductor-mobile-ios**: the defaults, plus `check_before_merge` for the test on a real iPhone,
-  `after_merge` for the tag, the GitHub release and the milestone, and a `hook-release-version`
-  that sets only `MARKETING_VERSION`.
-- **aperture-live-ios**: `milestone = ""` (its releases are Jira Fix Versions), a `release/X.Y`
-  branch, `check_before_merge` for the App Store submission, and its own `release-merge.wf` that runs
+- **`ios-app-milestone`** (the iPhone app's repo): the defaults, plus `check_before_merge` for the
+  test on a real iPhone, `after_merge` for the tag, the GitHub release and the milestone, and a
+  `hook-release-version` that sets only `MARKETING_VERSION`.
+- **`ios-app-fix-version`** (a downstream iOS repo that uses Jira): `milestone = ""` (its releases
+  are Jira Fix Versions), a `release/X.Y` branch, `check_before_merge` for the App Store
+  submission, and its own `release-merge.wf` that runs
   `scripts/merge-release.py --check`, then `scripts/merge-release.py`. Its version is checked by
   that script, so it needs no version hook.
 
@@ -2325,4 +2326,4 @@ branch's build with the database's (elsewhere it runs no conductor and uses the 
 
 The hook points are the ones above (replacing `verify.wf` covers the verify stage). Others a repo might want, such as after the review
 (`hook-after-review`), are not defined until a real fork needs one. The
-switchboard, runkon and aperture-live-ios migrations to the base follow the 0.24.0 release.
+runkon and other downstream repos' migrations to the base follow the 0.24.0 release.

@@ -1586,7 +1586,7 @@ mod tests {
             warnings: Vec::new(),
             note: None,
         };
-        let mut ok = pipeline::RepoSmoke::new("aperture");
+        let mut ok = pipeline::RepoSmoke::new("ios-app");
         ok.pin = Some("0.27.6".into());
         ok.validate = Some(pipeline::ValidateOutcome {
             passed: true,
@@ -1617,7 +1617,7 @@ mod tests {
             text.starts_with("Unreleased pipeline base 0.27.7 (0123456789ab) from /tmp/base\n"),
             "{text}"
         );
-        assert!(text.contains("aperture (pins 0.27.6): FAILED"), "{text}");
+        assert!(text.contains("ios-app (pins 0.27.6): FAILED"), "{text}");
         assert!(
             text.contains("  validate --all: passed (5 workflow(s) passed)"),
             "{text}"

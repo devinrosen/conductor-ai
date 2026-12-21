@@ -14,10 +14,10 @@ claude plugin marketplace add devinrosen/conductor-ai
 claude plugin install conductor@conductor-ai
 ```
 
-If you installed the LivelyVideo copy, remove it first (both plugins are named `conductor`):
+If you installed another plugin named `conductor` from a different marketplace, remove it first:
 
 ```bash
-claude plugin uninstall conductor@lively-video
+claude plugin uninstall conductor@<marketplace>
 ```
 
 ## Requirements
