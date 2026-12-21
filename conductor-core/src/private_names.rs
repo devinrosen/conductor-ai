@@ -638,6 +638,22 @@ pub fn refresh_on_register(
     Ok(RegisterRefresh::Refreshed(source.refresh(&owner, &name)))
 }
 
+/// The line to show a person after `repo register` (CLI and MCP alike), or `None` when the
+/// visibility was read. A failed refresh is reported too, with the `note: ` prefix included, so
+/// the two callers print the same text.
+pub fn register_visibility_note(
+    conn: &Connection,
+    config: &Config,
+    slug: &str,
+    source: &dyn VisibilitySource,
+) -> Option<String> {
+    let note = match refresh_on_register(conn, config, slug, source) {
+        Ok(r) => r.note(slug)?,
+        Err(e) => format!("could not read {slug}'s visibility: {e}"),
+    };
+    Some(format!("note: {note}"))
+}
+
 /// An in-memory [`VisibilitySource`]: `owner/name` (any case) → visibility; anything else is
 /// [`RepoVisibility::Unknown`].
 #[derive(Debug, Clone, Default)]
@@ -1022,6 +1038,29 @@ mod tests {
         let unknown = refresh_on_register(&conn, &config, "sec", &FixedVisibility::default());
         let note = unknown.unwrap().note("sec").unwrap();
         assert!(note.contains("sec"), "{note}");
+    }
+
+    #[test]
+    fn register_visibility_note_reports_unknown_and_errors() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
+            .unwrap();
+        let known = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
+        assert_eq!(
+            register_visibility_note(&conn, &config, "sec", &known),
+            None
+        );
+        let note =
+            register_visibility_note(&conn, &config, "sec", &FixedVisibility::default()).unwrap();
+        assert!(note.starts_with("note: ") && note.contains("sec"), "{note}");
+        let err =
+            register_visibility_note(&conn, &config, "nope", &FixedVisibility::default()).unwrap();
+        assert!(
+            err.starts_with("note: could not read nope's visibility"),
+            "{err}"
+        );
     }
 
     #[test]
