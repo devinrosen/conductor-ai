@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::agent::status::AgentRunStatus;
-use crate::db::{open_database, query_collect, sql_placeholders};
+use crate::db::{open_database, query_collect, sql_placeholders, with_savepoint};
 use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
@@ -50,30 +50,6 @@ pub struct ReapedStaleRun {
     pub target_label: Option<String>,
     pub step_name: String,
     pub running_minutes: i64,
-}
-
-fn with_savepoint<T>(
-    conn: &Connection,
-    name: &'static str,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-    let result = f();
-    match result {
-        Ok(v) => {
-            conn.execute_batch(&format!("RELEASE {name}"))?;
-            Ok(v)
-        }
-        Err(e) => {
-            if let Err(rb_err) = conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}")) {
-                tracing::warn!("savepoint '{name}' rollback failed: {rb_err}");
-            }
-            if let Err(rel_err) = conn.execute_batch(&format!("RELEASE {name}")) {
-                tracing::warn!("savepoint '{name}' release-after-rollback failed: {rel_err}");
-            }
-            Err(e)
-        }
-    }
 }
 
 pub fn reap_orphaned_script_steps(conn: &Connection) -> Result<usize> {
