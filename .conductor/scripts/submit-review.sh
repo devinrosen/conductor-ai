@@ -18,8 +18,10 @@
 # REVIEWED_SHA, FLOW_OUTPUT's reviewed_sha and the formal review's commit_id. The PR head is
 # read again here; when it moved while the reviewers ran, or can't be read, the review is
 # stale: it is still posted, anchored to REVIEW_HEAD, with a "Stale review" section, never as
-# an approval, and FLOW_OUTPUT has stale: true. Unset or a placeholder (an older review-pr.wf
-# or review-scope.sh override): the PR head read here is recorded, as before, with a warning.
+# an approval, and FLOW_OUTPUT has stale: true. When the PR head is behind REVIEW_HEAD (an
+# ancestor of it), the reviewed commit was never pushed: the step fails before dismissing,
+# filing or posting anything (#4170). Unset or a placeholder (an older review-pr.wf or
+# review-scope.sh override): the PR head read here is recorded, as before, with a warning.
 #
 # Body sections (#3665, lib-review-sections.sh), each switched by `[review]` in
 # .conductor/pipeline.toml (lib-review-delivery.sh's review_setting; all default to true):
@@ -324,6 +326,33 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "since_last_review: ${SHOW_SINCE_LAST_REVIEW}"
   echo "coverage:          ${SHOW_COVERAGE}"
   exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 2a. The reviewed commit and the PR head, and a reviewed commit that was never pushed (#4170)
+# ---------------------------------------------------------------------------
+# REVIEW_HEAD is the commit the reviewers diffed (#3860); PR_HEAD_NOW is read once here and
+# reused by the stale check before step 6. When the PR head is a strict ancestor of the reviewed
+# commit, the local branch is ahead of the PR: the reviewers read commits that were never pushed
+# (iterate-pr's post-rebase lint-fix did this before #4170). GitHub refuses a review anchored to
+# a commit the PR doesn't have, so fail here, before dismissing the earlier review or filing
+# off-diff issues for a review that is never posted. Both deliveries. A PR head that is newer
+# than the reviewed commit, unrelated to it or unreadable keeps the stale path below.
+REVIEW_HEAD_VAL="${REVIEW_HEAD:-}"
+[[ "${REVIEW_HEAD_VAL}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEW_HEAD_VAL=""
+REVIEW_HEAD_VAL=$(printf '%s' "${REVIEW_HEAD_VAL}" | tr 'A-F' 'a-f')
+PR_HEAD_NOW=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
+[[ "${PR_HEAD_NOW}" =~ ^[0-9a-fA-F]{40}$ ]] || PR_HEAD_NOW=""
+PR_HEAD_NOW=$(printf '%s' "${PR_HEAD_NOW}" | tr 'A-F' 'a-f')
+if [ -n "${REVIEW_HEAD_VAL}" ] && [ -n "${PR_HEAD_NOW}" ] && [ "${PR_HEAD_NOW}" != "${REVIEW_HEAD_VAL}" ] \
+  && git cat-file -e "${PR_HEAD_NOW}^{commit}" 2>/dev/null \
+  && git merge-base --is-ancestor "${PR_HEAD_NOW}" "${REVIEW_HEAD_VAL}" 2>/dev/null; then
+  ahead=$(git rev-list --count "${PR_HEAD_NOW}..${REVIEW_HEAD_VAL}" 2>/dev/null || echo "?")
+  echo "Unpushed review: the reviewed commit ${REVIEW_HEAD_VAL:0:7} was never pushed; the PR head ${PR_HEAD_NOW:0:7} is behind it (${ahead} commit(s))." >&2
+  echo "No review was posted: GitHub refuses a review anchored to a commit the PR doesn't have. No earlier review was dismissed and no issue was filed." >&2
+  echo "To continue: push the branch, then resume the root run (conductor_resume_run, from_step) with --from-step set to its own step that was running when it stopped: the outermost call that led here. A plain resume fails again here." >&2
+  echo "  for example: --from-step workflow:iterate-pr (inside iterate-pr), --from-step workflow:review-pr (a run that called review-pr itself)" >&2
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -731,13 +760,8 @@ fi
 # The commit this review covers: REVIEW_HEAD, the commit the reviewers diffed, captured by
 # review-scope.sh before they ran (#3860). The formal review is posted with it as commit_id
 # (step 6); a review comment has no commit_id, so the readers take it from the marker appended
-# below (lib-review-delivery.sh, #3626). Carried in both deliveries.
-REVIEW_HEAD_VAL="${REVIEW_HEAD:-}"
-[[ "${REVIEW_HEAD_VAL}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEW_HEAD_VAL=""
-REVIEW_HEAD_VAL=$(printf '%s' "${REVIEW_HEAD_VAL}" | tr 'A-F' 'a-f')
-PR_HEAD_NOW=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
-[[ "${PR_HEAD_NOW}" =~ ^[0-9a-fA-F]{40}$ ]] || PR_HEAD_NOW=""
-PR_HEAD_NOW=$(printf '%s' "${PR_HEAD_NOW}" | tr 'A-F' 'a-f')
+# below (lib-review-delivery.sh, #3626). Carried in both deliveries. REVIEW_HEAD_VAL and
+# PR_HEAD_NOW are read in step 2a.
 REVIEW_STALE="false"
 REVIEW_STALE_REASON=""
 if [ -n "${REVIEW_HEAD_VAL}" ]; then
@@ -979,9 +1003,9 @@ echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
 # takes the PR head at the moment it posts, which may be a commit no reviewer read. The request
 # goes in a file, not stdin, so gh_retry can send it again. The response (id, html_url) is kept
 # in POSTED_REVIEW_JSON for step 7. GitHub rejects a commit_id that isn't on the PR with a 422,
-# which isn't retried and fails the step: the reviewers read code the PR doesn't contain (a
-# local HEAD that was never pushed). Without a commit or a repo, it falls back to
-# `gh pr review`, as before.
+# which isn't retried and fails the step. A reviewed commit ahead of the PR head (never pushed)
+# already failed in step 2a with its own message (#4170); the 422 remains for a commit the PR
+# can't reach otherwise. Without a commit or a repo, it falls back to `gh pr review`, as before.
 POSTED_REVIEW_JSON=""
 post_formal_review() {
   local event="$1" flag

@@ -613,8 +613,9 @@ ran, or can't be read when the review is posted, the review is **stale**: it is 
 anchored to the reviewed commit, with a "Stale review" section, never as an approval, and the
 step's output has `stale: true`. The readers that compare a review's commit with HEAD
 (`review-scope.sh`, `check-pr-ready.sh`) then don't count it for the newer commits, and the next
-round reviews them. A local HEAD that was never pushed fails the step, since GitHub rejects a
-`commit_id` that isn't on the PR. An overriding `review-pr.wf` or `review-scope.sh` that doesn't
+round reviews them. A reviewed commit that was never pushed, one the PR head is an ancestor
+of, fails the step before it dismisses, files or posts anything, and says the reviewed commit
+was never pushed (#4170): GitHub rejects a `commit_id` that isn't on the PR. An overriding `review-pr.wf` or `review-scope.sh` that doesn't
 pass `review_head` keeps the old behaviour, the PR head read at submit time, with a warning. A repo whose reviews are
 posted under the PR author's own identity, where GitHub refuses an approval or a change request
 on your own PR, can post it as a marked PR issue comment instead (#3626):
@@ -927,7 +928,7 @@ validate` lists an unfilled hook as info.
 
 | Hook | Where it runs | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170) | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
@@ -1295,7 +1296,9 @@ HEAD, and the call passes the same fixed set of values as inputs:
   `ticket-to-pr` would shift resume's occurrence matching of the existing ones in a run resumed
   across the upgrade, and `iterate-pr`'s final `hook-context`, which a caller reads for the review
   values, must stay the one before `hook-after-iterate`. `hook-at-start` also receives the ticket
-  values and the run's inputs ([Hooks](#hooks)).
+  values and the run's inputs ([Hooks](#hooks)). Before `iterate-pr`'s call of
+  `push-after-lint-fix`, which passes the values on to `hook-before-push`, it is named
+  `hook-context-lint-fix` for the same reason (#4170).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
@@ -2101,7 +2104,7 @@ below. A child sees only the inputs it is passed and the host variables
 | Workflow | Called by | Inputs |
 |---|---|---|
 | `verify` | `ticket-to-pr` (after the precheck), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes) | none |
-| `lint-fix` | `verify`, before its checks; the same three after verify; `iterate-pr` also after a rebase that pulled commits | none |
+| `lint-fix` | `verify`, before its checks; the same three after verify; `iterate-pr` also after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
 | `release-merge` | `release`, after its gate's approval and `check-release-head` | `pr_number`, `approved_head`, `release_branch`, `default_branch`, `merge_method`, `repo`, `version` |
