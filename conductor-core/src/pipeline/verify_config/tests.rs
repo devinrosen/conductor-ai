@@ -1238,6 +1238,18 @@ fn acceptance_rejections() {
 }
 
 #[test]
+fn acceptance_probe_copy_rejects_control_characters() {
+    // A newline would split the entry in the newline-joined shell export and hide a `..`.
+    for bad in ["a\\n../x", "a\\tb", "a\\rb"] {
+        rejects(
+            &format!("[acceptance]\nprobe_copy = [\"target\",\n  \"{bad}\"]"),
+            Some(3),
+            "probe_copy entries are paths relative to the repo root",
+        );
+    }
+}
+
+#[test]
 fn acceptance_probe_copy_accepts_dot_names_that_are_not_git() {
     let c = ok("[acceptance]\nprobe_copy = [\".gitignored-out\", \"a/.git-cache\", \"./target\"]");
     assert_eq!(

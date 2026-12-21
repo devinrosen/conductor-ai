@@ -1058,11 +1058,15 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
 }
 
 /// Whether `v` is a usable `[acceptance] probe_copy` entry: a repo-relative path (a trailing
-/// `/` allowed), not empty, `.` or absolute, without a `..` segment or glob characters, and
-/// not `.git` or anything under it.
+/// `/` allowed), not empty, `.` or absolute, without a `..` segment, glob or control
+/// characters (the shell export is newline-separated), and not `.git` or anything under it.
 fn probe_copy_ok(v: &str) -> bool {
     let path = v.strip_suffix('/').unwrap_or(v);
-    if path.is_empty() || path.starts_with('/') || path.contains(['*', '?', '[']) {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains(['*', '?', '['])
+        || path.chars().any(char::is_control)
+    {
         return false;
     }
     let segments: Vec<&str> = path
