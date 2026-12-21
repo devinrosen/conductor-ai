@@ -128,6 +128,8 @@ source "$(lib_path lib-git-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # check_commits — the safety checks over HEAD_SHA..HEAD; sets HEAD.
 check_commits() {
@@ -239,6 +241,8 @@ EXISTING=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/c
 if [ "${EXISTING}" -gt 0 ]; then
   echo "The fix comment for ${HEAD:0:7} is already on PR #${PR_NUMBER}; not posting another." >&2
 else
+  check_text_before_post "${OWNER_REPO}" "${BODY_FILE}" \
+    || fail "pushed the fix but did not comment on PR #${PR_NUMBER}: the comment names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md"
   gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null \
     || fail "pushed the fix but could not comment on PR #${PR_NUMBER}"
 fi

@@ -134,3 +134,4 @@ runkon-queue and runkon-pool keep their own tables in the same file, each with i
 - [development.md](development.md): building, testing, CI and pipeline changes
 - [milestones.md](milestones.md): planning a milestone, starting it in the queue, changing it, merging its PRs
 - [releasing.md](releasing.md): the release process
+- [private-names.md](private-names.md): the check that keeps a private registered repo's names out of posts to public repos

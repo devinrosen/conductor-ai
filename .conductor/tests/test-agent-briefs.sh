@@ -4,6 +4,7 @@
 # the clean-worktree rule (`git status --short` before finishing, scratch work under $TMPDIR).
 # A stray untracked file makes the queue's merge refuse. The briefs are found by their
 # `can_commit: true` frontmatter, so a new editing brief can't miss the rules.
+# Every brief that posts to GitHub must name `conductor github check-text` (#4176).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -48,5 +49,20 @@ else
     grep -x -F "## $section" "$GUIDE" >/dev/null || fail "writing-tickets.md has no '## $section' heading"
   done
 fi
+
+# Every brief that posts to GitHub (an issue, a comment, a PR or a review) must tell the agent to
+# run `conductor github check-text` first (#4176), so text naming a private registered repo isn't
+# posted to a public one. The briefs are found by the posting commands they contain.
+POSTS='gh issue (create|comment)|gh issue edit.*--body|gh pr (create|comment|review)|gh pr edit.*--body|conductor_create_gh_issue'
+case_begin "every brief that posts to GitHub names conductor github check-text"
+found=0
+for brief in "$AGENTS"/*.md "$AGENTS"/../workflows/*/agents/*.md; do
+  [ -f "$brief" ] || continue
+  grep -E "$POSTS" "$brief" >/dev/null || continue
+  found=$((found + 1))
+  grep -F 'conductor github check-text' "$brief" >/dev/null \
+    || fail "$(basename "$(dirname "$brief")")/$(basename "$brief") posts to GitHub but does not name \`conductor github check-text\`"
+done
+[ "$found" -gt 0 ] || fail "no posting brief found under $AGENTS"
 
 finish

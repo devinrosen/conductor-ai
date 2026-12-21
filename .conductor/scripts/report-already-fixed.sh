@@ -73,6 +73,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 body=$(mktemp)
 err=$(mktemp)
@@ -111,6 +113,10 @@ fi
   printf 'Closing is left to you. If this is right, close the issue as completed (`gh issue close %s --reason completed`). If not, comment with what is still missing and rerun ticket-to-pr.\n' "$ISSUE"
 } > "$body"
 
+if ! check_text_before_post "" "$body"; then
+  echo "report-already-fixed: not commenting on issue #${ISSUE}: the comment names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
+  exit 1
+fi
 if ! posted=$(gh_retry gh issue comment "$ISSUE" --body-file "$body" 2>"$err"); then
   echo "report-already-fixed: could not comment on issue #${ISSUE}" >&2
   cat "$err" >&2

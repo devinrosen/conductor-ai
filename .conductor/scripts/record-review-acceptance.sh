@@ -33,6 +33,8 @@ source "$(lib_path lib-review-delivery.sh)"
 source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 fail() { printf 'record-review-acceptance: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
@@ -116,6 +118,8 @@ EXISTING=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/c
 if [ "${EXISTING}" -gt 0 ]; then
   echo "This acceptance is already on PR #${PR_NUMBER}; not posting it again." >&2
 else
+  check_text_before_post "${OWNER_REPO}" "${BODY_FILE}" \
+    || fail "did not post the acceptance on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}); reword it (docs/private-names.md) and resume the run"
   gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null \
     || fail "could not post the acceptance on PR #${PR_NUMBER}; resume the run to try again"
 fi

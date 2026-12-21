@@ -19,7 +19,9 @@ Prior step context: {{prior_context}}
    - If a worktree branch was found in step 1, use it as `--base <branch>`.
    - Otherwise, use `--base main`.
 
-4. Create a pull request using the GitHub CLI with the appropriate base:
+4. `--fill` posts the commit messages as the PR title and description, so check them first: `git log --format='%s%n%n%b' origin/<base>..HEAD | conductor github check-text`. Exit 1 means the commit messages name a private registered repo (listed on `match:` lines): don't open the PR; stop and say so in your FLOW_OUTPUT context, since rewording means rewriting commits. See `docs/private-names.md`.
+
+   Then create a pull request using the GitHub CLI with the appropriate base:
    ```
    # With worktree branch:
    gh pr create --fill --base <worktree-branch>
