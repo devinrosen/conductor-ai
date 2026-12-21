@@ -312,7 +312,10 @@ pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
     if asked {
         // runkon's store doesn't wake the runner for a stop; without this, it would exit only
         // after the longest wait between polls (#4130).
-        crate::db::raise_wake(conn)?;
+        // The stop is stored already, so a failed raise is no error: the next poll sees it.
+        if let Err(e) = crate::db::raise_wake(conn) {
+            tracing::warn!("queue: waking the runner (PID {pid}) to stop: {e}");
+        }
     }
     Ok(asked.then_some(pid))
 }

@@ -17,6 +17,7 @@ use runkon_queue::RunnerStore as _;
 use super::*;
 use crate::queue::runkon::run_loop::{drive, runner_config, MIN_POLL_GAP};
 use crate::queue::store::Stores;
+use crate::workflow::manager::lease::lease_confirm_window;
 
 /// How long the event of a loop test may take.
 const FAST: StdDuration = StdDuration::from_secs(2);
@@ -118,6 +119,15 @@ impl Fixture {
         &self,
         event: impl FnOnce(&Writer) -> Option<StdDuration> + Send + 'static,
     ) -> Driven {
+        self.drive_awake(&|| None, event)
+    }
+
+    /// [`Self::drive_while`] on a machine that has been awake as long as `awake` says.
+    fn drive_awake(
+        &self,
+        awake: &dyn Fn() -> Option<StdDuration>,
+        event: impl FnOnce(&Writer) -> Option<StdDuration> + Send + 'static,
+    ) -> Driven {
         let writer = Writer {
             db: self.db(),
             launcher: self.launcher.clone(),
@@ -130,8 +140,7 @@ impl Fixture {
             let found = writer.stop();
             (took, stop_asked, found)
         });
-        let awake = || -> Option<StdDuration> { None };
-        let end = drive(&mut self.driver.borrow_mut(), &awake);
+        let end = drive(&mut self.driver.borrow_mut(), awake);
         let ended = Instant::now();
         let (took, stop_asked, stop_found_runner) = worker.join().unwrap();
         assert_eq!(end, LoopEnd::Stopped);
@@ -328,6 +337,26 @@ fn queue_stop_ends_the_loop_within_2_seconds() {
         "queue stop didn't find the runner"
     );
     assert_fast("queue stop to the loop's end", Some(driven.stop_took));
+}
+
+#[test]
+fn no_poll_runs_after_a_wake_from_sleep_whatever_the_wake_signal_says() {
+    // The item's first poll would start its run.
+    let f = Fixture::live(1, 1);
+    let rest = StdDuration::from_millis(1500);
+    let woke = Instant::now();
+    let awake = move || Some(lease_confirm_window() - rest + woke.elapsed());
+    let driven = f.drive_awake(&awake, move |w| {
+        let conn = w.conn();
+        // Signals in the first part of the wait.
+        for _ in 0..5 {
+            crate::db::raise_wake(&conn).unwrap();
+            std::thread::sleep(StdDuration::from_millis(100));
+        }
+        w.until(woke, |fake| launches_of(fake, DEFAULT_WORKFLOW) == 1)
+    });
+    let took = driven.took.expect("a poll runs once the machine is settled");
+    assert!(took >= rest, "polled {took:?} after, within {rest:?}");
 }
 
 // ---------------------------------------------------------------------------------------

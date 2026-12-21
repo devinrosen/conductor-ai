@@ -984,3 +984,17 @@ fn a_stop_and_a_cleared_hold_wake_the_runner() {
     request_stop(&f.conn).unwrap();
     assert_eq!(wake_count(&f.conn), before + 2);
 }
+
+#[test]
+fn a_stop_and_a_cleared_hold_succeed_when_the_wake_raise_fails() {
+    // Both are stored before the raise, so the next poll sees them (#4130).
+    let f = Fixture::new(2);
+    put(&f, 1, QueueState::Approved);
+    hold_item(&f.conn, "alpha#1", "alpha#2").unwrap();
+    crate::test_helpers::fail_wake_raises(&f.conn);
+
+    let item = crate::queue::clear_hold(&f.conn, "alpha#1").unwrap();
+    assert!(item.hold.is_none());
+    assert_eq!(request_stop(&f.conn).unwrap(), Some(std::process::id()));
+    assert!(f.poll().poll.stop);
+}

@@ -346,7 +346,13 @@ pub fn clear_hold(conn: &Connection, spec: &str) -> Result<QueueItem> {
         Ok(())
     })?;
     // A payload edit doesn't wake the runner by itself, and the merge may start now (#4130).
-    crate::db::raise_wake(conn)?;
+    // The hold is cleared already, so a failed raise is no error: the next poll sees it.
+    if let Err(e) = crate::db::raise_wake(conn) {
+        tracing::warn!(
+            "queue: waking the runner for {}, whose hold was cleared: {e}",
+            item.label()
+        );
+    }
     get_item(conn, &item.id)
 }
 

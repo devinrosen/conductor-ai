@@ -344,6 +344,15 @@ pub fn wake_count(conn: &Connection) -> i64 {
     .unwrap()
 }
 
+/// Make every later raise of runkon's wake counter fail, until the trigger `fail_wake` is dropped.
+pub fn fail_wake_raises(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TRIGGER fail_wake BEFORE UPDATE ON runkon_wake \
+         BEGIN SELECT RAISE(ABORT, 'no wake'); END",
+    )
+    .unwrap();
+}
+
 /// Insert a `workflow_runs` row with test defaults. Turns foreign keys off because
 /// `parent_run_id` points at a placeholder agent run.
 pub fn insert_test_wf_run(
