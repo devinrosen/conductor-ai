@@ -517,7 +517,7 @@ reason = "QA merges this PR after TestFlight testing"
   unset) and its base branch matches `base`. In `base`, `*` is any run of characters, `/` included,
   `?` is one character, and everything else is literal. This is a glob over a branch name, not the
   [path glob rule](#path-globs) the path settings use. The first matching rule's `reason` is
-  shown. Here a Jira PR into `release/2.9` is held, and one into `feat/mob-796`, or a GitHub issue's
+  shown. Here a Jira PR into `release/2.9` is held, and one into `feat/tkt-796`, or a GitHub issue's
   PR into `release/2.9`, still merges.
 - **Read from the registered checkout** (the repo's `local_path`) each time the queue decides, not
   from the PR or its base branch, so a PR can't lift its own hold. Commit the rules to the branch
@@ -892,8 +892,8 @@ the findings. The hook gets these env vars:
 hook nor text from an agent or a PR reply can plant a conductor marker (#3787). Output past 20000
 characters is cut. A non-zero exit is a warning on stderr: the review goes out without the
 hook's sections. So are two files for the hook (`review-body-sections.sh` and `.py`): neither
-runs, and the warning names both. For example, the base-merge section aperture-live-ios writes from its
-`hook-before-review` result:
+runs, and the warning names both. For example, the base-merge section a downstream iOS repo
+writes from its `hook-before-review` result:
 
 ```bash
 #!/usr/bin/env bash
@@ -1454,6 +1454,9 @@ include_conductor = true        # default: false. Classify .conductor/ files lik
 [fix]                           # the fix-verify agent, in either mode (conductor 0.34.0+)
 run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
 
+[acceptance]                    # verify-acceptance's probes, in either mode (conductor 0.37.3+)
+probe_copy = ["target"]         # default: none. Build output copied into a probe worktree
+
 [[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
 paths = ["**/*.kt"]             # path globs (below); the files the pattern applies to
 pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the test name
@@ -1725,6 +1728,63 @@ conductor, but writing the table needs conductor 0.34.0 or later: an older
 `pipeline verify-config` rejects it as an unknown table, so add it after upgrading. A repo whose
 own `verify.sh` or `verify.wf` emits no `fix_checks` keeps the old behaviour.
 
+#### Warm probes for verify-acceptance: `[acceptance] probe_copy`
+
+To prove some criteria, `verify-acceptance` builds a tree other than HEAD's: one with a compile
+error inserted, a fix reverted to show the "before" case, or an older commit. It must leave its
+own worktree clean, so it runs such a probe in a second tree. A fresh tree has no build output,
+so each probe used to compile the whole project, competing for CPU with every other verify on
+the machine (#4194). `probe_copy` lists the build output the agent copies into the probe first:
+
+```toml
+[acceptance]
+probe_copy = ["target"]
+```
+
+The brief's procedure for a probe:
+
+1. Build HEAD in the PR's worktree (verify-acceptance does that first anyway).
+2. `git worktree add --detach` the probe under `$TMPDIR`. A worktree shares the object store, so
+   it costs far less than a clone, and `--detach` creates no branch.
+3. Copy each listed path that exists to the same relative path in the probe, before the probe's
+   first build and before any change: `cp -c -R -p` on macOS (an APFS clone), and
+   `cp -R -p --reflink=auto`, or plain `cp -R -p`, elsewhere.
+4. Make the change in the probe, then build and run there.
+5. `git worktree remove --force` the probe, `rm -rf` its temp folder and `git worktree prune`,
+   even after a failure.
+
+It copies rather than shares. Pointing the probe's build at the worktree's folders (a
+`CARGO_TARGET_DIR` or DerivedData path aimed there) would let a probe build of the changed tree
+overwrite the worktree's binaries, which verify and the agent's other checks then run.
+
+What a copy costs depends on the filesystem. On APFS, `cp -c` clones each file, so even a large
+`target/` copies in seconds and takes no space until either side writes. On a Linux filesystem
+with reflinks (btrfs, XFS) `--reflink=auto` does the same. On one without them (ext4) it is a
+full copy, and copying a target dir of several gigabytes can cost more than the build it saves.
+Leave the setting out there.
+
+`-p` keeps the copied output's modification times. Cargo decides whether a path crate's output
+is fresh by comparing those times with its sources, and the probe's sources are freshly checked
+out, so newer: the repo's own crates rebuild in the probe, and everything built from outside the
+checkout (registry and git dependencies) is reused. That never leaves stale output, even for a
+crate the probe checks out at another revision. In conductor-ai that means the workspace crates
+rebuild and its registry dependencies don't. `.conductor/tests/test-probe-copy.sh` shows it
+on a fixture: a cold build compiles 6 crates, the probe only the edited one.
+
+Each entry is a path relative to the repo root: a folder or a file, not empty, absolute, `.`,
+under `..`, a glob, or `.git`. A trailing `/` is dropped. A listed path missing from the worktree
+(nothing built yet) is skipped. A repo without the table copies nothing, and its probes build
+from nothing, as before.
+
+The table is mode-neutral, so a `[commands]` repo can list its own output, such as an iOS
+repo's DerivedData folder when its build scripts keep it inside the checkout. A DerivedData
+folder outside the checkout, or a shared compiler cache such as sccache, is the repo's own
+build configuration, not this table's.
+
+A repo without `[acceptance]` works with any conductor, but writing the table needs conductor
+0.37.3 or later: an older `pipeline verify-config` rejects it as an unknown table, so add it
+after upgrading.
+
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy
 command is unchanged.
@@ -1800,7 +1860,7 @@ match more in these cases:
 
 `not_code_*` without
 `code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
-runs the code reviewers on the full diff and names the error. aperture-live-ios's config:
+runs the code reviewers on the full diff and names the error. A downstream iOS repo's config:
 
 ```toml
 [review]
@@ -2167,7 +2227,7 @@ below. A child sees only the inputs it is passed and the host variables
   `merge-release.sh`: `gh pr merge --<merge_method> --match-head-commit <approved_head>`, keeping
   the branch.
 
-aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven loop. How
+A downstream iOS repo replaces `lint-fix` and `verify` with an agent-driven loop. How
 `call workflow` passes markers, context and failure to its caller is in
 [language.md](../docs/workflow/language.md#call-workflow).
 
@@ -2294,11 +2354,12 @@ after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed b
 How the other repos fit, as `test-release.sh`'s fixtures show (their hook files are their own
 follow-up issues):
 
-- **conductor-mobile-ios**: the defaults, plus `check_before_merge` for the test on a real iPhone,
-  `after_merge` for the tag, the GitHub release and the milestone, and a `hook-release-version`
-  that sets only `MARKETING_VERSION`.
-- **aperture-live-ios**: `milestone = ""` (its releases are Jira Fix Versions), a `release/X.Y`
-  branch, `check_before_merge` for the App Store submission, and its own `release-merge.wf` that runs
+- **`ios-app-milestone`** (the iPhone app's repo): the defaults, plus `check_before_merge` for the
+  test on a real iPhone, `after_merge` for the tag, the GitHub release and the milestone, and a
+  `hook-release-version` that sets only `MARKETING_VERSION`.
+- **`ios-app-fix-version`** (a downstream iOS repo that uses Jira): `milestone = ""` (its releases
+  are Jira Fix Versions), a `release/X.Y` branch, `check_before_merge` for the App Store
+  submission, and its own `release-merge.wf` that runs
   `scripts/merge-release.py --check`, then `scripts/merge-release.py`. Its version is checked by
   that script, so it needs no version hook.
 
@@ -2325,4 +2386,4 @@ branch's build with the database's (elsewhere it runs no conductor and uses the 
 
 The hook points are the ones above (replacing `verify.wf` covers the verify stage). Others a repo might want, such as after the review
 (`hook-after-review`), are not defined until a real fork needs one. The
-switchboard, runkon and aperture-live-ios migrations to the base follow the 0.24.0 release.
+runkon and other downstream repos' migrations to the base follow the 0.24.0 release.

@@ -3,7 +3,7 @@
 # round's review (#3737).
 #
 # Runs as iterate-pr's `triage-coverage` step, right after `call triage-reviews`. Pure: reads
-# only PRIOR_CONTEXTS, no gh or git. On aperture-live-ios run 01M9GB2C70TQJC62G2N9GDAVCS the
+# only PRIOR_CONTEXTS, no gh or git. On a downstream iOS repo's run 01M9GB2C70TQJC62G2N9GDAVCS the
 # review-stop gate's feedback named one of two blocking findings, and triage classified only
 # that one: nothing compared triage's output with the review, so the other stayed open.
 #

@@ -544,10 +544,10 @@ fn test_list_workflow_runs_page_ticket_number_matches_whole_numbers() {
     let by_number = run_with_ticket(&conn, "41", "Add a thing");
     let in_title = run_with_ticket(&conn, "7", "Follow-up to #41: more");
     let title_end = run_with_ticket(&conn, "8", "Revert 41");
-    let jira = run_with_ticket(&conn, "MOB-41", "Jira one");
+    let jira = run_with_ticket(&conn, "TKT-41", "Jira one");
     run_with_ticket(&conn, "410", "Longer number");
     run_with_ticket(&conn, "141", "Other longer number");
-    run_with_ticket(&conn, "MOB-141", "Longer Jira number");
+    run_with_ticket(&conn, "TKT-141", "Longer Jira number");
     run_with_ticket(&conn, "9", "Follow-up to #410 and 141");
 
     let want = sorted(&[&by_number, &in_title, &title_end, &jira]);
@@ -560,9 +560,9 @@ fn test_list_workflow_runs_page_ticket_number_matches_whole_numbers() {
 #[test]
 fn test_list_workflow_runs_page_ticket_text_ignores_case() {
     let conn = setup_db();
-    let jira = run_with_ticket(&conn, "MOB-327", "Expired deselect");
+    let jira = run_with_ticket(&conn, "TKT-327", "Expired deselect");
     let github = run_with_ticket(&conn, "12", "Web API: filter runs");
-    for text in ["mob-327", "MOB-32", "expired DES"] {
+    for text in ["tkt-327", "TKT-32", "expired DES"] {
         assert_eq!(search_ticket(&conn, text), vec![jira.clone()], "{text}");
     }
     assert_eq!(search_ticket(&conn, "web api"), vec![github]);

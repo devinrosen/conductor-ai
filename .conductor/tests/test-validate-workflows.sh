@@ -84,4 +84,14 @@ assert_marker has_review_issues
 assert_jq '.approved == false and (.findings | length) == 1 and (.findings[0].message | contains(".conductor/verify.toml:1")) and .findings[0].file == ".conductor/workflows/x.wf"'
 [ ! -e "$STUB_DIR/calls" ] || fail "conductor ran: $(cat "$STUB_DIR/calls")"
 
+case_begin "a malformed [acceptance] probe_copy is one blocking finding naming its line (#4194)"
+new_repo '[acceptance]
+probe_copy = ["../outside"]'
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+validate
+assert_exit 0
+assert_marker has_review_issues
+assert_jq '.approved == false and (.findings | length) == 1 and (.findings[0].message | contains(".conductor/verify.toml:2")) and (.findings[0].message | contains("probe_copy entries"))'
+[ ! -e "$STUB_DIR/calls" ] || fail "conductor ran: $(cat "$STUB_DIR/calls")"
+
 finish

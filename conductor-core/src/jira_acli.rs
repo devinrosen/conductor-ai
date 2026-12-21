@@ -335,14 +335,14 @@ mod tests {
     #[test]
     fn test_validate_issue_key_valid() {
         assert!(validate_issue_key("PROJ-1").is_ok());
-        assert!(validate_issue_key("RND-123").is_ok());
+        assert!(validate_issue_key("TKT-123").is_ok());
         assert!(validate_issue_key("AB-9999").is_ok());
         assert!(validate_issue_key("A1-42").is_ok());
     }
 
     #[test]
     fn test_validate_issue_key_rejects_injection() {
-        assert!(validate_issue_key("RND-1 OR key != RND-1").is_err());
+        assert!(validate_issue_key("TKT-1 OR key != TKT-1").is_err());
         assert!(validate_issue_key("PROJ-1; DROP TABLE tickets").is_err());
         assert!(validate_issue_key("KEY-1 AND 1=1").is_err());
     }

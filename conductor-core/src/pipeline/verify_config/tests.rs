@@ -1144,6 +1144,120 @@ fn fix_rejections() {
     rejects("fix = 1", Some(1), "`fix` must be a [fix] table");
 }
 
+#[test]
+fn acceptance_probe_copy_defaults_to_none() {
+    assert!(VerifyConfig::default().acceptance.probe_copy.is_empty());
+    assert!(ok("").acceptance.probe_copy.is_empty());
+    assert!(ok("[acceptance]").acceptance.probe_copy.is_empty());
+    assert!(ok("[acceptance]\nprobe_copy = []")
+        .acceptance
+        .probe_copy
+        .is_empty());
+}
+
+#[test]
+fn acceptance_probe_copy_keeps_order_and_strips_a_trailing_slash() {
+    let c = ok("[acceptance]\nprobe_copy = [\"target\", \"build/DerivedData/\", \".build\"]");
+    assert_eq!(
+        c.acceptance,
+        AcceptanceSettings {
+            probe_copy: v(&["target", "build/DerivedData", ".build"]),
+        }
+    );
+    let sh = c.to_shell();
+    assert!(
+        sh.contains("\nVC_FIX_RUN_CHECKS='1'\nVC_ACCEPTANCE_PROBE_COPY='target\nbuild/DerivedData\n.build'\n"),
+        "in:\n{sh}"
+    );
+    let j = serde_json::to_value(&c).unwrap();
+    assert_eq!(
+        j["acceptance"]["probe_copy"],
+        serde_json::json!(["target", "build/DerivedData", ".build"])
+    );
+}
+
+#[test]
+fn acceptance_is_mode_neutral() {
+    let c = ok("[commands]\nbuild = \"make\"\n[acceptance]\nprobe_copy = [\"DerivedData\"]");
+    assert!(c.commands.is_some());
+    assert_eq!(c.acceptance.probe_copy, v(&["DerivedData"]));
+    let c = ok("crates = [\"alpha\"]\n[acceptance]\nprobe_copy = [\"target\"]");
+    assert_eq!(c.crates, Some(v(&["alpha"])));
+    assert_eq!(c.acceptance.probe_copy, v(&["target"]));
+    let c = ok("[acceptance]\nprobe_copy = [\"target\"]\n[commands]");
+    assert!(c.commands.is_some());
+}
+
+#[test]
+fn acceptance_rejections() {
+    rejects(
+        "[acceptance]\nprobe_copy = \"target\"",
+        Some(2),
+        "`probe_copy` must be an array of strings",
+    );
+    rejects(
+        "[acceptance]\nprobe_copy = [\"target\",\n  1]",
+        Some(3),
+        "array elements must be quoted strings",
+    );
+    for bad in [
+        "",
+        ".",
+        "./",
+        "/abs",
+        "../x",
+        "a/../b",
+        "target/..",
+        "*",
+        "target/*",
+        "a?b",
+        "[ab]",
+        ".git",
+        ".git/",
+        ".git/objects",
+        "./.git",
+    ] {
+        rejects(
+            &format!("[acceptance]\nprobe_copy = [\"target\",\n  \"{bad}\"]"),
+            Some(3),
+            &format!(
+                "probe_copy entries are paths relative to the repo root (no .., globs or .git), got `{bad}`"
+            ),
+        );
+    }
+    rejects(
+        "[acceptance]\nprobe_copy = [\"target\"]\nprobe_env = \"x\"",
+        Some(3),
+        "unknown key `probe_env` in [acceptance]",
+    );
+    rejects(
+        "acceptance = 1",
+        Some(1),
+        "`acceptance` must be a [acceptance] table",
+    );
+}
+
+#[test]
+fn acceptance_probe_copy_rejects_control_characters() {
+    // A newline would split the entry in the newline-joined shell export and hide a `..`.
+    for bad in ["a\\n../x", "a\\tb", "a\\rb"] {
+        rejects(
+            &format!("[acceptance]\nprobe_copy = [\"target\",\n  \"{bad}\"]"),
+            Some(3),
+            "a value contains a tab or control character",
+        );
+    }
+}
+
+#[test]
+fn acceptance_probe_copy_accepts_dot_names_that_are_not_git() {
+    let c = ok("[acceptance]\nprobe_copy = [\".gitignored-out\", \"a/.git-cache\", \"./target\"]");
+    assert_eq!(
+        c.acceptance.probe_copy,
+        v(&[".gitignored-out", "a/.git-cache", "./target"])
+    );
+}
+
 // --- shell output ------------------------------------------------------------------------
 
 #[test]
@@ -1177,6 +1291,7 @@ VC_CMD_TEST=''
 VC_CMD_LINT=''
 VC_CMD_FIX=''
 VC_FIX_RUN_CHECKS='1'
+VC_ACCEPTANCE_PROBE_COPY=''
 VC_TEST_PATTERNS=''
 _VC_CFG_CRATES=''
 _VC_CFG_CRATES_SET='0'
@@ -1339,7 +1454,7 @@ code_names = ["Package.swift", "Package.resolved"]
 }
 
 #[test]
-fn downstream_aperture_live_ios() {
+fn downstream_ios_app() {
     let c = ok(r#"[commands]
 lint = ["swift package plugin --allow-writing-to-package-directory swiftlint lint || true", "swift package plugin --allow-writing-to-package-directory swiftformat . --lint"]
 fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]

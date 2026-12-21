@@ -1,6 +1,6 @@
 workflow release-merge {
   meta {
-    title       = "Release: merge (aperture-live-ios fixture)"
+    title       = "Release: merge (ios-app-fix-version fixture)"
     description = "Replaces the base's release-merge: the repo's own merge script"
     trigger     = "manual"
     targets     = ["worktree"]
@@ -18,7 +18,7 @@ workflow release-merge {
   }
 
   script merge-release {
-    run = ".conductor/scripts/aperture-merge-release.sh"
+    run = ".conductor/scripts/ios-app-merge-release.sh"
     env = { PR_NUMBER = "{{pr_number}}" REPO = "{{repo}}" APPROVED_HEAD = "{{approved_head}}" DRY_RUN = "{{dry_run}}" }
   }
 }
