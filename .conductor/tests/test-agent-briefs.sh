@@ -29,4 +29,24 @@ for brief in "$AGENTS"/*.md; do
 done
 [ "$found" -gt 0 ] || fail "no can_commit: true brief found under $AGENTS"
 
+# The ready check cites the ticket guide's sections by name (#4172). A renamed heading would
+# leave the citations pointing nowhere, so each cited name must be in the brief and be a `## `
+# heading in the guide.
+PROMPTS="$(cd "$SCRIPTS/.." && pwd)/prompts"
+GUIDE="$PROMPTS/writing-tickets.md"
+ASSESS="$AGENTS/assess-ticket-readiness.md"
+
+case_begin "every section assess-ticket-readiness cites is a heading in the ticket guide"
+if [ ! -f "$GUIDE" ]; then
+  fail "no ticket guide at $GUIDE"
+elif [ ! -f "$ASSESS" ]; then
+  fail "no assess-ticket-readiness brief at $ASSESS"
+else
+  for section in "Numbers and limits" "Provable criteria" "By-hand checks" "Investigations" \
+    "Reversals" "Blockers"; do
+    grep -F "*$section*" "$ASSESS" >/dev/null || fail "assess-ticket-readiness.md does not cite *$section*"
+    grep -x -F "## $section" "$GUIDE" >/dev/null || fail "writing-tickets.md has no '## $section' heading"
+  done
+fi
+
 finish

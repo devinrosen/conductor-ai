@@ -2144,6 +2144,18 @@ checked and their origins. The example in the brief is runkon#270,
 whose "`Completed`, `Cancelled` and `Stopped` can't be resumed" reversed runkon#256 without citing
 it. A repo that overrides `assess-ticket-readiness.md` should add the criterion to its copy.
 
+**The ticket guide** (#4172). The base ships
+[`prompts/writing-tickets.md`](../.conductor/prompts/writing-tickets.md), a guide for whoever
+files a ticket. No workflow loads it. When the assessment holds a ticket for a reason the guide
+covers, each question ends with a citation of its section and the guide's GitHub URL on `main`:
+criteria 3 and 6 (an unsettled number, limit or choice) cite *Numbers and limits*, criterion 10
+*Provable criteria*, criterion 11 *Reversals* and criterion 5 (a dependency only in the text, a
+missing or stale "blocked by" link) *Blockers*. Two gaps get a one-line note citing the guide and
+never hold the ticket: a by-hand criterion with no line on what counts as done when nobody can
+run it (*By-hand checks*), and an investigation with no answer for when the failure doesn't
+reproduce (*Investigations*). No verdict changes. A repo that overrides
+`assess-ticket-readiness.md` should add the **Ticket guide** section and the citations to its copy.
+
 **Rules of the repo's own** (#4011). After the eleven criteria, the assessor applies the rules in the
 repo's `.conductor/ready-check.md`, when it has one
 ([format and example](../docs/queue.md#rules-of-your-own)). They only add: a rule that loosens a

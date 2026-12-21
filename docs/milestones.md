@@ -12,6 +12,8 @@ The rule for a minor (0.X.0) or patch (0.X.Y) release is in [CLAUDE.md](../CLAUD
 
 The steps that take a planned milestone into the queue. Each is a command, so a session can repeat them; improve this list when a start goes wrong.
 
+Before queuing, write and check each ticket against [Writing tickets the pipeline can prove](../.conductor/prompts/writing-tickets.md): settled numbers, provable criteria, by-hand checks with a fallback, reversals cited and "blocked by" links. The ready check holds a ticket that misses one, and cites the guide's section.
+
 1. **Cut the release branch** from `main`, unless the milestone continues an open release (then from that branch). The version comes from [Choosing the version](#choosing-the-version).
 
    ```bash
