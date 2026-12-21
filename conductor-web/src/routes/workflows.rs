@@ -2119,7 +2119,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            run.id
+            run.id.clone()
         };
 
         let (status, body) = get_response(&format!("/api/workflows/runs/{run_id}"), state).await;
