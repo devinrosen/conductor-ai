@@ -325,7 +325,7 @@ pub enum QueueCommands {
     /// runner is gone, or the wait times out. Reads the database, and writes only which slow and
     /// stalled steps it has reported
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: an agent step is past its usual time and makes no progress\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  3  stalled: an agent step is past its usual time and makes no progress\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n  7  slow: a step takes longer than usual for its repo\n\nA gate goes before a failed item when there are both; the output lists them all. Both go before a stalled or slow step. Each slow step is reported once, and a stalled one again every `[queue] stall_repeat_minutes` (default 30) or after it made progress, whoever waits; the runs go on. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. An item marked with `queue fixing` doesn't end the wait while its mark lasts (it counts as left to run, so the wait doesn't return 0 either); once the mark runs out it ends the wait as parked (5). `--exit-on` leaves out the events no one needs to act on, e.g. `--exit-on gate,parked,stalled,done` waits through a slow step. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -334,6 +334,12 @@ pub enum QueueCommands {
         /// Give up after this many seconds [default: no limit]
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
+        /// End the wait only on these events, comma-separated: gate, parked, stalled, slow,
+        /// done, runner-gone [default: all of them]. A timeout always ends the wait. Leaving out
+        /// slow or stalled doesn't use up that step's report; leaving out done with no
+        /// --timeout can wait forever once the queue is empty
+        #[arg(long, value_name = "EVENTS", value_delimiter = ',')]
+        exit_on: Vec<conductor_core::queue::QueueWaitEvent>,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -1514,14 +1520,33 @@ mod tests {
             QueueCommands::Wait {
                 repo,
                 timeout,
+                exit_on,
                 json,
             } => {
                 assert_eq!(repo, ["a", "b"]);
                 assert_eq!(timeout, Some(5));
+                assert!(exit_on.is_empty());
                 assert!(!json);
             }
             _ => panic!("expected wait"),
         }
+        use conductor_core::queue::QueueWaitEvent;
+        match queue_command(&["wait", "--exit-on", "gate,parked", "--exit-on", "runner-gone"]) {
+            QueueCommands::Wait { exit_on, .. } => assert_eq!(
+                exit_on,
+                [
+                    QueueWaitEvent::Gate,
+                    QueueWaitEvent::Parked,
+                    QueueWaitEvent::RunnerGone
+                ]
+            ),
+            _ => panic!("expected wait"),
+        }
+        let err = Cli::try_parse_from(["conductor", "queue", "wait", "--exit-on", "gate,nope"])
+            .err()
+            .expect("an unknown event is refused")
+            .to_string();
+        assert!(err.contains("unknown event `nope`"), "{err}");
     }
 
     #[test]

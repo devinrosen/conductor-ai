@@ -5256,6 +5256,27 @@ fn queue_wait_exit_codes_and_json() {
         "human_review"
     );
 
+    // `--exit-on` picks the events that end the wait (#4174); a timeout always does.
+    let exit_on = |events: &str, code: i32| -> serde_json::Value {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "wait", "--json", "--repo", "alpha", "--timeout", "0"])
+            .args(["--exit-on", events])
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    assert_eq!(exit_on("gate,parked", 4)["outcome"], "gate_waiting");
+    assert_eq!(exit_on("parked,slow", 2)["outcome"], "timeout");
+    conductor_cmd(home.path())
+        .args(["queue", "wait", "--exit-on", "gate,bogus", "--timeout", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown event `bogus`"))
+        .stderr(predicate::str::contains("runner-gone"));
+
     // beta has no items, whatever alpha's do.
     let json = wait("beta", 0);
     assert_eq!(json["outcome"], "nothing_to_run");
