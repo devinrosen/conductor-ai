@@ -9,7 +9,7 @@ The loop a session runs while the milestone queue works: start one wait, act on 
 
 ## Rules
 
-- **One wait at a time, and only `conductor queue wait`** (or its MCP tool, `conductor_queue_wait`). Never write a polling loop of your own: no `sleep` + `queue status` script, no cron, no `/loop`, no repeated `conductor_queue_status` calls to see whether something changed. The wait already knows when something needs a person.
+- **One wait at a time, and only `conductor queue wait`** (or its MCP tool, `conductor_queue_wait`). Never write a polling loop of your own: no `sleep` + `queue status` script, no cron, no `/loop`, no repeated `conductor_queue_status` calls to see whether something changed. The wait already knows when something needs a person. The one exception is a narrowed wait, while the owner has something to answer (see below).
 - **Never write to `~/.conductor/conductor.db`.** Every step here has a command; if one seems missing, stop and say so.
 - **Don't merge a queued item's PR by hand**, and don't cancel a run (`conductor_cancel_run`) unless the owner asks for it.
 - **The owner's own rules decide the judgment calls.** When to accept a suggested answer to a ticket's questions, how much time or cost to spend on a fix, and what the owner keeps for themselves (checks on a device, risky or design decisions, releases, closing issues) come from the owner's instructions: the user's `~/.claude/CLAUDE.md`, the repo's `CLAUDE.md`, and memory. This skill sets no thresholds of its own. Where those instructions say nothing about a case, ask the owner instead of guessing.
@@ -34,7 +34,7 @@ Add `--repo <slug>` (once per repo) when watching only some repos' milestones. T
 Without a background shell, call `conductor_queue_wait` with `exit_on: ["gate","parked","stalled","done","runner-gone"]` (and `repo` when needed). It blocks the turn, and it is capped like `conductor_wait_run`: when the cap runs out it returns `timeout` with a `note` that says so. A `timeout` only means: wait again.
 
 - **`slow` is left out on purpose.** A slow step goes on running, and nothing needs doing; leaving it out doesn't use up its report. Add `slow` when the owner wants to hear about slow steps.
-- **An unhandled item makes the next wait return at once.** A failed or unsigned item, a held ticket and an unanswered gate each end the wait again until someone answers it. So before waiting again, answer each gate, and retry, approve, remove or mark (`queue fixing`) each parked item. Retrying with `after` also stops it ending the wait.
+- **An unhandled item makes the next wait return at once.** A failed or unsigned item, a held ticket and an unanswered gate each end the wait again until someone answers it. So before waiting again, answer each gate, and retry, approve, remove or (a failed item only) mark with `queue fixing` each parked item. Retrying with `after` also stops it ending the wait. When only the owner can answer and there is no mark for it (a gate, a held ticket, an already-fixed item, a sign-off), narrow `--exit-on` as under [What stays with the owner](#what-stays-with-the-owner).
 - **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run` while a `queue fixing` mark lasts. When the mark runs out the item is failed again and the wait returns `parked`.
 - **A merge held for a person** (`parked_reason` starting `held for a person to merge: `) has `needs_person` false and doesn't end the wait. It isn't stuck: the runner sees the PR merge on its own. Leave it.
 
@@ -85,11 +85,11 @@ The merge asks a person: the review posted as a COMMENT and needs a sign-off, or
 The run found the ticket already fixed (the text says `already fixed:`; `retry.options` starts with `close_as_fixed`).
 
 1. Check the evidence against the item's base branch, not the main checkout: `git fetch`, then `git show origin/<base>:<path>` or `git grep <pattern> origin/<base>`.
-2. If it holds, `conductor_queue_retry` with `action: "close_as_fixed"` (closes the issue with a link to the evidence). If it doesn't, `action: "start_over"`. If the owner keeps closing issues for themselves, ask them.
+2. If it holds, `conductor_queue_retry` with `action: "close_as_fixed"` (closes the issue with a link to the evidence). If it doesn't, `action: "start_over"`. If the owner keeps closing issues for themselves, ask them (see [What stays with the owner](#what-stays-with-the-owner)).
 
 ### `parked`: a sign-off on an older pipeline base
 
-`sign_off` is `needed`: the repo's verify-and-merge predates pipeline base 0.31.0 and can't ask at its gate. Read the PR diff, sign off with `conductor_queue_approve`, and tell the owner.
+`sign_off` is `needed`: the repo's verify-and-merge predates pipeline base 0.31.0 and can't ask at its gate. Read the PR diff, sign off with `conductor_queue_approve`, and tell the owner. A sign-off the owner keeps for themselves stays with them (see [What stays with the owner](#what-stays-with-the-owner)).
 
 ### `parked` with cause `not_ready`: a ticket its ready check held
 
@@ -98,7 +98,7 @@ The run found the ticket already fixed (the text says `already fixed:`; `retry.o
 1. Check each question's claim against the item's **base branch** (`git show origin/<base>:<path>`, `git grep … origin/<base>`), not the main checkout, which may be on another branch.
 2. If the owner's instructions let you answer: post the answer on the ticket (`gh issue comment <n> --repo <owner>/<repo> --body …`), or edit the ticket, then `conductor_queue_retry` (it takes only `check_again` here) to check it again at once. Without the retry, the runner sees the change and checks again by itself after the edits settle.
 3. If the ticket is fine as it is and the check is wrong, `conductor_queue_approve` starts it anyway, without checking again. Do that only when the owner's rules allow it.
-4. When the answer is a scope or design call, ask the owner. The held ticket ends each wait until it is answered; remove it (`conductor_queue_remove`) only if the owner says so.
+4. When the answer is a scope or design call, ask the owner (see [What stays with the owner](#what-stays-with-the-owner)). Remove the ticket (`conductor_queue_remove`) only if the owner says so.
 
 ### `stalled`
 
@@ -122,14 +122,19 @@ Nothing is left to run and nothing needs a person. Give the final report: what m
 
 ### `timeout`
 
-The wait's own cap or `--timeout` ran out. Start the wait again.
+The wait's own cap or `--timeout` ran out. Start the wait again. After a narrowed wait, check `conductor_queue_status` first (see below).
 
 ## What stays with the owner
 
 Anything the owner's instructions reserve for them: a check on a device, a risky decision, a scope or design question, a fix past their limit on time or cost.
 
-- **A failed item:** mark it with `conductor_queue_fixing` and a `note` that says it waits for the owner (for example `waiting for <owner>: device check of the share sheet`), so it stops ending the wait for the mark's hours (`hours` up to 24). Tell the owner, and keep watching the rest.
-- **A gate:** there is no mark for a gate, and an unanswered gate makes each wait return at once. Leave it unanswered, tell the owner, and start the wait with `gate` left out (`--exit-on parked,stalled,done,runner-gone`) until the owner answers. Those waits don't report new gates, so after each event check `conductor_queue_status` for other gated items (`waiting_gate`), and go back to the full `--exit-on` list once the owner has answered.
+- **A failed item** (not already fixed): mark it with `conductor_queue_fixing` and a `note` that says it waits for the owner (for example `waiting for <owner>: device check of the share sheet`), so it stops ending the wait for the mark's hours (`hours` up to 24). Tell the owner, and keep watching the rest.
+- **A gate, a held (`not_ready`) ticket, an already-fixed item or a sign-off:** none of these can be marked (`queue fixing` accepts only a failed item), and each makes every wait return at once until it is answered. Leave it as it is, tell the owner, and narrow the wait until they answer:
+  - for a gate, leave `gate` out of `--exit-on`;
+  - for the others, leave `parked` out (it covers `not_ready` too);
+  - leave both out when both are waiting: `--exit-on stalled,done,runner-gone`.
+
+  A narrowed wait doesn't report new events of the kind left out. Give it `--timeout 1800` (`timeout_secs` over MCP), and after each return, a `timeout` included, check `conductor_queue_status` once for other items that need a person: a `waiting_gate`, or a newly failed, held or unsigned item. Handle those, and go back to the full `--exit-on` list once the owner has answered. If the wait returns `nothing_to_run`, end the loop as above and name what still waits for the owner.
 
 ## Reporting
 
