@@ -187,7 +187,7 @@ fake_home=$(scratch_dir)
 check_migration 0.32.0 CONDUCTOR_HOME="$home" HOME="$fake_home" CONDUCTOR_DB_PATH=
 assert_exit 0
 assert_jq '.release_gate_note | startswith("Migration: yes (runkon-queue schema 7 to 8)")'
-if grep '^conductor|' "$STUB_LOG" | grep -qv '|--version$'; then
+if grep '^conductor|' "$STUB_LOG" | grep -v '|--version$' >/dev/null; then
   fail "the installed conductor of another version was asked for its schemas: $(cat "$STUB_LOG")"
 fi
 prev_call=$(grep '^cargo|.*/prev|' "$STUB_LOG" || true)
