@@ -56,6 +56,11 @@ impl RepoVisibility {
 /// Where visibilities come from: `gh` behind a file cache ([`GhVisibility`]), or a fake in tests.
 pub trait VisibilitySource {
     fn visibility(&self, owner: &str, name: &str) -> RepoVisibility;
+
+    /// Read the visibility afresh and remember it. A source with nothing to refresh just reads.
+    fn refresh(&self, owner: &str, name: &str) -> RepoVisibility {
+        self.visibility(owner, name)
+    }
 }
 
 /// One cached visibility.
@@ -187,7 +192,11 @@ impl VisibilitySource for GhVisibility {
             self.seen.borrow_mut().insert(key, v);
             return v;
         }
-        self.refresh(owner, name)
+        GhVisibility::refresh(self, owner, name)
+    }
+
+    fn refresh(&self, owner: &str, name: &str) -> RepoVisibility {
+        GhVisibility::refresh(self, owner, name)
     }
 }
 
@@ -593,33 +602,40 @@ impl<'a> PrivateNamesGuard<'a> {
 /// What [`refresh_on_register`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterRefresh {
-    /// `skip` was set; nothing was read.
-    Skipped,
     /// The remote isn't on GitHub, so there is nothing to read.
     NoGithubRemote,
     /// The visibility was read and cached.
     Refreshed(RepoVisibility),
 }
 
-/// Read the newly registered repo `slug`'s visibility from `gh` and cache it (`repo register`,
-/// CLI and MCP alike). `skip` is the caller's one test switch (`cfg!(test)`), so unit tests
-/// never run `gh`. Best effort for the caller: an unread visibility is fetched at the next check.
+impl RegisterRefresh {
+    /// The note to show a person after registering, when the visibility could not be read.
+    pub fn note(&self, slug: &str) -> Option<String> {
+        match self {
+            RegisterRefresh::Refreshed(RepoVisibility::Unknown) => Some(format!(
+                "gh could not read {slug}'s visibility, so its names count as private until it \
+                 can (docs/private-names.md)"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Read the newly registered repo `slug`'s visibility through `source` and cache it (`repo
+/// register`, CLI and MCP alike). Production passes [`GhVisibility::default_cache`]; tests pass
+/// [`FixedVisibility`]. Best effort for the caller: an unread visibility is fetched at the next
+/// check.
 pub fn refresh_on_register(
     conn: &Connection,
     config: &Config,
     slug: &str,
-    skip: bool,
+    source: &dyn VisibilitySource,
 ) -> Result<RegisterRefresh> {
-    if skip {
-        return Ok(RegisterRefresh::Skipped);
-    }
     let repo = RepoManager::new(conn, config).get_by_slug(slug)?;
     let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
         return Ok(RegisterRefresh::NoGithubRemote);
     };
-    Ok(RegisterRefresh::Refreshed(
-        GhVisibility::default_cache().refresh(&owner, &name),
-    ))
+    Ok(RegisterRefresh::Refreshed(source.refresh(&owner, &name)))
 }
 
 /// An in-memory [`VisibilitySource`]: `owner/name` (any case) → visibility; anything else is
@@ -993,13 +1009,19 @@ mod tests {
     }
 
     #[test]
-    fn refresh_on_register_skips_without_reading() {
+    fn refresh_on_register_reads_through_the_source() {
         let conn = crate::test_helpers::create_test_conn();
         let config = Config::default();
-        assert_eq!(
-            refresh_on_register(&conn, &config, "nope", true).unwrap(),
-            RegisterRefresh::Skipped
-        );
+        RepoManager::new(&conn, &config)
+            .register("sec", "/tmp/s", "https://github.com/acme/sec.git", None)
+            .unwrap();
+        let src = FixedVisibility::default().with("acme/sec", RepoVisibility::Private);
+        let got = refresh_on_register(&conn, &config, "sec", &src).unwrap();
+        assert_eq!(got, RegisterRefresh::Refreshed(RepoVisibility::Private));
+        assert_eq!(got.note("sec"), None);
+        let unknown = refresh_on_register(&conn, &config, "sec", &FixedVisibility::default());
+        let note = unknown.unwrap().note("sec").unwrap();
+        assert!(note.contains("sec"), "{note}");
     }
 
     #[test]
@@ -1010,7 +1032,7 @@ mod tests {
             .register("local", "/tmp/l", "https://example.com/x/y.git", None)
             .unwrap();
         assert_eq!(
-            refresh_on_register(&conn, &config, "local", false).unwrap(),
+            refresh_on_register(&conn, &config, "local", &FixedVisibility::default()).unwrap(),
             RegisterRefresh::NoGithubRemote
         );
     }

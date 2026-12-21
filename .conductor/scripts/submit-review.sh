@@ -363,12 +363,13 @@ fi
 # ---------------------------------------------------------------------------
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
 
-# Check every text this run will post before anything changes on the PR (#4176): the findings
-# that go into the review body and the off-diff and warning issues. A refused or failed check
-# must leave the PR as it was: no earlier review dismissed, no issue filed, no review posted.
-PRE_CHECK_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r '
-  [ (.blocking_findings // [])[]?, (.off_diff_findings // [])[]?, (.nonblocking_warnings // [])[]? ]
-  | .[] | objects | [(.title // ""), (.file // ""), (.message // "")] | join("\n")')
+# Check every text this run will post before anything changes on the PR (#4176). The review
+# body and the off-diff and warning issues are built from the whole of PRIOR_OUTPUT (findings,
+# summary, answered replies, decided and unverified findings, suggestions), so every string in
+# it is checked, not a chosen few that could drift from what is posted. A refused or failed
+# check must leave the PR as it was: no earlier review dismissed, no issue filed, no review
+# posted. The check on the built body at step 6 stays as a backstop.
+PRE_CHECK_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r '[.. | strings] | join("\n")')
 if ! check_text_string_before_post "${OWNER_REPO:-}" "${PRE_CHECK_TEXT}"; then
   echo "No review was posted on PR #${PR_NUMBER}: the findings name a private registered repo (${CHECK_TEXT_MATCHES}). Reword them (docs/private-names.md) and resume. No earlier review was dismissed and no issue was filed." >&2
   exit 1

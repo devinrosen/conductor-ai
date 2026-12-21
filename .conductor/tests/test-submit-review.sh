@@ -286,6 +286,23 @@ assert_stderr_contains "No earlier review was dismissed and no issue was filed"
 [ -f "$stub/posted" ] && fail "a review was posted"
 assert_eq "1" "$(jq -s 'length' "$stub/reviews.json")" "reviews on the PR"
 
+case_begin "a private name only in an answered reply or the summary is refused before the dismissal (#4176)"
+new_case
+printf '#!/bin/sh\necho "refused: names a private registered repo"\necho "match: secret-app"\nexit 1\n' > "$stub/check-text-refuse"
+chmod +x "$stub/check-text-refuse"
+echo "[$(review 100 'conductor-ai-reviewer[bot]' Bot "$OLD")]" > "$stub/reviews.json"
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":false,"reviewed_by":"Correctness","summary":"see secret-app",
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Correctness","message":"m"}],
+  "answered_findings":[{"file":"src/a.txt","line":3,"reviewer":"Correctness","message":"m","reply":"as in secret-app","answered_by":"carol"}],
+  "off_diff_findings":[]}'
+run_submit CHECK_TEXT_CONDUCTOR="$stub/check-text-refuse"
+PRIOR="$OLD_PRIOR"
+assert_exit 1
+assert_stderr_contains "No earlier review was dismissed and no issue was filed"
+[ -f "$stub/posted" ] && fail "a review was posted"
+assert_eq "1" "$(jq -s 'length' "$stub/reviews.json")" "reviews on the PR"
+
 case_begin "decided findings are listed as not blocking and carried in the review data (#3484)"
 new_case
 OLD_PRIOR="$PRIOR"

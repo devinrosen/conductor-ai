@@ -62,6 +62,19 @@ pub(super) fn tool_register_repo(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
+    register_repo_with(
+        conductor,
+        args,
+        &conductor_core::private_names::GhVisibility::default_cache(),
+    )
+}
+
+/// `tool_register_repo` with the visibility source injected, so tests never run `gh`.
+fn register_repo_with(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    source: &dyn conductor_core::private_names::VisibilitySource,
+) -> CallToolResult {
     use conductor_core::repo::RepoManager;
 
     let remote_url = require_arg!(args, "remote_url");
@@ -76,14 +89,15 @@ pub(super) fn tool_register_repo(
     ) {
         Ok(repo) => {
             // Best effort: an unread visibility is fetched again at the next check (#4176).
-            let _ = conductor_core::private_names::refresh_on_register(
-                conn,
-                config,
-                &repo.slug,
-                cfg!(test),
-            );
+            let note = conductor_core::private_names::refresh_on_register(
+                conn, config, &repo.slug, source,
+            )
+            .ok()
+            .and_then(|r| r.note(&repo.slug))
+            .map(|n| format!("note: {n}\n"))
+            .unwrap_or_default();
             tool_ok(format!(
-                "Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
+                "{note}Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
                 slug = repo.slug,
                 local_path = repo.local_path,
                 remote_url = repo.remote_url,
@@ -136,6 +150,18 @@ pub(super) fn tool_update_repo(
 
 #[cfg(test)]
 mod tests {
+    // Shadows the production entry point: unit tests never run `gh`.
+    fn tool_register_repo(
+        conductor: &Conductor,
+        args: &serde_json::Map<String, Value>,
+    ) -> CallToolResult {
+        register_repo_with(
+            conductor,
+            args,
+            &conductor_core::private_names::FixedVisibility::default(),
+        )
+    }
+
     use super::super::test_helpers::make_test_conductor;
     use super::*;
     use serde_json::Value;
