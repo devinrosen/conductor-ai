@@ -70,6 +70,9 @@ exclude = [
   "tests/test-private-names.sh",
   # Tests conductor-ai's own .config/nextest.toml with the real nextest (#4131).
   "tests/test-nextest-limit.sh",
+  # Builds a cargo fixture to show verify-acceptance's warm probe ([acceptance] probe_copy,
+  # #4194); the base's tests must run in repos without cargo.
+  "tests/test-probe-copy.sh",
   # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
   "tests/test-fetch-pipeline-base.sh",
   # conductor-ai's fillings of the release workflow's hook points (#3842): no migration in a
