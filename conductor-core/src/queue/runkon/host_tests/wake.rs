@@ -43,7 +43,8 @@ impl Writer {
 
     /// End `run_id` as its engine does: write its status, then give its places back.
     fn end_run(&self, run_id: &str, status: WorkflowRunStatus) {
-        self.engine()
+        let _ = self
+            .engine()
             .update_run_status(run_id, status, None, None, Utc::now())
             .unwrap();
         for pool in self.pools.status(Utc::now()).unwrap() {

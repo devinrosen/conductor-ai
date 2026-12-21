@@ -499,11 +499,13 @@ mod tests {
         let h = Answered::new();
         let count = || crate::test_helpers::wake_count(&h.conn.lock().unwrap());
         let before = count();
-        h.persistence
+        let _ = h
+            .persistence
             .update_run_status("run1", WorkflowRunStatus::Running, None, None, Utc::now())
             .unwrap();
         assert_eq!(count(), before, "a run that goes on wakes no one");
-        h.persistence
+        let _ = h
+            .persistence
             .update_run_status(
                 "run1",
                 WorkflowRunStatus::Completed,
