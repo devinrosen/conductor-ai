@@ -291,22 +291,22 @@ code_extensions = ["py"]' .conductor/scripts/x.py
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
 
-# aperture-live-ios's config, which replaces its detect-file-types.sh override, with its
+# A downstream iOS repo's config, which replaces its detect-file-types.sh override, with its
 # not_code_globs written for the path glob rule (#4066).
-APERTURE='[review]
+IOS_APP='[review]
 code = "all-except"
 include_conductor = true
 detect_diff = "full"
 not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
 not_code_globs = ["docs/**", "**/*.xcassets/**"]'
 
-case_begin "deny-list: aperture's config gives no markers for images, docs and asset catalogs"
-review_repo "$APERTURE" docs/guide.md docs/shot.png App/Res/icon.svg App/Assets.xcassets/AppIcon.appiconset/Contents.json CHANGES.md
+case_begin "deny-list: a downstream iOS repo's config gives no markers for images, docs and asset catalogs"
+review_repo "$IOS_APP" docs/guide.md docs/shot.png App/Res/icon.svg App/Assets.xcassets/AppIcon.appiconset/Contents.json CHANGES.md
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
 
-case_begin "deny-list: aperture's config makes a .wf change code"
-review_repo "$APERTURE" .conductor/workflows/ticket-to-pr.wf
+case_begin "deny-list: a downstream iOS repo's config makes a .wf change code"
+review_repo "$IOS_APP" .conductor/workflows/ticket-to-pr.wf
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
 

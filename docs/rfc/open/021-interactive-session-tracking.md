@@ -109,7 +109,7 @@ There is **one `agent_runs` row per Claude Code session**, keyed by `session_id`
 
 ### 4. Plugin and installation
 
-The hooks ship in a **new `conductor` Claude Code plugin in this repo** (#3161). It is not the `conductor` plugin in `LivelyVideo/claude-plugin-marketplace`.
+The hooks ship in a **new `conductor` Claude Code plugin in this repo** (#3161). It is not the `conductor` plugin in a private marketplace.
 
 ```
 .claude-plugin/marketplace.json      # this repo is a marketplace: "conductor-ai"

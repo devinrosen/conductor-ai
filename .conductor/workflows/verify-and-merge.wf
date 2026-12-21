@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.14.0
+// Generated from template: verify-and-merge v1.15.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -108,22 +108,6 @@ workflow verify-and-merge {
     }
   }
 
-  // Approved head, CI still running: wait for it, then check again (#3480). The recheck
-  // runs with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so anything that changed during the
-  // wait refuses rather than starting a second round.
-  if check-pr-ready.checks_pending {
-    script wait-for-pending-checks {
-      run     = ".conductor/scripts/wait-for-pr-checks"
-      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
-      timeout = 3000
-    }
-
-    script recheck-after-checks {
-      run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
-    }
-  }
-
   // After a base merge (#3980), run the [[test_when]] suites of verify.toml that the PR or the
   // merge touches on the merged head, before the criteria: a test the base brought in can fail
   // against this PR when neither is wrong on its own. merged_from is the head before the
@@ -147,10 +131,29 @@ workflow verify-and-merge {
     }
   }
 
+  // Approved head, CI still running (#3480). The wait comes after verify-acceptance, so CI
+  // runs while the agent verifies the same head (#4187): merges into one base run one at a
+  // time, and the criteria don't need CI's result. A failing check, or a head that moved during
+  // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
+  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so anything that changed during the wait
+  // refuses rather than starting a second round.
+  if check-pr-ready.checks_pending {
+    script wait-for-pending-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-checks {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+    }
+  }
+
   script post-verification {
     run = ".conductor/scripts/post-verification"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PRIOR_CONTEXTS = "{{prior_contexts}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
   }
 
   // Verification failed, not incomplete, and auto_fix is on (#3876): one fix attempt.

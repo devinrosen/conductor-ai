@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, acceptance-fix.sh and squash-merge.sh end to end against a stub gh (#3407), the env of verify-and-merge's block for a conflict at the start (#3869), and its one fix after a failed verification with its child workflows (#3876).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, acceptance-fix.sh and squash-merge.sh end to end against a stub gh (#3407), the env of verify-and-merge's block for a conflict at the start (#3869), its one fix after a failed verification with its child workflows (#3876), and its wait for still-running checks after verify-acceptance, with post-verification reading the report from prior_contexts (#4187).
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -970,6 +970,16 @@ run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_marker needs_rereview
 assert_no_marker checks_pending
+
+# recheck-after-checks runs after verify-acceptance (#4187): a push during the wait refuses
+# there, so the report for the old head is never posted or used.
+case_begin "recheck-after-checks: a non-merge commit pushed during the wait refuses (#4187)"
+new_commit_case
+run_ready AUTO_REREVIEW=false WAIT_FOR_CHECKS=false EMPTY_CHECKS_POLLS=0
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "predates head ${fix:0:7}"
+assert_eq "" "$STDOUT" "a refusal emits no markers"
 
 case_begin "one non-merge commit with a failing check: refused"
 new_commit_case
@@ -3273,6 +3283,82 @@ assert_exit 1
 assert_no_stop_marker
 assert_stderr_contains "the path-triggered suite report is unreadable"
 
+# --- post-verification.sh: the report from prior_contexts (#4187) ---
+# The pending-check wait and its recheck run after verify-acceptance, so prior_output is the
+# recheck's FLOW_OUTPUT, not the report.
+RECHECK_OUT='{"markers":["pr_ready"],"context":"PR #7 is ready","pr_number":"7","head_sha":"0123456789abcdef0123456789abcdef01234567"}'
+# va_contexts REPORT... — prior_contexts with a verify-acceptance entry per report, then the
+# wait and the recheck.
+va_contexts() {
+  printf '%s\n' "$@" | jq -sc --arg recheck "$RECHECK_OUT" '
+    [ {step: "check-pr-ready", iteration: 0, context: "pending", markers: ["checks_pending"], structured_output: "{\"markers\":[\"checks_pending\"]}"} ]
+    + [ .[] | {step: "verify-acceptance", iteration: 0, context: "VERIFIED", markers: [], structured_output: tojson} ]
+    + [ {step: "wait-for-pending-checks", iteration: 0, context: "green", markers: ["checks_green"], structured_output: "{\"markers\":[\"checks_green\"]}"},
+        {step: "recheck-after-checks", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: $recheck} ]'
+}
+
+case_begin "post-verification: the recheck's output as PRIOR_OUTPUT is no report on its own (#4187)"
+new_case
+run_post "$RECHECK_OUT"
+assert_exit 1
+assert_stderr_contains "verification report unreadable"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: a verified report in PRIOR_CONTEXTS is used, not the recheck's output (#4187)"
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT")"
+assert_exit 0
+assert_marker verified
+assert_comment_has "01ABC"
+
+case_begin "post-verification: a failed criterion in PRIOR_CONTEXTS refuses (#4187)"
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$BAD_REPORT")" AUTO_FIX=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed: it does not work"
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: the last verify-acceptance entry wins (#4187)"
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$BAD_REPORT" "$OK_REPORT")"
+assert_exit 0
+assert_marker verified
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT" "$BAD_REPORT")" AUTO_FIX=false
+assert_exit 1
+assert_stderr_contains "verification failed: it does not work"
+
+case_begin "post-verification: a structured_output that is an object is read too (#4187)"
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT" | jq -c 'map(if .step == "verify-acceptance" then .structured_output |= fromjson else . end)')"
+assert_exit 0
+assert_marker verified
+
+case_begin "post-verification: an unreadable verify-acceptance entry fails, without a post (#4187)"
+new_case
+run_post "$OK_REPORT" PRIOR_CONTEXTS="$(va_contexts "$OK_REPORT" | jq -c 'map(if .step == "verify-acceptance" then .structured_output = "not json" else . end)')"
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "verification report unreadable"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: no verify-acceptance entry and a failed suite: the suite report is used (#4187)"
+new_case
+run_post "$RECHECK_OUT" PRIOR_CONTEXTS="$(va_contexts)" SUITE_REPORT="$SUITE_REPORT_JSON" AUTO_FIX=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed on ${head:0:7}"
+assert_comment_has "$SUITE_LINE"
+
+case_begin "post-verification: no usable PRIOR_CONTEXTS keeps PRIOR_OUTPUT (#4187)"
+for v in "" '{{prior_contexts}}' 'not json' '{"step":"verify-acceptance"}' "$(va_contexts)"; do
+  new_case
+  run_post "$OK_REPORT" PRIOR_CONTEXTS="$v"
+  assert_exit 0
+  assert_marker verified
+done
+
 case_begin "post-verification: AFTER_FIX=true, a pass emits verified; incomplete keeps its own refusal (#3876)"
 new_case
 run_post "$OK_REPORT" AFTER_FIX=true
@@ -4666,8 +4752,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   done
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
-grep -q 'version: "1.14.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
-  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.14.0"
+grep -q 'version: "1.15.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
+  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.15.0"
 fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
 [ -f "$fix" ] || fail "no fix-failed-verification.wf"
 order=$(grep -oE '^  (call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
@@ -4723,5 +4809,33 @@ for pair in "reverify-acceptance-fix fixed-suites post-fixed-verification" "reve
 done
 grep -q '{{#if suites_passed}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
   || fail "the verify-acceptance brief has no section for the suites that passed"
+
+
+case_begin "verify-and-merge: the wait for still-running checks comes after verify-acceptance (#4187)"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.checks_pending \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  if [ -z "$block" ]; then
+    fail "$wf has no if check-pr-ready.checks_pending block"
+    continue
+  fi
+  order=$(printf '%s\n' "$block" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "wait-for-pending-checks recheck-after-checks" "$order" "$wf: the checks_pending block's steps"
+  [ "$(grep -cE '^  if check-pr-ready\.checks_pending \{' "$wf")" = "1" ] || fail "$wf: more than one checks_pending block"
+  # merged-suites, then verify-acceptance, then the wait and the recheck, then post-verification,
+  # so CI runs while the agent verifies and a failing check or a push refuses before the report.
+  awk '/^  script merged-suites \{/ { a = NR } /^    call verify-acceptance \{/ && !b { b = NR }
+    /^  if check-pr-ready\.checks_pending \{/ { c = NR } /^  script post-verification \{/ { d = NR }
+    END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
+    || fail "$wf: the checks_pending block is not between verify-acceptance and post-verification"
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-checks/ { p = 1 } p && /env *=/ { print; exit }')
+  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: recheck-after-checks lacks $want" ;; esac
+  done
+  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
+done
+grep -qF 'verify-and-merge v1.15.0' "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" \
+  || fail "verify-and-merge.wf isn't generated from template 1.15.0"
 
 finish

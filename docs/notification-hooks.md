@@ -739,7 +739,7 @@ A registered repo can ship `[[notify.hooks]]` of its own, so a hook one repo nee
 
 ```toml
 # ~/.conductor/config.toml (yours)
-[repos.aperture-live-ios]
+[repos.ios-app]
 trust_hooks = true
 ```
 

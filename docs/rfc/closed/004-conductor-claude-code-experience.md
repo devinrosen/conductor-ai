@@ -7,7 +7,7 @@
 
 ## Background
 
-Conductor's TUI is a keyboard-driven, real-time, stateful interface. It assumes the developer has it open and is watching it. Most developers on teams that *use* conductor-managed repos — umbrella, emblem-ios, etc. — will not run the TUI. They work in their editor, in the terminal, and increasingly in Claude Code.
+Conductor's TUI is a keyboard-driven, real-time, stateful interface. It assumes the developer has it open and is watching it. Most developers on teams that *use* conductor-managed repos — umbrella, an iOS app, etc. — will not run the TUI. They work in their editor, in the terminal, and increasingly in Claude Code.
 
 This RFC explores how to expose conductor's full capability surface through Claude Code's native interaction model, so that a developer who has never opened the TUI can still:
 

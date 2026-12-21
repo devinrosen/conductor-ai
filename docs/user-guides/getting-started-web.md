@@ -1,6 +1,6 @@
 # Getting Started with the Conductor API Server
 
-This guide covers running `conductor-web`, the API server behind the [iPhone app](https://github.com/devinrosen/conductor-mobile-ios). It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
+This guide covers running `conductor-web`, the API server behind the iPhone app. It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
 
 ## Prerequisites
 
@@ -37,7 +37,7 @@ For anything else, such as registering repos, creating worktrees, syncing ticket
 - **`top_level_only=true`** leaves out child runs, those with a parent run.
 - **`ticket=<text>`** finds runs by ticket, whether the ticket is linked to the run or to its worktree:
   - Digits, with an optional `#` (`41`, or `%2341` in a URL), match a whole number: the ticket's number, the number of a Jira key, or a number in the title. `41` doesn't find 410.
-  - Other text (`MOB-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
+  - Other text (`TKT-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
   - Blank text doesn't filter.
 - **`min_percentile=<0-100>`** finds outliers: finished runs that cost or took more than usual for their workflow. `min_percentile=90` lists the runs whose `cost_percentile` or `duration_percentile` is at least 90. Without a `status`, it lists completed, failed and stopped runs.
 

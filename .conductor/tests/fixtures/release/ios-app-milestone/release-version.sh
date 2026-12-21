@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The script a conductor-mobile-ios hook-release-version would run (fixture, #3842): sets only
+# The script the iPhone app repo's hook-release-version would run (fixture, #3842): sets only
 # MARKETING_VERSION in the Xcode project and commits `release: X.Y.Z`. The build number
 # (CURRENT_PROJECT_VERSION) stays 1. Idempotent: no commit when the version is already set.
 # Env: VERSION, PBXPROJ (default Conductor.xcodeproj/project.pbxproj).
