@@ -139,8 +139,8 @@ The steps, in order. A failure prints `error: <host>: step <step> failed: <reaso
 | Step | What it does | A failure means |
 |---|---|---|
 | `checkout` | `git fetch --tags origin`, then checks out `vX.Y.Z`, leaving a detached HEAD | uncommitted changes to tracked files (untracked files don't count), no such tag, or no checkout at `checkout` |
-| `install` | `./install-cli.sh`, then `./install-web.sh` | an install script failed; the runner and web server are untouched |
-| `stop-runner` | `conductor queue stop`, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs` |
+| `stop-runner` | `conductor queue stop`, with the `conductor` still installed, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs`, or its status couldn't be read; nothing was installed, and after a stop request the message says how to start the runner once it has exited |
+| `install` | `./install-cli.sh`, then `./install-web.sh` | an install script failed. The web server is untouched. If the script stopped the runner, it starts it again with `runner_command` on whatever is installed, or, when that fails, says the runner is stopped and how to start it |
 | `restart-web` | the launchd label or the tmux pane, then waits up to 30s for `/health` | `launchctl` or `tmux` failed |
 | `start-runner` | `runner_command` | the command failed |
 | `verify-version` | `conductor --version` is `X.Y.Z` | the installed CLI is another build |
@@ -150,9 +150,9 @@ The steps, in order. A failure prints `error: <host>: step <step> failed: <reaso
 
 The three verify checks all run, and the script reports each one that fails. The smoke runs only when they pass, so a smoke failure comes after the machine is upgraded, restarted and running. The smoke covers every repo registered on that machine except conductor-ai; it prints `smoke: N smoked, F failed, S skipped` and each failed repo (a repo that pins no base is skipped). Nothing in this repo names another machine's repos. `pipeline bump` in each repo stays the last check before that repo moves to the new base.
 
-The script never signals a process. The runner is asked to stop with `conductor queue stop`; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. conductor-web is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs.
+The script never signals a process. The runner is asked to stop with `conductor queue stop`, before anything is installed, so the binary that started it stops it; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. conductor-web is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs.
 
-**From 0.34,** upgrade to 0.35.x first: 0.36.0 and later refuse a database that 0.35 never opened. For that upgrade, stop the queue runner on the remote with `conductor queue stop` and back up its database before you run the script. The script installs the new binaries before it stops the runner, and the new `conductor` refuses the database while a 0.34 runner is alive ([upgrading from 0.34](queue.md#upgrading-from-034)).
+**From 0.34,** upgrade to 0.35.x first: 0.36.0 and later refuse a database that 0.35 never opened. For that upgrade, back up the remote's database before you run the script ([upgrading from 0.34](queue.md#upgrading-from-034)).
 
 The checkout is left on a detached HEAD at the tag. Run `git switch main` there before a later `git pull`.
 
