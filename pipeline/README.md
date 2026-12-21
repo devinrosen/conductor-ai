@@ -1569,7 +1569,8 @@ the matching suites on the merged head itself (#3980, `merged-suites.sh`):
 - **A dirty worktree** stops the run before any suite runs. The refusal lists the files (up to
   10) and marks an untracked `<tracked file>-E`, `-e` or `.bak` as a likely `sed -i` backup
   (`lib-dirty-tree.sh`, #4142), as do the other refusals for uncommitted changes: sync-base,
-  push-base-merge, acceptance-fix and the release checks. Nothing is deleted for you; the
+  push-base-merge, acceptance-fix, post-verification (an error, not a stop) and the release
+  checks. Nothing is deleted for you; the
   agent briefs with `can_commit: true` tell the agent to leave the worktree clean.
 - **A pass** goes to `verify-acceptance`: on the same head it records each suite as a passed
   check (`passed on <sha> after the base merge`) and doesn't run it again; on any other head it
