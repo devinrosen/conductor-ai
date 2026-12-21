@@ -1247,8 +1247,18 @@ impl<'a> WorktreeManager<'a> {
                 })
                 .unwrap_or(false)
         });
-        let (is_merged, pr_number) =
-            Self::is_worktree_merged(repo, &worktree, ticket_closed, merged_pr);
+        let default_branch = crate::repo::resolve_default_branch(
+            &repo.slug,
+            &repo.local_path,
+            &self.config.defaults.default_branch,
+        );
+        let (is_merged, pr_number) = Self::is_worktree_merged(
+            repo,
+            &worktree,
+            &default_branch,
+            ticket_closed,
+            merged_pr,
+        );
         let new_status = if is_merged {
             WorktreeStatus::Merged
         } else {
@@ -1295,6 +1305,7 @@ impl<'a> WorktreeManager<'a> {
     fn is_worktree_merged(
         repo: &crate::repo::Repo,
         worktree: &Worktree,
+        default_branch: &str,
         ticket_closed: bool,
         merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
     ) -> (bool, Option<u64>) {
@@ -1318,18 +1329,13 @@ impl<'a> WorktreeManager<'a> {
             );
         }
 
-        let base = worktree
-            .base_branch
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .unwrap_or(&repo.default_branch);
-
-        if base != repo.default_branch {
+        let release_base = non_default_base(worktree, default_branch);
+        if let Some(base) = release_base {
             let base_pr = merged_pr(&repo.remote_url, base);
             if let Some(pr) = merged_via_base_branch(
                 &repo.local_path,
                 worktree,
-                &repo.default_branch,
+                default_branch,
                 base_pr.as_ref(),
             ) {
                 return (true, pr.number);
@@ -1339,8 +1345,7 @@ impl<'a> WorktreeManager<'a> {
         let merged_into = |target: &str| {
             crate::git::is_branch_merged_local(&repo.local_path, &worktree.branch, target)
         };
-        let is_merged =
-            merged_into(base) || (base != repo.default_branch && merged_into(&repo.default_branch));
+        let is_merged = release_base.is_some_and(merged_into) || merged_into(default_branch);
         (is_merged, None)
     }
 
@@ -1793,9 +1798,8 @@ impl<'a> WorktreeManager<'a> {
         let merged_by_remote = merged_prs_by_remote(
             rows.iter().flat_map(|c| {
                 let remote = c.remote_url.as_str();
-                let base = c.wt.base_branch.as_deref().unwrap_or_default();
                 let default = default_branch_of(&default_branches, &c.repo_slug);
-                let base_pair = (!base.is_empty() && base != default).then_some((remote, base));
+                let base_pair = non_default_base(&c.wt, default).map(|base| (remote, base));
                 std::iter::once((remote, c.wt.branch.as_str())).chain(base_pair)
             }),
             merge_check,

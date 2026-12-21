@@ -4491,3 +4491,20 @@ fn test_delete_release_worktree_after_release_pr_merges_is_merged() {
     assert!(text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"), "{text}");
     assert!(text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=42"), "{text}");
 }
+
+/// With its directory already gone, a release worktree's HEAD is read from its branch in the
+/// main repo, so it is still recorded as merged and only its own branch is deleted.
+#[test]
+fn test_cleanup_removes_release_worktree_with_missing_directory() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    fs::remove_dir_all(&rel.wt_path).unwrap();
+
+    let result = cleanup_rel(&conn, &config, release_pr(REL_BASE, head, REL_MERGED));
+    assert_eq!(result.cleaned, 1);
+    assert_eq!(wt_rel_status(&conn), "merged");
+    assert!(!has_branch(&rel.local, REL_BRANCH));
+    assert!(has_branch(&rel.local, REL_BASE));
+}

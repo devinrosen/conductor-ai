@@ -823,6 +823,14 @@ pub(crate) fn lookup_merged<'a>(
     merged.get(remote_url).and_then(|m| m.get(branch))
 }
 
+/// The worktree's base branch when it is set and isn't `default_branch`: the only kind of
+/// base whose merged PR can mark the worktree merged.
+pub(crate) fn non_default_base<'a>(wt: &'a Worktree, default_branch: &str) -> Option<&'a str> {
+    wt.base_branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != default_branch)
+}
+
 /// The base branch's merged PR when it carried this worktree's own work (#4138). A release
 /// worktree pushes its commit to its base branch, so the release PR's head is the base, not
 /// the worktree's own branch. `base_pr` is the merged PR whose head is the worktree's base
@@ -841,10 +849,7 @@ pub(crate) fn merged_via_base_branch<'a>(
     default_branch: &str,
     base_pr: Option<&'a MergedPr>,
 ) -> Option<&'a MergedPr> {
-    let base = wt.base_branch.as_deref().unwrap_or_default();
-    if base.is_empty() || base == default_branch {
-        return None;
-    }
+    let base = non_default_base(wt, default_branch)?;
     let pr = base_pr?;
     let reject = |why: &str| {
         tracing::debug!(
@@ -1072,10 +1077,16 @@ pub(super) fn remove_worktree_dir(repo_path: &str, worktree_path: &str) {
             }
         }
     } else {
+        // git may still have the missing directory registered, which would make
+        // `git branch -D` refuse the branch. This fails harmlessly when it doesn't.
+        let res = git_in(repo_path)
+            .args(["worktree", "remove", worktree_path, "--force"])
+            .output();
         tracing::debug!(
             repo = repo_path,
             worktree = worktree_path,
-            "worktree path already gone, skipping git worktree remove"
+            deregistered = matches!(&res, Ok(o) if o.status.success()),
+            "worktree path already gone"
         );
     }
 }
