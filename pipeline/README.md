@@ -726,6 +726,13 @@ and rejecting with feedback such as "restore `X`" sends the developer back. The 
 address-reviews, implement, implement-ticket and plan briefs forbid the agents to add or invent a
 citation; they may only restore a test that was deleted or flipped by mistake.
 
+For a PR in the milestone queue, a reply naming each test file followed by a retry of the merge
+(`conductor queue retry <ticket>`, action `merge_again`) makes verify-and-merge's `check-pr-ready`
+start a full review-pr, and the merge goes on once that review is All Clear (#4141,
+[verify-and-merge](../docs/workflow/verify-and-merge.md#a-sign-off-finding-a-person-answered)). A
+reply from a bot or an agent (a `[Pushback on`/`[Clarify on` comment, or one conductor posted with
+its `<!-- conductor-` marker) doesn't count, and neither does one naming another file.
+
 **Limits.** The reviewer runs only when `detect-file-types` finds code changes. A repo whose test
 files don't count as code (Swift without `code_extensions = ["swift"]`, say) gets the PR body
 section but no judgement. The step never fails the review: with a conductor older than 0.34.0, or

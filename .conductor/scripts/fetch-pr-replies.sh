@@ -88,13 +88,15 @@ REVIEWER_LOGIN=$(echo "${LAST_REVIEW}" | jq -r '.user.login')
 # from the comments below instead of the reviewer's login.
 [ "${DELIVERY}" = "comment" ] && REVIEWER_LOGIN=""
 
-if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.'); then
+if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
+  echo "Note: could not read the PR comments on PR #${PR_NUMBER}; continuing without them." >&2
   ISSUE_COMMENTS="[]"
 fi
 if [ "${DELIVERY}" = "comment" ]; then
   ISSUE_COMMENTS=$(echo "${ISSUE_COMMENTS}" | jq -c '[.[] | select((.body // "") | contains("<!-- conductor-review -->") | not)]')
 fi
-if ! INLINE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.'); then
+if ! INLINE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
+  echo "Note: could not read the inline comments on PR #${PR_NUMBER}; continuing without them." >&2
   INLINE_COMMENTS="[]"
 fi
 
