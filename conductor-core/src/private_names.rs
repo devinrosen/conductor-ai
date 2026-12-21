@@ -266,9 +266,8 @@ impl PrivateNames {
         exclude: Option<(&str, &str)>,
     ) -> Self {
         let excluded = |owner: &str, name: &str| {
-            exclude.is_some_and(|(o, n)| {
-                o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name)
-            })
+            exclude
+                .is_some_and(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name))
         };
         let excluded_owner =
             |owner: &str| exclude.is_some_and(|(o, _)| o.eq_ignore_ascii_case(owner));
@@ -621,7 +620,10 @@ mod tests {
         let repos = vec![
             repo("secret-ios", "git@github.com:acme/secret-ios.git"),
             repo("open-tool", "https://github.com/devco/open-tool"),
-            repo("devco-internal", "https://github.com/devco/devco-internal.git"),
+            repo(
+                "devco-internal",
+                "https://github.com/devco/devco-internal.git",
+            ),
         ];
         let src = FixedVisibility::default()
             .with("acme/secret-ios", RepoVisibility::Private)
@@ -643,7 +645,11 @@ mod tests {
         );
         assert_eq!(
             words(&ms),
-            vec!["Secret-iOS", "acme/secret-ios", "github.com/acme/secret-ios"]
+            vec![
+                "Secret-iOS",
+                "acme/secret-ios",
+                "github.com/acme/secret-ios"
+            ]
         );
         assert_eq!(ms[0].kind, NameKind::Slug);
         assert_eq!(ms[1].kind, NameKind::Repo);
@@ -698,7 +704,14 @@ mod tests {
         let ms = names.find_matches("Fixes ABC-123 and abc-7.");
         assert_eq!(words(&ms), vec!["ABC-123", "abc-7"]);
         assert!(ms.iter().all(|m| m.kind == NameKind::TicketPrefix));
-        for text in ["XABC-123", "ABCD-1", "ABC alone", "ABC-12x", "ABC-", "x_ABC-1"] {
+        for text in [
+            "XABC-123",
+            "ABCD-1",
+            "ABC alone",
+            "ABC-12x",
+            "ABC-",
+            "x_ABC-1",
+        ] {
             assert!(names.find_matches(text).is_empty(), "{text} matched");
         }
     }
@@ -922,10 +935,20 @@ mod tests {
         let conn = crate::test_helpers::create_test_conn();
         let config = Config::default();
         let mgr = RepoManager::new(&conn, &config);
-        mgr.register("secret-ios", "/tmp/s", "git@github.com:acme/secret-ios.git", None)
-            .unwrap();
-        mgr.register("open-tool", "/tmp/o", "https://github.com/devco/open-tool", None)
-            .unwrap();
+        mgr.register(
+            "secret-ios",
+            "/tmp/s",
+            "git@github.com:acme/secret-ios.git",
+            None,
+        )
+        .unwrap();
+        mgr.register(
+            "open-tool",
+            "/tmp/o",
+            "https://github.com/devco/open-tool",
+            None,
+        )
+        .unwrap();
         let (_, src) = setup();
         let err = check_post(&conn, &config, &src, "open-tool", &["secret-ios"]).unwrap_err();
         assert!(matches!(err, ConductorError::PrivateNamesInText(_)));

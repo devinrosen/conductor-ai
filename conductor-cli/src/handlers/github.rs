@@ -126,10 +126,20 @@ mod tests {
             config: conductor_core::config::Config::default(),
         };
         let mgr = RepoManager::new(&conductor.conn, &conductor.config);
-        mgr.register("secret-app", "/tmp/sa", "git@github.com:acme/secret-app.git", None)
-            .unwrap();
-        mgr.register("open-lib", "/tmp/ol", "https://github.com/devco/open-lib", None)
-            .unwrap();
+        mgr.register(
+            "secret-app",
+            "/tmp/sa",
+            "git@github.com:acme/secret-app.git",
+            None,
+        )
+        .unwrap();
+        mgr.register(
+            "open-lib",
+            "/tmp/ol",
+            "https://github.com/devco/open-lib",
+            None,
+        )
+        .unwrap();
         let src = FixedVisibility::default()
             .with("acme/secret-app", RepoVisibility::Private)
             .with("devco/open-lib", RepoVisibility::Public);

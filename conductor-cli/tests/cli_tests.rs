@@ -5808,10 +5808,15 @@ fn github_check_text_exit_codes() {
             .write_stdin(text.to_string())
             .assert()
     };
-    check("open-lib", "Seen in secret-app (run 01MAD2KSHQ3RBCMGTQSHVAT1FE)")
-        .code(1)
-        .stdout(predicate::str::contains("match: secret-app"))
-        .stderr(predicate::str::contains("refused to post to devco/open-lib"));
+    check(
+        "open-lib",
+        "Seen in secret-app (run 01MAD2KSHQ3RBCMGTQSHVAT1FE)",
+    )
+    .code(1)
+    .stdout(predicate::str::contains("match: secret-app"))
+    .stderr(predicate::str::contains(
+        "refused to post to devco/open-lib",
+    ));
     check("devco/open-lib", "Seen in a downstream app")
         .code(0)
         .stdout(predicate::str::is_empty());
