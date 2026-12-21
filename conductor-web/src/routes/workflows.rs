@@ -1834,6 +1834,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_finished_run_has_its_total_duration() {
+        let (state, _db_file) = th::seeded_state_with_agent_run();
+        let run_id = {
+            let db = state.db.lock().await;
+            let run = conductor_core::workflow::create_workflow_run(
+                &db,
+                "test-wf",
+                Some("w1"),
+                "ar1",
+                false,
+                "manual",
+                None,
+            )
+            .unwrap();
+            let started = (chrono::Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+            db.execute(
+                "UPDATE workflow_runs SET started_at = ?1 WHERE id = ?2",
+                rusqlite::params![started, run.id],
+            )
+            .unwrap();
+            conductor_core::workflow::update_workflow_status(
+                &db,
+                &run.id,
+                WorkflowRunStatus::Completed,
+                None,
+                None,
+            )
+            .unwrap();
+            run.id
+        };
+
+        let (status, body) = get_response(&format!("/api/workflows/runs/{run_id}"), state).await;
+        assert_eq!(status, StatusCode::OK);
+        let duration = body["total_duration_ms"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no total_duration_ms: {body}"));
+        assert!(duration >= 90_000, "{duration}");
+    }
+
+    #[tokio::test]
     async fn repo_filter_nonexistent_ulid_returns_404() {
         let (status, _) = get_response(
             "/api/workflows/runs?repo=01NONEXISTENTREPO000000000",
