@@ -599,6 +599,22 @@ verify = "simulator"
 - It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
   table, so upgrade every installed binary before committing one. No base script reads it.
 
+**The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
+take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
+otherwise: `verify`, `analyze-lint`, `reanalyze-lint`, `precheck-tests`, `merged-suites`,
+`synced-suites`, `fixed-suites` and `resolved-suites`
+([docs/queue.md](../docs/queue.md#the-compute-pool)).
+
+- **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own
+  `resource` wins over both. A repo whose tests need the simulator keeps `verify = "simulator"`. To
+  let a step run with no place at all, rename the step in an override; a step can't be given "no
+  pool" in `[resources]`.
+- **Not in the base files.** The defaults live in conductor (0.37.3 or later), not in the `.wf`
+  files, so that a repo's `[resources]` can still win. An older conductor takes no `compute` place,
+  and no `min_conductor` raise is needed.
+- **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
+  repo without those steps gets no warning for the defaults.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,

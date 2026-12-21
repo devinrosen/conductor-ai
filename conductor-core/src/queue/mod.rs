@@ -45,6 +45,7 @@
 //! in flight go on and are recorded, but nothing new starts until `conductor queue resume`.
 //!
 //! [`pools`] shows the pools with their holders and waiters, and sizes them live (#4038).
+//! [`step_pools`] says which pool each running step is in, and lists those in none (#4189).
 //! [`assignments`] says which workflow's runs use which pool, and changes it live (#4086).
 //! [`outside`] serves the runs started outside the queue that wait for a place while no queue
 //! runner is live.
@@ -95,6 +96,7 @@ pub mod retry;
 pub mod run_wait;
 pub mod runkon;
 pub mod runner;
+pub mod step_pools;
 pub(crate) mod store;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_setters;
