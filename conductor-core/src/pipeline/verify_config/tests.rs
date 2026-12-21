@@ -1244,7 +1244,7 @@ fn acceptance_probe_copy_rejects_control_characters() {
         rejects(
             &format!("[acceptance]\nprobe_copy = [\"target\",\n  \"{bad}\"]"),
             Some(3),
-            "probe_copy entries are paths relative to the repo root",
+            "a value contains a tab or control character",
         );
     }
 }
