@@ -6,7 +6,7 @@
 //! stream too, which isn't reachable here: [`router`] forwards the pool paths only.
 //!
 //! `GET /api/pools` gets conductor's `unpooled` beside runkon's `pools` (#4189): the running steps
-//! in no pool, so that a view by pool accounts for every running ticket.
+//! in no pool, so that a view by pool accounts for every running ticket. A failure to read them fails the request.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -155,51 +155,59 @@ async fn forward(routes: Router, db: Arc<PathBuf>, request: Request) -> Response
 /// The largest pool list read, in bytes.
 const LIST_LIMIT: usize = 16 * 1024 * 1024;
 
-/// runkon's pool list `list`, with `unpooled` beside its `pools`. A list that can't be read is
-/// passed on as it is, and steps that can't be read are logged and give an empty `unpooled`,
-/// rather than fail the pool list.
+/// A pool list that can't be answered.
+fn list_failed(what: &str, e: impl std::fmt::Display) -> Response {
+    tracing::warn!("GET /api/pools: {what}: {e}");
+    Response::builder()
+        .status(StatusCode::INTERNAL_SERVER_ERROR)
+        .body(Body::from(format!("the pool list failed: {what}")))
+        .unwrap_or_default()
+}
+
+/// runkon's pool list `list`, with `unpooled` beside its `pools`. Every failure is logged and
+/// answered with a 500: a list that lacks the steps, or has an empty `unpooled` for steps that
+/// couldn't be read, would claim to account for every running ticket.
 async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
     let (mut parts, body) = list.into_parts();
-    let Ok(bytes) = to_bytes(body, LIST_LIMIT).await else {
-        return Response::from_parts(parts, Body::empty());
+    let bytes = match to_bytes(body, LIST_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(e) => return list_failed("reading runkon's list failed", e),
     };
     let mut value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(value) if value.is_object() => value,
         _ => return Response::from_parts(parts, Body::from(bytes)),
     };
-    let unpooled = tokio::task::spawn_blocking(move || read_unpooled(&db))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("GET /api/pools: reading the unpooled steps failed: {e}");
-            Vec::new()
-        });
-    let unpooled = serde_json::to_value(unpooled).unwrap_or_else(|_| serde_json::json!([]));
-    if let Some(fields) = value.as_object_mut() {
-        fields.insert("unpooled".to_string(), unpooled);
+    let unpooled = match tokio::task::spawn_blocking(move || read_unpooled(&db)).await {
+        Ok(Ok(steps)) => steps,
+        Ok(Err(e)) => return list_failed("reading the unpooled steps failed", e),
+        Err(e) => return list_failed("reading the unpooled steps didn't finish", e),
+    };
+    match serde_json::to_value(unpooled) {
+        Ok(unpooled) => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("unpooled".to_string(), unpooled);
+            }
+        }
+        Err(e) => return list_failed("writing the unpooled steps failed", e),
     }
     match serde_json::to_vec(&value) {
         Ok(json) => {
             parts.headers.remove(header::CONTENT_LENGTH);
             Response::from_parts(parts, Body::from(json))
         }
-        Err(_) => Response::from_parts(parts, Body::from(bytes)),
+        Err(e) => list_failed("writing the list failed", e),
     }
 }
 
-/// The running steps in no pool, on a read-only connection of its own.
-fn read_unpooled(db: &Path) -> Vec<UnpooledStep> {
+/// The running steps in no pool, on a read-only connection of its own. An error says why they
+/// are unknown.
+fn read_unpooled(db: &Path) -> Result<Vec<UnpooledStep>, String> {
     let conn = match open_database_read_only(db) {
         Ok(Some(conn)) => conn,
-        Ok(None) => return Vec::new(),
-        Err(e) => {
-            tracing::warn!("GET /api/pools: opening the database failed: {e}");
-            return Vec::new();
-        }
+        Ok(None) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("opening the database failed: {e}")),
     };
-    unpooled_steps_now(&conn).unwrap_or_else(|e| {
-        tracing::warn!("GET /api/pools: reading the unpooled steps failed: {e}");
-        Vec::new()
-    })
+    unpooled_steps_now(&conn).map_err(|e| e.to_string())
 }
 
 /// The host the request names.

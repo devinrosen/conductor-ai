@@ -416,12 +416,7 @@ pub fn render_overview(overview: &PoolOverview) -> String {
 
 /// `  alpha#41 (ticket-to-pr) at verify since <time>`, as a holder is named.
 fn describe_unpooled(step: &UnpooledStep) -> String {
-    let who = match (&step.repo, &step.ticket) {
-        (Some(repo), Some(ticket)) => format!("{repo}#{ticket} ({})", step.workflow),
-        (Some(repo), None) => format!("{} in {repo}", step.workflow),
-        _ => step.workflow.clone(),
-    };
-    format!("  {who} at {} since {}", step.step, step.since)
+    format!("  {} at {} since {}", step.label(), step.step, step.since)
 }
 
 /// The pool of an assignment as the list names it: one per repo and base branch is the pattern

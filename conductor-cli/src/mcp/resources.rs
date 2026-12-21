@@ -419,25 +419,37 @@ fn is_active_step(step: &conductor_core::workflow::WorkflowRunStep) -> bool {
     )
 }
 
-/// The pool `step` is in, or `none` (#4189). A failed lookup is logged and gives `none`.
+/// The pool `step` is in, `none` when it is in none, or `unknown` when the pools or the lookup
+/// failed (logged with the run): a failure is never reported as `none` (#4189).
 fn step_pool_name(
     conn: &rusqlite::Connection,
-    pools: &StepPools,
+    pools: Option<&StepPools>,
     step: &conductor_core::workflow::WorkflowRunStep,
 ) -> String {
-    pools
-        .pool_of(conn, &step.workflow_run_id, &step.step_name)
-        .unwrap_or_else(|e| {
+    let Some(pools) = pools else {
+        return "unknown".to_string();
+    };
+    match pools.pool_of(conn, &step.workflow_run_id, &step.step_name) {
+        Ok(pool) => pool.unwrap_or_else(|| "none".to_string()),
+        Err(e) => {
             tracing::warn!(run_id = %step.workflow_run_id, "step pool lookup failed: {e}");
-            None
-        })
-        .unwrap_or_else(|| "none".to_string())
+            "unknown".to_string()
+        }
+    }
+}
+
+/// [`StepPools::now`], or `None` with the failure logged.
+fn read_step_pools(conn: &rusqlite::Connection) -> Option<StepPools> {
+    StepPools::now(conn)
+        .map_err(|e| tracing::warn!("reading the pools of the steps failed: {e}"))
+        .ok()
 }
 
 /// The running and waiting steps of a list of runs, with the pools, read once for the list.
 pub(crate) struct ActiveStepPools {
     steps: HashMap<String, Vec<conductor_core::workflow::WorkflowRunStep>>,
-    pools: StepPools,
+    /// `None` when the pools couldn't be read.
+    pools: Option<StepPools>,
 }
 
 impl ActiveStepPools {
@@ -453,9 +465,9 @@ impl ActiveStepPools {
                 HashMap::new()
             });
         let pools = if steps.is_empty() {
-            StepPools::default()
+            Some(StepPools::default())
         } else {
-            StepPools::now(conn)
+            read_step_pools(conn)
         };
         Self { steps, pools }
     }
@@ -466,7 +478,7 @@ impl ActiveStepPools {
         let steps = self.steps.get(run_id).into_iter().flatten();
         steps
             .map(|step| {
-                let pool = step_pool_name(conn, &self.pools, step);
+                let pool = step_pool_name(conn, self.pools.as_ref(), step);
                 format!("active_step: {} (pool: {pool})\n", step.step_name)
             })
             .collect()
@@ -635,7 +647,7 @@ fn format_run_detail(
     let pools = steps
         .iter()
         .any(is_active_step)
-        .then(|| StepPools::now(conn));
+        .then(|| read_step_pools(conn));
     for step in steps {
         let attempt = attempts
             .get(&step.id)
@@ -652,7 +664,7 @@ fn format_run_detail(
             out.push_str(&format!("    child_run_id: {child}\n"));
         }
         if let Some(pools) = pools.as_ref().filter(|_| is_active_step(step)) {
-            let pool = step_pool_name(conn, pools, step);
+            let pool = step_pool_name(conn, pools.as_ref(), step);
             out.push_str(&format!("    pool: {pool}\n"));
         }
         // Reads the step's log, so only for running agent steps.

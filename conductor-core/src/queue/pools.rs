@@ -111,19 +111,37 @@ fn holder_label(conn: &Connection, config: &Config, holder: &Holder) -> Option<S
                 run_id.clone()
             });
             let about = run_about(conn, config, &root);
-            match (ticket_of(&about), about.workflow, about.repo) {
-                (Some(ticket), Some(workflow), _) => Some(format!("{ticket} ({workflow})")),
-                (Some(ticket), None, _) => Some(ticket),
-                (None, Some(workflow), Some(repo)) => Some(format!("{workflow} in {repo}")),
-                (None, workflow, _) => workflow,
-            }
+            run_label(
+                about.repo.as_deref(),
+                about.ticket.as_deref(),
+                about.workflow.as_deref(),
+            )
         }
     }
 }
 
+/// How a run is named: `alpha#41 (ticket-to-pr)`, or `ticket-to-pr in alpha` without a ticket,
+/// or the workflow alone. `None` when no workflow is known and there is no ticket.
+pub(crate) fn run_label(
+    repo: Option<&str>,
+    ticket: Option<&str>,
+    workflow: Option<&str>,
+) -> Option<String> {
+    match (ticket_name(repo, ticket), workflow, repo) {
+        (Some(ticket), Some(workflow), _) => Some(format!("{ticket} ({workflow})")),
+        (Some(ticket), None, _) => Some(ticket),
+        (None, Some(workflow), Some(repo)) => Some(format!("{workflow} in {repo}")),
+        (None, workflow, _) => workflow.map(str::to_string),
+    }
+}
+
 fn ticket_of(about: &RequestAbout) -> Option<String> {
-    let (repo, ticket) = (about.repo.as_ref()?, about.ticket.as_ref()?);
-    Some(format!("{repo}#{ticket}"))
+    ticket_name(about.repo.as_deref(), about.ticket.as_deref())
+}
+
+/// `alpha#41`: the ticket in its repo.
+fn ticket_name(repo: Option<&str>, ticket: Option<&str>) -> Option<String> {
+    Some(format!("{}#{}", repo?, ticket?))
 }
 
 /// Every pool at `now`, without the running steps in no pool.
@@ -313,6 +331,28 @@ impl From<OpError> for ConductorError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_is_named_by_its_ticket_workflow_and_repo() {
+        let label = super::run_label;
+        assert_eq!(
+            label(Some("alpha"), Some("41"), Some("ticket-to-pr")).as_deref(),
+            Some("alpha#41 (ticket-to-pr)")
+        );
+        assert_eq!(
+            label(Some("alpha"), Some("41"), None).as_deref(),
+            Some("alpha#41")
+        );
+        assert_eq!(
+            label(Some("alpha"), None, Some("review-pr")).as_deref(),
+            Some("review-pr in alpha")
+        );
+        assert_eq!(
+            label(None, None, Some("review-pr")).as_deref(),
+            Some("review-pr")
+        );
+        assert_eq!(label(None, None, None), None);
+    }
+
     use runkon_pool::{PoolSpec, PoolStore as _};
 
     use super::*;

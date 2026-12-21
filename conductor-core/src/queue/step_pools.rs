@@ -19,6 +19,7 @@
 //! keeps its own wait reason.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 use chrono::Utc;
 use runkon_ops::PoolView;
@@ -31,6 +32,7 @@ use super::store::{find_item, Stores};
 use crate::config::Config;
 use crate::error::Result;
 use crate::needs_you::run_about;
+use crate::waits::root_run_id;
 use crate::workflow::ANCESTORS_CTE;
 
 /// A running step that holds no place and works under none: `none` in a pool view.
@@ -51,6 +53,16 @@ pub struct UnpooledStep {
     pub since: String,
 }
 
+impl UnpooledStep {
+    /// The run as a person names it, the way a pool's holder is named: `alpha#41 (ticket-to-pr)`.
+    /// Empty when nothing is known about the run.
+    pub fn label(&self) -> String {
+        let workflow = Some(self.workflow.as_str()).filter(|w| !w.is_empty());
+        super::pools::run_label(self.repo.as_deref(), self.ticket.as_deref(), workflow)
+            .unwrap_or_default()
+    }
+}
+
 /// The places of the pools, read once, to find the pool of many steps.
 #[derive(Debug, Default)]
 pub struct StepPools {
@@ -62,6 +74,9 @@ pub struct StepPools {
     held: HashMap<String, String>,
     /// The pool of each run tree that works under a queue item's place, by its root run.
     trees: HashMap<String, String>,
+    /// The ancestry of each run asked about, the run first and its root last, so that a run with
+    /// many steps is looked up once.
+    ancestry: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl StepPools {
@@ -96,16 +111,10 @@ impl StepPools {
         Ok(pools)
     }
 
-    /// [`Self::read`] with the pools as they are now. A database whose pools can't be read gives
-    /// no places: every step is then in none.
-    pub fn now(conn: &Connection) -> Self {
-        let read = Stores::on(conn)
-            .and_then(|stores| stores.pool_views(Utc::now()))
-            .and_then(|views| Self::read(conn, &views));
-        read.unwrap_or_else(|e| {
-            tracing::warn!("step pools: reading the pools failed: {e}");
-            Self::default()
-        })
+    /// [`Self::read`] with the pools as they are now. A database whose pools can't be read is an
+    /// error: a step is then in an unknown pool, not in none.
+    pub fn now(conn: &Connection) -> Result<Self> {
+        Self::read(conn, &pool_views_now(conn)?)
     }
 
     /// The pool the step `step` of the run `run_id` is in, or `None`.
@@ -118,11 +127,27 @@ impl StepPools {
             return Ok(None);
         }
         // The run itself first, its root last.
-        let up = ancestors(conn, run_id)?;
+        let up = self.ancestry(conn, run_id)?;
         let ancestor = up.iter().skip(1).find_map(|id| self.held.get(id));
         let root = up.last().map_or(run_id, String::as_str);
         Ok(ancestor.or_else(|| self.trees.get(root)).cloned())
     }
+
+    /// [`ancestors`] of `run_id`, found once.
+    fn ancestry(&self, conn: &Connection, run_id: &str) -> Result<Vec<String>> {
+        let cache = || self.ancestry.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(up) = cache().get(run_id) {
+            return Ok(up.clone());
+        }
+        let up = ancestors(conn, run_id)?;
+        cache().insert(run_id.to_string(), up.clone());
+        Ok(up)
+    }
+}
+
+/// The pools as they are now.
+fn pool_views_now(conn: &Connection) -> Result<Vec<PoolView>> {
+    Stores::on(conn).and_then(|stores| stores.pool_views(Utc::now()))
 }
 
 /// The pool of each running or waiting step of `steps`, by run id and step name, as
@@ -142,12 +167,14 @@ pub fn step_pools(
         .collect()
 }
 
+/// A running step in no pool: its run's id, its name and when it started.
+pub type UnpooledKey = (String, String, String);
+
 /// Every running step that is in no pool, of every run that hasn't ended (dry runs left out),
-/// ordered by when it started. A `call workflow` or `foreach` step is left out: its child runs'
-/// steps are the ones that run.
-pub fn unpooled_steps(conn: &Connection, views: &[PoolView]) -> Result<Vec<UnpooledStep>> {
+/// ordered by when it started, without who it is for. A `call workflow` or `foreach` step is
+/// left out: its child runs' steps are the ones that run.
+pub fn unpooled_keys(conn: &Connection, views: &[PoolView]) -> Result<Vec<UnpooledKey>> {
     let pools = StepPools::read(conn, views)?;
-    let config = Config::default();
     let mut stmt = conn.prepare(
         "SELECT s.workflow_run_id, s.step_name, COALESCE(s.started_at, r.started_at)
          FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id
@@ -168,36 +195,42 @@ pub fn unpooled_steps(conn: &Connection, views: &[PoolView]) -> Result<Vec<Unpoo
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
-    for (run_id, step, since) in running {
-        if pools.pool_of(conn, &run_id, &step)?.is_some() {
-            continue;
+    for key in running {
+        if pools.pool_of(conn, &key.0, &key.1)?.is_none() {
+            out.push(key);
         }
-        let root = ancestors(conn, &run_id)?
-            .pop()
-            .unwrap_or_else(|| run_id.clone());
-        let about = run_about(conn, &config, &root);
-        out.push(UnpooledStep {
-            repo: about.repo,
-            ticket: about.ticket,
-            workflow: about.workflow.unwrap_or_default(),
-            run_id,
-            step,
-            since,
-        });
     }
     Ok(out)
 }
 
-/// [`unpooled_steps`] with the pools as they are now. A database whose pools can't be read has
-/// every running step in none.
+/// [`unpooled_keys`] with the pools as they are now, for a watcher that only compares them.
+pub fn unpooled_keys_now(conn: &Connection) -> Result<Vec<UnpooledKey>> {
+    unpooled_keys(conn, &pool_views_now(conn)?)
+}
+
+/// [`unpooled_keys`], each with the repo, ticket and workflow it is for.
+pub fn unpooled_steps(conn: &Connection, views: &[PoolView]) -> Result<Vec<UnpooledStep>> {
+    let config = Config::default();
+    unpooled_keys(conn, views)?
+        .into_iter()
+        .map(|(run_id, step, since)| {
+            let about = run_about(conn, &config, &root_run_id(conn, &run_id)?);
+            Ok(UnpooledStep {
+                repo: about.repo,
+                ticket: about.ticket,
+                workflow: about.workflow.unwrap_or_default(),
+                run_id,
+                step,
+                since,
+            })
+        })
+        .collect()
+}
+
+/// [`unpooled_steps`] with the pools as they are now. A database whose pools can't be read is
+/// an error, not every step in none.
 pub fn unpooled_steps_now(conn: &Connection) -> Result<Vec<UnpooledStep>> {
-    let views = Stores::on(conn)
-        .and_then(|stores| stores.pool_views(Utc::now()))
-        .unwrap_or_else(|e| {
-            tracing::warn!("unpooled steps: reading the pools failed: {e}");
-            Vec::new()
-        });
-    unpooled_steps(conn, &views)
+    unpooled_steps(conn, &pool_views_now(conn)?)
 }
 
 /// `run_id` and its ancestors, the root last.
@@ -390,6 +423,14 @@ mod tests {
         );
         assert_eq!(unpooled_steps_now(&db.conn).unwrap(), unpooled);
 
+        // The keys-only list is the same steps, without who they are for.
+        let keys: Vec<UnpooledKey> = unpooled
+            .iter()
+            .map(|s| (s.run_id.clone(), s.step.clone(), s.since.clone()))
+            .collect();
+        assert_eq!(unpooled_keys_now(&db.conn).unwrap(), keys);
+        assert_eq!(unpooled[1].label(), "review-pr");
+
         // A step that ends leaves the list.
         db.conn
             .execute(
@@ -398,5 +439,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unpooled_steps(&db.conn, &db.views()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_run_with_many_steps_is_looked_up_once() {
+        let db = db();
+        db.running_run("parent", "ticket-to-pr", None);
+        db.running_run("child", "verify-loop", Some("parent"));
+        assert!(db.take(&PoolKey::new("simulator"), Holder::run("parent", "tests")));
+        let pools = StepPools::read(&db.conn, &db.views()).unwrap();
+        assert_eq!(
+            pools.pool_of(&db.conn, "child", "a").unwrap().as_deref(),
+            Some("simulator")
+        );
+        // A second step of the run is answered without the database: the run row is gone.
+        db.conn
+            .execute("UPDATE workflow_runs SET parent_workflow_run_id = NULL", [])
+            .unwrap();
+        assert_eq!(
+            pools.pool_of(&db.conn, "child", "b").unwrap().as_deref(),
+            Some("simulator")
+        );
     }
 }

@@ -396,7 +396,9 @@ account for every running ticket (#4189):
   `conductor_queue_pool_list` list the running steps in no pool beside `pools`, oldest first, each
   with `repo`, `ticket` (`null` without one), `workflow` (the root run's), `run_id` (the step's own
   run), `step` and `since`. `queue pool list` prints them last, under `Unpooled (running, no pool)`.
-  Runs started outside the queue are in it too, unless they hold a place.
+  Runs started outside the queue are in it too, unless they hold a place. When the pools or the
+  steps can't be read, the request fails (`GET /api/pools` answers 500) and the run views show the
+  step's pool as `unknown` (MCP) or fail: `none` is only ever a step that is in no pool.
 - **`pools_changed`** also comes when a step in no pool starts or ends.
 - **Waits that aren't for a place** keep their own wait reasons: a step at a gate, a run held for the
   usage limit or for a merge ahead isn't running, so it is in neither list. A run suspended for a

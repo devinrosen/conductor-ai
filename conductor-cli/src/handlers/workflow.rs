@@ -720,7 +720,7 @@ fn active_json(
     let pools = if steps.is_empty() {
         StepPools::default()
     } else {
-        StepPools::now(conn)
+        StepPools::now(conn)?
     };
     let with_wait = |run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(run)?;
@@ -1474,7 +1474,11 @@ pub fn handle_workflow(
                         )
                     };
                     // The pool of each running or waiting step (#4189), read once.
-                    let pools = steps.iter().any(is_active).then(|| StepPools::now(conn));
+                    let pools = steps
+                        .iter()
+                        .any(is_active)
+                        .then(|| StepPools::now(conn))
+                        .transpose()?;
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {

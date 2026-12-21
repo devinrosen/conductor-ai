@@ -26,7 +26,7 @@ use conductor_core::notify::{
     NOTIFY_MAX_AGE_SECS,
 };
 use conductor_core::queue::assignments::{list_assignments, Assignment};
-use conductor_core::queue::step_pools::unpooled_steps_now;
+use conductor_core::queue::step_pools::unpooled_keys_now;
 use conductor_core::queue::{self, outside, runner, QueueStatus};
 use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
@@ -281,12 +281,9 @@ impl PoolKeeper {
         let changed = self.last.as_ref().is_some_and(|last| *last != assignments);
         self.last = Some(assignments);
         // A failed read is logged and changes nothing, so it can't hide an assignment's change.
-        let steps_changed = match unpooled_steps_now(conn) {
+        let steps_changed = match unpooled_keys_now(conn) {
             Ok(steps) => {
-                let steps: HashSet<_> = steps
-                    .into_iter()
-                    .map(|step| (step.run_id, step.step, step.since))
-                    .collect();
+                let steps: HashSet<_> = steps.into_iter().collect();
                 let changed = self.unpooled.as_ref().is_some_and(|last| *last != steps);
                 self.unpooled = Some(steps);
                 changed

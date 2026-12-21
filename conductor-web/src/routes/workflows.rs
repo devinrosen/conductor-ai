@@ -123,23 +123,18 @@ pub struct ActiveStep {
     pool: Option<String>,
 }
 
-/// `steps`, each with its pool in `pools`. A lookup that fails is logged and gives none, so it
-/// can't fail the run.
+/// `steps`, each with its pool in `pools`. A lookup that fails is an error: the pool of a step
+/// is `null` only when it is in none.
 fn with_pools(
     db: &rusqlite::Connection,
     pools: &StepPools,
     steps: Vec<WorkflowRunStep>,
-) -> Vec<ActiveStep> {
+) -> conductor_core::error::Result<Vec<ActiveStep>> {
     steps
         .into_iter()
         .map(|step| {
-            let pool = pools
-                .pool_of(db, &step.workflow_run_id, &step.step_name)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(run_id = %step.workflow_run_id, "step pool lookup failed: {e}");
-                    None
-                });
-            ActiveStep { step, pool }
+            let pool = pools.pool_of(db, &step.workflow_run_id, &step.step_name)?;
+            Ok(ActiveStep { step, pool })
         })
         .collect()
 }
@@ -501,8 +496,13 @@ pub async fn list_all_workflow_runs_handler(
     let step_pools = if steps_by_run.is_empty() {
         StepPools::default()
     } else {
-        StepPools::now(&db)
+        StepPools::now(&db)?
     };
+    // Each active step with its pool, before the runs are built.
+    let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
+    for (run_id, steps) in &steps_by_run {
+        pooled_by_run.insert(run_id.clone(), with_pools(&db, &step_pools, steps.clone())?);
+    }
 
     // Build slug lookup maps for repo_slug / worktree_slug enrichment
     let repo_slug_map: HashMap<String, String> = RepoManager::new(&db, &config)
@@ -589,7 +589,7 @@ pub async fn list_all_workflow_runs_handler(
             let current_step = current.map(|s| s.position + 1); // 1-indexed
             let current_step_name = current.map(|s| s.step_name.clone());
             let current_iteration = current.map(|s| s.iteration);
-            let active_steps = with_pools(&db, &step_pools, active_steps);
+            let active_steps = pooled_by_run.remove(&run.id).unwrap_or_default();
 
             // Compute total_steps and max_iterations from definition_snapshot
             let def: Option<WorkflowDef> = run.definition_snapshot.as_deref().and_then(|snap| {
@@ -720,7 +720,7 @@ pub async fn get_workflow_run(
     let active_steps = if steps.is_empty() {
         Vec::new()
     } else {
-        with_pools(&db, &StepPools::now(&db), steps)
+        with_pools(&db, &StepPools::now(&db)?, steps)?
     };
     let wait = run_wait_for(&db, &run);
     let person_request = person_of(&wait);
