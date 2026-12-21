@@ -131,6 +131,10 @@ pub enum ConductorError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// A dismissal of a run that has not ended (#4078). Nothing was written.
+    #[error("{0}")]
+    RunNotDismissable(String),
+
     #[error("unknown ticket source type: {0} (supported: github, jira)")]
     UnknownSourceType(String),
 
@@ -231,6 +235,7 @@ impl ConductorError {
             Self::UnknownSourceType(_) => 43,
             Self::Notification(_) => 70,
             Self::UsageAdmissionRefused(_) => 71,
+            Self::RunNotDismissable(_) => 72,
         }
     }
 }
@@ -257,6 +262,7 @@ mod tests {
             ConductorError::TicketNotFound { id: "t".into() },
             ConductorError::TicketAlreadyLinked,
             ConductorError::InvalidInput("bad".into()),
+            ConductorError::RunNotDismissable("live".into()),
             ConductorError::QueueRetryRefused(Box::new(crate::queue::RetryRefusal {
                 reason: crate::queue::RetryRefusalReason::NotFailed,
                 message: "refused".into(),

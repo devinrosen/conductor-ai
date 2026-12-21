@@ -737,6 +737,7 @@ fn test_list_all_workflow_runs_filtered_paginated_status_filter() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -752,6 +753,7 @@ fn test_list_all_workflow_runs_filtered_paginated_status_filter() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -789,6 +791,7 @@ fn test_list_all_workflow_runs_filtered_paginated_offset() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -803,6 +806,7 @@ fn test_list_all_workflow_runs_filtered_paginated_offset() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -5181,4 +5185,131 @@ fn test_cancel_run_keeps_its_reason_when_the_engine_ends_the_run_first() {
     assert_eq!(seen, "cancelling");
     assert_eq!(run.status, WorkflowRunStatus::Cancelled);
     assert_eq!(run.result_summary.as_deref(), Some("abort"));
+}
+
+// ---------- purge_runs tests (#4078) ----------
+
+fn purge_test_status(conn: &Connection, run_id: &str, status: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = ?1 WHERE id = ?2",
+        rusqlite::params![status, run_id],
+    )
+    .unwrap();
+}
+
+fn purge_test_child(conn: &Connection, parent_run_id: &str) -> ConductorWorkflowRun {
+    let agent = AgentManager::new(conn)
+        .create_run(Some("w1"), "workflow", None)
+        .unwrap();
+    crate::workflow::create_workflow_run_with_targets(
+        conn,
+        "child-wf",
+        Some("w1"),
+        None,
+        None,
+        &agent.id,
+        false,
+        "manual",
+        None,
+        Some(parent_run_id),
+        None,
+    )
+    .unwrap()
+}
+
+fn run_exists(conn: &Connection, run_id: &str) -> bool {
+    crate::workflow::get_workflow_run(conn, run_id)
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn test_purge_runs_deletes_only_the_named_run() {
+    let conn = setup_db();
+    let (_p1, gone) = make_workflow_run(&conn);
+    let (_p2, kept) = make_workflow_run(&conn);
+    purge_test_status(&conn, &gone.id, "stopped");
+    purge_test_status(&conn, &kept.id, "stopped");
+
+    let n = crate::workflow::purge_runs(&conn, &[gone.id.as_str()], false).unwrap();
+    assert_eq!(n, 1);
+    assert!(!run_exists(&conn, &gone.id));
+    assert!(run_exists(&conn, &kept.id), "the sibling run stays");
+}
+
+#[test]
+fn test_purge_runs_deletes_child_runs_and_dry_run_counts_them() {
+    let conn = setup_db();
+    let (_p, parent) = make_workflow_run(&conn);
+    let child = purge_test_child(&conn, &parent.id);
+    purge_test_status(&conn, &parent.id, "failed");
+    purge_test_status(&conn, &child.id, "failed");
+
+    let n = crate::workflow::purge_runs(&conn, &[parent.id.as_str()], true).unwrap();
+    assert_eq!(n, 2, "the dry-run count includes the child run");
+    assert!(run_exists(&conn, &parent.id), "a dry run deletes nothing");
+    assert!(run_exists(&conn, &child.id));
+
+    // Naming the child too doesn't count it twice.
+    let n = crate::workflow::purge_runs(&conn, &[parent.id.as_str(), child.id.as_str()], false)
+        .unwrap();
+    assert_eq!(n, 2);
+    assert!(!run_exists(&conn, &parent.id));
+    assert!(!run_exists(&conn, &child.id));
+}
+
+#[test]
+fn test_purge_runs_accepts_needs_resume() {
+    let conn = setup_db();
+    let (_p, run) = make_workflow_run(&conn);
+    purge_test_status(&conn, &run.id, "needs_resume");
+    assert_eq!(
+        crate::workflow::purge_runs(&conn, &[run.id.as_str()], false).unwrap(),
+        1
+    );
+    assert!(!run_exists(&conn, &run.id));
+}
+
+#[test]
+fn test_purge_runs_refuses_a_live_run_and_deletes_nothing() {
+    let conn = setup_db();
+    for status in ["pending", "running", "waiting", "cancelling"] {
+        let (_p1, ended) = make_workflow_run(&conn);
+        let (_p2, live) = make_workflow_run(&conn);
+        purge_test_status(&conn, &ended.id, "completed");
+        purge_test_status(&conn, &live.id, status);
+
+        let err = crate::workflow::purge_runs(&conn, &[ended.id.as_str(), live.id.as_str()], false)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::ConductorError::InvalidInput(_)),
+            "{status}: {err}"
+        );
+        assert!(run_exists(&conn, &ended.id), "{status}: nothing is deleted");
+        assert!(run_exists(&conn, &live.id), "{status}");
+    }
+}
+
+#[test]
+fn test_purge_runs_refuses_a_run_with_a_live_child() {
+    let conn = setup_db();
+    let (_p, parent) = make_workflow_run(&conn);
+    let child = purge_test_child(&conn, &parent.id);
+    purge_test_status(&conn, &parent.id, "failed");
+    purge_test_status(&conn, &child.id, "running");
+
+    let err = crate::workflow::purge_runs(&conn, &[parent.id.as_str()], false).unwrap_err();
+    assert!(err.to_string().contains(&child.id), "{err}");
+    assert!(run_exists(&conn, &parent.id));
+    assert!(run_exists(&conn, &child.id));
+}
+
+#[test]
+fn test_purge_runs_unknown_id_is_not_found() {
+    let conn = setup_db();
+    let err = crate::workflow::purge_runs(&conn, &["no-such-run"], false).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::ConductorError::WorkflowRunNotFound { .. }
+    ));
 }

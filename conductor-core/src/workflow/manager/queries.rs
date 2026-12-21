@@ -49,6 +49,13 @@ const TOP_LEVEL_FILTER: &str = concat!("(:top_level_only = 0 OR ", top_level_pre
 /// Predicate (bound by `:include_dry_run`) that hides dry-run runs: `validate --dry-run`
 /// smokes (and their child runs, which carry `dry_run = 1` too) and runs started with
 /// `dry_run`. Qualified so it works both with and without the `worktrees` join.
+/// A run that is not dismissed (#4078): the one predicate every run list shares.
+const NOT_DISMISSED: &str = "workflow_runs.dismissed = 0";
+
+/// The `:exclude_dismissed` switch around [`NOT_DISMISSED`], for the queries that bind it.
+fn dismissed_filter() -> String {
+    format!("(:exclude_dismissed = 0 OR {NOT_DISMISSED})")
+}
 const DRY_RUN_FILTER: &str = "(:include_dry_run = 1 OR workflow_runs.dry_run = 0)";
 
 /// Predicate for lists that never show dry-run runs (no `include_dry_run` opt-in).
@@ -65,6 +72,8 @@ pub struct RunListFlags {
     pub top_level_only: bool,
     /// Include dry-run runs and their child runs.
     pub include_dry_run: bool,
+    /// Leave out runs whose `dismissed` flag is set (#4078).
+    pub exclude_dismissed: bool,
 }
 
 /// SQL fragment that filters to runs whose worktree is active or which have no worktree.
@@ -600,9 +609,11 @@ pub fn list_workflow_runs_by_repo_id_filtered(
                    AND (:status IS NULL OR workflow_runs.status = :status) \
                    AND {TOP_LEVEL_FILTER} \
                    AND {DRY_RUN_FILTER} \
-                 ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
+                   AND {dismissed} \
+                 ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset",
+            dismissed = dismissed_filter()
         ),
-        named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
+        named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":exclude_dismissed": flags.exclude_dismissed, ":limit": limit as i64, ":offset": offset as i64 },
     )
 }
 
@@ -627,9 +638,11 @@ pub fn list_workflow_runs_filtered_paginated(
                    AND (:status IS NULL OR status = :status) \
                    AND {TOP_LEVEL_FILTER} \
                    AND {DRY_RUN_FILTER} \
-                 ORDER BY started_at DESC LIMIT :limit OFFSET :offset"
+                   AND {dismissed} \
+                 ORDER BY started_at DESC LIMIT :limit OFFSET :offset",
+            dismissed = dismissed_filter()
         ),
-        named_params! { ":worktree_id": worktree_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
+        named_params! { ":worktree_id": worktree_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":exclude_dismissed": flags.exclude_dismissed, ":limit": limit as i64, ":offset": offset as i64 },
     )
 }
 
@@ -722,6 +735,7 @@ pub fn list_active_workflow_runs(
             top_level_only: false,
             limit: 500,
             offset: 0,
+            exclude_dismissed: false,
         },
     )
 }
@@ -758,6 +772,7 @@ pub fn list_all_workflow_runs_filtered_paginated(
             include_inactive: flags.include_inactive,
             include_dry_run: flags.include_dry_run,
             top_level_only: flags.top_level_only,
+            exclude_dismissed: flags.exclude_dismissed,
             limit,
             offset,
         },
@@ -970,6 +985,7 @@ pub fn list_active_workflow_runs_for_repo(
             top_level_only: false,
             limit: 500,
             offset: 0,
+            exclude_dismissed: false,
         },
     )
 }
@@ -1034,6 +1050,8 @@ pub struct WorkflowRunListFilter<'a> {
     pub include_dry_run: bool,
     /// Drop child runs (those with a parent workflow run) before `limit`/`offset` apply.
     pub top_level_only: bool,
+    /// Leave out runs whose `dismissed` flag is set, before `limit`/`offset` apply (#4078).
+    pub exclude_dismissed: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -1097,6 +1115,9 @@ pub fn list_workflow_runs_page(
     }
     if !f.include_dry_run {
         clauses.push(NOT_DRY_RUN.to_string());
+    }
+    if f.exclude_dismissed {
+        clauses.push(NOT_DISMISSED.to_string());
     }
     let where_sql = if clauses.is_empty() {
         "1 = 1".to_string()

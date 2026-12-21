@@ -703,6 +703,9 @@ pub enum WorkflowCommands {
         repo: String,
         /// Filter by worktree slug, branch or path
         worktree: Option<String>,
+        /// Leave out runs dismissed with `conductor workflow dismiss`
+        #[arg(long)]
+        exclude_dismissed: bool,
     },
     /// List available workflow definitions for a repo/worktree
     List {
@@ -950,6 +953,19 @@ pub enum WorkflowCommands {
         /// Workflow run ID
         id: String,
     },
+    /// Dismiss an ended workflow run so lists that leave out dismissed runs drop it (`--undo` to
+    /// clear)
+    #[command(
+        after_help = "Only an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.\nThe run keeps its status and history. A dismissed run can't be resumed until the dismissal is undone with --undo.\nTo delete a run instead, use: conductor workflow purge --run <RUN_ID>"
+    )]
+    Dismiss {
+        /// Workflow run ID
+        #[arg(value_name = "RUN_ID")]
+        id: String,
+        /// Clear the dismissal
+        #[arg(long)]
+        undo: bool,
+    },
     /// Approve a pending human gate
     #[command(
         after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nFind the RUN_ID with: conductor workflow runs <repo>\nFind the step ID with: conductor workflow run-show <RUN_ID>\nThe answer is refused if that gate was already answered, even when a later gate is waiting."
@@ -991,7 +1007,8 @@ pub enum WorkflowCommands {
         /// Feedback text
         feedback: String,
     },
-    /// Delete completed, failed, and cancelled workflow runs
+    /// Delete completed, failed, stopped and cancelled workflow runs, or only the runs named with
+    /// `--run`
     Purge {
         /// Only purge runs for this repo slug
         #[arg(long)]
@@ -999,6 +1016,10 @@ pub enum WorkflowCommands {
         /// Filter by status: completed, failed, cancelled, stopped, all (default: all terminal)
         #[arg(long)]
         status: Option<String>,
+        /// Delete only this ended run (completed, failed, stopped, needs_resume or cancelled) and
+        /// its child runs. Repeat to name more runs. A live run is refused
+        #[arg(long = "run", value_name = "RUN_ID", conflicts_with_all = ["repo", "status"])]
+        run: Vec<String>,
         /// Print what would be deleted without deleting
         #[arg(long)]
         dry_run: bool,
@@ -1429,6 +1450,42 @@ mod tests {
             .err()
             .map(|e| e.kind());
         assert_eq!(kind, Some(clap::error::ErrorKind::UnknownArgument));
+    }
+
+    #[test]
+    fn test_workflow_dismiss_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "workflow", "dismiss", "r1"], false),
+            (
+                vec!["conductor", "workflow", "dismiss", "r1", "--undo"],
+                true,
+            ),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Workflow {
+                    command: WorkflowCommands::Dismiss { id, undo },
+                } => assert_eq!((id.as_str(), undo), ("r1", want)),
+                _ => panic!("expected workflow dismiss"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_workflow_purge_run_is_repeatable_and_conflicts_with_filters() {
+        let argv = ["conductor", "workflow", "purge", "--run", "a", "--run", "b"];
+        match Cli::try_parse_from(argv).unwrap().command {
+            Commands::Workflow {
+                command: WorkflowCommands::Purge { run, .. },
+            } => assert_eq!(run, ["a", "b"]),
+            _ => panic!("expected workflow purge"),
+        }
+        for extra in [["--repo", "x"], ["--status", "failed"]] {
+            let argv = ["conductor", "workflow", "purge", "--run", "a"]
+                .into_iter()
+                .chain(extra);
+            let kind = Cli::try_parse_from(argv).err().map(|e| e.kind());
+            assert_eq!(kind, Some(clap::error::ErrorKind::ArgumentConflict));
+        }
     }
 
     #[test]

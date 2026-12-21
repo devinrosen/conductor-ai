@@ -34,6 +34,7 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/workflows/runs` | List workflow runs, newest first, with their active steps and time estimates. | reads | anyone who can reach the server |
 | GET | `/api/workflows/runs/{id}` | Get one workflow run, with the gates waiting in it. | reads | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/cancel` | Cancel a workflow run. | **changes** | anyone who can reach the server |
+| POST | `/api/workflows/runs/{id}/dismiss` | Dismiss an ended workflow run, or undo the dismissal. | **changes** | **localhost only** |
 | POST | `/api/workflows/runs/{id}/gate/approve` | Approve the gate a workflow run is waiting at. | **changes** | **localhost only** |
 | GET | `/api/workflows/runs/{id}/gate/plan` | Read the plan that a run's waiting gate asks to review. | reads | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/gate/reject` | Reject the gate a workflow run is waiting at. | **changes** | **localhost only** |

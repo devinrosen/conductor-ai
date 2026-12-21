@@ -1844,6 +1844,13 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
 
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> HostResult<()> {
         let conn = self.conn()?;
+        // A dismissed run isn't resumable until the dismissal is undone (#4078). Refuse here,
+        // without launching a process that would only fail the same way.
+        if let Some(run) = crate::workflow::get_workflow_run(&conn, run_id).map_err(host_error)? {
+            if let Some(refusal) = crate::workflow::dismissed_run_refusal(&run) {
+                return Err(QueueError::host(refusal));
+            }
+        }
         self.launcher
             .resume_run(&conn, run_id, resume)
             .map_err(host_error)
