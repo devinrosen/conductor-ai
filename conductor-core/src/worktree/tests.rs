@@ -4102,3 +4102,370 @@ fn test_adopt_links_ticket_by_issue_number() {
         .unwrap();
     assert_eq!(wt.ticket_id.as_deref(), Some(ulid.as_str()));
 }
+
+// ---- release worktrees cleaned up after their release PR merges (#4138) ----
+
+/// The release worktree's creation time (conductor's `to_rfc3339` form), and times on either
+/// side of it. The initial commit from `setup_repo_with_remote` is made now, before 2030.
+const REL_CREATED: &str = "2030-01-01T00:00:00+00:00";
+const REL_COMMITTED: &str = "2030-01-02T00:00:00Z";
+const REL_MERGED: &str = "2030-01-03T00:00:00Z";
+const REL_BASE: &str = "release/1.0.0";
+const REL_BRANCH: &str = "chore/release-1.0.0";
+const REL_SLUG: &str = "chore-release-1.0.0";
+
+/// Run git with the author and committer dates set to `date`.
+fn git_dated(args: &[&str], dir: &Path, date: &str) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn has_branch(repo: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(repo)
+        .status()
+        .unwrap()
+        .success()
+}
+
+struct ReleaseWorktree {
+    tmp: TempDir,
+    local: std::path::PathBuf,
+    wt_path: std::path::PathBuf,
+    repo_id: String,
+}
+
+/// Register repo `rel` (default branch `main`), cut `release/1.0.0` from `main` and a worktree
+/// on `chore/release-1.0.0` from it, recorded as created at [`REL_CREATED`]. With `commit`, the
+/// worktree makes the version commit at [`REL_COMMITTED`].
+fn setup_release_worktree(conn: &Connection, config: &Config, commit: bool) -> ReleaseWorktree {
+    let (tmp, _remote, local) = setup_repo_and_register(conn, config, "rel");
+    let repo_id = crate::repo::RepoManager::new(conn, config)
+        .get_by_slug("rel")
+        .unwrap()
+        .id;
+    git(&["branch", REL_BASE, "main"], &local);
+    let wt_path = tmp.path().join("workspaces/rel").join(REL_SLUG);
+    let wt_str = wt_path.to_str().unwrap().to_string();
+    git(
+        &["worktree", "add", &wt_str, "-b", REL_BRANCH, REL_BASE],
+        &local,
+    );
+    git(&["config", "user.email", "test@test.com"], &wt_path);
+    git(&["config", "user.name", "Test"], &wt_path);
+    if commit {
+        fs::write(wt_path.join("VERSION"), "1.0.0").unwrap();
+        git(&["add", "VERSION"], &wt_path);
+        git_dated(&["commit", "-m", "release: 1.0.0"], &wt_path, REL_COMMITTED);
+    }
+    insert_worktree_row(conn, "wt-rel", &repo_id, REL_SLUG, REL_BRANCH, &wt_str);
+    conn.execute(
+        "UPDATE worktrees SET base_branch = :base, created_at = :created WHERE id = 'wt-rel'",
+        named_params! { ":base": REL_BASE, ":created": REL_CREATED },
+    )
+    .unwrap();
+    ReleaseWorktree {
+        tmp,
+        local,
+        wt_path,
+        repo_id,
+    }
+}
+
+fn wt_rel_status(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT status FROM worktrees WHERE id = 'wt-rel'",
+        [],
+        |row| row.get("status"),
+    )
+    .unwrap()
+}
+
+/// A merged PR 42 with head `branch` at `head_oid`, merged at `merged_at`.
+fn release_pr(
+    branch: &'static str,
+    head_oid: String,
+    merged_at: &'static str,
+) -> impl Fn(&str, &[String]) -> std::collections::HashMap<String, crate::github::MergedPr> {
+    move |_, branches| {
+        branches
+            .iter()
+            .filter(|b| b.as_str() == branch)
+            .map(|b| {
+                (
+                    b.clone(),
+                    crate::github::MergedPr {
+                        merged_at: merged_at.into(),
+                        head_oid: head_oid.clone(),
+                        number: Some(42),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+fn no_merged_prs(
+    _: &str,
+    _: &[String],
+) -> std::collections::HashMap<String, crate::github::MergedPr> {
+    std::collections::HashMap::new()
+}
+
+fn cleanup_rel(
+    conn: &Connection,
+    config: &Config,
+    merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, crate::github::MergedPr>,
+) -> super::MergedCleanup {
+    WorktreeManager::new(conn, config)
+        .cleanup_merged_worktrees_with_merge_check(Some("rel"), merge_check, |_, _| Ok(()))
+        .unwrap()
+}
+
+/// A release worktree whose commit is the release PR's head is removed and recorded as
+/// merged with the PR's number, however `main` got the commit; only its own branch goes.
+#[test]
+fn test_cleanup_removes_release_worktree_after_release_pr_merges() {
+    for mode in ["rebase", "merge", "squash"] {
+        let conn = crate::test_helpers::setup_db();
+        let out_dir = TempDir::new().unwrap();
+        let out = out_dir.path().join("out.txt");
+        let config = recording_hook("worktree.removed", &out);
+        let rel = setup_release_worktree(&conn, &config, true);
+        let head = rev_parse(&rel.wt_path, "HEAD");
+
+        // The release commit lands on `main` with a different SHA, or under a merge commit.
+        match mode {
+            "rebase" => git(&["cherry-pick", &head], &rel.local),
+            "merge" => git(&["merge", "--no-ff", "-m", "merge release", &head], &rel.local),
+            _ => {
+                git(&["merge", "--squash", &head], &rel.local);
+                git(&["commit", "-m", "release: 1.0.0 (#42)"], &rel.local);
+            }
+        }
+
+        let result = cleanup_rel(&conn, &config, release_pr(REL_BASE, head, REL_MERGED));
+        assert_eq!(result.cleaned, 1, "{mode}");
+        assert_eq!(wt_rel_status(&conn), "merged", "{mode}");
+        assert!(!rel.wt_path.exists(), "{mode}");
+        assert!(!has_branch(&rel.local, REL_BRANCH), "{mode}");
+        assert!(has_branch(&rel.local, REL_BASE), "{mode}: base branch kept");
+
+        let text = fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("--\n").count(), 1, "{mode}: {text}");
+        assert!(text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=42"), "{mode}: {text}");
+        assert!(text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"), "{mode}: {text}");
+    }
+}
+
+/// Run one pass over a release-based worktree that must stay active and on disk.
+fn assert_release_worktree_kept(
+    case: &str,
+    commit: bool,
+    prepare: impl Fn(&Connection, &ReleaseWorktree) -> String,
+    merged_at: &'static str,
+) {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, commit);
+    let pr_head = prepare(&conn, &rel);
+    let result = cleanup_rel(&conn, &config, release_pr(REL_BASE, pr_head, merged_at));
+    assert_eq!(result.cleaned, 0, "{case}");
+    assert_eq!(wt_rel_status(&conn), "active", "{case}");
+    assert!(rel.wt_path.exists(), "{case}");
+    assert!(has_branch(&rel.local, REL_BRANCH), "{case}");
+}
+
+#[test]
+fn test_cleanup_keeps_ticket_worktree_cut_from_merged_release_branch() {
+    // No commit of its own: HEAD is the release branch tip, made before the worktree.
+    assert_release_worktree_kept(
+        "no own commit",
+        false,
+        |_, rel| rev_parse(&rel.wt_path, "HEAD"),
+        REL_MERGED,
+    );
+    // A commit beyond the PR's head.
+    assert_release_worktree_kept(
+        "extra commit",
+        true,
+        |_, rel| {
+            let pr_head = rev_parse(&rel.wt_path, "HEAD");
+            fs::write(rel.wt_path.join("extra.txt"), "extra").unwrap();
+            git(&["add", "extra.txt"], &rel.wt_path);
+            git(&["commit", "-m", "extra"], &rel.wt_path);
+            pr_head
+        },
+        REL_MERGED,
+    );
+    // Uncommitted changes.
+    assert_release_worktree_kept(
+        "uncommitted changes",
+        true,
+        |_, rel| {
+            fs::write(rel.wt_path.join("VERSION"), "1.0.1").unwrap();
+            rev_parse(&rel.wt_path, "HEAD")
+        },
+        REL_MERGED,
+    );
+    // The PR merged before the worktree was created.
+    assert_release_worktree_kept(
+        "merged before creation",
+        true,
+        |_, rel| rev_parse(&rel.wt_path, "HEAD"),
+        "2029-12-31T00:00:00Z",
+    );
+}
+
+/// A main-based worktree whose base is the default branch isn't matched by a merged PR
+/// whose head is `main`.
+#[test]
+fn test_cleanup_ignores_merged_pr_on_default_branch_base() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    conn.execute(
+        "UPDATE worktrees SET base_branch = 'main' WHERE id = 'wt-rel'",
+        [],
+    )
+    .unwrap();
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    let result = cleanup_rel(&conn, &config, release_pr("main", head, REL_MERGED));
+    assert_eq!(result.cleaned, 0);
+    assert_eq!(wt_rel_status(&conn), "active");
+}
+
+/// A release PR that is open, or closed without a merge, isn't in the merged list.
+#[test]
+fn test_cleanup_keeps_release_worktree_while_release_pr_is_unmerged() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    let result = cleanup_rel(&conn, &config, no_merged_prs);
+    assert_eq!(result.cleaned, 0);
+    assert_eq!(wt_rel_status(&conn), "active");
+    assert!(rel.wt_path.exists());
+}
+
+/// The release run is still live when its PR merges: the worktree stays until a later pass
+/// after the run ends.
+#[test]
+fn test_cleanup_keeps_release_worktree_with_live_run_then_removes_it() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    insert_agent_run(&conn, "ar-rel", "wt-rel", "completed", "2030-01-01T00:00:00Z");
+    conn.execute(
+        "INSERT INTO workflow_runs (id, workflow_name, worktree_id, parent_run_id, status, started_at) \
+         VALUES ('wf-rel', 'release', 'wt-rel', 'ar-rel', 'running', '2030-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    let result = cleanup_rel(
+        &conn,
+        &config,
+        release_pr(REL_BASE, head.clone(), REL_MERGED),
+    );
+    assert_eq!(result.cleaned, 0);
+    assert_eq!(result.kept_for_active_run.len(), 1);
+    assert_eq!(result.kept_for_active_run[0].branch, REL_BRANCH);
+    assert_eq!(wt_rel_status(&conn), "active");
+    assert!(rel.wt_path.exists());
+
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'completed' WHERE id = 'wf-rel'",
+        [],
+    )
+    .unwrap();
+    let result = cleanup_rel(&conn, &config, release_pr(REL_BASE, head, REL_MERGED));
+    assert_eq!(result.cleaned, 1);
+    assert_eq!(wt_rel_status(&conn), "merged");
+    assert!(!rel.wt_path.exists());
+}
+
+/// The base branches join the one lookup per remote, each listed once.
+#[test]
+fn test_cleanup_looks_up_base_branches_in_the_one_call_per_remote() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let rel = setup_release_worktree(&conn, &config, true);
+    // A second worktree on the same release branch.
+    insert_worktree_row(
+        &conn,
+        "wt-other",
+        &rel.repo_id,
+        "feat-other",
+        "feat/other",
+        rel.tmp.path().join("workspaces/rel/feat-other").to_str().unwrap(),
+    );
+    conn.execute(
+        "UPDATE worktrees SET base_branch = :base WHERE id = 'wt-other'",
+        named_params! { ":base": REL_BASE },
+    )
+    .unwrap();
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    let stub = release_pr(REL_BASE, head, REL_MERGED);
+    let calls: std::cell::RefCell<Vec<(String, Vec<String>)>> = Default::default();
+
+    let result = cleanup_rel(&conn, &config, |remote: &str, branches: &[String]| {
+        calls
+            .borrow_mut()
+            .push((remote.to_string(), branches.to_vec()));
+        stub(remote, branches)
+    });
+
+    let calls = calls.into_inner();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let mut branches = calls[0].1.clone();
+    branches.sort();
+    assert_eq!(branches, ["chore/release-1.0.0", "feat/other", "release/1.0.0"]);
+    assert_eq!(result.cleaned, 1);
+}
+
+/// A delete by hand of a release worktree whose PR merged records `merged` with the PR's
+/// number, though the rebased commits on `main` have other SHAs.
+#[test]
+fn test_delete_release_worktree_after_release_pr_merges_is_merged() {
+    let conn = crate::test_helpers::setup_db();
+    let out_dir = TempDir::new().unwrap();
+    let out = out_dir.path().join("out.txt");
+    let config = recording_hook("worktree.removed", &out);
+    let rel = setup_release_worktree(&conn, &config, true);
+    let head = rev_parse(&rel.wt_path, "HEAD");
+    git(&["cherry-pick", &head], &rel.local);
+
+    let wt = WorktreeManager::new(&conn, &config)
+        .delete_with_merge_check("rel", REL_SLUG, |_, branch| {
+            (branch == REL_BASE).then(|| crate::github::MergedPr {
+                merged_at: REL_MERGED.into(),
+                head_oid: head.clone(),
+                number: Some(42),
+            })
+        })
+        .unwrap();
+    assert_eq!(wt.status, WorktreeStatus::Merged);
+    assert!(has_branch(&rel.local, REL_BASE));
+
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"), "{text}");
+    assert!(text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=42"), "{text}");
+}
