@@ -57,4 +57,16 @@ assert_exit 0
 assert_marker has_unpushed_commits
 assert_context_contains "HEAD is detached"
 
+# Two same-named calls in one workflow collide on resume, so the post-rebase push calls the
+# hook from a child workflow.
+case_begin "iterate-pr and its template each call hook-before-push once"
+child="$REPO_ROOT/.conductor/workflows/push-after-lint-fix.wf"
+for f in "$REPO_ROOT/.conductor/workflows/iterate-pr.wf" "$REPO_ROOT/conductor-core/templates/iterate-pr.wft"; do
+  [ -f "$f" ] || continue
+  assert_eq 1 "$(grep -cE '^[[:space:]]*call workflow hook-before-push([[:space:]{]|$)' "$f")" "hook calls in ${f##*/}"
+  assert_eq 1 "$(grep -cE '^[[:space:]]*call workflow push-after-lint-fix([[:space:]{]|$)' "$f")" "child calls in ${f##*/}"
+done
+assert_eq 1 "$(grep -cE '^[[:space:]]*call workflow hook-before-push([[:space:]{]|$)' "$child")" "hook calls in the child"
+assert_eq 1 "$(grep -cE '^[[:space:]]*script push-lint-fix([[:space:]{]|$)' "$child")" "push step in the child"
+
 finish

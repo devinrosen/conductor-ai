@@ -1,0 +1,50 @@
+workflow push-after-lint-fix {
+  meta {
+    title       = "Push After Lint Fix"
+    description = "Run hook-before-push and push what the post-rebase lint-fix committed"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  // The hook's caller values (pipeline/README.md, Hooks). iterate-pr computes them in its
+  // own hook-context-lint-fix step, because a child starts with no prior contexts.
+  inputs {
+    pr_number       default = ""
+    pr_url          default = ""
+    head_sha        default = ""
+    verify_result   default = ""
+    verify_failures default = ""
+    verify_runs     default = ""
+    review_verdict  default = ""
+    review_rounds   default = ""
+    review_blocking default = ""
+    review_summary  default = ""
+    pr_created      default = ""
+  }
+
+  // Extension point: the same hook-before-push that runs before iterate-pr's end-of-cycle push.
+  call workflow hook-before-push {
+    optional = true
+    inputs {
+      pr_number       = "{{pr_number}}"
+      pr_url          = "{{pr_url}}"
+      head_sha        = "{{head_sha}}"
+      verify_result   = "{{verify_result}}"
+      verify_failures = "{{verify_failures}}"
+      verify_runs     = "{{verify_runs}}"
+      review_verdict  = "{{review_verdict}}"
+      review_rounds   = "{{review_rounds}}"
+      review_blocking = "{{review_blocking}}"
+      review_summary  = "{{review_summary}}"
+      pr_created      = "{{pr_created}}"
+    }
+  }
+
+  // Not named push: iterate-pr's loop reads push's markers, and a child's steps reach its
+  // parent's contexts.
+  script push-lint-fix {
+    run = ".conductor/scripts/push"
+    as  = "developer"
+  }
+}

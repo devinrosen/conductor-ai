@@ -53,11 +53,9 @@ workflow iterate-pr {
         run = ".conductor/scripts/unpushed-commits"
       }
       if unpushed-commits.has_unpushed_commits {
-        call workflow hook-before-push { optional = true }
-        script push-lint-fix {
-          run = ".conductor/scripts/push"
-          as  = "developer"
-        }
+        // Runs hook-before-push and pushes. A child workflow, so this one keeps a single
+        // hook-before-push call site.
+        call workflow push-after-lint-fix
       }
     }
 

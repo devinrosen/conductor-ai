@@ -97,8 +97,9 @@ workflow iterate-pr {
             PR_URL         = "{{pr_url}}"
           }
         }
-        call workflow hook-before-push {
-          optional = true
+        // A child workflow, so this one keeps a single hook-before-push call site: two
+        // same-named calls in one workflow collide on resume.
+        call workflow push-after-lint-fix {
           inputs {
             pr_number       = "{{hook_pr_number}}"
             pr_url          = "{{hook_pr_url}}"
@@ -112,10 +113,6 @@ workflow iterate-pr {
             review_summary  = "{{hook_review_summary}}"
             pr_created      = "{{hook_pr_created}}"
           }
-        }
-        script push-lint-fix {
-          run = ".conductor/scripts/push"
-          as  = "developer"
         }
       }
     }
