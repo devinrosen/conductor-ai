@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lib-review-sections.sh — the review body sections submit-review.sh builds (#3665).
 # Source this file: source "$(lib_path lib-review-sections.sh)"
-# Ported from aperture-live-ios's override (aperture#452, #519, #581, #640, #641), so a repo
+# Ported from a downstream iOS repo's override (ios-app#452, #519, #581, #640, #641), so a repo
 # no longer overrides submit-review.sh for them. Pure functions apart from git reads;
 # test-review-sections.sh calls them directly. Bash 3.2 compatible.
 #
@@ -42,7 +42,7 @@
 #   (same file, and the same line or the same reviewer), else into .in_pr_off_diff_findings,
 #   which the review lists as notes instead of filing issues. An incremental re-review sees
 #   only the commits since the last review, so code an earlier commit of the PR added looks
-#   unchanged to it (aperture#640).
+#   unchanged to it (ios-app#640).
 #
 # finding_line_change PREV FILE LINE
 #   Which commit since PREV changed or removed FILE:LINE (the line as it stood in PREV).

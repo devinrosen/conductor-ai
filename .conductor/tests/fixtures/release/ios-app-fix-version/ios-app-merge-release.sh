@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The step of aperture-live-ios's own release-merge (fixture, #3842): refuses a PR head that isn't
+# The step of a downstream iOS repo's own release-merge (fixture, #3842): refuses a PR head that isn't
 # the approved one, runs its checks (`merge-release.py --check`: MARKETING_VERSION matches the
 # branch, main has nothing the branch lacks, no merge commits), then its merge.
 # Env: PR_NUMBER, REPO, APPROVED_HEAD, DRY_RUN.

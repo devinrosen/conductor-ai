@@ -2012,16 +2012,16 @@ mod tests {
 
     #[test]
     fn test_merged_pr_matching_by_number_or_branch() {
-        let json = r#"[{"number":5,"body":"","headRefName":"feat/mob-1-x"},
-                       {"number":6,"body":"","headRefName":"fix/mob-2-y"}]"#;
+        let json = r#"[{"number":5,"body":"","headRefName":"feat/tkt-1-x"},
+                       {"number":6,"body":"","headRefName":"fix/tkt-2-y"}]"#;
         let prs = parse_merged_prs(json).unwrap();
         assert_eq!(merged_pr_matching(&prs, Some(6), None), Some(6));
         assert_eq!(
-            merged_pr_matching(&prs, None, Some("feat/mob-1-x")),
+            merged_pr_matching(&prs, None, Some("feat/tkt-1-x")),
             Some(5)
         );
         assert_eq!(
-            merged_pr_matching(&prs, Some(7), Some("fix/mob-2-y")),
+            merged_pr_matching(&prs, Some(7), Some("fix/tkt-2-y")),
             Some(6),
             "the branch matches when the number doesn't"
         );

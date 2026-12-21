@@ -24,3 +24,11 @@ generate-diagrams = ["repo=conductor-ai"]
 ".conductor/" = ["conductor-core", "conductor-cli"]
 "pipeline/"   = ["conductor-core", "conductor-cli"]
 ".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+
+# The private-name check (#4195): fails when a tracked file's contents or path holds one of the
+# owner's private repo names or ticket keys. It reads the list from $CONDUCTOR_PRIVATE_NAMES or
+# ~/.conductor/private-names.txt and skips without one, so it only runs on the owner's machine.
+# "**" runs it on every PR, Markdown-only ones included.
+[[test_when]]
+paths = ["**"]
+run = "scripts/check-private-names.sh"

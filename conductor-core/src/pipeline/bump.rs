@@ -2587,7 +2587,7 @@ mod tests {
     fn is_base_repo_matches_only_conductor_ai() {
         assert!(is_base_repo("git@github.com:devinrosen/conductor-ai.git"));
         assert!(is_base_repo("https://github.com/devinrosen/conductor-ai"));
-        assert!(!is_base_repo("https://github.com/devinrosen/aperture"));
+        assert!(!is_base_repo("https://github.com/example/ios-app"));
         assert!(!is_base_repo("/local/path"));
     }
 
