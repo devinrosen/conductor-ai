@@ -64,6 +64,33 @@ Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-tar
 
 `CONDUCTOR_CARGO_PRUNE_DAYS=N` sets the age, and `0` turns the prune off. Run it by hand with `--dry-run`, `--days N` or `--target-dir DIR`.
 
+## Building on an unreleased runkon
+
+Each runkon milestone is tried in conductor before runkon publishes it: conductor builds on runkon's `release/X.Y.Z-alpha` branch, so that a gap conductor finds is fixed in runkon first. A ticket of the matching conductor milestone starts it, and a later one ends it once runkon publishes.
+
+**Starting it:**
+
+- Add a `[patch.crates-io]` section to the root `Cargo.toml` that takes every `runkon-*` crate conductor uses from `https://github.com/runkon/runkon`, branch `release/X.Y.Z-alpha`. Point the dev-dependency `runkon-test-support`, which isn't on crates.io, at the same branch in `conductor-core/Cargo.toml`.
+- Leave the version requirements as they are: the branch's crates keep the previous version until runkon's release commit.
+
+**While it lasts:**
+
+- **`Cargo.lock` pins the commit,** so every build uses the same one until someone moves it. To move the pin when a part merges into the branch:
+  1. Run `cargo update -p runkon-queue` (or another runkon crate).
+  2. Check that every `runkon-*` entry in `Cargo.lock` names the same commit, and that no other crate moved.
+  3. Run the full suite (`cargo test --workspace`).
+  4. Commit `Cargo.lock`, with the code the newer commit needs.
+- **Never run such a build against the real home.** The branch can have migrations of runkon's own tables, and conductor's migration of the workflow tables to match, and the installed binaries then refuse the database. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([queue.md](queue.md#running-a-build-from-a-branch-with-a-new-migration), [Schema compatibility](architecture.md#schema-compatibility)). Before such a branch merges, check a copy of a real database backup with its build in a scratch home.
+- **A gap found in runkon** is filed there, in the milestone of the branch.
+- **No release can be cut meanwhile:** `scripts/release/bump.sh` refuses a `[patch]` section ([releasing.md](releasing.md)).
+
+**Ending it,** once runkon has published `X.Y.Z-alpha`:
+
+- Remove the `[patch.crates-io]` section and raise every `runkon-*` requirement to `X.Y.Z-alpha`.
+- Pin `runkon-test-support` to the tag `runkon-flow-vX.Y.Z-alpha` (`bump.sh` accepts a git dependency with a `tag` or `rev`).
+- Check that `Cargo.lock` takes every published `runkon-*` crate from crates.io at one version, and that no other crate moved.
+- Keep this section: only the patch goes.
+
 ## CI and branch rules
 
 GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers.
