@@ -396,34 +396,16 @@ mod tests {
         );
     }
 
-    /// Registers a private repo `secret-app` (acme/secret-app) and a public one `open-lib`
-    /// (devco/open-lib), with a fake visibility source that says so.
     fn private_and_public() -> (
         tempfile::NamedTempFile,
         Conductor,
         conductor_core::private_names::FixedVisibility,
     ) {
-        use conductor_core::private_names::{FixedVisibility, RepoVisibility};
-        use conductor_core::repo::RepoManager;
         let (f, conductor) = make_test_conductor();
-        let mgr = RepoManager::new(&conductor.conn, &conductor.config);
-        mgr.register(
-            "secret-app",
-            "/tmp/secret-app",
-            "git@github.com:acme/secret-app.git",
-            None,
-        )
-        .expect("register private repo");
-        mgr.register(
-            "open-lib",
-            "/tmp/open-lib",
-            "https://github.com/devco/open-lib",
-            None,
-        )
-        .expect("register public repo");
-        let source = FixedVisibility::default()
-            .with("acme/secret-app", RepoVisibility::Private)
-            .with("devco/open-lib", RepoVisibility::Public);
+        let source = conductor_core::test_helpers::register_private_and_public(
+            &conductor.conn,
+            &conductor.config,
+        );
         (f, conductor, source)
     }
 

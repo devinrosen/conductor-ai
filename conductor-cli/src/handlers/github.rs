@@ -111,8 +111,7 @@ fn cwd_target(conductor: &Conductor) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::private_names::{FixedVisibility, RepoVisibility};
-    use conductor_core::repo::RepoManager;
+    use conductor_core::private_names::FixedVisibility;
 
     fn setup() -> (tempfile::NamedTempFile, Conductor, FixedVisibility) {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -120,24 +119,10 @@ mod tests {
             conn: conductor_core::db::open_database(f.path()).unwrap(),
             config: conductor_core::config::Config::default(),
         };
-        let mgr = RepoManager::new(&conductor.conn, &conductor.config);
-        mgr.register(
-            "secret-app",
-            "/tmp/sa",
-            "git@github.com:acme/secret-app.git",
-            None,
-        )
-        .unwrap();
-        mgr.register(
-            "open-lib",
-            "/tmp/ol",
-            "https://github.com/devco/open-lib",
-            None,
-        )
-        .unwrap();
-        let src = FixedVisibility::default()
-            .with("acme/secret-app", RepoVisibility::Private)
-            .with("devco/open-lib", RepoVisibility::Public);
+        let src = conductor_core::test_helpers::register_private_and_public(
+            &conductor.conn,
+            &conductor.config,
+        );
         (f, conductor, src)
     }
 
