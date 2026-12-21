@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod dev;
+pub mod github;
 pub mod mcp;
 pub mod needs_you;
 pub mod notifications;

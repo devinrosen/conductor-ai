@@ -71,6 +71,8 @@ source "$(lib_path lib-trusted-review.sh)"
 source "$(lib_path lib-criteria.sh)"
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -233,6 +235,8 @@ else
   if [ "${EXISTING}" -gt 0 ]; then
     echo "A verification report for ${HEAD_SHA:0:7} is already on PR #${PR_NUMBER}; not posting another." >&2
   else
+    check_text_before_post "${OWNER_REPO}" "${BODY_FILE}" \
+      || fail "did not post the report on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md"
     gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null || fail "could not post the report on PR #${PR_NUMBER}"
   fi
 fi

@@ -1260,3 +1260,30 @@ pub fn assert_worktree_layer_order(
         "a worktree without .conductor/ still finds the checkout's copy"
     );
 }
+
+/// Registers a private repo `secret-app` (acme/secret-app) and a public one `open-lib`
+/// (devco/open-lib), and returns a visibility source that says so.
+pub fn register_private_and_public(
+    conn: &Connection,
+    config: &crate::config::Config,
+) -> crate::private_names::FixedVisibility {
+    use crate::private_names::{FixedVisibility, RepoVisibility};
+    let mgr = crate::repo::RepoManager::new(conn, config);
+    mgr.register(
+        "secret-app",
+        "/tmp/secret-app",
+        "git@github.com:acme/secret-app.git",
+        None,
+    )
+    .expect("register private repo");
+    mgr.register(
+        "open-lib",
+        "/tmp/open-lib",
+        "https://github.com/devco/open-lib",
+        None,
+    )
+    .expect("register public repo");
+    FixedVisibility::default()
+        .with("acme/secret-app", RepoVisibility::Private)
+        .with("devco/open-lib", RepoVisibility::Public)
+}

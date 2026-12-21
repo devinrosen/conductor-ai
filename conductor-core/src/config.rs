@@ -457,6 +457,7 @@ pub struct WebConfig {
 /// short_agent_cache = false
 /// queue_check = false
 /// start_during_merges = true
+/// ticket_prefixes = ["ABC"]
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
@@ -494,6 +495,11 @@ pub struct RepoUserSettings {
     /// "Starting while a merge is pending"). Off unless set to `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_during_merges: Option<bool>,
+    /// Ticket prefixes of this repo's issue tracker, such as `["ABC"]`. When the repo is
+    /// private, `ABC-<n>` counts as one of its names, and text containing it is refused before
+    /// it is posted to a public repo (#4176, `docs/private-names.md`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticket_prefixes: Vec<String>,
 }
 
 impl Config {
@@ -2413,6 +2419,24 @@ url = "https://example.com/hook"
             reread.repos["conductor-ai"].models["implement"],
             "claude-opus-5-5"
         );
+    }
+
+    #[test]
+    fn test_repos_ticket_prefixes_parse_and_survive_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[repos.app]\nticket_prefixes = [\"ABC\", \"XY\"]\n").unwrap();
+        let config = load_config_from(&path).unwrap();
+        assert_eq!(config.repos["app"].ticket_prefixes, vec!["ABC", "XY"]);
+
+        save_config_to(&config, &path).unwrap();
+        let reread = load_config_from(&path).unwrap();
+        assert_eq!(reread.repos["app"].ticket_prefixes, vec!["ABC", "XY"]);
+
+        // Unset, it is left out of the saved file.
+        let none: Config = toml::from_str("[repos.app]\ntrust_hooks = true\n").unwrap();
+        assert!(none.repos["app"].ticket_prefixes.is_empty());
+        assert!(!toml::to_string(&none).unwrap().contains("ticket_prefixes"));
     }
 
     #[test]

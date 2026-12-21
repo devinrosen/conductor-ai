@@ -32,6 +32,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)" || exit 1
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -137,7 +139,10 @@ if [ -z "${updated}" ]; then
 fi
 
 printf '%s\n' "${new_body}" > "${body_file}"
-if gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
+if ! check_text_before_post "" "${body_file}"; then
+  echo "WARNING: did not update the body of PR #${pr}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
+  emit "PR #${pr}'s body names a private registered repo (${CHECK_TEXT_MATCHES}); PR body not updated."
+elif gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
   case "${updated}" in
     *" and "*) emit "Updated the ${updated} sections of PR #${pr}." ;;
     *) emit "Updated the ${updated} section of PR #${pr}." ;;

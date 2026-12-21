@@ -96,6 +96,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 err=$(mktemp)
 trap 'rm -f "$tmp" "$err"' EXIT
@@ -108,6 +110,11 @@ JQ_PROG="$(trusted_author_jq)"' [add // [] | .[] | select(trusted_author($bots) 
 if ! found=$(printf '%s\n' "$comments" | jq -s -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$JQ_PROG" 2>"$err"); then
   echo "ERROR: could not read the comments of issue #${ISSUE_NUMBER}" >&2
   cat "$err" >&2
+  exit 1
+fi
+
+if ! check_text_before_post "$OWNER/$REPO" "$tmp"; then
+  echo "ERROR: not posting the assessment on #${ISSUE_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
   exit 1
 fi
 

@@ -26,6 +26,7 @@ Commands:
   notifications  Manage notification hooks (alias: notify) [aliases: notify]
   session        Interactive Claude Code sessions: open, resume or focus one in tmux
   web            conductor-web settings
+  github         GitHub helpers: check text before it is posted
   help           Print this message or the help of the given subcommand(s)
 
 Options:
@@ -54,3 +55,4 @@ Options:
 | [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |
 | [`conductor session`](session.md) |  | Interactive Claude Code sessions: open, resume or focus one in tmux |
 | [`conductor web`](web.md) |  | conductor-web settings |
+| [`conductor github`](github.md) |  | GitHub helpers: check text before it is posted |

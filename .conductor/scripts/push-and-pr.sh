@@ -4,6 +4,8 @@ set -euo pipefail
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 source "$(lib_path lib-git-retry.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
@@ -119,6 +121,24 @@ case "$ticket_id" in
 esac
 created=0
 link_warning=""
+
+# The title and body are checked before they are posted (#4176): text naming a private
+# registered repo never goes to a public repo. With --fill, gh builds the body from the commits.
+check_file=$(mktemp)
+{
+  [ -z "$pr_title" ] || printf '%s\n\n' "$pr_title"
+  if [ -n "$pr_body" ]; then
+    cat "$pr_body_file"
+  else
+    git log --no-merges --format='%s%n%n%b' "origin/$base..HEAD"
+  fi
+} > "$check_file"
+if ! check_text_before_post "" "$check_file"; then
+  rm -f "$check_file"
+  echo "ERROR: not opening the PR: its title or description names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the plan, the commits or the implement summary (docs/private-names.md) and resume." >&2
+  exit 1
+fi
+rm -f "$check_file"
 
 pr_create_err=$(mktemp)
 if pr_url=$(gh pr create "${pr_args[@]}" 2>"$pr_create_err"); then

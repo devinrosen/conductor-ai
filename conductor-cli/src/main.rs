@@ -104,6 +104,15 @@ fn main() -> Result<()> {
 
     init_tracing();
 
+    // `github check-text` keeps its own exit codes (1 refused, 2 error), so a failure to open the
+    // database must not exit 1.
+    if let Commands::Github { command } = cli.command {
+        let code = handlers::github::handle_github(command);
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+
     // When this process is the child started by `workflow run --background`, a
     // failure before the run starts must reach the parent through the notify
     // pipe: this process's stdout and stderr go to /dev/null.
@@ -223,6 +232,7 @@ fn run(cli: Cli) -> Result<()> {
             &conductor.config,
         )?,
         Commands::Web { .. } => unreachable!("web is dispatched in main()"),
+        Commands::Github { .. } => unreachable!("github is dispatched in main()"),
         Commands::Session { command } => match command {
             SessionCommands::Hook => unreachable!("session hook is dispatched in main()"),
             SessionCommands::Open {

@@ -26,6 +26,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-release-config.sh
 source "$(lib_path lib-release-config.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 refuse() { printf 'FLOW_STOP: release PR: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
@@ -119,6 +121,12 @@ if [ "${DRY_RUN}" = "true" ]; then
   emit '[]' "[dry run] would open the release PR '${TITLE}'; nothing opened." "" ""
   exit 0
 fi
+
+{ printf '%s\n\n' "${TITLE}"; cat "${BODY_FILE}"; } > "${BODY_FILE}.check" \
+  || fail "could not write the text to check"
+check_text_before_post "${REPO}" "${BODY_FILE}.check" \
+  || { rm -f "${BODY_FILE}.check"; fail "not opening the release PR: its notes name a private registered repo (${CHECK_TEXT_MATCHES}); reword them (docs/private-names.md) and resume from write-release-notes"; }
+rm -f "${BODY_FILE}.check"
 
 gh_retry gh pr create --repo "${REPO}" --base "${DEFAULT_BRANCH}" --head "${RELEASE}" \
   --title "${TITLE}" --body-file "${BODY_FILE}" >/dev/null \

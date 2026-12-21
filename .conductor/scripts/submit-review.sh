@@ -84,6 +84,8 @@ source "$(lib_path lib-review-delivery.sh)"
 source "$(lib_path lib-review-sections.sh)"
 # shellcheck source=lib-findings.sh
 source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -361,6 +363,18 @@ fi
 # ---------------------------------------------------------------------------
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
 
+# Check every text this run will post before anything changes on the PR (#4176). The review
+# body and the off-diff and warning issues are built from the whole of PRIOR_OUTPUT (findings,
+# summary, answered replies, decided and unverified findings, suggestions), so every string in
+# it is checked, not a chosen few that could drift from what is posted. A refused or failed
+# check must leave the PR as it was: no earlier review dismissed, no issue filed, no review
+# posted. The check on the built body at step 6 stays as a backstop.
+PRE_CHECK_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r '[.. | strings] | join("\n")')
+if ! check_text_string_before_post "${OWNER_REPO:-}" "${PRE_CHECK_TEXT}"; then
+  echo "No review was posted on PR #${PR_NUMBER}: the findings name a private registered repo (${CHECK_TEXT_MATCHES}). Reword them (docs/private-names.md) and resume. No earlier review was dismissed and no issue was filed." >&2
+  exit 1
+fi
+
 EARLIER_COMMENT_IDS=""
 if [ "${DELIVERY}" = "comment" ]; then
   # Only trusted, not yet folded conductor comments: anyone can post the marker, and folding
@@ -500,6 +514,12 @@ file_review_issue() {
 
 ${MESSAGE}"
 
+  # Text naming a private registered repo isn't filed in a public repo (#4176).
+  if ! check_text_string_before_post "${OWNER_REPO:-}" "${TITLE} (${FILE_LINE_REF})
+${ISSUE_BODY}"; then
+    echo "Warning: did not file ${kind} issue for ${FILE_LINE_REF}: it names a private registered repo (${CHECK_TEXT_MATCHES}) — skipping." >&2
+    return 1
+  fi
   if ! ISSUE_URL=$(gh issue create \
     --title "${TITLE} (${FILE_LINE_REF})" \
     "${LABEL_ARGS[@]}" \
@@ -997,6 +1017,13 @@ REVIEW_BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_body.XXXXXXXXXX")
 REVIEW_REQUEST_FILE=""
 trap 'rm -f "${REVIEW_BODY_FILE}" ${REVIEW_REQUEST_FILE:+"${REVIEW_REQUEST_FILE}"}' EXIT
 echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
+
+# The review is checked before any of the ways below posts it (#4176): text naming a private
+# registered repo never goes to a public repo.
+if ! check_text_before_post "${OWNER_REPO:-}" "${REVIEW_BODY_FILE}"; then
+  echo "No review was posted on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the findings (docs/private-names.md) and resume." >&2
+  exit 1
+fi
 
 # post_formal_review EVENT — post the formal review (APPROVE, REQUEST_CHANGES or COMMENT),
 # anchored to REVIEWED_SHA through the reviews API's commit_id (#3860): `gh pr review` always

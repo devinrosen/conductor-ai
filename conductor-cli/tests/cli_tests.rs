@@ -5770,3 +5770,56 @@ fn web_token_creates_once_then_rotates() {
     assert_ne!(rotated, first);
     assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), rotated);
 }
+
+/// `github check-text` (#4176): exit 1 with a `match:` line for text naming a private registered
+/// repo posted to a public one, 0 for clean text or a private target, 2 for an unknown target.
+/// The visibilities come from a seeded cache file, so `gh` (absent here) is never asked.
+#[test]
+fn github_check_text_exit_codes() {
+    let home = tempfile::tempdir().unwrap();
+    for (url, name) in [
+        ("git@github.com:acme/secret-app.git", "secret-app"),
+        ("https://github.com/devco/open-lib", "open-lib"),
+    ] {
+        let checkout = home.path().join("src").join(name);
+        std::fs::create_dir_all(&checkout).unwrap();
+        conductor_cmd(home.path())
+            .args(["repo", "register", url])
+            .arg("--local-path")
+            .arg(&checkout)
+            .assert()
+            .success();
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    std::fs::create_dir_all(home.path().join("cache")).unwrap();
+    std::fs::write(
+        home.path().join("cache/repo-visibility.json"),
+        format!(
+            r#"{{"acme/secret-app": {{"private": true, "checked_at": "{now}"}},
+                "devco/open-lib": {{"private": false, "checked_at": "{now}"}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let check = |repo: &str, text: &str| {
+        let mut cmd = conductor_cmd(home.path());
+        cmd.args(["github", "check-text", "--repo", repo]);
+        assert_cmd::Command::from_std(cmd)
+            .write_stdin(text.to_string())
+            .assert()
+    };
+    check(
+        "open-lib",
+        "Seen in secret-app (run 01MAD2KSHQ3RBCMGTQSHVAT1FE)",
+    )
+    .code(1)
+    .stdout(predicate::str::contains("match: secret-app"))
+    .stderr(predicate::str::contains(
+        "refused to post to devco/open-lib",
+    ));
+    check("devco/open-lib", "Seen in a downstream app")
+        .code(0)
+        .stdout(predicate::str::is_empty());
+    check("secret-app", "Seen in secret-app").code(0);
+    check("no-such-repo", "anything").code(2);
+}

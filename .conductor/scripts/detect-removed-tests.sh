@@ -43,6 +43,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)" || exit 1
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)" || exit 1
 
 HEADING="## Removed or changed tests"
 
@@ -152,7 +154,9 @@ else
     CONTEXT="${CONTEXT} PR body unchanged."
   else
     printf '%s\n' "${PC_OUT}" > "${BODY_FILE}"
-    if gh_retry gh pr edit "${PR}" --body-file "${BODY_FILE}" >/dev/null; then
+    if ! check_text_before_post "" "${BODY_FILE}"; then
+      body_note "did not edit the body of PR #${PR}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md"
+    elif gh_retry gh pr edit "${PR}" --body-file "${BODY_FILE}" >/dev/null; then
       if [ -n "${SECTION}" ]; then
         CONTEXT="${CONTEXT} Updated the ${HEADING} section of PR #${PR}."
       else

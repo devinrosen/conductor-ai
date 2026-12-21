@@ -15,6 +15,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -86,6 +88,8 @@ fi
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/pr_summary_body.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 printf '%s\n' "${NEW_BODY}" > "${BODY_FILE}"
+check_text_before_post "${OWNER_REPO}" "${BODY_FILE}" \
+  || refuse "the rewritten PR description names a private registered repo (${CHECK_TEXT_MATCHES}); reword it (docs/private-names.md) and re-run verify-and-merge"
 gh_retry gh pr edit "${PR_NUMBER}" --repo "${OWNER_REPO}" --body-file "${BODY_FILE}" >/dev/null \
   || fail "could not update the body of PR #${PR_NUMBER}; nothing was merged"
 emit "${MSG}"

@@ -116,6 +116,35 @@ pub enum Commands {
         #[command(subcommand)]
         command: WebCommands,
     },
+    /// GitHub helpers: check text before it is posted
+    Github {
+        #[command(subcommand)]
+        command: GithubCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GithubCommands {
+    /// Refuse text that names a private registered repo before it is posted to a public repo
+    ///
+    /// Reads the text (an issue, PR body, comment or review) from stdin or --file and searches
+    /// it for the names of every registered repo that is private, or whose visibility gh can't
+    /// read: its slug, owner/name, github.com links to it, an owner whose registered repos are
+    /// all private, and PREFIX-<n> for its [repos.<slug>] ticket_prefixes. A private target is
+    /// never checked. See docs/private-names.md.
+    ///
+    /// Exit codes: 0 when the text may be posted (or the target is private); 1 when it names a
+    /// private repo, with one `match:` line per name on stdout and the reason on stderr; 2 when
+    /// the target or the text can't be read.
+    CheckText {
+        /// The repo the text is posted to: a registered repo slug or owner/name. Default: the
+        /// registered repo containing the current directory, else its origin remote
+        #[arg(long)]
+        repo: Option<String>,
+        /// Read the text from this file instead of stdin
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]

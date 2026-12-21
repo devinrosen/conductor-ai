@@ -2064,6 +2064,21 @@ with, so land config the newer base needs (a `verify.toml` table it adds) after 
 8. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
    it still shows that no hook covers is a gap in the hook points: list it in an issue.
 
+## Private repo names in posts
+
+Every base script that posts to GitHub (an issue, a PR title or description, a comment, a review,
+a squash commit message) passes the text through `conductor github check-text` first, through
+`lib-check-text.sh`'s `check_text_before_post` (#4176). Text that names a private registered repo
+(its slug, `owner/name`, a link to it, an all-private owner, or a `[repos.<slug>] ticket_prefixes`
+key) is refused when the target repo is public or its visibility can't be read, and the step
+fails (or stops) without posting. A conductor older than 0.37.3, or none, posts with a warning;
+any other failure of the check refuses. A repo's own posting script, or an override of a base
+one, should call `check_text_before_post` the same way. The agent briefs that post with `gh` say
+to run the command first, and `test-agent-briefs.sh` fails a posting brief that doesn't. The
+fixture tests set `CHECK_TEXT_CONDUCTOR` to a stub that allows everything (`tests/lib.sh`);
+`test-check-text.sh` shows a refused post. What counts as a name, the cache and how to declare
+ticket prefixes: [docs/private-names.md](../docs/private-names.md).
+
 ## Already-fixed tickets
 
 ticket-to-pr's plan can find that the base branch already meets every acceptance item, for

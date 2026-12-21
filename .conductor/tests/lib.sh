@@ -45,6 +45,16 @@ trap _cleanup EXIT
 _LIB_MAIN_PID=$$
 trap 'exit 1' USR1
 
+# CHECK_TEXT_CONDUCTOR — the command lib-check-text.sh runs before a script posts to GitHub
+# (#4176). It defaults to a stub that allows every text, so the posting fixtures never run a real
+# conductor (which would read the developer's database and ask gh) and a PATH `conductor` stub
+# never sees the call. test-check-text.sh sets its own.
+if [ -z "${CHECK_TEXT_CONDUCTOR:-}" ]; then
+  printf '#!/bin/sh\nexit 0\n' > "$TEST_TMP/check-text-allow"
+  chmod +x "$TEST_TMP/check-text-allow"
+  export CHECK_TEXT_CONDUCTOR="$TEST_TMP/check-text-allow"
+fi
+
 # die MSG — print the FAIL line to stderr and exit the test file with a failure; used when the
 # environment is broken. Called in a subshell, as in `x=$(scratch_dir)`, it stops the whole
 # file, not only the subshell (#3702): it signals the main shell and TERMs every subshell

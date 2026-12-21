@@ -8,6 +8,14 @@ set -euo pipefail
 #      OTHER_ISSUE_REPOS — space-separated owner/name repos an issue may be
 #        routed to with its `repo` field (default: runkon/runkon). Anything
 #        else is filed here with a note, so a diagnosis can't file elsewhere.
+# Each title and body goes through lib-check-text.sh first (#4176): text naming a private
+# registered repo isn't filed in a public repo.
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 ISSUES=$(echo "${PRIOR_OUTPUT}" | jq -c '.issues // []')
 ISSUE_COUNT=$(echo "${ISSUES}" | jq 'length')
@@ -144,7 +152,10 @@ ${DESCRIPTION}
     # The identity this step runs as may not reach the other repo (for
     # example a GitHub App not installed there). Then file here instead, with
     # a note, rather than lose the finding.
-    if [ "${dup}" -eq 2 ] || ! ISSUE_URL=$(gh issue create --repo "${REPO}" \
+    if [ "${dup}" -eq 2 ] \
+        || ! check_text_string_before_post "${REPO}" "${TITLE}
+${ISSUE_BODY}" \
+        || ! ISSUE_URL=$(gh issue create --repo "${REPO}" \
         --title "${TITLE}" --label "workflow-debug" --body "${ISSUE_BODY}"); then
       echo "Warning: could not file '${TITLE}' in ${REPO}; filing in ${THIS_REPO} instead" >&2
       ISSUE_URL=""
@@ -162,6 +173,11 @@ _This belongs in ${REPO}, but filing there failed; recreate it there by hand._"
       echo "Skipping duplicate issue in ${THIS_REPO}: ${TITLE}"
       skipped=$((skipped + 1))
       continue
+    fi
+    if ! check_text_string_before_post "${THIS_REPO}" "${TITLE}
+${ISSUE_BODY}${fallback_note}"; then
+      echo "ERROR: not filing '${TITLE}' in ${THIS_REPO}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
+      exit 1
     fi
     # dup=2: couldn't check. Filing a possible duplicate beats losing the finding.
     if ! ISSUE_URL=$(gh issue create --repo "${THIS_REPO}" \
