@@ -43,6 +43,11 @@ fresh
 echo changed > b.txt
 assert_eq '`b.txt`' "$(dirty_files)" "modified file"
 
+case_begin "a rename lists only the new path, not its source"
+fresh
+git mv b.txt moved.txt
+assert_eq '`moved.txt`' "$(dirty_files)" "renamed file"
+
 case_begin "more than 10 entries are capped with 'and N more'"
 fresh
 for i in 01 02 03 04 05 06 07 08 09 10 11 12 13; do touch "n$i.txt"; done
