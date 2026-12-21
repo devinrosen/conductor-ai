@@ -5259,7 +5259,15 @@ fn queue_wait_exit_codes_and_json() {
     // `--exit-on` picks the events that end the wait (#4174); a timeout always does.
     let exit_on = |events: &str, code: i32| -> serde_json::Value {
         let out = conductor_cmd(home.path())
-            .args(["queue", "wait", "--json", "--repo", "alpha", "--timeout", "0"])
+            .args([
+                "queue",
+                "wait",
+                "--json",
+                "--repo",
+                "alpha",
+                "--timeout",
+                "0",
+            ])
             .args(["--exit-on", events])
             .assert()
             .code(code)

@@ -1531,7 +1531,13 @@ mod tests {
             _ => panic!("expected wait"),
         }
         use conductor_core::queue::QueueWaitEvent;
-        match queue_command(&["wait", "--exit-on", "gate,parked", "--exit-on", "runner-gone"]) {
+        match queue_command(&[
+            "wait",
+            "--exit-on",
+            "gate,parked",
+            "--exit-on",
+            "runner-gone",
+        ]) {
             QueueCommands::Wait { exit_on, .. } => assert_eq!(
                 exit_on,
                 [

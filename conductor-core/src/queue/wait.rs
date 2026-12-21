@@ -2022,7 +2022,10 @@ mod tests {
         let s = wait_for(&f, &NOT_SLOW);
         assert_eq!(s.outcome, QueueWaitOutcome::Parked);
         assert_eq!(s.outcome.exit_code(), 5);
-        assert_eq!(causes(&s), [("alpha#1".to_string(), QueueWaitCause::Parked)]);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
 
         f.gate("alpha#2", "run2", "human_approval", false);
         let s = wait_for(&f, &NOT_SLOW);
@@ -2049,7 +2052,10 @@ mod tests {
         f.park("alpha#1", ParkedFrom::Run, None);
         let s = wait_for(&f, &[QueueWaitEvent::Parked]);
         assert_eq!(s.outcome, QueueWaitOutcome::Parked);
-        assert_eq!(causes(&s), [("alpha#1".to_string(), QueueWaitCause::Parked)]);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
 
         // And the other way round: a gate-only wait passes over the failure.
         f.set(QueueState::Merged, &["alpha#2"]);
@@ -2080,10 +2086,7 @@ mod tests {
     fn exit_on_without_runner_gone_waits_for_the_runner() {
         let f = Fixture::new();
         f.no_runner();
-        assert_eq!(
-            wait_for(&f, &NOT_SLOW).outcome,
-            QueueWaitOutcome::Timeout
-        );
+        assert_eq!(wait_for(&f, &NOT_SLOW).outcome, QueueWaitOutcome::Timeout);
         assert_eq!(
             wait_for(&f, &[QueueWaitEvent::RunnerGone]).outcome,
             QueueWaitOutcome::RunnerGone
@@ -2093,10 +2096,7 @@ mod tests {
     #[test]
     fn a_being_fixed_item_does_not_end_the_wait_until_its_mark_runs_out() {
         let f = Fixture::new();
-        f.set(
-            QueueState::Merged,
-            &["alpha#2", "alpha#3", "beta#9"],
-        );
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
         f.park("alpha#1", ParkedFrom::Run, None);
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Parked);
 
@@ -2113,7 +2113,10 @@ mod tests {
         .unwrap();
         let s = f.wait(&[]);
         assert_eq!(s.outcome, QueueWaitOutcome::Parked);
-        assert_eq!(causes(&s), [("alpha#1".to_string(), QueueWaitCause::Parked)]);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
         assert!(wait_json(&s)["items"][0]["being_fixed"].is_null());
     }
 
@@ -2150,7 +2153,10 @@ mod tests {
         let held = &json["items"][0];
         assert_eq!(held["cause"], "not_ready");
         assert_eq!(held["parked_reason"], "the reason");
-        assert_eq!(held["check"]["questions"], "1. Which API?\n2. Which version?");
+        assert_eq!(
+            held["check"]["questions"],
+            "1. Which API?\n2. Which version?"
+        );
         let gate = &json["items"][1]["waiting_gate"];
         assert_eq!(gate["run_id"], "run2");
         assert_eq!(gate["step_id"], "run2-gate");
@@ -2178,8 +2184,9 @@ mod tests {
         assert!(err.contains("bogus"), "{err}");
         assert!(err.contains("runner-gone"), "{err}");
 
-        let list = QueueWaitEvent::parse_list(&["gate,parked".into(), "done".into(), "gate".into()])
-            .unwrap();
+        let list =
+            QueueWaitEvent::parse_list(&["gate,parked".into(), "done".into(), "gate".into()])
+                .unwrap();
         assert_eq!(
             list,
             [
