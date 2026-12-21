@@ -2070,7 +2070,9 @@ below. A child sees only the inputs it is passed and the host variables
   [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
   commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
   `verify` or its `lint-fix`, fix the cause (commit any change you make to tracked files in the
-  worktree, or `fmt-fix.sh` stops the resumed run) and resume the root run with `--from-step` set to its own step that was running when it stopped,
+  worktree: a later `fmt-fix.sh` step, such as ticket-to-pr's, stops the run on uncommitted
+  ones, and a run that never reaches one leaves them uncommitted) and resume the root run with
+  `--from-step` set to its own step that was running when it stopped,
   which is the outermost call that led to the stop: `workflow:verify` for ticket-to-pr's own
   verify, `workflow:iterate-pr` when the stop was inside iterate-pr. That step starts fresh,
   even when nothing in the worktree changed. Under `verify-and-merge`, push the fix and start a
