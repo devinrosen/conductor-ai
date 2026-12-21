@@ -165,7 +165,7 @@ withhold_var=$(printf '%s\n' "$submit_env" | sed -n 's/^ *REVIEW_NOTICE_WITHHOLD
 [ -n "$notice_var" ] || fail "review-pr.wf's submit-review doesn't pass REVIEW_NOTICE"
 [ -n "$withhold_var" ] || fail "review-pr.wf's submit-review doesn't pass REVIEW_NOTICE_WITHHOLD"
 # Both names must be exported by the pipeline-notice step that runs earlier in review-pr.
-grep -q 'run = ".conductor/scripts/review-notice.sh"' "$WF" || fail "review-pr.wf has no pipeline-notice step"
+grep -q 'run = ".conductor/scripts/review-notice"' "$WF" || fail "review-pr.wf has no pipeline-notice step"
 printf '%s' "$OUT" | jq -e --arg n "$notice_var" --arg w "$withhold_var" 'has($n) and has($w)' >/dev/null \
   || fail "review-notice.sh doesn't export $notice_var and $withhold_var: $OUT"
 given_notice=$(printf '%s' "$OUT" | jq -r --arg n "$notice_var" '.[$n]')
@@ -198,7 +198,7 @@ assert_eq "comment" "$(cat "$stub_out/event" 2>/dev/null)" "override's event"
 
 case_begin "pipeline-notice isn't named review-* and isn't the step right before submit-review"
 WF="$REPO_ROOT/.conductor/workflows/review-pr.wf"
-step=$(awk '/^  *script [a-z-]+ \{/ { name = $2 } /run = ".conductor\/scripts\/review-notice.sh"/ { print name; exit }' "$WF")
+step=$(awk '/^  *script [a-z-]+ \{/ { name = $2 } /run = ".conductor\/scripts\/review-notice"/ { print name; exit }' "$WF")
 assert_eq "pipeline-notice" "$step" "step name"
 prev=$(grep -oE '^  *(script|call|parallel|if|while|gate)[^{]*' "$WF" \
   | awk '/script submit-review/ { print last; exit } { last = $0 }')

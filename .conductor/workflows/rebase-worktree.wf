@@ -8,12 +8,12 @@ workflow rebase-worktree {
   }
 
   script check-mergeability {
-    run = ".conductor/scripts/check-mergeability.sh"
+    run = ".conductor/scripts/check-mergeability"
   }
 
   if check-mergeability.has_conflicts {
     script sync-with-base {
-      run = ".conductor/scripts/sync-with-base.sh"
+      run = ".conductor/scripts/sync-with-base"
       env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
     }
 
@@ -23,7 +23,7 @@ workflow rebase-worktree {
 
     unless sync-with-base.is_up_to_date {
       script push {
-        run = ".conductor/scripts/push-rebased.sh"
+        run = ".conductor/scripts/push-rebased"
         as  = "developer"
       }
     }

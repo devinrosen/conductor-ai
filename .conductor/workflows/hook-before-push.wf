@@ -10,7 +10,7 @@ workflow hook-before-push {
   // Regenerate the schema diagram when a migration changed, so CI's Schema
   // Diagram checks pass on the first run (#3516).
   script schema-diagram {
-    run = ".conductor/scripts/schema-diagram.sh"
+    run = ".conductor/scripts/schema-diagram"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }
 }

@@ -22,7 +22,7 @@ workflow reverify-resolved-base {
   // A failure skips verify-acceptance, and post-resolved-verification reports it as a failed
   // verification.
   script resolved-suites {
-    run     = ".conductor/scripts/merged-suites.sh"
+    run     = ".conductor/scripts/merged-suites"
     env     = { MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
     timeout = 5400
   }
@@ -36,7 +36,7 @@ workflow reverify-resolved-base {
   }
 
   script post-resolved-verification {
-    run = ".conductor/scripts/post-verification.sh"
+    run = ".conductor/scripts/post-verification"
     as  = "reviewer"
     env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }

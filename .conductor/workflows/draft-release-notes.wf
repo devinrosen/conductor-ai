@@ -8,7 +8,7 @@ workflow draft-release-notes {
   }
 
   script fetch-pr-context {
-    run = ".conductor/scripts/fetch-pr-context.sh"
+    run = ".conductor/scripts/fetch-pr-context"
     env = { PR_NUMBER = "{{pr_number}}" }
   }
   call draft-release-notes

@@ -110,6 +110,19 @@ for layer in "" "$override"; do
   assert_jq ".verified_sha_script == \"${layer:-$base}/scripts/verified-sha.sh\""
 done
 
+case_begin "two repo files for verified-sha are named on stderr and the helper is empty (#4127)"
+twice=$(scratch_dir)
+mkdir -p "$twice/scripts"
+cp "$SCRIPTS/verified-sha.sh" "$twice/scripts/"
+cp "$SCRIPTS/verified-sha.sh" "$twice/scripts/verified-sha.py"
+new_repo
+base_moves ui/NewTests.swift
+run_suites report CONDUCTOR_PIPELINE_BASE="$(dirname "$SCRIPTS")" CONDUCTOR_PIPELINE_REPO="$twice"
+assert_exit 0
+assert_stderr_contains "verified-sha.py"
+assert_stderr_contains "verified-sha.sh"
+assert_jq '.verified_sha_script == ""'
+
 case_begin "an unfilled {{merged_from}} counts as no base merge"
 new_repo
 base_moves ui/NewTests.swift

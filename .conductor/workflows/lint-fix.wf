@@ -14,7 +14,7 @@ workflow lint-fix {
   }
 
   script analyze-lint {
-    run = ".conductor/scripts/analyze-lint.sh"
+    run = ".conductor/scripts/analyze-lint"
     env = {
       FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
       LINT_COMPILE_ERRORS = "{{compile_errors}}"
@@ -54,7 +54,7 @@ workflow lint-fix {
       on_max_iter    = fail
 
       script lint-fix-snapshot {
-        run = ".conductor/scripts/lint-fix-progress.sh"
+        run = ".conductor/scripts/lint-fix-progress"
         env = {
           LINT_FIX_MODE  = "snapshot"
           PRIOR_CONTEXTS = "{{prior_contexts}}"
@@ -66,7 +66,7 @@ workflow lint-fix {
       }
 
       script reanalyze-lint {
-        run = ".conductor/scripts/analyze-lint.sh"
+        run = ".conductor/scripts/analyze-lint"
         env = {
       FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
       LINT_COMPILE_ERRORS = "{{compile_errors}}"
@@ -75,7 +75,7 @@ workflow lint-fix {
 
       if reanalyze-lint.has_lint_errors {
         script lint-fix-progress {
-          run = ".conductor/scripts/lint-fix-progress.sh"
+          run = ".conductor/scripts/lint-fix-progress"
           env = {
             LINT_FIX_MODE  = "check"
             PRIOR_CONTEXTS = "{{prior_contexts}}"
@@ -85,7 +85,7 @@ workflow lint-fix {
     } while reanalyze-lint.has_lint_errors
 
     script lint-fix-done {
-      run = ".conductor/scripts/lint-fix-progress.sh"
+      run = ".conductor/scripts/lint-fix-progress"
       env = { LINT_FIX_MODE = "done" }
     }
   }

@@ -41,30 +41,30 @@ workflow review-pr {
 
   // Exports {{base_branch}}, the PR's base, for the steps below and for hook-reviewers.
   script resolve-pr-base {
-    run     = ".conductor/scripts/resolve-pr-base.sh"
+    run     = ".conductor/scripts/resolve-pr-base"
     retries = 1
   }
 
   script fetch-previous-round {
-    run = ".conductor/scripts/fetch-previous-round.sh"
+    run = ".conductor/scripts/fetch-previous-round"
     env = { PR_NUMBER = "{{pr_number}}" TRUSTED_REVIEW_BOTS = "" }
   }
 
   script fetch-plan-decisions {
-    run = ".conductor/scripts/fetch-plan-decisions.sh"
+    run = ".conductor/scripts/fetch-plan-decisions"
     env = { PLAN_DECISIONS = "{{plan_decisions}}" PR_NUMBER = "{{pr_number}}" TRUSTED_REVIEW_BOTS = "" }
   }
 
   script detect-db-migrations {
-    run = ".conductor/scripts/detect-db-migrations.sh"
+    run = ".conductor/scripts/detect-db-migrations"
   }
   script detect-file-types {
-    run = ".conductor/scripts/detect-file-types.sh"
+    run = ".conductor/scripts/detect-file-types"
   }
   // Lists the tests the PR removes, renames, moves or flips, for review-test-coverage. Never
   // name it review-*: the aggregator counts every review-* step as a reviewer.
   script detect-removed-tests {
-    run = ".conductor/scripts/detect-removed-tests.sh"
+    run = ".conductor/scripts/detect-removed-tests"
     env = {
       BASE_BRANCH      = "{{base_branch}}"
       PR_NUMBER        = "{{pr_number}}"
@@ -113,7 +113,7 @@ workflow review-pr {
   }
 
   script fetch-pr-replies {
-    run = ".conductor/scripts/fetch-pr-replies.sh"
+    run = ".conductor/scripts/fetch-pr-replies"
     env = { PR_NUMBER = "{{pr_number}}" TRUSTED_REVIEW_BOTS = "" }
   }
   if fetch-pr-replies.has_replies {
@@ -121,11 +121,11 @@ workflow review-pr {
   }
 
   script review-aggregator {
-    run = ".conductor/scripts/aggregate-reviews.sh"
+    run = ".conductor/scripts/aggregate-reviews"
     env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
   }
   script submit-review {
-    run = ".conductor/scripts/submit-review.sh"
+    run = ".conductor/scripts/submit-review"
     as  = "reviewer"
     env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
   }

@@ -43,7 +43,7 @@ emit() {
 render() {
   local err
   err=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-err.XXXXXX")
-  if RENDERED=$(PR_BODY_SECTION="$1" "$(lib_path pr-body.sh)" 2>"${err}"); then
+  if RENDERED=$(PR_BODY_SECTION="$1" lib_run "$(lib_path pr-body)" 2>"${err}"); then
     RENDER_RC=0
   else
     RENDER_RC=$?

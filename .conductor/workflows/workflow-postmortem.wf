@@ -12,7 +12,7 @@ workflow workflow-postmortem {
   }
 
   script fetch-run-data {
-    run = ".conductor/scripts/fetch-run-data.sh"
+    run = ".conductor/scripts/fetch-run-data"
     env = { RUN_ID = "{{workflow_run_id}}" }
   }
   call analyze-postmortem

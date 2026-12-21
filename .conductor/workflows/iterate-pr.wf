@@ -31,7 +31,7 @@ workflow iterate-pr {
   // steps below (pipeline/README.md, Hooks).
   unless skip_start_hook {
     script hook-context-start {
-      run = ".conductor/scripts/hook-context.sh"
+      run = ".conductor/scripts/hook-context"
       env = {
         PRIOR_CONTEXTS = "{{prior_contexts}}"
         PR_NUMBER      = "{{pr_number}}"
@@ -82,7 +82,7 @@ workflow iterate-pr {
     // a new review and so empties that window. Triage turns real change requests
     // into address items (#3308).
     script fetch-change-requests {
-      run = ".conductor/scripts/fetch-change-requests.sh"
+      run = ".conductor/scripts/fetch-change-requests"
       env = {
         PR_NUMBER      = "{{pr_number}}"
         PRIOR_CONTEXTS = "{{prior_contexts}}"
@@ -93,7 +93,7 @@ workflow iterate-pr {
     // there is none (first cycle, rebase, force-push). #3074. When HEAD is
     // already the commit that review covered, it is reused, not repeated (#3307).
     script review-scope {
-      run = ".conductor/scripts/review-scope.sh"
+      run = ".conductor/scripts/review-scope"
       env = {
         PR_NUMBER           = "{{pr_number}}"
         FORCE_REVIEW        = "{{force_review}}"
@@ -109,7 +109,7 @@ workflow iterate-pr {
     // occurrence order, so it replays the same path as long as the PR's HEAD is unchanged.
     if review-scope.reuse_review {
       script review-aggregator {
-        run = ".conductor/scripts/reuse-review.sh"
+        run = ".conductor/scripts/reuse-review"
         env = {
           PR_NUMBER           = "{{pr_number}}"
           REVIEW_ID           = "{{reuse_review_id}}"
@@ -144,7 +144,7 @@ workflow iterate-pr {
     // as human_review) so its name, and its {{human_approval.feedback}}, never collide with
     // the pushback gate's human_review below, which accepts findings the same way (#3865).
     script review-stop {
-      run = ".conductor/scripts/review-stop.sh"
+      run = ".conductor/scripts/review-stop"
       env = {
         PRIOR_CONTEXTS    = "{{prior_contexts}}"
         MAX_REVIEW_ROUNDS = "{{max_review_rounds}}"
@@ -164,7 +164,7 @@ workflow iterate-pr {
       // so record the rejection as a step needs-triage can see.
       if human_approval.rejected {
         script stop-gate-rejected {
-          run = ".conductor/scripts/stop-gate-rejected.sh"
+          run = ".conductor/scripts/stop-gate-rejected"
         }
       }
 
@@ -172,7 +172,7 @@ workflow iterate-pr {
       // step has completed, so a failed post fails the run, and a resume tries again (#3853).
       unless human_approval.rejected {
         script record-review-acceptance {
-          run = ".conductor/scripts/record-review-acceptance.sh"
+          run = ".conductor/scripts/record-review-acceptance"
           as  = "reviewer"
           env = {
             WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
@@ -188,7 +188,7 @@ workflow iterate-pr {
     // (#3721, #3724): no triage when it was approved, triage (with its feedback) when it
     // was rejected.
     script needs-triage {
-      run = ".conductor/scripts/needs-triage.sh"
+      run = ".conductor/scripts/needs-triage"
       env = {
         PRIOR_CONTEXTS = "{{prior_contexts}}"
         GATE_FEEDBACK  = "{{human_approval.feedback}}"
@@ -208,7 +208,7 @@ workflow iterate-pr {
       // fails the run if any are still unclassified. Both are deliberate same-name retries,
       // so the conditions below read the retry's markers.
       script triage-coverage {
-        run = ".conductor/scripts/triage-coverage.sh"
+        run = ".conductor/scripts/triage-coverage"
         env = {
           PRIOR_CONTEXTS = "{{prior_contexts}}"
         }
@@ -222,7 +222,7 @@ workflow iterate-pr {
         }
 
         script triage-coverage {
-          run = ".conductor/scripts/triage-coverage.sh"
+          run = ".conductor/scripts/triage-coverage"
           env = {
             PRIOR_CONTEXTS = "{{prior_contexts}}"
           }
@@ -236,7 +236,7 @@ workflow iterate-pr {
         }
 
         script fmt-fix-pre-verify {
-          run = ".conductor/scripts/fmt-fix.sh"
+          run = ".conductor/scripts/fmt-fix"
           env = {
             FMT_FIX_ALLOW_FAILURE = "1"
           }
@@ -246,7 +246,7 @@ workflow iterate-pr {
 
         call workflow lint-fix
         script fmt-fix {
-          run = ".conductor/scripts/fmt-fix.sh"
+          run = ".conductor/scripts/fmt-fix"
         }
 
         // Extension point: a repo's hook-before-push workflow runs here, just before the push.
@@ -255,7 +255,7 @@ workflow iterate-pr {
         // named the same before every hook: each run re-exports every field, so the latest wins,
         // and resume matches repeated names by occurrence.
         script hook-context {
-          run = ".conductor/scripts/hook-context.sh"
+          run = ".conductor/scripts/hook-context"
           env = {
             PRIOR_CONTEXTS = "{{prior_contexts}}"
             PR_NUMBER      = "{{pr_number}}"
@@ -292,7 +292,7 @@ workflow iterate-pr {
           // the others from that review while HEAD is the commit it reviewed (nothing was
           // pushed); otherwise, or when the set is empty, it runs the full review.
           script disputed-reviewers {
-            run = ".conductor/scripts/disputed-reviewers.sh"
+            run = ".conductor/scripts/disputed-reviewers"
             env = {
               PRIOR_CONTEXTS = "{{prior_contexts}}"
             }
@@ -312,7 +312,7 @@ workflow iterate-pr {
             // the gate's prompt from them. Approving accepts those findings at that commit,
             // as at the review stop above (#3865). Rejecting stops the run: no on_reject.
             script pushback-disputed {
-              run = ".conductor/scripts/pushback-disputed.sh"
+              run = ".conductor/scripts/pushback-disputed"
               env = {
                 PR_NUMBER      = "{{pr_number}}"
                 PRIOR_CONTEXTS = "{{prior_contexts}}"
@@ -328,7 +328,7 @@ workflow iterate-pr {
             // Reached only after an approval. Posts it as the step after the review stop does;
             // conductor finds each by its name after the gate it belongs to.
             script record-pushback-acceptance {
-              run = ".conductor/scripts/record-review-acceptance.sh"
+              run = ".conductor/scripts/record-review-acceptance"
               as  = "reviewer"
               env = {
                 WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
@@ -342,14 +342,14 @@ workflow iterate-pr {
     }
 
     script push {
-      run = ".conductor/scripts/push.sh"
+      run = ".conductor/scripts/push"
       as  = "developer"
     }
 
     // verify ran the dry-run smokes when this cycle changed a .wf/.wft file: put them in
     // the PR body's ## Smokes section (#3453). A no-op otherwise.
     script update-pr-smokes {
-      run = ".conductor/scripts/update-pr-smokes.sh"
+      run = ".conductor/scripts/update-pr-smokes"
       env = {
         PR_NUMBER      = "{{pr_number}}"
         PRIOR_CONTEXTS = "{{prior_contexts}}"
@@ -362,7 +362,7 @@ workflow iterate-pr {
   // is not reviewed. Skipped when absent.
   // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
   script hook-context {
-    run = ".conductor/scripts/hook-context.sh"
+    run = ".conductor/scripts/hook-context"
     env = {
       PRIOR_CONTEXTS = "{{prior_contexts}}"
       PR_NUMBER      = "{{pr_number}}"
