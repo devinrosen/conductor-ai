@@ -4,6 +4,8 @@ use conductor_core::queue::runner;
 use conductor_core::queue::{
     self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
 };
+use conductor_core::repo::Repo;
+use conductor_core::tickets::TicketInput;
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -275,6 +277,16 @@ fn queue_add(
     args: &serde_json::Map<String, Value>,
     lookup: &dyn MergeLookup,
 ) -> CallToolResult {
+    queue_add_listing(conductor, args, lookup, &queue::list_milestone_tickets)
+}
+
+/// [`queue_add`], with the milestone listing given by the caller.
+fn queue_add_listing(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    lookup: &dyn MergeLookup,
+    list_milestone: &dyn Fn(&Repo, &str) -> conductor_core::error::Result<Vec<TicketInput>>,
+) -> CallToolResult {
     let repo_slug = require_arg!(args, "repo");
     let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
     let tickets = list_arg!(args, "tickets");
@@ -304,16 +316,18 @@ fn queue_add(
         Ok(at) => at,
         Err(e) => return tool_err(e),
     };
-    match queue::enqueue(
+    match queue::enqueue_listing(
         &conductor.conn,
         &repo,
         source,
         base,
         workflow,
         get_bool_arg(args, "force"),
+        get_bool_arg(args, "force_base"),
         lookup,
         check,
         at.as_ref(),
+        list_milestone,
     ) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => tool_ok(json),
@@ -640,6 +654,107 @@ mod tests {
         assert!(text(&forced).contains("alpha"));
     }
 
+    /// [`seeded`], with alpha's checkout a clone of a bare origin that has `main` and
+    /// `extra` branches. Returns the temp dir that holds both.
+    fn seeded_with_origin(
+        extra: &[&str],
+    ) -> (tempfile::NamedTempFile, Conductor, tempfile::TempDir) {
+        use conductor_core::test_helpers::{bare_remote_with_commit, git_fixture};
+        let (f, c) = seeded();
+        let dir = tempfile::tempdir().unwrap();
+        let bare = bare_remote_with_commit(dir.path(), "origin");
+        git_fixture(dir.path(), &["clone", "-q", &bare, "checkout"]);
+        let checkout = dir.path().join("checkout");
+        for b in extra {
+            git_fixture(
+                &checkout,
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")],
+            );
+        }
+        c.conn
+            .execute(
+                "UPDATE repos SET local_path = ?1 WHERE id = 'r1'",
+                [checkout.to_str().unwrap()],
+            )
+            .unwrap();
+        (f, c, dir)
+    }
+
+    #[test]
+    fn a_milestone_add_without_a_release_branch_is_refused() {
+        let (_f, c, _dir) = seeded_with_origin(&[]);
+        let refused = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "milestone": "9.9.9"})),
+            &NothingMerged,
+        );
+        let msg = err_text(&refused);
+        assert!(
+            msg.contains("refs/heads/release/9.9.9") && msg.contains("git push origin"),
+            "{msg}"
+        );
+        assert!(queue::list_items(&c.conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_milestone_add_on_the_default_branch_is_refused_while_the_release_branch_exists() {
+        let (_f, c, _dir) = seeded_with_origin(&["release/9.9.9"]);
+        let base = queue::find_repo(&c.conn, &c.config, "alpha")
+            .unwrap()
+            .default_branch;
+        let refused = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "milestone": "9.9.9", "base": base})),
+            &NothingMerged,
+        );
+        let msg = err_text(&refused);
+        assert!(
+            msg.contains("release/9.9.9") && msg.contains("force_base"),
+            "{msg}"
+        );
+        assert!(queue::list_items(&c.conn).unwrap().is_empty());
+    }
+
+    /// A milestone add of one open ticket, without `gh`.
+    fn add_milestone(c: &Conductor, v: Value) -> Value {
+        let added = queue_add_listing(c, &args(v), &NothingMerged, &|_, title| {
+            assert_eq!(title, "9.9.9");
+            Ok(vec![make_ticket("1", "one")])
+        });
+        serde_json::from_str(&text(&added)).unwrap()
+    }
+
+    #[test]
+    fn a_milestone_add_without_a_base_targets_the_release_branch() {
+        let (_f, c, _dir) = seeded_with_origin(&["release/9.9.9"]);
+        let report = add_milestone(
+            &c,
+            json!({"repo": "alpha", "milestone": "9.9.9", "check": false}),
+        );
+        assert_eq!(report["base_branch"], "release/9.9.9");
+        assert_eq!(report["base_note"], queue::RELEASE_BRANCH_NOTE);
+        assert_eq!(report["added"][0]["base_branch"], "release/9.9.9");
+        assert_eq!(
+            queue::list_items(&c.conn).unwrap()[0].base_branch,
+            "release/9.9.9"
+        );
+    }
+
+    #[test]
+    fn a_forced_milestone_add_targets_the_default_branch() {
+        let (_f, c, _dir) = seeded_with_origin(&["release/9.9.9"]);
+        let base = queue::find_repo(&c.conn, &c.config, "alpha")
+            .unwrap()
+            .default_branch;
+        let report = add_milestone(
+            &c,
+            json!({"repo": "alpha", "milestone": "9.9.9", "base": base, "force_base": true,
+                   "check": false}),
+        );
+        assert_eq!(report["added"][0]["base_branch"], base.as_str());
+        assert_eq!(queue::list_items(&c.conn).unwrap()[0].base_branch, base);
+    }
+
     #[test]
     fn add_validates_its_arguments() {
         let (_f, c) = seeded();
@@ -850,6 +965,8 @@ mod tests {
         assert_eq!(report["added"].as_array().unwrap().len(), 2);
         assert_eq!(report["checking"], json!([]));
         assert_eq!(report["added"][0]["base_branch"], "release/1.0");
+        assert_eq!(report["base_branch"], "release/1.0");
+        assert!(report.get("base_note").is_none(), "{report}");
 
         let again = queue_add(
             &c,
