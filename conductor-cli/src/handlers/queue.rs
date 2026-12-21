@@ -80,13 +80,17 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Wait {
             repo,
             timeout,
+            exit_on,
             json,
         } => {
-            let opts = queue::QueueWaitOptions {
+            let mut opts = queue::QueueWaitOptions {
                 repos: repo,
                 timeout: timeout.map(std::time::Duration::from_secs),
                 ..Default::default()
             };
+            if !exit_on.is_empty() {
+                opts.exit_on = exit_on;
+            }
             let summary = queue::wait_for_queue(conn, config, &opts, &mut |_| {})?;
             if json {
                 println!(

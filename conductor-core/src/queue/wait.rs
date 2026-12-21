@@ -54,7 +54,7 @@ use super::{
     QueueStatusAfter, QueueStatusDelay, QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
 use crate::config::{Config, QueueConfig};
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 use crate::waits::PersonRequest;
 use crate::workflow::step_delay::{self, DelayLevel, StepDelay, StepDelays, StepLimits};
 use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
@@ -103,6 +103,107 @@ impl QueueWaitOutcome {
     }
 }
 
+/// An event that can end a wait (#4174): `conductor queue wait --exit-on`, and `exit_on` of
+/// `conductor_queue_wait`. A timeout always ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueueWaitEvent {
+    /// [`QueueWaitOutcome::GateWaiting`].
+    Gate,
+    /// [`QueueWaitOutcome::Parked`]: a failure, a sign-off, an already-fixed item, or a ticket
+    /// held by its check.
+    Parked,
+    /// [`QueueWaitOutcome::Delayed`] with [`DelayLevel::Stalled`].
+    Stalled,
+    /// [`QueueWaitOutcome::Delayed`] with [`DelayLevel::Slow`].
+    Slow,
+    /// [`QueueWaitOutcome::NothingToRun`].
+    Done,
+    /// [`QueueWaitOutcome::RunnerGone`].
+    RunnerGone,
+}
+
+impl QueueWaitEvent {
+    pub const ALL: [Self; 6] = [
+        Self::Gate,
+        Self::Parked,
+        Self::Stalled,
+        Self::Slow,
+        Self::Done,
+        Self::RunnerGone,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Parked => "parked",
+            Self::Stalled => "stalled",
+            Self::Slow => "slow",
+            Self::Done => "done",
+            Self::RunnerGone => "runner-gone",
+        }
+    }
+
+    /// The event of a delayed step of `level`.
+    fn of_delay(level: DelayLevel) -> Self {
+        match level {
+            DelayLevel::Stalled => Self::Stalled,
+            DelayLevel::Slow => Self::Slow,
+        }
+    }
+
+    /// Parse a list of event names, each entry maybe comma-separated, as the CLI and the MCP
+    /// tool both accept them. Repeats count once. An unknown name or an empty list is an error.
+    pub fn parse_list(entries: &[String]) -> Result<Vec<Self>> {
+        let mut events = Vec::new();
+        for name in entries.iter().flat_map(|e| e.split(',')) {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let event: Self = name.parse().map_err(ConductorError::InvalidInput)?;
+            if !events.contains(&event) {
+                events.push(event);
+            }
+        }
+        if events.is_empty() {
+            return Err(ConductorError::InvalidInput(format!(
+                "exit_on needs at least one event: {}",
+                Self::names()
+            )));
+        }
+        Ok(events)
+    }
+
+    /// Every name, comma-separated.
+    fn names() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+impl std::fmt::Display for QueueWaitEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for QueueWaitEvent {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|e| e.as_str() == s.trim())
+            .ok_or_else(|| {
+                format!(
+                    "unknown event `{}`; expected one of: {}",
+                    s.trim(),
+                    Self::names()
+                )
+            })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueueWaitOptions {
     /// Slugs of the repos whose items count. Empty means every repo.
@@ -115,6 +216,8 @@ pub struct QueueWaitOptions {
     /// How long, in time the machine is awake, a live runner's heartbeat must stay old before
     /// the runner counts as gone.
     pub silent_grace: Duration,
+    /// The events that end the wait (#4174). Every one by default; a timeout always ends it.
+    pub exit_on: Vec<QueueWaitEvent>,
 }
 
 impl Default for QueueWaitOptions {
@@ -125,6 +228,7 @@ impl Default for QueueWaitOptions {
             poll_interval: crate::workflow::DEFAULT_POLL_INTERVAL,
             progress_interval: crate::workflow::DEFAULT_PROGRESS_INTERVAL,
             silent_grace: SILENT_RUNNER_GRACE,
+            exit_on: QueueWaitEvent::ALL.to_vec(),
         }
     }
 }
@@ -270,6 +374,9 @@ struct Evaluation {
 type AwakeFor<'a> = &'a dyn Fn() -> Option<Duration>;
 
 /// Classify the queue's `items`, over the ones of `scope` (repo ids; `None` is every repo).
+/// Only the events of `exit_on` give an outcome or a delayed step (#4174). An item that needs a
+/// person for an event left out is dropped, and a delayed step of a level left out isn't kept,
+/// so it isn't claimed and its report stays for a watcher that asks for it.
 fn evaluate(
     conn: &Connection,
     mut items: Vec<QueueItem>,
@@ -277,7 +384,9 @@ fn evaluate(
     runner: &RunnerStatus,
     delays: &mut StepDelays<'_>,
     awake: AwakeFor<'_>,
+    exit_on: &[QueueWaitEvent],
 ) -> Result<Evaluation> {
+    let on = |event: QueueWaitEvent| exit_on.contains(&event);
     if let Some(ids) = scope {
         items.retain(|i| ids.contains(&i.repo_id));
     }
@@ -321,6 +430,10 @@ fn evaluate(
             cause
         };
         let list = match cause {
+            QueueWaitCause::Gate if !on(QueueWaitEvent::Gate) => continue,
+            QueueWaitCause::Parked | QueueWaitCause::NotReady if !on(QueueWaitEvent::Parked) => {
+                continue
+            }
             QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
                 &mut need_person
             }
@@ -350,7 +463,8 @@ fn evaluate(
             if w.cause != QueueWaitCause::LeftToRun {
                 continue;
             }
-            let steps = delayed_steps(conn, &w.item, delays, now, awake);
+            let mut steps = delayed_steps(conn, &w.item, delays, now, awake);
+            steps.retain(|step| on(QueueWaitEvent::of_delay(step.level)));
             if !steps.is_empty() {
                 delayed.push((w.clone(), steps));
             }
@@ -366,9 +480,13 @@ fn evaluate(
         };
         (Some(outcome), need_person)
     } else if remaining == 0 {
-        // Only dependency parks and items held by the queue pause can be in `others` here.
-        (Some(QueueWaitOutcome::NothingToRun), others)
-    } else if !runner.running && for_runner > 0 {
+        if on(QueueWaitEvent::Done) {
+            // Only dependency parks and items held by the queue pause can be in `others` here.
+            (Some(QueueWaitOutcome::NothingToRun), others)
+        } else {
+            (None, Vec::new())
+        }
+    } else if !runner.running && for_runner > 0 && on(QueueWaitEvent::RunnerGone) {
         others.retain(|i| i.cause == QueueWaitCause::LeftToRun);
         (Some(QueueWaitOutcome::RunnerGone), others)
     } else {
@@ -416,6 +534,10 @@ fn claim_delays(
 /// is slow or stalled and wasn't reported yet, the runner is gone while some are left, or
 /// `opts.timeout` passes. Calls `on_progress` every
 /// `opts.progress_interval`.
+///
+/// Only the events of `opts.exit_on` end the wait (#4174); the timeout always does. A wait that
+/// leaves out `slow` or `stalled` doesn't use up the report of such a step, and one that leaves
+/// out `done` with no timeout goes on after the queue empties.
 ///
 /// Returns `RepoNotFound` for an unknown slug, and an error when an item's gate can't be read:
 /// the wait must not pass over a gate that may need a person.
@@ -467,7 +589,15 @@ fn wait_with(
         // them as they are here, or the next poll sees them.
         let items = list_live_items(conn)?;
         let runner = runner_status_with(conn, Utc::now(), alive)?;
-        let evaluation = evaluate(conn, items, scope.as_ref(), &runner, &mut delays, awake)?;
+        let evaluation = evaluate(
+            conn,
+            items,
+            scope.as_ref(),
+            &runner,
+            &mut delays,
+            awake,
+            &opts.exit_on,
+        )?;
         let reported = claim_delays(conn, &config.queue, evaluation.delayed);
         let silent = !runner.running && runner.pid.is_some_and(alive);
         let held = if silent {
@@ -708,12 +838,12 @@ mod tests {
     use runkon_pool::PoolKey;
 
     use super::*;
-    use crate::error::ConductorError;
+    use crate::queue::check::{upsert_verdict, StoredVerdict};
     use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
         add_items, edit_item, inherit_wait, park_item, remove_item, resolve_item, seed_runner_at,
         set_merge_run, set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState,
-        ItemCheck, ItemHold, SignOff, DEFAULT_WORKFLOW,
+        ItemCheck, ItemHold, SignOff, Verdict, DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
@@ -1824,6 +1954,261 @@ mod tests {
         assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
         assert_eq!(s.items[0].run_status, None);
         assert!(wait_json(&s)["items"][0]["run_status"].is_null());
+    }
+
+    /// [`options`] that end the wait only on `events` (#4174).
+    fn exit_on(events: &[QueueWaitEvent]) -> QueueWaitOptions {
+        QueueWaitOptions {
+            exit_on: events.to_vec(),
+            ..options(&[])
+        }
+    }
+
+    fn wait_for(f: &Fixture, events: &[QueueWaitEvent]) -> QueueWaitSummary {
+        f.try_wait(&exit_on(events), &mut |_| {}).unwrap()
+    }
+
+    /// `gate,parked,stalled,done`: what a person must act on, and the end.
+    const NOT_SLOW: [QueueWaitEvent; 4] = [
+        QueueWaitEvent::Gate,
+        QueueWaitEvent::Parked,
+        QueueWaitEvent::Stalled,
+        QueueWaitEvent::Done,
+    ];
+
+    #[test]
+    fn exit_on_without_slow_keeps_waiting_through_a_slow_step_and_leaves_it_unclaimed() {
+        let f = Fixture::new();
+        working(&f, "alpha#2", "run2", "script", 600);
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert!(s.items.is_empty());
+
+        // Its report is still there for a wait that asks for it.
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Slow));
+        assert_eq!(s.items[0].item.label(), "alpha#2");
+
+        // A stalled step still ends a wait that asks for it, without the slow one.
+        working(&f, "alpha#1", "run1", "actor", 600);
+        f.conn
+            .execute("DELETE FROM step_delay_reports", [])
+            .unwrap();
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::Delayed(DelayLevel::Stalled));
+        assert_eq!(
+            causes(&s),
+            [(
+                "alpha#1".to_string(),
+                QueueWaitCause::Delayed(DelayLevel::Stalled)
+            )]
+        );
+        // Without `stalled` either, the wait goes on, and the slow report is left too.
+        f.conn
+            .execute("DELETE FROM step_delay_reports", [])
+            .unwrap();
+        let s = wait_for(&f, &[QueueWaitEvent::Gate, QueueWaitEvent::Parked]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            f.wait(&[]).outcome,
+            QueueWaitOutcome::Delayed(DelayLevel::Stalled)
+        );
+    }
+
+    #[test]
+    fn exit_on_keeps_4_and_5() {
+        let f = Fixture::new();
+        working(&f, "alpha#3", "run3", "script", 600);
+        f.park("alpha#1", ParkedFrom::Run, None);
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(s.outcome.exit_code(), 5);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
+
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let s = wait_for(&f, &NOT_SLOW);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(s.outcome.exit_code(), 4);
+        assert_eq!(
+            causes(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::Parked),
+                ("alpha#2".to_string(), QueueWaitCause::Gate),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_on_parked_only_skips_a_gate_and_returns_the_failure() {
+        let f = Fixture::new();
+        f.gate("alpha#2", "run2", "human_approval", false);
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Parked]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+
+        f.park("alpha#1", ParkedFrom::Run, None);
+        let s = wait_for(&f, &[QueueWaitEvent::Parked]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
+
+        // And the other way round: a gate-only wait passes over the failure.
+        f.set(QueueState::Merged, &["alpha#2"]);
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Gate]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+    }
+
+    #[test]
+    fn exit_on_without_done_times_out_on_an_empty_queue() {
+        let f = Fixture::new();
+        f.set(
+            QueueState::Merged,
+            &["alpha#1", "alpha#2", "alpha#3", "beta#9"],
+        );
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Gate, QueueWaitEvent::Parked]).outcome,
+            QueueWaitOutcome::Timeout
+        );
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::Done]).outcome,
+            QueueWaitOutcome::NothingToRun
+        );
+    }
+
+    #[test]
+    fn exit_on_without_runner_gone_waits_for_the_runner() {
+        let f = Fixture::new();
+        f.no_runner();
+        assert_eq!(wait_for(&f, &NOT_SLOW).outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(
+            wait_for(&f, &[QueueWaitEvent::RunnerGone]).outcome,
+            QueueWaitOutcome::RunnerGone
+        );
+    }
+
+    #[test]
+    fn a_being_fixed_item_does_not_end_the_wait_until_its_mark_runs_out() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        f.park("alpha#1", ParkedFrom::Run, None);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Parked);
+
+        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, Utc::now()).unwrap();
+        // Neither parked nor nothing to run: the item is left to run while it is fixed.
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 1);
+
+        edit_item(&f.conn, &f.id("alpha#1"), |item| {
+            let mark = item.being_fixed.as_mut().unwrap();
+            mark.until = "2000-01-01T00:00:00Z".into();
+        })
+        .unwrap();
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Parked)]
+        );
+        assert!(wait_json(&s)["items"][0]["being_fixed"].is_null());
+    }
+
+    #[test]
+    fn json_has_a_held_tickets_questions_and_a_gates_run_and_step() {
+        let f = Fixture::new();
+        f.park("alpha#1", ParkedFrom::Run, None);
+        edit_item(&f.conn, &f.id("alpha#1"), |item| {
+            item.check = Some(check(CheckState::Held));
+        })
+        .unwrap();
+        // The questions are those of the ticket's remembered verdict, as the check stores it.
+        let ticket_id = crate::queue::get_item(&f.conn, &f.id("alpha#1"))
+            .unwrap()
+            .ticket_id;
+        let verdict = StoredVerdict {
+            fingerprint: "fp".into(),
+            verdict: Verdict::NotReady,
+            questions: Some("1. Which API?\n2. Which version?".into()),
+            run_id: None,
+            checked_at: Utc::now().to_rfc3339(),
+        };
+        upsert_verdict(&f.conn, &ticket_id, &verdict).unwrap();
+        f.gate("alpha#2", "run2", "human_approval", false);
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_prompt = 'Check it, then approve.' \
+                 WHERE workflow_run_id = 'run2'",
+                [],
+            )
+            .unwrap();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            causes(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::NotReady),
+                ("alpha#2".to_string(), QueueWaitCause::Gate),
+            ]
+        );
+        let json = wait_json(&s);
+        let held = &json["items"][0];
+        assert_eq!(held["cause"], "not_ready");
+        assert_eq!(held["parked_reason"], "not ready: the reason");
+        assert_eq!(
+            held["check"]["questions"],
+            "1. Which API?\n2. Which version?"
+        );
+        let gate = &json["items"][1]["waiting_gate"];
+        assert_eq!(gate["run_id"], "run2");
+        assert_eq!(gate["step_id"], "run2-gate");
+        assert_eq!(gate["step_name"], "the-gate");
+        assert_eq!(gate["prompt"], "Check it, then approve.");
+
+        // A wait for parked items only returns the held ticket alone, questions and all.
+        let s = wait_for(&f, &[QueueWaitEvent::Parked]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Parked);
+        let json = wait_json(&s);
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            json["items"][0]["check"]["questions"],
+            "1. Which API?\n2. Which version?"
+        );
+    }
+
+    #[test]
+    fn wait_events_parse_by_name() {
+        for event in QueueWaitEvent::ALL {
+            assert_eq!(event.as_str().parse::<QueueWaitEvent>(), Ok(event));
+            assert_eq!(json!(event), event.as_str());
+        }
+        let err = "bogus".parse::<QueueWaitEvent>().unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        assert!(err.contains("runner-gone"), "{err}");
+
+        let list =
+            QueueWaitEvent::parse_list(&["gate,parked".into(), "done".into(), "gate".into()])
+                .unwrap();
+        assert_eq!(
+            list,
+            [
+                QueueWaitEvent::Gate,
+                QueueWaitEvent::Parked,
+                QueueWaitEvent::Done
+            ]
+        );
+        assert!(QueueWaitEvent::parse_list(&[]).is_err());
+        assert!(QueueWaitEvent::parse_list(&[" , ".into()]).is_err());
+        assert!(QueueWaitEvent::parse_list(&["gate,nope".into()]).is_err());
+        assert_eq!(QueueWaitOptions::default().exit_on, QueueWaitEvent::ALL);
     }
 
     #[test]
