@@ -28,13 +28,13 @@ The steps that take a planned milestone into the queue. Each is a command, so a 
 
 3. **Sync the tickets**, a full sync (`conductor tickets sync conductor-ai`, or `conductor_sync_tickets` with no ticket), so new issues, milestones and links are known.
 4. **Back up the database** when the milestone adds a migration or moves to a runkon with a newer schema: `sqlite3 ~/.conductor/conductor.db ".backup '$HOME/.conductor/backups/conductor-<date>-before-X.Y.Z.db'"`, then `PRAGMA integrity_check` on the copy. A backup made while conductor runs is consistent: `.backup` copies a snapshot.
-5. **Queue the milestone against the release branch, never `main`:**
+5. **Queue the milestone.** It targets step 1's `release/X.Y.Z` by itself:
 
    ```bash
-   conductor queue add conductor-ai --milestone X.Y.Z --base release/X.Y.Z
+   conductor queue add conductor-ai --milestone X.Y.Z
    ```
 
-   Check `base_branch` in the result. An item queued against the wrong base can be taken out with `conductor queue remove` before its check or run starts, and added again.
+   It prints `base: release/X.Y.Z (the milestone's release branch)` first. Without step 1's branch on origin it refuses, adds nothing and names the `git push` that cuts it; `--base <branch>` chooses another base. `--base main` is refused while the release branch exists, unless `--force-base`. Check `base_branch` in the result. An item queued against the wrong base can be taken out with `conductor queue remove` before its check or run starts, and added again.
 6. **Start the runner** (`conductor queue run`; it reports itself if it already runs), then watch with `conductor queue wait --repo conductor-ai --json`. Each ticket gets its ready check first: a ticket held as not ready lists its questions, answered with a comment on the issue.
 
 ## Changing a milestone

@@ -311,6 +311,7 @@ fn queue_add(
         base,
         workflow,
         get_bool_arg(args, "force"),
+        get_bool_arg(args, "force_base"),
         lookup,
         check,
         at.as_ref(),
@@ -640,6 +641,64 @@ mod tests {
         assert!(text(&forced).contains("alpha"));
     }
 
+    /// [`seeded`], with alpha's checkout a clone of a bare origin that has `main` and
+    /// `extra` branches. Returns the temp dir that holds both.
+    fn seeded_with_origin(
+        extra: &[&str],
+    ) -> (tempfile::NamedTempFile, Conductor, tempfile::TempDir) {
+        use conductor_core::test_helpers::{bare_remote_with_commit, git_fixture};
+        let (f, c) = seeded();
+        let dir = tempfile::tempdir().unwrap();
+        let bare = bare_remote_with_commit(dir.path(), "origin");
+        git_fixture(dir.path(), &["clone", "-q", &bare, "checkout"]);
+        let checkout = dir.path().join("checkout");
+        for b in extra {
+            git_fixture(&checkout, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]);
+        }
+        c.conn
+            .execute(
+                "UPDATE repos SET local_path = ?1 WHERE id = 'r1'",
+                [checkout.to_str().unwrap()],
+            )
+            .unwrap();
+        (f, c, dir)
+    }
+
+    #[test]
+    fn a_milestone_add_without_a_release_branch_is_refused() {
+        let (_f, c, _dir) = seeded_with_origin(&[]);
+        let refused = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "milestone": "9.9.9"})),
+            &NothingMerged,
+        );
+        let msg = err_text(&refused);
+        assert!(
+            msg.contains("refs/heads/release/9.9.9") && msg.contains("git push origin"),
+            "{msg}"
+        );
+        assert!(queue::list_items(&c.conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_milestone_add_on_the_default_branch_is_refused_while_the_release_branch_exists() {
+        let (_f, c, _dir) = seeded_with_origin(&["release/9.9.9"]);
+        let base = queue::find_repo(&c.conn, &c.config, "alpha")
+            .unwrap()
+            .default_branch;
+        let refused = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "milestone": "9.9.9", "base": base})),
+            &NothingMerged,
+        );
+        let msg = err_text(&refused);
+        assert!(
+            msg.contains("release/9.9.9") && msg.contains("force_base"),
+            "{msg}"
+        );
+        assert!(queue::list_items(&c.conn).unwrap().is_empty());
+    }
+
     #[test]
     fn add_validates_its_arguments() {
         let (_f, c) = seeded();
@@ -850,6 +909,8 @@ mod tests {
         assert_eq!(report["added"].as_array().unwrap().len(), 2);
         assert_eq!(report["checking"], json!([]));
         assert_eq!(report["added"][0]["base_branch"], "release/1.0");
+        assert_eq!(report["base_branch"], "release/1.0");
+        assert!(report.get("base_note").is_none(), "{report}");
 
         let again = queue_add(
             &c,

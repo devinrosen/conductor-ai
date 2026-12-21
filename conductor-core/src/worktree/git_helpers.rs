@@ -311,6 +311,19 @@ pub fn list_remote_branches(repo_path: &Path) -> Result<Vec<String>> {
     Ok(parse_remote_branch_output(&stdout))
 }
 
+/// Whether `branch` exists on `origin`, asked of the remote itself with `git ls-remote`, so a
+/// branch cut on another machine counts even before a fetch. Only an exact
+/// `refs/heads/<branch>` matches. A failed command (no `origin`, offline) is a
+/// `ConductorError::Git`, not `false`.
+pub fn remote_branch_exists(repo_path: &Path, branch: &str) -> Result<bool> {
+    let want = format!("refs/heads/{branch}");
+    let output = check_output(git_in(repo_path).args(["ls-remote", "--heads", "origin", &want]))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(want.as_str())))
+}
+
 /// Parse the stdout of `git for-each-ref --format=%(refname:short) refs/remotes/origin/`.
 ///
 /// Strips the `origin/` prefix and filters out `HEAD` and blank lines.
@@ -1469,6 +1482,43 @@ mod tests {
         assert!(branches.contains(&"release/0.16.0".to_string()));
         assert!(branches.contains(&"feat/test".to_string()));
         assert!(!branches.contains(&"HEAD".to_string()));
+    }
+
+    // --- remote_branch_exists ---
+
+    /// A clone of a bare `origin` that has `main` and the given extra branches.
+    fn clone_with_origin_branches(dir: &Path, branches: &[&str]) -> std::path::PathBuf {
+        use crate::test_helpers::{bare_remote_with_commit, git_fixture};
+        let bare = bare_remote_with_commit(dir, "origin");
+        git_fixture(dir, &["clone", "-q", &bare, "work"]);
+        let work = dir.join("work");
+        for b in branches {
+            git_fixture(&work, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]);
+        }
+        work
+    }
+
+    #[test]
+    fn remote_branch_exists_asks_origin_for_the_exact_branch() {
+        let dir = TempDir::new().unwrap();
+        let work = clone_with_origin_branches(dir.path(), &["release/1.0.0"]);
+        assert!(remote_branch_exists(&work, "release/1.0.0").unwrap());
+        assert!(!remote_branch_exists(&work, "release/2.0.0").unwrap());
+    }
+
+    #[test]
+    fn remote_branch_exists_ignores_a_branch_that_only_ends_the_same() {
+        let dir = TempDir::new().unwrap();
+        let work = clone_with_origin_branches(dir.path(), &["foo/release/1.0.0"]);
+        assert!(!remote_branch_exists(&work, "release/1.0.0").unwrap());
+        assert!(remote_branch_exists(&work, "foo/release/1.0.0").unwrap());
+    }
+
+    #[test]
+    fn remote_branch_exists_fails_without_an_origin() {
+        let dir = TempDir::new().unwrap();
+        crate::test_helpers::git_fixture(dir.path(), &["init", "-q"]);
+        assert!(remote_branch_exists(dir.path(), "release/1.0.0").is_err());
     }
 
     #[test]

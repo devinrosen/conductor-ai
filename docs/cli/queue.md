@@ -49,13 +49,16 @@ Options:
           Queue this GitHub milestone's open issues, in issue order
 
       --base <BASE>
-          Branch the PRs target [default: the repo's default branch]
+          Branch the PRs target [default: with --milestone, the milestone's release branch (release/<milestone>), refused when it doesn't exist; otherwise the repo's default branch]
 
       --workflow <WORKFLOW>
           Workflow to run for each item [default: ticket-to-pr]
 
       --force
           Queue an explicitly named umbrella issue (one other issues name in a `Part k/M of #U` header)
+
+      --force-base
+          With --milestone, allow --base <the repo's default branch> when the milestone's release branch exists
 
       --no-check
           Don't check that the tickets are ready before they start. By default the runner checks each new ticket with qualify-ticket-comment first and holds one that isn't ready; `[repos.<slug>] queue_check = false` turns it off for a repo

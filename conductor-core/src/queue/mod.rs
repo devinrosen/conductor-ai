@@ -479,6 +479,12 @@ pub struct AddReport {
     /// Where a placed add put the added items, as one block; `None` when they went at the end
     /// or nothing was added.
     pub placed: Option<AddPlacement>,
+    /// The branch the items target, set even when every ticket was skipped.
+    pub base_branch: String,
+    /// Why `base_branch` was chosen, when the add chose it rather than `--base` or the repo's
+    /// default branch: `the milestone's release branch` (#4146).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_note: Option<String>,
 }
 
 /// Where a placed add put its items: `before` or `after` the queue item `anchor`
@@ -756,11 +762,102 @@ pub enum AddSource<'a> {
     Tickets(&'a [String]),
 }
 
+/// The base a milestone add targets, and why, when the add chose it ([`milestone_base`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenBase {
+    pub branch: String,
+    /// `Some` when the base is the milestone's release branch, which nobody named.
+    pub note: Option<String>,
+}
+
+/// The note on a base that is the milestone's release branch.
+pub const RELEASE_BRANCH_NOTE: &str = "the milestone's release branch";
+
+/// Choose the base for adding milestone `milestone`'s tickets (#4146). Milestone work targets
+/// `release/<milestone>`:
+///
+/// - No `base`: the release branch when `release_exists` says it is on origin; otherwise an
+///   error naming the branch to cut and the command that cuts it.
+/// - `base` is the repo's default branch: refused while the release branch exists, unless
+///   `force_base`.
+/// - Any other `base` is used as given, without asking `release_exists`.
+///
+/// A milestone title with characters that aren't safe in a branch name (anything but
+/// alphanumerics, `.`, `-` and `_`) has no release branch, and `release_exists` isn't asked.
+/// Every error means nothing was added.
+pub fn milestone_base(
+    repo: &Repo,
+    milestone: &str,
+    base: Option<&str>,
+    force_base: bool,
+    release_exists: &dyn Fn(&str) -> Result<bool>,
+) -> Result<ChosenBase> {
+    let safe = !milestone.is_empty()
+        && milestone
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
+    let release = format!("release/{milestone}");
+    let default = repo.default_branch.as_str();
+    let exists = |b: &str| -> Result<bool> {
+        if safe {
+            release_exists(b)
+        } else {
+            Ok(false)
+        }
+    };
+    match base.map(str::trim) {
+        None => {
+            if exists(&release)? {
+                return Ok(ChosenBase {
+                    branch: release,
+                    note: Some(RELEASE_BRANCH_NOTE.to_string()),
+                });
+            }
+            let msg = if safe {
+                format!(
+                    "milestone {milestone} has no release branch (origin/{release}); cut it with \
+                     `git push origin origin/{default}:refs/heads/{release}` (from the repo's \
+                     default branch), or pass --base <branch> (MCP: base) to choose one; nothing \
+                     was added"
+                )
+            } else {
+                format!(
+                    "milestone '{milestone}' can't name a release branch; pass --base <branch> \
+                     (MCP: base) to choose the branch its PRs target; nothing was added"
+                )
+            };
+            Err(ConductorError::InvalidInput(msg))
+        }
+        Some(b) if b == default && !force_base => {
+            if !exists(&release)? {
+                return Ok(ChosenBase {
+                    branch: b.to_string(),
+                    note: None,
+                });
+            }
+            Err(ConductorError::InvalidInput(format!(
+                "{release} exists for milestone {milestone}; milestone work targets it. Leave out \
+                 --base, or pass --force-base (MCP: force_base: true) to queue against {default} \
+                 anyway; nothing was added"
+            )))
+        }
+        Some(b) => Ok(ChosenBase {
+            branch: b.to_string(),
+            note: None,
+        }),
+    }
+}
+
 /// Queue a milestone's open tickets or a list of tickets. The one add path: the CLI and the
 /// MCP tool both call it.
 ///
-/// `base` defaults to the repo's default branch and `workflow` to [`DEFAULT_WORKFLOW`]. A
-/// ticket already queued, or whose PR already merged into `base`, is skipped with a reason. With
+/// For tickets, `base` defaults to the repo's default branch. For a milestone, the base is
+/// chosen by [`milestone_base`] before anything is listed or written: the milestone's release
+/// branch by default, refused when it doesn't exist, and `--base <default branch>` refused
+/// while it does unless `force_base`. `force_base` is ignored for tickets. The report's
+/// `base_branch` is the base used and `base_note` says when the add chose it. `workflow`
+/// defaults to [`DEFAULT_WORKFLOW`]. A ticket already queued, or whose PR already merged into
+/// `base`, is skipped with a reason. With
 /// `check`, the runner checks each new ticket is ready before it starts it (#3872); callers pass
 /// `queue add`'s choice combined with the repo's `queue_check` setting
 /// ([`Config::queue_check_enabled`]). With `at` ([`resolve_place`]), the added tickets go
@@ -774,10 +871,22 @@ pub fn enqueue(
     base: Option<&str>,
     workflow: Option<&str>,
     force: bool,
+    force_base: bool,
     lookup: &dyn MergeLookup,
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
+    // A milestone's base is chosen first, so a refusal lists and writes nothing.
+    let chosen = match source {
+        AddSource::Milestone(title) => Some(milestone_base(repo, title, base, force_base, &|b| {
+            crate::worktree::remote_branch_exists(std::path::Path::new(&repo.local_path), b)
+        })?),
+        AddSource::Tickets(_) => None,
+    };
+    let base = match &chosen {
+        Some(c) => Some(c.branch.as_str()),
+        None => base,
+    };
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
         AddSource::Milestone(title) => {
@@ -808,9 +917,11 @@ pub fn enqueue(
         AddSource::Tickets(_) if force => UmbrellaRule::Allow,
         AddSource::Tickets(_) => UmbrellaRule::Refuse,
     };
-    add_resolved_placed(
+    let mut report = add_resolved_placed(
         conn, repo, &tickets, base, workflow, umbrellas, lookup, check, at,
-    )
+    )?;
+    report.base_note = chosen.and_then(|c| c.note);
+    Ok(report)
 }
 
 /// What an add does with a ticket that other tickets name as their umbrella.
@@ -925,6 +1036,7 @@ pub fn add_resolved_placed(
     skipped.extend(report.skipped);
     report.skipped = skipped;
     report.lookup_failed = lookup_failed;
+    report.base_branch = base.to_string();
     Ok(report)
 }
 

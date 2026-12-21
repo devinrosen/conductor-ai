@@ -267,7 +267,9 @@ pub enum QueueCommands {
         /// Queue this GitHub milestone's open issues, in issue order
         #[arg(long)]
         milestone: Option<String>,
-        /// Branch the PRs target [default: the repo's default branch]
+        /// Branch the PRs target [default: with --milestone, the milestone's release branch
+        /// (release/<milestone>), refused when it doesn't exist; otherwise the repo's default
+        /// branch]
         #[arg(long)]
         base: Option<String>,
         /// Workflow to run for each item [default: ticket-to-pr]
@@ -277,6 +279,10 @@ pub enum QueueCommands {
         /// `Part k/M of #U` header)
         #[arg(long)]
         force: bool,
+        /// With --milestone, allow --base <the repo's default branch> when the milestone's
+        /// release branch exists
+        #[arg(long)]
+        force_base: bool,
         /// Don't check that the tickets are ready before they start. By default the runner checks
         /// each new ticket with qualify-ticket-comment first and holds one that isn't ready;
         /// `[repos.<slug>] queue_check = false` turns it off for a repo
