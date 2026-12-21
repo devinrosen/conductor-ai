@@ -1155,6 +1155,16 @@ assert_exit 0
 assert_marker needs_rereview
 assert_context_contains "sam replied"
 
+# The review() helper posts as login bot: with no reviewer App, that is the person's own login.
+case_begin "a sign-off finding answered under the reviewer's login (no reviewer App): needs_rereview (#4164)"
+sign_off_case
+echo "[$(pr_comment bot User MEMBER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq '.rereview_scope == "full"'
+assert_context_contains "bot replied"
+
 case_begin "a sign-off finding with a reply that doesn't count: refused as before"
 sign_off_case
 for c in \

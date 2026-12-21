@@ -59,7 +59,7 @@ run_fetch() {
     TRUSTED_REVIEW_BOTS="$BOT" "$@"
 }
 
-case_begin "trusted bot review: its window holds, its own posts are excluded, later replies included"
+case_begin "trusted bot review: its window holds, its marker review is excluded, later replies included"
 new_case
 echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "$MARK real")]" > "$stub/reviews.json"
 echo "[$(comment 10 alice 2026-01-02T00:00:00Z 'a reply'), $(comment 11 alice 2025-12-31T00:00:00Z 'too old')]" > "$stub/issue_comments.json"
@@ -106,6 +106,38 @@ echo "[$(comment 10 alice 2026-01-03T00:00:00Z 'reply')]" > "$stub/issue_comment
 run_script fetch-pr-replies.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
 assert_exit 0
 assert_jq '.replies | length == 1'
+
+# inline ID LOGIN AT BODY — an inline review comment on src/a.rs
+inline() {
+  jq -nc --argjson id "$1" --arg login "$2" --arg at "$3" --arg body "$4" \
+    '{id: $id, user: {login: $login, type: "User"}, author_association: "OWNER", body: $body, created_at: $at,
+      path: "src/a.rs", line: 3, html_url: "https://example/i/\($id)"}'
+}
+
+case_begin "formal delivery: a review under the person's own login doesn't hide their replies (#4164)"
+new_case
+echo "[$(review 1 alice User OWNER 2026-01-01T00:00:00Z "$MARK review"),
+      $(review 2 alice User OWNER 2026-01-02T00:00:00Z 'review body reply')]" > "$stub/reviews.json"
+echo "[$(comment 10 alice 2026-01-03T00:00:00Z 'LoginUITests.swift was removed on purpose'),
+      $(comment 11 alice 2025-12-31T00:00:00Z 'too old')]" > "$stub/issue_comments.json"
+echo "[$(inline 30 alice 2026-01-04T00:00:00Z 'inline reply')]" > "$stub/inline_comments.json"
+run_script fetch-pr-replies.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
+assert_exit 0
+assert_marker has_replies
+assert_jq '.replies | map(.id) == [2, 10, 30]'
+assert_jq '.replies | all(.author == "alice")'
+assert_jq '.replies | map(.body) | any(contains("conductor-review")) | not'
+
+case_begin "formal delivery: a later marked review by the same login moves the window and isn't a reply (#4164)"
+new_case
+echo "[$(review 1 alice User OWNER 2026-01-01T00:00:00Z "$MARK first"),
+      $(review 2 alice User OWNER 2026-01-05T00:00:00Z "$MARK second")]" > "$stub/reviews.json"
+echo "[$(comment 10 alice 2026-01-03T00:00:00Z 'answered the first review'),
+      $(comment 11 alice 2026-01-06T00:00:00Z 'answered the second review')]" > "$stub/issue_comments.json"
+run_script fetch-pr-replies.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
+assert_exit 0
+assert_jq '.replies | map(.id) == [11]'
+assert_context_contains "2026-01-05T00:00:00Z"
 
 case_begin "needs_reply_check is set with replies"
 new_case
@@ -185,6 +217,19 @@ run_fetch REVIEW_DELIVERY=comment
 assert_exit 0
 assert_marker has_replies
 assert_jq '.replies | map(.id) == [21]'
+
+case_begin "fetch-change-requests: conductor's marked posts under the person's own login aren't requests (#4164)"
+new_case
+echo "[$(review 1 alice User OWNER 2026-01-01T00:00:00Z "$MARK review")]" > "$stub/reviews.json"
+echo "[$(member_comment 10 alice 2026-01-02T00:00:00Z '<!-- conductor-verification -->
+## Verification'),
+      $(member_comment 11 alice 2026-01-03T00:00:00Z '<!-- conductor-gate-answer run=r1 decision=approve note=1 -->
+Approved'),
+      $(member_comment 12 alice 2026-01-04T00:00:00Z 'please rename this')]" > "$stub/issue_comments.json"
+run_script fetch-change-requests.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
+assert_exit 0
+assert_marker has_change_requests
+assert_jq '.change_requests | map(.id) == [12]'
 
 case_begin "fetch-change-requests: two repo files for fetch-pr-replies are named on stderr (#4127)"
 new_case
