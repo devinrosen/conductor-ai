@@ -11,6 +11,7 @@ workflow ticket-to-pr {
     ticket_id  required
     qualify    boolean
     auto_merge boolean
+    merge_base_before_verify boolean
   }
 
   if qualify {
@@ -115,6 +116,16 @@ workflow ticket-to-pr {
         with = ["developer-context"]
         retries = 1
         as      = "developer"
+      }
+    }
+
+    // A queue item started while a merge into its base was pending gets that base now,
+    // before precheck and verify see the code (#4188). A conflict is aborted and left to
+    // verify-and-merge, so starting early adds no stop.
+    if merge_base_before_verify {
+      script merge-base-before-verify {
+        run = ".conductor/scripts/merge-base-before-verify"
+        env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
       }
     }
 

@@ -48,10 +48,11 @@ use crate::queue::check::{
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
-use crate::queue::readiness::{evaluate_with, merge_ahead_where};
+use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
-    held_until, merge_end, merge_hold, merge_inputs, run_end, start_failure_is_transient,
-    unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS, MERGE_WORKFLOW, READINESS_EVERY,
+    held_until, merge_end, merge_hold, merge_inputs, run_end, run_inputs,
+    start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS,
+    MERGE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::{
@@ -1184,6 +1185,7 @@ impl ConductorQueueHost {
                 inputs
             }
             MERGE_PHASE => merge_inputs(conn, &self.config, item),
+            RUN_PHASE => run_inputs(conn, &self.config, item),
             _ => HashMap::new(),
         };
         inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
@@ -1636,10 +1638,12 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 None => self.check_refused(&conn, item, &view, now)?,
                 waits => waits,
             },
-            // Its worktree would be cut from a base that lacks that PR (#3806).
+            // Its worktree would be cut from a base that lacks that PR (#3806), unless its repo
+            // starts during merges and merges the base before verify instead (#4188).
             RUN_PHASE => {
-                let ahead =
-                    merge_ahead_where(&snapshot.views, &view, |id| snapshot.merge_at_gate(id));
+                let ahead = start_held_by_merge(&self.config, &snapshot.views, &view, |id| {
+                    snapshot.merge_at_gate(id)
+                });
                 let waits = match ahead {
                     Some(ahead) => Some(format!(
                         "{} merges into {} first",
