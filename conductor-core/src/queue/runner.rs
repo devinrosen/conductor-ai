@@ -64,6 +64,10 @@ pub const SIGN_OFF_REFUSAL: &str = "a person must approve";
 /// input fails a launch, so it is passed only to a definition that declares it.
 pub(super) const ASK_SIGN_OFF_INPUT: &str = "ask_sign_off";
 
+/// The input of a ticket run (`ticket-to-pr`) that has it merge its base before verify, given
+/// when the repo starts during merges and the workflow declares it (#4188).
+pub(super) const MERGE_BASE_INPUT: &str = "merge_base_before_verify";
+
 /// How `verify-and-merge`'s refusal starts when a person rejected its gate
 /// (`record-gate-answer.sh`, #3778). The person's note follows, and may contain
 /// [`SIGN_OFF_REFUSAL`] without asking for a sign-off.
@@ -693,6 +697,34 @@ pub(super) fn merge_inputs(
             "{}: couldn't load {MERGE_WORKFLOW} to see whether it has the \
              {ASK_SIGN_OFF_INPUT} input: {e}",
             item.label()
+        ),
+    }
+    inputs
+}
+
+/// The inputs of `item`'s ticket run besides its ticket: [`MERGE_BASE_INPUT`] when its repo has
+/// `start_during_merges` on and the run's workflow declares that input (#4188). A workflow
+/// without it (an older pipeline base) starts as before.
+pub(super) fn run_inputs(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> HashMap<String, String> {
+    let mut inputs = HashMap::new();
+    if !config.start_during_merges(&item.repo_slug) {
+        return inputs;
+    }
+    match super::item_workflow_def(conn, config, item, &item.workflow) {
+        Ok(def) if def.inputs.iter().any(|i| i.name == MERGE_BASE_INPUT) => {
+            inputs.insert(MERGE_BASE_INPUT.to_string(), "true".to_string());
+        }
+        Ok(_) => {}
+        // The launch reports a definition it can't load. Without the input, the run verifies on
+        // the base its worktree was cut from.
+        Err(e) => tracing::warn!(
+            "{}: couldn't load {} to see whether it has the {MERGE_BASE_INPUT} input: {e}",
+            item.label(),
+            item.workflow
         ),
     }
     inputs
