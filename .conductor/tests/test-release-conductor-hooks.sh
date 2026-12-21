@@ -42,8 +42,13 @@ new_repo() {
   cd "$WT" || die "cd failed"
 }
 
-# runkon_lock VERSION — a Cargo.lock holding runkon-queue VERSION from the registry.
+# runkon_lock VERSION — a Cargo.lock holding runkon-queue VERSION from the registry, or, when
+# RUNKON_UNPINNED is set, with no source (a path dependency or [patch]).
 runkon_lock() {
+  if [ -n "${RUNKON_UNPINNED:-}" ]; then
+    printf '[[package]]\nname = "runkon-queue"\nversion = "%s"\n' "$1"
+    return
+  fi
   printf '[[package]]\nname = "runkon-queue"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "sum-%s"\n' "$1" "$1"
 }
 
@@ -55,7 +60,8 @@ schema_tsv() {
 # Stubs for release-check-migration.sh, none of which reaches a real conductor or cargo. Each logs
 # "<name>|<PWD>|<CARGO_TARGET_DIR>|<args>" to $STUB_LOG.
 #   bin/cargo     — `run … pipeline schema-versions` prints the checkout's schema-versions.tsv.
-#   bin/conductor — the installed conductor: `--version` reports $STUB_INSTALLED_VERSION;
+#   bin/conductor — the installed conductor: `--version` reports $STUB_INSTALLED_VERSION built
+#                   from $STUB_INSTALLED_SHA (origin/main's commit by default);
 #                   `pipeline schema-versions` prints origin/main's schema-versions.tsv.
 #   prev          — for PREVIOUS_CONDUCTOR: prints origin/main's schema-versions.tsv, or fails
 #                   like a conductor without the command when $STUB_PREV_FAIL is set.
@@ -73,7 +79,7 @@ cat > "$MIG_STUBS/bin/conductor" <<'EOF'
 #!/usr/bin/env bash
 printf 'conductor|%s|%s|%s\n' "$PWD" "${CARGO_TARGET_DIR:-}" "$*" >> "${STUB_LOG:?}"
 case "$*" in
-  --version) echo "conductor ${STUB_INSTALLED_VERSION:?}" ;;
+  --version) echo "conductor ${STUB_INSTALLED_VERSION:?} (${STUB_INSTALLED_SHA:-$(git rev-parse --short origin/main)} 2026-01-01T00:00:00Z)" ;;
   "pipeline schema-versions") git show origin/main:schema-versions.tsv ;;
   *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
 esac
@@ -196,6 +202,51 @@ prev_call=$(grep '^cargo|.*/prev|' "$STUB_LOG" || true)
 assert_eq "1" "$(git worktree list | wc -l | tr -d ' ')" "worktrees after the run"
 [ -z "$(find "$TEST_TMP" -maxdepth 1 -name 'release-prev.*')" ] || fail "the temp dir of the previous build was left behind"
 [ -z "$(find "$home" "$fake_home" -name conductor.db)" ] || fail "a conductor database was created"
+
+case_begin "release-check-migration: an installed build of the previous version from another commit isn't asked"
+new_repo 7 8
+check_migration 0.32.1 STUB_INSTALLED_VERSION=0.31.0 STUB_INSTALLED_SHA="$(git rev-parse --short HEAD)"
+assert_exit 1
+assert_stderr_contains "adds a migration (runkon-queue schema 7 to 8)"
+if grep '^conductor|' "$STUB_LOG" | grep -v '|--version$' >/dev/null; then
+  fail "a build of another commit was asked for its schemas: $(cat "$STUB_LOG")"
+fi
+grep -q '^cargo|.*/prev|' "$STUB_LOG" || fail "the previous release wasn't built: $(cat "$STUB_LOG")"
+
+case_begin "release-check-migration: the installed build of the previous release's tag is asked"
+new_repo 7 8
+git tag v0.31.0 origin/main~1
+check_migration 0.32.0 STUB_INSTALLED_VERSION=0.31.0 STUB_INSTALLED_SHA="$(git rev-parse --short v0.31.0)"
+assert_exit 0
+grep -q '^conductor|.*|pipeline schema-versions$' "$STUB_LOG" || fail "the installed conductor wasn't asked: $(cat "$STUB_LOG")"
+
+case_begin "release-check-migration: unpinned runkon lock entries compare schemas though the entries match"
+RUNKON_UNPINNED=1 new_repo 7 8 0.21.0
+check_migration 0.32.1 PREVIOUS_CONDUCTOR="$MIG_STUBS/prev"
+assert_exit 1
+assert_stderr_contains "adds a migration (runkon-queue schema 7 to 8)"
+
+case_begin "release-check-migration: an unreadable release build says unknown with the reason"
+new_repo 7 8
+check_migration 0.32.1 PREVIOUS_CONDUCTOR="$MIG_STUBS/prev" SMOKE_CONDUCTOR=false
+assert_exit 0
+assert_jq '.release_gate_note | startswith("Migration: unknown (could not read the runkon schema versions of the release build: ")'
+
+case_begin "release-check-migration: a failed checkout of the previous release says unknown with git's first line"
+new_repo 7 8
+d=$(scratch_dir)
+cat > "$d/git" <<EOF
+#!/usr/bin/env bash
+if [ "\$1 \$2" = "worktree add" ]; then
+  printf 'fatal: first line\nsecond line\n' >&2
+  exit 128
+fi
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$d/git"
+check_migration 0.32.1 PATH="$d:$MIG_STUBS/bin:$PATH"
+assert_exit 0
+assert_jq '.release_gate_note | startswith("Migration: unknown (could not check out origin/main to build the previous release (0.31.0): fatal: first line); ")'
 
 case_begin "release-check-migration: a dry run builds nothing and says unknown"
 new_repo 7 8

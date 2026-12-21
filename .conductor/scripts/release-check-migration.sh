@@ -14,8 +14,9 @@
 #     versions. When the runkon-* entries of Cargo.lock are the same on both sides and every one
 #     is pinned (has a source), the schemas can't differ and nothing is run or built. Otherwise
 #     the previous release's versions come from $PREVIOUS_CONDUCTOR, else the installed
-#     `conductor` when its --version is the previous release's, else a build of
-#     origin/DEFAULT_BRANCH in a temporary worktree with its own target dir (removed on exit).
+#     `conductor` when it is the previous release's build (see installed_is_previous), else a
+#     build of origin/DEFAULT_BRANCH in a temporary worktree with its own target dir (removed on
+#     exit).
 #     The release's come from $SMOKE_CONDUCTOR when set, else `cargo run` in this worktree.
 #     A version that can't be read gives "unknown" with the reason, never "no"; it doesn't stop
 #     a patch release on its own.
@@ -98,9 +99,27 @@ RUNKON_UNKNOWN=""
 PREV_LIST=""
 RELEASE_LIST=""
 
+# installed_is_previous BINARY — whether BINARY is the previous release's build: its --version,
+# "X.Y.Z (<sha> <commit time>)", names that version and a commit that is origin/DEFAULT_BRANCH or
+# the v<version> tag. The number alone isn't enough: a release branch keeps it until bump.sh, so
+# a build of the branch reports it too.
+installed_is_previous() {
+  local line sha ref commit re
+  re='[[:space:]]v?([0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*)[[:space:]]+\(([0-9a-f]{7,40})[[:space:]]'
+  line=$("$1" --version 2> /dev/null < /dev/null || true)
+  [[ "${line}" =~ ${re} ]] || return 1
+  [ "${BASH_REMATCH[1]}" = "${PREV_VERSION}" ] || return 1
+  sha="${BASH_REMATCH[2]}"
+  for ref in "${PREV_REF}" "refs/tags/v${PREV_VERSION}"; do
+    commit=$(git rev-parse --verify --quiet "${ref}^{commit}") || continue
+    [[ "${commit}" != "${sha}"* ]] || return 0
+  done
+  return 1
+}
+
 # read_previous — sets PREV_LIST, or RUNKON_UNKNOWN with the reason.
 read_previous() {
-  local out installed have
+  local out installed
   if [ -n "${PREVIOUS_CONDUCTOR}" ]; then
     if ! out=$(SMOKE_CONDUCTOR="${PREVIOUS_CONDUCTOR}" branch_schema_versions); then
       RUNKON_UNKNOWN="could not read the runkon schema versions of ${PREV_LABEL}: ${out}"
@@ -110,17 +129,13 @@ read_previous() {
     return 0
   fi
   installed=$(command -v conductor 2> /dev/null || true)
-  if [ -n "${installed}" ] && [ -n "${PREV_VERSION}" ]; then
-    have=$({ "${installed}" --version 2> /dev/null < /dev/null || true; } | awk '
-      { for (i = 1; i <= NF; i++) if ($i ~ /^v?[0-9]+\.[0-9]+\.[0-9]+/) { sub(/^v/, "", $i); print $i; exit } }')
-    if [ "${have}" = "${PREV_VERSION}" ]; then
-      if ! out=$(SMOKE_CONDUCTOR="${installed}" branch_schema_versions); then
-        RUNKON_UNKNOWN="could not read the runkon schema versions of ${PREV_LABEL} from the installed ${installed}: ${out}"
-        return 0
-      fi
-      PREV_LIST="${out}"
+  if [ -n "${installed}" ] && [ -n "${PREV_VERSION}" ] && installed_is_previous "${installed}"; then
+    if ! out=$(SMOKE_CONDUCTOR="${installed}" branch_schema_versions); then
+      RUNKON_UNKNOWN="could not read the runkon schema versions of ${PREV_LABEL} from the installed ${installed}: ${out}"
       return 0
     fi
+    PREV_LIST="${out}"
+    return 0
   fi
   if [ "${DRY_RUN}" = "true" ]; then
     RUNKON_UNKNOWN="dry run: the previous release (${PREV_LABEL}) wasn't built to read its runkon schema versions"
@@ -132,7 +147,9 @@ read_previous() {
     return 0
   fi
   if ! out=$(git worktree add --quiet --detach "${PREV_TMP}/prev" "${PREV_REF}" 2>&1); then
-    RUNKON_UNKNOWN="could not check out ${PREV_REF} to build the previous release (${PREV_LABEL}): $(printf '%s\n' "${out}" | head -n 1)"
+    # The first line, without a pipe: under pipefail an early-closing reader can abort the script.
+    out=${out%%$'\n'*}
+    RUNKON_UNKNOWN="could not check out ${PREV_REF} to build the previous release (${PREV_LABEL}): ${out}"
     return 0
   fi
   if ! out=$(
