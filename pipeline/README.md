@@ -1771,7 +1771,19 @@ is everything under `docs/`, and `**/*.xcassets/**` is any asset catalog. One
 reviewers run and the context names the error. Since base 0.37.2 (#4066): before, a bash
 `[[ == ]]` pattern matched them, where `*` also matched `/` and a pattern matched at any depth.
 Write `docs/**` for `docs/*` and a leading `**/` for any depth (`**/*.xcassets/**` for
-`*.xcassets/**`); until then more files count as code, never fewer. `not_code_*` without
+`*.xcassets/**`).
+
+**Check your `not_code_globs` when you move to this base.** An unchanged pattern can now match
+fewer files, which then count as code, or more files, which **stop getting code review**. It can
+match more in these cases:
+
+- A trailing `/` now means `/**`: `vendor/` matched no file before and now matches everything
+  under `vendor/`.
+- A leading `**/` now matches at the repo root too: `**/*.md` now matches `NOTES.md`.
+- `/**/` now matches zero folders too: `a/**/b` now matches `a/b`.
+- Brackets are now literal: `app/[id]/**` now matches the files under the folder named `[id]`.
+
+`not_code_*` without
 `code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
 runs the code reviewers on the full diff and names the error. aperture-live-ios's config:
 
