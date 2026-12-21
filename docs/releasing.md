@@ -139,7 +139,7 @@ The steps, in order. A failure prints `error: <host>: step <step> failed: <reaso
 | Step | What it does | A failure means |
 |---|---|---|
 | `checkout` | `git fetch --tags origin`, then checks out `vX.Y.Z`, leaving a detached HEAD | uncommitted changes to tracked files (untracked files don't count), no such tag, or no checkout at `checkout` |
-| `stop-runner` | `conductor queue stop`, with the `conductor` still installed, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs`; nothing was installed |
+| `stop-runner` | `conductor queue stop`, with the `conductor` still installed, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs`, or its status couldn't be read; nothing was installed, and after a stop request the message says how to start the runner once it has exited |
 | `install` | `./install-cli.sh`, then `./install-web.sh` | an install script failed. The web server is untouched. If the script stopped the runner, it starts it again with `runner_command` on whatever is installed, or, when that fails, says the runner is stopped and how to start it |
 | `restart-web` | the launchd label or the tmux pane, then waits up to 30s for `/health` | `launchctl` or `tmux` failed |
 | `start-runner` | `runner_command` | the command failed |

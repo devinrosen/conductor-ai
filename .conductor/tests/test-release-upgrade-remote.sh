@@ -187,6 +187,14 @@ assert_order() {
   done
 }
 
+# assert_says_how_to_start — a failure after the stop request says nothing was installed and
+# how to start the runner once it has exited.
+assert_says_how_to_start() {
+  assert_stderr_contains "nothing was installed"
+  assert_stderr_contains "it is stopped or may stop later"
+  assert_stderr_contains "Once it has exited, start it on studio with: conductor queue run"
+}
+
 # assert_nothing_signalled — no kill stub ran and no ssh command named kill, pkill or killall.
 assert_nothing_signalled() {
   [ ! -e "$S/kill.log" ] || fail "a process was signalled: $(cat "$S/kill.log")"
@@ -256,7 +264,7 @@ STUB_RUNNER_STUCK=1 POLL=1 run_upgrade studio 0.9.9
 assert_exit 1
 assert_stderr_contains "error: studio: step stop-runner failed"
 assert_stderr_contains "still running after 2s"
-assert_stderr_contains "nothing was installed"
+assert_says_how_to_start
 assert_called "conductor queue stop"
 assert_not_called install-cli
 assert_not_called install-web
@@ -364,6 +372,7 @@ write_conf studio 'web_launchd_label = "com.example.conductor-web"'
 STUB_STATUS_BROKEN_AFTER="queue stop" run_upgrade studio 0.9.9
 assert_exit 1
 assert_stderr_contains "step stop-runner failed: can't read conductor queue status --json: error: database schema is newer"
+assert_says_how_to_start
 assert_not_called "queue run"
 assert_not_called install-cli
 

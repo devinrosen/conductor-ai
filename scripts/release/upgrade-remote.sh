@@ -29,7 +29,8 @@
 #   stop-runner    `conductor queue stop`, with the conductor still installed, then wait until
 #                  `queue status --json` shows the runner stopped (#4091). Nothing is ever
 #                  signalled: a runner that won't stop fails the step with nothing installed,
-#                  and runs already started carry on
+#                  and runs already started carry on. A failure after the stop request says how
+#                  to start the runner once it has exited
 #   install        ./install-cli.sh, then ./install-web.sh. When one fails after this script
 #                  stopped the runner, it starts the runner again with <runner_command> on
 #                  whatever is installed, or, when that fails, says the runner is stopped and
@@ -325,11 +326,13 @@ git rev-parse '$tag^{commit}'"
       remote stop-runner "conductor queue stop"
       [[ $R_RC -eq 0 ]] || { fail_step stop-runner "conductor queue stop: $(last_err)"; return 1; }
       stopped_runner=1
+      # No restart on a failure from here: the old runner may still be alive.
+      local after_stop="nothing was installed; the runner was asked to stop and was not signalled, so it is stopped or may stop later. Once it has exited, start it on $dest with: $runner_command"
       if ! wait_for "$stop_timeout" runner_stopped_or_unreadable; then
-        fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; it was asked to stop and was not signalled; nothing was installed"
+        fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; $after_stop"
         return 1
       fi
-      [[ -z $probe_err ]] || { fail_step stop-runner "can't read conductor queue status --json: $probe_err"; return 1; }
+      [[ -z $probe_err ]] || { fail_step stop-runner "can't read conductor queue status --json: $probe_err; $after_stop"; return 1; }
       echo "    the queue runner stopped"
     fi
   fi
