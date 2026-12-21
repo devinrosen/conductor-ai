@@ -8,6 +8,8 @@ use crate::github::MergedPr;
 use crate::process_utils::output_within;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
+use super::types::Worktree;
+
 /// Structured result of a pre-creation health check on the base branch.
 #[derive(Debug, Clone)]
 pub struct MainHealthStatus {
@@ -812,10 +814,12 @@ pub(crate) fn merged_prs_by_remote<'a>(
     let mut branches_by_remote: std::collections::HashMap<&str, Vec<String>> =
         std::collections::HashMap::new();
     for (remote_url, branch) in pairs {
-        branches_by_remote
-            .entry(remote_url)
-            .or_default()
-            .push(branch.to_string());
+        // A release branch is the base of many worktrees; list each branch once, since
+        // `merged_branches_for_repo` sizes its page from the list length.
+        let branches = branches_by_remote.entry(remote_url).or_default();
+        if !branches.iter().any(|b| b == branch) {
+            branches.push(branch.to_string());
+        }
     }
     branches_by_remote
         .into_iter()
@@ -830,6 +834,114 @@ pub(crate) fn lookup_merged<'a>(
     branch: &str,
 ) -> Option<&'a MergedPr> {
     merged.get(remote_url).and_then(|m| m.get(branch))
+}
+
+/// The worktree's base branch when it is set and isn't `default_branch`: the only kind of
+/// base whose merged PR can mark the worktree merged.
+pub(crate) fn non_default_base<'a>(wt: &'a Worktree, default_branch: &str) -> Option<&'a str> {
+    wt.base_branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != default_branch)
+}
+
+/// The base branch's merged PR when it carried this worktree's own work (#4138). A release
+/// worktree pushes its commit to its base branch, so the release PR's head is the base, not
+/// the worktree's own branch. `base_pr` is the merged PR whose head is the worktree's base
+/// branch. It counts only when all of these hold:
+/// 1. the base branch is set and isn't `default_branch`, and the PR has a known merge time
+///    later than the worktree's creation;
+/// 2. the worktree's HEAD is the PR's head commit;
+/// 3. that commit was made after the worktree was created, which tells a release worktree
+///    from a ticket's worktree just cut from the same commit with no work yet.
+///
+/// Anything unknown (an unparseable time, an empty head, a git failure) returns `None`, so
+/// the worktree is kept.
+pub(crate) fn merged_via_base_branch<'a>(
+    repo_path: &str,
+    wt: &Worktree,
+    default_branch: &str,
+    base_pr: Option<&'a MergedPr>,
+) -> Option<&'a MergedPr> {
+    let base = non_default_base(wt, default_branch)?;
+    let pr = base_pr?;
+    let reject = |why: &str| {
+        tracing::debug!(
+            worktree = %wt.id,
+            branch = %wt.branch,
+            base_branch = %base,
+            wt_created_at = %wt.created_at,
+            merged_at = %pr.merged_at,
+            head_oid = %pr.head_oid,
+            "base branch's merged PR doesn't count for this worktree: {why}"
+        );
+        None
+    };
+    let Some(created) = parse_rfc3339(&wt.created_at) else {
+        return reject("worktree creation time unknown");
+    };
+    let Some(merged) = parse_rfc3339(&pr.merged_at) else {
+        return reject("merge time unknown");
+    };
+    if merged <= created {
+        return reject("PR merged before the worktree was created");
+    }
+    if pr.head_oid.is_empty() {
+        return reject("PR head commit unknown");
+    }
+    let Some(head) = worktree_head(repo_path, wt) else {
+        return reject("worktree HEAD unknown");
+    };
+    if head != pr.head_oid {
+        return reject("worktree HEAD isn't the PR's head commit");
+    }
+    let Some(commit_secs) = commit_time_secs(repo_path, &head) else {
+        return reject("commit time unknown");
+    };
+    if commit_secs <= created.timestamp() {
+        return reject("PR head commit was made before the worktree was created");
+    }
+    Some(pr)
+}
+
+/// Parse an RFC 3339 timestamp (`…Z` from GitHub, `…+00:00` from conductor); `None` when
+/// empty or malformed.
+fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s.trim()).ok()
+}
+
+/// The full SHA of the worktree's HEAD: read in its directory when it exists, else from
+/// its branch in the main repo.
+fn worktree_head(repo_path: &str, wt: &Worktree) -> Option<String> {
+    let res = if Path::new(&wt.path).exists() {
+        git_in(&wt.path).args(["rev-parse", "HEAD"]).output()
+    } else {
+        git_in(repo_path)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}^{{commit}}", wt.branch),
+            ])
+            .output()
+    };
+    let out = res.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+/// The committer time of `oid` in Unix seconds.
+fn commit_time_secs(repo_path: &str, oid: &str) -> Option<i64> {
+    let out = git_in(repo_path)
+        .args(["show", "-s", "--format=%ct", oid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Log and return `true` when a merged worktree must be kept because local work is at risk.
@@ -978,10 +1090,16 @@ pub(super) fn remove_worktree_dir(repo_path: &str, worktree_path: &str) {
             }
         }
     } else {
+        // git may still have the missing directory registered, which would make
+        // `git branch -D` refuse the branch. This fails harmlessly when it doesn't.
+        let res = git_in(repo_path)
+            .args(["worktree", "remove", worktree_path, "--force"])
+            .output();
         tracing::debug!(
             repo = repo_path,
             worktree = worktree_path,
-            "worktree path already gone, skipping git worktree remove"
+            deregistered = matches!(&res, Ok(o) if o.status.success()),
+            "worktree path already gone"
         );
     }
 }
@@ -1642,5 +1760,68 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(git_rev(&checkout, "HEAD"), before);
+    }
+
+    fn release_wt(created_at: &str) -> Worktree {
+        Worktree {
+            id: "wt-rel".into(),
+            repo_id: "r1".into(),
+            slug: "chore-release-1.0.0".into(),
+            branch: "chore/release-1.0.0".into(),
+            path: "/nonexistent/wt-rel".into(),
+            ticket_id: None,
+            status: crate::worktree::WorktreeStatus::Active,
+            created_at: created_at.into(),
+            completed_at: None,
+            model: None,
+            base_branch: Some("release/1.0.0".into()),
+        }
+    }
+
+    #[test]
+    fn parse_rfc3339_accepts_github_and_conductor_forms() {
+        let github = parse_rfc3339("2030-01-01T00:00:00Z").unwrap();
+        let conductor = parse_rfc3339("2030-01-01T00:00:00.123456+00:00").unwrap();
+        assert!(conductor > github);
+        assert!(parse_rfc3339("").is_none());
+        assert!(parse_rfc3339("not a time").is_none());
+    }
+
+    /// Unknown or unparseable times keep the worktree (#4138).
+    #[test]
+    fn merged_via_base_branch_fails_safe_on_unknown_times() {
+        for (created_at, merged_at) in [
+            ("2030-01-01T00:00:00+00:00", ""),
+            ("2030-01-01T00:00:00+00:00", "garbage"),
+            ("", "2030-01-02T00:00:00Z"),
+            // Merged before the worktree was created: compared as times, not strings.
+            ("2030-01-01T01:00:00+01:00", "2029-12-31T23:59:59Z"),
+        ] {
+            let pr = MergedPr {
+                merged_at: merged_at.into(),
+                head_oid: "abc".into(),
+                number: Some(42),
+            };
+            assert!(
+                merged_via_base_branch("/nonexistent", &release_wt(created_at), "main", Some(&pr))
+                    .is_none(),
+                "{created_at} / {merged_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_via_base_branch_ignores_default_or_missing_base() {
+        let pr = MergedPr {
+            merged_at: "2030-01-02T00:00:00Z".into(),
+            head_oid: "abc".into(),
+            number: Some(42),
+        };
+        let mut wt = release_wt("2030-01-01T00:00:00+00:00");
+        assert!(merged_via_base_branch("/nonexistent", &wt, "release/1.0.0", Some(&pr)).is_none());
+        wt.base_branch = None;
+        assert!(merged_via_base_branch("/nonexistent", &wt, "main", Some(&pr)).is_none());
+        let wt = release_wt("2030-01-01T00:00:00+00:00");
+        assert!(merged_via_base_branch("/nonexistent", &wt, "main", None).is_none());
     }
 }

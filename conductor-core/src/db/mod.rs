@@ -223,6 +223,43 @@ pub(crate) fn active_workflow_parent_run_ids(conn: &Connection) -> Result<HashSe
     Ok(ids.into_iter().collect())
 }
 
+/// Run `f` inside the savepoint `name`: released when `f` succeeds, rolled back when it fails.
+/// A savepoint works both inside a caller's transaction and outside one.
+pub(crate) fn with_savepoint<T>(
+    conn: &Connection,
+    name: &'static str,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    let result = f();
+    match result {
+        Ok(v) => {
+            conn.execute_batch(&format!("RELEASE {name}"))?;
+            Ok(v)
+        }
+        Err(e) => {
+            if let Err(rb_err) = conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}")) {
+                tracing::warn!("savepoint '{name}' rollback failed: {rb_err}");
+            }
+            if let Err(rel_err) = conn.execute_batch(&format!("RELEASE {name}")) {
+                tracing::warn!("savepoint '{name}' release-after-rollback failed: {rel_err}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Raise runkon's wake counter, so a queue runner waiting for its next poll polls now (#4130).
+///
+/// Call it inside the write's transaction or savepoint, and only when the write changed a row: a
+/// runner that sees the new count then sees the change too, and a write that changed nothing
+/// wakes no one. Where the write commits in a transaction of its own (a runkon store's), call it
+/// right after: a raise after the change can only cause one more poll, never a missed one.
+pub(crate) fn raise_wake(conn: &Connection) -> Result<()> {
+    runkon_pool::raise_wake(conn)?;
+    Ok(())
+}
+
 /// Prepare a query, map each row, and collect results into a `Vec`.
 pub fn query_collect<T, P, F>(conn: &Connection, sql: &str, params: P, f: F) -> Result<Vec<T>>
 where
