@@ -1,7 +1,7 @@
 workflow hook-release-check {
   meta {
     title       = "Hook: release check (conductor-ai)"
-    description = "conductor-ai's extra release check: no migration in a patch release. Base hook point of release; not part of the pipeline base."
+    description = "conductor-ai's extra release check: no migration, conductor's or a runkon schema raise, in a patch release. Base hook point of release; not part of the pipeline base."
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Hooks"
@@ -16,10 +16,14 @@ workflow hook-release-check {
     repo default = ""
   }
 
-  // Refuses a migration in X.Y.Z with Z > 0 (CLAUDE.md, "Choosing the version"), and exports
-  // release_gate_note "Migration: yes (…)" or "Migration: no" for the gate.
+  // Refuses a migration in X.Y.Z with Z > 0 (CLAUDE.md, "Choosing the version"): an added
+  // conductor migration, or a runkon schema the release's build raises over the previous
+  // release's. Exports release_gate_note "Migration: yes (…)", "Migration: no" or
+  // "Migration: unknown (…)" for the gate. Reading the previous release's runkon schemas may
+  // build it, so the timeout is generous.
   script release-check-migration {
-    run = ".conductor/scripts/release-check-migration.sh"
-    env = { VERSION = "{{version}}" DEFAULT_BRANCH = "{{default_branch}}" DRY_RUN = "{{dry_run}}" }
+    run     = ".conductor/scripts/release-check-migration.sh"
+    env     = { VERSION = "{{version}}" DEFAULT_BRANCH = "{{default_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 3600
   }
 }
