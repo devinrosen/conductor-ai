@@ -1051,7 +1051,7 @@ assert_stderr_contains "HTTP 422"
 UNPUSHED_OFFDIFF='{"overall_approved":false,"reviewed_by":"Correctness, Security","summary":"s",
   "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Correctness","message":"m"}],
   "off_diff_findings":[{"file":"README.md","line":1,"severity":"warning","title":"old","reviewer":"Security","message":"pre-existing","labels":[]}]}'
-for delivery in formal comment; do
+for delivery in review comment; do
   case_begin "$delivery delivery, the reviewed commit was never pushed: the step fails, nothing posted, dismissed or filed (#4170)"
   new_case
   commit_file "$repo" src/lint.txt fixed "lint fix"
