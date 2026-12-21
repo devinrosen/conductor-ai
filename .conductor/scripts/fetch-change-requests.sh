@@ -4,12 +4,15 @@
 #
 # Runs at the top of each iterate-pr cycle, before review-pr posts a new review
 # (which would empty the window). Reuses fetch-pr-replies.sh for the window, the
-# reviewer-identity exclusion and truncation, then keeps only candidates that
-# may steer the pipeline:
+# exclusion of the conductor reviews and truncation, then keeps only candidates
+# that may steer the pipeline. fetch-pr-replies doesn't filter by login, since
+# the reviewer's login may be the user's own (#4164), so the filtering is here:
 #   - author_association OWNER, MEMBER or COLLABORATOR (the #3266/#3278 trust rule);
 #   - not a Bot: acting on a comment changes code, so bots never qualify;
 #   - not triage's own [Pushback on / [Clarify on comments, which are posted as
 #     the developer identity and may be the OWNER account;
+#   - not conductor's own posts (marked `<!-- conductor-…`, such as the
+#     verification report or a gate answer), which may be posted as that account;
 #   - not already triaged earlier in this run (comment_id of a change-request
 #     entry in an earlier triage-reviews output in PRIOR_CONTEXTS).
 # Triage decides which candidates actually ask for a change.
@@ -49,6 +52,7 @@ if ! CRS=$(jq -cn --argjson replies "${REPLIES}" --argjson prior "${PRIOR_CONTEX
       | select((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
       | select((.author_type // "") != "Bot")
       | select((.body // "") | (startswith("[Pushback on") or startswith("[Clarify on")) | not)
+      | select((.body // "") | contains("<!-- conductor-") | not)
       | select(.id != null and ((.id as $i | $seen | index($i)) == null)) ]' 2>/dev/null); then
   emit "Could not filter PR replies; no change requests." "[]"
   exit 0

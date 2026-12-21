@@ -218,6 +218,19 @@ assert_exit 0
 assert_marker has_replies
 assert_jq '.replies | map(.id) == [21]'
 
+case_begin "fetch-change-requests: conductor's marked posts under the person's own login aren't requests (#4164)"
+new_case
+echo "[$(review 1 alice User OWNER 2026-01-01T00:00:00Z "$MARK review")]" > "$stub/reviews.json"
+echo "[$(member_comment 10 alice 2026-01-02T00:00:00Z '<!-- conductor-verification -->
+## Verification'),
+      $(member_comment 11 alice 2026-01-03T00:00:00Z '<!-- conductor-gate-answer run=r1 decision=approve note=1 -->
+Approved'),
+      $(member_comment 12 alice 2026-01-04T00:00:00Z 'please rename this')]" > "$stub/issue_comments.json"
+run_script fetch-change-requests.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
+assert_exit 0
+assert_marker has_change_requests
+assert_jq '.change_requests | map(.id) == [12]'
+
 case_begin "fetch-change-requests: two repo files for fetch-pr-replies are named on stderr (#4127)"
 new_case
 twice=$(scratch_dir)
