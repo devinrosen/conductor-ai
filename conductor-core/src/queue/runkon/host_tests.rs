@@ -647,6 +647,11 @@ impl Fixture {
     fn with_slots(slots: u32, n: usize) -> Self {
         let mut config = counting_config();
         config.queue.max_concurrent = slots;
+        Self::with_config(config, n)
+    }
+
+    /// Tickets 1 to `n` of `alpha` queued into `main` under `config`.
+    fn with_config(config: Config, n: usize) -> Self {
         let f = Self::build(config);
         for i in 1..=n {
             f.add("alpha", &i.to_string(), "main", None);

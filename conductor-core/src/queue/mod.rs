@@ -702,12 +702,23 @@ fn merge_def(
     config: &Config,
     item: &QueueItem,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
+    item_workflow_def(conn, config, item, runner::MERGE_WORKFLOW)
+}
+
+/// The definition of workflow `name` as the queue runs it for `item`: its worktree's, or the
+/// main checkout's when the item has no worktree yet.
+fn item_workflow_def(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    name: &str,
+) -> Result<runkon_flow::dsl::WorkflowDef> {
     let repo = find_repo(conn, config, &item.repo_slug)?;
     let worktree_path = match item_worktree(conn, config, item)? {
         Some(wt) => wt.path,
         None => repo.local_path.clone(),
     };
-    crate::workflow::load_def_by_name(&worktree_path, &repo.local_path, runner::MERGE_WORKFLOW)
+    crate::workflow::load_def_by_name(&worktree_path, &repo.local_path, name)
 }
 
 /// Find the queue item a user means. `spec` is an item id, a ticket id (both 26-character

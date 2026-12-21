@@ -456,6 +456,7 @@ pub struct WebConfig {
 /// isolate_agents = false
 /// short_agent_cache = false
 /// queue_check = false
+/// start_during_merges = true
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
@@ -488,6 +489,11 @@ pub struct RepoUserSettings {
     /// `docs/queue.md`). Unset or `true`: checked, unless `queue add --no-check`; `false`: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_check: Option<bool>,
+    /// Whether the queue starts this repo's ready tickets while a merge into their base is
+    /// pending, and has `ticket-to-pr` merge the base before its verify (#4188, `docs/queue.md`
+    /// "Starting while a merge is pending"). Off unless set to `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_during_merges: Option<bool>,
 }
 
 impl Config {
@@ -498,6 +504,15 @@ impl Config {
             .get(slug)
             .and_then(|r| r.queue_check)
             .unwrap_or(true)
+    }
+
+    /// Whether the queue starts a ready ticket of the repo with slug `slug` while a merge into
+    /// its base is pending: off unless `[repos.<slug>] start_during_merges = true` (#4188).
+    pub fn start_during_merges(&self, slug: &str) -> bool {
+        self.repos
+            .get(slug)
+            .and_then(|r| r.start_during_merges)
+            .unwrap_or(false)
     }
 }
 
@@ -1668,6 +1683,20 @@ mod tests {
         assert!(c.general.keep_awake);
         let c: super::Config = toml::from_str("[general]\nkeep_awake = false\n").unwrap();
         assert!(!c.general.keep_awake);
+    }
+
+    #[test]
+    fn start_during_merges_is_off_unless_set() {
+        let c: super::Config = toml::from_str("[repos.alpha]\nqueue_check = true\n").unwrap();
+        assert!(!c.start_during_merges("alpha"));
+        assert!(!c.start_during_merges("beta"));
+        let c: super::Config =
+            toml::from_str("[repos.alpha]\nstart_during_merges = true\n").unwrap();
+        assert!(c.start_during_merges("alpha"));
+        assert!(!c.start_during_merges("beta"));
+        let c: super::Config =
+            toml::from_str("[repos.alpha]\nstart_during_merges = false\n").unwrap();
+        assert!(!c.start_during_merges("alpha"));
     }
 
     use super::*;

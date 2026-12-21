@@ -326,8 +326,9 @@ impl From<&QueueItem> for WaitingForMerge {
 /// worktree cut before that merge would lack its changes. Where the two are in the queue
 /// doesn't matter. A merge that waits for a person (`at_gate`, given its item's ID) holds
 /// nothing: that can take days (#3855). Nor does an `approved` item whose merge is held (`queue hold`, #3933): it
-/// merges only after another item, which may be the one held here. The runner and `queue
-/// status` both ask this, so they agree.
+/// merges only after another item, which may be the one held here. A repo with
+/// `start_during_merges` on holds nothing this way (#4188): ask [`start_held_by_merge`], which
+/// the runner and `queue status` both use, so they agree.
 pub(super) fn merge_ahead_where<'a>(
     items: &'a [QueueItem],
     item: &QueueItem,
@@ -344,6 +345,21 @@ pub(super) fn merge_ahead_where<'a>(
         })
     };
     in_state(QueueState::Merging).or_else(|| in_state(QueueState::Approved))
+}
+
+/// The merge a `ready` `item` waits for before it starts: [`merge_ahead_where`], unless its
+/// repo has `[repos.<slug>] start_during_merges = true`. Then it starts from the base as it is,
+/// and `ticket-to-pr` merges the newer base before its verify (#4188).
+pub(super) fn start_held_by_merge<'a>(
+    config: &Config,
+    items: &'a [QueueItem],
+    item: &QueueItem,
+    at_gate: impl Fn(&str) -> bool,
+) -> Option<&'a QueueItem> {
+    if config.start_during_merges(&item.repo_slug) {
+        return None;
+    }
+    merge_ahead_where(items, item, at_gate)
 }
 
 /// A queue item with what it waits on, as `queue status` shows it.
@@ -874,7 +890,7 @@ fn is_held(item: &QueueItem) -> bool {
 /// are few), and its state still isn't changed (#3979). A `gated` or
 /// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
 /// gate whose run waits for a slot), and a `ready` or answered `merging` one the merge that
-/// holds it ([`merge_ahead_where`], [`held_merge`]). An item whose check is due or in flight stays
+/// holds it ([`start_held_by_merge`], [`held_merge`]). An item whose check is due or in flight stays
 /// `pending` until it passes ([`super::check`], #3872).
 pub fn refresh(
     conn: &Connection,
@@ -1023,8 +1039,10 @@ fn status_entries(
                     answered_step: Some(step),
                     ..WaitingForMerge::from(ahead)
                 }),
-            QueueState::Ready => merge_ahead_where(&items, item, |id| at_gate.contains(id))
-                .map(WaitingForMerge::from),
+            QueueState::Ready => {
+                start_held_by_merge(config, &items, item, |id| at_gate.contains(id))
+                    .map(WaitingForMerge::from)
+            }
             _ => None,
         })
         .collect();
