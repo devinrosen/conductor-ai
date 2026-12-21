@@ -461,6 +461,11 @@ pub struct WorkflowExecStandalone {
     /// `owner/repo` on GitHub, for a run that names no registered repo: pool assignments for the
     /// registered repo with that remote apply to it.
     pub github_repo: Option<String>,
+    /// For tests only: the binary the run's agent steps run instead of `conductor agent run`.
+    /// `None` (always, outside tests) runs the sibling or installed `conductor`. `pub` so that
+    /// other crates can still build this struct with `..WorkflowExecStandalone::new(..)`.
+    #[doc(hidden)]
+    pub agent_bin: Option<std::path::PathBuf>,
 }
 
 impl WorkflowExecStandalone {
