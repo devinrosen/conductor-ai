@@ -59,10 +59,11 @@ workflow verify-and-merge {
   // blocking findings (#3870): the incremental review-pr loads them (fetch-previous-round) and
   // carries each one over as blocking unless it is fixed or answered (#3587), so one still open
   // keeps the recheck from passing even when the new commits have no findings of their own.
+  // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
   if check-pr-ready.needs_rereview {
     call workflow review-pr {
       inputs {
-        scope = "incremental"
+        scope = "{{rereview_scope}}"
         since = "{{rereview_since}}"
       }
     }
