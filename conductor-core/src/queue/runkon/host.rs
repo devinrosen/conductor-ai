@@ -945,8 +945,7 @@ impl ConductorQueueHost {
     ) -> HostResult<Option<String>> {
         let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
         let wait = self.recheck_after();
-        let synced =
-            check::ticket_synced_at(conn, &item.payload.ticket_id).map_err(host_error)?;
+        let synced = check::ticket_synced_at(conn, &item.payload.ticket_id).map_err(host_error)?;
         let cached = {
             let mut state = self.state();
             // The settling time is up: the ticket is read once more before it is let go.
