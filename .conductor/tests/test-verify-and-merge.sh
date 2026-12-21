@@ -4325,7 +4325,7 @@ assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 run_fix fix
 assert_exit 1
 assert_no_stop_marker
-assert_stderr_contains "STAGE must be check or push"
+assert_stderr_contains "STAGE must be check, push or status"
 
 # --- squash-merge.sh ---
 
@@ -5079,9 +5079,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
     continue
   fi
   order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "fix-failed-verification wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
+  assert_eq "fix-failed-verification fix-outcome wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
   # After the fix, the rest is skipped when a person is asked instead (#4171).
-  skipped=$(printf '%s\n' "$block" | awk '/^    unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } p { print } p && /^    \}/ { exit }')
+  skipped=$(printf '%s\n' "$block" | awk '/^    unless fix-outcome\.accept_unverified \{/ { p = 1 } p { print } p && /^    \}/ { exit }')
   order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
   assert_eq "wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the steps skipped for accept_unverified"
   for want in 'head_sha           = "{{head_sha}}"' 'first_verification = "{{first_verification}}"'; do
