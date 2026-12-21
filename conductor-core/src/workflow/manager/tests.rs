@@ -3016,6 +3016,14 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
             &run.run,
         );
     }
+    // Hooks run on detached threads: wait for the line, then give a second firing time to show.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !std::fs::read_to_string(&out).is_ok_and(|s| s.ends_with('\n'))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
         format!("{}\n", run.id)
