@@ -342,24 +342,32 @@ pub(crate) fn approve_gate_at(
         .filter(|s| !s.is_empty())
         .map(crate::workflow::helpers::format_gate_selection_context);
 
-    let changed = conn.execute(
-        &format!(
-            "UPDATE workflow_run_steps SET gate_approved_at = :now, \
-             gate_approved_by = :approved_by, \
-             gate_feedback = :feedback, gate_selections = :selections_json, \
-             context_out = COALESCE(:context_out, context_out), \
-             status = 'completed', ended_at = :now WHERE id = :id AND {open}",
-            open = takes_answer_sql("workflow_run_steps"),
-        ),
-        named_params![
-            ":now": now,
-            ":approved_by": approved_by,
-            ":feedback": feedback,
-            ":selections_json": selections_json,
-            ":context_out": context_out,
-            ":id": step_id,
-        ],
-    )?;
+    // One savepoint, so that an answer whose wake raise fails isn't recorded.
+    let changed = crate::db::with_savepoint(conn, "approve_gate", || {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE workflow_run_steps SET gate_approved_at = :now, \
+                 gate_approved_by = :approved_by, \
+                 gate_feedback = :feedback, gate_selections = :selections_json, \
+                 context_out = COALESCE(:context_out, context_out), \
+                 status = 'completed', ended_at = :now WHERE id = :id AND {open}",
+                open = takes_answer_sql("workflow_run_steps"),
+            ),
+            named_params![
+                ":now": now,
+                ":approved_by": approved_by,
+                ":feedback": feedback,
+                ":selections_json": selections_json,
+                ":context_out": context_out,
+                ":id": step_id,
+            ],
+        )?;
+        // An answered gate lets its run go on (#4130).
+        if changed > 0 {
+            crate::db::raise_wake(conn)?;
+        }
+        Ok(changed)
+    })?;
     // Another connection can have answered since the check above.
     if changed == 0 {
         return Err(refused_step(conn, step_id));
@@ -388,20 +396,28 @@ pub(crate) fn reject_gate_at(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let now = now.to_rfc3339();
-    let changed = conn.execute(
-        &format!(
-            "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, \
-             gate_feedback = :feedback, \
-             status = 'failed', ended_at = :ended_at WHERE id = :id AND {open}",
-            open = takes_answer_sql("workflow_run_steps"),
-        ),
-        named_params![
-            ":rejected_by": rejected_by,
-            ":feedback": feedback,
-            ":ended_at": now,
-            ":id": step_id,
-        ],
-    )?;
+    // One savepoint, so that an answer whose wake raise fails isn't recorded.
+    let changed = crate::db::with_savepoint(conn, "reject_gate", || {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, \
+                 gate_feedback = :feedback, \
+                 status = 'failed', ended_at = :ended_at WHERE id = :id AND {open}",
+                open = takes_answer_sql("workflow_run_steps"),
+            ),
+            named_params![
+                ":rejected_by": rejected_by,
+                ":feedback": feedback,
+                ":ended_at": now,
+                ":id": step_id,
+            ],
+        )?;
+        // An answered gate lets its run go on (#4130).
+        if changed > 0 {
+            crate::db::raise_wake(conn)?;
+        }
+        Ok(changed)
+    })?;
     if changed == 0 {
         return Err(refused_step(conn, step_id));
     }
@@ -620,6 +636,55 @@ mod tests {
         let step_id =
             crate::workflow::insert_step(conn, &run.id, "step-a", "actor", false, 0, 0).unwrap();
         (run.id.clone(), step_id)
+    }
+
+    fn waiting_gate(conn: &rusqlite::Connection) -> String {
+        let (run_id, _) = setup(conn);
+        let step_id =
+            crate::workflow::insert_step(conn, &run_id, "approval-gate", "gate", false, 1, 0)
+                .unwrap();
+        crate::workflow::mark_step_running(conn, &step_id, WorkflowStepStatus::Waiting, None)
+            .unwrap();
+        step_id
+    }
+
+    #[test]
+    fn an_approved_gate_raises_the_wake_counter_once() {
+        let conn = test_helpers::setup_db();
+        let step_id = waiting_gate(&conn);
+        let before = test_helpers::wake_count(&conn);
+        approve_gate(&conn, &step_id, "alice", None, None).unwrap();
+        assert_eq!(test_helpers::wake_count(&conn), before + 1);
+
+        // A second answer is refused and wakes no one.
+        assert!(approve_gate(&conn, &step_id, "bob", None, None).is_err());
+        assert!(reject_gate(&conn, &step_id, "bob", None).is_err());
+        assert_eq!(test_helpers::wake_count(&conn), before + 1);
+    }
+
+    #[test]
+    fn a_rejected_gate_raises_the_wake_counter_once() {
+        let conn = test_helpers::setup_db();
+        let step_id = waiting_gate(&conn);
+        let before = test_helpers::wake_count(&conn);
+        reject_gate(&conn, &step_id, "bob", Some("no")).unwrap();
+        assert_eq!(test_helpers::wake_count(&conn), before + 1);
+
+        assert!(reject_gate(&conn, &step_id, "bob", None).is_err());
+        assert_eq!(test_helpers::wake_count(&conn), before + 1);
+    }
+
+    #[test]
+    fn a_gate_answer_whose_wake_raise_fails_is_not_recorded() {
+        let conn = test_helpers::setup_db();
+        let step_id = waiting_gate(&conn);
+        test_helpers::fail_wake_raises(&conn);
+        assert!(approve_gate(&conn, &step_id, "alice", None, None).is_err());
+        assert!(reject_gate(&conn, &step_id, "alice", None).is_err());
+
+        // The gate still takes an answer.
+        conn.execute_batch("DROP TRIGGER fail_wake").unwrap();
+        approve_gate(&conn, &step_id, "bob", None, None).unwrap();
     }
 
     #[test]
