@@ -493,11 +493,7 @@ pub async fn list_all_workflow_runs_handler(
     let run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     let mut steps_by_run = conductor_core::workflow::get_active_steps_for_runs(&db, &run_ids)?;
     // The pools are read once, and only when a step is active.
-    let step_pools = if steps_by_run.is_empty() {
-        StepPools::default()
-    } else {
-        StepPools::now(&db)?
-    };
+    let step_pools = StepPools::now_if(&db, !steps_by_run.is_empty())?;
     // Each active step with its pool, before the runs are built.
     let mut pooled_by_run: HashMap<String, Vec<ActiveStep>> = HashMap::new();
     for (run_id, steps) in &steps_by_run {
@@ -717,11 +713,7 @@ pub async fn get_workflow_run(
         conductor_core::workflow::get_active_steps_for_runs(&db, &[id.as_str()])?
     };
     let steps = steps.remove(&id).unwrap_or_default();
-    let active_steps = if steps.is_empty() {
-        Vec::new()
-    } else {
-        with_pools(&db, &StepPools::now(&db)?, steps)?
-    };
+    let active_steps = with_pools(&db, &StepPools::now_if(&db, !steps.is_empty())?, steps)?;
     let wait = run_wait_for(&db, &run);
     let person_request = person_of(&wait);
     Ok(Json(WorkflowRunDetail {

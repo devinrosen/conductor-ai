@@ -117,6 +117,16 @@ impl StepPools {
         Self::read(conn, &pool_views_now(conn)?)
     }
 
+    /// [`Self::now`] when `any_active` (some step is running or waiting), else no places, without
+    /// reading the pools: the one way a view reads the pools only when it needs them.
+    pub fn now_if(conn: &Connection, any_active: bool) -> Result<Self> {
+        if any_active {
+            Self::now(conn)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
     /// The pool the step `step` of the run `run_id` is in, or `None`.
     pub fn pool_of(&self, conn: &Connection, run_id: &str, step: &str) -> Result<Option<String>> {
         let own = self.own.get(&(run_id.to_string(), step.to_string()));
@@ -439,6 +449,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unpooled_steps(&db.conn, &db.views()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pools_are_read_only_when_a_step_is_active() {
+        let db = db();
+        db.running_run("parent", "ticket-to-pr", None);
+        assert!(db.take(&PoolKey::new("simulator"), Holder::run("parent", "tests")));
+        let idle = StepPools::now_if(&db.conn, false).unwrap();
+        assert_eq!(idle.pool_of(&db.conn, "parent", "tests").unwrap(), None);
+        let active = StepPools::now_if(&db.conn, true).unwrap();
+        assert_eq!(
+            active.pool_of(&db.conn, "parent", "tests").unwrap().as_deref(),
+            Some("simulator")
+        );
     }
 
     #[test]

@@ -717,11 +717,7 @@ fn active_json(
     let waits = RunWaits::new();
     let ids: Vec<&str> = runs.iter().chain(pending).map(|r| r.id.as_str()).collect();
     let steps = conductor_core::workflow::get_active_steps_for_runs(conn, &ids)?;
-    let pools = if steps.is_empty() {
-        StepPools::default()
-    } else {
-        StepPools::now(conn)?
-    };
+    let pools = StepPools::now_if(conn, !steps.is_empty())?;
     let with_wait = |run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(run)?;
         value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
@@ -1474,11 +1470,7 @@ pub fn handle_workflow(
                         )
                     };
                     // The pool of each running or waiting step (#4189), read once.
-                    let pools = steps
-                        .iter()
-                        .any(is_active)
-                        .then(|| StepPools::now(conn))
-                        .transpose()?;
+                    let pools = StepPools::now_if(conn, steps.iter().any(is_active))?;
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {
@@ -1490,7 +1482,7 @@ pub fn handle_workflow(
                                 }
                                 println!();
                             }
-                            if let Some(pools) = pools.as_ref().filter(|_| is_active(step)) {
+                            if is_active(step) {
                                 let pool =
                                     pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
                                 println!("        pool: {}", pool.as_deref().unwrap_or("none"));

@@ -438,9 +438,9 @@ fn step_pool_name(
     }
 }
 
-/// [`StepPools::now`], or `None` with the failure logged.
-fn read_step_pools(conn: &rusqlite::Connection) -> Option<StepPools> {
-    StepPools::now(conn)
+/// [`StepPools::now_if`], or `None` with the failure logged.
+fn read_step_pools(conn: &rusqlite::Connection, any_active: bool) -> Option<StepPools> {
+    StepPools::now_if(conn, any_active)
         .map_err(|e| tracing::warn!("reading the pools of the steps failed: {e}"))
         .ok()
 }
@@ -464,11 +464,7 @@ impl ActiveStepPools {
                 tracing::warn!("active steps for the run list failed: {e}");
                 HashMap::new()
             });
-        let pools = if steps.is_empty() {
-            Some(StepPools::default())
-        } else {
-            read_step_pools(conn)
-        };
+        let pools = read_step_pools(conn, !steps.is_empty());
         Self { steps, pools }
     }
 
@@ -644,10 +640,7 @@ fn format_run_detail(
     // leaves the lines unlabelled (and logs) rather than hiding the run.
     let attempts = conductor_core::workflow::step_attempts_or_empty(conn, &run.id, steps);
     // The pool of each running or waiting step (#4189), read once.
-    let pools = steps
-        .iter()
-        .any(is_active_step)
-        .then(|| read_step_pools(conn));
+    let pools = read_step_pools(conn, steps.iter().any(is_active_step));
     for step in steps {
         let attempt = attempts
             .get(&step.id)
@@ -663,7 +656,7 @@ fn format_run_detail(
         if let (true, Some(child)) = (is_call, step.child_run_id.as_deref()) {
             out.push_str(&format!("    child_run_id: {child}\n"));
         }
-        if let Some(pools) = pools.as_ref().filter(|_| is_active_step(step)) {
+        if is_active_step(step) {
             let pool = step_pool_name(conn, pools.as_ref(), step);
             out.push_str(&format!("    pool: {pool}\n"));
         }
