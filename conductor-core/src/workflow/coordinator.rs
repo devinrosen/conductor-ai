@@ -4763,7 +4763,7 @@ mod tests {
             "the refusal must say how to undo the dismissal, got: {err}"
         );
 
-        let conn = crate::test_helpers::open_test_db_file(db_file.path());
+        let conn = crate::db::open_database(db_file.path()).unwrap();
         let run = crate::workflow::get_workflow_run(&conn, &run_id)
             .unwrap()
             .unwrap();
