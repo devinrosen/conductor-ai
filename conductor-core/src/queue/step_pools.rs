@@ -460,7 +460,10 @@ mod tests {
         assert_eq!(idle.pool_of(&db.conn, "parent", "tests").unwrap(), None);
         let active = StepPools::now_if(&db.conn, true).unwrap();
         assert_eq!(
-            active.pool_of(&db.conn, "parent", "tests").unwrap().as_deref(),
+            active
+                .pool_of(&db.conn, "parent", "tests")
+                .unwrap()
+                .as_deref(),
             Some("simulator")
         );
     }
