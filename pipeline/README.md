@@ -1691,6 +1691,16 @@ brief shows the agent as the commands it may run:
   `cargo nextest run -p <crate> <features> <test name>`, with each `[features]` crate's
   `--features` listed.
 
+The brief also limits what the fixer changes for a test failure (#4079). A failure that looks
+like a flake is rerun once on the unchanged tree before any edit, when a listed test command can
+run that test; if it passes, the fixer commits nothing for it and names it as a suspected flake.
+Shared test code (helpers, fixtures, base classes that other tests use) is edited only when a
+listed test command can run the tests that use it more narrowly than the full suite, and the
+fixer then runs them. Otherwise it fixes the failing test locally, or commits nothing for that
+failure, says why, and leaves it to verify and a person. Compile and lint errors may still be
+fixed in any file. A repo whose test kind has no listed command, such as UI tests in command
+mode, gets no rerun and no shared-code edits for those failures.
+
 The full test suite, formatters (`fmt-fix` runs after the fixer), `[[test_when]]` suites,
 workflow validation, the smokes and the pipeline script tests are never listed: verify still
 runs every check after the fixer. The listed commands are an exception to the developer
