@@ -63,7 +63,9 @@ already fixed is `closed`: finished, with no PR merged.
   `merging`. For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
-  otherwise). A `merging` item whose gate was answered while another PR merges has the same
+  otherwise; a repo with `start_during_merges` on has no such hold, see
+  [Starting while a merge is pending](#starting-while-a-merge-is-pending)). A `merging` item whose
+  gate was answered while another PR merges has the same
   object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`. A `pending`
   item retried with `--after` says `waiting on alpha#362 to merge, then <start over | resume
   from step <step> | merge again>`, and the JSON has a `waiting_after` object (`item_id`, `repo`,
@@ -560,6 +562,7 @@ auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0
 
 [repos.my-repo]
 queue_check = false  # don't check this repo's tickets before they start (default: checked)
+start_during_merges = true  # start ready items while a merge into their base is pending (default: off)
 ```
 
 The `stall_*` keys are for [slow and stalled steps](#slow-and-stalled-steps). `queue wait` and `queue
@@ -573,6 +576,10 @@ they start too. To change a size without a restart, set it
 [live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool is assigned
 live the same way ([Which workflows use which pool](#which-workflows-use-which-pool)). A pool taken
 out of `[queue.pools]` has one place again from then on.
+
+`start_during_merges` ([Starting while a merge is pending](#starting-while-a-merge-is-pending)) is
+read by the runner when it starts, and by `queue status` and the other commands each time they run:
+restart the runner after a change, or the two disagree about which items wait.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
 `max_concurrent`, and `check` and `merge` have one place unless they are set live. Such a name is an
@@ -872,11 +879,42 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   `queue approve` makes the item `approved` again. It also ends while the merge waits for a
   person at a gate, and returns with the answer. A merge waiting for a usage-limit resume keeps
   holding. A `queue retry --from-step` resume
-  waits like any start. Items already running are left alone.
+  waits like any start. Items already running are left alone. A repo with
+  `start_during_merges = true` has no such hold: see
+  [Starting while a merge is pending](#starting-while-a-merge-is-pending).
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
   workflow runs agents), with the same limits. It is checked even while a refused ticket run
   holds starts: a merge is much smaller and often still fits (#3875). A refused merge holds
   merges and ticket runs until the window resets, and the item stays `approved`.
+
+### Starting while a merge is pending
+
+With several approved PRs on one base, the hold above makes new starts wait for the whole merge
+line, while agent places sit free. A repo can opt out of it (#4188) in `~/.conductor/config.toml`:
+
+```toml
+[repos.my-repo]
+start_during_merges = true  # default: off
+```
+
+- **What happens.** A `ready` item starts while another item with its repo and base is `approved`
+  or `merging`, and `queue status` shows no `waiting for #N to merge` for it. Its worktree is cut
+  from the base as it is. Before precheck and verify, `ticket-to-pr` fetches `origin/<base>` and
+  merges it in (`merge-base-before-verify`), without waiting for the merges still pending. A
+  conflict is aborted and logged with the conflicting files, and the run goes on with the older
+  base: starting early never adds a stop. Once the item is `approved`,
+  [Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs) brings in each
+  later merge, and `verify-and-merge` brings in and resolves whatever is left.
+- **Which runs.** The runner passes the `merge_base_before_verify` input to a ticket run whose
+  workflow declares it, and to no other. The pipeline base's `ticket-to-pr` does. A repo on an older
+  base, or with a ticket workflow of its own that lacks the input, still starts early, but its verify
+  runs on the base its worktree was cut from.
+- **The trade-off.** An earlier start against a small chance of a base conflict, which
+  `verify-and-merge` then resolves, and a verify that may run without the newest merges (the build
+  after each merge and `verify-and-merge` catch that later). The merge step is skipped when the
+  worktree has uncommitted tracked changes or the fetch fails; the run goes on either way.
+- **Unchanged.** Merges still run one at a time per repo and base, and a `merging` item whose gate
+  was answered still waits its turn. With the setting off, nothing changes.
 
 ### Bringing the new base into the next PRs
 
