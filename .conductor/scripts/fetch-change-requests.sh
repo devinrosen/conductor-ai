@@ -32,7 +32,7 @@ if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi
 
-OUT=$("$(lib_path fetch-pr-replies.sh)" 2>/dev/null) || OUT=""
+OUT=$(lib_run "$(lib_path fetch-pr-replies)" 2>/dev/null) || OUT=""
 REPLIES=$(printf '%s\n' "${OUT}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' \
   | sed '1d;$d' | jq -c '.replies // []' 2>/dev/null) || REPLIES=""
 if [ -z "${REPLIES}" ]; then

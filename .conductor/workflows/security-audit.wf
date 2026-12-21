@@ -8,7 +8,7 @@ workflow security-audit {
   }
 
   script cargo-audit {
-    run = ".conductor/scripts/cargo-audit.sh"
+    run = ".conductor/scripts/cargo-audit"
   }
 
   if cargo-audit.has_vulnerabilities {

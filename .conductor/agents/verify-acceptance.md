@@ -33,7 +33,7 @@ First run `git rev-parse HEAD`. When it prints {{suites_head}}, this overrides t
 
 ## The verified-SHA helper
 
-When the recipe tells you to run `verified-sha.sh` (to skip a check verify already passed on this head), run it as `bash {{verified_sha_script}}`, wherever the recipe says the script is. This PR is #{{pr_number}}: pass `--pr {{pr_number}} --head "$(git rev-parse HEAD)"` and the check's `--check` name. Only when it exits 0, record the check in `checks` with `result` `pass`, the command you ran, and the excerpt `passed on <sha> in verify`, and don't run the check itself. On any other exit, run the check.
+When the recipe tells you to run `verified-sha.sh` (to skip a check verify already passed on this head), run it as `bash {{verified_sha_script}}`, wherever the recipe says the script is (a path that doesn't end in `.sh` is a repo's override in another language: run `{{verified_sha_script}}` itself). This PR is #{{pr_number}}: pass `--pr {{pr_number}} --head "$(git rev-parse HEAD)"` and the check's `--check` name. Only when it exits 0, record the check in `checks` with `result` `pass`, the command you ran, and the excerpt `passed on <sha> in verify`, and don't run the check itself. On any other exit, run the check.
 {{/if}}
 
 Steps:

@@ -17,8 +17,10 @@ use crate::pipeline::DeclaredReviewer;
 pub(crate) const HOOK_WORKFLOW: &str = "hook-reviewers";
 const REVIEW_WORKFLOW: &str = "review-pr";
 
-/// The base script that sets the markers, and the name its step is documented under.
-const DETECT_SCRIPT: &str = "detect-declared-reviewers.sh";
+/// The base script that sets the markers, by its name without the ending, and the name its
+/// step is documented under. A `run` names it with no ending or one in
+/// [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS) (#4127).
+const DETECT_SCRIPT: &str = "detect-declared-reviewers";
 const DETECT_STEP: &str = "detect-declared-reviewers";
 
 /// An agent call with every `(step, marker)` that must be set for it to run.
@@ -69,15 +71,24 @@ fn guarded_calls(
     }
 }
 
+/// Whether a step's `run` names the detect script: its file stem is [`DETECT_SCRIPT`], with no
+/// ending or one in [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS).
+fn runs_detect_script(run: &str) -> bool {
+    let path = Path::new(run);
+    if path.file_stem().is_none_or(|f| f != DETECT_SCRIPT) {
+        return false;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ending) => runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str()),
+    }
+}
+
 /// The names of `hook`'s steps that run the detect script, in source order.
 fn detect_steps(hook: &WorkflowDef) -> Vec<String> {
     script_nodes(hook)
         .into_iter()
-        .filter(|s| {
-            Path::new(&s.run)
-                .file_name()
-                .is_some_and(|f| f == DETECT_SCRIPT)
-        })
+        .filter(|s| runs_detect_script(&s.run))
         .map(|s| s.name.clone())
         .collect()
 }
@@ -326,6 +337,37 @@ mod tests {
         let msgs = messages(&wf, &["review-ui", "review-b"]);
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert!(msgs[0].contains("'which.run_review_b'"), "{msgs:?}");
+    }
+
+    #[test]
+    fn the_detect_step_is_recognised_by_its_script_without_an_ending() {
+        let wf = parse(
+            HOOK_WORKFLOW,
+            "  script which { run = \".conductor/scripts/detect-declared-reviewers\" }
+  parallel {
+    call review-ui { if = \"which.run_review_ui\" }
+  }",
+        );
+        assert!(messages(&wf, &["review-ui"]).is_empty());
+        assert_eq!(messages(&wf, &[]).len(), 1);
+    }
+
+    #[test]
+    fn runs_detect_script_matches_any_one_script_ending() {
+        for run in [
+            ".conductor/scripts/detect-declared-reviewers",
+            ".conductor/scripts/detect-declared-reviewers.sh",
+            ".conductor/scripts/detect-declared-reviewers.py",
+        ] {
+            assert!(runs_detect_script(run), "{run}");
+        }
+        for run in [
+            ".conductor/scripts/detect-declared-reviewers.sh.bak",
+            ".conductor/scripts/detect-declared-reviewers.md",
+            ".conductor/scripts/detect-other.sh",
+        ] {
+            assert!(!runs_detect_script(run), "{run}");
+        }
     }
 
     #[test]

@@ -12,19 +12,19 @@ workflow debug-failed-run {
   }
 
   script fetch-run-data {
-    run = ".conductor/scripts/fetch-run-data.sh"
+    run = ".conductor/scripts/fetch-run-data"
     env = { RUN_ID = "{{target_run_id}}" }
   }
 
   script fetch-agent-logs {
-    run = ".conductor/scripts/fetch-agent-logs.sh"
+    run = ".conductor/scripts/fetch-agent-logs"
     env = { RUN_ID = "{{target_run_id}}" }
   }
 
   call diagnose-failure { output = "debug-diagnosis" }
 
   script file-debug-issues {
-    run = ".conductor/scripts/file-debug-issues.sh"
+    run = ".conductor/scripts/file-debug-issues"
     as  = "developer"
     env = { PRIOR_OUTPUT = "{{prior_output}}" RUN_ID = "{{target_run_id}}" }
   }

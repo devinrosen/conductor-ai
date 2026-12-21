@@ -13,7 +13,7 @@ workflow generate-diagrams {
   }
 
   script check-personas-exist {
-    run = ".conductor/scripts/check-personas-exist.sh"
+    run = ".conductor/scripts/check-personas-exist"
   }
 
   unless check-personas-exist.personas_exist {
@@ -22,7 +22,7 @@ workflow generate-diagrams {
 
   call generate-diagram-files
   script push-and-pr {
-    run = ".conductor/scripts/push-and-pr.sh"
+    run = ".conductor/scripts/push-and-pr"
     as  = "developer"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }

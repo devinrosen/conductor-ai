@@ -22,7 +22,7 @@ workflow hook-release-check {
   // "Migration: unknown (…)" for the gate. Reading the previous release's runkon schemas may
   // build it, so the timeout is generous.
   script release-check-migration {
-    run     = ".conductor/scripts/release-check-migration.sh"
+    run     = ".conductor/scripts/release-check-migration"
     env     = { VERSION = "{{version}}" DEFAULT_BRANCH = "{{default_branch}}" DRY_RUN = "{{dry_run}}" }
     timeout = 3600
   }

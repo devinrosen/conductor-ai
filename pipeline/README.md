@@ -234,6 +234,32 @@ the overrides, and no longer counts base files the repo doesn't copy as drift ("
 A hit in the base must stay inside the base (symlinks included). A repo without a pin
 behaves as before.
 
+**Scripts in any language (#4127).** Base workflows name their scripts without the ending:
+`run = ".conductor/scripts/verify"`. The base's files keep their names (`verify.sh`). In each
+layer a script named this way is the file `verify` when there is one, otherwise the one file
+`verify.<ending>` whose ending is a script ending (`sh`, `bash`, `py`, `rb`, `js`, `ts` and
+the rest of runkon's `SCRIPT_ENDINGS`), so backups and data files (`verify.sh.bak`,
+`verify.md`) never match. The first layer with a match wins, so a repo's `verify.py` replaces
+the base's `verify.sh`. Its first line picks the interpreter and it needs its executable bit,
+like any script step.
+
+- **An existing override keeps working.** A repo's `verify.sh` still replaces the base's
+  `verify.sh`. A workflow that names an ending (`run = ".conductor/scripts/verify.sh"`, such as
+  a repo's own copy of a base workflow) runs exactly that file, as before.
+- **Two files for one script in one layer are an error that names both**: a repo with both
+  `verify.sh` and `verify.py` under `.conductor/scripts/` fails the step that runs `verify` and
+  `conductor workflow validate`, and stops `conductor pipeline drift` and `bump`. Keep one. A
+  repo that already had two such files for other reasons gets this error once its base names
+  the script without the ending.
+- **Libraries keep their names.** A `lib-*.sh` file is sourced by its full name, so a repo's
+  `lib-x.py` never replaces the base's `lib-x.sh`.
+- **Drift and bump** list a repo's `scripts/verify.py` as the override of the base's
+  `scripts/verify.sh` (`scripts/verify.py (overrides scripts/verify.sh)`, and `base_path` in
+  the JSON), mark it when the base's `verify.sh` changed, and delete it as a stale copy when
+  it equals the old base's `verify.sh`. The run's recorded overrides (`run-show`) name the
+  repo's file.
+- It needs conductor 0.37.1 or later (`min_conductor`).
+
 - **Fetch on first use.** A run start, `conductor workflow run` and `conductor workflow
   validate` (including `--dry-run`) fetch the pinned version if it isn't cached. Listings
   (TUI, web, `workflow list`) read the cache only, never download, and skip the base's
@@ -735,7 +761,8 @@ hand.
 ### The self-review notice in an overriding `submit-review.sh`
 
 A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including
-`pipeline.toml` and a repo's `hook-reviewers.wf`) was reviewed by its own changes, so its review carries a warning, plus the
+`pipeline.toml` and a repo's `hook-reviewers.wf`; a listed script counts under any one ending,
+so a repo's `submit-review.py` counts like `submit-review.sh`, #4127) was reviewed by its own changes, so its review carries a warning, plus the
 pin-change section on a pin bump ([below](#moving-to-a-new-base-version)), and must not
 approve. review-pr's `pipeline-notice` step (`review-notice.sh`, with the logic in
 `lib-review-notice.sh`) computes both early in the run and passes them to `submit-review` as
@@ -872,8 +899,11 @@ case "$(jq -r .status "$f")" in
 esac
 ```
 
-A change to a repo's `review-body-sections.sh` counts as a review-pipeline change
-(`lib-review-pipeline.sh`), like a change to `submit-review.sh`. So does a change to a repo's
+A change to a repo's `review-body-sections.sh` (or the same hook in another language, such as
+`review-body-sections.py`, which `submit-review.sh` finds by its name without the ending)
+counts as a review-pipeline change (`lib-review-pipeline.sh`), like a change to
+`submit-review.sh`. A change that needs a person's approval this way also does at merge
+(`check-pr-ready.sh`), whatever the script's ending. So does a change to a repo's
 `hook-reviewers.wf` ([Hooks](#hooks)), which adds reviewers and sets when they run.
 
 ## Hooks
@@ -1153,7 +1183,7 @@ workflow hook-reviewers {
   }
 
   script detect-declared-reviewers {
-    run = ".conductor/scripts/detect-declared-reviewers.sh"
+    run = ".conductor/scripts/detect-declared-reviewers"
     env = {
       BASE_BRANCH    = "{{base_branch}}"
       SCOPE          = "{{scope}}"
@@ -1304,6 +1334,22 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 ```
 
+A sibling script is looked up by its name without the ending, the way a workflow's `run`
+finds a script (see *Scripts in any language* above), and run with `lib_run`, which runs a
+`.sh` file through `bash` (an override without its executable bit keeps working) and any other
+file directly, by its first line:
+
+```bash
+lib_run "$(lib_path pr-body)"
+```
+
+`lib_path NAME` with no `.` in NAME takes, in each folder, the file NAME when there is one,
+otherwise the one `NAME.<ending>` with a script ending; two in one folder are an error that
+names both, and the first folder with a match wins. A NAME with an ending (`lib-gh-retry.sh`,
+`pr-body.sh`) is found by that exact name. So a repo's `pr-body.py` replaces the base's
+`pr-body.sh` for every base script that runs it. `lib_path`'s list of endings is a copy of
+runkon's `SCRIPT_ENDINGS`.
+
 A repo override of a script then needs no copies of the libraries it loads: use the same
 bootstrap and `lib_path`. A library the repo does keep overrides the base's only for scripts
 in the repo layer; a base script keeps loading its own folder's copy. Notes:
@@ -1312,7 +1358,10 @@ in the repo layer; a base script keeps loading its own folder's copy. Notes:
 - A workflow input named `pipeline_base` or `pipeline_repo` would shadow the variable
   (inputs become `CONDUCTOR_<NAME>` after the provider's env): don't declare one.
 - `test-pipeline-base.sh` checks that every `lib_path NAME` a base script uses ships in the
-  base.
+  base; a NAME without an ending must match exactly one file.
+- Looking a sibling script up without its ending, and `lib_run`, come with the 0.37.1 base's
+  `lib-path.sh`: a repo override that uses them needs that base or later. An older base's
+  scripts look up `pr-body.sh` by its full name.
 
 ### Repo configuration: `.conductor/verify.toml`
 

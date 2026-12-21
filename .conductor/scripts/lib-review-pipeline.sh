@@ -14,8 +14,11 @@
 # reviewer table, lib-path.sh decides which copy of every other library is loaded, and a repo's
 # hook-reviewers.wf adds its reviewers and sets when they run (#4075).
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
+# The listed scripts match with no ending or any one ending (#4127): a base workflow names a
+# script without its ending, so a repo's submit-review.py replaces submit-review.sh, and a
+# change to it must need the same sign-off. Two endings (submit-review.sh.bak) don't match.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/(review-pr|hook-reviewers)\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-findings|lib-gh-retry|lib-path|lib-pipeline-conductor|lib-reviewers|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/(review-pr|hook-reviewers)\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-findings|lib-gh-retry|lib-path|lib-pipeline-conductor|lib-reviewers|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice)(\.[A-Za-z0-9]+)?)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {

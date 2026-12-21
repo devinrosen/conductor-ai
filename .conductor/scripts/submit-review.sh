@@ -254,7 +254,7 @@ run_detector() {
     return 1
   fi
   script=$(lib_path "$1") || return 1
-  if ! out=$(BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" SINCE="${REVIEW_SINCE_VAL}" bash "${script}"); then
+  if ! out=$(BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" SINCE="${REVIEW_SINCE_VAL}" lib_run "${script}"); then
     echo "submit-review: $1 exited non-zero" >&2
     return 1
   fi
@@ -278,8 +278,8 @@ REVIEW_SKIPPED_COUNT=0
 REVIEW_REVIEWER_TOTAL=0
 REVIEW_INCOMPLETE="false"
 if [ "${SHOW_SKIPPED_REVIEWERS}" = "true" ]; then
-  FILE_TYPES_JSON=$(run_detector detect-file-types.sh) || FILE_TYPES_JSON=""
-  WORKFLOW_JSON=$(run_detector detect-workflow-changes.sh) || WORKFLOW_JSON=""
+  FILE_TYPES_JSON=$(run_detector detect-file-types) || FILE_TYPES_JSON=""
+  WORKFLOW_JSON=$(run_detector detect-workflow-changes) || WORKFLOW_JSON=""
   DETECT_CONTEXT=""
   [ -n "${FILE_TYPES_JSON}" ] && DETECT_CONTEXT=$(printf '%s' "${FILE_TYPES_JSON}" | jq -r '.context // ""' 2>/dev/null || true)
   review_skipped_reviewers "$(echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""')" \
@@ -777,13 +777,13 @@ fi
 # Its stdout goes here, before the findings; output past HOOK_MAX_CHARS is cut. Like all visible
 # text, it is defused below, before the markers. A failing hook is a warning, never a failure.
 HOOK_MAX_CHARS=20000
-if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then # lib_path-optional
+if HOOK_SCRIPT=$(lib_path review-body-sections 2>/dev/null); then # lib_path-optional
   REVIEW_DATA_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_data.XXXXXXXXXX")
   echo "${PRIOR_OUTPUT}" > "${REVIEW_DATA_FILE}"
   echo "Running the repo's review body sections hook: ${HOOK_SCRIPT}"
   if HOOK_OUT=$(PR_NUMBER="${PR_NUMBER}" BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" \
       SINCE="${REVIEW_SINCE_VAL}" REVIEWED_SHA="${REVIEWED_SHA}" OVERALL_APPROVED="${OVERALL_APPROVED}" \
-      DELIVERY="${DELIVERY}" REVIEW_DATA_FILE="${REVIEW_DATA_FILE}" bash "${HOOK_SCRIPT}"); then
+      DELIVERY="${DELIVERY}" REVIEW_DATA_FILE="${REVIEW_DATA_FILE}" lib_run "${HOOK_SCRIPT}"); then
     if [ "${#HOOK_OUT}" -gt "${HOOK_MAX_CHARS}" ]; then
       echo "Warning: review-body-sections.sh printed ${#HOOK_OUT} characters; keeping the first ${HOOK_MAX_CHARS}." >&2
       HOOK_OUT="${HOOK_OUT:0:${HOOK_MAX_CHARS}}"

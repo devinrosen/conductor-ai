@@ -207,7 +207,7 @@ fn the_callers_run_verify_through_the_workflow_not_inline() {
             "{name}.wf should call verify.wf"
         );
         assert!(
-            !src.contains("scripts/verify.sh"),
+            !src.contains("scripts/verify.sh") && !src.contains("scripts/verify\""),
             "{name}.wf runs verify.sh inline"
         );
         assert!(

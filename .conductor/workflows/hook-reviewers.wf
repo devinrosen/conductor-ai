@@ -23,7 +23,7 @@ workflow hook-reviewers {
   // DB Migrations: fires on conductor-core/src/db/migrations/**. An incremental
   // review (scope + since) decides from the commits since the last review (#3252).
   script detect-db-migrations {
-    run = ".conductor/scripts/detect-db-migrations.sh"
+    run = ".conductor/scripts/detect-db-migrations"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
@@ -34,7 +34,7 @@ workflow hook-reviewers {
   // Doc Accuracy (#3336): fires on docs/workflow/** or the Workflow Semantics
   // brief, and exports runkon_version and runkon_src for the reviewer.
   script detect-engine-doc-changes {
-    run = ".conductor/scripts/detect-engine-doc-changes.sh"
+    run = ".conductor/scripts/detect-engine-doc-changes"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
@@ -46,7 +46,7 @@ workflow hook-reviewers {
   // before; with it, only the selected ones. Not named select-reviewers: the aggregator reads
   // the last select-reviewers entry (review-pr's) for the carried reviewers.
   script select-hook-reviewers {
-    run = ".conductor/scripts/select-reviewers.sh"
+    run = ".conductor/scripts/select-reviewers"
     env = {
       ONLY_REVIEWERS = "{{only_reviewers}}"
       PRIOR_CONTEXTS = "{{prior_contexts}}"

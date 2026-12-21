@@ -680,7 +680,7 @@ if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${vali
     smoke_status=0
     # The targets are the plan's (smokes, smoke_skips), passed as SMOKE_PLAN.
     printf '%s\n' "${VC_PLAN}" > "${logs}/plan.json"
-    smoke_out=$(SMOKE_PLAN="${logs}/plan.json" bash "$(lib_path smoke-workflows.sh)" < /dev/null 2> "${logs}/smokes.err") || smoke_status=$?
+    smoke_out=$(SMOKE_PLAN="${logs}/plan.json" lib_run "$(lib_path smoke-workflows)" < /dev/null 2> "${logs}/smokes.err") || smoke_status=$?
     if smoke_json=$(jq -c '.smokes | arrays' <<< "${smoke_out}" 2>/dev/null) && [ -n "${smoke_json}" ]; then
       smokes_json="${smoke_json}"
       counts=$(jq -r '[(map(select(.status == "pass")) | length), (map(select(.status == "skip")) | length), (map(select(.status == "fail")) | length)] | "\(.[0]) passed, \(.[1]) skipped, \(.[2]) failed"' <<< "${smokes_json}")

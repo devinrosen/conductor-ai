@@ -341,10 +341,12 @@ pub fn plan_bump(
     let mut deleted_stale = Vec::new();
     let mut kept = Vec::new();
     for file in report.overrides {
+        // The repo's bytes against the old base's copy of the file it overrides: a repo's
+        // `verify.py` is compared with the old base's `verify.sh` (#4127).
         let stale = repo_tree
             .as_ref()
             .and_then(|mine| mine.get(&file.path))
-            .is_some_and(|mine| is_stale_copy(old_tree.as_ref(), &file.path, mine));
+            .is_some_and(|mine| is_stale_copy(old_tree.as_ref(), file.base_key(), mine));
         if stale && !keep_stale {
             deleted_stale.push(file.path);
         } else {
@@ -1067,6 +1069,8 @@ pub struct WorktreeBump<'a> {
 /// copy of the old base is `deleted_stale` (not with `keep_stale`); anything else is a
 /// deletion the person made and isn't a bump deletion. A file restored in the worktree isn't
 /// deleted, so it stays an override. Without a base ref or fork point nothing is added.
+/// Each deleted file is compared with the base's file of the same name only: a deleted copy
+/// under another ending (`verify.py` for the base's `verify.sh`, #4127) isn't recognised.
 fn earlier_deletions(
     wt: &Path,
     base_branch: &str,
@@ -1707,6 +1711,48 @@ mod tests {
     }
 
     #[test]
+    fn a_script_override_in_another_language_is_kept_and_marked() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(
+            cache.path(),
+            "0.25.0",
+            &[("scripts/x.sh", "v1\n"), ("scripts/s.sh", "old s\n")],
+        );
+        let new = fetched(
+            cache.path(),
+            "0.26.0",
+            &[("scripts/x.sh", "v2\n"), ("scripts/s.sh", "new s\n")],
+        );
+        let repo = repo_with(&[("scripts/x.py", "mine\n"), ("scripts/s.py", "old s\n")]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), false).unwrap();
+        assert_eq!(plan.repo_only_count, 0);
+        // s.py holds the old base's s.sh bytes: a stale copy, deleted by its own name.
+        assert_eq!(plan.deleted_stale, vec!["scripts/s.py"]);
+        assert_eq!(plan.kept.len(), 1);
+        let x = &plan.kept[0].file;
+        assert_eq!(x.path, "scripts/x.py");
+        assert_eq!(x.base_path.as_deref(), Some("scripts/x.sh"));
+        assert!(x.base_changed);
+        let diff = x.base_diff.as_deref().unwrap();
+        assert!(diff.contains("+++ base 0.26.0/scripts/x.sh"), "{diff}");
+        assert!(diff.contains("-v1\n+v2\n"), "{diff}");
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["kept"][0]["base_path"], "scripts/x.sh");
+    }
+
+    #[test]
+    fn two_overrides_of_one_script_stop_the_plan() {
+        let cache = tempfile::tempdir().unwrap();
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/x.sh", "v2\n")]);
+        let repo = repo_with(&[("scripts/x.sh", "a\n"), ("scripts/x.py", "b\n")]);
+        let err = plan_bump(repo.path(), &new, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".conductor/scripts/x.py"), "{err}");
+        assert!(err.contains(".conductor/scripts/x.sh"), "{err}");
+    }
+
+    #[test]
     fn a_stale_copy_kept_with_keep_stale_is_also_base_changed() {
         let cache = tempfile::tempdir().unwrap();
         let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
@@ -2045,6 +2091,7 @@ mod tests {
                     binary: diff.is_none(),
                     base_changed: true,
                     base_diff: diff.map(str::to_string),
+                    base_path: None,
                 },
                 stale_copy_of_from: false,
             },

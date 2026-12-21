@@ -21,7 +21,7 @@ workflow resolve-base-conflict {
   // A refusal names the files, pushes nothing and puts the checkout back on head_sha, so a
   // retry starts clean (#3869).
   script push-base-merge {
-    run = ".conductor/scripts/push-base-merge.sh"
+    run = ".conductor/scripts/push-base-merge"
     as  = "developer"
     env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" CONFLICT_FILES = "{{conflict_files}}" RESTORE_ON_REFUSE = "true" }
   }
