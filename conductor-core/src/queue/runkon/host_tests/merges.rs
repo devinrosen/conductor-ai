@@ -850,3 +850,135 @@ fn a_merge_outside_the_queue_checks_the_next_item_on_its_base() {
     f.settle();
     assert_eq!(f.state(2), QueueState::Merging);
 }
+
+impl Fixture {
+    /// [`Self::with_slots`] with `[repos.alpha] start_during_merges = true` (#4188).
+    fn starting_during_merges(slots: u32, n: usize) -> Self {
+        let mut config = counting_config();
+        config.queue.max_concurrent = slots;
+        config.repos.insert(
+            "alpha".into(),
+            crate::config::RepoUserSettings {
+                start_during_merges: Some(true),
+                ..Default::default()
+            },
+        );
+        let f = Self::build(config);
+        for i in 1..=n {
+            f.add("alpha", &i.to_string(), "main", None);
+        }
+        f
+    }
+
+    /// Write alpha's `ticket-to-pr` in its checkout, with the input that merges the base before
+    /// verify when `declared`.
+    fn ticket_runs_declare_merge_base(&self, declared: bool) {
+        let input = if declared {
+            "merge_base_before_verify boolean"
+        } else {
+            "confirm boolean"
+        };
+        let dir = self.alpha_dir.path().join(".conductor").join("workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ticket-to-pr.wf"),
+            format!(
+                "workflow ticket-to-pr {{\n  meta {{\n    description = \"test\"\n    \
+                 trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
+                 {input}\n  }}\n  script implement {{\n    run = \"true.sh\"\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// The `name` input of the `nth` ticket run launched.
+    fn run_input(&self, nth: usize, name: &str) -> Option<String> {
+        self.launches_of(DEFAULT_WORKFLOW)[nth]
+            .inputs
+            .get(name)
+            .cloned()
+    }
+
+    /// The merge that `queue status` says the item `label` (`<repo>#<n>`) waits for.
+    fn waiting_for_merge_of(&self, label: &str) -> Option<WaitingForMerge> {
+        let id = self.item_of(label).id;
+        let entries = snapshot(&self.conn, &self.config).unwrap();
+        let mut entries = entries.into_iter();
+        entries.find(|e| e.item.id == id)?.waiting_for_merge
+    }
+}
+
+#[test]
+fn with_start_during_merges_a_ready_item_starts_while_its_base_has_a_merge() {
+    let f = Fixture::starting_during_merges(1, 2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Ready);
+    f.pools
+        .set_capacity(&PoolKey::from("agent"), 2, None, f.now.get())
+        .unwrap();
+    f.finish_approved(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Running);
+    assert_eq!(f.waiting_for_merge(2), None);
+}
+
+#[test]
+fn with_start_during_merges_a_ready_item_starts_while_items_on_its_base_are_approved() {
+    let f = Fixture::starting_during_merges(2, 3);
+    f.to_merging(1);
+    f.finish_approved(2);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_eq!(f.state(2), QueueState::Approved);
+    assert_eq!(f.state(3), QueueState::Running);
+    assert_eq!(f.waiting_for_merge(3), None);
+}
+
+#[test]
+fn start_during_merges_lifts_the_hold_only_for_its_repo() {
+    let f = Fixture::starting_during_merges(1, 0);
+    f.add_beta();
+    f.add("beta", "2", "main", None);
+    f.settle();
+    assert_eq!(f.item_of("beta#1").state, QueueState::Running);
+    f.pools
+        .set_capacity(&PoolKey::from("agent"), 2, None, f.now.get())
+        .unwrap();
+    let beta = f.item_of("beta#1").workflow_run_id.unwrap();
+    f.set_run_status(&beta, "completed");
+    f.review(&beta, true);
+    f.settle();
+    assert_eq!(f.item_of("beta#1").state, QueueState::Merging);
+    assert_eq!(f.item_of("beta#2").state, QueueState::Ready);
+    let ahead = f.waiting_for_merge_of("beta#2").unwrap();
+    assert_eq!(ahead.item_id, f.item_of("beta#1").id);
+    assert_eq!(ahead.state, QueueState::Merging);
+}
+
+#[test]
+fn the_ticket_run_gets_merge_base_before_verify_only_when_its_workflow_declares_it() {
+    use crate::queue::runner::MERGE_BASE_INPUT;
+
+    // On, and declared: the run merges its base before verify.
+    let f = Fixture::starting_during_merges(1, 1);
+    f.ticket_runs_declare_merge_base(true);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.run_input(0, MERGE_BASE_INPUT).as_deref(), Some("true"));
+    assert_eq!(f.run_input(0, "ticket_id"), Some(f.item(1).ticket_id));
+
+    // On, but an older workflow without the input: it starts without it.
+    let f = Fixture::starting_during_merges(1, 1);
+    f.ticket_runs_declare_merge_base(false);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.run_input(0, MERGE_BASE_INPUT), None);
+
+    // Off: never given, even to a workflow that declares it.
+    let f = Fixture::with_slots(1, 1);
+    f.ticket_runs_declare_merge_base(true);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.run_input(0, MERGE_BASE_INPUT), None);
+}
