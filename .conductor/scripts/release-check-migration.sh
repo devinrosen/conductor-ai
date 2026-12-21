@@ -6,8 +6,9 @@
 # Not in the pipeline base: it knows conductor-ai's migrations directory.
 #
 # Two kinds of migration count (#4120):
-#   - conductor's own: the files added under conductor-core/src/db/migrations/ since
-#     origin/DEFAULT_BRANCH.
+#   - conductor's own: the files added since origin/DEFAULT_BRANCH directly in
+#     conductor-core/src/db/migrations/ and named <number>_<name>.sql. Files under fixtures/ or
+#     another subfolder, and files of another form, aren't migrations (#4158).
 #   - a runkon store's (runkon-queue, runkon-pool, any later runkon_*_schema_versions table):
 #     the schema versions the release's build supports, compared with those of the previous
 #     release (the build of origin/DEFAULT_BRANCH). Each changed schema is named with both
@@ -49,6 +50,10 @@ git fetch --quiet origin "${DEFAULT_BRANCH}" || fail "could not fetch ${DEFAULT_
 PREV_REF="origin/${DEFAULT_BRANCH}"
 ADDED=$(git diff --name-only --diff-filter=A "${PREV_REF}...HEAD" -- "${MIGRATIONS_DIR}/") \
   || fail "could not diff HEAD against ${PREV_REF}"
+# Only migration files: directly in the directory and named <number>_<name>.sql (#4158). awk, not
+# grep: a grep that matches nothing exits 1 and would end the script under pipefail.
+ADDED=$(printf '%s\n' "${ADDED}" | awk -v dir="${MIGRATIONS_DIR}/" '
+  index($0, dir) == 1 && substr($0, length(dir) + 1) ~ /^[0-9]+_[^\/]+\.sql$/')
 NAMES=$(printf '%s\n' "${ADDED}" | sed '/^$/d' | sed 's|.*/||' | paste -sd ',' - | sed 's/,/, /g')
 
 # ---------------------------------------------------------------- runkon schemas
