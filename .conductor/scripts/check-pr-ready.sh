@@ -64,13 +64,13 @@
 #
 # A sign-off finding a person answered (#4141): with AUTO_REREVIEW=true, outside a dry run, a last
 # review on the head itself whose blocking findings are all sign-off findings (removed or flipped
-# tests, #3986), each with a file, emits needs_rereview with an empty rereview_since when a person
+# tests, #3986), each with a file, emits needs_rereview with rereview_scope "full" when a person
 # replied on the PR after that review naming each finding's file (sign_off_replied). A reply counts
 # from an OWNER, MEMBER or COLLABORATOR that isn't a bot, and not when it is an agent's
 # `[Pushback on`/`[Clarify on` comment or one of conductor's own (`<!-- conductor-` marker). The
-# reply is never the proof: the workflow runs review-pr, which reads it, and review-scope.sh's
-# incremental scope with no SINCE reviews the whole PR when nothing is new since the last review,
-# so Test Coverage judges the tests again. The recheck runs with AUTO_REREVIEW=false and needs an
+# reply is never the proof: the workflow runs review-pr with that scope, which reads it and reviews
+# the whole PR, so Test Coverage judges the tests again. A failure to read the replies counts as
+# none, and says so on stderr. The recheck runs with AUTO_REREVIEW=false and needs an
 # All Clear review, and the reply then predates the newest review, so there is one round only.
 # Still-running required checks are left to the wait after the re-review. Any other blocking
 # finding, or a review the head has moved past, refuses as before.
@@ -128,7 +128,8 @@
 # ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
 # check for them), rereview_since (empty unless needs_rereview, and empty for a sign-off finding a
-# person answered: review-pr then reviews the whole PR), linked_issues (space-separated same-repo issue numbers from
+# person answered), rereview_scope (review-pr's scope input: "full" for a sign-off finding a
+# person answered, otherwise "incremental"), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
 # merged_from (#3980): the head before the branch's first merge of the base, read from its
@@ -289,10 +290,14 @@ blocking_state() {
 # file (#4141, header); sets SIGN_OFF_REPLY_BY to the logins whose replies named them. The replies
 # are fetch-pr-replies.sh's, the ones the next review reads. A file is named by an inline comment
 # on it, by its full path or by its basename as a whole token: the review aggregator's rule
-# (names_file in conductor-core's pipeline/review_state.rs). Any failure counts as no reply.
+# (names_file in conductor-core's pipeline/review_state.rs). A failure to read them counts as no
+# reply and is noted on stderr.
 SIGN_OFF_REPLY_BY=""
+replies_unread() {
+  echo "Note: could not read the replies on PR #${PR_NUMBER} ($(printf '%s' "$*" | tr '\r\n' '  ' | cut -c1-300)); treating the sign-off findings as unanswered." >&2
+}
 sign_off_replied() {
-  local files since out replies who
+  local files since out replies who err_file err context rc=0
   SIGN_OFF_REPLY_BY=""
   files=$(printf '%s' "$1" | jq -c "$(review_data_jq)"'
     def trimmed: tostring | gsub("^\\s+|\\s+$"; "");
@@ -306,16 +311,25 @@ sign_off_replied() {
   [ -n "${files}" ] || return 1
   since=$(printf '%s' "$1" | jq -r '.submitted_at // ""' 2>/dev/null) || return 1
   [ -n "${since}" ] || return 1
+  err_file=$(mktemp) || { replies_unread "could not create a temporary file"; return 1; }
   out=$(PR_NUMBER="${PR_NUMBER}" TRUSTED_REVIEW_BOTS="${TRUSTED_REVIEW_BOTS:-}" \
-    bash "$(lib_path fetch-pr-replies.sh)" 2>/dev/null) || return 1
-  replies=$(printf '%s\n' "${out}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' \
-    | sed '1d;$d' | jq -c '.replies // [] | arrays' 2>/dev/null) || return 1
-  [ -n "${replies}" ] || return 1
+    bash "$(lib_path fetch-pr-replies.sh)" 2>"${err_file}") || rc=$?
+  err=$(tail -c 300 "${err_file}")
+  # Its warnings (a comment list it couldn't read) are shown even when it succeeds.
+  cat "${err_file}" >&2
+  rm -f "${err_file}"
+  [ "${rc}" -eq 0 ] || { replies_unread "fetch-pr-replies.sh exited ${rc}: ${err}"; return 1; }
+  out=$(printf '%s\n' "${out}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' | sed '1d;$d')
+  replies=$(printf '%s' "${out}" | jq -ce '.replies | arrays' 2>/dev/null) \
+    || { replies_unread "fetch-pr-replies.sh returned no reply list"; return 1; }
+  # An empty list with a context that says why (no repository, reviews not fetched).
+  context=$(printf '%s' "${out}" | jq -r '.context // ""' 2>/dev/null) || context=""
+  case "${context}" in *"no replies fetched"*) replies_unread "${context}"; return 1 ;; esac
   # Not a reply that counts: a bot's or an agent's ([Pushback on / [Clarify on, posted under the
   # developer's login, as fetch-change-requests.sh drops them), conductor's own posts (marked
   # `<!-- conductor-…`), an untrusted author's, or one from before the review (fetch-pr-replies
   # dates its window from its own pick of the last review, which may be a dismissed one).
-  who=$(jq -rn --argjson files "${files}" --argjson replies "${replies}" --arg since "${since}" '
+  who=$(jq -rn --argjson files "${files}" --argjson replies "${replies}" --arg since "${since}" "$(trusted_author_jq)"'
     def esc: gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)");
     def names($f):
       ($f | split("/") | last) as $base
@@ -323,14 +337,14 @@ sign_off_replied() {
         or ((.body // "") | contains($f))
         or ((.body // "") | test("(^|[^A-Za-z0-9_./-])" + ($base | esc) + "($|[^A-Za-z0-9_])"));
     [ $replies[] | objects
-      | select((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+      | select(trusted_author(""))
       | select((.author_type // "") != "Bot" and ((.author // "") | endswith("[bot]") | not))
       | select((.body // "") | contains("<!-- conductor-") | not)
       | select((.body // "") | (startswith("[Pushback on") or startswith("[Clarify on")) | not)
       | select((.at // "") > $since) ] as $ok
     | if all($files[]; . as $f | any($ok[]; names($f))) then
         [ $ok[] | . as $r | select(any($files[]; . as $f | $r | names($f))) | .author ] | unique | join(", ")
-      else empty end' 2>/dev/null) || return 1
+      else empty end' 2>&1) || { replies_unread "jq could not match them: ${who}"; return 1; }
   [ -n "${who}" ] || return 1
   SIGN_OFF_REPLY_BY="${who}"
 }
@@ -375,15 +389,16 @@ find_merged_from() {
   done <<<"${out}"
 }
 
-# emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES]: the base_merged / base_conflicts /
+# emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES] [REREVIEW_SCOPE]: the base_merged / base_conflicts /
 # needs_rereview / checks_pending result (see the header).
 emit() {
   find_merged_from
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
-    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" '
+    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" \
+    --arg scope "${6:-incremental}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
-     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req,
+     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, rereview_scope: $scope, linked_issues: $issues, required_checks: $req,
      conflict_files: $conflicts}
     + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
@@ -807,9 +822,8 @@ if [ -n "${STALE_REREVIEW}" ]; then
 fi
 
 if [ -n "${REPLY_REREVIEW}" ]; then
-  # No rereview_since: review-scope.sh's incremental scope with no SINCE reviews the whole PR when
-  # nothing is new since the last review, so Test Coverage runs again (#4141, header).
-  emit needs_rereview "${PR_HEAD}" "the last review (${REVIEW_COMMIT:0:7}) is blocked only by sign-off findings (removed or flipped tests), and ${SIGN_OFF_REPLY_BY} replied on the PR naming each test file since; running review-pr again, which reviews the whole PR" ""
+  # A full review, so Test Coverage runs again (#4141, header).
+  emit needs_rereview "${PR_HEAD}" "the last review (${REVIEW_COMMIT:0:7}) is blocked only by sign-off findings (removed or flipped tests), and ${SIGN_OFF_REPLY_BY} replied on the PR naming each test file since; running a full review-pr" "" "" full
   exit 0
 fi
 
@@ -824,7 +838,7 @@ find_merged_from
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" --arg from "${MERGED_FROM}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
   --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
-  {markers: ["pr_ready"], rereview_since: "", base_deferred: $deferred,
+  {markers: ["pr_ready"], rereview_since: "", rereview_scope: "incremental", base_deferred: $deferred,
    pr_url: $url, review_withheld: $withheld, withheld_files: $files,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,

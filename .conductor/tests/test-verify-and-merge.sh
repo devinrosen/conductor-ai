@@ -99,6 +99,7 @@ case "$1 $2" in
     case "$*" in
       *issues/*/comments*|*pulls/*/comments*)
         case "$*" in *issues/*) f="$d/comments.json" ;; *) f="$d/inline.json" ;; esac
+        [ -f "$d/comments_fail" ] && { echo "gh stub: HTTP 502 comments" >&2; exit 1; }
         [ -f "$f" ] || f=/dev/null
         case " $* " in
           *" --jq "*) jq -c '.[]' "$f" ;;
@@ -922,7 +923,7 @@ set_pr ".headRefOid = \"$extra\""
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_marker needs_rereview
-assert_jq ".head_sha == \"$extra\" and .rereview_since == \"$head\""
+assert_jq ".head_sha == \"$extra\" and .rereview_since == \"$head\" and .rereview_scope == \"incremental\""
 run_ready AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "last conductor review (${head:0:7}) predates head $(git rev-parse --short=7 HEAD)"
@@ -1124,7 +1125,7 @@ assert_exit 0
 assert_marker needs_rereview
 assert_no_marker pr_ready
 assert_no_marker checks_pending
-assert_jq ".head_sha == \"$head\" and .rereview_since == \"\""
+assert_jq ".head_sha == \"$head\" and .rereview_since == \"\" and .rereview_scope == \"full\""
 assert_context_contains "sign-off findings"
 assert_context_contains "pat replied"
 assert_jq '.context | contains("a person must approve") | not'
@@ -1175,6 +1176,36 @@ echo '[]' > "$stub/comments.json"
 echo "[$(inline_comment sam User COLLABORATOR "$SO_AFTER" Tests/UI/SignupUITests.swift "replaced on purpose")]" > "$stub/inline.json"
 run_ready AUTO_REREVIEW=true
 so_refused "an inline comment on another file"
+
+case_begin "a bot listed in TRUSTED_REVIEW_BOTS can't answer a sign-off finding"
+sign_off_case
+echo "[$(pr_comment 'app[bot]' Bot NONE "$SO_AFTER" "LoginUITests.swift is fine")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true TRUSTED_REVIEW_BOTS='app[bot]'
+so_refused "a listed bot"
+
+case_begin "a sign-off finding whose replies can't be read: refused, saying why on stderr"
+sign_off_case
+: > "$stub/comments_fail"
+run_ready AUTO_REREVIEW=true
+so_refused "comments not readable"
+assert_stderr_contains "HTTP 502 comments"
+assert_stderr_contains "could not read the PR comments on PR #7"
+assert_stderr_contains "could not read the inline comments on PR #7"
+rm "$stub/comments_fail"
+# fetch-pr-replies.sh itself failing, or giving no reply list.
+so_scripts=$(mktemp -d "$TEST_TMP/so-scripts.XXXXXX")
+cp "$SCRIPTS"/*.sh "$so_scripts/"
+real_scripts=$SCRIPTS
+SCRIPTS=$so_scripts
+printf 'echo "boom from replies" >&2\nexit 3\n' > "$so_scripts/fetch-pr-replies.sh"
+run_ready AUTO_REREVIEW=true
+so_refused "fetch-pr-replies fails"
+assert_stderr_contains "could not read the replies on PR #7 (fetch-pr-replies.sh exited 3: boom from replies"
+echo 'echo nothing' > "$so_scripts/fetch-pr-replies.sh"
+run_ready AUTO_REREVIEW=true
+so_refused "fetch-pr-replies prints no FLOW_OUTPUT"
+assert_stderr_contains "returned no reply list"
+SCRIPTS=$real_scripts
 
 case_begin "two sign-off findings: a reply must name each file"
 sign_off_case "[$BF_SO,$BF_SO2]"
@@ -4566,6 +4597,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
     case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
   done
 done
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
+done
+
 child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
 [ -f "$child" ] || fail "no resolve-base-conflict.wf"
 grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"
