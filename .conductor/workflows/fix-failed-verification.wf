@@ -26,30 +26,36 @@ workflow fix-failed-verification {
   }
 
   // A declined or unsafe fix (review-pipeline or verification files, a merge commit, a dirty
-  // tree) stops the run, pushes nothing and puts the checkout back on head_sha.
+  // tree) stops the run, pushes nothing and puts the checkout back on head_sha. One decline
+  // doesn't stop it (#4171): `unclear` on the only failure, with every check passed, puts the
+  // checkout back and emits accept_unverified, and verify-and-merge asks a person at
+  // human_review instead.
   script check-acceptance-fix {
     run = ".conductor/scripts/acceptance-fix"
     as  = "developer"
-    env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+    env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" FIRST_VERIFICATION = "{{first_verification}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
   }
 
-  // Build and test the fix, with its own fix-verify attempts. Failures left fail the run, and
-  // the fix commits stay local and unpushed.
-  call workflow verify
+  // Nothing to build, push or review when the criterion goes to a person.
+  unless check-acceptance-fix.accept_unverified {
+    // Build and test the fix, with its own fix-verify attempts. Failures left fail the run, and
+    // the fix commits stay local and unpushed.
+    call workflow verify
 
-  // The same checks over every new commit, then the push, a PR comment with each fix and the
-  // reason for each changed test, and head_sha and rereview_since for the review.
-  script push-acceptance-fix {
-    run = ".conductor/scripts/acceptance-fix"
-    as  = "developer"
-    env = { STAGE = "push" FIX_REPORT = "{{fix_report}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
-  }
+    // The same checks over every new commit, then the push, a PR comment with each fix and the
+    // reason for each changed test, and head_sha and rereview_since for the review.
+    script push-acceptance-fix {
+      run = ".conductor/scripts/acceptance-fix"
+      as  = "developer"
+      env = { STAGE = "push" FIX_REPORT = "{{fix_report}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    }
 
-  // Only the new commits. verify-and-merge's recheck-after-fix refuses a blocking finding.
-  call workflow review-pr {
-    inputs {
-      scope = "incremental"
-      since = "{{rereview_since}}"
+    // Only the new commits. verify-and-merge's recheck-after-fix refuses a blocking finding.
+    call workflow review-pr {
+      inputs {
+        scope = "incremental"
+        since = "{{rereview_since}}"
+      }
     }
   }
 }

@@ -162,6 +162,8 @@ workflow verify-and-merge {
   // run waits for the checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the
   // fix refuses, and DEFER_BASE on, so a base that moved is left to sync-base. Last, every
   // criterion is verified again: a second failure stops the run, with both reports on the PR.
+  // When the fix agent can't show whether the only failed criterion holds (#4171), nothing was
+  // pushed and the rest is skipped: merge-gate asks a person to accept it unverified.
   if post-verification.try_fix {
     call workflow fix-failed-verification {
       inputs {
@@ -173,25 +175,32 @@ workflow verify-and-merge {
       }
     }
 
-    script wait-for-fix-checks {
-      run     = ".conductor/scripts/wait-for-pr-checks"
-      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
-      timeout = 3000
+    script fix-outcome {
+      run = ".conductor/scripts/acceptance-fix"
+      env = { STAGE = "status" PRIOR_CONTEXTS = "{{prior_contexts}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" }
     }
 
-    script recheck-after-fix {
-      run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
-    }
+    unless fix-outcome.accept_unverified {
+      script wait-for-fix-checks {
+        run     = ".conductor/scripts/wait-for-pr-checks"
+        env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+        timeout = 3000
+      }
 
-    call workflow reverify-acceptance-fix {
-      inputs {
-        first_verification = "{{first_verification}}"
-        pr_number          = "{{pr_number}}"
-        head_sha           = "{{head_sha}}"
-        base_branch        = "{{base_branch}}"
-        linked_issues      = "{{linked_issues}}"
-        suites_from        = "{{merged_from}}"
+      script recheck-after-fix {
+        run = ".conductor/scripts/check-pr-ready"
+        env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
+      }
+
+      call workflow reverify-acceptance-fix {
+        inputs {
+          first_verification = "{{first_verification}}"
+          pr_number          = "{{pr_number}}"
+          head_sha           = "{{head_sha}}"
+          base_branch        = "{{base_branch}}"
+          linked_issues      = "{{linked_issues}}"
+          suites_from        = "{{merged_from}}"
+        }
       }
     }
   }
@@ -240,7 +249,7 @@ workflow verify-and-merge {
       script record-rejection {
         run = ".conductor/scripts/record-gate-answer"
         as  = "reviewer"
-        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
       }
     }
 
@@ -248,7 +257,7 @@ workflow verify-and-merge {
       script record-approval {
         run = ".conductor/scripts/record-gate-answer"
         as  = "reviewer"
-        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
       }
     }
   }
@@ -320,6 +329,7 @@ workflow verify-and-merge {
         base_branch   = "{{base_branch}}"
         linked_issues = "{{linked_issues}}"
         suites_from   = "{{synced_from}}"
+        accepted_unverified = "{{accepted_unverified}}"
       }
     }
   }

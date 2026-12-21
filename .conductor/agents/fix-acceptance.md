@@ -28,6 +28,8 @@ Read the report, the diff (`git diff --no-renames origin/{{base_branch}}...HEAD`
 
 Also decline when the fix would have to change a file in the list under "Never". A declined fix stops the run without pushing anything, and the report stays on the PR for a person. That is the right outcome whenever you are unsure.
 
+One decline goes to a person instead of stopping the run: `unclear` when the report has exactly one failed criterion and no failed check, for example a failure that doesn't reproduce. Nothing is pushed, and the person is asked at the gate before the merge, where they see the criterion, the verifier's evidence and your `summary`, and can accept it unverified or reject the merge. Use `unclear` for that only when it is true; don't pick it to reach the gate.
+
 ## When you fix it
 
 - Fix every failed criterion and every failed check, at its cause. Take on a smaller defect from the report only when it is clearly part of what the PR changes and the fix is small.
@@ -51,3 +53,5 @@ Before you finish, run `git status --short`. Every change must be committed or r
 ## Finish
 
 Return `fixed: true` with `fixes` (one entry per failure or defect you fixed) and `test_changes`, or `fixed: false` with `reason` and nothing committed. `summary` says what you fixed or why you declined, in one or two sentences.
+
+When you decline, `summary` says what is unknown or needed and what would settle it: for example reproducing the failure, a person accepting the criterion at the gate, or a change to the criterion on the issue. Never suggest writing, editing or deferring anything under a `## Decisions` section of the PR: only the plan gate writes that section, and a person's edit to it doesn't count.

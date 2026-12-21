@@ -3,10 +3,20 @@
 # the gate's prompt (#3778).
 #
 # The run asks when the PR's review was withheld because the PR changes the review pipeline
-# (#3846), when a criterion of the verification report needs a person, or when the run was
-# started with confirm=true: one gate covers them all (the workflow language has no `or`,
-# so a script combines them). It runs after post-verification, which refuses a failed or
-# incomplete report, so a failed criterion never gets here. Pure: no gh or git.
+# (#3846), when a criterion of the verification report needs a person, when the fixing agent
+# couldn't show whether a failed criterion holds (#4171), or when the run was started with
+# confirm=true: one gate covers them all (the workflow language has no `or`, so a script
+# combines them). It runs after post-verification, which refuses an incomplete report and a
+# failed one that gets no fix. Pure: no gh or git.
+#
+# A failed report gets here only on the path where the fix agent declined `unclear` (#4171):
+# acceptance-fix.sh's check-acceptance-fix emitted accept_unverified and the rest of the fix was
+# skipped. It is accepted only when the last check-acceptance-fix entry comes after the last
+# verify-acceptance entry, has the accept_unverified marker and a readable unverified_criterion,
+# the report has exactly one criterion `fail` and it is that criterion (crit_key), every check
+# in the report is `pass` and it is no suite report. Then the gate always asks, and the prompt
+# shows the criterion, the verifier's evidence and the agent's reason, with any criteria that
+# need a person. Any other failed report fails as an unreadable one does.
 #
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array. The report is the latest
@@ -21,7 +31,10 @@
 # Emits merge_gate_prompt (Markdown, "" when not asking), asked_person ("true" or "false", for
 # sync-base.sh), shown_criteria (the criteria the prompt lists, as a JSON array in a string, for
 # the second check after a conflicting base merge), asked_sign_off ("true" when the prompt asks
-# about a withheld review, for record-gate-answer.sh) and the ask_person marker when asking.
+# about a withheld review, for record-gate-answer.sh), accepted_unverified (the criterion the
+# fix agent couldn't show, as a JSON array in a string, "[]" without one: for
+# record-gate-answer.sh's approval comment and the second check) and the ask_person marker when
+# asking.
 # Fails closed: an unreadable report or file list, or a CONFIRM or REVIEW_WITHHELD that isn't
 # true or false, fails the run, which never goes on without a gate it may have needed.
 set -euo pipefail
@@ -54,22 +67,59 @@ if [ "${REVIEW_WITHHELD}" = "true" ]; then
   [[ "${PR_URL:-}" =~ ^https://[^[:space:]]+$ ]] && URL="${PR_URL}"
 fi
 
+UNREADABLE="could not read a verified report from verify-acceptance to decide whether a person must check something; nothing was merged"
 REPORT=$(jq -ce '
   [ .[] | select(type == "object" and .step == "verify-acceptance") ] | last
   | [ .structured_output, .context ]
   | map(strings | try fromjson catch empty | objects) | first
-  | select(.verified == true and (.criteria | type) == "array" and all(.criteria[]; type == "object"))
-' <<< "${PRIOR_CONTEXTS:-}" 2>/dev/null) \
-  || fail "could not read a verified report from verify-acceptance to decide whether a person must check something; nothing was merged"
+  | select((.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object"))
+' <<< "${PRIOR_CONTEXTS:-}" 2>/dev/null) || fail "${UNREADABLE}"
+
+# UNVERIFIED: null for a verified report; for a failed one, the criterion the fix agent couldn't
+# show, with the evidence and its reason, when the report has exactly the accepted shape (header).
+UNVERIFIED=null
+if [ "$(jq -r '.verified' <<< "${REPORT}")" != "true" ]; then
+  UNVERIFIED=$(jq -ce --argjson report "${REPORT}" "${CRITERIA_JQ_DEFS}"'
+    def obj: [ .structured_output, .context ] | map(strings | try fromjson catch empty | objects) | first;
+    [ to_entries[] | select(.value | type == "object") ] as $e
+    | ([ $e[] | select(.value.step == "verify-acceptance") | .key ] | last) as $va
+    | ([ $e[] | select(.value.step == "check-acceptance-fix") ] | last) as $fix
+    | select($va != null and $fix != null and $fix.key > $va)
+    | $fix.value
+    | select((.markers | type) == "array" and any(.markers[]; . == "accept_unverified"))
+    | obj | .unverified_criterion | strings | try fromjson catch empty | objects
+    | select((.criterion | type) == "string") as $u
+    | select(($report.suite_failure // false) != true)
+    | select((($report.checks // []) | type) == "array"
+        and all(($report.checks // [])[]; type == "object" and ((.result // "") | tostring | ascii_downcase) == "pass"))
+    | [ $report.criteria[] | select(crit_status == "fail") ] as $failed
+    | select(($failed | length) == 1 and ($failed[0].criterion | crit_key) == ($u.criterion | crit_key))
+    | { criterion: ($failed[0].criterion | tostring), evidence: ($failed[0].evidence // ""), reason: ($u.reason // "") }
+  ' <<< "${PRIOR_CONTEXTS}" 2>/dev/null) || fail "${UNREADABLE}"
+fi
 
 # The text of a criterion goes after a fixed bold lead-in and on one line, so it can't open a
 # heading, a list or a code fence. It isn't backslash-escaped: some hosts show the prompt as
 # plain text. The engine substitutes the prompt in one pass, so a {{name}} in it stays literal.
 # File names come from the PR as well: each is one line of inline code, without backticks.
 OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson withheld "${REVIEW_WITHHELD}" \
-  --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" "${CRITERIA_JQ_DEFS}"'
+  --argjson files "${FILES}" --arg url "${URL}" --arg sha "${HEAD_SHA:-}" --argjson unv "${UNVERIFIED}" "${CRITERIA_JQ_DEFS}"'
   [ .criteria[] | select(crit_status == "needs_person") ] as $ask
   | ($ask | length) as $count
+  | (if $unv == null then [] else [ $unv.criterion ] end) as $accepting
+  | (if $unv == null then [] else
+       ($unv.criterion | crit_line(300)) as $what
+       | ($unv.evidence | crit_line(1000)) as $how
+       | ($unv.reason | crit_line(1000)) as $why
+       | [ "PR #\($n) passed its checks, but the fixing agent couldn\u0027t show whether this criterion holds:",
+           "",
+           "**Criterion:** \(if $what == "" then "(not named)" else $what end)  ",
+           "**Verifier\u0027s evidence:** \(if $how == "" then "none was given; see the verification report on the PR" else $how end)  ",
+           "**Why the fix agent stopped:** \(if $why == "" then "no reason was given" else $why end)",
+           "",
+           "**Approve** accepts it unverified, which is recorded on the PR, and squash-merges.",
+           "" ]
+     end) as $unverified
   | (if $withheld then
        [ (if ($files | length) == 0
           then "**The review of PR #\($n) doesn\u0027t count as an approval: conductor couldn\u0027t check whether the PR changes the review pipeline.**"
@@ -85,17 +135,20 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
             + [ "", "Check these changes by hand.", "" ]
           end)
      else [] end) as $sign_off
-  | if $withheld or $count > 0 then
+  | if $withheld or $count > 0 or $unv != null then
       { markers: ["ask_person"],
         asked_person: "true",
         asked_sign_off: ($withheld | tostring),
-        shown_criteria: ([ $ask[] | .criterion ] | tojson),
+        shown_criteria: ([ $ask[] | .criterion ] + $accepting | tojson),
+        accepted_unverified: ($accepting | tojson),
         context: ("Asking a person before the merge: "
           + ([ (if $withheld then "the review was withheld (review pipeline)" else empty end),
+               (if $unv != null then "1 criterion could not be shown either way" else empty end),
                (if $count > 0 then "\($count) \(if $count == 1 then "criterion needs" else "criteria need" end) a check" else empty end) ]
              | join(", and ")) + "."),
         merge_gate_prompt: (
           $sign_off
+          + $unverified
           + (if $count == 0 then [] else [ "PR #\($n) passed its checks, but \(if $count == 1 then "1 acceptance criterion needs" else "\($count) acceptance criteria need" end) a person to check before the merge:",
             "" ] end)
           + [ $ask | to_entries[]
@@ -116,10 +169,11 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" --argjson w
         asked_person: "true",
         asked_sign_off: "false",
         shown_criteria: "[]",
+        accepted_unverified: "[]",
         context: "Asking a person before the merge: the run was started with confirm=true.",
         merge_gate_prompt: "verify-and-merge posted its verification report on the PR (see the post-verification step). The Summary may have been refreshed from the final diff. Approve to squash-merge, or reject to leave the PR open." }
     else
-      { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
+      { markers: [], asked_person: "false", asked_sign_off: "false", shown_criteria: "[]", accepted_unverified: "[]", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
     end
 ' <<< "${REPORT}") || fail "could not build the gate prompt; nothing was merged"
 

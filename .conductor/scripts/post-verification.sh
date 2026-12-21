@@ -16,6 +16,13 @@
 # SHOWN_CRITERIA: set only for the second check, after a conflicting base merge: merge-gate.sh's
 # shown_criteria. A criterion that needs a person and isn't in it (every one, when nobody was
 # asked) stops the run after the report is posted, so it is never merged unasked (#3855).
+# ACCEPTED_UNVERIFIED: merge-gate.sh's accepted_unverified, a JSON array of the criteria a person
+# accepted unverified at human_review (#4171). Unset, empty or an unfilled `{{...}}` placeholder
+# is []; anything else that isn't an array of strings fails. It counts only with SHOWN_CRITERIA:
+# a failed verdict whose failed criteria are all in it (compared as lib-criteria.sh's crit_key),
+# with no check `fail` or `incomplete` and no suite failure, carries over instead of refusing.
+# The report says so, the UNASKED check below still applies, and the run emits verified. Any
+# other failure refuses as before.
 # TRUSTED_REVIEW_BOTS: bot logins whose earlier report counts as already posted.
 #
 # Verdicts: pass (verified), fail, and incomplete (#3659): not verified, no criterion `fail`,
@@ -28,8 +35,11 @@
 # true, a failed verification (verdict fail, with a failed criterion or check) that is not a dry
 # run and not the check after a conflicting base merge (no SHOWN_CRITERIA) posts the report with
 # a line saying a fix follows, then emits try_fix and first_verification (a compact JSON string
-# with the failed criteria and checks and the smaller defects) instead of refusing.
-# fix-failed-verification makes the fix; an incomplete verification still refuses.
+# with the failed criteria and checks, incomplete_checks (the number of checks `incomplete`) and
+# the smaller defects) instead of refusing. fix-failed-verification makes the fix, or, when the
+# fixing agent can't show whether the one failed criterion holds, a person is asked at
+# human_review (acceptance-fix.sh reads incomplete_checks, #4171); an incomplete verification
+# still refuses.
 # AFTER_FIX: true, false or empty, as AUTO_FIX. With true (reverify-acceptance-fix, the second
 # check), a failure refuses with "verification failed after one fix attempt", and never tries
 # another fix.
@@ -89,6 +99,11 @@ if [ -n "${SHOWN_CRITERIA+set}" ]; then
   echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
     || fail "could not read the criteria shown at human_review; nothing was merged"
 fi
+ACCEPTED="[]"
+if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]]; then
+  ACCEPTED=$(jq -ce 'select(type == "array" and all(.[]; type == "string"))' <<< "${ACCEPTED_UNVERIFIED}" 2>/dev/null) \
+    || fail "could not read the criteria accepted unverified at human_review; nothing was merged"
+fi
 
 # The step name is fixed here, as in merge-gate.sh. A structured_output that isn't a JSON object
 # becomes null, which the report check below refuses.
@@ -140,11 +155,25 @@ if [ "${VERDICT}" = "fail" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" !
     + ([(.checks // [])[] | select(type == "object") | select((.result // "") | tostring | ascii_downcase == "fail")] | length) > 0' >/dev/null 2>&1; then
   TRY_FIX=true
 fi
+# After a conflicting base merge (SHOWN_CRITERIA), the criteria a person accepted unverified at
+# human_review carry over when they are the only failure (#4171): CARRIED is their number.
+CARRIED=""
+if [ "${VERDICT}" = "fail" ] && [ -n "${SHOWN_CRITERIA+set}" ] && [ -z "${SUITE_FAILED}" ]; then
+  CARRIED=$(echo "${PRIOR_OUTPUT}" | jq -r --argjson accepted "${ACCEPTED}" "${CRITERIA_JQ_DEFS}"'
+    ($accepted | map(crit_key)) as $ok
+    | [ .criteria[] | select(crit_status == "fail") ] as $failed
+    | if .suite_failure == true
+         or ([(.checks // [])[] | select(type != "object" or ((.result // "") | tostring | ascii_downcase | IN("fail", "incomplete")))] | length) > 0
+         or ($failed | length) == 0
+         or any($failed[]; (.criterion | crit_key) as $k | any($ok[]; . == $k) | not)
+      then "" else ($failed | length | tostring) end') \
+    || fail "could not compare the failed criteria with those accepted at human_review"
+fi
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" "${CRITERIA_JQ_DEFS}"'
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" "${CRITERIA_JQ_DEFS}"'
   # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
   # could forge a pipeline marker. Every agent-written field goes through it (#3989).
   def inert: tostring | gsub("<!--"; "&lt;!--");
@@ -166,6 +195,9 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "",
   (if .suite_failure == true then "A path-triggered test suite failed on this head after the base merge, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", "" else empty end),
   (if $try_fix == "true" then "The run tries one fix; a second report follows.", "" else empty end),
+  (if $carried == "" then empty
+   elif $carried == "1" then "1 criterion accepted unverified at human_review carries over.", ""
+   else "\($carried) criteria accepted unverified at human_review carry over.", "" end),
   count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
   count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge."),
   (if .suite_failure == true and (.criteria | length) == 0 then empty else
@@ -225,6 +257,8 @@ if [ "${TRY_FIX}" = "true" ]; then
       failed_checks: [ (.checks // [])[] | select(type == "object")
         | select((.result // "") | tostring | ascii_downcase == "fail")
         | {command: ((.command // "") | short(500)), excerpt: ((.excerpt // "") | short(1500))} ],
+      incomplete_checks: ([ (.checks // [])[] | select(type == "object")
+        | select((.result // "") | tostring | ascii_downcase == "incomplete") ] | length),
       defects: [ (.defects // []) | if type == "array" then .[] else empty end | select(. != null) | short(500) ] }') \
     || fail "could not summarise the failed report for the fix"
   WHAT="Verification failed"
@@ -234,7 +268,7 @@ if [ "${TRY_FIX}" = "true" ]; then
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
   exit 0
 fi
-if [ "${VERIFIED}" != "true" ]; then
+if [ "${VERIFIED}" != "true" ] && [ -z "${CARRIED}" ]; then
   if [ -n "${SUITE_FAILED}" ]; then
     AFTER=""
     [ "${AFTER_FIX}" != "true" ] || AFTER=" after one fix attempt"
@@ -257,5 +291,7 @@ if [ -n "${SHOWN_CRITERIA+set}" ]; then
     || refuse "${UNASKED} of the criteria that need a person after the base merge had not been shown at human_review; run verify-and-merge again to be asked; PR #${PR_NUMBER} left open"
 fi
 
-jq -n --arg n "${PR_NUMBER}" '{markers: ["verified"], context: "Verification report posted on PR #\($n)."}' \
+jq -n --arg n "${PR_NUMBER}" --arg carried "${CARRIED}" '{markers: ["verified"],
+  context: ("Verification report posted on PR #\($n)."
+    + (if $carried == "" then "" else " \($carried) criterion(s) accepted unverified at human_review carry over." end))}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

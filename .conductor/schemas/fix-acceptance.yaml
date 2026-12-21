@@ -4,7 +4,7 @@ fields:
     desc: "true when you committed a fix for every failed criterion and check; false when you declined and committed nothing"
   reason?:
     type: enum(needs_person, decision, not_in_pr, unclear)
-    desc: "Set only when fixed is false: needs_person (a person has to check or do something), decision (fixing it means choosing between behaviours), not_in_pr (the cause is outside the PR: a test that fails at random, the base branch, the environment) or unclear (the evidence doesn't show the cause)"
+    desc: "Set only when fixed is false: needs_person (a person has to check or do something), decision (fixing it means choosing between behaviours), not_in_pr (the cause is outside the PR: a test that fails at random, the base branch, the environment) or unclear (the evidence doesn't show the cause or whether the criterion holds; with one failed criterion and no failed check, a person is asked at the gate to accept it unverified)"
   fixes:
     type: array
     desc: "One entry per failed criterion, failed check or smaller defect you fixed; empty when fixed is false"
@@ -27,7 +27,7 @@ fields:
         desc: "Why the test's own assumption was wrong. The same reason is in the commit body"
   summary:
     type: string
-    desc: "One or two sentences: what you fixed, or why you made no fix"
+    desc: "One or two sentences: what you fixed, or why you made no fix: what is unknown and what would settle it. Never suggest writing or editing a ## Decisions section"
   context:
     type: string
     desc: "One sentence: fixed N failures, or no fix and why"
