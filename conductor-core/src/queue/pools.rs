@@ -22,6 +22,7 @@ pub use runkon_ops::{
 use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
 use super::pause::parse_length;
 use super::runkon::item::AGENT_POOL;
+use super::step_pools::{unpooled_steps, UnpooledStep};
 use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
@@ -33,6 +34,10 @@ use crate::waits::root_run_id;
 pub struct PoolList {
     /// Every pool in use, and every key and pattern with a size, each once, ordered by key.
     pub pools: Vec<PoolView>,
+    /// The running steps in no pool, oldest first (#4189), so that a view by pool accounts for
+    /// every running ticket. Empty from [`list_pools`], which has no database to read them from.
+    #[serde(default)]
+    pub unpooled: Vec<UnpooledStep>,
 }
 
 /// Every pool, and which workflows use which: `conductor queue pool list --json`.
@@ -121,10 +126,25 @@ fn ticket_of(about: &RequestAbout) -> Option<String> {
     Some(format!("{repo}#{ticket}"))
 }
 
-/// Every pool at `now`.
+/// Every pool at `now`, without the running steps in no pool.
 pub fn list_pools(pools: &PoolOps, now: DateTime<Utc>) -> Result<PoolList> {
     Ok(PoolList {
         pools: pools.list(now)?,
+        unpooled: Vec::new(),
+    })
+}
+
+/// Every pool at `now`, and the running steps on `conn`'s database that are in none.
+pub fn list_pools_with_steps(
+    conn: &Connection,
+    pools: &PoolOps,
+    now: DateTime<Utc>,
+) -> Result<PoolList> {
+    let views = pools.list(now)?;
+    let unpooled = unpooled_steps(conn, &views)?;
+    Ok(PoolList {
+        pools: views,
+        unpooled,
     })
 }
 
@@ -135,7 +155,7 @@ pub fn pool_overview(
     now: DateTime<Utc>,
 ) -> Result<PoolOverview> {
     Ok(PoolOverview {
-        pools: list_pools(&open_pools_of(conn)?, now)?,
+        pools: list_pools_with_steps(conn, &open_pools_of(conn)?, now)?,
         assignments: list_assignments(conn, config, now)?,
     })
 }

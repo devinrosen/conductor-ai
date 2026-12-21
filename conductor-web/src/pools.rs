@@ -4,17 +4,24 @@
 //! The routes are runkon's ([`runkon_http::with_changes`]). Conductor decides who may call them,
 //! under which host names, and how a change reaches its own event stream. runkon has an event
 //! stream too, which isn't reachable here: [`router`] forwards the pool paths only.
+//!
+//! `GET /api/pools` gets conductor's `unpooled` beside runkon's `pools` (#4189): the running steps
+//! in no pool, so that a view by pool accounts for every running ticket.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::request::Parts;
-use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
+use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{PoolOps, Topic};
+use conductor_core::queue::step_pools::{unpooled_steps_now, UnpooledStep};
 use runkon_http::{
     Action, Actor, Authorizer, ConfigError, Denied, ErrorBody, HttpConfig, LiveUpdates,
     LOOPBACK_HOSTS,
@@ -109,8 +116,9 @@ pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConf
         .map_err(|e: ConfigError| format!("`[web] hosts` in config.toml: {e}"))
 }
 
-/// The pool routes over `pools`, which need `token` when there is one.
-pub fn router<S>(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router<S>
+/// The pool routes over `pools`, which need `token` when there is one. The running steps in no
+/// pool are read from the database file `db`.
+pub fn router<S>(pools: PoolOps, db: &Path, config: HttpConfig, token: Option<&str>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -120,14 +128,16 @@ where
     let routes: Router = Router::new()
         .nest("/api", runkon_http::with_changes(pools, config, access))
         .fallback(not_found);
-    let forward = move |request: Request| forward(routes.clone(), request);
+    let db = Arc::new(db.to_path_buf());
+    let forward = move |request: Request| forward(routes.clone(), Arc::clone(&db), request);
     Router::new()
         .route("/api/pools", any(forward.clone()))
         .route("/api/pools/{*rest}", any(forward))
 }
 
-async fn forward(routes: Router, request: Request) -> Response {
+async fn forward(routes: Router, db: Arc<PathBuf>, request: Request) -> Response {
     let host = host_of(request.uri(), request.headers());
+    let lists = request.method() == Method::GET && request.uri().path() == "/api/pools";
     let response = match routes.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
@@ -136,8 +146,60 @@ async fn forward(routes: Router, request: Request) -> Response {
         Some(host) if response.status() == StatusCode::FORBIDDEN => {
             explain_foreign_host(response, &host).await
         }
+        // Only an answer runkon gave, after its own checks.
+        _ if lists && response.status() == StatusCode::OK => with_unpooled(response, db).await,
         _ => response,
     }
+}
+
+/// The largest pool list read, in bytes.
+const LIST_LIMIT: usize = 16 * 1024 * 1024;
+
+/// runkon's pool list `list`, with `unpooled` beside its `pools`. A list that can't be read is
+/// passed on as it is, and steps that can't be read are logged and give an empty `unpooled`,
+/// rather than fail the pool list.
+async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
+    let (mut parts, body) = list.into_parts();
+    let Ok(bytes) = to_bytes(body, LIST_LIMIT).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let mut value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) if value.is_object() => value,
+        _ => return Response::from_parts(parts, Body::from(bytes)),
+    };
+    let unpooled = tokio::task::spawn_blocking(move || read_unpooled(&db))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("GET /api/pools: reading the unpooled steps failed: {e}");
+            Vec::new()
+        });
+    let unpooled = serde_json::to_value(unpooled).unwrap_or_else(|_| serde_json::json!([]));
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("unpooled".to_string(), unpooled);
+    }
+    match serde_json::to_vec(&value) {
+        Ok(json) => {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            Response::from_parts(parts, Body::from(json))
+        }
+        Err(_) => Response::from_parts(parts, Body::from(bytes)),
+    }
+}
+
+/// The running steps in no pool, on a read-only connection of its own.
+fn read_unpooled(db: &Path) -> Vec<UnpooledStep> {
+    let conn = match open_database_read_only(db) {
+        Ok(Some(conn)) => conn,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("GET /api/pools: opening the database failed: {e}");
+            return Vec::new();
+        }
+    };
+    unpooled_steps_now(&conn).unwrap_or_else(|e| {
+        tracing::warn!("GET /api/pools: reading the unpooled steps failed: {e}");
+        Vec::new()
+    })
 }
 
 /// The host the request names.

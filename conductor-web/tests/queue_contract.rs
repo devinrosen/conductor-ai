@@ -86,7 +86,12 @@ impl<F> Server<F> {
         request.extensions_mut().insert(ConnectInfo(peer));
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, 4000, &[]).unwrap();
-        let pool_routes = pools::router(open_pools(&self.state.db_path).unwrap(), config, None)
+        let pool_routes = pools::router(
+            open_pools(&self.state.db_path).unwrap(),
+            &self.state.db_path,
+            config,
+            None,
+        )
             .merge(pool_assignments::router(bind, 4000, &[], None));
         app_router()
             .merge(pool_routes)
@@ -306,8 +311,11 @@ async fn get_pools() {
     let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-core");
     let mut goldens = Goldens::compare_only(core, "queue_contract");
     goldens.know(&server.fixture.names);
-    let (status, pools) = server.json("GET", "/api/pools", LOCALHOST, "").await;
+    let (status, mut pools) = server.json("GET", "/api/pools", LOCALHOST, "").await;
     assert_eq!(status, 200, "{pools}");
+    // Conductor's `unpooled` (#4189) beside runkon's list, which has the golden.
+    let unpooled = pools.as_object_mut().unwrap().remove("unpooled");
+    assert!(unpooled.is_some_and(|steps| steps.is_array()), "{pools}");
     goldens.check("pools", "GET /api/pools", &pools);
     goldens.finish();
 }

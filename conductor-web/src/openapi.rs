@@ -1,7 +1,10 @@
 use utoipa::openapi::extensions::ExtensionsBuilder;
+use utoipa::openapi::schema::{ArrayBuilder, Schema};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
+use utoipa::openapi::{Ref, RefOr};
 use utoipa::{Modify, OpenApi};
 
+use conductor_core::queue::step_pools::UnpooledStep;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
     ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, RunWaitsSoFar, UsageLimitState,
@@ -106,6 +109,9 @@ from every route.";
         ActionKind,
         Wait,
         ResourceWait,
+        // `unpooled` in `GET /api/pools`, which conductor adds to runkon's `PoolList`.
+        UnpooledStep,
+        crate::routes::workflows::ActiveStep,
     ))
 )]
 pub struct ApiDoc;
@@ -166,7 +172,30 @@ impl Modify for PoolRoutes {
             pools.paths.paths.insert(format!("/api{path}"), item);
         }
         openapi.merge(pools);
+        add_unpooled(openapi);
     }
+}
+
+/// `unpooled` in runkon's `PoolList`, as [`crate::pools::router`] adds it to `GET /api/pools`.
+fn add_unpooled(openapi: &mut utoipa::openapi::OpenApi) {
+    let list = openapi
+        .components
+        .as_mut()
+        .and_then(|components| components.schemas.get_mut("PoolList"));
+    let Some(RefOr::T(Schema::Object(list))) = list else {
+        return;
+    };
+    let unpooled = ArrayBuilder::new()
+        .items(Ref::from_schema_name("UnpooledStep"))
+        .description(Some(
+            "The running steps in no pool, also those of runs started outside the queue, \
+             oldest first (#4189). A step that waits at a gate, for the usage limit or for a \
+             merge ahead isn't running, and isn't listed.",
+        ))
+        .build();
+    list.properties
+        .insert("unpooled".to_string(), RefOr::T(Schema::Array(unpooled)));
+    list.required.push("unpooled".to_string());
 }
 
 #[cfg(test)]
@@ -383,6 +412,23 @@ mod tests {
             .map(|op| (op.method.to_string(), format!("/api{}", op.path)))
             .collect();
         assert_eq!(served, pools, "left: runkon's routes, right: ours");
+    }
+
+    /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).
+    #[test]
+    fn the_pool_list_has_the_unpooled_steps() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let list = &schemas["PoolList"];
+        assert_eq!(
+            list["properties"]["unpooled"]["items"]["$ref"],
+            "#/components/schemas/UnpooledStep"
+        );
+        assert_eq!(list["required"], json!(["pools", "unpooled"]));
+        let step = &schemas["UnpooledStep"]["properties"];
+        for field in ["repo", "ticket", "workflow", "run_id", "step", "since"] {
+            assert!(step.get(field).is_some(), "{field}");
+        }
     }
 
     #[test]

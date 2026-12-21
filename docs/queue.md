@@ -273,14 +273,16 @@ The pause holds the queue, not its runs: a run in flight goes on to its end.
 ## Changing a pool's size live
 
 A pool is a number of places that runs and items take turns in: `agent` (the agent steps of ticket
-runs), `check` (ticket checks), one `merge:<repo>/<base>` for each repo and base, and the pools of
-the repos' own steps ([How it is built](#how-it-is-built)). Their sizes come from the config. They
-can also be changed while the runner goes on (#4038):
+runs), `check` (ticket checks), one `merge:<repo>/<base>` for each repo and base, `compute` (builds
+and test suites, [below](#the-compute-pool)) and the pools of the repos' own steps
+([How it is built](#how-it-is-built)). Their sizes come from the config. They can also be changed
+while the runner goes on (#4038):
 
 ```bash
 conductor queue pool list                      # every pool: its size, who has a place, who waits
 conductor queue pool set agent 2 --for 1h      # two agent steps at once, for an hour
 conductor queue pool set 'merge:*' 0           # start no merge, in any repo
+conductor queue pool set compute 3             # three builds or test suites at once
 conductor queue pool reset agent               # back to the config's size
 ```
 
@@ -297,8 +299,9 @@ conductor queue pool reset agent               # back to the config's size
 - **Patterns.** The merge lanes have their size from the pattern `merge:*`. Setting the pattern
   changes every lane without a size of its own. Setting `merge:alpha/main` gives that lane its own,
   until it is reset. `list` says which pattern a size comes from. Quote a pattern in the shell.
-- **The pools have to be known.** The first start of the runner records them. Before that, and for a
-  misspelled name, `set` and `reset` are refused, with the names there are.
+- **The pools have to be known.** The first start of the runner records them, `compute` included.
+  Before that, and for a misspelled name, `set` and `reset` are refused, with the names there are,
+  and `list` shows no pools.
 - **Claude usage.** More agent steps at once use up the 5-hour window faster. So `pool set agent`
   also prints the reading of `conductor usage`, and the MCP tool returns the latest stored one as
   `usage`. Nothing is refused for it. Each ticket run still goes through the
@@ -376,6 +379,32 @@ after it, as a ticket run does. When the pool is full:
 - **A run on a PR without a worktree** (`workflow run --pr` in a temporary checkout) can't be suspended.
   It waits in its own process. Cancelling it takes it out of line at once. When its process is killed, it
   leaves the line once its lease has run out, within about a minute.
+
+## Every running step's pool
+
+A view drawn by pool, one card per pool with who has a place at which step and who waits, can
+account for every running ticket (#4189):
+
+- **`pool` on each active step.** The run views list each running or waiting step with the pool it
+  is in: `GET /api/workflows/runs` and `GET /api/workflows/runs/{id}` in `active_steps`,
+  `conductor workflow active --json` in each run's `active_steps`, and `conductor_get_run` and
+  `conductor_list_runs` as `pool: <name>` lines. It is `null` (`none` in text) for a step in no pool.
+- **How it is found.** The place the step's run holds or waits for; else a place an ancestor run
+  holds for its `call workflow` or `foreach` step; else the place the run tree works under, such as
+  a merge run's `merge:<repo>/<base>` or a ready check's `check`; else none.
+- **`unpooled`.** `GET /api/pools`, `conductor queue pool list --json` and
+  `conductor_queue_pool_list` list the running steps in no pool beside `pools`, oldest first, each
+  with `repo`, `ticket` (`null` without one), `workflow` (the root run's), `run_id` (the step's own
+  run), `step` and `since`. `queue pool list` prints them last, under `Unpooled (running, no pool)`.
+  Runs started outside the queue are in it too, unless they hold a place.
+- **`pools_changed`** also comes when a step in no pool starts or ends.
+- **Waits that aren't for a place** keep their own wait reasons: a step at a gate, a run held for the
+  usage limit or for a merge ahead isn't running, so it is in neither list. A run suspended for a
+  place is a waiter in that pool.
+- **A merge run is in two pools** while one of its steps holds a place of its own: the item holds
+  `merge:<repo>/<base>` for the whole merge, and its `merged-suites` step holds `compute`. The pool
+  list shows the item under the merge pool and the step's run under `compute`; the step's `pool`
+  says `compute`. A client chooses how to show that.
 
 ## Waiting for the queue
 
@@ -515,7 +544,8 @@ stall_default_minutes = 45  # the limit of a step with too little history
 stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays stalled
 
 [queue.pools]        # places in the pools that repos name for their own steps
-simulator = 1        # 0 counts as 1; a pool that isn't listed has one place
+compute = 2          # builds and test suites; 2 places when it isn't listed
+simulator = 1        # 0 counts as 1; any other pool that isn't listed has one place
 
 [[queue.pool_assignments]]  # the pool that a workflow's runs use
 workflow = "review-pr"      # or "*" for every workflow without an entry of its own
@@ -544,7 +574,8 @@ out of `[queue.pools]` has one place again from then on.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
 `max_concurrent`, and `check` and `merge` have one place unless they are set live. Such a name is an
-error in the config, so every `conductor` command reports it until it is fixed.
+error in the config, so every `conductor` command reports it until it is fixed. `compute` isn't one
+of them: it always exists, and `[queue.pools]` sizes it.
 
 ## How it is built
 
@@ -573,7 +604,12 @@ The pools are the built-in ones: [an assignment](#which-workflows-use-which-pool
 workflow another.
 
 A script step that a repo gives a pool of its own ([below](#a-pool-for-a-repos-own-step)) also takes
-a place in that one; its size is `[queue.pools]`, one place by default.
+a place in that one; its size is `[queue.pools]`, one place by default. The pipeline base's builds
+and test suites take a place in [`compute`](#the-compute-pool), which has 2 by default.
+
+| Pool | Who takes a place | Size |
+|---|---|---|
+| `compute` | the base's CPU-heavy script steps of a queued run | `[queue.pools] compute`, 2 by default |
 
 The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `merging` and so
 on) are conductor's reading of the phase. The code is in `conductor-core/src/queue/runkon/`:
@@ -690,6 +726,16 @@ agents at work.
   holds it up. The queue doesn't see it, except through the usage check. With
   [a pool assigned](#runs-outside-the-queue-in-a-pool) it takes turns in that one.
 - **A merge run's agent steps need no slot.** It has its own pool: see [Merging](#merging).
+- **No deadlock between pools.** A run holds at most one place of its own, and gives it back before
+  it asks for the next: a step that waits for `compute` or `simulator` holds no `agent` place, and
+  one that waits for `agent` holds no `compute` place. A script step that holds `compute` runs to
+  its end without waiting for anything. The only place held while waiting is a merge's
+  `merge:<repo>/<base>`, and no holder of `compute` waits for a merge pool, so a merge that waits for
+  `compute` goes on when a ticket run's suite ends. `[resources]` names script steps only
+  ([`resource_call_errors`](../conductor-core/src/pipeline/resources.rs)), so an agent step never
+  takes a `compute` place. Tests: `a_run_waiting_for_compute_holds_no_agent_place` and
+  `a_merge_that_waits_for_compute_goes_on_when_a_verify_ends` in
+  `conductor-core/src/queue/runkon/host_tests/acceptance.rs`.
 
 `queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
 `gated`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
@@ -719,6 +765,28 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
 - **A step in an `always` block** waits inside its run's process, because such a step can't suspend.
 - **The repo still needs a lock of its own** for what takes no place: runs started outside the queue,
   and the suites that the `verify-acceptance` agent of a merge runs itself.
+
+### The compute pool
+
+Builds and test suites share the machine's CPUs. Several `cargo` verifies at once slowed every step
+to about twice its usual time, so the pipeline base's CPU-heavy script steps take a place in the
+`compute` pool (#4189): `verify`, `analyze-lint`, `reanalyze-lint`, `precheck-tests`,
+`merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`. With the default 2 places, a
+third queued run that gets to `verify` is suspended until one of the first two ends its step.
+
+- **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
+  changes it live.
+- **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
+  these defaults. A repo whose `verify` needs the simulator keeps `verify = "simulator"` in its
+  `[resources]`, and its `verify` takes no `compute` place. A repo can also name `compute` for a step
+  of its own.
+- **Any repo's script step** with one of those names takes the place in a queued run, whether or not
+  the repo pins the pipeline base.
+- **Runs started outside the queue** take no `compute` place, as they take no `[resources]` place.
+- **A run created before the upgrade** keeps the definition it stored, and its resumes take no
+  `compute` place.
+- **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take no place yet: #4153
+  adds `conductor queue pool run` for them.
 
 ### Giving the agent slot back during long tool calls
 

@@ -35,7 +35,7 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
 fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
     let bind = [127, 0, 0, 1].into();
     let config = pools::http_config(bind, port, &[]).unwrap();
-    pools::router(open_pools(db).unwrap(), config, token).merge(pool_assignments::router(
+    pools::router(open_pools(db).unwrap(), db, config, token).merge(pool_assignments::router(
         bind,
         port,
         &[],
@@ -886,7 +886,9 @@ async fn contract_workflow_run_list() {
     assert_eq!(run["current_step_name"], "check");
     assert_eq!(run["current_iteration"], 0);
     assert_eq!(run["active_steps"].as_array().unwrap().len(), 1);
-    assert_keys(&run["active_steps"][0], &[STEP_KEYS]);
+    // Each active step says its pool (#4189); this one is in none.
+    assert_keys(&run["active_steps"][0], &[STEP_KEYS, &["pool"]]);
+    assert!(run["active_steps"][0]["pool"].is_null(), "{run}");
 
     let (status, completed) = get_json(format!("{url}?status=completed")).await;
     assert_eq!((status, completed), (200, json!([])));
@@ -913,8 +915,13 @@ async fn contract_workflow_run_detail_and_steps() {
 
     let (status, run) = get_json(format!("{runs}/{run_id}")).await;
     assert_eq!(status, 200);
-    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["person_request", "wait"]]);
+    assert_keys(
+        &run,
+        &[WORKFLOW_RUN_KEYS, &["active_steps", "person_request", "wait"]],
+    );
     assert!(run["person_request"].is_null(), "{run}");
+    assert_eq!(run["active_steps"].as_array().unwrap().len(), 1, "{run}");
+    assert_keys(&run["active_steps"][0], &[STEP_KEYS, &["pool"]]);
     assert_eq!(run["id"], run_id);
     assert_eq!(run["workflow_name"], "check-wf");
     assert_eq!(run["worktree_id"], "w1");
@@ -1015,7 +1022,7 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
         &run,
         &[
             WORKFLOW_RUN_KEYS,
-            &["waiting_gates", "person_request", "wait"],
+            &["waiting_gates", "active_steps", "person_request", "wait"],
         ],
     );
     // The oldest gate is the one a person is asked about; `blocked_on` and `waiting_gates`

@@ -74,7 +74,7 @@ impl Db {
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, port, &hosts).unwrap();
-        let routes = pools::router(self.pools(), config, token)
+        let routes = pools::router(self.pools(), &self.state.db_path, config, token)
             .merge(pool_assignments::router(bind, port, &hosts, token));
         let app = with_auth(app_router().merge(routes), token.map(str::to_string));
         with_origin_check(app, localhost_origins(port)).with_state(self.state.clone())
@@ -205,7 +205,7 @@ async fn the_token_guards_reads_and_changes() {
 async fn the_pool_router_alone_needs_the_token_too() {
     let db = Db::new();
     let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let app: Router = pools::router(db.pools(), config, Some(TOKEN));
+    let app: Router = pools::router(db.pools(), &db.state.db_path, config, Some(TOKEN));
     for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
         let request = Request::builder()
             .uri("/api/pools")
@@ -230,7 +230,7 @@ async fn the_bind_address_is_a_host_name() {
         ("::", "[fd00::5]:3000", 403),
     ] {
         let config = pools::http_config(bind.parse().unwrap(), 3000, &[]).unwrap();
-        let app: Router = pools::router(db.pools(), config, None);
+        let app: Router = pools::router(db.pools(), &db.state.db_path, config, None);
         let request = Request::builder()
             .uri("/api/pools")
             .header("host", host)
@@ -284,6 +284,55 @@ async fn only_the_pool_paths_are_runkons() {
     let lane = get("/api/pools/merge:alpha~2Fmain").await.unwrap();
     let lane: Value = lane.json().await.unwrap();
     assert_eq!(lane["key"], "merge:alpha/main");
+}
+
+/// `GET /api/pools` lists the running steps in no pool beside runkon's pools (#4189), and a
+/// single pool's answer stays runkon's.
+#[tokio::test]
+async fn the_pool_list_has_the_running_steps_in_no_pool() {
+    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    let db = Db::new();
+    {
+        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+        insert_test_wf_run(&conn, "01RUNLINT", "lint-only", "running", None);
+        insert_test_wf_step(
+            &conn,
+            "01STEPLINT",
+            "01RUNLINT",
+            "lint",
+            "script",
+            "running",
+            0,
+            "2026-12-21T10:00:00Z",
+            None,
+            None,
+        );
+    }
+    let addr = db.serve(&[], None).await;
+    let list: Value = reqwest::get(format!("http://{addr}/api/pools"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list["pools"].is_array(), "{list}");
+    let unpooled = list["unpooled"].as_array().unwrap();
+    let lint = unpooled
+        .iter()
+        .find(|step| step["run_id"] == "01RUNLINT")
+        .unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(lint["step"], "lint");
+    assert_eq!(lint["workflow"], "lint-only");
+    assert_eq!(lint["since"], "2026-12-21T10:00:00Z");
+    assert_eq!(lint["ticket"], Value::Null);
+
+    let one: Value = reqwest::get(format!("http://{addr}/api/pools/agent"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(one.get("unpooled").is_none(), "{one}");
 }
 
 /// Read events from `stream` until the one named `name`. Returns what came before it too.

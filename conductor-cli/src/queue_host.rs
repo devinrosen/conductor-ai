@@ -21,6 +21,7 @@ use conductor_core::queue::assignments::{
 };
 use conductor_core::queue::pools::{self, HolderView, LivePoolSize, PoolOverview, PoolView};
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
+use conductor_core::queue::step_pools::UnpooledStep;
 use conductor_core::queue::{self, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
@@ -366,7 +367,8 @@ pub fn render_pools(pools: &[PoolView]) -> String {
 }
 
 /// `queue pool list` (#4086): [`render_pools`], with the workflows that use each pool, then those
-/// whose pool nobody has used yet and those that take no place.
+/// whose pool nobody has used yet and those that take no place, then the running steps in no pool
+/// (#4189).
 pub fn render_overview(overview: &PoolOverview) -> String {
     let used_by = |key: &str| -> Vec<&Assignment> {
         let uses = |a: &&Assignment| a.pool.as_deref().is_some_and(|pool| shown_key(pool) == key);
@@ -404,7 +406,22 @@ pub fn render_overview(overview: &PoolOverview) -> String {
         lines.push("no pool:".to_string());
         lines.extend(no_pool);
     }
+    let unpooled = &overview.pools.unpooled;
+    if !unpooled.is_empty() {
+        lines.push("Unpooled (running, no pool):".to_string());
+        lines.extend(unpooled.iter().map(describe_unpooled));
+    }
     lines.join("\n")
+}
+
+/// `  alpha#41 (ticket-to-pr) at verify since <time>`, as a holder is named.
+fn describe_unpooled(step: &UnpooledStep) -> String {
+    let who = match (&step.repo, &step.ticket) {
+        (Some(repo), Some(ticket)) => format!("{repo}#{ticket} ({})", step.workflow),
+        (Some(repo), None) => format!("{} in {repo}", step.workflow),
+        _ => step.workflow.clone(),
+    };
+    format!("  {who} at {} since {}", step.step, step.since)
 }
 
 /// The pool of an assignment as the list names it: one per repo and base branch is the pattern
@@ -958,6 +975,36 @@ mod tests {
         assert!(msg.contains("pid 42") && msg.contains("Runs already started keep going"));
         assert!(msg.contains("Nothing queued starts until `conductor queue run`"));
         assert_eq!(stop_message(None), "No queue runner is running.");
+    }
+
+    #[test]
+    fn the_pool_list_ends_with_the_running_steps_in_no_pool() {
+        let step = |repo: Option<&str>, ticket: Option<&str>| UnpooledStep {
+            repo: repo.map(str::to_string),
+            ticket: ticket.map(str::to_string),
+            workflow: "ticket-to-pr".into(),
+            run_id: "01RUN".into(),
+            step: "verify-progress".into(),
+            since: "2026-12-21T10:00:00Z".into(),
+        };
+        let mut overview = PoolOverview {
+            pools: pools::PoolList {
+                pools: Vec::new(),
+                unpooled: Vec::new(),
+            },
+            assignments: Vec::new(),
+        };
+        assert!(!render_overview(&overview).contains("Unpooled"));
+        overview.pools.unpooled = vec![step(Some("alpha"), Some("41")), step(None, None)];
+        let text = render_overview(&overview);
+        assert!(
+            text.ends_with(
+                "Unpooled (running, no pool):\n  \
+                 alpha#41 (ticket-to-pr) at verify-progress since 2026-12-21T10:00:00Z\n  \
+                 ticket-to-pr at verify-progress since 2026-12-21T10:00:00Z"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

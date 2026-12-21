@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
@@ -94,6 +95,10 @@ pub struct WorkflowRunDetail {
     /// is waiting.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     waiting_gates: Vec<OpenGate>,
+    /// The run's running and waiting steps, each with its pool (#4189). Left out when there is
+    /// none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_steps: Vec<ActiveStep>,
     /// What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its
     /// oldest gate waiting for a person (with the queue item as subject when the run is a queue
     /// item's), else the oldest pending agent question in its tree. `null` when there is none.
@@ -108,6 +113,37 @@ pub struct WorkflowRunDetail {
     wait: Option<Wait>,
 }
 
+/// A running or waiting step of a run, with the pool it is in (#4189).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ActiveStep {
+    #[serde(flatten)]
+    step: WorkflowRunStep,
+    /// The pool the step holds or waits for a place in, or works under: `agent`, `compute`,
+    /// `simulator`, `check`, `merge:{repo}/{base}`, or a repo's own. `null` when it is in none.
+    pool: Option<String>,
+}
+
+/// `steps`, each with its pool in `pools`. A lookup that fails is logged and gives none, so it
+/// can't fail the run.
+fn with_pools(
+    db: &rusqlite::Connection,
+    pools: &StepPools,
+    steps: Vec<WorkflowRunStep>,
+) -> Vec<ActiveStep> {
+    steps
+        .into_iter()
+        .map(|step| {
+            let pool = pools
+                .pool_of(db, &step.workflow_run_id, &step.step_name)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(run_id = %step.workflow_run_id, "step pool lookup failed: {e}");
+                    None
+                });
+            ActiveStep { step, pool }
+        })
+        .collect()
+}
+
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
 /// Preserves the exact JSON shape clients expect (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
@@ -115,7 +151,7 @@ pub struct WorkflowRunResponse {
     #[serde(flatten)]
     run: ConductorWorkflowRun,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    active_steps: Vec<WorkflowRunStep>,
+    active_steps: Vec<ActiveStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo_slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,6 +497,12 @@ pub async fn list_all_workflow_runs_handler(
     // Batch-fetch only running/waiting steps for all runs (filter pushed to SQL)
     let run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     let mut steps_by_run = conductor_core::workflow::get_active_steps_for_runs(&db, &run_ids)?;
+    // The pools are read once, and only when a step is active.
+    let step_pools = if steps_by_run.is_empty() {
+        StepPools::default()
+    } else {
+        StepPools::now(&db)
+    };
 
     // Build slug lookup maps for repo_slug / worktree_slug enrichment
     let repo_slug_map: HashMap<String, String> = RepoManager::new(&db, &config)
@@ -547,6 +589,7 @@ pub async fn list_all_workflow_runs_handler(
             let current_step = current.map(|s| s.position + 1); // 1-indexed
             let current_step_name = current.map(|s| s.step_name.clone());
             let current_iteration = current.map(|s| s.iteration);
+            let active_steps = with_pools(&db, &step_pools, active_steps);
 
             // Compute total_steps and max_iterations from definition_snapshot
             let def: Option<WorkflowDef> = run.definition_snapshot.as_deref().and_then(|snap| {
@@ -667,11 +710,24 @@ pub async fn get_workflow_run(
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
     let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
+    // A run that ended has no active step, whatever its rows say.
+    let mut steps = if run.status.is_terminal() {
+        Default::default()
+    } else {
+        conductor_core::workflow::get_active_steps_for_runs(&db, &[id.as_str()])?
+    };
+    let steps = steps.remove(&id).unwrap_or_default();
+    let active_steps = if steps.is_empty() {
+        Vec::new()
+    } else {
+        with_pools(&db, &StepPools::now(&db), steps)
+    };
     let wait = run_wait_for(&db, &run);
     let person_request = person_of(&wait);
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,
+        active_steps,
         person_request,
         wait,
     }))
@@ -1987,6 +2043,12 @@ mod tests {
                 None,
             )
             .unwrap();
+            conductor_core::queue::test_setters::give_step_a_place(
+                &db,
+                "compute",
+                &run.id,
+                "step-running",
+            );
         }
 
         let (status, body) = get_response("/api/workflows/runs", state).await;
@@ -2014,6 +2076,59 @@ mod tests {
             step_names.contains(&"step-waiting"),
             "waiting step should be included"
         );
+        // Each one says its pool (#4189).
+        for step in active_steps {
+            assert!(step.get("pool").is_some(), "{step}");
+        }
+        let running = active_steps
+            .iter()
+            .find(|s| s["step_name"] == "step-running")
+            .unwrap();
+        assert_eq!(running["pool"], "compute");
+    }
+
+    /// The run detail has the active steps too, and a step in no pool says `null` (#4189).
+    #[tokio::test]
+    async fn the_run_detail_has_each_active_steps_pool() {
+        let state = seeded_state_with_agent_run();
+        let run_id = {
+            let db = state.db.lock().await;
+            let run = conductor_core::workflow::create_workflow_run(
+                &db, "test-wf", None, "ar1", false, "manual", None,
+            )
+            .unwrap();
+            conductor_core::workflow::update_workflow_status(
+                &db,
+                &run.id,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+            )
+            .unwrap();
+            let step = conductor_core::workflow::insert_step(
+                &db, &run.id, "lint", "script", false, 0, 0,
+            )
+            .unwrap();
+            conductor_core::workflow::update_step_status(
+                &db,
+                &step,
+                WorkflowStepStatus::Running,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            run.id
+        };
+
+        let (status, body) = get_response(&format!("/api/workflows/runs/{run_id}"), state).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let steps = body["active_steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1, "{body}");
+        assert_eq!(steps[0]["step_name"], "lint");
+        assert_eq!(steps[0]["pool"], serde_json::Value::Null);
     }
 
     #[tokio::test]

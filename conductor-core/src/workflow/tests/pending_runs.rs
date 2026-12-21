@@ -522,3 +522,32 @@ fn only_a_repo_with_resources_gets_another_definition_snapshot() {
     let scripts = crate::workflow::batch_validate::script_nodes(&def);
     assert_eq!(scripts[0].resource.as_deref(), Some("simulator"));
 }
+
+/// Without `[resources]` the base's `verify` takes a `compute` place (#4189). The repo's table and
+/// the workflow file's own `resource` win over that default.
+#[test]
+fn a_base_step_takes_compute_unless_the_repo_or_the_file_names_another_pool() {
+    // A fresh checkout for each run: one worktree has one active run.
+    let resource_of = |repo_table: bool, body: &str| {
+        let e = env();
+        verify_in_a_pool(&e, e.ws.path());
+        if !repo_table {
+            std::fs::remove_file(e.ws.path().join(crate::pipeline::pin::PIN_FILE)).unwrap();
+        }
+        let run_id = create_pending_run(&params(&e, body)).unwrap();
+        let run = crate::workflow::get_workflow_run(&conn(&e), &run_id);
+        let snapshot = run.unwrap().unwrap().definition_snapshot.clone().unwrap();
+        let def: runkon_flow::dsl::WorkflowDef = serde_json::from_str(&snapshot).unwrap();
+        let resource = crate::workflow::batch_validate::script_nodes(&def)[0]
+            .resource
+            .clone();
+        resource
+    };
+    let compute = crate::queue::runkon::item::COMPUTE_POOL;
+    let own = "script verify { run = \".conductor/scripts/verify.sh\" resource = \"x\" }";
+
+    assert_eq!(resource_of(false, VERIFY_STEP).as_deref(), Some(compute));
+    assert_eq!(resource_of(false, own).as_deref(), Some("x"));
+    assert_eq!(resource_of(true, VERIFY_STEP).as_deref(), Some("simulator"));
+    assert_eq!(resource_of(true, own).as_deref(), Some("x"));
+}
