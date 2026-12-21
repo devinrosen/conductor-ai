@@ -7,6 +7,14 @@ set -euo pipefail
 #      DRY_RUN — "true" prints what would be created instead of creating it.
 # The issue is created in the repo of the current checkout (owner/name from
 # `gh repo view`), not the conductor repo slug, which `gh --repo` can't use.
+# The title and body go through lib-check-text.sh first (#4176): an issue naming a private
+# registered repo isn't filed in a public repo.
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 PRIOR_OUTPUT="${PRIOR_OUTPUT:-}"
 DRY_RUN="${DRY_RUN:-false}"
@@ -65,6 +73,12 @@ if [ "$DRY_RUN" = "true" ]; then
   emit_output '[]' "Dry run: would create issue in ${OWNER_REPO}: ${TITLE}"
   exit 0
 fi
+
+check_file=$(mktemp)
+trap 'rm -f "$tmp" "$check_file"' EXIT
+{ printf '%s\n\n' "$TITLE"; cat "$tmp"; } > "$check_file"
+check_text_before_post "$OWNER_REPO" "$check_file" \
+  || fail "Not creating the issue in ${OWNER_REPO}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Describe it generically (docs/private-names.md) and try again."
 
 if ! ISSUE_URL=$(gh issue create \
   --repo "$OWNER_REPO" \

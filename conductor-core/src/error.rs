@@ -149,6 +149,11 @@ pub enum ConductorError {
 
     #[error("notification error: {0}")]
     Notification(String),
+
+    /// A post to a public (or unknown-visibility) repo whose text names a private registered
+    /// repo (#4176). The message names each match. Nothing was posted.
+    #[error("{}", .0.message())]
+    PrivateNamesInText(Box<crate::private_names::PrivateNamesRefusal>),
 }
 
 impl From<runkon_runtimes::RuntimeError> for ConductorError {
@@ -214,6 +219,7 @@ impl ConductorError {
             Self::TicketAlreadyLinked => 26,
             Self::InvalidInput(_) => 27,
             Self::QueueRetryRefused(_) => 28,
+            Self::PrivateNamesInText(_) => 29,
             Self::Git(_) => 30,
             Self::GhCli(_) => 31,
             Self::TicketSync(_) => 32,
@@ -292,6 +298,13 @@ mod tests {
             })),
             ConductorError::UnknownSourceType("jira".into()),
             ConductorError::Notification("notif".into()),
+            ConductorError::PrivateNamesInText(Box::new(
+                crate::private_names::PrivateNamesRefusal {
+                    target: "o/r".into(),
+                    matches: vec![],
+                    visibility_unknown: false,
+                },
+            )),
         ]
     }
 

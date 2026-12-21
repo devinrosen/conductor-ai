@@ -30,6 +30,7 @@ version = "0.37.2"
 # Set to "0.35.0" since the 0.35.0 release: detect-declared-reviewers.sh calls conductor pipeline changed (#3899)
 # Set to "0.36.0" since the 0.36.0 release: lib-branch-home.sh calls conductor pipeline schema-versions (#4110)
 # Set to "0.37.1" since the 0.37.1 release: base workflows name their scripts without the ending and base scripts run siblings with lib_run "$(lib_path <name>)" (#4127), which need runkon-flow 0.22's script lookup (0.37.0), and 0.37.1's validate check of the ending-less detect-declared-reviewers step and the override matching in conductor pipeline drift and bump.
+# Raise it to "0.37.3" with the 0.37.3 release: the base scripts that post to GitHub call conductor github check-text through lib-check-text.sh (#4176; an older conductor posts unchecked, with a warning).
 min_conductor = "0.37.1"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

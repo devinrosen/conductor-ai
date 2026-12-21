@@ -74,15 +74,31 @@ pub(super) fn tool_register_repo(
         None,
         |_, _| {},
     ) {
-        Ok(repo) => tool_ok(format!(
-            "Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
-            slug = repo.slug,
-            local_path = repo.local_path,
-            remote_url = repo.remote_url,
-            default_branch = repo.default_branch,
-        )),
+        Ok(repo) => {
+            refresh_visibility(conn, config, &repo.slug);
+            tool_ok(format!(
+                "Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
+                slug = repo.slug,
+                local_path = repo.local_path,
+                remote_url = repo.remote_url,
+                default_branch = repo.default_branch,
+            ))
+        }
         Err(e) => tool_err(e),
     }
+}
+
+/// Cache the new repo's visibility for the private-names check (#4176). Best effort: an unread
+/// visibility is fetched again at the next check. Unit tests skip it, so they never run `gh`.
+fn refresh_visibility(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    slug: &str,
+) {
+    #[cfg(not(test))]
+    let _ = conductor_core::private_names::refresh_visibility(conn, config, slug);
+    #[cfg(test)]
+    let _ = (conn, config, slug);
 }
 
 pub(super) fn tool_unregister_repo(

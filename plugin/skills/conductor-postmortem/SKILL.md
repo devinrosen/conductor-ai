@@ -78,7 +78,7 @@ Show the drafts as a table: number, kind, repo, title, severity (bug or improvem
 
 Ask which drafts to file and in which milestone (or none). Use `AskUserQuestion` when available, with one multi-select question for the drafts. Don't file anything before the answer.
 
-Then for each approved draft write an issue with **Problem** (what happened, with evidence), **Proposal** and **Acceptance** sections, and create it:
+Then for each approved draft write an issue with **Problem** (what happened, with evidence), **Proposal** and **Acceptance** sections. Evidence copied from the repo where the problem showed up often names it, so pass the title and body through `conductor github check-text --repo <owner/name> --file <file>` before filing, and do the same for a comment on a duplicate. Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`. Then create it:
 
 ```bash
 gh issue create --repo <owner/name> --title "<title>" --body-file <file> [--milestone "<milestone>"] [--label <label>]
@@ -86,7 +86,7 @@ gh issue create --repo <owner/name> --title "<title>" --body-file <file> [--mile
 
 Only use labels that already exist in that repo (`gh label list --repo <owner/name>`). For an approved duplicate, post the comment on the existing issue instead (`gh issue comment`).
 
-For a repo registered with conductor, prefer `conductor_create_gh_issue` (with `milestone`, `labels` and `run_id` if any: the workflow run ID the issue came out of, or an agent run ID; a workflow run links through its driving agent run, and an unknown ID fails before anything is filed): it resolves the repo slug, validates the milestone against the open ones and records the run link. Keep the `gh` form for unregistered repos such as runkon/runkon.
+For a repo registered with conductor, prefer `conductor_create_gh_issue` (with `milestone`, `labels` and `run_id` if any: the workflow run ID the issue came out of, or an agent run ID; a workflow run links through its driving agent run, and an unknown ID fails before anything is filed): it resolves the repo slug, validates the milestone against the open ones, records the run link, and runs the same private-name check itself. Keep the `gh` form for unregistered repos such as runkon/runkon.
 
 If the repo is registered with conductor and an issue will be worked on through conductor, run a full `conductor_sync_tickets` for that repo afterwards so the new ticket IDs resolve.
 

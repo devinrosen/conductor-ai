@@ -32,7 +32,7 @@ Repo: `{{repo}}`
    ```
    Note whether to include `--label refactor` in issue creation commands.
 
-5. For each selected item, create a GitHub issue:
+5. For each selected item, create a GitHub issue. First pass its title and body through `conductor github check-text --repo {{repo}}` (on stdin). Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`.
    ```
    gh issue create \
      --repo {{repo}} \

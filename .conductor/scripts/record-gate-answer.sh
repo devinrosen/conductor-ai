@@ -37,6 +37,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-criteria.sh
 source "$(lib_path lib-criteria.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # A deliberate refusal ends the run `stopped`: the FLOW_STOP marker must be the last stderr
 # line, and the message is flattened to one line (see post-verification.sh, #3747).
@@ -130,6 +132,8 @@ post_answer() {
     echo "This answer is already on PR #${PR_NUMBER}; not posting it again." >&2
     return 0
   fi
+  check_text_before_post "${owner_repo}" "${BODY_FILE}" \
+    || { POST_ERROR="did not post the answer on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md"; return 1; }
   gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null \
     || { POST_ERROR="could not post the answer on PR #${PR_NUMBER}"; return 1; }
 }

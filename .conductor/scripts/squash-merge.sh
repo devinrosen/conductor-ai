@@ -40,6 +40,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-pr-checks.sh)"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-check-text.sh
+source "$(lib_path lib-check-text.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -138,6 +140,14 @@ if [ -z "${ALREADY_MERGED}" ]; then
   if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
     echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; merging." >&2
   fi
+  # The commit message lands on the base branch: check it like any other post (#4176).
+  { printf '%s\n\n' "${SUBJECT}"; cat "${BODY_FILE}"; } > "${BODY_FILE}.check" \
+    || fail "could not write the commit message to check"
+  if ! check_text_before_post "${OWNER_REPO}" "${BODY_FILE}.check"; then
+    rm -f "${BODY_FILE}.check"
+    refuse "the squash commit message names a private registered repo (${CHECK_TEXT_MATCHES}); reword the PR title or description (docs/private-names.md) and resume"
+  fi
+  rm -f "${BODY_FILE}.check"
   gh_retry gh pr merge "${PR_NUMBER}" --repo "${OWNER_REPO}" --squash --match-head-commit "${HEAD_SHA}" \
     --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null \
     || fail "gh pr merge failed for PR #${PR_NUMBER}"

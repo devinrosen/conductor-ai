@@ -695,7 +695,12 @@ pub fn pr_closed_unmerged(owner: &str, repo: &str, pr_number: i64) -> Result<boo
 /// When `milestone` is `Some` (and not blank), the title is checked against the repo's
 /// open milestones first; an unknown title is an error naming the open ones, and no
 /// issue is created.
+///
+/// `guard` checks the title and body before anything else, so text naming a private
+/// registered repo never reaches a public repo (#4176).
+#[allow(clippy::too_many_arguments)]
 pub fn create_github_issue(
+    guard: &dyn crate::private_names::PostGuard,
     owner: &str,
     repo: &str,
     title: &str,
@@ -704,6 +709,7 @@ pub fn create_github_issue(
     milestone: Option<&str>,
     token: Option<&str>,
 ) -> Result<(String, String)> {
+    guard.check(owner, repo, &[title, body])?;
     let repo_slug = repo_slug(owner, repo);
     let milestone = normalize_milestone(milestone);
     if let Some(requested) = milestone {

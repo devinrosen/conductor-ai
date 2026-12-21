@@ -61,6 +61,17 @@ pub(super) fn tool_create_gh_issue(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
+    let source = conductor_core::private_names::GhVisibility::default_cache();
+    create_gh_issue_with(conductor, args, &source)
+}
+
+/// [`tool_create_gh_issue`] with the repo visibilities from `source`: the issue is refused
+/// before any `gh` call when it is for a public repo and names a private registered one (#4176).
+fn create_gh_issue_with(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    source: &dyn conductor_core::private_names::VisibilitySource,
+) -> CallToolResult {
     use conductor_core::agent::AgentManager;
     use conductor_core::github;
     use conductor_core::repo::RepoManager;
@@ -99,8 +110,13 @@ pub(super) fn tool_create_gh_issue(
         }
     };
 
+    let guard = conductor_core::private_names::PrivateNamesGuard {
+        conn,
+        config,
+        source,
+    };
     let (number, url) = match github::create_github_issue(
-        &owner, &gh_repo, title, body, &labels, milestone, None,
+        &guard, &owner, &gh_repo, title, body, &labels, milestone, None,
     ) {
         Ok(v) => v,
         Err(e) => return tool_err(format!("Failed to create issue: {e}")),
@@ -381,6 +397,83 @@ mod tests {
         assert!(
             text.contains("Could not parse GitHub owner/repo"),
             "expected parse error, got: {text}"
+        );
+    }
+
+    /// Registers a private repo `secret-app` (acme/secret-app) and a public one `open-lib`
+    /// (devco/open-lib), with a fake visibility source that says so.
+    fn private_and_public() -> (
+        tempfile::NamedTempFile,
+        Conductor,
+        conductor_core::private_names::FixedVisibility,
+    ) {
+        use conductor_core::private_names::{FixedVisibility, RepoVisibility};
+        use conductor_core::repo::RepoManager;
+        let (f, conductor) = make_test_conductor();
+        let mgr = RepoManager::new(&conductor.conn, &conductor.config);
+        mgr.register(
+            "secret-app",
+            "/tmp/secret-app",
+            "git@github.com:acme/secret-app.git",
+            None,
+        )
+        .expect("register private repo");
+        mgr.register(
+            "open-lib",
+            "/tmp/open-lib",
+            "https://github.com/devco/open-lib",
+            None,
+        )
+        .expect("register public repo");
+        let source = FixedVisibility::default()
+            .with("acme/secret-app", RepoVisibility::Private)
+            .with("devco/open-lib", RepoVisibility::Public);
+        (f, conductor, source)
+    }
+
+    #[test]
+    fn test_create_gh_issue_to_public_repo_naming_private_repo_is_refused() {
+        let (_f, conductor, source) = private_and_public();
+        let result = create_gh_issue_with(
+            &conductor,
+            &args_with(&[
+                ("repo", "open-lib"),
+                ("title", "Crash on start"),
+                (
+                    "body",
+                    "Seen in secret-app, https://github.com/acme/secret-app/issues/7",
+                ),
+            ]),
+            &source,
+        );
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(text.contains("refused to post to devco/open-lib"), "{text}");
+        assert!(text.contains("`secret-app`"), "{text}");
+        assert!(text.contains("`github.com/acme/secret-app`"), "{text}");
+    }
+
+    #[test]
+    fn test_create_gh_issue_same_body_to_private_repo_passes_the_check() {
+        // The real `gh issue create` isn't reached in a test: the check itself is asserted.
+        let (_f, conductor, source) = private_and_public();
+        let outcome = conductor_core::private_names::check_post(
+            &conductor.conn,
+            &conductor.config,
+            &source,
+            "secret-app",
+            &[
+                "Crash on start",
+                "Seen in secret-app, https://github.com/acme/secret-app/issues/7",
+            ],
+        )
+        .expect("a private target is never refused");
+        assert_eq!(
+            outcome,
+            conductor_core::private_names::CheckOutcome::PrivateTarget
         );
     }
 }

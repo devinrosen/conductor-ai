@@ -131,8 +131,16 @@ pub fn handle_agent(command: AgentCommands, conn: &Connection, config: &Config) 
                 anyhow::anyhow!("Cannot determine GitHub repo from remote URL: {remote_url}")
             })?;
 
-            // Create the GitHub issue
+            // Create the GitHub issue, refused when it names a private registered repo and
+            // this one isn't private (#4176).
+            let source = conductor_core::private_names::GhVisibility::default_cache();
+            let guard = conductor_core::private_names::PrivateNamesGuard {
+                conn,
+                config,
+                source: &source,
+            };
             let (source_id, url) = github::create_github_issue(
+                &guard,
                 &owner,
                 &repo_name,
                 &title,
