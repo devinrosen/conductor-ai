@@ -1,6 +1,8 @@
 //! The ready check before a ticket's run (#3872), and its stored answer.
 
 use super::*;
+use crate::queue::runkon::mapping::keep_edited_during_check;
+use crate::queue::store::Stores;
 
 impl Fixture {
     fn newest_check(&self) -> Launch {
@@ -46,6 +48,24 @@ impl Fixture {
         self.fake()
             .fingerprints
             .insert(n.into(), format!("fp-{n}-edited"));
+    }
+
+    /// Ticket `n`'s fingerprint becomes `fingerprint`, and a sync sees the change.
+    fn edit_and_sync(&self, n: usize, fingerprint: &str) {
+        self.fake()
+            .fingerprints
+            .insert(n.to_string(), fingerprint.into());
+        self.sync_ticket(n);
+    }
+
+    /// A ticket sync saw item `n`'s ticket now.
+    fn sync_ticket(&self, n: usize) {
+        self.conn
+            .execute(
+                "UPDATE tickets SET synced_at = ?1 WHERE id = ?2",
+                [self.now.get().to_rfc3339(), self.item(n).ticket_id],
+            )
+            .unwrap();
     }
 
     fn check_note(&self, n: usize) -> Option<String> {
@@ -316,6 +336,9 @@ fn a_held_ticket_that_changes_is_checked_again_and_starts_when_ready() {
     f.edit_ticket("1");
     f.advance(301);
     f.settle();
+    // Checked once the change has settled (#4005).
+    f.advance(90);
+    f.settle();
     assert_eq!(f.check_launches().len(), 2);
     f.passes_check();
     assert_eq!(f.check_state(1), Some(CheckState::Passed));
@@ -335,8 +358,197 @@ fn a_sync_that_saw_the_held_ticket_rereads_it_at_once() {
             [f.now.get().to_rfc3339(), f.item(1).ticket_id],
         )
         .unwrap();
+    let reads = f.fake().reads;
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 1, "read at once");
+    // Checked once the change has settled (#4005).
+    f.advance(90);
     f.settle();
     assert_eq!(f.check_launches().len(), 2);
+}
+
+/// A burst of edits to a held ticket gets one check (#4005): each change seen starts the settling
+/// time over.
+#[test]
+fn edits_to_a_held_ticket_within_the_settling_time_lead_to_one_check() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    for i in 0..3 {
+        f.edit_and_sync(1, &format!("fp-1-edit-{i}"));
+        f.settle();
+        assert_eq!(f.check_launches().len(), 1, "after edit {i}");
+        assert_eq!(f.state(1), QueueState::Parked);
+        let note = f.check_note(1).unwrap_or_default();
+        assert!(note.contains("unchanged for 90s"), "{note}");
+        f.advance(30);
+    }
+    // Over 90 seconds after the first edit, but not after the last.
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1, "the time started over");
+    f.advance(60);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.check_note(1), None);
+    f.passes_check();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+/// A comment isn't seen by a sync: the five-minute re-read finds it, and the ticket is read again
+/// when the settling time is up, not five minutes later.
+#[test]
+fn a_change_found_by_the_five_minute_reread_is_checked_once_it_settles() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_ticket("1");
+    f.advance(301);
+    let reads = f.fake().reads;
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 1);
+    assert_eq!(f.check_launches().len(), 1);
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.fake().reads, reads + 2, "read again when the time was up");
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+/// A ticket edited while its check runs is checked once more after it, however many edits.
+#[test]
+fn edits_during_a_check_that_finds_the_ticket_not_ready_lead_to_one_more_check() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_and_sync(1, "fp-1-edit-0");
+    f.advance(5);
+    f.edit_and_sync(1, "fp-1-edit-1");
+    f.fails_check("Which API?");
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.check_launches().len(), 1);
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    f.fails_check("Which API still?");
+    f.advance(400);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2, "no third check");
+}
+
+/// One found ready, but edited during its check, doesn't start before one more check, and isn't
+/// announced as not ready.
+#[test]
+fn an_edit_during_a_check_that_finds_the_ticket_ready_leads_to_one_more_check() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.runs(), 0);
+    assert_eq!(f.notices(NOT_READY), 0);
+    assert_eq!(f.check_launches().len(), 1);
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.notices(NOT_READY), 0);
+    f.passes_check();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+/// The check after a ready-but-edited one is a real verdict: not ready is announced.
+#[test]
+fn a_second_check_that_finds_an_edited_ticket_not_ready_is_announced() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.notices(NOT_READY), 0);
+    f.fails_check("Which API?");
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.notices(NOT_READY), 1);
+}
+
+/// The ready-but-edited mark isn't in the view: mapping a held item again keeps it, and an item
+/// that moved on drops it.
+#[test]
+fn the_edited_during_check_mark_is_kept_only_while_the_item_is_held() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    let marked = |item: &RunkonItem| {
+        item.payload
+            .check
+            .as_ref()
+            .is_some_and(|c| c.edited_during_check)
+    };
+    let held = f.raw(1);
+    assert!(marked(&held));
+
+    Stores::on(&f.conn)
+        .unwrap()
+        .update_view(&f.conn, &f.item(1).id, f.now.get(), |view| {
+            view.pr_number = Some(7);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.item(1).pr_number, Some(7));
+    assert!(marked(&f.raw(1)), "kept when mapped again");
+
+    f.retry(1, RetryOption::RunPhaseAgain);
+    let mut moved_on = f.raw(1);
+    moved_on.payload.check = None;
+    keep_edited_during_check(&held, &mut moved_on);
+    assert!(!marked(&moved_on), "dropped once it moved on");
+}
+
+/// However long the setting, the ticket is held and the runner goes on.
+#[test]
+fn a_huge_settling_time_holds_a_changed_ticket() {
+    let mut config = counting_config();
+    config.queue.recheck_after_seconds = u64::MAX;
+    let f = Fixture::build(config);
+    f.add_checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_and_sync(1, "fp-1-edited");
+    f.settle();
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.state(1), QueueState::Parked);
+}
+
+/// A person's check-again doesn't wait for the settling time.
+#[test]
+fn a_check_again_while_the_edits_settle_checks_at_once() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_and_sync(1, "fp-1-edited");
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1, "settling");
+    f.retry(1, RetryOption::RunPhaseAgain);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+}
+
+#[test]
+fn no_settling_time_checks_a_changed_ticket_at_once() {
+    let mut config = counting_config();
+    config.queue.recheck_after_seconds = 0;
+    let f = Fixture::build(config);
+    f.add_checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_and_sync(1, "fp-1-edited");
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.check_note(1), None);
 }
 
 #[test]
