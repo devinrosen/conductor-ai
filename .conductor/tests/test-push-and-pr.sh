@@ -216,7 +216,7 @@ has_call "pr edit" && fail "gh pr edit was called"
 
 case_begin "a non-numeric TICKET_SOURCE_ID adds no link"
 new_case
-run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=MOB-12
+run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=TKT-12
 assert_exit 0
 has_call "pr edit" && fail "gh pr edit was called"
 
