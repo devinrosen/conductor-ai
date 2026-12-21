@@ -21,7 +21,8 @@
 #   fingerprint and HEAD ride along as extra FLOW_OUTPUT fields. Always exits 0.
 # LINT_FIX_MODE=check (the `lint-fix-progress` step, after reanalyze-lint when
 #   lint still fails): compares the current fingerprint with the latest
-#   lint-fix-snapshot's. Changed → no markers, exit 0, and the `while` goes on.
+#   lint-fix-snapshot's. Changed → no markers, exit 0, and the `while` goes on
+#   (in its third and last round, it then fails on max_iterations).
 #   Unchanged → the explanation on stderr (the step error, as in fail-verify.sh)
 #   and exit 1, which fails the lint-fix child and so the caller's step. A
 #   missing snapshot (a run resumed from before this change) or malformed input
