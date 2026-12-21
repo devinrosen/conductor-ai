@@ -1779,9 +1779,10 @@ fn create_run(
     created: &mut Option<String>,
 ) -> Result<RunSetup> {
     let config = &params.config;
-    // The repo's `[resources]` (#4094) go into the snapshot, which the engine, the resumes and
-    // every later read of the run use. Without them the snapshot is the definition as it is.
-    let resources = crate::pipeline::step_resources(
+    // The repo's `[resources]` (#4094), over the base's `compute` defaults (#4189), go into the
+    // snapshot, which the engine, the resumes and every later read of the run use. A run started
+    // outside the queue has them cleared again when it starts ([`tree_pools`]).
+    let resources = crate::pipeline::effective_step_resources(
         std::path::Path::new(&params.working_dir),
         std::path::Path::new(&params.repo_path),
     )?;
