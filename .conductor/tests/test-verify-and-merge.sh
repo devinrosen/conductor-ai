@@ -4690,6 +4690,346 @@ assert_exit 0
 assert_eq "yes" "$(grep -q '^Does a different thing, in a new place\.$' "$stub/merge.body" && echo yes || echo no)" "rewrite in the commit"
 assert_eq "no" "$(grep -q 'conductor-summary-head' "$stub/merge.body" && echo yes || echo no)" "marker in the commit"
 
+# --- An unclear fix on the only failure goes to the person gate (#4171) ---
+
+UNCLEAR_OUT='{"fixed":false,"reason":"unclear","fixes":[],"test_changes":[],"summary":"The failure does not reproduce on this head; reproducing it would settle the cause."}'
+# first_verification [JQ] — post-verification's first_verification for BAD_REPORT (one failed
+# criterion, no failed or incomplete check), edited by JQ.
+first_verification() {
+  jq -nc --arg head "$head" '{head: $head, issues: [1], summary: "it does not work",
+    failed_criteria: [{criterion: "it works", evidence: "no"}], failed_checks: [], incomplete_checks: 0, defects: []}' \
+    | jq -c "${1:-.}"
+}
+# A failed report whose only failure is the criterion, with a check that passed.
+UNV_REPORT=$(echo "$BAD_REPORT" | jq -c '.checks = [{command: "cargo test", result: "pass", excerpt: "ok"}]')
+
+case_begin "acceptance-fix check: unclear on the only failed criterion asks a person, resets and pushes nothing (#4171)"
+for reason in unclear " Unclear "; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c --arg r "$reason" '.reason = $r')" FIRST_VERIFICATION="$(first_verification)"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker accept_unverified
+  assert_jq '.fix_report == ""'
+  assert_jq '.unverified_criterion | fromjson | .criterion == "it works" and .evidence == "no" and (.reason | startswith("The failure does not reproduce"))'
+  assert_context_contains "a person is asked at human_review"
+  assert_nothing_merged
+  assert_eq "" "$(git status --porcelain)" "clean tree"
+done
+
+case_begin "acceptance-fix check: unclear with another report, or none, refuses as before (#4171)"
+for fv in "$(first_verification '.failed_criteria += [{criterion: "second", evidence: "no"}]')" \
+  "$(first_verification '.failed_checks = [{command: "cargo test", excerpt: "1 failed"}]')" \
+  "$(first_verification '.incomplete_checks = 1')" \
+  "$(first_verification 'del(.incomplete_checks)')" \
+  "$(first_verification '.incomplete_checks = "0"')" \
+  "$(first_verification '.failed_criteria = []')" \
+  "not json" "{{first_verification}}" ""; do
+  sync_case
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$fv"
+  assert_fix_refused
+  assert_stderr_contains "verification failed; the fixing agent made no fix (unclear): The failure does not reproduce"
+  assert_eq "" "$(flow_output)" "flow output"
+done
+sync_case
+run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT"
+assert_fix_refused
+assert_stderr_contains "the fixing agent made no fix (unclear)"
+
+case_begin "acceptance-fix check: the other reasons, and no reason, still refuse with a one-failure report (#4171)"
+for reason in needs_person decision not_in_pr; do
+  sync_case
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c --arg r "$reason" '.reason = $r')" FIRST_VERIFICATION="$(first_verification)"
+  assert_fix_refused
+  assert_stderr_contains "the fixing agent made no fix ($reason)"
+  assert_eq "" "$(flow_output)" "flow output"
+done
+sync_case
+run_fix check PRIOR_OUTPUT="$(echo "$UNCLEAR_OUT" | jq -c 'del(.reason)')" FIRST_VERIFICATION="$(first_verification)"
+assert_fix_refused
+assert_eq "" "$(flow_output)" "flow output"
+
+case_begin "acceptance-fix check: unclear refuses when the checkout can't be restored (#4171)"
+sync_case
+echo amended >> shared.txt
+git commit -qam "fix: amended" --amend
+amended=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$(first_verification)"
+assert_refused
+assert_stderr_contains "the fixing agent made no fix (unclear)"
+assert_stderr_contains "the checkout could not be restored to ${head:0:7}"
+assert_eq "$amended" "$(git rev-parse HEAD)" "the checkout is left as it is"
+assert_eq "" "$(flow_output)" "flow output"
+
+case_begin "post-verification: try_fix's first_verification counts the incomplete checks (#4171)"
+new_case
+run_post "$(echo "$BAD_REPORT" | jq -c '.checks = [{command: "a", result: "pass", excerpt: "ok"}, {command: "b", result: "Incomplete", excerpt: "cut"}]')" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+assert_jq '.first_verification | fromjson | .incomplete_checks == 1'
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true
+assert_exit 0
+assert_jq '.first_verification | fromjson | .incomplete_checks == 0'
+
+CARRY_LINE='1 criterion accepted unverified at human_review carries over.'
+case_begin "post-verification: after a conflicting base merge, a criterion accepted unverified carries over (#4171)"
+new_case
+run_post "$UNV_REPORT" SHOWN_CRITERIA='["It works."]' ACCEPTED_UNVERIFIED='["It works."]'
+assert_exit 0
+assert_no_stop_marker
+assert_marker verified
+assert_comment_has "$CARRY_LINE"
+assert_comment_has 'Verdict: `fail`'
+# A criterion that needs a person and wasn't shown still refuses.
+new_case
+run_post "$(echo "$UNV_REPORT" | jq -c --argjson np "$(criterion needs_person "on a phone")" '.criteria += [$np]')" \
+  SHOWN_CRITERIA='["it works"]' ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "had not been shown at human_review"
+
+case_begin "post-verification: any other failure after the base merge still refuses (#4171)"
+for r in "$(echo "$UNV_REPORT" | jq -c --argjson c "$(criterion fail "second")" '.criteria += [$c]')" \
+  "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "fail"')" \
+  "$(echo "$UNV_REPORT" | jq -c '.checks += [{command: "b", result: "incomplete", excerpt: "cut"}]')" \
+  "$(echo "$UNV_REPORT" | jq -c '.criteria[0].criterion = "it works on a phone"')"; do
+  new_case
+  run_post "$r" SHOWN_CRITERIA='["it works"]' ACCEPTED_UNVERIFIED='["it works"]'
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "verification failed: it does not work; PR #7 left open"
+  assert_comment_lacks "accepted unverified"
+done
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed"
+# Without SHOWN_CRITERIA (the first check), or with nothing accepted, it refuses as before.
+refused_as_before() { # [ENV=VAL...]
+  new_case
+  run_post "$UNV_REPORT" "$@"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "verification failed: it does not work; PR #7 left open"
+  assert_comment_lacks "accepted unverified"
+}
+refused_as_before ACCEPTED_UNVERIFIED='["it works"]'
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED=
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='{{accepted_unverified}}'
+refused_as_before SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED='[]'
+refused_as_before SHOWN_CRITERIA='[]'
+
+case_begin "post-verification: an unreadable ACCEPTED_UNVERIFIED is an error, with nothing posted (#4171)"
+for v in "not json" '{"a":1}' '[1]' '"it works"'; do
+  new_case
+  run_post "$UNV_REPORT" SHOWN_CRITERIA='[]' ACCEPTED_UNVERIFIED="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the criteria accepted unverified at human_review; nothing was merged"
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+done
+
+# unverified_contexts REPORT [JQ] — prior_contexts on the path where the fix agent declined
+# unclear: verify-acceptance with REPORT, post-verification's try_fix, the agent, then
+# check-acceptance-fix's accept_unverified for "It works." (a crit_key match for "it works")
+# and the child workflow's own entry, edited by JQ.
+unverified_contexts() {
+  local fix
+  fix=$(jq -nc '{markers: ["accept_unverified"], context: "c", fix_report: "",
+    unverified_criterion: ({criterion: "It works.", evidence: "cut short", reason: "the failure does not reproduce"} | tojson)}')
+  jq -nc --arg r "$1" --arg fix "$fix" --arg agent "$UNCLEAR_OUT" '
+    [ {step: "check-pr-ready", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: null},
+      {step: "verify-acceptance", iteration: 0, context: "FAILED", markers: [], structured_output: $r},
+      {step: "post-verification", iteration: 0, context: "posted", markers: ["try_fix"], structured_output: null},
+      {step: "fix-acceptance", iteration: 0, context: "no fix", markers: ["no_fix"], structured_output: $agent},
+      {step: "check-acceptance-fix", iteration: 0, context: "c", markers: ["accept_unverified"], structured_output: $fix},
+      {step: "fix-failed-verification", iteration: 0, context: "c", markers: [], structured_output: null} ]' \
+    | jq -c "${2:-.}"
+}
+
+case_begin "merge-gate: an unverified criterion the fix agent couldn't show asks, with the evidence and the reason (#4171)"
+run_gate "$(unverified_contexts "$UNV_REPORT")"
+assert_exit 0
+assert_marker ask_person
+assert_jq '.asked_person == "true" and .asked_sign_off == "false"'
+assert_jq '(.accepted_unverified | fromjson) == ["it works"] and (.shown_criteria | fromjson) == ["it works"]'
+assert_prompt_has "PR #7 passed its checks, but the fixing agent couldn't show whether this criterion holds:"
+assert_prompt_has "**Criterion:** it works"
+assert_prompt_has "**Verifier's evidence:** no"
+assert_prompt_has "**Why the fix agent stopped:** the failure does not reproduce"
+assert_prompt_has "**Approve** accepts it unverified, which is recorded on the PR, and squash-merges."
+assert_prompt_has "**Reject** to leave the PR open"
+assert_prompt_lacks "Decisions"
+assert_context_contains "1 criterion could not be shown either way"
+# The same with confirm: the criterion's prompt, not the plain one.
+run_gate "$(unverified_contexts "$UNV_REPORT")" CONFIRM=true
+assert_exit 0
+assert_prompt_has "**Criterion:** it works"
+# No checks at all is no failed check.
+run_gate "$(unverified_contexts "$BAD_REPORT")"
+assert_exit 0
+assert_marker ask_person
+
+case_begin "merge-gate: the unverified criterion and one that needs a person share one prompt (#4171)"
+run_gate "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c --argjson np "$(criterion needs_person "on a phone" "open it")" '.criteria += [$np]')")"
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has "**Why the fix agent stopped:**"
+assert_prompt_has "1 acceptance criterion needs a person to check before the merge:"
+assert_prompt_has "1. **Criterion:** on a phone"
+assert_jq '(.shown_criteria | fromjson) == ["on a phone", "it works"] and (.accepted_unverified | fromjson) == ["it works"]'
+assert_eq "1" "$(gate_prompt | grep -c '^\*\*Approve\*\* to squash-merge')" "closing lines"
+assert_context_contains "1 criterion could not be shown either way, and 1 criterion needs a check"
+
+case_begin "merge-gate: an unverified report of any other shape fails as before (#4171)"
+for ctx in "$(unverified_contexts "$UNV_REPORT" 'del(.[4])')" \
+  "$(unverified_contexts "$UNV_REPORT" '. + [.[1]]')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].markers = []')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].structured_output = "{\"markers\":[\"accept_unverified\"],\"unverified_criterion\":\"not json\"}"')" \
+  "$(unverified_contexts "$UNV_REPORT" '.[4].structured_output = null')" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.criteria[0].criterion = "something else"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c --argjson c "$(criterion fail "second")" '.criteria += [$c]')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "fail"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.checks[0].result = "incomplete"')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.suite_failure = true')")" \
+  "$(unverified_contexts "$(echo "$UNV_REPORT" | jq -c '.criteria[0].status = "pass"')")"; do
+  run_gate "$ctx"
+  assert_exit 1
+  assert_stderr_contains "nothing was merged"
+  assert_no_stop_marker
+  assert_eq "" "$STDOUT" "stdout"
+done
+
+case_begin "merge-gate: a verified report emits no accepted criterion, also after an earlier unclear entry (#4171)"
+run_gate "$(contexts "$OK_REPORT")"
+assert_exit 0
+assert_jq '.accepted_unverified == "[]"'
+run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
+assert_jq '.accepted_unverified == "[]"'
+run_gate "$(contexts "$(report "$(criterion needs_person "first")")")"
+assert_jq '.accepted_unverified == "[]" and (.shown_criteria | fromjson) == ["first"]'
+ok_entry=$(jq -nc --arg ok "$OK_REPORT" '{step: "verify-acceptance", iteration: 0, context: "VERIFIED", markers: [], structured_output: $ok}')
+run_gate "$(unverified_contexts "$UNV_REPORT" ". + [$ok_entry]")"
+assert_exit 0
+assert_no_markers
+assert_jq '.accepted_unverified == "[]"'
+
+case_begin "record-gate-answer: an approval names each criterion accepted unverified, with its head (#4171)"
+new_case
+run_answer approved "fine" ACCEPTED_UNVERIFIED='["it works <!-- x"]'
+assert_exit 0
+assert_marker answer_recorded
+assert_comment_has "Accepted unverified at \`${head:0:7}\`: the fixing agent couldn't show whether this criterion holds"
+assert_comment_has "- it works &lt;!-- x"
+assert_comment_has "> fine"
+rm "$stub/comment"
+run_answer approved "fine, both" ACCEPTED_UNVERIFIED='["first","second"]'
+assert_exit 0
+assert_comment_has "these criteria hold"
+assert_comment_has "- first"
+assert_comment_has "- second"
+for v in "" "[]" "{{accepted_unverified}}"; do
+  rm -f "$stub/comment"
+  run_answer approved "fine" ACCEPTED_UNVERIFIED="$v"
+  assert_exit 0
+  assert_commented yes
+  assert_comment_lacks "Accepted unverified"
+done
+rm -f "$stub/comment"
+run_answer approved "fine"
+assert_exit 0
+assert_comment_lacks "Accepted unverified"
+# A rejection doesn't list them.
+rm -f "$stub/comment"
+run_answer rejected "prove it" ACCEPTED_UNVERIFIED='["it works"]'
+assert_exit 1
+assert_stop_marker
+assert_commented yes
+assert_comment_lacks "Accepted unverified"
+
+case_begin "record-gate-answer: an unreadable ACCEPTED_UNVERIFIED fails an approval, not a rejection (#4171)"
+new_case
+for v in "not json" '{"a":1}' '[1]'; do
+  run_answer approved "fine" ACCEPTED_UNVERIFIED="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "could not read the criteria accepted unverified at human_review; nothing was merged"
+  assert_commented no
+done
+run_answer rejected "not yet" ACCEPTED_UNVERIFIED="not json"
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "rejected at human_review: not yet"
+assert_comment_lacks "Accepted unverified"
+
+case_begin "verify-and-merge: an unclear fix on the only failure reaches the gate; approved it merges with the note, rejected it stops (#4171)"
+for answer in approved rejected; do
+  sync_case
+  echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+  # post-verification: one failed criterion, every check passed.
+  run_post "$UNV_REPORT" AUTO_FIX=true
+  assert_exit 0
+  assert_marker try_fix
+  post_out=$(flow_output)
+  # fix-failed-verification: the agent commits something anyway, then declines unclear.
+  fix_commit
+  run_fix check PRIOR_OUTPUT="$UNCLEAR_OUT" FIRST_VERIFICATION="$(jq -r '.first_verification' <<< "$post_out")"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker accept_unverified
+  assert_nothing_merged
+  fix_out=$(flow_output)
+  # merge-gate, with the run's prior_contexts so far.
+  ctx=$(jq -nc --arg r "$UNV_REPORT" --arg post "$post_out" --arg agent "$UNCLEAR_OUT" --arg fix "$fix_out" '
+    [ {step: "check-pr-ready", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: null},
+      {step: "verify-acceptance", iteration: 0, context: "FAILED", markers: [], structured_output: $r},
+      ($post | fromjson | {step: "post-verification", iteration: 0, context, markers, structured_output: $post}),
+      {step: "fix-acceptance", iteration: 0, context: "no fix", markers: ["no_fix"], structured_output: $agent},
+      ($fix | fromjson | {step: "check-acceptance-fix", iteration: 0, context, markers, structured_output: $fix}),
+      ($fix | fromjson | {step: "fix-failed-verification", iteration: 0, context, markers: [], structured_output: null}) ]')
+  run_gate "$ctx" HEAD_SHA="$head"
+  assert_exit 0
+  assert_no_stop_marker
+  assert_marker ask_person
+  assert_prompt_has "**Criterion:** it works"
+  assert_prompt_has "**Why the fix agent stopped:** The failure does not reproduce on this head"
+  assert_prompt_lacks "Decisions"
+  gate_out=$(flow_output)
+  # human_review, then record-gate-answer and squash-merge.
+  rm -f "$stub/comment"
+  if [ "$answer" = approved ]; then
+    run_answer approved "" ACCEPTED_UNVERIFIED="$(jq -r '.accepted_unverified' <<< "$gate_out")" ASKED_SIGN_OFF="$(jq -r '.asked_sign_off' <<< "$gate_out")"
+    assert_exit 0
+    assert_marker answer_recorded
+    assert_comment_has "Accepted unverified at \`${head:0:7}\`"
+    assert_comment_has "- it works"
+    run_merge
+    assert_exit 0
+    assert_marker merged
+    assert_eq "yes" "$(grep -q -- "--match-head-commit $head" "$stub/merge" && echo yes || echo no)" "merged at the verified head"
+  else
+    run_answer rejected "prove it first" ACCEPTED_UNVERIFIED="$(jq -r '.accepted_unverified' <<< "$gate_out")" ASKED_SIGN_OFF="$(jq -r '.asked_sign_off' <<< "$gate_out")"
+    assert_refused
+    assert_stderr_contains "rejected at human_review: prove it first"
+    assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merged"
+  fi
+done
+
+case_begin "no stop reason, gate text or fix brief suggests a hand-written ## Decisions section (#4171)"
+for s in acceptance-fix.sh post-verification.sh merge-gate.sh record-gate-answer.sh; do
+  if grep -q 'Decisions' "$SCRIPTS/$s"; then fail "$s mentions Decisions"; fi
+done
+brief="$REPO_ROOT/.conductor/agents/fix-acceptance.md"
+grep -qF 'Never suggest writing, editing or deferring anything under a `## Decisions` section' "$brief" \
+  || fail "the fix-acceptance brief doesn't say never to suggest a ## Decisions section"
+grep -qF 'never advise writing or editing a `## Decisions` section' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
+  || fail "the verify-acceptance brief doesn't say never to advise a ## Decisions section"
+
 case_begin "verify-and-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
 for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
   # The template is not in the pipeline base.
@@ -4740,6 +5080,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   fi
   order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
   assert_eq "fix-failed-verification wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
+  # After the fix, the rest is skipped when a person is asked instead (#4171).
+  skipped=$(printf '%s\n' "$block" | awk '/^    unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } p { print } p && /^    \}/ { exit }')
+  order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the steps skipped for accept_unverified"
   for want in 'head_sha           = "{{head_sha}}"' 'first_verification = "{{first_verification}}"'; do
     grep -qF "$want" <<< "$block" || fail "$wf: the block doesn't pass $want"
   done
@@ -4756,8 +5100,25 @@ grep -q 'version: "1.15.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merg
   || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.15.0"
 fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
 [ -f "$fix" ] || fail "no fix-failed-verification.wf"
-order=$(grep -oE '^  (call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
+order=$(grep -oE '^ +(call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
 assert_eq "fix-acceptance check-acceptance-fix verify push-acceptance-fix review-pr" "$order" "fix-failed-verification's steps"
+# verify, the push and the review sit in the unless for a criterion a person is asked about (#4171).
+skipped=$(awk '/^  unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$fix")
+order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+assert_eq "verify push-acceptance-fix review-pr" "$order" "fix-failed-verification's steps skipped for accept_unverified"
+grep -q 'FIRST_VERIFICATION = "{{first_verification}}"' "$fix" || fail "fix-failed-verification.wf doesn't pass FIRST_VERIFICATION"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  for step in record-rejection record-approval; do
+    env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
+    case "$env_line" in *'ACCEPTED_UNVERIFIED = "{{accepted_unverified}}"'*) ;; *) fail "$wf: $step doesn't pass ACCEPTED_UNVERIFIED" ;; esac
+  done
+  grep -qE '^        accepted_unverified = "\{\{accepted_unverified\}\}"$' "$wf" || fail "$wf: reverify-resolved-base doesn't get accepted_unverified"
+done
+resolved="$REPO_ROOT/.conductor/workflows/reverify-resolved-base.wf"
+grep -qE '^    accepted_unverified default = "\[\]"$' "$resolved" || fail "reverify-resolved-base.wf has no accepted_unverified input"
+post=$(awk '/^  script post-resolved-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$resolved")
+case "$post" in *'ACCEPTED_UNVERIFIED = "{{accepted_unverified}}"'*) ;; *) fail "reverify-resolved-base.wf doesn't pass ACCEPTED_UNVERIFIED" ;; esac
 grep -q 'STAGE = "check"' "$fix" || fail "fix-failed-verification.wf doesn't check the fix"
 grep -q 'STAGE = "push"' "$fix" || fail "fix-failed-verification.wf doesn't push the fix"
 grep -q 'FIX_REPORT = "{{fix_report}}"' "$fix" || fail "fix-failed-verification.wf doesn't pass the fix report"
@@ -4794,7 +5155,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   for want in 'MERGED_FROM = "{{synced_from}}"' 'ON_FAIL = "stop"'; do
     grep -qF "$want" <<< "$synced" || fail "$wf: synced-suites lacks $want"
   done
-  grep -qE '^        suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
+  grep -qE '^          suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
   grep -qE '^        suites_from   = "\{\{synced_from\}\}"$' "$wf" || fail "$wf: reverify-resolved-base doesn't get suites_from"
 done
 for pair in "reverify-acceptance-fix fixed-suites post-fixed-verification" "reverify-resolved-base resolved-suites post-resolved-verification"; do

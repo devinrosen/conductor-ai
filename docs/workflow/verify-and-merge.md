@@ -61,7 +61,7 @@ While `verify-acceptance` runs, it echoes one `[PROGRESS] n/m <criterion>: <stat
 | Status | Meaning | The run |
 | --- | --- | --- |
 | `pass` | The agent ran something that shows it | goes on |
-| `fail` | It did not hold | refuses, with no gate |
+| `fail` | It did not hold | refuses, with no gate, unless the fix agent can't show it either way (see [A criterion the fix can't prove](#a-criterion-the-fix-cant-prove)) |
 | `deferred` | The PR's `## Decisions` records an approved deferral | goes on |
 | `after_merge` | It can only be true or checked once the PR is merged, for example "the file is on `main`". The report marks it "after the merge" | goes on |
 | `needs_person` | Someone could check it before the merge but the agent can't: a check on a phone, a sign-in, a judgement about how something looks | asks at the gate |
@@ -70,7 +70,7 @@ The agent tries to verify a criterion first. A status the scripts don't know cou
 
 A criterion that only a person can check should say so in the issue, for example "checked by a person on a device before the merge". `qualify-ticket` accepts such a criterion, and flags one the pipeline can't meet before the work starts (#3871; see [Qualifying a ticket](../../pipeline/README.md#qualifying-a-ticket)).
 
-**The gate.** When a criterion needs a person, when a withheld review has to be signed off (see [Sign-off](#sign-off)), or with `confirm=true`, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt has everything that applies: the changed pipeline files, and each `needs_person` criterion with what to check, so it can be answered from a phone. With none of these, the run merges without a gate.
+**The gate.** When a criterion needs a person, when the fix agent couldn't show whether the only failed criterion holds (see [A criterion the fix can't prove](#a-criterion-the-fix-cant-prove)), when a withheld review has to be signed off (see [Sign-off](#sign-off)), or with `confirm=true`, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt has everything that applies: the changed pipeline files, and each `needs_person` criterion with what to check, so it can be answered from a phone. With none of these, the run merges without a gate.
 
 - **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge into the same repo and base is running.
 - **Reject** (`conductor workflow gate-reject <run_id> --step-id <step_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item fails with that reason.
@@ -107,7 +107,7 @@ When `verify-acceptance` fails, the run makes one fix attempt before it stops (t
 1. `post-verification` posts the failed report, with the line "The run tries one fix; a second report follows.", and emits `try_fix` and `first_verification`: the failed criteria and checks with their evidence (each cut to about 1,500 characters) and the smaller defects the verifier listed. The verifier lists those defects in its optional `defects` field, problems that fail no criterion, and the report shows them under "Other defects".
 2. `fix-failed-verification` runs:
    - The `fix-acceptance` agent (Sonnet), separate from the verifier, reads the report, the diff, the issue and the recipe. It fixes the failed criteria and checks, and a listed defect when it is clearly in the PR's scope, and commits. Or it declines and commits nothing, with a reason: `needs_person`, `decision` (the fix means choosing a behaviour), `not_in_pr` (a test that fails at random, the base, the environment) or `unclear`. One failure like that is enough to decline.
-   - `check-acceptance-fix` (`acceptance-fix.sh`, `STAGE=check`) stops the run when the agent declined, and when the fix is unsafe (below). Before it stops it puts the checkout back on the PR head, so nothing is pushed and a retry starts clean.
+   - `check-acceptance-fix` (`acceptance-fix.sh`, `STAGE=check`) stops the run when the agent declined, and when the fix is unsafe (below). Before it stops it puts the checkout back on the PR head, so nothing is pushed and a retry starts clean. One decline asks a person instead of stopping: see [A criterion the fix can't prove](#a-criterion-the-fix-cant-prove).
    - `verify` builds and tests the fix, with its own `fix-verify` attempts.
    - `push-acceptance-fix` (`STAGE=push`) checks every new commit again, including those `fix-verify` made, refuses when the PR head moved meanwhile, pushes, and posts a "Fix after a failed verification" comment listing each fix and each changed test with the reason its assumption was wrong.
    - `review-pr` reviews only the new commits (`scope=incremental`).
@@ -119,13 +119,34 @@ Limits:
 - **One attempt per run.** A second failure stops the run with `verification failed after one fix attempt`, and both reports stay on the PR. In the queue the item then parks like any stopped run.
 - **The verifier never edits anything,** and the fixing agent can't change the verdict, the criteria or the recipe: a fix that touches anything under `.conductor/` or `.github/` (the recipe and `verify.toml`, the review pipeline, CI, and the scripts, workflows and briefs that verify and merge) refuses, so those need a person. The refusals say `a person must fix it`, never `a person must approve`, because a sign-off can't help a fix that was never pushed.
 - **No fix by weakening a test.** The agent changes a test only when the test's own assumption is wrong, and says why in the commit body; the PR comment lists it, and the review of the new commits checks it.
-- **Stops without pushing** when the verification was incomplete (no fix is tried), when the agent declines, and when the fix is unsafe (also a merge commit or uncommitted changes).
+- **Stops without pushing** when the verification was incomplete (no fix is tried), when the agent declines (except the lone `unclear` below, which asks a person), and when the fix is unsafe (also a merge commit or uncommitted changes).
 - **`verify` still failing after the fix** fails the run, as `verify` does everywhere, and the fix commits stay local and unpushed. Finish them, push them and start a new run, which reviews the new commits, or drop them (`git reset --hard <PR head>`): until then a new run refuses with "the local branch is not the PR head".
-- **Not after the gate.** The second check after a conflicting base merge (`reverify-resolved-base`) refuses on a failure as before.
+- **Not after the gate.** The second check after a conflicting base merge (`reverify-resolved-base`) refuses on a failure as before, except for a criterion a person accepted unverified (below).
 - **Accepted findings don't help:** the incremental review carries a review's accepted findings over as blocking, so after a review whose findings a person accepted, `recheck-after-fix` refuses.
 - **Cost:** one agent run (Sonnet), `verify`, an incremental review and a second `verify-acceptance`, which costs about as much as a new run's. It saves the wait for a person and a new start.
 
 With `auto_fix=false`, `post-verification` refuses a failed verification as before. A copy of the workflow without the input behaves the same, because an unfilled `AUTO_FIX` counts as off. A workflow dry run skips script steps, so `post-verification` neither refuses nor sets `try_fix`; the block is covered by the fixture tests and static validation, and the two child workflows' smokes are skipped for their required inputs.
+
+### A criterion the fix can't prove
+
+Some criteria can't be settled either way by an agent: "find out why test X fails, or say so if it doesn't reproduce", when the failure doesn't reproduce. `verify-acceptance` marks it `fail`, and the fix agent has nothing to fix. Since template 1.15.0 (#4171) the run asks a person at the gate instead of stopping, when all of these hold:
+
+- the fix agent declined with reason `unclear`;
+- the report has exactly one failed criterion;
+- no check failed or was incomplete, and it isn't a [path-triggered suite](#path-triggered-suites-after-a-base-merge) failure.
+
+Then `check-acceptance-fix` puts the checkout back on the PR head and emits `accept_unverified`. Nothing is pushed, and the run skips `verify`, `push-acceptance-fix`, the incremental `review-pr`, `wait-for-fix-checks`, `recheck-after-fix` and `reverify-acceptance-fix`: there is no new commit to build, review or verify. `merge-gate` reads the whole report again and accepts it only in that shape, with the `check-acceptance-fix` entry after the last `verify-acceptance`. Anything else fails the run, as an unreadable report does.
+
+**The gate.** The `human_review` prompt shows the criterion, the verifier's evidence and the fix agent's reason, in the same prompt as any `needs_person` criteria and a sign-off, so a person answers once.
+
+- **Approve** accepts the criterion unverified. The approval comment on the PR names it and the head it was accepted for ("Accepted unverified at `<sha>`"), and it is posted before the merge: a comment that can't be posted fails the run. Then `sync-base` runs and the PR is squash-merged.
+- **Reject** stops the run with the note, as any rejection at the gate does.
+
+**After a conflicting base merge,** `reverify-resolved-base` gets the accepted criterion (`accepted_unverified`). It carries over even if it fails again, and the second report says so. Any other failed criterion, a failed or incomplete check, or a suite failure still refuses. The accepted risk: the base merge could make the criterion fail for a new reason, and that is not asked again.
+
+**What still stops.** The other decline reasons (`needs_person`, `decision`, `not_in_pr`), and `unclear` with more than one failed criterion or with any failed or incomplete check. The stop reason repeats the agent's summary, which says what is unknown and what would settle it: reproducing the failure, or changing the criterion on the issue. Only the plan gate writes a PR's `## Decisions` section, so editing it by hand doesn't defer a criterion.
+
+**Fails closed.** A copy whose `fix-failed-verification` passes no `FIRST_VERIFICATION` refuses every declined fix as before. One with the new child but an older `verify-and-merge` goes on to `reverify-acceptance-fix`, whose second failure refuses.
 
 ## The Summary
 
@@ -162,7 +183,7 @@ Each refusal is one line, which becomes the step error:
 - at `push-base-merge`, a base merge whose conflicts weren't resolved, that left conflict markers, or that isn't exactly one merge commit: merge the base by hand and run verify-and-merge again. For a conflict at the start the reason names the conflicting files (`(conflicts in: <files>)`), and the checkout is put back on the PR head, so nothing is pushed and a retry starts clean
 - at `post-resolved-verification`, after a conflicting base merge, `N of the criteria that need a person after the base merge had not been shown at human_review`: run verify-and-merge again
 - at `post-verification`, `verification failed: <summary>`: a criterion or a required check failed, or a required check could not run. With `auto_fix` on, a failed criterion or check gets one fix first (see [One fix after a failed verification](#one-fix-after-a-failed-verification)); a report with nothing failed, such as a missing recipe, still refuses here
-- at `check-acceptance-fix`, `verification failed; the fixing agent made no fix (<reason>): <summary>`, or a fix that changes review-pipeline files or the files that verify or merge the PR (`a person must fix it`), includes a merge commit, has no commit or leaves uncommitted changes. Each says `nothing was pushed`. At `push-acceptance-fix`, the same checks over the commits `verify` added, and `PR #N changed while the fix was made`
+- at `check-acceptance-fix`, `verification failed; the fixing agent made no fix (<reason>): <summary>` (a lone `unclear` asks at the gate instead, see [A criterion the fix can't prove](#a-criterion-the-fix-cant-prove)), or a fix that changes review-pipeline files or the files that verify or merge the PR (`a person must fix it`), includes a merge commit, has no commit or leaves uncommitted changes. Each says `nothing was pushed`. At `push-acceptance-fix`, the same checks over the commits `verify` added, and `PR #N changed while the fix was made`
 - at `post-fixed-verification`, `verification failed after one fix attempt: <summary>; both reports are on PR #N, left open`
 - at `post-verification`, `post-fixed-verification` or `post-resolved-verification`, `a path-triggered suite failed on <sha> after the base merge[ after one fix attempt]: <check> (failing tests: …); the acceptance criteria weren't checked` (see [Path-triggered suites after a base merge](#path-triggered-suites-after-a-base-merge)). At `synced-suites`, `a path-triggered suite failed on <sha> after the merge of <base>: <check> <summary>, failing tests: …`
 - at `post-verification`, `verification incomplete: <summary>; nothing failed, so a resume or a hand merge is safe once the cut-short check passes` (#3659): a required check was cut short (the agent's command timeout, or the recipe's cap) and nothing failed. The report is headed "Verification incomplete" with verdict `incomplete`. Resume the run, or run the check yourself and merge by hand
