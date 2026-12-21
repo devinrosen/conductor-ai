@@ -700,7 +700,7 @@ pub fn pr_closed_unmerged(owner: &str, repo: &str, pr_number: i64) -> Result<boo
 /// registered repo never reaches a public repo (#4176).
 #[allow(clippy::too_many_arguments)]
 pub fn create_github_issue(
-    guard: &dyn crate::private_names::PostGuard,
+    guard: &crate::private_names::PrivateNamesGuard<'_>,
     owner: &str,
     repo: &str,
     title: &str,

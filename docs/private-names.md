@@ -87,8 +87,8 @@ text comes from `--file`, else stdin.
 Visibilities are cached in `~/.conductor/cache/repo-visibility.json`, keyed by `owner/name`, with
 the time each was read. An entry older than a day is read again with
 `gh api repos/<owner>/<name> --jq .private`, so the first check of a day costs one `gh` call per
-registered repo. A failed read isn't cached: the repo counts as private for its names until a read
-works. `conductor repo register` (and `conductor_register_repo`) reads the new repo's visibility at
+registered repo. A failed read is remembered for an hour, so an offline machine doesn't run `gh` on every
+check: the repo counts as private for its names until a read works. `conductor repo register` (and `conductor_register_repo`) reads the new repo's visibility at
 once. The file only saves work; deleting it is safe.
 
 ## After a refusal

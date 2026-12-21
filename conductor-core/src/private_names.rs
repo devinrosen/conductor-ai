@@ -29,6 +29,10 @@ use crate::repo::{Repo, RepoManager};
 /// How long a cached visibility is used before `gh` is asked again.
 pub const VISIBILITY_TTL_HOURS: i64 = 24;
 
+/// How long a failed lookup (`gh` couldn't say) is remembered before `gh` is asked again, so an
+/// offline or unauthenticated machine doesn't spawn `gh` for every repo on every check.
+pub const VISIBILITY_FAILURE_TTL_MINUTES: i64 = 60;
+
 /// The name of the visibility cache file under [`crate::config::cache_dir`].
 pub const VISIBILITY_CACHE_FILE: &str = "repo-visibility.json";
 
@@ -58,7 +62,21 @@ pub trait VisibilitySource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry {
     private: bool,
+    /// `gh` couldn't say; `private` is meaningless and the entry expires after
+    /// [`VISIBILITY_FAILURE_TTL_MINUTES`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unknown: bool,
     checked_at: String,
+}
+
+impl CacheEntry {
+    fn visibility(&self) -> RepoVisibility {
+        match (self.unknown, self.private) {
+            (true, _) => RepoVisibility::Unknown,
+            (false, true) => RepoVisibility::Private,
+            (false, false) => RepoVisibility::Public,
+        }
+    }
 }
 
 type CacheMap = BTreeMap<String, CacheEntry>;
@@ -68,11 +86,15 @@ type Fetch = Box<dyn Fn(&str, &str) -> Option<bool>>;
 
 /// Visibilities from `gh api repos/<owner>/<name> --jq .private`, cached in a JSON file keyed by
 /// lowercase `owner/name`. An entry older than [`VISIBILITY_TTL_HOURS`] is fetched again. A
-/// failed fetch isn't cached and gives [`RepoVisibility::Unknown`].
+/// failed fetch gives [`RepoVisibility::Unknown`] and is cached for
+/// [`VISIBILITY_FAILURE_TTL_MINUTES`] only.
 pub struct GhVisibility {
     cache_path: PathBuf,
     fetch: Fetch,
     ttl: Duration,
+    failure_ttl: Duration,
+    /// The cache file, read once per instance.
+    file: RefCell<Option<CacheMap>>,
     /// Visibilities already read in this process, so one check asks `gh` once per repo.
     seen: RefCell<HashMap<String, RepoVisibility>>,
 }
@@ -94,44 +116,46 @@ impl GhVisibility {
             cache_path,
             fetch,
             ttl: Duration::hours(VISIBILITY_TTL_HOURS),
+            failure_ttl: Duration::minutes(VISIBILITY_FAILURE_TTL_MINUTES),
+            file: RefCell::new(None),
             seen: RefCell::new(HashMap::new()),
         }
     }
 
-    /// Fetch the visibility now, ignoring the cache, and cache the result when there is one.
+    /// Fetch the visibility now, ignoring the cache, and cache the result. A failure is cached
+    /// too, briefly.
     pub fn refresh(&self, owner: &str, name: &str) -> RepoVisibility {
         let key = cache_key(owner, name);
-        let vis = match (self.fetch)(owner, name) {
-            Some(private) => {
-                let entry = CacheEntry {
-                    private,
-                    checked_at: Utc::now().to_rfc3339(),
-                };
-                // Best effort: a cache that can't be written only costs another fetch.
-                let _ = self.store(&key, entry);
-                if private {
-                    RepoVisibility::Private
-                } else {
-                    RepoVisibility::Public
-                }
-            }
-            None => RepoVisibility::Unknown,
+        let (private, unknown) = match (self.fetch)(owner, name) {
+            Some(private) => (private, false),
+            None => (false, true),
         };
+        let entry = CacheEntry {
+            private,
+            unknown,
+            checked_at: Utc::now().to_rfc3339(),
+        };
+        let vis = entry.visibility();
+        // Best effort: a cache that can't be written only costs another fetch.
+        let _ = self.store(&key, entry);
         self.seen.borrow_mut().insert(key, vis);
         vis
     }
 
     fn cached(&self, key: &str) -> Option<RepoVisibility> {
-        let entry = read_cache(&self.cache_path).remove(key)?;
+        let mut file = self.file.borrow_mut();
+        let map = file.get_or_insert_with(|| read_cache(&self.cache_path));
+        let entry = map.get(key)?;
         let checked = DateTime::parse_from_rfc3339(&entry.checked_at).ok()?;
-        if Utc::now().signed_duration_since(checked.with_timezone(&Utc)) > self.ttl {
+        let ttl = if entry.unknown {
+            self.failure_ttl
+        } else {
+            self.ttl
+        };
+        if Utc::now().signed_duration_since(checked.with_timezone(&Utc)) > ttl {
             return None;
         }
-        Some(if entry.private {
-            RepoVisibility::Private
-        } else {
-            RepoVisibility::Public
-        })
+        Some(entry.visibility())
     }
 
     /// Add `entry` to the file, re-reading it first so concurrent writers keep each other's
@@ -139,6 +163,7 @@ impl GhVisibility {
     fn store(&self, key: &str, entry: CacheEntry) -> std::io::Result<()> {
         let mut map = read_cache(&self.cache_path);
         map.insert(key.to_string(), entry);
+        *self.file.borrow_mut() = Some(map.clone());
         let dir = self
             .cache_path
             .parent()
@@ -538,39 +563,60 @@ pub fn check_texts(
     )))
 }
 
-/// A check run before a GitHub write. [`crate::github::create_github_issue`] takes one, so no
-/// caller can post an issue without it.
-pub trait PostGuard {
-    /// `Ok(())` when `texts` may be posted to `owner/name`.
-    fn check(&self, owner: &str, name: &str, texts: &[&str]) -> Result<()>;
-}
-
-/// The [`PostGuard`] that refuses text naming a private registered repo.
+/// The check run before a GitHub write: refuses text naming a private registered repo.
+/// [`crate::github::create_github_issue`] takes one, so no caller can post an issue without it.
 pub struct PrivateNamesGuard<'a> {
-    pub conn: &'a Connection,
-    pub config: &'a Config,
-    pub source: &'a dyn VisibilitySource,
+    conn: &'a Connection,
+    config: &'a Config,
+    source: &'a dyn VisibilitySource,
 }
 
-impl PostGuard for PrivateNamesGuard<'_> {
-    fn check(&self, owner: &str, name: &str, texts: &[&str]) -> Result<()> {
+impl<'a> PrivateNamesGuard<'a> {
+    pub fn new(conn: &'a Connection, config: &'a Config, source: &'a dyn VisibilitySource) -> Self {
+        Self {
+            conn,
+            config,
+            source,
+        }
+    }
+
+    /// `Ok(())` when `texts` may be posted to `owner/name`.
+    pub fn check(&self, owner: &str, name: &str, texts: &[&str]) -> Result<()> {
         let repos = RepoManager::new(self.conn, self.config).list()?;
         check_texts(&repos, self.config, self.source, owner, name, texts).map(|_| ())
     }
 }
 
-/// Read the registered repo `slug`'s visibility from `gh` now and cache it (`repo register`).
-/// `None` when the repo's remote isn't on GitHub, so there is nothing to read.
-pub fn refresh_visibility(
+/// What [`refresh_on_register`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterRefresh {
+    /// `skip` was set; nothing was read.
+    Skipped,
+    /// The remote isn't on GitHub, so there is nothing to read.
+    NoGithubRemote,
+    /// The visibility was read and cached.
+    Refreshed(RepoVisibility),
+}
+
+/// Read the newly registered repo `slug`'s visibility from `gh` and cache it (`repo register`,
+/// CLI and MCP alike). `skip` is the caller's one test switch (`cfg!(test)`), so unit tests
+/// never run `gh`. Best effort for the caller: an unread visibility is fetched at the next check.
+pub fn refresh_on_register(
     conn: &Connection,
     config: &Config,
     slug: &str,
-) -> Result<Option<RepoVisibility>> {
+    skip: bool,
+) -> Result<RegisterRefresh> {
+    if skip {
+        return Ok(RegisterRefresh::Skipped);
+    }
     let repo = RepoManager::new(conn, config).get_by_slug(slug)?;
     let Some((owner, name)) = crate::github::parse_github_remote(&repo.remote_url) else {
-        return Ok(None);
+        return Ok(RegisterRefresh::NoGithubRemote);
     };
-    Ok(Some(GhVisibility::default_cache().refresh(&owner, &name)))
+    Ok(RegisterRefresh::Refreshed(
+        GhVisibility::default_cache().refresh(&owner, &name),
+    ))
 }
 
 /// An in-memory [`VisibilitySource`]: `owner/name` (any case) → visibility; anything else is
@@ -915,19 +961,55 @@ mod tests {
     }
 
     #[test]
-    fn cache_failure_is_not_cached() {
+    fn cache_failure_is_cached_briefly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vis.json");
         let (fetch, calls) = counting(None);
         let src = GhVisibility::with_fetch(path.clone(), fetch);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Unknown);
         assert_eq!(calls.get(), 1);
-        assert!(!read_cache(&path).contains_key("a/b"));
+        assert!(read_cache(&path)["a/b"].unknown);
 
+        // A new instance inside the failure TTL doesn't ask again.
+        let (fetch, calls) = counting(Some(true));
+        let src = GhVisibility::with_fetch(path.clone(), fetch);
+        assert_eq!(src.visibility("a", "b"), RepoVisibility::Unknown);
+        assert_eq!(calls.get(), 0);
+
+        // Past it, the lookup is retried.
+        let old = (Utc::now() - Duration::minutes(VISIBILITY_FAILURE_TTL_MINUTES + 1)).to_rfc3339();
+        std::fs::write(
+            &path,
+            format!(r#"{{"a/b": {{"private": false, "unknown": true, "checked_at": "{old}"}}}}"#),
+        )
+        .unwrap();
         let (fetch, calls) = counting(Some(true));
         let src = GhVisibility::with_fetch(path, fetch);
         assert_eq!(src.visibility("a", "b"), RepoVisibility::Private);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn refresh_on_register_skips_without_reading() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        assert_eq!(
+            refresh_on_register(&conn, &config, "nope", true).unwrap(),
+            RegisterRefresh::Skipped
+        );
+    }
+
+    #[test]
+    fn refresh_on_register_non_github_remote() {
+        let conn = crate::test_helpers::create_test_conn();
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register("local", "/tmp/l", "https://example.com/x/y.git", None)
+            .unwrap();
+        assert_eq!(
+            refresh_on_register(&conn, &config, "local", false).unwrap(),
+            RegisterRefresh::NoGithubRemote
+        );
     }
 
     #[test]

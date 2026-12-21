@@ -110,11 +110,7 @@ fn create_gh_issue_with(
         }
     };
 
-    let guard = conductor_core::private_names::PrivateNamesGuard {
-        conn,
-        config,
-        source,
-    };
+    let guard = conductor_core::private_names::PrivateNamesGuard::new(conn, config, source);
     let (number, url) = match github::create_github_issue(
         &guard, &owner, &gh_repo, title, body, &labels, milestone, None,
     ) {

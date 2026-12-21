@@ -31,9 +31,11 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             );
             // Cache the repo's visibility for the private-names check (#4176). Best effort:
             // an unread visibility is fetched again at the next check.
-            use conductor_core::private_names::{refresh_visibility, RepoVisibility};
-            match refresh_visibility(conn, config, &repo.slug) {
-                Ok(Some(RepoVisibility::Unknown)) => eprintln!(
+            use conductor_core::private_names::{
+                refresh_on_register, RegisterRefresh, RepoVisibility,
+            };
+            match refresh_on_register(conn, config, &repo.slug, cfg!(test)) {
+                Ok(RegisterRefresh::Refreshed(RepoVisibility::Unknown)) => eprintln!(
                     "note: gh could not read {}'s visibility, so its names count as private \
                      until it can (docs/private-names.md)",
                     repo.slug
