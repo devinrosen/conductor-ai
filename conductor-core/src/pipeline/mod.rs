@@ -1016,11 +1016,8 @@ mod tests {
             "scripts/verify.py (overrides scripts/verify.sh)"
         );
         // The exact name leaves base_path out of the JSON.
-        let (_, exact, _, _) = compare(
-            &reference,
-            &tree(&[("scripts/verify.sh", b"mine\n")]),
-        )
-        .unwrap();
+        let (_, exact, _, _) =
+            compare(&reference, &tree(&[("scripts/verify.sh", b"mine\n")])).unwrap();
         assert_eq!(exact[0].base_path, None);
         let json = serde_json::to_value(&exact[0]).unwrap();
         assert!(json.get("base_path").is_none(), "{json}");
@@ -1029,10 +1026,7 @@ mod tests {
     #[test]
     fn compare_two_overrides_of_one_script_is_an_error_naming_both() {
         let reference = tree(&[("scripts/verify.sh", b"base\n")]);
-        let repo = tree(&[
-            ("scripts/verify.sh", b"a\n"),
-            ("scripts/verify.py", b"b\n"),
-        ]);
+        let repo = tree(&[("scripts/verify.sh", b"a\n"), ("scripts/verify.py", b"b\n")]);
         let err = compare(&reference, &repo).unwrap_err().to_string();
         assert!(err.contains("`.conductor/scripts/verify.py`"), "{err}");
         assert!(err.contains("`.conductor/scripts/verify.sh`"), "{err}");
@@ -1054,8 +1048,14 @@ mod tests {
             ("agents/a.txt", b"a\n"),
         ]);
         let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
-        assert!(unchanged.is_empty() && overrides.is_empty(), "{unchanged:?} {overrides:?}");
-        assert_eq!(missing, ["agents/a.md", "scripts/lib-x.sh", "scripts/run.sh"]);
+        assert!(
+            unchanged.is_empty() && overrides.is_empty(),
+            "{unchanged:?} {overrides:?}"
+        );
+        assert_eq!(
+            missing,
+            ["agents/a.md", "scripts/lib-x.sh", "scripts/run.sh"]
+        );
         assert_eq!(repo_only.len(), 5);
     }
 

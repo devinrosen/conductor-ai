@@ -80,7 +80,9 @@ fn runs_detect_script(run: &str) -> bool {
     }
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
-        Some(ending) => runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str()),
+        Some(ending) => {
+            runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str())
+        }
     }
 }
 
