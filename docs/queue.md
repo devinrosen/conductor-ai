@@ -127,6 +127,21 @@ already fixed is `closed`: finished, with no PR merged.
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
   [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
   the order bullet below).
+- **Base** (#4146). `conductor queue add <repo> --milestone X.Y.Z` (MCP `conductor_queue_add`
+  with `milestone`) targets the milestone's release branch, `release/X.Y.Z`, when `--base` is
+  left out and that branch is on origin (asked with `git ls-remote`, so a branch cut elsewhere
+  counts before a fetch). The add prints `base: release/X.Y.Z (the milestone's release branch)`
+  first, and its report has `base_branch` and `base_note`. Without the release branch it is
+  refused, adding nothing, with the command that cuts it
+  (`git push origin origin/<default>:refs/heads/release/X.Y.Z`) or `--base <branch>` to choose
+  one. When origin can't be asked (offline, failed authentication, no `origin`), the add fails,
+  adding nothing, and says which option gets past the lookup.
+  `--base <the repo's default branch>` is refused while the release branch exists, unless
+  `--force-base` (MCP `force_base: true`); any other `--base` is used as given. The base is
+  chosen before the milestone is listed, so a refusal writes nothing. Named tickets (no
+  `--milestone`) still default to the repo's default branch, and `--force-base` does nothing
+  for them. Every add report has `base_branch`, the base used; `base_note` is there only when
+  the add chose the base itself.
 - **Order** (#4023, #4036). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
   `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
   order given (a milestone in issue order), directly before or after a queued ticket instead of at
