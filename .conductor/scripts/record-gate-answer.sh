@@ -8,6 +8,10 @@
 #   PR_NUMBER, HEAD_SHA  from check-pr-ready
 #   ASKED_SIGN_OFF       merge-gate's asked_sign_off: "true" when the gate asked about a withheld
 #                        review (#3846). Unset (an older workflow definition) is false
+#   ACCEPTED_UNVERIFIED  merge-gate's accepted_unverified: a JSON array of the criteria the fixing
+#                        agent couldn't show either way (#4171). Unset, empty or an unfilled
+#                        `{{...}}` placeholder is []; any other value that isn't an array of
+#                        strings fails an approval and is ignored on a rejection
 #   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
 #   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
 #   DRY_RUN              "true" prints the comment instead of posting it
@@ -17,7 +21,9 @@
 # milestone queue parks the item with it), so a failed post is only a warning on stderr.
 # An approval emits signed_off_sha: HEAD_SHA when the gate asked about a withheld review, and
 # empty otherwise, since a person who only checked a criterion didn't sign off the pipeline change.
-# check-pr-ready.sh and squash-merge.sh need it to let such a PR through.
+# check-pr-ready.sh and squash-merge.sh need it to let such a PR through. An approval's comment
+# lists each criterion accepted unverified, with the head it was accepted for, so the PR records
+# it before the merge.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
 # decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
 set -euo pipefail
@@ -29,6 +35,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-criteria.sh
+source "$(lib_path lib-criteria.sh)"
 
 # A deliberate refusal ends the run `stopped`: the FLOW_STOP marker must be the last stderr
 # line, and the message is flattened to one line (see post-verification.sh, #3747).
@@ -50,6 +58,16 @@ case "${ASKED_SIGN_OFF}" in
        || fail "ASKED_SIGN_OFF must be true or false, got \"${ASKED_SIGN_OFF}\"; nothing was merged" ;;
 esac
 
+# The same: a rejection ignores an unreadable list.
+ACCEPTED="[]"
+if [ -n "${ACCEPTED_UNVERIFIED:-}" ] && [[ "${ACCEPTED_UNVERIFIED}" != "{{"* ]]; then
+  if ! ACCEPTED=$(jq -ce 'select(type == "array" and all(.[]; type == "string"))' <<< "${ACCEPTED_UNVERIFIED}" 2>/dev/null); then
+    ACCEPTED="[]"
+    [ "${DECISION}" = "rejected" ] \
+      || fail "could not read the criteria accepted unverified at human_review; nothing was merged"
+  fi
+fi
+
 NOTE="${NOTE:-}"
 # The engine leaves the placeholder literal when the gate never ran.
 [ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
@@ -69,7 +87,7 @@ post_answer() {
 
   marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
   jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" \
-    --arg asked "${ASKED_SIGN_OFF}" '
+    --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" "${CRITERIA_JQ_DEFS}"'
     $marker,
     "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
     "",
@@ -78,6 +96,15 @@ post_answer() {
        + (if $asked == "true" then ", including its changes to the review pipeline." else "." end)
      else "A person rejected the merge of `\($sha[0:7])`. The PR stays open." end),
     "",
+    (if $decision == "approved" and ($accepted | length) > 0 then
+       "Accepted unverified at `\($sha[0:7])`: the fixing agent couldn\u0027t show whether "
+         + (if ($accepted | length) == 1 then "this criterion holds" else "these criteria hold" end)
+         + ", and a person accepted "
+         + (if ($accepted | length) == 1 then "it" else "them" end) + " without proof:",
+       "",
+       ($accepted[] | "- " + crit_line(300)),
+       ""
+     else empty end),
     (if $note == "" then "No note was given."
      else "Note:", "",
        # GitHub refuses a body over 65536 characters.

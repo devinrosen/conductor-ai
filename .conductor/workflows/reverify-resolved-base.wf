@@ -15,6 +15,9 @@ workflow reverify-resolved-base {
     linked_issues default = ""
     // verify-and-merge's synced_from: the head before sync-base's merge (#3980).
     suites_from   default = ""
+    // merge-gate.sh's accepted_unverified: the criterion a person accepted unverified (#4171).
+    // It carries over when it is the only failure; any other failure still refuses.
+    accepted_unverified default = "[]"
   }
 
   // The [[test_when]] suites that the PR or the base merge touches, on this head, before the
@@ -38,6 +41,6 @@ workflow reverify-resolved-base {
   script post-resolved-verification {
     run = ".conductor/scripts/post-verification"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }
 }

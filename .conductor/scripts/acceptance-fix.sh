@@ -7,6 +7,15 @@
 #   unclear) or when the fix is unsafe (below). Otherwise emits fix_report, the agent's fixes and
 #   test changes as a JSON string, for the push stage's PR comment: by then prior_output is
 #   verify's.
+#   One decline goes to a person instead (#4171): the agent declined `unclear` (it couldn't show
+#   whether the criterion holds) and FIRST_VERIFICATION, post-verification.sh's
+#   first_verification, has exactly one failed criterion, no failed check and incomplete_checks
+#   0. The checkout is put back on HEAD_SHA (as for a refusal; a restore that fails refuses),
+#   and it emits the accept_unverified marker, fix_report "" and unverified_criterion (a JSON
+#   string: the criterion, the verifier's evidence and the agent's reason). The workflows then
+#   skip the build, push, review and second verification, and merge-gate.sh asks a person at
+#   human_review. An unreadable or missing FIRST_VERIFICATION, any other reason, or another
+#   shape of report refuses as before.
 # - STAGE=push (push-acceptance-fix), after `verify` built and tested the fix (and may have added
 #   fix-verify commits). Repeats the safety checks over every commit since HEAD_SHA, refuses when
 #   the PR head moved off HEAD_SHA, pushes, posts a "Fix after a failed verification" comment
@@ -24,8 +33,9 @@
 # post-verification found the tree clean before the agent ran), so nothing is pushed and a
 # retry starts clean. A refusal that couldn't restore it says so.
 #
-# Env vars: STAGE (check or push), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
-# DRY_RUN; PRIOR_OUTPUT (check: fix-acceptance's output); FIX_REPORT (push: the check stage's
+# Env vars: STAGE (check, push or status; status reads PRIOR_CONTEXTS only), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
+# DRY_RUN; PRIOR_OUTPUT (check: fix-acceptance's output); FIRST_VERIFICATION (check, optional:
+# the failed report, above); FIX_REPORT (push: the check stage's
 # fix_report); TRUSTED_REVIEW_BOTS (push, optional: bot logins whose earlier fix comment counts
 # as already posted).
 set -euo pipefail
@@ -35,30 +45,58 @@ stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' ' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 STAGE="${STAGE:-}"
-case "${STAGE}" in check | push) ;; *) fail "STAGE must be check or push, got '${STAGE}'" ;; esac
+case "${STAGE}" in check | push | status) ;; *) fail "STAGE must be check, push or status, got '${STAGE}'" ;; esac
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
 
-# refuse REASON: put the checkout back on HEAD_SHA (header), then stop. Git's own output goes
-# to /dev/null, so FLOW_STOP stays the last stderr line.
-refuse() {
-  local note="" err="" unrestored="; the checkout could not be restored to ${HEAD_SHA:0:7}"
+# restore_head: put the checkout back on HEAD_SHA (header). Returns 1 when it couldn't, with
+# RESTORE_NOTE saying why. Git's own output is captured, so FLOW_STOP stays the last stderr line.
+RESTORE_NOTE=""
+restore_head() {
+  local err="" unrestored="; the checkout could not be restored to ${HEAD_SHA:0:7}"
+  RESTORE_NOTE=""
   if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-    err=$(git merge --abort 2>&1) || note="${unrestored} (merge --abort failed: ${err:0:200})"
+    err=$(git merge --abort 2>&1) || RESTORE_NOTE="${unrestored} (merge --abort failed: ${err:0:200})"
   fi
   if git merge-base --is-ancestor "${HEAD_SHA}" HEAD 2>/dev/null; then
-    err=$(git reset --hard --quiet "${HEAD_SHA}" 2>&1) || note="${unrestored} (reset failed: ${err:0:200})"
-    err=$(git clean -fdq 2>&1) || note="${unrestored} (clean failed: ${err:0:200})"
+    err=$(git reset --hard --quiet "${HEAD_SHA}" 2>&1) || RESTORE_NOTE="${unrestored} (reset failed: ${err:0:200})"
+    err=$(git clean -fdq 2>&1) || RESTORE_NOTE="${unrestored} (clean failed: ${err:0:200})"
   else
-    note="${unrestored}: HEAD does not descend from it"
+    RESTORE_NOTE="${unrestored}: HEAD does not descend from it"
   fi
-  stop "$*; nothing was pushed, PR #${PR_NUMBER} left open${note}"
+  [ -z "${RESTORE_NOTE}" ]
+}
+
+# refuse REASON: restore the checkout, then stop.
+refuse() {
+  restore_head || true
+  stop "$*; nothing was pushed, PR #${PR_NUMBER} left open${RESTORE_NOTE}"
 }
 
 emit() { # JSON — print it as the FLOW_OUTPUT block and exit
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$1"
   exit 0
 }
+
+# STAGE=status (fix-outcome, in verify-and-merge itself): a condition can't name a step of a
+# called workflow, so this repeats check-acceptance-fix's accept_unverified marker from the
+# last such entry of PRIOR_CONTEXTS. Pure: it changes nothing.
+if [ "${STAGE}" = "status" ]; then
+  # jq -e: 0 = marker present, 1 = absent, 4 = no input (no earlier contexts). Anything else
+  # (2 usage or parse error, 3 and 5 runtime errors) means the marker can't be read, and
+  # treating that as "absent" would silently drop it, so fail.
+  status_rc=0
+  status_err=$(printf '%s' "${PRIOR_CONTEXTS:-}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
+      | (.markers // []) | type == "array" and any(.[]; . == "accept_unverified")' 2>&1 >/dev/null) || status_rc=$?
+  case "${status_rc}" in
+    0)
+      emit '{"markers":["accept_unverified"],"context":"The fix agent declined; a person is asked at human_review."}'
+      ;;
+    1 | 4) ;;
+    *) fail "could not read the check-acceptance-fix output from PRIOR_CONTEXTS (jq exit ${status_rc}): ${status_err}" ;;
+  esac
+  emit '{"markers":[],"context":"The fix, if any, goes on to its checks."}'
+fi
 
 if [ "${DRY_RUN:-}" = "true" ]; then
   if [ "${STAGE}" = "check" ]; then
@@ -111,7 +149,29 @@ if [ "${STAGE}" = "check" ]; then
   if [ "$(printf '%s' "${PRIOR}" | jq -r '.fixed')" != "true" ]; then
     REASON=$(printf '%s' "${PRIOR}" | jq -r '(.reason // "unclear") | tostring')
     SUMMARY=$(printf '%s' "${PRIOR}" | jq -r '(.summary // "no reason given") | tostring')
-    refuse "verification failed; the fixing agent made no fix (${REASON}): ${SUMMARY}"
+    DECLINED="verification failed; the fixing agent made no fix (${REASON}): ${SUMMARY}"
+    # A lone failed criterion the agent can't show either way goes to a person (header, #4171).
+    UNVERIFIED=""
+    if [ "$(printf '%s' "${PRIOR}" | jq -r '(.reason // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; "")')" = "unclear" ]; then
+      UNVERIFIED=$(printf '%s' "${FIRST_VERIFICATION:-}" | jq -ce --arg why "${SUMMARY}" '
+        def short($n): if length > $n then .[0:$n] + " [...]" else . end;
+        select(type == "object"
+          and (.failed_criteria | type) == "array" and (.failed_criteria | length) == 1
+          and (.failed_criteria[0] | type) == "object"
+          and (.failed_checks | type) == "array" and (.failed_checks | length) == 0
+          and (.incomplete_checks | type) == "number" and .incomplete_checks == 0)
+        | { criterion: ((.failed_criteria[0].criterion // "") | tostring),
+            evidence: ((.failed_criteria[0].evidence // "") | tostring),
+            reason: ($why | short(1000)) }
+        | select(.criterion | test("\\S"))' 2>/dev/null) || UNVERIFIED=""
+    fi
+    [ -n "${UNVERIFIED}" ] || refuse "${DECLINED}"
+    restore_head || refuse "${DECLINED}"
+    emit "$(jq -nc --arg u "${UNVERIFIED}" '
+      ($u | fromjson | .criterion | gsub("\\s+"; " ") | if length > 200 then .[0:200] + "…" else . end) as $c
+      | {markers: ["accept_unverified"],
+         context: "The fixing agent couldn\u0027t show whether criterion \u0027\($c)\u0027 holds (unclear); nothing was pushed, and a person is asked at human_review.",
+         fix_report: "", unverified_criterion: $u}')"
   fi
   check_commits
   N=$(git rev-list --count "${HEAD_SHA}..HEAD")
