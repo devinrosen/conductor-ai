@@ -1663,6 +1663,8 @@ pub fn get_plan_estimates_for_runs(
 
 /// Compute the 30-day spike detection baseline for a workflow.
 ///
+/// The totals are recorded when a run ends (`run_figures`, #4057). Dry runs are left out.
+///
 /// Returns `None` when fewer than `min_runs` completed root runs exist in the window,
 /// or when `avg_cost_usd` is NULL (all runs have no cost data).
 pub fn get_workflow_spike_baseline(
@@ -1682,6 +1684,7 @@ pub fn get_workflow_spike_baseline(
                WHERE workflow_name = :workflow_name \
                  AND status = 'completed' \
                  AND parent_workflow_run_id IS NULL \
+                 AND dry_run = 0 \
                  AND started_at >= datetime('now', '-' || :days || ' days') \
                  AND total_duration_ms IS NOT NULL \
              ) \

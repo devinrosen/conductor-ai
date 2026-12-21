@@ -220,7 +220,7 @@ fn spike_event(
     }
 }
 
-/// Parameters for [`fire_cost_spike_notification`].
+/// Parameters for the `cost_spike_event` builder.
 pub struct CostSpikeArgs<'a> {
     pub common: SpikeCommon<'a>,
     pub cost_usd: f64,
@@ -237,31 +237,7 @@ pub(crate) fn cost_spike_event(web_url: Option<&str>, params: &CostSpikeArgs<'_>
     )
 }
 
-/// Fire a cost-spike notification for a completed workflow run.
-///
-/// Deduped on `(run_id, "workflow_run.cost_spike")` via SQLite.
-/// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
-/// controls which hooks actually fire.
-pub fn fire_cost_spike_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &CostSpikeArgs<'_>,
-) {
-    if notify_hooks.is_empty() {
-        return;
-    }
-
-    let event = cost_spike_event(config.web_url.as_deref(), params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.common.run_id, "workflow_run.cost_spike");
-}
-
-/// Parameters for [`fire_duration_spike_notification`].
+/// Parameters for the `duration_spike_event` builder.
 pub struct DurationSpikeArgs<'a> {
     pub common: SpikeCommon<'a>,
 }
@@ -277,28 +253,106 @@ pub(crate) fn duration_spike_event(web_url: Option<&str>, params: &DurationSpike
     )
 }
 
-/// Fire a duration-spike notification for a completed workflow run.
+/// The spike baseline is taken over the completed top-level runs of this many days.
+pub const SPIKE_BASELINE_DAYS: u32 = 30;
+
+/// A workflow with fewer completed top-level runs in the window has no spike baseline.
+pub const SPIKE_BASELINE_MIN_RUNS: usize = 5;
+
+/// The cost and duration spike events of `run`, which just made the transition `t`, against
+/// `baseline`: a cost spike when the run has a cost and the baseline's average cost is above
+/// zero, a duration spike when it has a duration and the baseline's p75 duration is above zero.
+/// The hooks' `when_field_gte` decides which of them fire, on `multiple`.
+pub(crate) fn spike_events(
+    web_url: Option<&str>,
+    baseline: &crate::workflow::SpikeBaseline,
+    t: &super::WorkflowTerminalTransition,
+    run: &crate::workflow::WorkflowRun,
+) -> Vec<Event> {
+    let common = |multiple: f64| SpikeCommon {
+        run_id: &t.run_id,
+        workflow_name: &t.workflow_name,
+        target_label: t.target_label.as_deref(),
+        multiple,
+        duration_ms: run.total_duration_ms,
+        repo_slug: &t.repo_slug,
+        branch: &t.branch,
+        parent_workflow_run_id: t.parent_workflow_run_id.as_deref(),
+        repo_id: t.repo_id.as_deref(),
+        worktree_id: t.worktree_id.as_deref(),
+    };
+    let mut events = Vec::new();
+    let cost_usd = run
+        .extensions
+        .get::<crate::workflow::LlmRunMetrics>()
+        .and_then(|m| m.total_cost_usd);
+    if let Some(cost_usd) = cost_usd {
+        if baseline.avg_cost_usd > 0.0 {
+            events.push(cost_spike_event(
+                web_url,
+                &CostSpikeArgs {
+                    common: common(cost_usd / baseline.avg_cost_usd),
+                    cost_usd,
+                },
+            ));
+        }
+    }
+    if let Some(duration_ms) = run.total_duration_ms {
+        if baseline.p75_duration_ms > 0.0 {
+            events.push(duration_spike_event(
+                web_url,
+                &DurationSpikeArgs {
+                    common: common(duration_ms as f64 / baseline.p75_duration_ms),
+                },
+            ));
+        }
+    }
+    events
+}
+
+/// Fire the cost and duration spike notifications of `run`, which just made the transition `t`
+/// (see [`spike_events`]). Only a completed top-level run that isn't a dry run is compared, with
+/// the baseline of [`crate::workflow::get_workflow_spike_baseline`]. Each event is deduped on
+/// `(run_id, kind)` via SQLite.
 ///
-/// Deduped on `(run_id, "workflow_run.duration_spike")` via SQLite.
-/// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
-/// controls which hooks actually fire.
-pub fn fire_duration_spike_notification(
+/// The run's totals are written just after its status (`run_figures`, #4057). A poll that lands
+/// between the two writes sees the run ended without them and compares nothing; the window is
+/// milliseconds, so that is accepted.
+pub fn fire_spike_notifications(
     conn: &rusqlite::Connection,
     config: &NotificationConfig,
     notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
-    params: &DurationSpikeArgs<'_>,
+    t: &super::WorkflowTerminalTransition,
+    run: &crate::workflow::WorkflowRun,
 ) {
-    if notify_hooks.is_empty() {
+    if notify_hooks.is_empty() || !t.succeeded || t.parent_workflow_run_id.is_some() || run.dry_run
+    {
         return;
     }
-
-    let event = duration_spike_event(config.web_url.as_deref(), params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.common.run_id, "workflow_run.duration_spike");
+    let baseline = match crate::workflow::get_workflow_spike_baseline(
+        conn,
+        &run.workflow_name,
+        SPIKE_BASELINE_DAYS,
+        SPIKE_BASELINE_MIN_RUNS,
+    ) {
+        Ok(Some(baseline)) => baseline,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                run_id = %t.run_id,
+                "could not read the spike baseline of workflow '{}': {e}",
+                run.workflow_name
+            );
+            return;
+        }
+    };
+    for event in spike_events(config.web_url.as_deref(), &baseline, t, run) {
+        notify_hooks
+            .runner_for(conn, &event)
+            .with_dedup_store(dedup_store.clone())
+            .fire_with_dedup(&event, &t.run_id, &event.kind);
+    }
 }
 
 /// Parameters for [`fire_gate_pending_too_long_notification`].

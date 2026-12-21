@@ -2714,9 +2714,9 @@ fn test_spike_baseline_excludes_sub_workflow_runs() {
         let run = create_named_worktree_run(&conn, "w1", "excl-wf");
         complete_with_duration_cost(&conn, &run.id, 2000, 0.10);
     }
-    // Create 10 sub-workflow runs (parent_workflow_run_id set — must be excluded).
+    // Create 10 sub-workflow runs (parent_workflow_run_id set — must be excluded). The root run
+    // ends after them: a child that ends records its ended parent's totals again (#4057).
     let root_run = create_named_worktree_run(&conn, "w1", "excl-wf");
-    complete_with_duration_cost(&conn, &root_run.id, 9999, 9.99);
     for _ in 0..10 {
         let parent_agent_id = make_parent_id(&conn, "w1");
         let sub = crate::workflow::create_workflow_run_with_targets(
@@ -2735,6 +2735,7 @@ fn test_spike_baseline_excludes_sub_workflow_runs() {
         .unwrap();
         complete_with_duration_cost(&conn, &sub.id, 99_000, 99.0);
     }
+    complete_with_duration_cost(&conn, &root_run.id, 9999, 9.99);
 
     // Baseline should only see 6 root runs (5 + root_run).
     let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "excl-wf", 30, 5)
@@ -2750,6 +2751,300 @@ fn test_spike_baseline_excludes_sub_workflow_runs() {
     assert_eq!(
         baseline.run_count, 6,
         "run_count should be 6 root runs only"
+    );
+}
+
+// ── total_cost_usd / total_duration_ms recorded when a run ends (#4057) ───────
+
+/// A step agent run of `run` that cost `cost_usd`.
+fn add_agent_cost(conn: &rusqlite::Connection, run: &ConductorWorkflowRun, cost_usd: f64) {
+    conn.execute(
+        "INSERT INTO agent_runs (id, prompt, status, started_at, parent_run_id, cost_usd) \
+         VALUES (?1, 'p', 'completed', ?2, ?3, ?4)",
+        rusqlite::params![
+            crate::new_id(),
+            chrono::Utc::now().to_rfc3339(),
+            run.parent_run_id,
+            cost_usd
+        ],
+    )
+    .unwrap();
+}
+
+/// End `run_id` `completed` through the real end path.
+fn complete_now(conn: &rusqlite::Connection, run_id: &str) {
+    crate::workflow::update_workflow_status(conn, run_id, WorkflowRunStatus::Completed, None, None)
+        .unwrap();
+}
+
+/// Move the start of `run_id` `ms` milliseconds before now.
+fn started_ms_ago(conn: &rusqlite::Connection, run_id: &str, ms: i64) {
+    let started = (chrono::Utc::now() - chrono::Duration::milliseconds(ms)).to_rfc3339();
+    conn.execute(
+        "UPDATE workflow_runs SET started_at = ?1 WHERE id = ?2",
+        rusqlite::params![started, run_id],
+    )
+    .unwrap();
+}
+
+/// The stored `(total_cost_usd, total_duration_ms)` of `run_id`.
+fn totals(conn: &rusqlite::Connection, run_id: &str) -> (Option<f64>, Option<i64>) {
+    conn.query_row(
+        "SELECT total_cost_usd, total_duration_ms FROM workflow_runs WHERE id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn assert_totals(conn: &rusqlite::Connection, run_id: &str, cost: Option<f64>, min_ms: i64) {
+    let (got_cost, got_ms) = totals(conn, run_id);
+    match (got_cost, cost) {
+        (Some(got), Some(want)) => assert!((got - want).abs() < 1e-9, "{run_id}: cost {got}"),
+        (got, want) => assert_eq!(got, want, "{run_id}: cost"),
+    }
+    let got_ms = got_ms.unwrap_or_else(|| panic!("{run_id}: no total_duration_ms"));
+    // The run ends a few milliseconds after its start was moved back.
+    assert!(
+        (min_ms..min_ms + 60_000).contains(&got_ms),
+        "{run_id}: duration {got_ms}"
+    );
+}
+
+#[test]
+fn a_completed_run_records_its_tree_cost_and_wall_time() {
+    let conn = setup_db();
+    let root = create_worktree_run(&conn, "w1");
+    let child_agent = make_parent_id(&conn, "w1");
+    let child = crate::workflow::create_workflow_run_with_targets(
+        &conn,
+        "child-wf",
+        Some("w1"),
+        None,
+        None,
+        &child_agent,
+        false,
+        "manual",
+        None,
+        Some(&root.id),
+        None,
+    )
+    .unwrap();
+    add_agent_cost(&conn, &root, 1.5);
+    add_agent_cost(&conn, &child, 0.25);
+    complete_now(&conn, &child.id);
+    started_ms_ago(&conn, &root.id, 120_000);
+    complete_now(&conn, &root.id);
+
+    assert_totals(&conn, &child.id, Some(0.25), 0);
+    // The child's cost is in its parent's, as in `tree_cost_usd`.
+    assert_totals(&conn, &root.id, Some(1.75), 120_000);
+    let run = crate::workflow::get_workflow_run(&conn, &root.id)
+        .unwrap()
+        .unwrap();
+    assert!(run.total_duration_ms.is_some());
+    assert_eq!(run.figures.total_cost_usd, Some(1.75));
+    let metrics = run
+        .extensions
+        .get::<crate::workflow::LlmRunMetrics>()
+        .expect("a run with a cost has metrics");
+    assert_eq!(metrics.total_cost_usd, Some(1.75));
+}
+
+#[test]
+fn a_failed_run_records_its_totals() {
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    add_agent_cost(&conn, &run, 0.5);
+    started_ms_ago(&conn, &run.id, 30_000);
+    crate::workflow::fail_workflow_run(&conn, &run.id, "boom").unwrap();
+    assert_totals(&conn, &run.id, Some(0.5), 30_000);
+}
+
+#[test]
+fn a_cancelled_run_records_its_totals() {
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    add_agent_cost(&conn, &run, 0.75);
+    started_ms_ago(&conn, &run.id, 45_000);
+    crate::workflow::cancel_run(&conn, &run.id, "user requested").unwrap();
+    let status = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap()
+        .status
+        .clone();
+    assert_eq!(status, WorkflowRunStatus::Cancelled);
+    assert_totals(&conn, &run.id, Some(0.75), 45_000);
+}
+
+#[test]
+fn a_run_with_no_recorded_cost_has_a_duration_and_no_cost() {
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    started_ms_ago(&conn, &run.id, 10_000);
+    complete_now(&conn, &run.id);
+    assert_totals(&conn, &run.id, None, 10_000);
+}
+
+#[test]
+fn resuming_a_run_clears_its_totals_until_it_ends_again() {
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    add_agent_cost(&conn, &run, 2.0);
+    crate::workflow::fail_workflow_run(&conn, &run.id, "boom").unwrap();
+    assert_eq!(totals(&conn, &run.id).0, Some(2.0));
+
+    crate::workflow::mark_run_resuming(&conn, &run.id).unwrap();
+    assert_eq!(totals(&conn, &run.id), (None, None));
+    let resumed = crate::workflow::get_workflow_run(&conn, &run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.total_duration_ms, None);
+
+    add_agent_cost(&conn, &run, 1.0);
+    complete_now(&conn, &run.id);
+    assert_eq!(totals(&conn, &run.id).0, Some(3.0));
+    assert!(totals(&conn, &run.id).1.is_some());
+}
+
+/// The terminal transition the TUI and web pollers report for `run`.
+fn transition_of(run: &ConductorWorkflowRun) -> crate::notify::WorkflowTerminalTransition {
+    crate::notify::WorkflowTerminalTransition {
+        run_id: run.id.clone(),
+        workflow_name: run.display_name().to_string(),
+        target_label: run.target_label.clone(),
+        succeeded: run.status == WorkflowRunStatus::Completed,
+        parent_workflow_run_id: run.parent_workflow_run_id.clone(),
+        repo_slug: "repo".into(),
+        branch: "main".into(),
+        duration_ms: run.total_duration_ms.map(|ms| ms as u64),
+        error: None,
+        repo_id: run.repo_id.clone(),
+        worktree_id: run.worktree_id.clone(),
+    }
+}
+
+#[test]
+fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
+    let conn = setup_db();
+    // Five ordinary runs that cost $1 each and took 60 to 100 seconds, ended through the
+    // real end path.
+    for i in 0..5 {
+        let run = create_named_worktree_run(&conn, "w1", "spiky-wf");
+        add_agent_cost(&conn, &run, 1.0);
+        started_ms_ago(&conn, &run.id, 60_000 + i * 10_000);
+        complete_now(&conn, &run.id);
+    }
+    // A dry run is left out of the baseline.
+    let dry_agent = make_parent_id(&conn, "w1");
+    let dry = crate::workflow::create_workflow_run(
+        &conn,
+        "spiky-wf",
+        Some("w1"),
+        &dry_agent,
+        true,
+        "manual",
+        None,
+    )
+    .unwrap();
+    add_agent_cost(&conn, &dry, 100.0);
+    complete_now(&conn, &dry.id);
+
+    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
+        .unwrap()
+        .expect("five recorded runs give a baseline");
+    assert_eq!(baseline.run_count, 5);
+    assert!((baseline.avg_cost_usd - 1.0).abs() < 1e-9, "{baseline:?}");
+    // p75 of five runs is the fourth shortest: 90 seconds.
+    assert!(
+        (90_000.0..100_000.0).contains(&baseline.p75_duration_ms),
+        "{baseline:?}"
+    );
+
+    // An expensive run: the baseline it is compared with includes it, as when the pollers see
+    // it end.
+    let expensive = create_named_worktree_run(&conn, "w1", "spiky-wf");
+    add_agent_cost(&conn, &expensive, 5.0);
+    started_ms_ago(&conn, &expensive.id, 30_000);
+    complete_now(&conn, &expensive.id);
+    let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
+        .unwrap()
+        .unwrap();
+    assert!(
+        (baseline.avg_cost_usd - 10.0 / 6.0).abs() < 1e-9,
+        "{baseline:?}"
+    );
+
+    let run = crate::workflow::get_workflow_run(&conn, &expensive.id)
+        .unwrap()
+        .unwrap();
+    let events =
+        crate::notify::anomalies::spike_events(None, &baseline, &transition_of(&run), &run.run);
+    let cost_spike = events
+        .iter()
+        .find(|e| e.kind == "workflow_run.cost_spike")
+        .expect("a cost-spike event");
+    let multiple: f64 = cost_spike.fields["multiple"].parse().unwrap();
+    assert!((multiple - 3.0).abs() < 1e-9, "multiple {multiple}");
+    let cost: f64 = cost_spike.fields["cost_usd"].parse().unwrap();
+    assert!((cost - 5.0).abs() < 1e-9, "cost {cost}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "workflow_run.duration_spike"),
+        "the run has a duration, so a duration-spike event is built too"
+    );
+
+    // Firing runs the user's cost-spike hook, once however often the run is seen.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dedup.db");
+    crate::test_helpers::open_test_db_file(&db);
+    let dedup: std::sync::Arc<dyn runkon_notify::DedupStore> =
+        std::sync::Arc::new(crate::notify::SqliteDedupStore::new(db));
+    let out = dir.path().join("out.txt");
+    let hooks = vec![crate::config::HookConfig::shell(
+        "workflow_run.cost_spike",
+        format!("echo $RUNKON_NOTIFY_FIELD_RUN_ID >> {}", out.display()),
+    )];
+    let fire = |t: &crate::notify::WorkflowTerminalTransition, run: &ConductorWorkflowRun| {
+        crate::notify::fire_spike_notifications(
+            &conn,
+            &crate::config::NotificationConfig::default(),
+            crate::notify::NotifyHooks::user_only(&hooks),
+            dedup.clone(),
+            t,
+            &run.run,
+        );
+    };
+    // Runs that aren't compared fire nothing. Each has its own run ID, so dedup can't hide
+    // a firing.
+    let dry = crate::workflow::get_workflow_run(&conn, &dry.id)
+        .unwrap()
+        .unwrap();
+    fire(&transition_of(&dry), &dry);
+    let mut sub_workflow = transition_of(&run);
+    sub_workflow.run_id = "sub-workflow-run".into();
+    sub_workflow.parent_workflow_run_id = Some("parent-run".into());
+    fire(&sub_workflow, &run);
+    let mut failed = transition_of(&run);
+    failed.run_id = "failed-run".into();
+    failed.succeeded = false;
+    fire(&failed, &run);
+
+    for _ in 0..2 {
+        fire(&transition_of(&run), &run);
+    }
+    // Hooks run on detached threads: wait for the line, then give a second firing time to show.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !std::fs::read_to_string(&out).is_ok_and(|s| s.ends_with('\n'))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        format!("{}\n", run.id)
     );
 }
 

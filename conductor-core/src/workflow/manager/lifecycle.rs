@@ -276,7 +276,7 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
              blocked_on = CASE WHEN json_valid(blocked_on) \
                  AND json_extract(blocked_on, '$.type') IN ('person', 'automatic') \
                THEN blocked_on END, \
-             error = NULL \
+             error = NULL, total_cost_usd = NULL, total_duration_ms = NULL \
          WHERE id = :id AND status NOT IN ('completed', 'cancelled')",
         named_params![":status": WorkflowRunStatus::Running, ":id": workflow_run_id],
     )?;
