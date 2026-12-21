@@ -451,7 +451,7 @@ pub struct WebConfig {
 /// registered repo. A repo can't set these itself.
 ///
 /// ```toml
-/// [repos.aperture-live-ios]
+/// [repos.ios-app]
 /// trust_hooks = true
 /// isolate_agents = false
 /// short_agent_cache = false
@@ -511,6 +511,7 @@ impl Config {
 /// stall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)
 ///
 /// [queue.pools]
+/// compute = 2    # builds and test suites (#4189); 2 places when unset
 /// simulator = 1
 ///
 /// [[queue.pool_assignments]]
@@ -539,9 +540,10 @@ pub struct QueueConfig {
     #[serde(default = "default_queue_recheck_after_seconds")]
     pub recheck_after_seconds: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in
-    /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, and
-    /// `0` is treated as `1`. The runner reads it when it starts, and `conductor queue pool set`
-    /// changes a size live (#4038). The queue's own pools (`agent`, `check`, `merge`) are refused.
+    /// (`[resources]` in its `pipeline.toml`, #4094). A pool without a size has one place, except
+    /// `compute`, which always exists and has 2 (#4189), and `0` is treated as `1`. The runner
+    /// reads it when it starts, and `conductor queue pool set` changes a size live (#4038). The
+    /// queue's own pools (`agent`, `check`, `merge`) are refused; `compute` may be sized here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pools: BTreeMap<String, u32>,
     /// A running step is `slow` once it takes longer than the p95 of its recent runs times this
@@ -2108,6 +2110,25 @@ mod tests {
     }
 
     #[test]
+    fn the_compute_pool_has_two_places_unless_queue_pools_sizes_it() {
+        use crate::queue::runkon::item::{pool_specs, COMPUTE_POOL};
+        let compute = |config: &QueueConfig| -> Vec<u32> {
+            pool_specs(config)
+                .iter()
+                .filter(|spec| spec.key.as_str() == COMPUTE_POOL)
+                .map(|spec| spec.capacity)
+                .collect()
+        };
+        assert_eq!(compute(&QueueConfig::default()), [2]);
+        let sized = load_text("[queue.pools]\ncompute = 4\n").unwrap();
+        assert_eq!(compute(&sized.queue), [4]);
+        let zero = load_text("[queue.pools]\ncompute = 0\n").unwrap();
+        assert_eq!(compute(&zero.queue), [1]);
+        let other = load_text("[queue.pools]\nsimulator = 3\n").unwrap();
+        assert_eq!(compute(&other.queue), [2]);
+    }
+
+    #[test]
     fn queue_stall_keys_have_defaults_and_can_be_set() {
         let keys = |q: &QueueConfig| {
             (
@@ -2330,15 +2351,15 @@ url = "https://example.com/hook"
     fn test_repos_trust_hooks_parses_and_survives_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[repos.aperture]\ntrust_hooks = true\n").unwrap();
+        std::fs::write(&path, "[repos.ios-app]\ntrust_hooks = true\n").unwrap();
         let config = load_config_from(&path).unwrap();
-        assert!(config.repos["aperture"].trust_hooks);
+        assert!(config.repos["ios-app"].trust_hooks);
         assert!(!config.notify_hooks().is_empty());
         assert!(Config::default().notify_hooks().is_empty());
 
         save_config_to(&Config::default(), &path).unwrap();
         let reread = load_config_from(&path).unwrap();
-        assert!(reread.repos["aperture"].trust_hooks);
+        assert!(reread.repos["ios-app"].trust_hooks);
     }
 
     #[test]

@@ -92,6 +92,7 @@ jobs:
               - 'pipeline/**'
               - 'scripts/release/**'
               - 'scripts/prune-cargo-target.sh'
+              - 'scripts/check-private-names.sh'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - 'conductor-core/src/pipeline/verify_config.rs'

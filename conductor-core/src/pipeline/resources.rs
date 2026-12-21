@@ -11,6 +11,10 @@
 //! definition right before a run stores its snapshot, so the run, its resumes and its child runs
 //! agree. Only a queue's run takes places. The pool's size is `[queue.pools]` in the user's
 //! config, one place by default.
+//!
+//! The pipeline base's CPU-heavy script steps ([`BASE_COMPUTE_STEPS`]) take a place in the
+//! `compute` pool by default (#4189). Those defaults sit below the repo's `[resources]`, which sit
+//! below a workflow file's own `resource`: [`effective_step_resources`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,7 +25,21 @@ use runkon_pool::PoolKey;
 use super::pin::{read_pipeline_toml, PIN_FILE};
 use super::resolve::layered_pipeline_setting;
 use crate::error::Result;
-use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL};
+use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL, COMPUTE_POOL};
+
+/// The pipeline base's CPU-heavy script steps: builds, lints and test suites. Each takes a place
+/// in the `compute` pool unless the repo's `[resources]` or the workflow file names another
+/// ([`effective_step_resources`]).
+pub const BASE_COMPUTE_STEPS: &[&str] = &[
+    "verify",
+    "analyze-lint",
+    "reanalyze-lint",
+    "precheck-tests",
+    "merged-suites",
+    "synced-suites",
+    "fixed-suites",
+    "resolved-suites",
+];
 
 /// Refuse an empty step name and a pool that a step can't name. `agent` may be named, for a
 /// script that must not run beside an agent; the queue's other pools belong to its phases. The
@@ -54,6 +72,27 @@ pub(super) fn validate_resources(
 pub fn step_resources(working_dir: &Path, repo_path: &Path) -> Result<BTreeMap<String, String>> {
     let read = |root: &Path| Ok(read_pipeline_toml(root)?.map(|p| p.resources));
     Ok(layered_pipeline_setting(working_dir, repo_path, read)?.unwrap_or_default())
+}
+
+/// The pools a run's script steps take a place in, by step name: the base defaults
+/// ([`BASE_COMPUTE_STEPS`] in `compute`), with the repo's `[resources]` ([`step_resources`]) over
+/// them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
+/// `pipeline.toml` is an error.
+pub fn effective_step_resources(
+    working_dir: &Path,
+    repo_path: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut resources = base_step_resources();
+    resources.extend(step_resources(working_dir, repo_path)?);
+    Ok(resources)
+}
+
+/// [`BASE_COMPUTE_STEPS`], each in the `compute` pool.
+fn base_step_resources() -> BTreeMap<String, String> {
+    BASE_COMPUTE_STEPS
+        .iter()
+        .map(|step| (step.to_string(), COMPUTE_POOL.to_string()))
+        .collect()
 }
 
 /// Give each `script` step of `def` that `resources` names its pool. A `resource` the workflow
@@ -280,6 +319,41 @@ mod tests {
         assert_eq!(verify(wt.path()), "board");
         write_fixture(wt.path(), PIN_FILE, "[resources]\nverify = \"simulator\"\n");
         assert_eq!(verify(wt.path()), "simulator");
+    }
+
+    #[test]
+    fn the_base_steps_take_compute_unless_the_repo_or_the_file_says_otherwise() {
+        let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let effective = || effective_step_resources(wt.path(), repo.path()).unwrap();
+        let defaults = effective();
+        assert_eq!(defaults.len(), BASE_COMPUTE_STEPS.len());
+        for step in BASE_COMPUTE_STEPS {
+            assert_eq!(defaults[*step], COMPUTE_POOL, "{step}");
+        }
+
+        // The repo's own table wins over a default and adds its own names.
+        write_fixture(
+            repo.path(),
+            PIN_FILE,
+            "[resources]\nverify = \"simulator\"\nbuild = \"board\"\n",
+        );
+        let table = effective();
+        assert_eq!(table["verify"], "simulator");
+        assert_eq!(table["build"], "board");
+        assert_eq!(table["precheck-tests"], COMPUTE_POOL);
+
+        // And a workflow file's own `resource` wins over both.
+        let mut def = def("script verify { run = \"v.sh\" resource = \"x\" }\n \
+             script precheck-tests { run = \"p.sh\" }\n script other { run = \"o.sh\" }");
+        apply_step_resources(&mut def, &table);
+        assert_eq!(
+            pools(&def.body),
+            [
+                ("verify".to_string(), Some("x".to_string())),
+                ("precheck-tests".to_string(), Some(COMPUTE_POOL.to_string())),
+                ("other".to_string(), None),
+            ]
+        );
     }
 
     #[test]

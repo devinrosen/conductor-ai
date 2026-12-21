@@ -1262,7 +1262,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_pool_list",
             "The queue's pools, in which runs and queue items take turns: `agent` (agent steps), \
-             `check` (ticket checks), one `merge:<repo>/<base>` per merge lane and the repos' own. \
+             `check` (ticket checks), one `merge:<repo>/<base>` per merge lane, `compute` (builds \
+             and test suites) and the repos' own. \
              Each of `pools` has `key` (the name the other pool tools take), `id` (for the web \
              routes), `is_pattern`, `capacity` (its places now), `default_capacity` (the \
              config's), `override_capacity` and `override_until` (a size set live, null when there \
@@ -1273,8 +1274,10 @@ fn all_tools() -> Vec<Tool> {
              without an assignment of its own), `repo` (null for all), `runs` (`queue`: the runs \
              the queue starts; `outside`: all others), `pool` (null: they take no place), `source` \
              (`live`, `config` or `built_in`) and `until` (when a live one ends by itself). Of \
-             several that fit a run the most specific counts. Reads only the database, also with \
-             no runner running. Same JSON as `conductor queue pool list --json`.",
+             several that fit a run the most specific counts. `unpooled` lists the running steps \
+             in no pool, oldest first, each with `repo`, `ticket` (null without one), `workflow`, \
+             `run_id`, `step` and `since`. Reads only the database, also with no runner running. \
+             Same JSON as `conductor queue pool list --json`.",
             schema(&[]),
         ),
         Tool::new(

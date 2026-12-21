@@ -311,6 +311,11 @@ pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
     assert!(place.is_some(), "the pool {pool} is full");
 }
 
+/// The step `step` of the run `run_id` has a place in the pool `pool`, which has room for one.
+pub fn give_step_a_place(conn: &Connection, pool: &str, run_id: &str, step: &str) {
+    fill_pool(conn, &PoolKey::new(pool), &Holder::run(run_id, step));
+}
+
 /// The run `run_id` is suspended before `step` until `pool` has a free place, and stands in its
 /// line.
 pub fn suspend_for_place(conn: &Connection, run_id: &str, pool: &PoolKey, step: &str) {

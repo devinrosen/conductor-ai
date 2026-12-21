@@ -362,11 +362,11 @@ fn ticket_worktree(f: &Fixture, id: &str, repo_id: &str, ticket: &Ticket, branch
 #[test]
 fn jira_blocker_is_done_when_its_queue_items_pr_merged_into_the_base() {
     let f = Fixture::new();
-    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let dep = jira_ticket(&f, "alpha", "TKT-1");
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&dep, &item], "feat/x");
-    let blocker = resolve_item(&f.conn, "alpha#MOB-1").unwrap();
+    let blocker = resolve_item(&f.conn, "alpha#TKT-1").unwrap();
     set_state(&f.conn, &blocker.id, QueueState::Parked, Some("refused")).unwrap();
     set_pr_number(&f.conn, &blocker.id, 41).unwrap();
 
@@ -389,22 +389,22 @@ fn jira_blocker_is_done_when_its_queue_items_pr_merged_into_the_base() {
 #[test]
 fn jira_blocker_without_an_item_is_done_when_its_worktree_branch_merged() {
     let f = Fixture::new();
-    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let dep = jira_ticket(&f, "alpha", "TKT-1");
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "feat/x");
-    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/tkt-1-x");
 
-    let wrong_base = FakeLookup::default().merged_branch("alpha", "feat/mob-1-x", "main");
+    let wrong_base = FakeLookup::default().merged_branch("alpha", "feat/tkt-1-x", "main");
     assert_eq!(f.refresh(&wrong_base)[0].item.state, QueueState::Pending);
-    let lookup = FakeLookup::default().merged_branch("alpha", "feat/mob-1-x", "feat/x");
+    let lookup = FakeLookup::default().merged_branch("alpha", "feat/tkt-1-x", "feat/x");
     assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
 }
 
 #[test]
 fn jira_blocker_with_no_pr_or_worktree_waits_without_a_lookup() {
     let f = Fixture::new();
-    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let dep = jira_ticket(&f, "alpha", "TKT-1");
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "main");
@@ -420,11 +420,11 @@ fn jira_blocker_with_no_pr_or_worktree_waits_without_a_lookup() {
 #[test]
 fn jira_blocker_whose_pr_lookup_fails_is_lookup_failed() {
     let f = Fixture::new();
-    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let dep = jira_ticket(&f, "alpha", "TKT-1");
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "main");
-    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/tkt-1-x");
     let lookup = FakeLookup {
         fail: true,
         ..Default::default()
@@ -443,11 +443,11 @@ fn jira_blocker_whose_pr_lookup_fails_is_lookup_failed() {
 #[test]
 fn closed_jira_blocker_with_a_worktree_is_done_without_a_lookup() {
     let f = Fixture::new();
-    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let dep = jira_ticket(&f, "alpha", "TKT-1");
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "main");
-    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/tkt-1-x");
     f.conn
         .execute(
             "UPDATE tickets SET state = 'closed' WHERE id = ?1",
@@ -1627,8 +1627,8 @@ fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
 
 fn branch_prs() -> Vec<serde_json::Value> {
     vec![
-        serde_json::json!({"number": 41, "body": "", "headRefName": "feat/mob-1-x"}),
-        serde_json::json!({"number": 42, "body": "", "headRefName": "feat/mob-2-y"}),
+        serde_json::json!({"number": 41, "body": "", "headRefName": "feat/tkt-1-x"}),
+        serde_json::json!({"number": 42, "body": "", "headRefName": "feat/tkt-2-y"}),
     ]
 }
 
@@ -1642,7 +1642,7 @@ fn merged_pr_of_matches_by_number_or_branch() {
     );
     assert_eq!(
         lookup
-            .merged_pr_of(&repo, None, Some("feat/mob-1-x"), "main")
+            .merged_pr_of(&repo, None, Some("feat/tkt-1-x"), "main")
             .unwrap(),
         Some(41)
     );
@@ -1660,7 +1660,7 @@ fn merged_pr_of_with_a_full_listing_and_no_match_is_an_error() {
         Ok(unrelated_prs(crate::github::MERGED_PR_LIMIT))
     }));
     let err = lookup
-        .merged_pr_of(&gh_repo(), None, Some("feat/mob-1-x"), "main")
+        .merged_pr_of(&gh_repo(), None, Some("feat/tkt-1-x"), "main")
         .unwrap_err();
     assert!(err.to_string().contains("may be missing"), "{err}");
 }

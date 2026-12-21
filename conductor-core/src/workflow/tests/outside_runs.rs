@@ -209,6 +209,23 @@ fn the_repos_resources_do_not_count_for_an_outside_run() {
     assert_eq!(waiters(&e), 0);
 }
 
+/// The base's `compute` defaults (#4189) are for the queue's runs too: an outside run's `verify`
+/// starts while the `compute` pool has no free place.
+#[test]
+fn the_base_compute_defaults_do_not_count_for_an_outside_run() {
+    let e = env();
+    verify_in_a_pool(&e, e.ws.path());
+    std::fs::remove_file(e.ws.path().join(crate::pipeline::pin::PIN_FILE)).unwrap();
+    std::fs::write(e.ws.path().join("go"), "").unwrap();
+    let compute = crate::queue::runkon::item::COMPUTE_POOL;
+    SqlitePoolStore::open(&e.db_path, vec![runkon_pool::PoolSpec::new(compute, 0)]).unwrap();
+
+    let root = execute_workflow_standalone(&outside_params(&e, VERIFY_STEP)).unwrap();
+    assert!(root.all_succeeded);
+    assert_eq!(verifies_started(&e), 1);
+    assert_eq!(waiters(&e), 0);
+}
+
 /// A run that can't be resumed doesn't suspend. Stopping it takes it out of line.
 #[test]
 fn a_run_in_a_temporary_checkout_waits_in_its_process() {

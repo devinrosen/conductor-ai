@@ -201,7 +201,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 1c. Off-diff findings on the PR's own lines become notes (#3665, aperture#640).
+# 1c. Off-diff findings on the PR's own lines become notes (#3665, ios-app#640).
 #
 # An incremental re-review sees only the commits since the last review, so code an
 # earlier commit of this PR added looks unchanged to it, and a reviewer reports it as
@@ -239,7 +239,7 @@ if [ "$(echo "${PRIOR_OUTPUT}" | jq '.off_diff_findings // [] | length')" -gt 0 
 fi
 
 # ---------------------------------------------------------------------------
-# 1d. Reviewers that didn't run (#3665, aperture#452, #519).
+# 1d. Reviewers that didn't run (#3665, ios-app#452, #519).
 #
 # review-pr gates the conditional reviewers on the detect-* steps' markers. If a marker is
 # lost on the way (a renamed output block once made the engine record markers: []), they
@@ -662,7 +662,7 @@ if [ -n "${CARRIED_LINE}" ]; then
 ${CARRIED_LINE}"
 fi
 
-# What this review covered (#3665, aperture#581): the whole PR, or the commits since the
+# What this review covered (#3665, ios-app#581): the whole PR, or the commits since the
 # last review, with the commit and file counts.
 if [ "${SHOW_COVERAGE}" = "true" ]; then
   SCOPE_COMMITS=""
@@ -691,7 +691,7 @@ ${SCOPE_LINE}"
   fi
 fi
 
-# How each blocking finding of the previous round ended (#3665, aperture#641). The previous
+# How each blocking finding of the previous round ended (#3665, ios-app#641). The previous
 # round comes from fetch-previous-round's entry in PRIOR_CONTEXTS, picked as
 # aggregate-reviews.sh picks it (the latest one: inside iterate-pr's loop the contexts hold
 # every earlier iteration).

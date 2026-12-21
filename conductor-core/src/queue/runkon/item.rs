@@ -26,6 +26,12 @@ pub const CHECK_POOL: &str = "check";
 pub const AGENT_POOL: &str = "agent";
 /// The pools of the merges, one per repo and base branch ([`merge_pool`]).
 pub(crate) const MERGE_POOL: &str = "merge";
+/// The pool of the CPU-heavy script steps: builds and test suites (#4189). Its size is
+/// `[queue.pools] compute`, else [`DEFAULT_COMPUTE_PLACES`]. Unlike the queue's own pools it isn't
+/// reserved: `[queue.pools]` sizes it and `[resources]` may name it.
+pub const COMPUTE_POOL: &str = "compute";
+/// The places of the [`COMPUTE_POOL`] when `[queue.pools]` doesn't size it.
+pub const DEFAULT_COMPUTE_PLACES: u32 = 2;
 
 /// Whether `pool` is one of the queue's own pools, which no setting but the queue's sizes.
 pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
@@ -294,27 +300,41 @@ pub fn plan(check: Option<CheckState>) -> Vec<PhaseName> {
 }
 
 /// The size of each pool: one check at a time, `max_concurrent` ticket runs, one merge at a
-/// time per repo and base branch, and what `[queue.pools]` says.
+/// time per repo and base branch, the `compute` pool, and what `[queue.pools]` says.
 pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
+    let compute = PoolKey::new(COMPUTE_POOL);
     let mut specs = vec![
         PoolSpec::new(CHECK_POOL, 1),
         PoolSpec::new(AGENT_POOL, config.max_concurrent.max(1)),
         PoolSpec::new(PoolKey::scoped(MERGE_POOL, "*"), 1),
+        PoolSpec::new(compute.clone(), pool_size(config, &compute)),
     ];
-    specs.extend(config.pools.keys().map(|name| {
-        let pool = PoolKey::new(name.as_str());
-        let size = pool_size(config, &pool);
-        PoolSpec::new(pool, size)
-    }));
+    specs.extend(
+        config
+            .pools
+            .keys()
+            .filter(|name| name.as_str() != COMPUTE_POOL)
+            .map(|name| {
+                let pool = PoolKey::new(name.as_str());
+                let size = pool_size(config, &pool);
+                PoolSpec::new(pool, size)
+            }),
+    );
     specs
 }
 
-/// The size of a pool that isn't the queue's own: what `[queue.pools]` says, else one place.
+/// The size of a pool that isn't the queue's own: what `[queue.pools]` says, else
+/// [`DEFAULT_COMPUTE_PLACES`] for the `compute` pool and one place for any other.
 pub(crate) fn pool_size(config: &QueueConfig, pool: &PoolKey) -> u32 {
+    let default = if pool.as_str() == COMPUTE_POOL {
+        DEFAULT_COMPUTE_PLACES
+    } else {
+        1
+    };
     config
         .pools
         .get(pool.as_str())
-        .map_or(1, |size| (*size).max(1))
+        .map_or(default, |size| (*size).max(1))
 }
 
 /// The pool of the merges into `base_branch` of the repo with slug `repo_slug`:

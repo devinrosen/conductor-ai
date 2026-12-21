@@ -39,7 +39,7 @@ Conductor publishes a hosted relay service (`push.conductor.ai`) that holds the 
 [iOS device]  ←── conductor app receives notification, taps open gate
 ```
 
-The relay is built on [push-it](https://github.com/LivelyVideo/push-it) — an existing Go service that already implements APNs/FCM delivery, multi-platform credential management, device token registration, and automatic token cleanup.
+The relay is built on push-it, an existing Go push service that already implements APNs/FCM delivery, multi-platform credential management, device token registration, and automatic token cleanup.
 
 ---
 

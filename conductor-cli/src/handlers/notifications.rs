@@ -232,7 +232,7 @@ mod tests {
             user,
             repos: vec![
                 RepoListing {
-                    repo: "aperture".into(),
+                    repo: "ios-app".into(),
                     trusted: true,
                     loaded: LoadedRepoHooks {
                         branch: "main".into(),
@@ -273,7 +273,7 @@ mod tests {
         let text = render_hooks(&sample_listing(&sample_user()), false).unwrap();
         assert!(text.contains("worktree.removed  run: ~/x.sh"), "{text}");
         assert!(
-            text.contains("aperture (main@1a2b3c4) \u{2014} trusted"),
+            text.contains("ios-app (main@1a2b3c4) \u{2014} trusted"),
             "{text}"
         );
         assert!(
@@ -295,7 +295,7 @@ mod tests {
         let arr = v.as_array().unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0]["source"], "user");
-        assert_eq!(arr[1]["source"], "repo:aperture");
+        assert_eq!(arr[1]["source"], "repo:ios-app");
         assert_eq!(arr[1]["trusted"], true);
         assert_eq!(arr[2]["trusted"], false);
         assert_eq!(arr[2]["rejected"].as_array().unwrap().len(), 1);

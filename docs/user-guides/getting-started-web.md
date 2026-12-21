@@ -1,6 +1,6 @@
 # Getting Started with the Conductor API Server
 
-This guide covers running `conductor-web`, the API server behind the [iPhone app](https://github.com/devinrosen/conductor-mobile-ios). It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
+This guide covers running `conductor-web`, the API server behind the iPhone app. It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
 
 ## Prerequisites
 
@@ -37,7 +37,7 @@ For anything else, such as registering repos, creating worktrees, syncing ticket
 - **`top_level_only=true`** leaves out child runs, those with a parent run.
 - **`ticket=<text>`** finds runs by ticket, whether the ticket is linked to the run or to its worktree:
   - Digits, with an optional `#` (`41`, or `%2341` in a URL), match a whole number: the ticket's number, the number of a Jira key, or a number in the title. `41` doesn't find 410.
-  - Other text (`MOB-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
+  - Other text (`TKT-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
   - Blank text doesn't filter.
 - **`min_percentile=<0-100>`** finds outliers: finished runs that cost or took more than usual for their workflow. `min_percentile=90` lists the runs whose `cost_percentile` or `duration_percentile` is at least 90. Without a `status`, it lists completed, failed and stopped runs.
 
@@ -141,12 +141,12 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 
 ### The pools
 
-`GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
+`GET /api/pools` lists the queue's [pools](../queue.md#changing-a-pools-size-live) with their sizes, holders and waiters, the same JSON as `conductor queue pool list --json`. Beside `pools` it has `unpooled`: the running steps in no pool, so that a view by pool can show every running ticket ([Every running step's pool](../queue.md#every-running-steps-pool)). `GET /api/pools/{pool}` has one of them. `{pool}` is its `id`: `merge:alpha/main` has the id `merge:alpha~2Fmain`.
 
 - **`PUT /api/pools/{pool}/capacity`** sets a size live, with the body `{"capacity": 2, "until": "2026-12-20T18:00:00Z"}`. Without `until` it lasts until it is reset. `DELETE` on the same path gives the pool its size from the config back. Both are accepted only from localhost (403 otherwise).
 - **Errors** have `code`, `message` and `ids`, unlike those of the other routes: decide by `code`, show `message`.
 - **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes (`error`).
-- **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
+- **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
 - **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. Behind a proxy, [list the proxy's name](#allow-the-tailscale-name-for-the-pool-routes).
 

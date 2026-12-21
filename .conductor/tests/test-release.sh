@@ -3,7 +3,7 @@
 # lib-release-config.sh, check-release-ready.sh, push-release.sh, fetch-release-changes.sh,
 # open-release-pr.sh, release-gate-prompt.sh, record-release-rejection.sh, check-release-head.sh,
 # merge-release.sh, confirm-release-merged.sh and release-done.sh. Then the fixtures under
-# fixtures/release/ show that conductor-mobile-ios's and aperture-live-ios's release processes fit
+# fixtures/release/ show that two downstream iOS repos' release processes fit
 # the hooks and the [release] settings, and the workflow's order puts the head check before a
 # replaceable merge.
 set -uo pipefail
@@ -887,8 +887,8 @@ grep -E '^[[:space:]]*optional' "$WORKFLOWS/release-merge.wf" >/dev/null && fail
 
 # ---------------------------------------------------------------- downstream fixtures
 
-case_begin "conductor-mobile-ios: the iPhone check and the hand steps come from its settings"
-new_release release/1.4.1 "$FIXTURES/conductor-mobile-ios/pipeline.toml"
+case_begin "ios-app-milestone: the iPhone check and the hand steps come from its settings"
+new_release release/1.4.1 "$FIXTURES/ios-app-milestone/pipeline.toml"
 echo '[{"title": "1.4.1"}]' > "$STUB/milestones.json"
 ready BASE_BRANCH=release/1.4.1
 assert_exit 0
@@ -903,24 +903,24 @@ assert_stdout_contains "1. Tag v1.4.1 on main and push the tag."
 assert_stdout_contains "2. Create the GitHub release v1.4.1 from the release PR's notes."
 assert_stdout_contains "3. Close the 1.4.1 milestone."
 
-case_begin "conductor-mobile-ios: the version hook sets only MARKETING_VERSION, once"
+case_begin "ios-app-milestone: the version hook sets only MARKETING_VERSION, once"
 mkdir -p Conductor.xcodeproj
-cp "$FIXTURES/conductor-mobile-ios/project.pbxproj" Conductor.xcodeproj/
+cp "$FIXTURES/ios-app-milestone/project.pbxproj" Conductor.xcodeproj/
 git add -A && git commit -q -m "chore: project"
 before=$(git rev-list --count HEAD)
-STDOUT=$(VERSION=1.4.1 bash "$FIXTURES/conductor-mobile-ios/release-version.sh" 2>&1); EXIT=$?
+STDOUT=$(VERSION=1.4.1 bash "$FIXTURES/ios-app-milestone/release-version.sh" 2>&1); EXIT=$?
 assert_exit 0
 assert_eq "release: 1.4.1" "$(git log -1 --format=%s)" "version commit"
 assert_eq "2" "$(grep -c 'MARKETING_VERSION = 1.4.1;' Conductor.xcodeproj/project.pbxproj)" "MARKETING_VERSION"
 assert_eq "2" "$(grep -c 'CURRENT_PROJECT_VERSION = 1;' Conductor.xcodeproj/project.pbxproj)" "build number"
 assert_eq "Conductor.xcodeproj/project.pbxproj" "$(git diff-tree --no-commit-id --name-only -r HEAD)" "files in the commit"
-STDOUT=$(VERSION=1.4.1 bash "$FIXTURES/conductor-mobile-ios/release-version.sh" 2>&1); EXIT=$?
+STDOUT=$(VERSION=1.4.1 bash "$FIXTURES/ios-app-milestone/release-version.sh" 2>&1); EXIT=$?
 assert_exit 0
 assert_eq "$((before + 1))" "$(git rev-list --count HEAD)" "commits after a second run"
 assert_context_contains "already 1.4.1"
 
-case_begin "aperture-live-ios: an X.Y branch and no GitHub milestone"
-new_release release/2.7 "$FIXTURES/aperture-live-ios/pipeline.toml"
+case_begin "ios-app-fix-version: an X.Y branch and no GitHub milestone"
+new_release release/2.7 "$FIXTURES/ios-app-fix-version/pipeline.toml"
 echo '[]' > "$STUB/milestones.json"
 ready BASE_BRANCH=release/2.7
 assert_exit 0
@@ -929,10 +929,10 @@ assert_jq '.release_check_before_merge == "The 2.7 build has been submitted to t
 assert_jq '.release_after_merge | contains("GitHub Release Actions workflow for 2.7")'
 grep -e milestone "$STUB/calls" >/dev/null && fail "the milestone was looked up"
 
-case_begin "aperture-live-ios: its own release-merge runs merge-release.py; the parent's head check refuses a moved head before it, and confirm-release-merged catches a merge that didn't happen"
-grep -E '^workflow release-merge \{' "$FIXTURES/aperture-live-ios/release-merge.wf" >/dev/null || fail "the fixture doesn't replace release-merge"
+case_begin "ios-app-fix-version: its own release-merge runs merge-release.py; the parent's head check refuses a moved head before it, and confirm-release-merged catches a merge that didn't happen"
+grep -E '^workflow release-merge \{' "$FIXTURES/ios-app-fix-version/release-merge.wf" >/dev/null || fail "the fixture doesn't replace release-merge"
 mkdir -p scripts
-cp "$FIXTURES/aperture-live-ios/merge-release.py" scripts/
+cp "$FIXTURES/ios-app-fix-version/merge-release.py" scripts/
 APPROVED=$(git -C "$ORIGIN" rev-parse release/2.7)
 echo "{\"state\": \"OPEN\", \"headRefOid\": \"2222222222222222222222222222222222222222\", \"baseRefName\": \"main\", \"headRefName\": \"release/2.7\", \"mergeCommit\": null}" > "$STUB/pr.json"
 run_script check-release-head.sh PR_NUMBER=90 REPO=o/r APPROVED_HEAD="$APPROVED" RELEASE_BRANCH=release/2.7 \
@@ -942,7 +942,7 @@ assert_stderr_contains "head moved from the approved"
 log=$(scratch_dir)/merge.log
 jq -c --arg h "$APPROVED" '.headRefOid = $h' "$STUB/pr.json" > "$STUB/x" && mv "$STUB/x" "$STUB/pr.json"
 STDOUT=$(PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" MERGE_RELEASE_LOG="$log" PR_NUMBER=90 REPO=o/r APPROVED_HEAD="$APPROVED" \
-  bash "$FIXTURES/aperture-live-ios/aperture-merge-release.sh" 2>&1); EXIT=$?
+  bash "$FIXTURES/ios-app-fix-version/ios-app-merge-release.sh" 2>&1); EXIT=$?
 assert_exit 0
 assert_marker merged
 assert_eq "merge-release.py --check
