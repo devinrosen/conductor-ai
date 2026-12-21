@@ -5288,7 +5288,10 @@ mod tests {
             for index in FLOW_7_INDEXES {
                 assert!(index_exists(conn, index), "{index}");
             }
-            assert_eq!(count(conn, "SELECT COUNT(*) FROM runkon_wake WHERE id = 1"), 1);
+            assert_eq!(
+                count(conn, "SELECT COUNT(*) FROM runkon_wake WHERE id = 1"),
+                1
+            );
             assert_eq!(
                 read_schema_version(conn).unwrap(),
                 LATEST_SCHEMA_VERSION as i64
@@ -5341,11 +5344,7 @@ mod tests {
             steps_before
         );
         assert_eq!(
-            rows_of(
-                &conn,
-                "workflow_run_steps",
-                &FLOW_7_STEP_COLUMNS.join(", ")
-            ),
+            rows_of(&conn, "workflow_run_steps", &FLOW_7_STEP_COLUMNS.join(", ")),
             vec![vec![None, None, None, None]],
             "the new columns are NULL"
         );

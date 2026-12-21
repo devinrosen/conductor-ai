@@ -25,7 +25,8 @@ use crate::queue::{
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
-    self, database_of_0_35, database_of_0_36, insert_test_repo, make_ticket, open_test_db_file, queue_fixture as fx,
+    self, database_of_0_35, database_of_0_36, insert_test_repo, make_ticket, open_test_db_file,
+    queue_fixture as fx,
 };
 use crate::tickets::TicketSyncer;
 

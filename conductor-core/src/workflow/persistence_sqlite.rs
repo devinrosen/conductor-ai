@@ -19,8 +19,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use chrono::Utc;
-    use runkon_flow::traits::persistence::prelude::*;
     use runkon_flow::dsl::GateKind;
+    use runkon_flow::traits::persistence::prelude::*;
     use runkon_flow::traits::persistence::{
         GateAnswer, GateApprovalState, GateStepInfo, NewRun, NewStep, RunStatusWrite, StepUpdate,
     };
@@ -121,8 +121,15 @@ mod tests {
         let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         let step_id = waiting_gate_step(&p, &run.id, "approval-gate");
         assert_eq!(
-            p.approve_gate(&run.id, &step_id, "human", Some("looks good"), None, Utc::now())
-                .unwrap(),
+            p.approve_gate(
+                &run.id,
+                &step_id,
+                "human",
+                Some("looks good"),
+                None,
+                Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
         let state = p.get_gate_approval(&step_id).unwrap();
@@ -276,8 +283,15 @@ mod tests {
 
         let selections = vec!["item-a".to_string(), "item-b".to_string()];
         assert_eq!(
-            p.approve_gate(&run.id, &step_id, "human", None, Some(&selections), Utc::now())
-                .unwrap(),
+            p.approve_gate(
+                &run.id,
+                &step_id,
+                "human",
+                None,
+                Some(&selections),
+                Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
 
