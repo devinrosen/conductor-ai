@@ -41,6 +41,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-release-config.sh
 source "$(lib_path lib-release-config.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 refuse() { printf 'FLOW_STOP: release not ready: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
@@ -177,7 +179,7 @@ done
 
 # 7. The worktree.
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-  reason "the worktree has uncommitted changes; commit or discard them"
+  reason "the worktree has uncommitted changes; commit or discard them: $(dirty_files --untracked-files=no)"
 else
   HEAD_SHA=$(git rev-parse HEAD)
   if [ "${HEAD_SHA}" = "${START_SHA}" ]; then

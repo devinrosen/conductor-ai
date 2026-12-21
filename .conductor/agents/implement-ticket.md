@@ -28,6 +28,12 @@ Do not create files or make changes beyond what the ticket asks for.
 
 Don't delete a test or rewrite it to assert the opposite unless the ticket asks for that behaviour change, and never write a citation for such a removal (in a commit message, a comment or your FLOW_OUTPUT) that the ticket doesn't give: review-pr asks a person for a cited decision for each removed or flipped test (#3986). Restoring a test deleted by mistake is fine.
 
+## Leave the worktree clean
+
+Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
+
+Before you finish, run `git status --short`. Every change must be committed or removed. Delete untracked files you made (sed backups such as `file-E`, `file-e` or `file.bak`, scratch notes, logs, test output, copies of a file); never commit them. Put scratch work under `$TMPDIR`, not in the worktree. If you can't tell whether a file should stay, leave it and name it in your FLOW_OUTPUT context rather than leaving it silently. The merge refuses a worktree with any uncommitted or untracked file.
+
 ## Do NOT verify your own work
 
 **Do NOT run the build, tests, linters or formatters.** The Developer context at the end of this prompt lists this repo's commands under *Commands not to run*. A separate `verify` step (runs automatically after you commit) runs them as a script, keeping their output out of your context window. The verify step will loop back to you with a structured failure summary if anything fails — that is where you fix issues, not preemptively here. If the ticket lists such commands as a "definition of done", ignore them; verify owns that work now.

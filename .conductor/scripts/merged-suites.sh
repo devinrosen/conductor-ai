@@ -54,6 +54,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-verify-config.sh)" || exit 1
 # shellcheck source=lib-test-when.sh
 source "$(lib_path lib-test-when.sh)" || exit 1
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)" || exit 1
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -88,7 +90,7 @@ emit() {
 unfilled "${BASE}" && fail "no base branch"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 [ -z "$(git status --porcelain)" ] \
-  || refuse "the worktree has uncommitted changes, so the path-triggered suites can't run on ${HEAD_SHA:0:7}"
+  || refuse "the worktree has uncommitted changes, so the path-triggered suites can't run on ${HEAD_SHA:0:7}: $(dirty_files)"
 HEAD=$(git rev-parse HEAD) || fail "could not read the local HEAD"
 [ "${HEAD}" = "${HEAD_SHA}" ] \
   || fail "the local HEAD ${HEAD:0:7} is not the PR head ${HEAD_SHA:0:7}, so the suites would test something else"
