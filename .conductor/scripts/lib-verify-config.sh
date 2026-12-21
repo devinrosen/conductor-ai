@@ -80,6 +80,12 @@
 #                                  # run once the build, lint or single-test command
 #                                  # (vc_fix_checks) that reproduces each failure it fixed.
 #                                  # false: it runs nothing (for a slow build)
+#   [acceptance]                   # the verify-acceptance agent (#4194), in either mode;
+#   probe_copy = ["target"]        # needs conductor 0.37.3+. Build output the agent copies
+#                                  # from the worktree into a probe worktree (one it adds to
+#                                  # build a changed tree) before the probe's first build.
+#                                  # Paths relative to the repo root; no `..`, globs or .git;
+#                                  # a trailing / is dropped. Default: none, copy nothing
 #   [[test_pattern]]               # review-pr's detect-removed-tests (#3986), in either mode:
 #   paths = ["**/*.kt"]            # a test declaration to recognise, on top of the built-in
 #   pattern = '@Test\s+fun\s+(\w+)' # Rust, Swift and JS/TS ones, in files matching the
@@ -127,6 +133,7 @@
 #                         prints `label<TAB>command` lines with unique check labels
 #   VC_FIX_RUN_CHECKS     1 unless [fix] run_checks = false, then 0; vc_fix_checks prints
 #                         the commands fix-verify may run
+#   VC_ACCEPTANCE_PROBE_COPY  newline list, the [acceptance] probe_copy paths
 #   VC_TEST_PATTERNS      lines `path<TAB>pattern`, one per [[test_pattern]] glob
 # vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo; a no-op setting
 # VC_CRATES empty in command mode) then sets
@@ -197,6 +204,7 @@ vc_load() {
   VC_CMD_LINT=""
   VC_CMD_FIX=""
   VC_FIX_RUN_CHECKS=1
+  VC_ACCEPTANCE_PROBE_COPY=""
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
 

@@ -669,4 +669,44 @@ pattern = 'fun \w+'" 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
 assert_eq 'rc=1
 .conductor/verify.toml:3: [[test_pattern]] `pattern` needs a capture group, the test name: (...)' "$STDOUT" "no group"
 
+
+# --- [acceptance] probe_copy (#4194) ------------------------------------------------------
+
+case_begin "vc_load: [acceptance] probe_copy sets VC_ACCEPTANCE_PROBE_COPY, in either mode"
+lc '[acceptance]
+probe_copy = ["target", "build/DerivedData/"]' 'vc_load; echo "rc=$?"; printf "[%s]\n" "$VC_ACCEPTANCE_PROBE_COPY"'
+assert_eq "rc=0
+[target
+build/DerivedData]" "$STDOUT" "cargo mode"
+lc '[commands]
+build = "make"
+
+[acceptance]
+probe_copy = ["DerivedData"]' 'vc_load; echo "rc=$? mode=$VC_COMMAND_MODE [$VC_ACCEPTANCE_PROBE_COPY]"'
+assert_eq "rc=0 mode=1 [DerivedData]" "$STDOUT" "command mode"
+
+case_begin "vc_load: without [acceptance] VC_ACCEPTANCE_PROBE_COPY is empty"
+lc 'crates = ["alpha"]' 'vc_load; echo "rc=$? [$VC_ACCEPTANCE_PROBE_COPY]"'
+assert_eq "rc=0 []" "$STDOUT" "no table"
+lc NONE 'VC_ACCEPTANCE_PROBE_COPY=stale; vc_load; echo "rc=$? [$VC_ACCEPTANCE_PROBE_COPY]"'
+assert_eq "rc=0 []" "$STDOUT" "no file resets it"
+
+case_begin "vc_load: a malformed probe_copy is a config error naming the line"
+lc '[acceptance]
+probe_copy = "target"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"; echo "[$VC_ACCEPTANCE_PROBE_COPY]"'
+assert_eq 'rc=1
+.conductor/verify.toml:2: `probe_copy` must be an array of strings, like ["a", "b"]
+[]' "$STDOUT" "not an array"
+lc '[acceptance]
+probe_copy = [
+  "target",
+  "../elsewhere",
+]' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq 'rc=1
+.conductor/verify.toml:4: probe_copy entries are paths relative to the repo root (no .., globs or .git), got `../elsewhere`' "$STDOUT" "dot-dot"
+lc '[acceptance]
+probe_env = { CARGO_TARGET_DIR = "target" }' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq 'rc=1
+.conductor/verify.toml:2: unknown key `probe_env` in [acceptance]' "$STDOUT" "unknown key"
+
 finish
