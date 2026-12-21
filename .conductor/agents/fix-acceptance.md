@@ -42,6 +42,12 @@ Also decline when the fix would have to change a file in the list under "Never".
 - Edit, comment on or close the issue, or comment on, push, merge or close the PR. The next steps push the fix and post what you changed.
 - Install binaries over the user's own, or touch real data: follow the recipe's data-safety rules.
 
+## Leave the worktree clean
+
+Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
+
+Before you finish, run `git status --short`. Every change must be committed or removed. Delete untracked files you made (sed backups such as `file-E`, `file-e` or `file.bak`, scratch notes, logs, test output, copies of a file); never commit them. Put scratch work under `$TMPDIR`, not in the worktree. If you can't tell whether a file should stay, leave it and name it in your `summary` rather than leaving it silently. The merge refuses a worktree with any uncommitted or untracked file.
+
 ## Finish
 
 Return `fixed: true` with `fixes` (one entry per failure or defect you fixed) and `test_changes`, or `fixed: false` with `reason` and nothing committed. `summary` says what you fixed or why you declined, in one or two sentences.

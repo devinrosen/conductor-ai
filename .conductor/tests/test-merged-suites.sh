@@ -248,6 +248,22 @@ echo dirty > ui/NewTests.swift
 run_suites report
 assert_exit 1
 assert_stderr_contains "FLOW_STOP: not merged: the worktree has uncommitted changes"
+assert_stderr_contains '`ui/NewTests.swift`'
+assert_eq "" "$(calls)" "suite runs"
+
+case_begin "an untracked sed backup is refused, named and marked; another untracked file is named unmarked (#4142)"
+new_repo
+commit_file "$repo" src/a.rs "fn a() {}" "feat: a tracked file"
+FROM=$(git rev-parse HEAD)
+base_moves ui/NewTests.swift
+echo "fn a() {}" > src/a.rs-E
+echo note > notes.txt
+run_suites report
+assert_exit 1
+assert_stderr_contains "FLOW_STOP: not merged: the worktree has uncommitted changes"
+assert_stderr_contains '`src/a.rs-E` (untracked; likely a `sed -i` backup of `src/a.rs`: delete it)'
+assert_stderr_contains '`notes.txt` (untracked)'
+case "$STDERR" in *'`notes.txt` (untracked; likely'*) fail "notes.txt marked as a sed backup: $STDERR" ;; esac
 assert_eq "" "$(calls)" "suite runs"
 
 case_begin "a local HEAD other than HEAD_SHA fails"

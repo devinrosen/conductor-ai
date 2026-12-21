@@ -18,6 +18,12 @@ Precheck report: {{prior_context}}
 
 Do NOT run the build, tests, linters or formatters (the Developer context at the end of this prompt lists this repo's commands under *Commands not to run*). The precheck and verify steps run after you and check your fix.
 
+## Leave the worktree clean
+
+Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
+
+Before you finish, run `git status --short`. Every change must be committed or removed. Delete untracked files you made (sed backups such as `file-E`, `file-e` or `file.bak`, scratch notes, logs, test output, copies of a file); never commit them. Put scratch work under `$TMPDIR`, not in the worktree. If you can't tell whether a file should stay, leave it and name it in your FLOW_OUTPUT context rather than leaving it silently. The merge refuses a worktree with any uncommitted or untracked file.
+
 ## Finish
 
 Commit the fixes. The subject is a conventional commit line naming what it fixed, with the ticket reference the Developer context's *Commit subjects* gives, for example `test(parser): add the strict field to Options test literals`.

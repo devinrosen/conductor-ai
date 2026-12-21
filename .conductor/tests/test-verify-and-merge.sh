@@ -3768,6 +3768,7 @@ echo x > left.txt
 run_sync
 assert_refused
 assert_stderr_contains "uncommitted changes"
+assert_stderr_contains '`left.txt` (untracked)'
 rm left.txt
 set_pr '.state = "CLOSED"'
 run_sync
@@ -3910,6 +3911,7 @@ echo x > left.txt
 run_push_merge
 assert_refused
 assert_stderr_contains "uncommitted changes"
+assert_stderr_contains '`left.txt` (untracked)'
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 
 case_begin "push-base-merge: a PR head that changed while the conflicts were resolved is refused"
@@ -4059,6 +4061,9 @@ echo y >> shared.txt
 run_fix check PRIOR_OUTPUT="$FIXED_OUT"
 assert_fix_refused
 assert_stderr_contains "the fix left uncommitted changes"
+# Named, so the list was taken before refuse cleaned the checkout (#4142).
+assert_stderr_contains '`left.txt` (untracked)'
+assert_stderr_contains '`shared.txt`'
 [ ! -e left.txt ] || fail "an untracked file is left"
 
 case_begin "acceptance-fix check: a merge commit stops (#3876)"

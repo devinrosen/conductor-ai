@@ -40,6 +40,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-git-retry.sh)"
 # shellcheck source=lib-base-merge.sh
 source "$(lib_path lib-base-merge.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -108,7 +110,7 @@ if [ "${STATE}" = "MERGED" ]; then
 fi
 
 [ -z "$(git status --porcelain)" ] \
-  || refuse "the worktree has uncommitted changes, so ${BASE_BRANCH} can't be merged into the branch"
+  || refuse "the worktree has uncommitted changes, so ${BASE_BRANCH} can't be merged into the branch: $(dirty_files)"
 
 FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
   || fail "could not fetch origin/${BASE_BRANCH}: ${FETCH_ERR}"
