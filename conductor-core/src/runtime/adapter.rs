@@ -211,6 +211,8 @@ impl RuntimeEventSink for SqliteHostAdapter {
             RuntimeEvent::Failed { error, session_id } => self.with_terminal_write(|mgr| {
                 mgr.update_run_failed_with_session(run_id, &error, session_id.as_deref())
             }),
+            // Tool calls (runkon 0.22) and any later event: conductor records none of them.
+            _ => Ok(()),
         };
 
         if let Err(ref e) = result {
@@ -317,6 +319,8 @@ fn event_label(event: &RuntimeEvent) -> &'static str {
         RuntimeEvent::Tokens { .. } => "Tokens",
         RuntimeEvent::Completed { .. } => "Completed",
         RuntimeEvent::Failed { .. } => "Failed",
+        RuntimeEvent::ToolCallStarted { .. } | RuntimeEvent::ToolCallEnded { .. } => "ToolCall",
+        _ => "Other",
     }
 }
 

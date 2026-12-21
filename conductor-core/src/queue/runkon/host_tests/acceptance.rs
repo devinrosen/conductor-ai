@@ -356,6 +356,7 @@ impl Engines {
                 timeout_secs: None,
                 options: Vec::new(),
             }),
+            script: None,
         };
         let step_id = self.store.insert_step(step, now).unwrap();
         let waits = StepUpdate {
