@@ -111,8 +111,8 @@ probe
 echo "cold=$cold probe=$PROBE_COUNT"
 assert_eq "target " "$PROBE_COPIED" "copied paths"
 [ "$PROBE_COUNT" -lt "$cold" ] || fail "the probe compiled $PROBE_COUNT crates, not fewer than the cold $cold"
-printf '%s\n' "$PROBE_LOG" | grep -q '^ *Compiling app ' || fail "app was not recompiled after the edit: $PROBE_LOG"
-printf '%s\n' "$PROBE_LOG" | grep -q '^ *Compiling lib' && fail "an outside crate was recompiled: $PROBE_LOG"
+grep -q '^ *Compiling app ' <<< "$PROBE_LOG" || fail "app was not recompiled after the edit: $PROBE_LOG"
+grep -q '^ *Compiling lib' <<< "$PROBE_LOG" && fail "an outside crate was recompiled: $PROBE_LOG"
 changed=$(find "$REPO/target" -newer "$mark" | head -n 5)
 assert_eq "" "$changed" "files the probe changed in the repo's own target"
 assert_eq 1 "$(git -C "$REPO" worktree list | wc -l | tr -d ' ')" "worktrees after cleanup"
