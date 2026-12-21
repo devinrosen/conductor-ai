@@ -12,7 +12,8 @@
 //!
 //! The milestone queue is changed by its runner, the CLI and the MCP server. [`QueueWatcher`]
 //! compares it with the previous tick, in memory only: a client that connects fetches the queue
-//! anyway. [`PoolKeeper`] does the same for the pools the workflows use.
+//! anyway. [`PoolKeeper`] does the same for the pools the workflows use, and for the running
+//! steps in no pool (#4189).
 
 use std::collections::HashSet;
 
@@ -25,6 +26,7 @@ use conductor_core::notify::{
     NOTIFY_MAX_AGE_SECS,
 };
 use conductor_core::queue::assignments::{list_assignments, Assignment};
+use conductor_core::queue::step_pools::unpooled_keys_now;
 use conductor_core::queue::{self, outside, runner, QueueStatus};
 use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
@@ -249,12 +251,14 @@ const ENSURE_AGAIN_SECS: i64 = 30;
 #[derive(Default)]
 pub struct PoolKeeper {
     last: Option<Vec<Assignment>>,
+    /// The running steps in no pool, by run, step and start, as `GET /api/pools` lists them.
+    unpooled: Option<HashSet<(String, String, String)>>,
     started: Option<DateTime<Utc>>,
 }
 
 impl PoolKeeper {
-    /// The event to emit when an assignment changed, also because its time ended. The first poll
-    /// only records them.
+    /// The event to emit when an assignment changed, also because its time ended, or when a step
+    /// in no pool started or ended. The first poll only records them.
     pub fn poll(
         &mut self,
         conn: &Connection,
@@ -276,7 +280,20 @@ impl PoolKeeper {
         let assignments = list_assignments(conn, &config.queue, now)?;
         let changed = self.last.as_ref().is_some_and(|last| *last != assignments);
         self.last = Some(assignments);
-        Ok(changed.then_some(ConductorEvent::PoolsChanged {}))
+        // A failed read is logged and changes nothing, so it can't hide an assignment's change.
+        let steps_changed = match unpooled_keys_now(conn) {
+            Ok(steps) => {
+                let steps: HashSet<_> = steps.into_iter().collect();
+                let changed = self.unpooled.as_ref().is_some_and(|last| *last != steps);
+                self.unpooled = Some(steps);
+                changed
+            }
+            Err(e) => {
+                tracing::warn!("pools_changed: reading the unpooled steps failed: {e}");
+                false
+            }
+        };
+        Ok((changed || steps_changed).then_some(ConductorEvent::PoolsChanged {}))
     }
 }
 
@@ -767,5 +784,55 @@ mod tests {
         assert!(!poll(2));
         assert!(poll(61));
         assert!(!poll(62));
+    }
+
+    /// A step in no pool that starts or ends changes `unpooled` in `GET /api/pools`, so it gives
+    /// one event (#4189).
+    #[test]
+    fn a_step_in_no_pool_that_starts_or_ends_gives_one_event() {
+        let (_tmp, conn) = open();
+        let config = Config::default();
+        let now = Utc::now();
+        let mut keeper = PoolKeeper::default();
+        let mut poll = |seconds: i64| {
+            let at = now + Duration::seconds(seconds);
+            let event = keeper.poll(&conn, &config, at).unwrap();
+            matches!(event, Some(ConductorEvent::PoolsChanged {}))
+        };
+        assert!(!poll(0), "the first poll only looks");
+
+        let run = conductor_core::workflow::create_workflow_run(
+            &conn,
+            "wf",
+            Some("w1"),
+            "ar1",
+            false,
+            "manual",
+            None,
+        )
+        .unwrap();
+        conductor_core::workflow::update_workflow_status(
+            &conn,
+            &run.id,
+            conductor_core::workflow::WorkflowRunStatus::Running,
+            None,
+            None,
+        )
+        .unwrap();
+        let step =
+            conductor_core::workflow::insert_step(&conn, &run.id, "lint", "script", false, 0, 0)
+                .unwrap();
+        let set = |status: WorkflowStepStatus| {
+            conductor_core::workflow::update_step_status(
+                &conn, &step, status, None, None, None, None, None,
+            )
+            .unwrap();
+        };
+        set(WorkflowStepStatus::Running);
+        assert!(poll(2));
+        assert!(!poll(4));
+        set(WorkflowStepStatus::Completed);
+        assert!(poll(6));
+        assert!(!poll(8));
     }
 }

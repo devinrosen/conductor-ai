@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
+use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, GateAnswer, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
@@ -706,16 +707,28 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
 }
 
 /// `workflow active --json`: the active runs, each with its one wait in `wait` (`null` when it
-/// waits on nothing), and the runs that go on after a usage reset.
+/// waits on nothing) and its running and waiting steps in `active_steps`, each with its `pool`
+/// (`null` when it is in none, #4189), and the runs that go on after a usage reset.
 fn active_json(
     conn: &Connection,
     runs: &[ConductorWorkflowRun],
     pending: &[ConductorWorkflowRun],
 ) -> Result<serde_json::Value> {
     let waits = RunWaits::new();
+    let ids: Vec<&str> = runs.iter().chain(pending).map(|r| r.id.as_str()).collect();
+    let steps = conductor_core::workflow::get_active_steps_for_runs(conn, &ids)?;
+    let pools = StepPools::now_if(conn, !steps.is_empty())?;
     let with_wait = |run: &ConductorWorkflowRun| -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(run)?;
         value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
+        let active = steps.get(&run.id).into_iter().flatten();
+        let active = active.map(|step| -> Result<serde_json::Value> {
+            let mut step_value = serde_json::to_value(step)?;
+            let pool = pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
+            step_value["pool"] = serde_json::to_value(pool)?;
+            Ok(step_value)
+        });
+        value["active_steps"] = serde_json::Value::Array(active.collect::<Result<_>>()?);
         Ok(value)
     };
     let list =
@@ -1449,6 +1462,15 @@ pub fn handle_workflow(
                     }
 
                     let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
+                    let is_active = |step: &conductor_core::workflow::WorkflowRunStep| {
+                        use conductor_core::workflow::WorkflowStepStatus;
+                        matches!(
+                            step.status,
+                            WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
+                        )
+                    };
+                    // The pool of each running or waiting step (#4189), read once.
+                    let pools = StepPools::now_if(conn, steps.iter().any(is_active))?;
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {
@@ -1459,6 +1481,11 @@ pub fn handle_workflow(
                                     print!("  ended: {ended}");
                                 }
                                 println!();
+                            }
+                            if is_active(step) {
+                                let pool =
+                                    pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
+                                println!("        pool: {}", pool.as_deref().unwrap_or("none"));
                             }
                             if let Some(line) = step_gate_line(step) {
                                 println!("{line}");
@@ -2192,7 +2219,9 @@ mod render_tests {
 #[cfg(test)]
 mod active_tests {
     use super::*;
-    use conductor_core::test_helpers::{insert_test_repo, insert_test_wf_run, setup_db};
+    use conductor_core::test_helpers::{
+        insert_test_repo, insert_test_wf_run, insert_test_wf_step, setup_db,
+    };
 
     /// A run that waits for a place names its pool and step (#4094); one that works waits on
     /// nothing.
@@ -2202,6 +2231,15 @@ mod active_tests {
         insert_test_repo(&conn, "repo1", "alpha", "/tmp/alpha");
         insert_test_wf_run(&conn, "waits", "ticket-to-pr", "waiting", None);
         insert_test_wf_run(&conn, "works", "ticket-to-pr", "running", None);
+        insert_test_wf_run(&conn, "free", "review-pr", "running", None);
+        let started = "2026-12-21T10:00:00Z";
+        insert_test_wf_step(
+            &conn, "s1", "works", "verify", "script", "running", 0, started, None, None,
+        );
+        insert_test_wf_step(
+            &conn, "s2", "free", "lint", "script", "running", 0, started, None, None,
+        );
+        conductor_core::queue::give_step_a_place(&conn, "compute", "works", "verify");
         let item = conductor_core::queue::insert_item(&conn, "repo1", "1");
         conductor_core::queue::edit_item(&conn, &item, |item| {
             item.state = conductor_core::queue::QueueState::Gated;
@@ -2210,7 +2248,7 @@ mod active_tests {
         .unwrap();
         conductor_core::queue::suspend_for_slot(&conn, "waits", "fix-verify");
 
-        let runs = ["waits", "works"].map(|id| {
+        let runs = ["waits", "works", "free"].map(|id| {
             conductor_core::workflow::get_workflow_run(&conn, id)
                 .unwrap()
                 .unwrap()
@@ -2229,6 +2267,12 @@ mod active_tests {
         );
         assert!(json["runs"][1]["wait"].is_null());
         assert_eq!(json["pending_usage_resumes"], serde_json::json!([]));
+        // Each active step says its pool, `null` when it is in none (#4189).
+        let step = |run: usize| json["runs"][run]["active_steps"][0].clone();
+        assert_eq!(step(1)["step_name"], "verify");
+        assert_eq!(step(1)["pool"], "compute");
+        assert_eq!(step(2)["step_name"], "lint");
+        assert_eq!(step(2)["pool"], serde_json::Value::Null);
 
         let waits = RunWaits::new();
         assert_eq!(

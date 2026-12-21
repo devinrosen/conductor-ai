@@ -112,7 +112,10 @@ fn queue_pools() {
 
     let ops = pools::open_pools_of(&conn).unwrap();
     let list = pools::list_pools(&ops, chrono::Utc::now()).unwrap();
-    let list = serde_json::to_value(&list).unwrap();
+    let mut list = serde_json::to_value(&list).unwrap();
+    // The running steps in no pool (#4189) have tests of their own; the golden is runkon's list.
+    let unpooled = list.as_object_mut().unwrap().remove("unpooled");
+    assert_eq!(unpooled, Some(serde_json::json!([])));
     goldens.check("pools", "the queue's pools", &list);
     goldens.finish();
     assert_every_field_seen("the queue's pools", &[&list], &[]);
@@ -131,7 +134,9 @@ fn pool_assignments() {
     let overview = pools::pool_overview(&conn, &queue, chrono::Utc::now()).unwrap();
     let mut overview = serde_json::to_value(&overview).unwrap();
     assert!(overview["pools"].is_array(), "the pools are beside them");
+    assert!(overview["unpooled"].is_array(), "and the steps in no pool");
     overview.as_object_mut().unwrap().remove("pools");
+    overview.as_object_mut().unwrap().remove("unpooled");
     goldens.check("pool-assignments", "the pools' workflows", &overview);
     goldens.finish();
     assert_every_field_seen("the pools' workflows", &[&overview], &[]);

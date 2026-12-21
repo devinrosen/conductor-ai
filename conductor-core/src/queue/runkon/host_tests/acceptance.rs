@@ -21,7 +21,7 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _};
 use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
 use rusqlite::{named_params, Connection};
 
-use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL};
+use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL, COMPUTE_POOL};
 use super::super::pool_store::RunPoolStore;
 use super::super::run_loop::{self, Started};
 use super::super::{DriverReport, QueueDriver, QueueLauncher, RunRequest};
@@ -1508,6 +1508,135 @@ fn a_merge_that_waits_for_the_simulator_says_so_and_keeps_its_place() {
     assert_eq!(w.engines.resumes_of(&merge), [granted(simulator.clone())]);
     assert_eq!(w.engines.holders(&simulator), [merge.as_str()]);
     assert_eq!(waits_for(&w, &merges), None);
+    w.engines.finish(&merge);
+    w.settle();
+    assert_eq!(w.item(&merges).state, QueueState::Merged);
+}
+
+/// The pool of the base's CPU-heavy script steps (#4189). Nobody sized it: it has 2 places.
+fn compute() -> PoolKey {
+    PoolKey::new(COMPUTE_POOL)
+}
+
+/// The holders of `pool`, in order of their ids.
+fn sorted_holders(w: &World, pool: &PoolKey) -> Vec<String> {
+    let mut holders = w.engines.holders(pool);
+    holders.sort();
+    holders
+}
+
+/// Two runs verify at once and a third one waits for a `compute` place, without an engine and
+/// with no place of its own, until one of the first two's verify ends.
+#[test]
+fn a_third_verify_waits_for_a_compute_place() {
+    let w = World::new(3);
+    let compute = compute();
+    let ids = ["1", "2", "3"].map(|n| w.add(n));
+    w.settle();
+    let [one, two, three] = ids.each_ref().map(|id| w.run_of(id));
+    assert!(w.engines.enter_pool(&one, "verify", Some(&compute)));
+    assert!(w.engines.enter_pool(&two, "verify", Some(&compute)));
+    assert!(!w.engines.enter_pool(&three, "verify", Some(&compute)));
+    w.settle();
+
+    assert_eq!(w.engines.pool(&compute).unwrap().capacity, 2);
+    let mut both = vec![one.clone(), two.clone()];
+    both.sort();
+    assert_eq!(sorted_holders(&w, &compute), both);
+    assert!(!w.engines.is_live(&three), "nothing runs while it waits");
+    assert_eq!(w.status(&three), WorkflowRunStatus::Waiting);
+    let says = waits_for(&w, &ids[2]);
+    assert_eq!(says.as_deref(), Some("waiting for compute (verify)"));
+    // It gave its agent place back before it asked for `compute`.
+    assert_eq!(w.engines.holders(&agent_pool()), Vec::<String>::new());
+
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&three), [granted(compute.clone())]);
+    let mut now_both = vec![two, three];
+    now_both.sort();
+    assert_eq!(sorted_holders(&w, &compute), now_both);
+    assert_eq!(waits_for(&w, &ids[2]), None);
+}
+
+/// No deadlock between `agent` and `compute` (#4189): a run has at most one place of its own and
+/// gives it back before it asks for the next. One waiting for `compute` holds no `agent` place,
+/// so another ticket's run takes that, and one waiting for `agent` holds no `compute` place.
+#[test]
+fn a_run_waiting_for_compute_holds_no_agent_place() {
+    let w = World::new(1);
+    let (compute, agent) = (compute(), agent_pool());
+    let ids = ["1", "2", "3", "4"].map(|n| w.add(n));
+    w.settle();
+    let one = w.run_of(&ids[0]);
+    assert!(w.engines.enter_pool(&one, "verify", Some(&compute)));
+    w.settle();
+    let two = w.run_of(&ids[1]);
+    assert!(w.engines.enter_pool(&two, "verify", Some(&compute)));
+    w.settle();
+    let three = w.run_of(&ids[2]);
+    assert_eq!(w.engines.holders(&agent), [three.as_str()]);
+
+    // It leaves `implement` for `verify`: its agent place goes to the fourth ticket's run.
+    assert!(!w.engines.enter_pool(&three, "verify", Some(&compute)));
+    w.settle();
+    let four = w.run_of(&ids[3]);
+    assert_eq!(w.engines.holders(&agent), [four.as_str()]);
+    assert!(!w.engines.has_place(&three));
+    let says = waits_for(&w, &ids[2]);
+    assert_eq!(says.as_deref(), Some("waiting for compute (verify)"));
+
+    // A verify ends: the waiting one gets `compute`, and its fix then waits for `agent` with no
+    // `compute` place, which the other verify's run can take.
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&three), [granted(compute.clone())]);
+    assert!(!w.engines.enter(&three, "fix-verify"));
+    w.settle();
+    assert_eq!(w.engines.holders(&compute), [two.as_str()]);
+    assert_eq!(w.engines.holders(&agent), [four.as_str()]);
+    assert!(w.engines.enter_pool(&one, "verify", Some(&compute)));
+
+    w.engines.leave(&four);
+    w.settle();
+    assert_eq!(
+        w.engines.resumes_of(&three),
+        [granted(compute.clone()), granted(agent.clone())]
+    );
+    assert_eq!(w.engines.holders(&agent), [three.as_str()]);
+}
+
+/// A merge holds its merge place, the one place held while waiting, and waits for `compute`
+/// for its suites. No `compute` holder waits for a merge place, so a ticket run's verify ending
+/// lets it go on.
+#[test]
+fn a_merge_that_waits_for_compute_goes_on_when_a_verify_ends() {
+    let w = World::new(3);
+    let compute = compute();
+    let [merges, a, b] = ["1", "2", "3"].map(|n| w.add(n));
+    w.settle();
+    let [run_a, run_b] = [&a, &b].map(|id| w.run_of(id));
+    assert!(w.engines.enter_pool(&run_a, "verify", Some(&compute)));
+    assert!(w.engines.enter_pool(&run_b, "verify", Some(&compute)));
+    w.finish_run(&merges);
+    w.settle();
+    let merge = w.merge_run_of(&merges);
+    assert!(!w
+        .engines
+        .enter_pool(&merge, "merged-suites", Some(&compute)));
+    w.settle();
+
+    let merge_place = merge_pool("alpha", "main");
+    assert_eq!(w.engines.holders(&merge_place), [merges.as_str()]);
+    let says = waits_for(&w, &merges);
+    assert_eq!(says.as_deref(), Some("waiting for compute (merged-suites)"));
+
+    w.engines.leave(&run_a);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&merge), [granted(compute.clone())]);
+    let mut holders = vec![merge.clone(), run_b];
+    holders.sort();
+    assert_eq!(sorted_holders(&w, &compute), holders);
     w.engines.finish(&merge);
     w.settle();
     assert_eq!(w.item(&merges).state, QueueState::Merged);

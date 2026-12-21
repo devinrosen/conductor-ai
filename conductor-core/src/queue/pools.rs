@@ -22,6 +22,7 @@ pub use runkon_ops::{
 use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
 use super::pause::parse_length;
 use super::runkon::item::AGENT_POOL;
+use super::step_pools::{unpooled_steps, UnpooledStep};
 use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
@@ -33,6 +34,10 @@ use crate::waits::root_run_id;
 pub struct PoolList {
     /// Every pool in use, and every key and pattern with a size, each once, ordered by key.
     pub pools: Vec<PoolView>,
+    /// The running steps in no pool, oldest first (#4189), so that a view by pool accounts for
+    /// every running ticket. Empty from [`list_pools`], which has no database to read them from.
+    #[serde(default)]
+    pub unpooled: Vec<UnpooledStep>,
 }
 
 /// Every pool, and which workflows use which: `conductor queue pool list --json`.
@@ -106,25 +111,58 @@ fn holder_label(conn: &Connection, config: &Config, holder: &Holder) -> Option<S
                 run_id.clone()
             });
             let about = run_about(conn, config, &root);
-            match (ticket_of(&about), about.workflow, about.repo) {
-                (Some(ticket), Some(workflow), _) => Some(format!("{ticket} ({workflow})")),
-                (Some(ticket), None, _) => Some(ticket),
-                (None, Some(workflow), Some(repo)) => Some(format!("{workflow} in {repo}")),
-                (None, workflow, _) => workflow,
-            }
+            run_label(
+                about.repo.as_deref(),
+                about.ticket.as_deref(),
+                about.workflow.as_deref(),
+            )
         }
     }
 }
 
-fn ticket_of(about: &RequestAbout) -> Option<String> {
-    let (repo, ticket) = (about.repo.as_ref()?, about.ticket.as_ref()?);
-    Some(format!("{repo}#{ticket}"))
+/// How a run is named: `alpha#41 (ticket-to-pr)`, or `ticket-to-pr in alpha` without a ticket,
+/// or the workflow alone. `None` when no workflow is known and there is no ticket.
+pub(crate) fn run_label(
+    repo: Option<&str>,
+    ticket: Option<&str>,
+    workflow: Option<&str>,
+) -> Option<String> {
+    match (ticket_name(repo, ticket), workflow, repo) {
+        (Some(ticket), Some(workflow), _) => Some(format!("{ticket} ({workflow})")),
+        (Some(ticket), None, _) => Some(ticket),
+        (None, Some(workflow), Some(repo)) => Some(format!("{workflow} in {repo}")),
+        (None, workflow, _) => workflow.map(str::to_string),
+    }
 }
 
-/// Every pool at `now`.
+fn ticket_of(about: &RequestAbout) -> Option<String> {
+    ticket_name(about.repo.as_deref(), about.ticket.as_deref())
+}
+
+/// `alpha#41`: the ticket in its repo.
+fn ticket_name(repo: Option<&str>, ticket: Option<&str>) -> Option<String> {
+    Some(format!("{}#{}", repo?, ticket?))
+}
+
+/// Every pool at `now`, without the running steps in no pool.
 pub fn list_pools(pools: &PoolOps, now: DateTime<Utc>) -> Result<PoolList> {
     Ok(PoolList {
         pools: pools.list(now)?,
+        unpooled: Vec::new(),
+    })
+}
+
+/// Every pool at `now`, and the running steps on `conn`'s database that are in none.
+pub fn list_pools_with_steps(
+    conn: &Connection,
+    pools: &PoolOps,
+    now: DateTime<Utc>,
+) -> Result<PoolList> {
+    let views = pools.list(now)?;
+    let unpooled = unpooled_steps(conn, &views)?;
+    Ok(PoolList {
+        pools: views,
+        unpooled,
     })
 }
 
@@ -135,7 +173,7 @@ pub fn pool_overview(
     now: DateTime<Utc>,
 ) -> Result<PoolOverview> {
     Ok(PoolOverview {
-        pools: list_pools(&open_pools_of(conn)?, now)?,
+        pools: list_pools_with_steps(conn, &open_pools_of(conn)?, now)?,
         assignments: list_assignments(conn, config, now)?,
     })
 }
@@ -293,6 +331,28 @@ impl From<OpError> for ConductorError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_is_named_by_its_ticket_workflow_and_repo() {
+        let label = super::run_label;
+        assert_eq!(
+            label(Some("alpha"), Some("41"), Some("ticket-to-pr")).as_deref(),
+            Some("alpha#41 (ticket-to-pr)")
+        );
+        assert_eq!(
+            label(Some("alpha"), Some("41"), None).as_deref(),
+            Some("alpha#41")
+        );
+        assert_eq!(
+            label(Some("alpha"), None, Some("review-pr")).as_deref(),
+            Some("review-pr in alpha")
+        );
+        assert_eq!(
+            label(None, None, Some("review-pr")).as_deref(),
+            Some("review-pr")
+        );
+        assert_eq!(label(None, None, None), None);
+    }
+
     use runkon_pool::{PoolSpec, PoolStore as _};
 
     use super::*;
