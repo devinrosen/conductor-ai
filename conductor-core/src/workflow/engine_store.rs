@@ -722,7 +722,11 @@ mod tests {
 
         for status in EVERY_STATUS {
             let only = counted.clone().statuses([status.clone()]);
-            assert_eq!(listed(&only), history(&[status.clone()], false), "{status}");
+            assert_eq!(
+                listed(&only),
+                history(std::slice::from_ref(&status), false),
+                "{status}"
+            );
         }
         let two = [WorkflowRunStatus::Failed, WorkflowRunStatus::Waiting];
         let both = listed(&counted.clone().statuses(two.clone()));
