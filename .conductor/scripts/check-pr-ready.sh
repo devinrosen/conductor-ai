@@ -85,7 +85,9 @@
 # resolve it, pushes the merge, reviews the whole PR, waits for the checks and rechecks with
 # AUTO_REREVIEW=false, SIGNED_OFF=false, DEFER_BASE=true and no WORKFLOW_RUN_ID: the full review
 # must be All Clear, a sign_off or accepted findings don't cover the agent's resolution, and a base
-# that moves again is left to sync-base, so there is only one automatic round. base_conflicts
+# that moves again is left to sync-base, so there is only one automatic round. A review there that
+# isn't All Clear refuses with that rule and points to iterate-pr, not at a missing run ID (#4210).
+# base_conflicts
 # takes priority over a stale review, needs_rereview and checks_pending (the full review and the
 # wait after the push cover them); every earlier refusal still comes first. Accepted findings
 # refuse a conflict and point to iterate-pr: a full review would raise them again.
@@ -213,6 +215,14 @@ plain_merges() {
   done <<<"${out}"
 }
 
+# post_conflict_recheck: true for recheck-after-start-conflicts, the recheck after an agent
+# resolved a conflict with the base (see the header). It is the only call with no WORKFLOW_RUN_ID
+# and DEFER_BASE=true, AUTO_REREVIEW=false and SIGNED_OFF=false; it leaves the run ID out on
+# purpose, because no earlier acceptance covers the agent's resolution.
+post_conflict_recheck() {
+  [ -z "${WORKFLOW_RUN_ID:-}" ] && is_true "${DEFER_BASE}" && ! is_true "${AUTO_REREVIEW}" && ! is_true "${SIGNED_OFF}"
+}
+
 # find_acceptance REVIEW: true when a person accepted this review's blocking findings at its
 # commit (see the header); sets ACCEPTED_BY. Otherwise sets NOT_ACCEPTED to the reason.
 ACCEPTED=""
@@ -221,6 +231,10 @@ NOT_ACCEPTED=""
 find_acceptance() {
   local commit answer
   commit=$(printf '%s' "$1" | jq -r '.commit_id // ""')
+  if post_conflict_recheck; then
+    NOT_ACCEPTED="after a conflict an agent resolved, the review on the resolved head must be All Clear; earlier acceptances don't count. Run iterate-pr to fix or answer the findings"
+    return 1
+  fi
   NOT_ACCEPTED="no acceptance can be looked up without a workflow run ID and the reviewed commit"
   [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] && [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || return 1
   if ! pipeline_conductor pipeline review-acceptance --for-run "${WORKFLOW_RUN_ID}" --pr "${PR_NUMBER}" --head "${commit}"; then
