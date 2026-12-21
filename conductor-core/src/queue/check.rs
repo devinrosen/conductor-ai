@@ -13,7 +13,9 @@
 //! and of the repo's own rules ([`RULES_FILE`]) at the item's base branch. A verdict whose
 //! fingerprint still matches is reused, also after a runner restart or a remove and re-add. A
 //! held ticket whose fingerprint changes (an edit, a comment, a label or a change to the rules)
-//! is checked again.
+//! is checked again once it has stayed unchanged for `[queue] recheck_after_seconds` (#4005), so a
+//! burst of edits gets one check. A ticket that changed while its check ran is checked once more
+//! after it, also when that check found it ready. A person's check-again isn't delayed.
 //!
 //! A repo adds rules of its own to the check in [`RULES_FILE`] (#4011). The check's agent reads
 //! the file from `origin/<base branch>`, named by [`BASE_BRANCH_INPUT`], and applies its rules
@@ -72,7 +74,8 @@ pub const RULES_FILE: &str = ".conductor/ready-check.md";
 /// the fingerprint, so labelling the verdict doesn't count as a change to the ticket.
 pub const CHECK_LABELS: [&str; 3] = ["qualified", "needs-work", "pending-close"];
 /// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
-/// fetch comments, so this is what catches an answer given in a comment.
+/// fetch comments, so this is what catches an answer given in a comment. A ticket seen to change
+/// is also read when its `[queue] recheck_after_seconds` is up, before its check runs again.
 pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often the runner brings a repo's checkout up to date with `origin` before a ready check
 /// (#3979), and fetches a base branch before a fingerprint read (#4011): the checks of one tick
