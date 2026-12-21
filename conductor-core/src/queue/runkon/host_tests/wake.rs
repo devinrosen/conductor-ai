@@ -374,7 +374,10 @@ fn assert_no_more(busy: Calls, quiet: Calls) {
         busy.forgets <= quiet.forgets,
         "busy {busy:?}, quiet {quiet:?}"
     );
-    assert!(busy.fetches <= quiet.fetches, "busy {busy:?}, quiet {quiet:?}");
+    assert!(
+        busy.fetches <= quiet.fetches,
+        "busy {busy:?}, quiet {quiet:?}"
+    );
     assert!(busy.reads <= quiet.reads, "busy {busy:?}, quiet {quiet:?}");
     assert!(
         busy.base_fetches <= quiet.base_fetches,
