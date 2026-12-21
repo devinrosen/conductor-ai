@@ -122,6 +122,26 @@
           }
         ]
       },
+      "ActiveStep": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WorkflowRunStep"
+          },
+          {
+            "properties": {
+              "pool": {
+                "description": "The pool the step holds or waits for a place in, or works under: `agent`, `compute`,\n`simulator`, `check`, `merge:{repo}/{base}`, or a repo's own. `null` when it is in none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "A running or waiting step of a run, with the pool it is in (#4189)."
+      },
       "AdmissionDecision": {
         "properties": {
           "admitted": {
@@ -2122,10 +2142,18 @@
               "$ref": "#/components/schemas/PoolView"
             },
             "type": "array"
+          },
+          "unpooled": {
+            "description": "The running steps in no pool, also those of runs started outside the queue, oldest first (#4189). A step that waits at a gate, for the usage limit or for a merge ahead isn't running, and isn't listed.",
+            "items": {
+              "$ref": "#/components/schemas/UnpooledStep"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "pools"
+          "pools",
+          "unpooled"
         ],
         "type": "object"
       },
@@ -3897,6 +3925,48 @@
         ],
         "type": "object"
       },
+      "UnpooledStep": {
+        "description": "A running step that holds no place and works under none: `none` in a pool view.",
+        "properties": {
+          "repo": {
+            "description": "The repo's slug. `null` for a run with no repo.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run the step is in: the root run, or a child run of it.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the step started (RFC 3339, as stored).",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step's name.",
+            "type": "string"
+          },
+          "ticket": {
+            "description": "The ticket's number or key in its tracker. `null` for a run without a ticket.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "description": "The workflow at the root of the run's tree, such as `ticket-to-pr`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow",
+          "run_id",
+          "step",
+          "since"
+        ],
+        "type": "object"
+      },
       "UsageLimitState": {
         "description": "A usage-limit failure waiting for its window to reset.",
         "properties": {
@@ -4126,6 +4196,13 @@
           },
           {
             "properties": {
+              "active_steps": {
+                "description": "The run's running and waiting steps, each with its pool (#4189). Left out when there is\nnone.",
+                "items": {
+                  "$ref": "#/components/schemas/ActiveStep"
+                },
+                "type": "array"
+              },
               "person_request": {
                 "oneOf": [
                   {
@@ -4170,7 +4247,7 @@
             "properties": {
               "active_steps": {
                 "items": {
-                  "$ref": "#/components/schemas/WorkflowRunStep"
+                  "$ref": "#/components/schemas/ActiveStep"
                 },
                 "type": "array"
               },

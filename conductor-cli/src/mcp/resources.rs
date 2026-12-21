@@ -1,10 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::helpers::make_resource;
+use conductor_core::queue::step_pools::StepPools;
 use conductor_core::waits::ResourceWait;
 use conductor_core::Conductor;
 use rmcp::model::Resource;
@@ -409,6 +410,77 @@ fn push_stop_lines(out: &mut String, run: &conductor_core::workflow::ConductorWo
 /// Extra `list_runs` row lines: ended_at, parent run (`child: true`), ticket and PR target.
 /// Each line appears only when the run records it. `ticket_source_id` is the
 /// run's ticket resolved to its source id (e.g. the GitHub issue number).
+/// Whether `step` is running or waiting: a step that has a pool to report (#4189).
+fn is_active_step(step: &conductor_core::workflow::WorkflowRunStep) -> bool {
+    use conductor_core::workflow::WorkflowStepStatus;
+    matches!(
+        step.status,
+        WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
+    )
+}
+
+/// The pool `step` is in, `none` when it is in none, or `unknown` when the pools or the lookup
+/// failed (logged with the run): a failure is never reported as `none` (#4189).
+fn step_pool_name(
+    conn: &rusqlite::Connection,
+    pools: Option<&StepPools>,
+    step: &conductor_core::workflow::WorkflowRunStep,
+) -> String {
+    let Some(pools) = pools else {
+        return "unknown".to_string();
+    };
+    match pools.pool_of(conn, &step.workflow_run_id, &step.step_name) {
+        Ok(pool) => pool.unwrap_or_else(|| "none".to_string()),
+        Err(e) => {
+            tracing::warn!(run_id = %step.workflow_run_id, "step pool lookup failed: {e}");
+            "unknown".to_string()
+        }
+    }
+}
+
+/// [`StepPools::now_if`], or `None` with the failure logged.
+fn read_step_pools(conn: &rusqlite::Connection, any_active: bool) -> Option<StepPools> {
+    StepPools::now_if(conn, any_active)
+        .map_err(|e| tracing::warn!("reading the pools of the steps failed: {e}"))
+        .ok()
+}
+
+/// The running and waiting steps of a list of runs, with the pools, read once for the list.
+pub(crate) struct ActiveStepPools {
+    steps: HashMap<String, Vec<conductor_core::workflow::WorkflowRunStep>>,
+    /// `None` when the pools couldn't be read.
+    pools: Option<StepPools>,
+}
+
+impl ActiveStepPools {
+    /// Read for `runs`. A failed read is logged and shows no steps.
+    pub(crate) fn read(
+        conn: &rusqlite::Connection,
+        runs: &[conductor_core::workflow::ConductorWorkflowRun],
+    ) -> Self {
+        let ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+        let steps =
+            conductor_core::workflow::get_active_steps_for_runs(conn, &ids).unwrap_or_else(|e| {
+                tracing::warn!("active steps for the run list failed: {e}");
+                HashMap::new()
+            });
+        let pools = read_step_pools(conn, !steps.is_empty());
+        Self { steps, pools }
+    }
+
+    /// `active_step: <name> (pool: <pool>)` for each running or waiting step of `run_id`, with
+    /// `none` for a step in no pool.
+    pub(crate) fn lines(&self, conn: &rusqlite::Connection, run_id: &str) -> String {
+        let steps = self.steps.get(run_id).into_iter().flatten();
+        steps
+            .map(|step| {
+                let pool = step_pool_name(conn, self.pools.as_ref(), step);
+                format!("active_step: {} (pool: {pool})\n", step.step_name)
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn format_run_extra_lines(
     run: &conductor_core::workflow::ConductorWorkflowRun,
     ticket_source_id: Option<&str>,
@@ -570,6 +642,8 @@ fn format_run_detail(
     // "attempt x of up to y" for steps that can run more than once; a failed lookup
     // leaves the lines unlabelled (and logs) rather than hiding the run.
     let attempts = conductor_core::workflow::step_attempts_or_empty(conn, &run.id, steps);
+    // The pool of each running or waiting step (#4189), read once.
+    let pools = read_step_pools(conn, steps.iter().any(is_active_step));
     for step in steps {
         let attempt = attempts
             .get(&step.id)
@@ -584,6 +658,10 @@ fn format_run_detail(
         let is_call = conductor_core::workflow::is_workflow_call_step(step);
         if let (true, Some(child)) = (is_call, step.child_run_id.as_deref()) {
             out.push_str(&format!("    child_run_id: {child}\n"));
+        }
+        if is_active_step(step) {
+            let pool = step_pool_name(conn, pools.as_ref(), step);
+            out.push_str(&format!("    pool: {pool}\n"));
         }
         // Reads the step's log, so only for running agent steps.
         if let Some(progress) =

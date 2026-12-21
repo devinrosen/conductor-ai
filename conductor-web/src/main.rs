@@ -600,8 +600,8 @@ async fn serve(options: Options) -> Result<()> {
         state.events.clone(),
     ));
     let assignment_routes = pool_assignments::router(host, port, &web_hosts, token.as_deref());
-    let pool_routes =
-        pools::router(pool_ops, pool_config, token.as_deref()).merge(assignment_routes);
+    let pool_routes = pools::router(pool_ops, &state.db_path, pool_config, token.as_deref())
+        .merge(assignment_routes);
 
     let origins = localhost_origins(port);
 

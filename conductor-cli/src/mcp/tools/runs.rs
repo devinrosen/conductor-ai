@@ -7,7 +7,7 @@ use crate::mcp::helpers::{
 };
 use crate::mcp::resources::{
     format_run_detail_with_log, format_run_extra_lines, format_run_summary_line,
-    format_run_summary_line_with_repo,
+    format_run_summary_line_with_repo, ActiveStepPools,
 };
 
 /// Append a row (as produced by a summary formatter) plus extra lines and a blank separator.
@@ -168,13 +168,16 @@ pub(super) fn tool_list_runs(
         };
 
         let ticket_map = ticket_source_map(conn, &runs);
+        let active = ActiveStepPools::read(conn, &runs);
         let mut out = String::new();
         for run in &runs {
             let (wt_slug, wt_branch) = run_worktree(&wt_map, run);
+            let mut extras = format_run_extra_lines(run, run_ticket(&ticket_map, run));
+            extras.push_str(&active.lines(conn, &run.id));
             push_row(
                 &mut out,
                 &format_run_summary_line(run, wt_slug, wt_branch),
-                &format_run_extra_lines(run, run_ticket(&ticket_map, run)),
+                &extras,
             );
         }
         if runs.len() == limit {
@@ -206,6 +209,7 @@ pub(super) fn tool_list_runs(
             Err(e) => return tool_err(e),
         };
         let ticket_map = ticket_source_map(conn, &runs);
+        let active = ActiveStepPools::read(conn, &runs);
         let mut out = String::new();
         for run in &runs {
             let slug_for_run = run
@@ -213,10 +217,12 @@ pub(super) fn tool_list_runs(
                 .as_deref()
                 .and_then(|id| repo_map.get(id).map(|s| s.as_str()));
             let (wt_slug, wt_branch) = run_worktree(&wt_map, run);
+            let mut extras = format_run_extra_lines(run, run_ticket(&ticket_map, run));
+            extras.push_str(&active.lines(conn, &run.id));
             push_row(
                 &mut out,
                 &format_run_summary_line_with_repo(run, slug_for_run, wt_slug, wt_branch),
-                &format_run_extra_lines(run, run_ticket(&ticket_map, run)),
+                &extras,
             );
         }
         if runs.len() == limit {
@@ -2814,5 +2820,47 @@ mod tests {
         );
         let result = tool_run_stats(&conductor, &args);
         assert_ne!(result.is_error, Some(true));
+    }
+
+    /// A running step says its pool in the run list and the run detail, `none` when it is in
+    /// none (#4189).
+    #[test]
+    fn a_running_step_says_its_pool() {
+        use conductor_core::workflow::{WorkflowRunStatus, WorkflowStepStatus};
+        let (_f, conductor) = make_test_conductor();
+        let conn = &conductor.conn;
+        let run_id = create_list_run(conn, "pooled-wf", None, None);
+        conductor_core::workflow::update_workflow_status(
+            conn,
+            &run_id,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+        )
+        .unwrap();
+        let step =
+            conductor_core::workflow::insert_step(conn, &run_id, "lint", "script", false, 0, 0)
+                .unwrap();
+        conductor_core::workflow::update_step_status(
+            conn,
+            &step,
+            WorkflowStepStatus::Running,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let list = tool_list_runs(&conductor, &serde_json::Map::new());
+        let text = result_text(&list);
+        assert!(text.contains("active_step: lint (pool: none)"), "{text}");
+        let mut args = serde_json::Map::new();
+        args.insert("run_id".into(), Value::String(run_id));
+        let detail = tool_get_run(&conductor, &args);
+        let text = result_text(&detail);
+        assert!(text.contains("  lint [running]"), "{text}");
+        assert!(text.contains("\n    pool: none\n"), "{text}");
     }
 }

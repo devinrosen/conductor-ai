@@ -520,7 +520,7 @@ pub enum PoolCommands {
     /// each with its ticket or workflow, and which workflows use it: set live, by the config or
     /// built in. Needs no running queue runner
     List {
-        /// Output JSON: `pools`, as in `GET /api/pools`, and `assignments`, as in
+        /// Output JSON: `pools` and `unpooled`, as in `GET /api/pools`, and `assignments`, as in
         /// `GET /api/pool-assignments`
         #[arg(long)]
         json: bool,
