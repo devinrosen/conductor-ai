@@ -77,8 +77,7 @@ graph LR
     PNF["PendingNotifier::poll()\nfeedback.requested"]
     PNG["PendingNotifier::poll()\ngate.waiting (single or grouped)"]
     FGPN["fire_gate_pending_too_long_notification()"]
-    FCN["fire_cost_spike_notification()"]
-    FDN["fire_duration_spike_notification()"]
+    FSN["fire_spike_notifications()\ncost and duration spikes"]
     FWTC["fire_worktree_created()"]
     FWTR["fire_worktree_removed()"]
 
@@ -87,16 +86,14 @@ graph LR
     TUI --> PNF
     TUI --> PNG
     TUI --> FGPN
-    TUI --> FCN
-    TUI --> FDN
+    TUI --> FSN
 
     WEB --> FWN
     WEB --> FAN
     WEB --> PNF
     WEB --> PNG
     WEB --> FGPN
-    WEB --> FCN
-    WEB --> FDN
+    WEB --> FSN
 
     TUI --> FWTC
     TUI --> FWTR

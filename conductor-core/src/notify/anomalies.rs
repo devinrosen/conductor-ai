@@ -220,7 +220,7 @@ fn spike_event(
     }
 }
 
-/// Parameters for [`fire_cost_spike_notification`].
+/// Parameters for the `cost_spike_event` builder.
 pub struct CostSpikeArgs<'a> {
     pub common: SpikeCommon<'a>,
     pub cost_usd: f64,
@@ -237,31 +237,7 @@ pub(crate) fn cost_spike_event(web_url: Option<&str>, params: &CostSpikeArgs<'_>
     )
 }
 
-/// Fire a cost-spike notification for a completed workflow run.
-///
-/// Deduped on `(run_id, "workflow_run.cost_spike")` via SQLite.
-/// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
-/// controls which hooks actually fire.
-pub fn fire_cost_spike_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &CostSpikeArgs<'_>,
-) {
-    if notify_hooks.is_empty() {
-        return;
-    }
-
-    let event = cost_spike_event(config.web_url.as_deref(), params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.common.run_id, "workflow_run.cost_spike");
-}
-
-/// Parameters for [`fire_duration_spike_notification`].
+/// Parameters for the `duration_spike_event` builder.
 pub struct DurationSpikeArgs<'a> {
     pub common: SpikeCommon<'a>,
 }
@@ -275,30 +251,6 @@ pub(crate) fn duration_spike_event(web_url: Option<&str>, params: &DurationSpike
         &params.common,
         None,
     )
-}
-
-/// Fire a duration-spike notification for a completed workflow run.
-///
-/// Deduped on `(run_id, "workflow_run.duration_spike")` via SQLite.
-/// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
-/// controls which hooks actually fire.
-pub fn fire_duration_spike_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &DurationSpikeArgs<'_>,
-) {
-    if notify_hooks.is_empty() {
-        return;
-    }
-
-    let event = duration_spike_event(config.web_url.as_deref(), params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.common.run_id, "workflow_run.duration_spike");
 }
 
 /// The spike baseline is taken over the completed top-level runs of this many days.

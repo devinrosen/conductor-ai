@@ -3006,15 +3006,33 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
         "workflow_run.cost_spike",
         format!("echo $RUNKON_NOTIFY_FIELD_RUN_ID >> {}", out.display()),
     )];
-    for _ in 0..2 {
+    let fire = |t: &crate::notify::WorkflowTerminalTransition, run: &ConductorWorkflowRun| {
         crate::notify::fire_spike_notifications(
             &conn,
             &crate::config::NotificationConfig::default(),
             crate::notify::NotifyHooks::user_only(&hooks),
             dedup.clone(),
-            &transition_of(&run),
+            t,
             &run.run,
         );
+    };
+    // Runs that aren't compared fire nothing. Each has its own run ID, so dedup can't hide
+    // a firing.
+    let dry = crate::workflow::get_workflow_run(&conn, &dry.id)
+        .unwrap()
+        .unwrap();
+    fire(&transition_of(&dry), &dry);
+    let mut sub_workflow = transition_of(&run);
+    sub_workflow.run_id = "sub-workflow-run".into();
+    sub_workflow.parent_workflow_run_id = Some("parent-run".into());
+    fire(&sub_workflow, &run);
+    let mut failed = transition_of(&run);
+    failed.run_id = "failed-run".into();
+    failed.succeeded = false;
+    fire(&failed, &run);
+
+    for _ in 0..2 {
+        fire(&transition_of(&run), &run);
     }
     // Hooks run on detached threads: wait for the line, then give a second firing time to show.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
