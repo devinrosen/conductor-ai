@@ -185,6 +185,10 @@ Options:
 ```text
 Detect merged PRs and clean up their worktrees (branch + directory)
 
+A worktree is cleaned up when its own branch is the head of a merged PR. A release worktree (cut from `release/X.Y.Z`, its commit pushed to that branch) is cleaned up too: its base branch, when it isn't the repo's default branch, counts when it is the head of a PR merged after the worktree was created, whose head commit is the worktree's HEAD and was made after the worktree was created. Only the worktree's own branch is deleted, never the base branch.
+
+A worktree with a live run, uncommitted changes or commits not on the merged PR's head is kept.
+
 Usage: conductor worktree cleanup [REPO]
 
 Arguments:
@@ -193,7 +197,7 @@ Arguments:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ```
 
 ## conductor worktree set-base-branch

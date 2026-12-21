@@ -267,7 +267,9 @@ pub enum QueueCommands {
         /// Queue this GitHub milestone's open issues, in issue order
         #[arg(long)]
         milestone: Option<String>,
-        /// Branch the PRs target [default: the repo's default branch]
+        /// Branch the PRs target [default: with --milestone, the milestone's release branch
+        /// (release/<milestone>), refused when it doesn't exist; otherwise the repo's default
+        /// branch]
         #[arg(long)]
         base: Option<String>,
         /// Workflow to run for each item [default: ticket-to-pr]
@@ -277,6 +279,10 @@ pub enum QueueCommands {
         /// `Part k/M of #U` header)
         #[arg(long)]
         force: bool,
+        /// With --milestone, allow --base <the repo's default branch> when the milestone's
+        /// release branch exists
+        #[arg(long)]
+        force_base: bool,
         /// Don't check that the tickets are ready before they start. By default the runner checks
         /// each new ticket with qualify-ticket-comment first and holds one that isn't ready;
         /// `[repos.<slug>] queue_check = false` turns it off for a repo
@@ -1204,6 +1210,15 @@ pub enum WorktreeCommands {
         model: Option<String>,
     },
     /// Detect merged PRs and clean up their worktrees (branch + directory)
+    ///
+    /// A worktree is cleaned up when its own branch is the head of a merged PR. A release worktree
+    /// (cut from `release/X.Y.Z`, its commit pushed to that branch) is cleaned up too: its base
+    /// branch, when it isn't the repo's default branch, counts when it is the head of a PR merged
+    /// after the worktree was created, whose head commit is the worktree's HEAD and was made after
+    /// the worktree was created. Only the worktree's own branch is deleted, never the base branch.
+    ///
+    /// A worktree with a live run, uncommitted changes or commits not on the merged PR's head is
+    /// kept.
     Cleanup {
         /// Repo slug (cleans all repos if omitted)
         repo: Option<String>,

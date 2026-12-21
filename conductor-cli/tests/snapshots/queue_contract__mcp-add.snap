@@ -79,6 +79,7 @@
           "worktree_id": null
         }
       ],
+      "base_branch": "main",
       "checking": [
         "alpha#101",
         "alpha#draft-1"
