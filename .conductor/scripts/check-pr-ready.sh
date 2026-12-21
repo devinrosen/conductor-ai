@@ -62,6 +62,19 @@
 # re-review, with the "a person must approve" wording, unless confirm=true or a person
 # approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
 #
+# A sign-off finding a person answered (#4141): with AUTO_REREVIEW=true, outside a dry run, a last
+# review on the head itself whose blocking findings are all sign-off findings (removed or flipped
+# tests, #3986), each with a file, emits needs_rereview with an empty rereview_since when a person
+# replied on the PR after that review naming each finding's file (sign_off_replied). A reply counts
+# from an OWNER, MEMBER or COLLABORATOR that isn't a bot, and not when it is an agent's
+# `[Pushback on`/`[Clarify on` comment or one of conductor's own (`<!-- conductor-` marker). The
+# reply is never the proof: the workflow runs review-pr, which reads it, and review-scope.sh's
+# incremental scope with no SINCE reviews the whole PR when nothing is new since the last review,
+# so Test Coverage judges the tests again. The recheck runs with AUTO_REREVIEW=false and needs an
+# All Clear review, and the reply then predates the newest review, so there is one round only.
+# Still-running required checks are left to the wait after the re-review. Any other blocking
+# finding, or a review the head has moved past, refuses as before.
+#
 # A conflict with the base (#3869): with AUTO_REREVIEW=true, outside a dry run and without
 # DEFER_BASE, neither GitHub's report of a conflict (step 6) nor a conflict in the local merge
 # (step 7) refuses. Step 6 leaves the decision to step 7's merge, which is the authority: a merge
@@ -114,7 +127,8 @@
 # ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
 # ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
-# check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
+# check for them), rereview_since (empty unless needs_rereview, and empty for a sign-off finding a
+# person answered: review-pr then reviews the whole PR), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
 # merged_from (#3980): the head before the branch's first merge of the base, read from its
@@ -268,6 +282,57 @@ blocking_state() {
                type == "object" and (((.file // "") | tostring | gsub("^\\s+|\\s+$"; "")) != ""))
       then "carryable"
       else "fileless" end' 2>/dev/null || echo unreadable
+}
+
+# sign_off_replied REVIEW: true when every blocking finding of REVIEW is a sign-off finding with a
+# file (a removed or flipped test, #3986) and a person replied on the PR after REVIEW naming each
+# file (#4141, header); sets SIGN_OFF_REPLY_BY to the logins whose replies named them. The replies
+# are fetch-pr-replies.sh's, the ones the next review reads. A file is named by an inline comment
+# on it, by its full path or by its basename as a whole token: the review aggregator's rule
+# (names_file in conductor-core's pipeline/review_state.rs). Any failure counts as no reply.
+SIGN_OFF_REPLY_BY=""
+sign_off_replied() {
+  local files since out replies who
+  SIGN_OFF_REPLY_BY=""
+  files=$(printf '%s' "$1" | jq -c "$(review_data_jq)"'
+    def trimmed: tostring | gsub("^\\s+|\\s+$"; "");
+    ([ try review_data catch empty ] | .[0]) as $p
+    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array"
+         and ($p.blocking_findings | length) > 0
+         and all($p.blocking_findings[];
+                 type == "object" and .sign_off == true and ((.file // "") | trimmed) != "")
+      then [ $p.blocking_findings[] | .file | trimmed ] | unique
+      else empty end' 2>/dev/null) || return 1
+  [ -n "${files}" ] || return 1
+  since=$(printf '%s' "$1" | jq -r '.submitted_at // ""' 2>/dev/null) || return 1
+  [ -n "${since}" ] || return 1
+  out=$(PR_NUMBER="${PR_NUMBER}" TRUSTED_REVIEW_BOTS="${TRUSTED_REVIEW_BOTS:-}" \
+    bash "$(lib_path fetch-pr-replies.sh)" 2>/dev/null) || return 1
+  replies=$(printf '%s\n' "${out}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' \
+    | sed '1d;$d' | jq -c '.replies // [] | arrays' 2>/dev/null) || return 1
+  [ -n "${replies}" ] || return 1
+  # Not a reply that counts: a bot's or an agent's ([Pushback on / [Clarify on, posted under the
+  # developer's login, as fetch-change-requests.sh drops them), conductor's own posts (marked
+  # `<!-- conductor-…`), an untrusted author's, or one from before the review (fetch-pr-replies
+  # dates its window from its own pick of the last review, which may be a dismissed one).
+  who=$(jq -rn --argjson files "${files}" --argjson replies "${replies}" --arg since "${since}" '
+    def esc: gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)");
+    def names($f):
+      ($f | split("/") | last) as $base
+      | (.path // "") == $f
+        or ((.body // "") | contains($f))
+        or ((.body // "") | test("(^|[^A-Za-z0-9_./-])" + ($base | esc) + "($|[^A-Za-z0-9_])"));
+    [ $replies[] | objects
+      | select((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+      | select((.author_type // "") != "Bot" and ((.author // "") | endswith("[bot]") | not))
+      | select((.body // "") | contains("<!-- conductor-") | not)
+      | select((.body // "") | (startswith("[Pushback on") or startswith("[Clarify on")) | not)
+      | select((.at // "") > $since) ] as $ok
+    | if all($files[]; . as $f | any($ok[]; names($f))) then
+        [ $ok[] | . as $r | select(any($files[]; . as $f | $r | names($f))) | .author ] | unique | join(", ")
+      else empty end' 2>/dev/null) || return 1
+  [ -n "${who}" ] || return 1
+  SIGN_OFF_REPLY_BY="${who}"
 }
 
 # blocking_list REVIEW: up to 3 of the review's blocking findings as `reviewer file:line`, comma
@@ -523,22 +588,32 @@ if [ -n "${INCOMPLETE}" ]; then
   refuse "last conductor review (${REVIEW_COMMIT:0:7}) is incomplete (a reviewer that should have run didn't); re-run review-pr"
 fi
 REREVIEW_BLOCKING=""
+REPLY_REREVIEW=""
 if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
   NOT_CLEAR="last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear, and its findings are not accepted: ${NOT_ACCEPTED}"
   # Up to 3 blocking findings as `reviewer file:line`, never their text: a message could say
   # "a person must approve", which the queue reads as a request for a sign-off (#3870).
   BLOCKING_LIST=$(blocking_list "${REVIEW}")
   [ -z "${BLOCKING_LIST}" ] || BLOCKING_LIST="; blocking: ${BLOCKING_LIST}"
-  [ -n "${STALE_REREVIEW}" ] || refuse "${NOT_CLEAR}${BLOCKING_LIST}"
+  # A review on the head blocked only by sign-off findings that a person answered since: a full
+  # re-review reads the reply and decides (#4141, header).
+  if [ -z "${STALE_REREVIEW}" ] && [ -z "${STALE_BASE_MERGE}" ] && is_true "${AUTO_REREVIEW}" \
+    && ! is_true "${DRY_RUN}" && sign_off_replied "${REVIEW}"; then
+    REPLY_REREVIEW=1
+    echo "Note: the review on ${REVIEW_COMMIT:0:7} is blocked only by sign-off findings, and ${SIGN_OFF_REPLY_BY} replied naming each test file since; review-pr runs again." >&2
+  fi
+  [ -n "${STALE_REREVIEW}" ] || [ -n "${REPLY_REREVIEW}" ] || refuse "${NOT_CLEAR}${BLOCKING_LIST}"
   # Commits of the PR's own follow a review with blocking findings: a re-review decides whether
   # each is fixed, through review-pr's previous-round carry-over (#3587), which carries only
   # findings with a file, read from a readable payload (header).
-  case "$(blocking_state "${REVIEW}")" in
-    carryable) REREVIEW_BLOCKING=1 ;;
-    fileless) refuse "${NOT_CLEAR}; its blocking findings include one with no file (a reviewer that failed?), which a re-review of the new commits can't check; re-run review-pr${BLOCKING_LIST}" ;;
-    none) refuse "${NOT_CLEAR}; its data lists no blocking findings, so a re-review of the new commits couldn't check what kept it from All Clear; re-run review-pr" ;;
-    *) refuse "${NOT_CLEAR}; its data payload can't be read, so a re-review of the new commits couldn't check its findings; re-run review-pr" ;;
-  esac
+  if [ -n "${STALE_REREVIEW}" ]; then
+    case "$(blocking_state "${REVIEW}")" in
+      carryable) REREVIEW_BLOCKING=1 ;;
+      fileless) refuse "${NOT_CLEAR}; its blocking findings include one with no file (a reviewer that failed?), which a re-review of the new commits can't check; re-run review-pr${BLOCKING_LIST}" ;;
+      none) refuse "${NOT_CLEAR}; its data lists no blocking findings, so a re-review of the new commits couldn't check what kept it from All Clear; re-run review-pr" ;;
+      *) refuse "${NOT_CLEAR}; its data payload can't be read, so a re-review of the new commits couldn't check its findings; re-run review-pr" ;;
+    esac
+  fi
 fi
 
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
@@ -609,7 +684,7 @@ else
   if [ -n "${PENDING}" ]; then
     if [ -n "${STALE_BASE_MERGE}" ]; then
       echo "Note: required checks still running (${PENDING}); wait-for-pr-checks waits for them." >&2
-    elif [ -n "${STALE_REREVIEW}" ]; then
+    elif [ -n "${STALE_REREVIEW}" ] || [ -n "${REPLY_REREVIEW}" ]; then
       echo "Note: required checks still running (${PENDING}); wait-for-rereview-checks waits for them after the re-review." >&2
     elif is_true "${WAIT_FOR_CHECKS}"; then
       CHECKS_PENDING=1
@@ -728,6 +803,13 @@ if [ -n "${STALE_REREVIEW}" ]; then
     exit 0
   fi
   emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}); running an incremental review-pr" "${REVIEW_COMMIT}"
+  exit 0
+fi
+
+if [ -n "${REPLY_REREVIEW}" ]; then
+  # No rereview_since: review-scope.sh's incremental scope with no SINCE reviews the whole PR when
+  # nothing is new since the last review, so Test Coverage runs again (#4141, header).
+  emit needs_rereview "${PR_HEAD}" "the last review (${REVIEW_COMMIT:0:7}) is blocked only by sign-off findings (removed or flipped tests), and ${SIGN_OFF_REPLY_BY} replied on the PR naming each test file since; running review-pr again, which reviews the whole PR" ""
   exit 0
 fi
 
