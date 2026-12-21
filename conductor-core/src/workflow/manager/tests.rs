@@ -2805,7 +2805,10 @@ fn assert_totals(conn: &rusqlite::Connection, run_id: &str, cost: Option<f64>, m
     }
     let got_ms = got_ms.unwrap_or_else(|| panic!("{run_id}: no total_duration_ms"));
     // The run ends a few milliseconds after its start was moved back.
-    assert!((min_ms..min_ms + 60_000).contains(&got_ms), "{run_id}: duration {got_ms}");
+    assert!(
+        (min_ms..min_ms + 60_000).contains(&got_ms),
+        "{run_id}: duration {got_ms}"
+    );
 }
 
 #[test]
@@ -2836,7 +2839,9 @@ fn a_completed_run_records_its_tree_cost_and_wall_time() {
     assert_totals(&conn, &child.id, Some(0.25), 0);
     // The child's cost is in its parent's, as in `tree_cost_usd`.
     assert_totals(&conn, &root.id, Some(1.75), 120_000);
-    let run = crate::workflow::get_workflow_run(&conn, &root.id).unwrap().unwrap();
+    let run = crate::workflow::get_workflow_run(&conn, &root.id)
+        .unwrap()
+        .unwrap();
     assert!(run.total_duration_ms.is_some());
     assert_eq!(run.figures.total_cost_usd, Some(1.75));
     let metrics = run
@@ -2950,7 +2955,10 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     assert_eq!(baseline.run_count, 5);
     assert!((baseline.avg_cost_usd - 1.0).abs() < 1e-9, "{baseline:?}");
     // p75 of five runs is the fourth shortest: 90 seconds.
-    assert!((90_000.0..100_000.0).contains(&baseline.p75_duration_ms), "{baseline:?}");
+    assert!(
+        (90_000.0..100_000.0).contains(&baseline.p75_duration_ms),
+        "{baseline:?}"
+    );
 
     // An expensive run: the baseline it is compared with includes it, as when the pollers see
     // it end.
@@ -2961,7 +2969,10 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     let baseline = crate::workflow::get_workflow_spike_baseline(&conn, "spiky-wf", 30, 5)
         .unwrap()
         .unwrap();
-    assert!((baseline.avg_cost_usd - 10.0 / 6.0).abs() < 1e-9, "{baseline:?}");
+    assert!(
+        (baseline.avg_cost_usd - 10.0 / 6.0).abs() < 1e-9,
+        "{baseline:?}"
+    );
 
     let run = crate::workflow::get_workflow_run(&conn, &expensive.id)
         .unwrap()
@@ -2977,7 +2988,9 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
     let cost: f64 = cost_spike.fields["cost_usd"].parse().unwrap();
     assert!((cost - 5.0).abs() < 1e-9, "cost {cost}");
     assert!(
-        events.iter().any(|e| e.kind == "workflow_run.duration_spike"),
+        events
+            .iter()
+            .any(|e| e.kind == "workflow_run.duration_spike"),
         "the run has a duration, so a duration-spike event is built too"
     );
 
