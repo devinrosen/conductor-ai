@@ -838,11 +838,12 @@ mod tests {
     use runkon_pool::PoolKey;
 
     use super::*;
+    use crate::queue::check::{upsert_verdict, StoredVerdict};
     use crate::queue::runkon::item::AGENT_POOL;
     use crate::queue::{
         add_items, edit_item, inherit_wait, park_item, remove_item, resolve_item, seed_runner_at,
         set_merge_run, set_run, set_state, stop_seeded_runner, suspend_for_place, CheckState,
-        ItemCheck, ItemHold, SignOff, DEFAULT_WORKFLOW,
+        ItemCheck, ItemHold, SignOff, Verdict, DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
@@ -2125,12 +2126,21 @@ mod tests {
         let f = Fixture::new();
         f.park("alpha#1", ParkedFrom::Run, None);
         edit_item(&f.conn, &f.id("alpha#1"), |item| {
-            item.check = Some(ItemCheck {
-                questions: Some("1. Which API?\n2. Which version?".into()),
-                ..check(CheckState::Held)
-            });
+            item.check = Some(check(CheckState::Held));
         })
         .unwrap();
+        // The questions are those of the ticket's remembered verdict, as the check stores it.
+        let ticket_id = crate::queue::get_item(&f.conn, &f.id("alpha#1"))
+            .unwrap()
+            .ticket_id;
+        let verdict = StoredVerdict {
+            fingerprint: "fp".into(),
+            verdict: Verdict::NotReady,
+            questions: Some("1. Which API?\n2. Which version?".into()),
+            run_id: None,
+            checked_at: Utc::now().to_rfc3339(),
+        };
+        upsert_verdict(&f.conn, &ticket_id, &verdict).unwrap();
         f.gate("alpha#2", "run2", "human_approval", false);
         f.conn
             .execute(
@@ -2152,7 +2162,7 @@ mod tests {
         let json = wait_json(&s);
         let held = &json["items"][0];
         assert_eq!(held["cause"], "not_ready");
-        assert_eq!(held["parked_reason"], "the reason");
+        assert_eq!(held["parked_reason"], "not ready: the reason");
         assert_eq!(
             held["check"]["questions"],
             "1. Which API?\n2. Which version?"
