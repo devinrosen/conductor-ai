@@ -3912,3 +3912,90 @@ fn test_completed_run_timelines_offsets_and_order() {
             .is_empty()
     );
 }
+
+// ---------------------------------------------------------------------------
+// The wake counter (#4130): a run's end wakes the queue runner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_run_status_written_to_an_end_raises_the_wake_counter() {
+    use crate::test_helpers::wake_count;
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    let before = wake_count(&conn);
+
+    // A status that isn't an end wakes no one.
+    crate::workflow::update_workflow_status(&conn, &run.id, WorkflowRunStatus::Running, None, None)
+        .unwrap();
+    assert_eq!(wake_count(&conn), before);
+
+    crate::workflow::update_workflow_status(
+        &conn,
+        &run.id,
+        WorkflowRunStatus::Completed,
+        Some("done"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wake_count(&conn), before + 1);
+
+    // A guarded write to a run that already ended keeps its status and wakes no one.
+    let kept = crate::workflow::update_workflow_status_guarded(
+        &conn,
+        &run.id,
+        WorkflowRunStatus::Failed,
+        None,
+        Some("late"),
+    )
+    .unwrap();
+    assert!(matches!(
+        kept,
+        runkon_flow::traits::persistence::RunStatusWrite::Kept { .. }
+    ));
+    assert_eq!(wake_count(&conn), before + 1);
+
+    // No such run: nothing changed.
+    crate::workflow::update_workflow_status(
+        &conn,
+        "no-such-run",
+        WorkflowRunStatus::Completed,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(wake_count(&conn), before + 1);
+}
+
+#[test]
+fn cancelling_a_run_raises_the_wake_counter() {
+    use crate::test_helpers::wake_count;
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    let before = wake_count(&conn);
+    crate::workflow::cancel_run(&conn, &run.id, "user requested").unwrap();
+    assert!(wake_count(&conn) > before);
+}
+
+#[test]
+fn cancelling_a_usage_limit_resume_raises_the_wake_counter() {
+    use crate::test_helpers::wake_count;
+    let conn = setup_db();
+    let run = create_worktree_run(&conn, "w1");
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'failed', resume_after = '2099-01-01T00:00:00Z', \
+         resume_waiter_pid = NULL WHERE id = ?1",
+        [&run.id],
+    )
+    .unwrap();
+    let before = wake_count(&conn);
+    crate::workflow::cancel_run(&conn, &run.id, "no wait").unwrap();
+    assert_eq!(wake_count(&conn), before + 1);
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM workflow_runs WHERE id = ?1",
+            [&run.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "cancelled");
+}

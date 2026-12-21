@@ -1298,6 +1298,21 @@ fn a_live_size_of_zero_holds_the_pool_and_lets_its_holder_finish() {
 }
 
 #[test]
+fn the_runner_that_queue_run_starts_watches_the_wake_signal() {
+    let mut config = Config::default();
+    config.queue.poll_secs = 60;
+    let w = World::with(config, |_, _| {});
+    let driver = w.driver.borrow();
+    let mark = driver.runner().wake_mark();
+    crate::db::raise_wake(&w.conn).unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(!driver.runner().wait_for_next_poll(&mark, started));
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "waited {took:?}");
+}
+
+#[test]
 fn a_live_size_outlasts_the_runner() {
     let w = World::new(1);
     w.set_agents(2, None);
