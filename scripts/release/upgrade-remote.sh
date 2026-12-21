@@ -26,10 +26,15 @@
 #
 #   checkout       refuse uncommitted changes to tracked files, `git fetch --tags origin`,
 #                  check out the tag (a detached HEAD)
-#   install        ./install-cli.sh, then ./install-web.sh
-#   stop-runner    `conductor queue stop`, then wait until `queue status --json` shows the
-#                  runner stopped. Nothing is ever signalled: a runner that won't stop is
-#                  reported, and runs already started carry on
+#   stop-runner    `conductor queue stop`, with the conductor still installed, then wait until
+#                  `queue status --json` shows the runner stopped (#4091). Nothing is ever
+#                  signalled: a runner that won't stop fails the step with nothing installed,
+#                  and runs already started carry on. A failure after the stop request says how
+#                  to start the runner once it has exited
+#   install        ./install-cli.sh, then ./install-web.sh. When one fails after this script
+#                  stopped the runner, it starts the runner again with <runner_command> on
+#                  whatever is installed, or, when that fails, says the runner is stopped and
+#                  how to start it; the step fails either way
 #   restart-web    the launchd label or tmux pane; with neither, the restart is printed as a
 #                  manual step and verify-health decides
 #   start-runner   <runner_command>
@@ -189,6 +194,22 @@ record_failure() {
   [[ -n $first ]] || { first=$1; first_reason=$2; }
 }
 
+# install_failed REASON — fail the install step and return 1. When upgrade_host's
+# `stopped_runner` says this run stopped the runner, start it again with `runner_command`,
+# which runs whatever conductor is installed now, or say it is stopped and how to start it.
+install_failed() {
+  fail_step install "$1" || true
+  if [[ $stopped_runner -eq 1 ]]; then
+    remote start-runner "$runner_command"
+    if [[ $R_RC -eq 0 ]]; then
+      echo "note: $name: the queue runner was started again with the installed conductor ($runner_command)" >&2
+    else
+      echo "error: $name: the queue runner is stopped; starting it again failed: $(last_err). Start it on $dest with: $runner_command" >&2
+    fi
+  fi
+  return 1
+}
+
 # wait_for TIMEOUT_SECS CMD... — run CMD every $poll seconds until it succeeds; returns 1 when
 # it still fails after TIMEOUT_SECS.
 wait_for() {
@@ -268,7 +289,7 @@ upgrade_host() {
   : "${runner_command:=conductor queue run}" "${stop_timeout:=120}"
   [[ $web_port =~ ^[0-9]+$ ]] || { fail_step settings "web_port '$web_port' is not a number"; return 1; }
   [[ $stop_timeout =~ ^[0-9]+$ ]] || { fail_step settings "stop_timeout_secs '$stop_timeout' is not a number"; return 1; }
-  local co manual='' tag_sha='<tag commit>' running web_sha
+  local co manual='' tag_sha='<tag commit>' running web_sha stopped_runner=0
 
   # 1. checkout
   co=$(rword "$checkout")
@@ -291,14 +312,8 @@ git rev-parse '$tag^{commit}'"
   fi
   [[ $dry -eq 1 ]] || tag_sha=$(printf '%s\n' "$R_OUT" | tail -1)
 
-  # 2. install
-  say "$name: install the CLI and conductor-web"
-  remote_stream install "cd $co && ./install-cli.sh"
-  [[ $R_RC -eq 0 ]] || { fail_step install "./install-cli.sh exited $R_RC"; return 1; }
-  remote_stream install "cd $co && ./install-web.sh"
-  [[ $R_RC -eq 0 ]] || { fail_step install "./install-web.sh exited $R_RC"; return 1; }
-
-  # 3. stop-runner: ask, then wait; never signal.
+  # 2. stop-runner: ask, then wait; never signal. It runs before install, so the conductor
+  # that stops the runner is the one that started it.
   say "$name: stop the queue runner"
   if [[ $dry -eq 1 ]]; then
     remote stop-runner "conductor queue stop"
@@ -310,14 +325,24 @@ git rev-parse '$tag^{commit}'"
     else
       remote stop-runner "conductor queue stop"
       [[ $R_RC -eq 0 ]] || { fail_step stop-runner "conductor queue stop: $(last_err)"; return 1; }
+      stopped_runner=1
+      # No restart on a failure from here: the old runner may still be alive.
+      local after_stop="nothing was installed; the runner was asked to stop and was not signalled, so it is stopped or may stop later. Once it has exited, start it on $dest with: $runner_command"
       if ! wait_for "$stop_timeout" runner_stopped_or_unreadable; then
-        fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; it was asked to stop and was not signalled"
+        fail_step stop-runner "the queue runner is still running after ${stop_timeout}s; $after_stop"
         return 1
       fi
-      [[ -z $probe_err ]] || { fail_step stop-runner "can't read conductor queue status --json: $probe_err"; return 1; }
+      [[ -z $probe_err ]] || { fail_step stop-runner "can't read conductor queue status --json: $probe_err; $after_stop"; return 1; }
       echo "    the queue runner stopped"
     fi
   fi
+
+  # 3. install
+  say "$name: install the CLI and conductor-web"
+  remote_stream install "cd $co && ./install-cli.sh"
+  [[ $R_RC -eq 0 ]] || { install_failed "./install-cli.sh exited $R_RC"; return 1; }
+  remote_stream install "cd $co && ./install-web.sh"
+  [[ $R_RC -eq 0 ]] || { install_failed "./install-web.sh exited $R_RC"; return 1; }
 
   # 4. restart-web
   say "$name: restart conductor-web"
