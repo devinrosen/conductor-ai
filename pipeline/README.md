@@ -2108,7 +2108,8 @@ Conventions, read from the run's `prior_contexts` (a hook's steps reach the pare
 - Don't export a field named like the workflow's own `release_*` values (`release_version`,
   `release_pr_number`, …): a child step's exports reach the parent and would replace them.
 
-conductor-ai fills all four: `release-check-migration.sh`, `release-test-suite.sh` (build,
+conductor-ai fills all four: `release-check-migration.sh` (no conductor migration and no raised
+runkon schema in a patch release, and the gate's migration note), `release-test-suite.sh` (build,
 `cargo test --workspace`, clippy, fmt and `.conductor/tests/run.sh`), `release-test-smokes.sh` (the
 dry-run smokes through `smoke-workflows.sh`, on a copy of the home when the release adds a
 migration), `release-test-downstream.sh` (`scripts/release/smoke-downstream.sh` with the branch
