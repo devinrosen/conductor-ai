@@ -4327,6 +4327,17 @@ assert_exit 1
 assert_no_stop_marker
 assert_stderr_contains "STAGE must be check, push or status"
 
+case_begin "acceptance-fix status: unparseable PRIOR_CONTEXTS fails instead of dropping the marker"
+run_fix status PRIOR_CONTEXTS='not json'
+assert_exit 1
+assert_stderr_contains "could not read the check-acceptance-fix output"
+run_fix status PRIOR_CONTEXTS=''
+assert_exit 0
+assert_jq '.markers == []'
+run_fix status PRIOR_CONTEXTS='[{"step":"check-acceptance-fix","markers":["accept_unverified"]}]'
+assert_exit 0
+assert_jq '.markers == ["accept_unverified"]'
+
 # --- squash-merge.sh ---
 
 run_merge() {

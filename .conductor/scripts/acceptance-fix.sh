@@ -82,10 +82,19 @@ emit() { # JSON — print it as the FLOW_OUTPUT block and exit
 # called workflow, so this repeats check-acceptance-fix's accept_unverified marker from the
 # last such entry of PRIOR_CONTEXTS. Pure: it changes nothing.
 if [ "${STAGE}" = "status" ]; then
-  if printf '%s' "${PRIOR_CONTEXTS:-}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
-      | (.markers // []) | type == "array" and any(.[]; . == "accept_unverified")' >/dev/null 2>&1; then
-    emit '{"markers":["accept_unverified"],"context":"The fix agent declined; a person is asked at human_review."}'
-  fi
+  # jq -e: 0 = marker present, 1 = absent, 4 = no input (no earlier contexts). Anything else
+  # (2 usage or parse error, 3 and 5 runtime errors) means the marker can't be read, and
+  # treating that as "absent" would silently drop it, so fail.
+  status_rc=0
+  status_err=$(printf '%s' "${PRIOR_CONTEXTS:-}" | jq -e '[ .[]? | select(type == "object" and .step == "check-acceptance-fix") ] | last
+      | (.markers // []) | type == "array" and any(.[]; . == "accept_unverified")' 2>&1 >/dev/null) || status_rc=$?
+  case "${status_rc}" in
+    0)
+      emit '{"markers":["accept_unverified"],"context":"The fix agent declined; a person is asked at human_review."}'
+      ;;
+    1 | 4) ;;
+    *) fail "could not read the check-acceptance-fix output from PRIOR_CONTEXTS (jq exit ${status_rc}): ${status_err}" ;;
+  esac
   emit '{"markers":[],"context":"The fix, if any, goes on to its checks."}'
 fi
 
