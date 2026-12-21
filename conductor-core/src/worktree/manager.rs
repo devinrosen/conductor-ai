@@ -1252,13 +1252,8 @@ impl<'a> WorktreeManager<'a> {
             &repo.local_path,
             &self.config.defaults.default_branch,
         );
-        let (is_merged, pr_number) = Self::is_worktree_merged(
-            repo,
-            &worktree,
-            &default_branch,
-            ticket_closed,
-            merged_pr,
-        );
+        let (is_merged, pr_number) =
+            Self::is_worktree_merged(repo, &worktree, &default_branch, ticket_closed, merged_pr);
         let new_status = if is_merged {
             WorktreeStatus::Merged
         } else {
@@ -1332,12 +1327,9 @@ impl<'a> WorktreeManager<'a> {
         let release_base = non_default_base(worktree, default_branch);
         if let Some(base) = release_base {
             let base_pr = merged_pr(&repo.remote_url, base);
-            if let Some(pr) = merged_via_base_branch(
-                &repo.local_path,
-                worktree,
-                default_branch,
-                base_pr.as_ref(),
-            ) {
+            if let Some(pr) =
+                merged_via_base_branch(&repo.local_path, worktree, default_branch, base_pr.as_ref())
+            {
                 return (true, pr.number);
             }
         }
