@@ -1201,8 +1201,21 @@ fn acceptance_rejections() {
         "array elements must be quoted strings",
     );
     for bad in [
-        "", ".", "./", "/abs", "../x", "a/../b", "target/..", "*", "target/*", "a?b", "[ab]",
-        ".git", ".git/", ".git/objects", "./.git",
+        "",
+        ".",
+        "./",
+        "/abs",
+        "../x",
+        "a/../b",
+        "target/..",
+        "*",
+        "target/*",
+        "a?b",
+        "[ab]",
+        ".git",
+        ".git/",
+        ".git/objects",
+        "./.git",
     ] {
         rejects(
             &format!("[acceptance]\nprobe_copy = [\"target\",\n  \"{bad}\"]"),
