@@ -803,9 +803,17 @@ impl QueueDriver {
         if checks_pending(&snapshot.views) {
             return Ok(());
         }
+        // One found ready and held only for a re-check after an edit has no questions (#4005).
         let held: Vec<QueueItem> = snapshot
-            .views
-            .iter()
+            .pairs()
+            .filter(|(item, _)| {
+                !item
+                    .payload
+                    .check
+                    .as_ref()
+                    .is_some_and(|c| c.edited_during_check)
+            })
+            .map(|(_, v)| v)
             .filter(|v| park_kind_at(v, now) == Some(ParkKind::NotReady))
             .cloned()
             .collect();

@@ -24,7 +24,8 @@ use super::pool_wait::slot_wait;
 use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE, RUN_PHASE};
 use super::runkon::mapping::{
-    from_remembered, to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
+    from_remembered, keep_edited_during_check, to_runkon, to_view, uses_answer, RowFacts,
+    RunkonItem, TicketNames,
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
@@ -251,7 +252,8 @@ fn remap(
     now: DateTime<Utc>,
 ) -> Result<RunkonItem> {
     let facts = item_facts(conn, view, GateLookup::Strict, now)?;
-    let mapped = to_runkon(view, &facts)?;
+    let mut mapped = to_runkon(view, &facts)?;
+    keep_edited_during_check(item, &mut mapped);
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),
