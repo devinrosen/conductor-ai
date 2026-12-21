@@ -53,6 +53,7 @@ assert_stderr_contains "made no change in round 1"
 assert_stderr_contains "$IMPL"
 assert_stderr_contains "FAIL: clippy again"
 assert_stderr_contains "the outermost call that led here"
+assert_stderr_contains "commit any change you make to tracked files"
 for step in workflow:verify workflow:iterate-pr analyze-lint workflow:lint-fix; do
   assert_stderr_contains "--from-step $step"
 done

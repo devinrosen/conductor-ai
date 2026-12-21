@@ -313,8 +313,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(reg.lock().contains_key("run-later"));
         finished.store(true, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(reg.lock().get("run-later").is_none());
+        // The lookup runs on the blocking pool, so a loaded machine can delay it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reg.lock().contains_key("run-later") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the poller never drained the finished run");
         handle.abort();
     }
 }

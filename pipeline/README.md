@@ -646,8 +646,9 @@ With `delivery = "comment"`:
   (`review_data_jq`, `review_payload_jq`). Like the commit marker, it is read from the last match
   in the body, where `submit-review.sh` puts the real one (#3787). A repo that overrides this
   library must take these functions into its copy;
-- `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
-  reviewer's login, since that login is usually the person whose replies the step collects.
+- `fetch-pr-replies.sh` leaves out only the conductor reviews themselves, with either delivery,
+  never every post by the reviewer's login, since that login is often the person whose replies
+  the step collects (#4164).
 
 The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
 error naming the file. Switching the setting on an open PR makes the next round a full review,
@@ -2123,8 +2124,10 @@ below. A child sees only the inputs it is passed and the host variables
   commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
   [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
   commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
-  `verify` or its `lint-fix`, fix the cause and
-  resume the root run with `--from-step` set to its own step that was running when it stopped,
+  `verify` or its `lint-fix`, fix the cause (commit any change you make to tracked files in the
+  worktree: a later `fmt-fix.sh` step, such as ticket-to-pr's, stops the run on uncommitted
+  ones, and a run that never reaches one leaves them uncommitted) and resume the root run with
+  `--from-step` set to its own step that was running when it stopped,
   which is the outermost call that led to the stop: `workflow:verify` for ticket-to-pr's own
   verify, `workflow:iterate-pr` when the stop was inside iterate-pr. That step starts fresh,
   even when nothing in the worktree changed. Under `verify-and-merge`, push the fix and start a

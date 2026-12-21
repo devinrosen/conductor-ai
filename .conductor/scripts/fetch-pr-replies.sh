@@ -11,19 +11,25 @@
 # Emits a FLOW_OUTPUT block whose `replies` field (read by review-reply-check
 # as structured_output) lists issue comments, review bodies and inline review
 # comments posted after the most recent conductor review, excluding the
-# reviewer identity's own posts. It never reads findings from earlier reviews:
+# conductor reviews themselves (a trusted author's marked review, or with comment
+# delivery the marked review comments). It never filters by the reviewer's login:
+# with no separate reviewer App, that login is the person whose replies this step
+# collects (#4164). Other posts by the reviewer's login, a bot's included, are
+# returned; each carries author/author_type, and a reader that must ignore bots or
+# conductor's own posts (check-pr-ready's sign_off_replied) filters them itself.
+# It never reads findings from earlier reviews:
 # GitHub returns dismissed reviews too, and triaging stale findings is the trap
-# triage-reviews guards against. Only the latest review's timestamp and author
-# are used. A review carrying the marker counts only when its author is trusted
+# triage-reviews guards against. Only the latest review's timestamp is used.
+# A review carrying the marker counts only when its author is trusted
 # (lib-trusted-review.sh): anyone can post the marker, and an untrusted one
 # would otherwise set the window and hide or inject replies. It is treated as an
 # ordinary reply instead.
 #
 # With `[review] delivery = "comment"` (lib-review-delivery.sh, #3626) the conductor reviews are
 # marked issue comments, usually posted under the user's own identity: the replies then exclude
-# the review comments themselves, not the reviewer's login, whose other comments (the user's
-# answers, the [Pushback on …] comments of triage and of address-reviews, which posts one for a
-# partly fixed finding) are what this step is for.
+# those review comments. The login's other comments (the user's answers, the [Pushback on …]
+# comments of triage and of address-reviews, which posts one for a partly fixed finding) are what
+# this step is for, with either delivery.
 #
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
@@ -72,8 +78,8 @@ if [ -z "${DELIVERY}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_N
   exit 0
 fi
 
-# Most recent conductor review: its timestamp bounds the window and its author
-# is the reviewer identity whose posts are excluded.
+# Most recent conductor review: its timestamp bounds the window. Its author is not
+# excluded, since that login often belongs to the person whose replies we collect (#4164).
 LAST_REVIEW=$(echo "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
   [.[] | select((.body // "") | contains("<!-- conductor-review -->"))
        | select(trusted_author($bots))]
@@ -83,15 +89,13 @@ if [ -z "${LAST_REVIEW}" ]; then
   exit 0
 fi
 SINCE=$(echo "${LAST_REVIEW}" | jq -r '.submitted_at')
-REVIEWER_LOGIN=$(echo "${LAST_REVIEW}" | jq -r '.user.login')
-# Comment delivery: the reviews are issue comments (already in REVIEWS), so drop the marked ones
-# from the comments below instead of the reviewer's login.
-[ "${DELIVERY}" = "comment" ] && REVIEWER_LOGIN=""
 
 if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
   echo "Note: could not read the PR comments on PR #${PR_NUMBER}; continuing without them." >&2
   ISSUE_COMMENTS="[]"
 fi
+# Comment delivery: the reviews are issue comments (already in REVIEWS), so drop the marked ones
+# from the comments below. Formal delivery drops the trusted marked reviews in the filter below.
 if [ "${DELIVERY}" = "comment" ]; then
   ISSUE_COMMENTS=$(echo "${ISSUE_COMMENTS}" | jq -c '[.[] | select((.body // "") | contains("<!-- conductor-review -->") | not)]')
 fi
@@ -105,7 +109,6 @@ REPLIES=$(jq -cn \
   --argjson issue "${ISSUE_COMMENTS}" \
   --argjson inline "${INLINE_COMMENTS}" \
   --arg since "${SINCE}" \
-  --arg reviewer "${REVIEWER_LOGIN}" \
   --argjson max "${MAX_REPLIES}" \
   --arg bots "${TRUSTED_REVIEW_BOTS:-}" \
   --argjson maxchars "${MAX_BODY_CHARS}" "$(trusted_author_jq)"'
@@ -121,7 +124,7 @@ REPLIES=$(jq -cn \
                   at: .created_at, path: .path, line: (.line // .original_line),
                   body: (.body // "")})
   ]
-  | map(select(.at > $since and ($reviewer == "" or .author != $reviewer)))
+  | map(select(.at > $since))
   | map(.body |= trim_body)
   | sort_by(.at) | .[-$max:]')
 
