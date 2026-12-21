@@ -13,10 +13,12 @@ set -euo pipefail
 #
 # `code = "all-except"` (#3664) turns that around: every changed file is code (CI files
 # included, and docs/, .github/ and root *.md too) unless it ends in `.<ext>` for an ext
-# in `not_code_extensions` or matches a `not_code_globs` pattern ([[ == ]], so `*` also
-# matches `/`). A deny wins over every other rule, *.sh included. `include_conductor =
-# true`, in either mode, classifies .conductor/ files like any others instead of
-# counting only the *.sh files there.
+# in `not_code_extensions` or matches a `not_code_globs` pattern. The patterns are matched
+# with the [[test_when]] rule (`*` within one folder, `**` across folders) by one
+# `conductor pipeline changed --glob` call (#4066). When that call fails, every file counts
+# as code and both markers are set, as for a config error. A deny wins over every other
+# rule, *.sh included. `include_conductor = true`, in either mode, classifies .conductor/
+# files like any others instead of counting only the *.sh files there.
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
@@ -24,6 +26,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-diff-range.sh)"
 # shellcheck source=lib-verify-config.sh
 source "$(lib_path lib-verify-config.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
 config_error=""
 vc_load || config_error="$VC_ERROR"
 if [ -n "$config_error" ] || [ "${VC_REVIEW_DETECT_DIFF:-scope}" = full ]; then
@@ -71,28 +75,58 @@ is_code_name() {
   return 1
 }
 
+# denied_files: the changed files a not_code_globs pattern matches, one per line, from
+# `conductor pipeline changed --glob` (set below).
+denied_files=""
+
 # is_not_code FILE — deny-list mode: FILE ends in `.<ext>` for an ext in
-# not_code_extensions, or matches a not_code_globs pattern (case-sensitive).
+# not_code_extensions (case-sensitive), or is one of denied_files. The membership test is
+# quoted, so it compares strings and the file name is never read as a glob.
 is_not_code() {
   local item
   while IFS= read -r item; do
     [ -n "$item" ] || continue
     [[ "$1" == *".$item" ]] && return 0
   done <<< "$not_code_extensions"
-  while IFS= read -r item; do
-    [ -n "$item" ] || continue
-    # The pattern is unquoted on purpose: it is a glob, and * also matches "/".
-    # shellcheck disable=SC2053
-    [[ "$1" == $item ]] && return 0
-  done <<< "$not_code_globs"
+  case $'\n'"$denied_files"$'\n' in
+    *$'\n'"$1"$'\n'*) return 0 ;;
+  esac
   return 1
 }
 
 # -z gives NUL-separated, unquoted names.
 # Command substitution would drop the NULs, so go through a temp file.
 diff_tmp=$(mktemp)
-trap 'rm -f "$diff_tmp"' EXIT
+paths_tmp=$(mktemp)
+trap 'rm -f "$diff_tmp" "$paths_tmp"' EXIT
 changed_files_to "$diff_tmp"
+
+# Deny-list mode with globs: one `pipeline changed` call decides which changed files the
+# patterns match, with the same rule as [[test_when]] and [[review.reviewers]]. It takes a
+# file, not stdin: pipeline_conductor may run a second binary, which would find stdin
+# consumed. A path with a newline in it reads as two paths there, so it is never in
+# denied_files and counts as code. On failure glob_error names it, and no file is dropped
+# on glob grounds.
+glob_error=""
+if [ "$code_mode" = all-except ] && [ -n "${not_code_globs//[[:space:]]/}" ]; then
+  tr '\0' '\n' < "$diff_tmp" > "$paths_tmp"
+  glob_args=()
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    glob_args+=(--glob "$item")
+  done <<< "$not_code_globs"
+  if ! pipeline_conductor pipeline changed --paths "$paths_tmp" "${glob_args[@]}"; then
+    if pipeline_conductor_unavailable; then
+      glob_error="\`${PC_CMD_TEXT}\` has no \`pipeline changed\` (conductor older than 0.35.0; run ./install-cli.sh): ${PC_ERR}"
+    else
+      glob_error="\`${PC_CMD_TEXT} pipeline changed\` exit ${PC_RC}: ${PC_ERR}"
+    fi
+  elif ! jq -e '.files | arrays' <<< "$PC_OUT" >/dev/null 2>&1; then
+    glob_error="\`${PC_CMD_TEXT} pipeline changed\` printed no files list: ${PC_OUT}"
+  else
+    denied_files=$(jq -r '.files[]' <<< "$PC_OUT")
+  fi
+fi
 
 # Listed mode (the default): filter for code files, excluding .conductor/ (unless
 # include_conductor), docs/, .github/, and root-level *.md.
@@ -163,6 +197,8 @@ emit() {
 
 if [ -n "$config_error" ]; then
   emit '["has_code_changes","has_security_changes"]' "The verify config is invalid, so the code files can't be classified; running the code reviewers on ${DIFF_DESC}: ${config_error}"
+elif [ -n "$glob_error" ]; then
+  emit '["has_code_changes","has_security_changes"]' "The [review] not_code_globs patterns couldn't be matched, so every file in ${DIFF_DESC} counts as code and the code reviewers run: ${glob_error}"
 elif [ "$count" -gt 0 ]; then
   file_list=$(IFS=", "; echo "${code_files[*]}")
   if [ "$code_mode" = all-except ]; then

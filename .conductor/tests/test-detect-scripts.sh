@@ -217,7 +217,7 @@ assert_context_contains "the PR diff against origin/main"
 DENY='[review]
 code = "all-except"
 not_code_extensions = ["md"]
-not_code_globs = ["docs/**", "*.xcassets/**"]'
+not_code_globs = ["docs/**", "**/*.xcassets/**"]'
 
 case_begin "deny-list: a file with no configured extension is code"
 review_repo "$DENY" App/x.swift
@@ -236,7 +236,7 @@ review_repo "$DENY" NOTES.md Sources/notes.md
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
 
-case_begin "deny-list: *.xcassets/** matches at any depth"
+case_begin "deny-list: **/*.xcassets/** matches at any depth"
 review_repo "$DENY" App/Assets.xcassets/icon.imageset/Contents.json
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
@@ -291,13 +291,14 @@ code_extensions = ["py"]' .conductor/scripts/x.py
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
 
-# aperture-live-ios's config, which replaces its detect-file-types.sh override.
+# aperture-live-ios's config, which replaces its detect-file-types.sh override, with its
+# not_code_globs written for the path glob rule (#4066).
 APERTURE='[review]
 code = "all-except"
 include_conductor = true
 detect_diff = "full"
 not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
-not_code_globs = ["docs/**", "*.xcassets/**"]'
+not_code_globs = ["docs/**", "**/*.xcassets/**"]'
 
 case_begin "deny-list: aperture's config gives no markers for images, docs and asset catalogs"
 review_repo "$APERTURE" docs/guide.md docs/shot.png App/Res/icon.svg App/Assets.xcassets/AppIcon.appiconset/Contents.json CHANGES.md
@@ -308,6 +309,55 @@ case_begin "deny-list: aperture's config makes a .wf change code"
 review_repo "$APERTURE" .conductor/workflows/ticket-to-pr.wf
 run_script detect-file-types.sh BASE_BRANCH=main
 assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+
+# not_code_globs follow the path glob rule of [[test_when]] (#4066): `*` stays in one folder,
+# `**` crosses folders, and a pattern without a leading `**/` matches from the root only.
+case_begin "deny-list: a * in not_code_globs no longer crosses /"
+review_repo '[review]
+code = "all-except"
+not_code_globs = ["docs/*"]' docs/a.swift docs/sub/b.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "Found 1 code file(s)"
+assert_context_contains "docs/sub/b.swift"
+assert_stdout_not_contains "docs/a.swift"
+
+case_begin "deny-list: a ** in not_code_globs crosses /"
+review_repo '[review]
+code = "all-except"
+not_code_globs = ["docs/**"]' docs/a.swift docs/sub/b.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: a pattern without a leading **/ matches from the root only"
+review_repo '[review]
+code = "all-except"
+not_code_globs = ["*.xcassets/**"]' App/Assets.xcassets/x/Contents.json
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "App/Assets.xcassets/x/Contents.json"
+review_repo '[review]
+code = "all-except"
+not_code_globs = ["*.xcassets/**"]' Assets.xcassets/x/Contents.json
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: every file is code when not_code_globs can't be matched"
+review_repo "$DENY" docs/x.swift
+failing=$(scratch_dir)
+cat > "$failing/conductor" <<STUB
+#!/usr/bin/env bash
+if [ "\${2:-}" = changed ]; then
+  echo "error: changed failed" >&2
+  exit 2
+fi
+exec $VERIFY_CONFIG_CONDUCTOR "\$@"
+STUB
+chmod +x "$failing/conductor"
+run_script detect-file-types.sh BASE_BRANCH=main "VERIFY_CONFIG_CONDUCTOR=$failing/conductor"
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains "pipeline changed"
+assert_context_contains "changed failed"
 
 case_begin "deny-list: a mode-mismatch config fails open"
 review_repo '[review]
