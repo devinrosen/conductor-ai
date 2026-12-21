@@ -7,8 +7,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
-use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::step_pools::StepPools;
+use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
@@ -2105,10 +2105,9 @@ mod tests {
                 None,
             )
             .unwrap();
-            let step = conductor_core::workflow::insert_step(
-                &db, &run.id, "lint", "script", false, 0, 0,
-            )
-            .unwrap();
+            let step =
+                conductor_core::workflow::insert_step(&db, &run.id, "lint", "script", false, 0, 0)
+                    .unwrap();
             conductor_core::workflow::update_step_status(
                 &db,
                 &step,

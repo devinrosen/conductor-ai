@@ -447,8 +447,8 @@ impl ActiveStepPools {
         runs: &[conductor_core::workflow::ConductorWorkflowRun],
     ) -> Self {
         let ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
-        let steps = conductor_core::workflow::get_active_steps_for_runs(conn, &ids)
-            .unwrap_or_else(|e| {
+        let steps =
+            conductor_core::workflow::get_active_steps_for_runs(conn, &ids).unwrap_or_else(|e| {
                 tracing::warn!("active steps for the run list failed: {e}");
                 HashMap::new()
             });
@@ -632,7 +632,10 @@ fn format_run_detail(
     // leaves the lines unlabelled (and logs) rather than hiding the run.
     let attempts = conductor_core::workflow::step_attempts_or_empty(conn, &run.id, steps);
     // The pool of each running or waiting step (#4189), read once.
-    let pools = steps.iter().any(is_active_step).then(|| StepPools::now(conn));
+    let pools = steps
+        .iter()
+        .any(is_active_step)
+        .then(|| StepPools::now(conn));
     for step in steps {
         let attempt = attempts
             .get(&step.id)

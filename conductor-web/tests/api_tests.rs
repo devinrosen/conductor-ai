@@ -917,7 +917,10 @@ async fn contract_workflow_run_detail_and_steps() {
     assert_eq!(status, 200);
     assert_keys(
         &run,
-        &[WORKFLOW_RUN_KEYS, &["active_steps", "person_request", "wait"]],
+        &[
+            WORKFLOW_RUN_KEYS,
+            &["active_steps", "person_request", "wait"],
+        ],
     );
     assert!(run["person_request"].is_null(), "{run}");
     assert_eq!(run["active_steps"].as_array().unwrap().len(), 1, "{run}");

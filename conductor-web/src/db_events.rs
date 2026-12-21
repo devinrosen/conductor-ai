@@ -805,7 +805,13 @@ mod tests {
         assert!(!poll(0), "the first poll only looks");
 
         let run = conductor_core::workflow::create_workflow_run(
-            &conn, "wf", Some("w1"), "ar1", false, "manual", None,
+            &conn,
+            "wf",
+            Some("w1"),
+            "ar1",
+            false,
+            "manual",
+            None,
         )
         .unwrap();
         conductor_core::workflow::update_workflow_status(

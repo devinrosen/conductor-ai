@@ -76,7 +76,9 @@ impl StepPools {
             for (holder, holds) in held.chain(waits) {
                 match holder {
                     Holder::Run { run_id, step } => {
-                        pools.own.insert((run_id.clone(), step.clone()), pool.clone());
+                        pools
+                            .own
+                            .insert((run_id.clone(), step.clone()), pool.clone());
                         pools.of_run.insert(run_id.clone(), pool.clone());
                         if holds {
                             pools.held.insert(run_id.clone(), pool.clone());
@@ -200,9 +202,8 @@ pub fn unpooled_steps_now(conn: &Connection) -> Result<Vec<UnpooledStep>> {
 
 /// `run_id` and its ancestors, the root last.
 fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"
-    ))?;
+    let mut stmt =
+        conn.prepare_cached(&format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"))?;
     let ids = stmt
         .query_map(named_params! { ":id": run_id }, |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -277,7 +278,9 @@ mod tests {
 
         fn step_with(&self, run_id: &str, step: &str, since: &str, status: &str, role: &str) {
             let id = format!("{run_id}-{step}");
-            insert_test_wf_step(&self.conn, &id, run_id, step, role, status, 0, since, None, None);
+            insert_test_wf_step(
+                &self.conn, &id, run_id, step, role, status, 0, since, None, None,
+            );
         }
 
         fn running_run(&self, run_id: &str, workflow: &str, parent: Option<&str>) {

@@ -343,10 +343,8 @@ mod tests {
         assert_eq!(table["precheck-tests"], COMPUTE_POOL);
 
         // And a workflow file's own `resource` wins over both.
-        let mut def = def(
-            "script verify { run = \"v.sh\" resource = \"x\" }\n \
-             script precheck-tests { run = \"p.sh\" }\n script other { run = \"o.sh\" }",
-        );
+        let mut def = def("script verify { run = \"v.sh\" resource = \"x\" }\n \
+             script precheck-tests { run = \"p.sh\" }\n script other { run = \"o.sh\" }");
         apply_step_resources(&mut def, &table);
         assert_eq!(
             pools(&def.body),

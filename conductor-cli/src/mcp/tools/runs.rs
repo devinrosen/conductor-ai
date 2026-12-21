@@ -173,7 +173,11 @@ pub(super) fn tool_list_runs(
             let (wt_slug, wt_branch) = run_worktree(&wt_map, run);
             let mut extras = format_run_extra_lines(run, run_ticket(&ticket_map, run));
             extras.push_str(&active.lines(conn, &run.id));
-            push_row(&mut out, &format_run_summary_line(run, wt_slug, wt_branch), &extras);
+            push_row(
+                &mut out,
+                &format_run_summary_line(run, wt_slug, wt_branch),
+                &extras,
+            );
         }
         if runs.len() == limit {
             out.push_str(&pagination_hint(offset, runs.len(), limit));

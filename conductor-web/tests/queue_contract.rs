@@ -92,7 +92,7 @@ impl<F> Server<F> {
             config,
             None,
         )
-            .merge(pool_assignments::router(bind, 4000, &[], None));
+        .merge(pool_assignments::router(bind, 4000, &[], None));
         app_router()
             .merge(pool_routes)
             .with_state(self.state.clone())
