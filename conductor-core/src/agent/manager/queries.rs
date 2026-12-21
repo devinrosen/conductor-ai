@@ -899,7 +899,13 @@ mod tests {
         let driver_of = |wt: &str, dismissed: bool| {
             let driver = mgr.create_run(Some(wt), "workflow", None).unwrap();
             let run = crate::workflow::create_workflow_run(
-                &conn, "wf", Some(wt), &driver.id, false, "manual", None,
+                &conn,
+                "wf",
+                Some(wt),
+                &driver.id,
+                false,
+                "manual",
+                None,
             )
             .unwrap();
             crate::workflow::set_dismissed(&conn, &run.id, dismissed).unwrap();
