@@ -214,7 +214,8 @@ already fixed is `closed`: finished, with no PR merged.
   `after`), `conductor_queue_approve`,
   `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
-  clearing and unpausing the queue with them.
+  clearing and unpausing the queue with them, and its `/conductor-queue-watch` skill watches the
+  queue with `conductor_queue_wait` and handles what needs a person.
 - `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
   the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
   on runs outside the queue and agent questions (see
@@ -444,6 +445,8 @@ such as an unknown repo.
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
 The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`) returns the same JSON.
+The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
+the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
 is an error. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
