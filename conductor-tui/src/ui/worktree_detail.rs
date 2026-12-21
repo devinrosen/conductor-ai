@@ -636,13 +636,7 @@ fn render_agent_status_line(
                 Span::styled("Agent: ", Style::default().fg(theme.label_secondary)),
                 Span::styled("[failed]", Style::default().fg(theme.status_failed)),
             ];
-            if run.needs_resume() {
-                let remaining = run.incomplete_plan_steps().len();
-                spans.push(Span::styled(
-                    format!(" [{remaining} steps remaining — press r to resume]"),
-                    Style::default().fg(theme.label_warning),
-                ));
-            } else if let Some(ref err) = run.result_text {
+            if let Some(ref err) = run.result_text {
                 let truncated: String = err.chars().take(60).collect();
                 spans.push(Span::styled(
                     format!(" {truncated}"),
@@ -656,11 +650,11 @@ fn render_agent_status_line(
                 Span::styled("Agent: ", Style::default().fg(theme.label_secondary)),
                 Span::styled("[cancelled]", Style::default().fg(theme.status_cancelled)),
             ];
-            if run.needs_resume() {
-                let remaining = run.incomplete_plan_steps().len();
+            if let Some(ref err) = run.result_text {
+                let truncated: String = err.chars().take(60).collect();
                 spans.push(Span::styled(
-                    format!(" [{remaining} steps remaining — press r to resume]"),
-                    Style::default().fg(theme.label_warning),
+                    format!(" {truncated}"),
+                    Style::default().fg(theme.label_secondary),
                 ));
             }
             Line::from(spans)
