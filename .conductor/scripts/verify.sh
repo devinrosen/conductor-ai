@@ -132,6 +132,13 @@ source "$(lib_path lib-test-when.sh)" || exit 1
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
+# Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
+# A lookup error (two files for it) is kept for the smokes check to report.
+layer_repo="${CONDUCTOR_PIPELINE_REPO:-}"
+layer_base="${CONDUCTOR_PIPELINE_BASE:-}"
+smoke_lookup_error=""
+smoke_script=$(lib_path smoke-workflows 2>&1) || { smoke_lookup_error="${smoke_script}"; smoke_script=""; }
+
 # The engine exports the workflow's inputs and context to script steps as
 # CONDUCTOR_* and FLOW_* variables (CONDUCTOR_TICKET_ID and the like). Every
 # cargo command below would pass them on to the tests, so a test that reads
@@ -676,11 +683,16 @@ if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${vali
     record "workflow smokes" skipped "not run: cargo build failed"
   elif [ "$(printf '%s' "${checks_json}" | jq -r '[.[] | select(.name == "conductor workflow validate") | .status][0]')" != "pass" ]; then
     record "workflow smokes" skipped "not run: conductor workflow validate failed"
+  elif [ -n "${smoke_lookup_error}" ]; then
+    record "workflow smokes" fail "smoke-workflows could not be found" "${smoke_lookup_error}"
   else
     smoke_status=0
     # The targets are the plan's (smokes, smoke_skips), passed as SMOKE_PLAN.
     printf '%s\n' "${VC_PLAN}" > "${logs}/plan.json"
-    smoke_out=$(SMOKE_PLAN="${logs}/plan.json" lib_run "$(lib_path smoke-workflows)" < /dev/null 2> "${logs}/smokes.err") || smoke_status=$?
+    # The layer variables go back for this one call: a repo's override needs them to find
+    # lib-path.sh and the base's libraries.
+    smoke_out=$(CONDUCTOR_PIPELINE_REPO="${layer_repo}" CONDUCTOR_PIPELINE_BASE="${layer_base}" \
+      SMOKE_PLAN="${logs}/plan.json" lib_run "${smoke_script}" < /dev/null 2> "${logs}/smokes.err") || smoke_status=$?
     if smoke_json=$(jq -c '.smokes | arrays' <<< "${smoke_out}" 2>/dev/null) && [ -n "${smoke_json}" ]; then
       smokes_json="${smoke_json}"
       counts=$(jq -r '[(map(select(.status == "pass")) | length), (map(select(.status == "skip")) | length), (map(select(.status == "fail")) | length)] | "\(.[0]) passed, \(.[1]) skipped, \(.[2]) failed"' <<< "${smokes_json}")

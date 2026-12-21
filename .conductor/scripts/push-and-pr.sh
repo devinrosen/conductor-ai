@@ -76,7 +76,7 @@ rm -f "$pr_body_err"
 # The plan gate's decisions, exported as plan_decisions so review-pr shows them to every
 # reviewer (#3484). Same text as the PR body's ## Decisions section. Never fails the step.
 plan_decisions=""
-if ! plan_decisions=$(PR_BODY_SECTION=decisions lib_run "$(lib_path pr-body)" 2>/dev/null); then
+if ! plan_decisions=$(script=$(lib_path pr-body) && PR_BODY_SECTION=decisions lib_run "${script}" 2>/dev/null); then
   echo "WARNING: could not build the plan decisions for review-pr; reviewers will not see them" >&2
   plan_decisions=""
 fi
