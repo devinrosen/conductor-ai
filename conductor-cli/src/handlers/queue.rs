@@ -32,6 +32,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             base,
             workflow,
             force,
+            force_base,
             no_check,
             before,
             after,
@@ -53,6 +54,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 base.as_deref(),
                 workflow.as_deref(),
                 force,
+                force_base,
                 &GhMergeLookup::new(),
                 check,
                 at.as_ref(),
@@ -474,6 +476,10 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     }
     if lines.is_empty() {
         lines.push("Nothing to queue.".to_string());
+    }
+    // A base the add chose itself (a milestone's release branch) comes first.
+    if let Some(note) = &report.base_note {
+        lines.insert(0, format!("base: {} ({note})", report.base_branch));
     }
     lines.join("\n")
 }
@@ -1651,5 +1657,27 @@ mod tests {
             render_add_report(&AddReport::default()),
             "Nothing to queue."
         );
+    }
+
+    #[test]
+    fn an_add_report_names_a_base_the_add_chose() {
+        let report = AddReport {
+            base_branch: "release/0.37.0".into(),
+            base_note: Some("the milestone's release branch".into()),
+            ..AddReport::default()
+        };
+        assert_eq!(
+            render_add_report(&report),
+            "base: release/0.37.0 (the milestone's release branch)\nNothing to queue."
+        );
+    }
+
+    #[test]
+    fn an_add_report_without_a_base_note_has_no_base_line() {
+        let report = AddReport {
+            base_branch: "main".into(),
+            ..AddReport::default()
+        };
+        assert_eq!(render_add_report(&report), "Nothing to queue.");
     }
 }

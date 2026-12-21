@@ -544,6 +544,8 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
     .unwrap();
     assert_eq!(report.added.len(), 1);
     assert_eq!(report.added[0].base_branch, repo.default_branch);
+    assert_eq!(report.base_branch, repo.default_branch);
+    assert_eq!(report.base_note, None);
     assert_eq!(report.skipped.len(), 1);
     assert!(report.skipped[0].reason.starts_with("merged PR #77 into"));
 
@@ -563,6 +565,192 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
     assert_eq!(report.added[0].base_branch, "release/1.0");
 }
 
+/// A repo whose default branch is `main`, for the milestone base tests.
+fn main_repo(f: &Fixture) -> Repo {
+    let mut repo = f.repo("alpha");
+    repo.default_branch = "main".into();
+    repo
+}
+
+#[test]
+fn a_milestone_add_targets_its_release_branch_when_it_exists() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let probe = |b: &str| -> Result<bool> {
+        asked.borrow_mut().push(b.to_string());
+        Ok(true)
+    };
+    let chosen = milestone_base(&repo, "1.2.0", None, false, &probe).unwrap();
+    assert_eq!(chosen.branch, "release/1.2.0");
+    assert_eq!(chosen.note.as_deref(), Some(RELEASE_BRANCH_NOTE));
+    assert_eq!(*asked.borrow(), vec!["release/1.2.0".to_string()]);
+}
+
+#[test]
+fn a_milestone_add_without_a_release_branch_or_base_is_refused() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let err = milestone_base(&repo, "1.2.0", None, false, &|_| Ok(false)).unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)));
+    let msg = err.to_string();
+    assert!(msg.contains("release/1.2.0"), "{msg}");
+    assert!(
+        msg.contains("git push origin origin/main:refs/heads/release/1.2.0"),
+        "{msg}"
+    );
+    assert!(msg.contains("--base"), "{msg}");
+}
+
+#[test]
+fn a_milestone_add_names_the_repos_default_branch_in_the_cut_command() {
+    let f = Fixture::new();
+    let mut repo = main_repo(&f);
+    repo.default_branch = "trunk".into();
+    let msg = milestone_base(&repo, "1.2.0", None, false, &|_| Ok(false))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("git push origin origin/trunk:refs/heads/release/1.2.0"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_milestone_add_on_the_default_branch_is_refused_while_the_release_branch_exists() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let err = milestone_base(&repo, "1.2.0", Some("main"), false, &|_| Ok(true)).unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("release/1.2.0") && msg.contains("--force-base"),
+        "{msg}"
+    );
+
+    let chosen = milestone_base(&repo, "1.2.0", Some(" main "), true, &|_| Ok(true)).unwrap();
+    assert_eq!(chosen.branch, "main");
+    assert_eq!(chosen.note, None);
+}
+
+#[test]
+fn a_milestone_add_on_the_default_branch_is_allowed_without_a_release_branch() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let chosen = milestone_base(&repo, "1.2.0", Some("main"), false, &|_| Ok(false)).unwrap();
+    assert_eq!(
+        chosen,
+        ChosenBase {
+            branch: "main".into(),
+            note: None
+        }
+    );
+}
+
+#[test]
+fn a_milestone_add_on_another_base_does_not_ask_origin() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let probe = |_: &str| -> Result<bool> { panic!("the release branch must not be checked") };
+    let chosen = milestone_base(&repo, "1.2.0", Some("release/1.1.0"), false, &probe).unwrap();
+    assert_eq!(chosen.branch, "release/1.1.0");
+    assert_eq!(chosen.note, None);
+}
+
+#[test]
+fn a_milestone_title_unsafe_in_a_branch_name_has_no_release_branch() {
+    let f = Fixture::new();
+    let repo = main_repo(&f);
+    let probe = |_: &str| -> Result<bool> { panic!("an unsafe title must not be probed") };
+    let err = milestone_base(&repo, "1.2 beta; rm", None, false, &probe).unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)));
+    assert!(err.to_string().contains("--base"), "{err}");
+    let chosen = milestone_base(&repo, "1.2 beta; rm", Some("main"), false, &probe).unwrap();
+    assert_eq!(chosen.branch, "main");
+}
+
+#[test]
+fn enqueue_milestone_without_a_release_branch_adds_nothing() {
+    use crate::test_helpers::{bare_remote_with_commit, git_fixture};
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let bare = bare_remote_with_commit(dir.path(), "origin");
+    git_fixture(dir.path(), &["clone", "-q", &bare, "checkout"]);
+    let mut repo = main_repo(&f);
+    repo.local_path = dir.path().join("checkout").to_string_lossy().into_owned();
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    let err = enqueue(
+        &f.conn,
+        &repo,
+        AddSource::Milestone("9.9.9"),
+        None,
+        None,
+        false,
+        false,
+        &lookup,
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)), "{err}");
+    assert!(
+        err.to_string()
+            .contains("git push origin origin/main:refs/heads/release/9.9.9"),
+        "{err}"
+    );
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    // No `origin` to ask.
+    crate::test_helpers::git_fixture(dir.path(), &["init", "-q"]);
+    let mut repo = main_repo(&f);
+    repo.local_path = dir.path().to_string_lossy().into_owned();
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    let failure = |base: Option<&str>| {
+        let err = enqueue_listing(
+            &f.conn,
+            &repo,
+            AddSource::Milestone("9.9.9"),
+            base,
+            None,
+            false,
+            false,
+            &lookup,
+            false,
+            None,
+            &|_, _| panic!("the milestone must not be listed"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConductorError::Git(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("couldn't check origin for release/9.9.9")
+                && msg.contains(&repo.local_path)
+                && msg.contains("nothing was added"),
+            "{msg}"
+        );
+        msg
+    };
+    let msg = failure(None);
+    assert!(msg.contains("pass --base <branch> (MCP: base)"), "{msg}");
+    let msg = failure(Some("main"));
+    assert!(
+        msg.contains("pass --force-base (MCP: force_base: true)") && !msg.contains("<branch>"),
+        "{msg}"
+    );
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
 #[test]
 fn enqueue_tickets_reports_an_unknown_ticket() {
     let f = Fixture::new();
@@ -576,6 +764,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         None,
         None,
         false,
+        false,
         &lookup,
         false,
         None,
@@ -588,6 +777,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         AddSource::Tickets(&["404".to_string()]),
         None,
         None,
+        false,
         false,
         &lookup,
         false,
@@ -1683,6 +1873,7 @@ fn enqueue_tickets_refuses_an_umbrella_unless_forced() {
         None,
         None,
         false,
+        false,
         &lookup,
         false,
         None,
@@ -1696,6 +1887,7 @@ fn enqueue_tickets_refuses_an_umbrella_unless_forced() {
         None,
         None,
         true,
+        false,
         &lookup,
         false,
         None,
