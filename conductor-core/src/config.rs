@@ -534,7 +534,8 @@ pub struct QueueConfig {
     pub poll_secs: u64,
     /// How long, in seconds, a held (not ready) ticket that changed must stay unchanged before
     /// its check runs again (#4005). Each change seen in that time starts it over, so a burst of
-    /// edits gets one check. `0` checks it again at once. A person's check-again isn't delayed.
+    /// edits gets one check. `0` checks it again at once, and more than a year counts as a year.
+    /// A person's check-again isn't delayed.
     #[serde(default = "default_queue_recheck_after_seconds")]
     pub recheck_after_seconds: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in

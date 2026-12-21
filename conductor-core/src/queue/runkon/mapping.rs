@@ -508,7 +508,7 @@ fn carried_step<'a>(phase: &'a PhaseState, after: Option<&'a After>) -> Option<&
 }
 
 /// The fingerprint an item in its `check` phase was checked with.
-fn check_fingerprint(phase: &PhaseState) -> Option<&str> {
+pub(super) fn check_fingerprint(phase: &PhaseState) -> Option<&str> {
     match phase {
         PhaseState::InPhase { name, memo, .. } if name.as_str() == CHECK_PHASE => {
             memo.fingerprint.as_deref()

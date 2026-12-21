@@ -486,7 +486,8 @@ max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its
                      # Change it without a restart: conductor queue pool set agent <n>
 poll_secs = 10       # the longest wait between polls; the runner polls sooner when something happens
 recheck_after_seconds = 90  # a held ticket that changed is checked again once it has been
-                            # unchanged this long; each change starts it over. 0 checks at once
+                            # unchanged this long; each change starts it over. 0 checks at once,
+                            # and more than a year counts as a year
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time

@@ -35,7 +35,8 @@ use super::item::{
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_SIGN_OFF,
+    check_fingerprint, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY,
+    KIND_SIGN_OFF,
 };
 use crate::config::Config;
 use crate::db;
@@ -150,6 +151,10 @@ struct TicketRead {
     /// Its fingerprint, or why it couldn't be read.
     value: std::result::Result<String, String>,
 }
+
+/// The longest settling time, one year: a larger `[queue] recheck_after_seconds` counts as this,
+/// so that the time it ends can always be computed.
+const MAX_RECHECK_AFTER_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// A held ticket that changed (#4005): the fingerprint it changed to, unchanged since `since`.
 /// Its check runs again once that is `[queue] recheck_after_seconds` ago.
@@ -1000,10 +1005,10 @@ impl ConductorQueueHost {
         Ok(fingerprint)
     }
 
-    /// `[queue] recheck_after_seconds`.
+    /// `[queue] recheck_after_seconds`, at most [`MAX_RECHECK_AFTER_SECS`].
     fn recheck_after(&self) -> chrono::Duration {
         let secs = self.config.queue.recheck_after_seconds;
-        chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 1000))
+        chrono::Duration::seconds(secs.min(MAX_RECHECK_AFTER_SECS) as i64)
     }
 
     /// What runkon is told of held `item`'s fingerprint `f`, read at `now`, and the note the item
@@ -1017,10 +1022,7 @@ impl ConductorQueueHost {
         now: DateTime<Utc>,
         wait: chrono::Duration,
     ) -> (Option<String>, Option<String>) {
-        let held_for = match &item.phase {
-            PhaseState::InPhase { memo, .. } => memo.fingerprint.as_deref(),
-            _ => None,
-        };
+        let held_for = check_fingerprint(&item.phase);
         let mut state = self.state();
         if wait <= chrono::Duration::zero() || held_for.is_none_or(|h| h == f) {
             state.settling.remove(&item.id);
@@ -1273,10 +1275,7 @@ impl ConductorQueueHost {
     /// Whether `item`'s ticket changed since its check started, by a fresh read. A ticket that
     /// can't be read now didn't, so that a failed read never holds a ready ticket.
     fn changed_during_check(&self, conn: &Connection, item: &RunkonItem) -> HostResult<bool> {
-        let PhaseState::InPhase { memo, .. } = &item.phase else {
-            return Ok(false);
-        };
-        let Some(start) = memo.fingerprint.as_deref() else {
+        let Some(start) = check_fingerprint(&item.phase) else {
             return Ok(false);
         };
         let Ok(view) = self.view(conn, item) else {

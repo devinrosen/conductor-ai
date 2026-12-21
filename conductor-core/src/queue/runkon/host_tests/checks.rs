@@ -1,6 +1,8 @@
 //! The ready check before a ticket's run (#3872), and its stored answer.
 
 use super::*;
+use crate::queue::runkon::mapping::keep_edited_during_check;
+use crate::queue::store::Stores;
 
 impl Fixture {
     fn newest_check(&self) -> Launch {
@@ -451,6 +453,74 @@ fn an_edit_during_a_check_that_finds_the_ticket_ready_leads_to_one_more_check() 
     f.passes_check();
     assert_eq!(f.state(1), QueueState::Running);
     assert_eq!(f.check_launches().len(), 2);
+}
+
+/// The check after a ready-but-edited one is a real verdict: not ready is announced.
+#[test]
+fn a_second_check_that_finds_an_edited_ticket_not_ready_is_announced() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(f.notices(NOT_READY), 0);
+    f.fails_check("Which API?");
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Parked);
+    assert_eq!(f.notices(NOT_READY), 1);
+}
+
+/// The ready-but-edited mark isn't in the view: mapping a held item again keeps it, and an item
+/// that moved on drops it.
+#[test]
+fn the_edited_during_check_mark_is_kept_only_while_the_item_is_held() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    let marked = |item: &RunkonItem| {
+        item.payload
+            .check
+            .as_ref()
+            .is_some_and(|c| c.edited_during_check)
+    };
+    let held = f.raw(1);
+    assert!(marked(&held));
+
+    Stores::on(&f.conn)
+        .unwrap()
+        .update_view(&f.conn, &f.item(1).id, f.now.get(), |view| {
+            view.pr_number = Some(7);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.item(1).pr_number, Some(7));
+    assert!(marked(&f.raw(1)), "kept when mapped again");
+
+    f.retry(1, RetryOption::RunPhaseAgain);
+    let mut moved_on = f.raw(1);
+    moved_on.payload.check = None;
+    keep_edited_during_check(&held, &mut moved_on);
+    assert!(!marked(&moved_on), "dropped once it moved on");
+}
+
+/// However long the setting, the ticket is held and the runner goes on.
+#[test]
+fn a_huge_settling_time_holds_a_changed_ticket() {
+    let mut config = counting_config();
+    config.queue.recheck_after_seconds = u64::MAX;
+    let f = Fixture::build(config);
+    f.add_checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    f.edit_and_sync(1, "fp-1-edited");
+    f.settle();
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.state(1), QueueState::Parked);
 }
 
 /// A person's check-again doesn't wait for the settling time.
