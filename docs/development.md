@@ -64,19 +64,6 @@ Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-tar
 
 `CONDUCTOR_CARGO_PRUNE_DAYS=N` sets the age, and `0` turns the prune off. Run it by hand with `--dry-run`, `--days N` or `--target-dir DIR`.
 
-## Building on an unreleased runkon
-
-The root `Cargo.toml` has a `[patch.crates-io]` section that takes every `runkon-*` crate from runkon's `release/0.22.0-alpha` branch, so that a gap conductor finds is fixed before runkon publishes it. `runkon-test-support`, which isn't on crates.io, follows the same branch in `conductor-core/Cargo.toml`. The branch's crates are still versioned `0.21.0-alpha`, so the version requirements stay as they are.
-
-- **`Cargo.lock` pins the commit,** so every build uses the same one until someone moves it. To move the pin when a part merges into the branch:
-  1. Run `cargo update -p runkon-queue` (or another runkon crate).
-  2. Check that every `runkon-*` entry in `Cargo.lock` names the same commit, and that no other crate moved.
-  3. Run the full suite (`cargo test --workspace`).
-  4. Commit `Cargo.lock`, with the code the newer commit needs.
-- **Never run such a build against the real home.** The branch can have migrations of runkon's own tables, and conductor's migration of the workflow tables to match, and the installed binaries then refuse the database. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([queue.md](queue.md#running-a-build-from-a-branch-with-a-new-migration), [Schema compatibility](architecture.md#schema-compatibility)).
-- **A gap found in runkon** is filed there, in the milestone of the branch.
-- **No release can be cut meanwhile:** `scripts/release/bump.sh` refuses a `[patch]` section ([releasing.md](releasing.md)). #4102 removes the section and moves to the published crates.
-
 ## CI and branch rules
 
 GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers.
