@@ -355,7 +355,9 @@ fn no_poll_runs_after_a_wake_from_sleep_whatever_the_wake_signal_says() {
         }
         w.until(woke, |fake| launches_of(fake, DEFAULT_WORKFLOW) == 1)
     });
-    let took = driven.took.expect("a poll runs once the machine is settled");
+    let took = driven
+        .took
+        .expect("a poll runs once the machine is settled");
     assert!(took >= rest, "polled {took:?} after, within {rest:?}");
 }
 
