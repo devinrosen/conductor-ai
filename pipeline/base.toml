@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.37.0"
+version = "0.37.1"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -29,8 +29,8 @@ version = "0.37.0"
 # ## Verification as the PR opened it and records no SHA).
 # Set to "0.35.0" since the 0.35.0 release: detect-declared-reviewers.sh calls conductor pipeline changed (#3899)
 # Set to "0.36.0" since the 0.36.0 release: lib-branch-home.sh calls conductor pipeline schema-versions (#4110)
-# Raise it to "0.37.1" with the 0.37.1 release: base workflows name their scripts without the ending and base scripts run siblings with lib_run "$(lib_path <name>)" (#4127), which need runkon-flow 0.22's script lookup (0.37.0), and 0.37.1's validate check of the ending-less detect-declared-reviewers step and the override matching in conductor pipeline drift and bump.
-min_conductor = "0.36.0"
+# Set to "0.37.1" since the 0.37.1 release: base workflows name their scripts without the ending and base scripts run siblings with lib_run "$(lib_path <name>)" (#4127), which need runkon-flow 0.22's script lookup (0.37.0), and 0.37.1's validate check of the ending-less detect-declared-reviewers step and the override matching in conductor pipeline drift and bump.
+min_conductor = "0.37.1"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
