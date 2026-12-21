@@ -378,7 +378,7 @@ after it, as a ticket run does. When the pool is full:
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
 reported. It returns `gate_waiting` or `parked` for exactly the items whose
@@ -408,7 +408,18 @@ such as an unknown repo.
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
   The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
-  `already fixed:` instead of `failed:` for the last.
+  `already fixed:` instead of `failed:` for the last. A ticket its check held (`not_ready`) has
+  `check`, with the check's `questions`, and a gate's `waiting_gate` has its `run_id`, `step_id`,
+  `step_name` and `prompt`, so a watcher can act without calling `queue status` too.
+- **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
+  (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
+  `done` (0, `nothing_to_run`) and `runner-gone` (6). The default is all of them, and a timeout
+  always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
+  and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
+  gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
+  counted as reported, so its report stays for the next watcher that asks for it. Leaving out
+  `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
+  with no `--timeout` waits forever once the queue is empty.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -419,6 +430,8 @@ such as an unknown repo.
   `--after`, or marking it as being fixed, also stops it from making the wait return.
 - **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run`
   while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
+  This is the rule `needs_person` follows in `queue status`: an item marked with `queue fixing`
+  needs no person while its mark lasts, whatever `--exit-on` says.
   It doesn't count for `runner_gone`: the runner has nothing to do for it. Each item in `--json`
   also has `waiting_after` and `being_fixed`, as in `queue status`.
 - **Only the runner records what a run did.** The outcomes follow the stored states, so with the
@@ -430,7 +443,9 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`) returns the same JSON. Its timeout
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`) returns the same JSON.
+`exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
+is an error. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ### Slow and stalled steps

@@ -812,8 +812,10 @@ fn all_tools() -> Vec<Tool> {
              `being_fixed` and `run_status` as in conductor_queue_status. With the runner \
              stopped, an item whose run ended is still left to run and the wait returns \
              runner_gone: its terminal `run_status` shows the run ended. Pass `repo` to count only those \
-             repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
-             `conductor queue wait --json`.",
+             repos' items. Pass `exit_on` to end the wait only on some events, as \
+             `--exit-on` does: e.g. [\"gate\",\"parked\",\"stalled\",\"done\"] waits through a \
+             slow step without using up its report. Prefer this over polling \
+             conductor_queue_status. Same JSON as `conductor queue wait --json`.",
             schema_typed(&[
                 (
                     "repo",
@@ -833,6 +835,15 @@ fn all_tools() -> Vec<Tool> {
                         runs::WAIT_MAX_TIMEOUT_NO_PROGRESS_SECS
                     )
                     .as_str(),
+                    false,
+                ),
+                (
+                    "exit_on",
+                    "string_list",
+                    "End the wait only on these events: gate, parked, stalled, slow, done, \
+                     runner-gone, as an array of strings or comma-separated (default: all of \
+                     them). A timeout always ends the wait. Leaving out done can wait until the \
+                     timeout once the queue is empty",
                     false,
                 ),
             ]),
