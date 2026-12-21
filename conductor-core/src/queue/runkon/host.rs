@@ -151,6 +151,16 @@ struct TicketRead {
     value: std::result::Result<String, String>,
 }
 
+/// A held ticket that changed (#4005): the fingerprint it changed to, unchanged since `since`.
+/// Its check runs again once that is `[queue] recheck_after_seconds` ago.
+#[derive(Debug, Clone)]
+struct Settling {
+    fingerprint: String,
+    since: DateTime<Utc>,
+    /// The time passed and runkon was let check it again, which it does in this poll.
+    released: bool,
+}
+
 /// The queue as the store has it, in queue order, each item also as conductor shows it.
 #[derive(Debug, Default)]
 pub(super) struct Snapshot {
@@ -203,6 +213,8 @@ pub(super) struct HostState {
     /// This poll's merge admission, per repo id.
     merge_admitted: HashMap<String, std::result::Result<AdmissionDecision, StartProblem>>,
     reads: HashMap<ItemId, TicketRead>,
+    /// The held tickets that changed and wait for their edits to settle before their check.
+    settling: HashMap<ItemId, Settling>,
     /// The parked tickets read again in this poll.
     rereads: usize,
     base_fetched: HashMap<(String, String), DateTime<Utc>>,
@@ -300,9 +312,21 @@ fn unchecked(note: impl Into<String>) -> CheckRecord {
     CheckRecord {
         state: Some(CheckState::Failed),
         note: Some(note.into()),
-        fingerprint: None,
+        ..CheckRecord::default()
     }
 }
+
+/// The note of a held ticket that changed and waits for its edits to settle (#4005).
+fn settling_note(wait: chrono::Duration) -> String {
+    format!(
+        "changed: checked again once it has been unchanged for {}s",
+        wait.num_seconds()
+    )
+}
+
+/// The park reason of a ticket found ready by a check during which it changed (#4005).
+pub(super) const CHANGED_DURING_CHECK: &str = "changed while it was being checked: it is checked \
+     again once its edits settle, and doesn't start before then";
 
 /// Whether another failure of `item`'s phase parks it.
 fn is_last_try(item: &RunkonItem) -> bool {
@@ -453,6 +477,7 @@ impl ConductorQueueHost {
         state.labels = labels;
         let known: HashSet<ItemId> = snapshot.items.iter().map(|i| i.id).collect();
         state.reads.retain(|id, _| known.contains(id));
+        state.settling.retain(|id, _| known.contains(id));
         state.failed_steps.retain(|id, _| known.contains(id));
         Ok(())
     }
@@ -814,8 +839,7 @@ impl ConductorQueueHost {
         if item.worktree_id.is_some() || item.pr_number.is_some() {
             return Ok(Some(CheckRecord {
                 state: Some(CheckState::Skipped),
-                note: None,
-                fingerprint: None,
+                ..CheckRecord::default()
             }));
         }
         let source = crate::queue::retry::ticket_source_type(conn, item)?;
@@ -909,41 +933,131 @@ impl ConductorQueueHost {
 
     /// The fingerprint of a ticket held as not ready, which runkon checks again once it differs.
     /// It is read when a sync saw the ticket since the last read, and otherwise every
-    /// [`CHECK_REFRESH_EVERY`], at most [`MAX_REREADS_PER_TICK`] tickets per poll. `None`, which
-    /// keeps it held, when it wasn't read or couldn't be.
+    /// [`CHECK_REFRESH_EVERY`], at most [`MAX_REREADS_PER_TICK`] tickets per poll. A ticket that
+    /// changed is let go only once it has stayed unchanged for `[queue] recheck_after_seconds`
+    /// (#4005), and read again when that time is up, since a sync doesn't see a comment. `None`,
+    /// which keeps it held, when it wasn't read or couldn't be, or while its edits settle.
     fn held_fingerprint(
         &self,
         conn: &Connection,
         item: &RunkonItem,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>> {
+    ) -> HostResult<Option<String>> {
         let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
-        let synced = check::ticket_synced_at(conn, &item.payload.ticket_id)?;
-        {
+        let wait = self.recheck_after();
+        let synced =
+            check::ticket_synced_at(conn, &item.payload.ticket_id).map_err(host_error)?;
+        let cached = {
             let mut state = self.state();
-            if let Some(read) = state.reads.get(&item.id) {
-                if read.synced == synced && now - read.at < every {
-                    return Ok(read.value.clone().ok());
+            // The settling time is up: the ticket is read once more before it is let go.
+            let settled_at = state
+                .settling
+                .get(&item.id)
+                .filter(|s| !s.released)
+                .map(|s| s.since + wait);
+            let cached = state
+                .reads
+                .get(&item.id)
+                .filter(|read| {
+                    read.synced == synced
+                        && now - read.at < every
+                        && settled_at.is_none_or(|end| now < end || read.at >= end)
+                })
+                .map(|read| read.value.clone());
+            if cached.is_none() {
+                if state.rereads >= MAX_REREADS_PER_TICK {
+                    return Ok(None);
                 }
+                state.rereads += 1;
             }
-            if state.rereads >= MAX_REREADS_PER_TICK {
-                return Ok(None);
-            }
-            state.rereads += 1;
-        }
-        let Ok(view) = self.view(conn, item) else {
-            return Ok(None);
+            cached
         };
-        let read = self.read_ticket(conn, item.id, &view, synced, check::unread_change, now);
-        let note = read.as_ref().err().cloned();
-        if view.check.as_ref().and_then(|c| c.note.clone()) != note {
+        let read = match cached {
+            Some(read) => read,
+            None => {
+                let Ok(view) = self.view(conn, item) else {
+                    return Ok(None);
+                };
+                self.read_ticket(conn, item.id, &view, synced, check::unread_change, now)
+            }
+        };
+        let (fingerprint, note) = match read {
+            Ok(f) => self.settle(item, f, now, wait),
+            Err(note) => (None, Some(note)),
+        };
+        let record = item.payload.check.clone().unwrap_or_default();
+        // The check it waits for runs now, so it is no longer only a re-check of a ready one.
+        let let_go = fingerprint.is_some() && record.edited_during_check;
+        if record.note != note || let_go {
             self.edit(&item.id, |p| {
                 let mut record = p.check.take().unwrap_or_default();
                 record.note = note.clone();
+                if let_go {
+                    record.edited_during_check = false;
+                }
                 p.check = Some(record).filter(|r| *r != CheckRecord::default());
             })?;
         }
-        Ok(read.ok())
+        Ok(fingerprint)
+    }
+
+    /// `[queue] recheck_after_seconds`.
+    fn recheck_after(&self) -> chrono::Duration {
+        let secs = self.config.queue.recheck_after_seconds;
+        chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 1000))
+    }
+
+    /// What runkon is told of held `item`'s fingerprint `f`, read at `now`, and the note the item
+    /// shows: `f` once it differs from the one it is held for and has stayed so for `wait`.
+    /// Before that, `None` keeps it held. A fingerprint seen to change again starts the time
+    /// over.
+    fn settle(
+        &self,
+        item: &RunkonItem,
+        f: String,
+        now: DateTime<Utc>,
+        wait: chrono::Duration,
+    ) -> (Option<String>, Option<String>) {
+        let held_for = match &item.phase {
+            PhaseState::InPhase { memo, .. } => memo.fingerprint.as_deref(),
+            _ => None,
+        };
+        let mut state = self.state();
+        if wait <= chrono::Duration::zero() || held_for.is_none_or(|h| h == f) {
+            state.settling.remove(&item.id);
+            return (Some(f), None);
+        }
+        let seen = state
+            .settling
+            .get(&item.id)
+            .filter(|s| s.fingerprint == f)
+            .map(|s| s.released || now - s.since >= wait);
+        match seen {
+            Some(true) => {
+                if let Some(s) = state.settling.get_mut(&item.id) {
+                    s.released = true;
+                }
+                (Some(f), None)
+            }
+            Some(false) => (None, Some(settling_note(wait))),
+            // A first change, or another one: the time starts (over).
+            None => {
+                state.settling.insert(
+                    item.id,
+                    Settling {
+                        fingerprint: f,
+                        since: now,
+                        released: false,
+                    },
+                );
+                (None, Some(settling_note(wait)))
+            }
+        }
+    }
+
+    /// Forget that `item` waits for its edits to settle: it isn't held any more.
+    fn forget_settling(&self, item: &RunkonItem) {
+        self.state().settling.remove(&item.id);
     }
 
     /// Record that `item`'s ticket goes on without an answer, and let it.
@@ -1108,6 +1222,21 @@ impl ConductorQueueHost {
         let end = check_end(conn, run_id, class).map_err(host_error)?;
         Ok(match end {
             CheckEnd::GoesOn => RunVerdict::Wait,
+            // Ready, but on a ticket that changed since: it waits for one more check (#4005).
+            CheckEnd::Answered {
+                verdict: Verdict::Ready,
+                ..
+            } if self.changed_during_check(conn, item)? => {
+                self.edit(&item.id, |p| {
+                    let mut record = p.check.take().unwrap_or_default();
+                    record.edited_during_check = true;
+                    p.check = Some(record);
+                })?;
+                RunVerdict::Park {
+                    kind: KIND_NOT_READY.to_string(),
+                    reason: CHANGED_DURING_CHECK.to_string(),
+                }
+            }
             CheckEnd::Answered {
                 verdict: Verdict::Ready,
                 questions,
@@ -1140,6 +1269,24 @@ impl ConductorQueueHost {
                 RunVerdict::advance_unremembered()
             }
         })
+    }
+
+    /// Whether `item`'s ticket changed since its check started, by a fresh read. A ticket that
+    /// can't be read now didn't, so that a failed read never holds a ready ticket.
+    fn changed_during_check(&self, conn: &Connection, item: &RunkonItem) -> HostResult<bool> {
+        let PhaseState::InPhase { memo, .. } = &item.phase else {
+            return Ok(false);
+        };
+        let Some(start) = memo.fingerprint.as_deref() else {
+            return Ok(false);
+        };
+        let Ok(view) = self.view(conn, item) else {
+            return Ok(false);
+        };
+        let synced = check::ticket_synced_at(conn, &view.ticket_id).map_err(host_error)?;
+        let now = self.now();
+        let read = self.read_ticket(conn, item.id, &view, synced, check::unread_change, now);
+        Ok(read.is_ok_and(|f| f != start))
     }
 
     fn ticket_run_is_over(
@@ -1529,9 +1676,9 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         if item.is_parked() {
             self.held_fingerprint(&conn, item, now)
         } else {
-            self.due_fingerprint(&conn, item, now)
+            self.forget_settling(item);
+            self.due_fingerprint(&conn, item, now).map_err(host_error)
         }
-        .map_err(host_error)
     }
 
     /// Usage holds only what starts ([`QueueHost::may_start`]). Asked here, it would also keep a

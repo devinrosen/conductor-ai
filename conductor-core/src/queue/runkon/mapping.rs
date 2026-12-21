@@ -163,8 +163,26 @@ fn check_record(check: &ItemCheck, item: &RunkonItem) -> Option<CheckRecord> {
             .fingerprint
             .clone()
             .filter(|f| check_fingerprint(&item.phase) != Some(f.as_str())),
+        // The view has no place for it: [`keep_edited_during_check`] carries it over.
+        edited_during_check: false,
     };
     (record != CheckRecord::default()).then_some(record)
+}
+
+/// Carry `before`'s [`CheckRecord::edited_during_check`] over to `after`, the same item mapped
+/// again from its view, while it is still held for its check. A retry or an approve that moved it
+/// on drops it.
+pub(in crate::queue) fn keep_edited_during_check(before: &RunkonItem, after: &mut RunkonItem) {
+    let marked = before
+        .payload
+        .check
+        .as_ref()
+        .is_some_and(|c| c.edited_during_check);
+    if marked && check_state_in_phase(after) == Some(CheckState::Held) {
+        let mut record = after.payload.check.take().unwrap_or_default();
+        record.edited_during_check = true;
+        after.payload.check = Some(record);
+    }
 }
 
 fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
