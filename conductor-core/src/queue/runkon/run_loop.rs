@@ -187,6 +187,10 @@ fn runner_config(config: &Config) -> RunnerConfig {
         claim_lease: default.claim_lease.max(lease),
         place_lease: default.place_lease.max(lease),
         max_resumes: config.general.auto_resume_limit,
+        // One grant-and-advance round per poll, as before runkon 0.22. `wake_check` and
+        // `min_poll_gap` stay at runkon's defaults: they act only with `Runner::watch`, which
+        // conductor doesn't call. #4101, or a follow-up, turns on several rounds and the wake-up.
+        max_rounds: 1,
         ..default
     }
 }
@@ -211,6 +215,8 @@ mod tests {
         config.general.auto_resume_limit = 0;
         let runner = runner_config(&config);
         assert_eq!(runner.max_resumes, 0);
+        // One round per poll, as before runkon 0.22.
+        assert_eq!(runner.max_rounds, 1);
         assert_eq!(runner.runner_lease, chrono::Duration::seconds(60));
 
         config.general.auto_resume_limit = 5;

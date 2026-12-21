@@ -20,8 +20,9 @@ mod tests {
 
     use chrono::Utc;
     use runkon_flow::traits::persistence::prelude::*;
+    use runkon_flow::dsl::GateKind;
     use runkon_flow::traits::persistence::{
-        GateAnswer, GateApprovalState, NewRun, NewStep, RunStatusWrite, StepUpdate,
+        GateAnswer, GateApprovalState, GateStepInfo, NewRun, NewStep, RunStatusWrite, StepUpdate,
     };
 
     use crate::workflow::WorkflowStepStatus;
@@ -54,12 +55,18 @@ mod tests {
     }
 
     /// A gate step of `run_id` that waits for an answer: runkon 0.16+ answers only a
-    /// `waiting` step.
+    /// `waiting` step, and runkon 0.22 only a step with a gate kind.
     fn waiting_gate_step(p: &SqliteWorkflowPersistence, run_id: &str, name: &str) -> String {
         let step_id = p
             .insert_step(
                 NewStep {
-                    gate: None,
+                    gate: Some(GateStepInfo {
+                        gate_type: GateKind::HumanApproval,
+                        prompt: None,
+                        timeout_secs: None,
+                        options: vec![],
+                    }),
+                    script: None,
                     workflow_run_id: run_id.to_string(),
                     step_name: name.to_string(),
                     role: "gate".to_string(),
@@ -114,7 +121,7 @@ mod tests {
         let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         let step_id = waiting_gate_step(&p, &run.id, "approval-gate");
         assert_eq!(
-            p.approve_gate(&step_id, "human", Some("looks good"), None, Utc::now())
+            p.approve_gate(&run.id, &step_id, "human", Some("looks good"), None, Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -128,7 +135,7 @@ mod tests {
         let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         let step_id = waiting_gate_step(&p, &run.id, "review-gate");
         assert_eq!(
-            p.reject_gate(&step_id, "human", Some("needs work"), Utc::now())
+            p.reject_gate(&run.id, &step_id, "human", Some("needs work"), Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -269,7 +276,7 @@ mod tests {
 
         let selections = vec!["item-a".to_string(), "item-b".to_string()];
         assert_eq!(
-            p.approve_gate(&step_id, "human", None, Some(&selections), Utc::now())
+            p.approve_gate(&run.id, &step_id, "human", None, Some(&selections), Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -299,7 +306,7 @@ mod tests {
         let step_id = waiting_gate_step(&p, &run.id, "review-gate");
 
         assert_eq!(
-            p.approve_gate(&step_id, "human", None, Some(&[]), Utc::now())
+            p.approve_gate(&run.id, &step_id, "human", None, Some(&[]), Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -321,7 +328,7 @@ mod tests {
         let step_id = waiting_gate_step(&p, &run.id, "approval-gate");
 
         assert_eq!(
-            p.approve_gate(&step_id, "human", Some("lgtm"), None, Utc::now())
+            p.approve_gate(&run.id, &step_id, "human", Some("lgtm"), None, Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );

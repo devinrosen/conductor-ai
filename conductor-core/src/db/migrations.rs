@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 107;
+pub const LATEST_SCHEMA_VERSION: u32 = 108;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -331,7 +331,38 @@ pub fn run(conn: &Connection) -> Result<()> {
 /// about.
 fn run_own(conn: &Connection) -> Result<()> {
     run_to_106(conn)?;
-    drop_old_queue_tables(conn)
+    drop_old_queue_tables(conn)?;
+    add_runkon_flow_schema_7(conn)
+}
+
+/// Migration 108: what runkon-flow's schema versions 4 to 7 add to the workflow tables (#4100).
+/// Conductor owns those tables and never runs runkon-flow's own `migrate` on them, so the step
+/// columns every step read names, the indexes `list_runs` reads by and the wake counter come from
+/// here. One transaction that checks the version again, as 106. Only what is missing is added,
+/// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables.
+fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
+    if read_schema_version(conn)? >= 108 {
+        return Ok(());
+    }
+    let tx = crate::db::immediate(conn)?;
+    if read_schema_version(&tx)? < 108 {
+        let sql = include_str!("migrations/108_runkon_flow_schema_7.sql");
+        if table_exists(&tx, "workflow_run_steps")? {
+            add_missing_columns(&tx, "workflow_run_steps", sql)?;
+        }
+        if table_exists(&tx, "workflow_runs")? {
+            let indexes: Vec<&str> = sql
+                .lines()
+                .filter(|l| !l.starts_with("ALTER TABLE"))
+                .collect();
+            tx.execute_batch(&indexes.join("\n"))?;
+        }
+        // runkon_wake, which the pool or queue migration may have made already.
+        runkon_pool::create_wake_table(&tx)?;
+        bump_version(&tx, 108)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Migration 107: drop the queue tables of 0.34 (#4033). One transaction that checks the version
@@ -5213,5 +5244,128 @@ mod tests {
         forget_the_move(&conn);
         run(&conn).unwrap();
         assert_schema_107(&conn);
+    }
+
+    const FLOW_7_STEP_COLUMNS: [&str; 4] =
+        ["progress", "last_output_at", "script_file", "script_layer"];
+    const FLOW_7_INDEXES: [&str; 3] = [
+        "idx_workflow_runs_workflow_name_id",
+        "idx_workflow_runs_parent_id",
+        "idx_workflow_runs_status_id",
+    ];
+
+    /// Every row of `table` as text, ordered by id, over the columns `columns`.
+    fn rows_of(conn: &Connection, table: &str, columns: &str) -> Vec<Vec<Option<String>>> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT {columns} FROM {table} ORDER BY id"))
+            .unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| {
+            (0..n)
+                .map(|i| {
+                    r.get::<_, rusqlite::types::Value>(i).map(|v| match v {
+                        rusqlite::types::Value::Null => None,
+                        other => Some(format!("{other:?}")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn test_migration_108_adds_runkon_flow_schema_7_and_keeps_the_rows() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 108) };
+        let assert_schema = |conn: &Connection| {
+            for column in FLOW_7_STEP_COLUMNS {
+                assert!(
+                    column_exists(conn, "workflow_run_steps", column).unwrap(),
+                    "{column}"
+                );
+            }
+            for index in FLOW_7_INDEXES {
+                assert!(index_exists(conn, index), "{index}");
+            }
+            assert_eq!(count(conn, "SELECT COUNT(*) FROM runkon_wake WHERE id = 1"), 1);
+            assert_eq!(
+                read_schema_version(conn).unwrap(),
+                LATEST_SCHEMA_VERSION as i64
+            );
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema(&conn);
+
+        // A database as 107 left it: none of what 108 adds, and a run with a step.
+        conn.execute_batch(
+            "ALTER TABLE workflow_run_steps DROP COLUMN progress;
+             ALTER TABLE workflow_run_steps DROP COLUMN last_output_at;
+             ALTER TABLE workflow_run_steps DROP COLUMN script_file;
+             ALTER TABLE workflow_run_steps DROP COLUMN script_layer;
+             DROP INDEX idx_workflow_runs_workflow_name_id;
+             DROP INDEX idx_workflow_runs_parent_id;
+             DROP INDEX idx_workflow_runs_status_id;
+             DROP TABLE runkon_wake;
+             UPDATE _conductor_meta SET value = '107' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        crate::test_helpers::insert_test_repo(&conn, "r", "r", "/tmp/r");
+        conn.execute_batch(
+            "INSERT INTO agent_runs (id, prompt, started_at) VALUES ('ar1', 'p', 'now');
+             INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, started_at,
+                                        repo_id, pipeline_base_version, usage_admission)
+                 VALUES ('w1', 'flow', 'ar1', 'completed', 'now', 'r', '0.36.0', 'admitted');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, position, status)
+                 VALUES ('s1', 'w1', 'check', 'script', 0, 'completed');",
+        )
+        .unwrap();
+        // The step columns of 107, so the rows compare as they were.
+        let old_columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('workflow_run_steps')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let old_columns = old_columns.join(", ");
+        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        let steps_before = rows_of(&conn, "workflow_run_steps", &old_columns);
+
+        run(&conn).expect("108 must add what 107 lacks");
+        assert_schema(&conn);
+        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(
+            rows_of(&conn, "workflow_run_steps", &old_columns),
+            steps_before
+        );
+        assert_eq!(
+            rows_of(
+                &conn,
+                "workflow_run_steps",
+                &FLOW_7_STEP_COLUMNS.join(", ")
+            ),
+            vec![vec![None, None, None, None]],
+            "the new columns are NULL"
+        );
+
+        // Half applied, and again on a complete schema: only what is missing is added.
+        conn.execute_batch(
+            "ALTER TABLE workflow_run_steps DROP COLUMN script_layer;
+             DROP INDEX idx_workflow_runs_status_id;",
+        )
+        .unwrap();
+        set_version(&conn, 107);
+        run(&conn).expect("108 must finish a half-applied run");
+        assert_schema(&conn);
+        set_version(&conn, 107);
+        run(&conn).expect("108 must tolerate what is there");
+        assert_schema(&conn);
+        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(
+            rows_of(&conn, "workflow_run_steps", &old_columns),
+            steps_before
+        );
     }
 }

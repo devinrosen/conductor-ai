@@ -178,6 +178,17 @@ pub fn database_of_0_35(path: &Path) -> Connection {
     conn
 }
 
+/// Make the new file at `path` a database of conductor 0.36.0 and return the connection that made
+/// it. Nothing has migrated it yet. It has five queue items (one failed and being fixed, one held
+/// by its check, one whose merge waits for another), a pool size set live, and seven workflow runs:
+/// completed, failed, a parent and its child, a dry run, a dismissed one and one waiting at a gate.
+pub fn database_of_0_36(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("db/migrations/fixtures/v0_36_0.sql"))
+        .unwrap();
+    conn
+}
+
 /// Insert a single repo row. `id`, `slug`, and `local_path` are the only values
 /// that differ across call sites; other fields use test defaults.
 pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &str) {

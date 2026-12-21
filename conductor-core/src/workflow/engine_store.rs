@@ -6,8 +6,11 @@
 //! `WorkflowPersistence`, plus [`SchemaStore`] for runkon's store conformance suite. It adds to
 //! the SQLite store, to which everything else is delegated:
 //!
-//! - Gate answers go through conductor's first-answer-wins functions, and a refused answer is
-//!   `GateAnswer::NotWaiting`.
+//! - Gate answers go through conductor's first-answer-wins functions. An answer for a step of
+//!   another run is `GateAnswer::OtherRun`, one for a missing step or a step that isn't a gate
+//!   is `GateAnswer::NoGate`, and a refused answer is `GateAnswer::NotWaiting`.
+//! - `list_runs` and `set_step_progress` are the SQLite store's, on conductor's tables, which
+//!   migration 108 brought to runkon's flow schema 7.
 //! - A run that waits for a pool place gets an open `slot` wait, so its working time leaves the
 //!   wait out. It ends when the run goes on, or when it is resumed (`mark_run_resuming`).
 //! - A run the engine ends gets its cost and working time.
@@ -19,11 +22,11 @@ use chrono::{DateTime, Utc};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::persistence::{
     FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, GateAnswer, GateApprovalState,
-    GateDecisionStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore,
-    StepUpdate,
+    GateDecisionStore, LeaseStore, NewRun, NewStep, RunFilter, RunStatusWrite, RunStore,
+    StepProgressUpdate, StepStore, StepUpdate,
 };
 use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
-use runkon_flow::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
+use runkon_flow::types::{RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::persistence_sqlite::SqliteWorkflowPersistence;
@@ -50,14 +53,23 @@ impl ConductorPersistence {
 
     /// Record a decision the engine made itself, unless the gate was answered meanwhile (#3822).
     /// A gate that no longer takes an answer is [`GateAnswer::NotWaiting`] with the step's
-    /// status, and the gate loop reads the stored answer on its next poll. A missing step is an
-    /// error, as in runkon's SQLite store.
+    /// status, and the gate loop reads the stored answer on its next poll. A step of another run
+    /// is [`GateAnswer::OtherRun`], and a missing step or one that isn't a gate (such as a step
+    /// suspended for a pool place, also `waiting`) is [`GateAnswer::NoGate`], as in runkon's
+    /// SQLite store; neither writes anything.
     fn decide(
         &self,
+        run_id: &str,
         step_id: &str,
         write: impl FnOnce(&Connection) -> crate::error::Result<()>,
     ) -> Result<GateAnswer> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // A step's run and whether it is a gate are set when the step is inserted and never
+        // change, so checking them before conductor's status-guarded write is as safe as
+        // checking them in it. The status is checked by the write itself.
+        if let Some(refused) = not_a_gate_of(&conn, run_id, step_id)? {
+            return Ok(refused);
+        }
         match write(&conn) {
             Ok(()) => Ok(GateAnswer::Recorded),
             Err(crate::error::ConductorError::GateAnswerRefused(_)) => not_waiting(&conn, step_id),
@@ -111,6 +123,25 @@ impl ConductorPersistence {
     }
 }
 
+/// Why `step_id` can't be answered as a gate of run `run_id`, in runkon's order: no such step,
+/// a step of another run, a step that isn't a gate. `None` when it is a gate of that run.
+fn not_a_gate_of(conn: &Connection, run_id: &str, step_id: &str) -> Result<Option<GateAnswer>> {
+    let step: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT workflow_run_id, gate_type IS NOT NULL FROM workflow_run_steps WHERE id = ?1",
+            [step_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| EngineError::Persistence(e.to_string()))?;
+    Ok(match step {
+        None => Some(GateAnswer::NoGate),
+        Some((step_run, _)) if step_run != run_id => Some(GateAnswer::OtherRun),
+        Some((_, false)) => Some(GateAnswer::NoGate),
+        Some((_, true)) => None,
+    })
+}
+
 /// The answer for a gate step that no longer takes one: its current status.
 fn not_waiting(conn: &Connection, step_id: &str) -> Result<GateAnswer> {
     let status: Option<String> = conn
@@ -138,13 +169,14 @@ impl GateDecisionStore for ConductorPersistence {
 
     fn approve_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
         now: DateTime<Utc>,
     ) -> Result<GateAnswer> {
-        self.decide(step_id, |conn| {
+        self.decide(run_id, step_id, |conn| {
             super::manager::steps::approve_gate_at(
                 conn,
                 step_id,
@@ -158,12 +190,13 @@ impl GateDecisionStore for ConductorPersistence {
 
     fn reject_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<GateAnswer> {
-        self.decide(step_id, |conn| {
+        self.decide(run_id, step_id, |conn| {
             super::manager::steps::reject_gate_at(conn, step_id, rejected_by, feedback, now)
         })
     }
@@ -180,6 +213,15 @@ impl RunStore for ConductorPersistence {
 
     fn list_active_runs(&self, statuses: &[WorkflowRunStatus]) -> Result<Vec<WorkflowRun>> {
         self.inner.list_active_runs(statuses)
+    }
+
+    fn list_runs(
+        &self,
+        filter: &RunFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>> {
+        self.inner.list_runs(filter, after, limit)
     }
 
     fn update_run_status(
@@ -262,6 +304,10 @@ impl StepStore for ConductorPersistence {
 
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>> {
         self.inner.get_steps(run_id)
+    }
+
+    fn set_step_progress(&self, step_id: &str, update: StepProgressUpdate) -> Result<()> {
+        self.inner.set_step_progress(step_id, update)
     }
 }
 
@@ -365,10 +411,24 @@ mod tests {
                 None,
                 None,
             );
+            set_gate_type(&conn, "step1");
             crate::workflow::approve_gate(&conn, "step1", "alice", Some("go"), None).unwrap();
             let conn = Arc::new(Mutex::new(conn));
             let persistence = ConductorPersistence::new(Arc::clone(&conn));
             Self { conn, persistence }
+        }
+
+        /// Every step row, to check that an answer changed nothing.
+        fn steps(&self) -> Vec<Vec<rusqlite::types::Value>> {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT * FROM workflow_run_steps ORDER BY id")
+                .unwrap();
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+                .unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
         }
 
         fn sql(&self, sql: &str) {
@@ -407,6 +467,80 @@ mod tests {
                 .unwrap());
             generation
         }
+    }
+
+    /// Make the step `step_id` a gate, as the engine writes one.
+    fn set_gate_type(conn: &Connection, step_id: &str) {
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'human_review' WHERE id = ?1",
+            [step_id],
+        )
+        .unwrap();
+    }
+
+    /// Answer `step_id` as a step of `run_id` both ways; each must be refused with `refusal`
+    /// and change nothing.
+    fn assert_refused(h: &Answered, run_id: &str, step_id: &str, refusal: GateAnswer) {
+        let before = h.steps();
+        let p = &h.persistence;
+        let now = Utc::now();
+        for answer in [
+            p.approve_gate(run_id, step_id, "bob", Some("yes"), None, now),
+            p.reject_gate(run_id, step_id, "bob", Some("no"), now),
+        ] {
+            assert_eq!(answer.unwrap(), refusal);
+        }
+        assert_eq!(h.steps(), before, "a refused answer changed a step");
+    }
+
+    #[test]
+    fn an_answer_for_a_gate_of_another_run_is_refused() {
+        let h = Answered::new();
+        {
+            let conn = h.conn.lock().unwrap();
+            insert_test_wf_run(&conn, "run2", "ticket-to-pr", "waiting", None);
+            insert_test_wf_step(
+                &conn,
+                "gate2",
+                "run2",
+                "human_review",
+                "gate",
+                "waiting",
+                0,
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            );
+            set_gate_type(&conn, "gate2");
+        }
+        assert_refused(&h, "run1", "gate2", GateAnswer::OtherRun);
+        // Named as a step of its own run, it is still a gate that waits.
+        assert_eq!(
+            h.persistence
+                .reject_gate("run2", "gate2", "bob", None, Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+    }
+
+    #[test]
+    fn an_answer_for_a_step_that_is_no_gate_is_refused() {
+        let h = Answered::new();
+        // A step suspended for a pool place is `waiting` too, but it is no gate.
+        insert_test_wf_step(
+            &h.conn.lock().unwrap(),
+            "build",
+            "run1",
+            "build",
+            "actor",
+            "waiting",
+            1,
+            "2026-01-01T00:06:00Z",
+            None,
+            None,
+        );
+        assert_refused(&h, "run1", "build", GateAnswer::NoGate);
+        assert_refused(&h, "run1", "missing", GateAnswer::NoGate);
     }
 
     fn assert_approved(answer: Result<GateApprovalState>) {
@@ -482,8 +616,8 @@ mod tests {
         let resolver = "gate_resolver:pr_checks";
         let p = &h.persistence;
         for refused in [
-            p.approve_gate("step1", resolver, Some("green"), None, Utc::now()),
-            p.reject_gate("step1", resolver, Some("red"), Utc::now()),
+            p.approve_gate("run1", "step1", resolver, Some("green"), None, Utc::now()),
+            p.reject_gate("run1", "step1", resolver, Some("red"), Utc::now()),
         ] {
             assert_eq!(
                 refused.unwrap(),
@@ -504,6 +638,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(by, "alice");
+    }
+
+    /// Every status a run can have, as an explicit list: an empty list means any status to
+    /// `list_runs` but only the active ones to conductor's history query.
+    const EVERY_STATUS: [WorkflowRunStatus; 9] = [
+        WorkflowRunStatus::Pending,
+        WorkflowRunStatus::Running,
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Failed,
+        WorkflowRunStatus::Cancelled,
+        WorkflowRunStatus::Waiting,
+        WorkflowRunStatus::Stopped,
+        WorkflowRunStatus::NeedsResume,
+        WorkflowRunStatus::Cancelling,
+    ];
+
+    /// The runs of the database of 0.36 (`database_of_0_36`).
+    const PARENT_OF_0_36: &str = "01MAB5Z110FC16AGG8BQ2WR74M";
+    const CHILD_OF_0_36: &str = "01MAB5Z11AE0H410QTZDP3NB2C";
+    const DISMISSED_OF_0_36: &str = "01MAB5Z35213RRC2YM5TVQ57SH";
+
+    /// On a database that 0.36.0 made, `list_runs` gives the same runs as conductor's own
+    /// history query, for each filter both have. The two order runs differently (`id` against
+    /// `started_at`), which is intended, so they are compared as sets. Conductor's query has
+    /// no workflow-name filter and doesn't leave dismissed runs out, so `list_runs` counts them.
+    #[test]
+    fn list_runs_gives_the_runs_of_the_history_query_on_a_database_of_0_36() {
+        use std::collections::BTreeSet;
+
+        use crate::workflow::{
+            list_child_workflow_runs, list_workflow_runs_page, WorkflowRunListFilter,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        drop(crate::test_helpers::database_of_0_36(&path));
+        let conn = Arc::new(Mutex::new(crate::db::open_database(&path).unwrap()));
+        let store = ConductorPersistence::new(Arc::clone(&conn));
+
+        // Two at a time, through the cursor, so that paging counts too.
+        let listed = |filter: &RunFilter| -> BTreeSet<String> {
+            let mut ids = BTreeSet::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = store.list_runs(filter, after.as_deref(), 2).unwrap();
+                for run in &page {
+                    assert!(ids.insert(run.id.clone()), "{} listed twice", run.id);
+                }
+                match page.last() {
+                    Some(last) if page.len() == 2 => after = Some(last.id.clone()),
+                    _ => return ids,
+                }
+            }
+        };
+        let history = |statuses: &[WorkflowRunStatus], top_level_only: bool| -> BTreeSet<String> {
+            let filter = WorkflowRunListFilter {
+                statuses,
+                repo_id: None,
+                worktree_id: None,
+                ticket: None,
+                min_percentile: None,
+                include_inactive: true,
+                include_dry_run: true,
+                top_level_only,
+                limit: 1000,
+                offset: 0,
+            };
+            list_workflow_runs_page(&conn.lock().unwrap(), &filter)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.run.id)
+                .collect()
+        };
+        let counted = RunFilter::new().include_dismissed(true);
+
+        // Every run: completed, failed, a parent and its child, a dry run, a dismissed one and
+        // one waiting at a gate.
+        let every = history(&EVERY_STATUS, false);
+        assert_eq!(every.len(), 7);
+        assert_eq!(listed(&counted.clone().statuses(EVERY_STATUS)), every);
+        assert_eq!(listed(&counted), every);
+
+        for status in EVERY_STATUS {
+            let only = counted.clone().statuses([status.clone()]);
+            assert_eq!(listed(&only), history(&[status.clone()], false), "{status}");
+        }
+        let two = [WorkflowRunStatus::Failed, WorkflowRunStatus::Waiting];
+        let both = listed(&counted.clone().statuses(two.clone()));
+        assert_eq!(both.len(), 2);
+        assert_eq!(both, history(&two, false));
+
+        let roots = listed(&counted.clone().roots_only());
+        assert_eq!(roots.len(), 6);
+        assert_eq!(roots, history(&EVERY_STATUS, true));
+
+        let children = listed(&counted.clone().children_of(PARENT_OF_0_36));
+        let child_runs = list_child_workflow_runs(&conn.lock().unwrap(), PARENT_OF_0_36).unwrap();
+        let child_runs: BTreeSet<String> = child_runs.into_iter().map(|r| r.id).collect();
+        assert_eq!(children, BTreeSet::from([CHILD_OF_0_36.to_string()]));
+        assert_eq!(children, child_runs);
+
+        // Without `include_dismissed`, exactly the dismissed run is left out.
+        let mut shown = every.clone();
+        assert!(shown.remove(DISMISSED_OF_0_36));
+        assert_eq!(listed(&RunFilter::new()), shown);
     }
 }
 
@@ -564,7 +803,13 @@ mod store_conformance {
         ConductorPersistence::new(Arc::new(Mutex::new(conn)))
     }
 
-    runkon_test_support::flow_store_conformance!(make_store());
+    runkon_test_support::flow_store_conformance!(
+        make_store(),
+        dismiss: |s: &ConductorPersistence, id: &str| {
+            crate::workflow::manager::lifecycle::set_dismissed(&s.conn.lock().unwrap(), id, true)
+                .unwrap()
+        },
+    );
 
     /// runkon reads `started_at` and `lease_until` only as RFC 3339 or
     /// `YYYY-MM-DD HH:MM:SS[.f]` UTC (since 0.18). The suite above has no case for it, so this
