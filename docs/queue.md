@@ -378,7 +378,7 @@ after it, as a ticket run does. When the pool is full:
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
 reported. It returns `gate_waiting` or `parked` for exactly the items whose
@@ -408,7 +408,18 @@ such as an unknown repo.
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
   `run_status`, as in `queue status`. For `stalled` and `slow`, `delayed_step` describes the step.
   The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
-  `already fixed:` instead of `failed:` for the last.
+  `already fixed:` instead of `failed:` for the last. A ticket its check held (`not_ready`) has
+  `check`, with the check's `questions`, and a gate's `waiting_gate` has its `run_id`, `step_id`,
+  `step_name` and `prompt`, so a watcher can act without calling `queue status` too.
+- **`--exit-on <events>`** ends the wait only on the events named, comma-separated or repeated
+  (#4174): `gate` (4), `parked` (5, which also covers `not_ready`), `stalled` (3), `slow` (7),
+  `done` (0, `nothing_to_run`) and `runner-gone` (6). The default is all of them, and a timeout
+  always ends the wait. For example `--exit-on gate,parked,stalled,done` waits through a slow step
+  and returns 4 or 5 as before. The order above holds among the events left: with `gate` left out, a
+  gated item isn't listed and a failure returns `parked`. A step whose event is left out isn't
+  counted as reported, so its report stays for the next watcher that asks for it. Leaving out
+  `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
+  with no `--timeout` waits forever once the queue is empty.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -419,6 +430,8 @@ such as an unknown repo.
   `--after`, or marking it as being fixed, also stops it from making the wait return.
 - **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run`
   while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
+  This is the rule `needs_person` follows in `queue status`: an item marked with `queue fixing`
+  needs no person while its mark lasts, whatever `--exit-on` says.
   It doesn't count for `runner_gone`: the runner has nothing to do for it. Each item in `--json`
   also has `waiting_after` and `being_fixed`, as in `queue status`.
 - **Only the runner records what a run did.** The outcomes follow the stored states, so with the
@@ -430,7 +443,9 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`) returns the same JSON. Its timeout
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`) returns the same JSON.
+`exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
+is an error. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ### Slow and stalled steps
@@ -485,6 +500,9 @@ max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its
                      # its agent steps and while it waits at a human gate. 0 counts as 1.
                      # Change it without a restart: conductor queue pool set agent <n>
 poll_secs = 10       # the longest wait between polls; the runner polls sooner when something happens
+recheck_after_seconds = 90  # a held ticket that changed is checked again once it has been
+                            # unchanged this long; each change starts it over. 0 checks at once,
+                            # and more than a year counts as a year
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time
@@ -1265,14 +1283,23 @@ verdict.
 - **Answering.** Edit the ticket, comment on it, or add or remove a label. The runner re-reads each held ticket with
   `gh` when a ticket sync saw it, and otherwise every 5 minutes (the sync doesn't fetch
   comments). A change to the repo's `.conductor/ready-check.md` on the base branch counts too.
-  Once its fingerprint changed, the item goes back to `pending`, its check is due
-  again, and it starts once it passes. Its dependents are released meanwhile.
+  Once its fingerprint changed, the runner waits until it has stayed unchanged for
+  `[queue] recheck_after_seconds` (default 90) before it checks the ticket again, and reads it
+  once more when that time is up (#4005). Each change it sees in that time starts the wait over, so
+  answering in a few edits (the body, then a comment, then a correction) gets one check. Meanwhile
+  the item stays held, with a note that it is waiting for its edits to settle. Then the item goes
+  back to `pending`, its check is due again, and it starts once it passes. Its dependents are
+  released meanwhile. A ticket that changed while its check ran is checked once more after it,
+  however many edits it had. That is also so when the check found it ready: it is held, with a
+  reason that says it changed during its check and isn't in a `queue.items_not_ready`
+  notification, and doesn't start before the second check passes.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`
   `check_again` in MCP and `POST /api/queue/{item_id}/retry`). It forgets the verdict and checks
-  the ticket once more. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are
-  refused for a held ticket.
+  the ticket once more, at once: it doesn't wait for `recheck_after_seconds`, also while a
+  change settles. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are refused for
+  a held ticket.
 - **A check that fails** (an error, not a verdict: the run failed, was cancelled, couldn't start
   or gave no verdict; the ticket couldn't be read; a ticket outside GitHub) doesn't hold the
   ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. That isn't a

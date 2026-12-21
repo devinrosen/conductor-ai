@@ -42,7 +42,7 @@ fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> C
 }
 
 /// Block until the queue needs a person, has nothing left to run or lost its runner, or
-/// `timeout_secs` passes. Returns the JSON `conductor queue wait --json` prints, plus a `note`
+/// `timeout_secs` passes, ending only on the events of `exit_on` when it is given (#4174). Returns the JSON `conductor queue wait --json` prints, plus a `note`
 /// when the timeout was capped.
 pub(super) fn tool_queue_wait(
     conductor: &Conductor,
@@ -54,9 +54,19 @@ pub(super) fn tool_queue_wait(
     let repos = list_arg!(args, "repo");
     let requested = get_arg_usize(args, "timeout_secs").unwrap_or(WAIT_DEFAULT_TIMEOUT_SECS);
     let (timeout_secs, capped) = effective_timeout(requested, progress.is_some());
+    let exit_on = list_arg!(args, "exit_on");
+    let exit_on = if exit_on.is_empty() {
+        queue::QueueWaitEvent::ALL.to_vec()
+    } else {
+        match queue::QueueWaitEvent::parse_list(&exit_on) {
+            Ok(events) => events,
+            Err(e) => return tool_err(e),
+        }
+    };
     let opts = queue::QueueWaitOptions {
         repos,
         timeout: Some(std::time::Duration::from_secs(timeout_secs as u64)),
+        exit_on,
         ..Default::default()
     };
     let mut on_progress = |p: &queue::QueueWaitProgress| {
@@ -1485,6 +1495,34 @@ mod tests {
         let json: Value = serde_json::from_str(&text(&result)).unwrap();
         let note = json["note"].as_str().unwrap();
         assert!(note.contains("call conductor_queue_wait again"), "{note}");
+    }
+
+    /// `exit_on` takes the events `--exit-on` does, as an array or comma-separated (#4174).
+    #[test]
+    fn wait_ends_only_on_the_events_of_exit_on() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let wait = |exit_on: Value| -> Value {
+            let call = json!({"repo": "alpha", "timeout_secs": 0, "exit_on": exit_on});
+            let result = tool_queue_wait(&c, &args(call), None);
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+        assert_eq!(wait(json!(["gate", "parked"]))["outcome"], "parked");
+        assert_eq!(wait(json!("gate,parked"))["outcome"], "parked");
+        let json = wait(json!(["gate"]));
+        assert_eq!(json["outcome"], "timeout");
+        assert!(json["items"].as_array().unwrap().is_empty());
+
+        let refused = tool_queue_wait(&c, &args(json!({"exit_on": ["gate", "bogus"]})), None);
+        let msg = err_text(&refused);
+        assert!(msg.contains("unknown event `bogus`"), "{msg}");
+        assert!(msg.contains("runner-gone"), "{msg}");
     }
 
     #[test]
