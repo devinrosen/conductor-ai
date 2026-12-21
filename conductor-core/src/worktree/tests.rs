@@ -4254,7 +4254,10 @@ fn test_cleanup_removes_release_worktree_after_release_pr_merges() {
         // The release commit lands on `main` with a different SHA, or under a merge commit.
         match mode {
             "rebase" => git(&["cherry-pick", &head], &rel.local),
-            "merge" => git(&["merge", "--no-ff", "-m", "merge release", &head], &rel.local),
+            "merge" => git(
+                &["merge", "--no-ff", "-m", "merge release", &head],
+                &rel.local,
+            ),
             _ => {
                 git(&["merge", "--squash", &head], &rel.local);
                 git(&["commit", "-m", "release: 1.0.0 (#42)"], &rel.local);
@@ -4270,8 +4273,14 @@ fn test_cleanup_removes_release_worktree_after_release_pr_merges() {
 
         let text = fs::read_to_string(&out).unwrap();
         assert_eq!(text.matches("--\n").count(), 1, "{mode}: {text}");
-        assert!(text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=42"), "{mode}: {text}");
-        assert!(text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"), "{mode}: {text}");
+        assert!(
+            text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=42"),
+            "{mode}: {text}"
+        );
+        assert!(
+            text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"),
+            "{mode}: {text}"
+        );
     }
 }
 
@@ -4372,7 +4381,13 @@ fn test_cleanup_keeps_release_worktree_with_live_run_then_removes_it() {
     let config = Config::default();
     let rel = setup_release_worktree(&conn, &config, true);
     let head = rev_parse(&rel.wt_path, "HEAD");
-    insert_agent_run(&conn, "ar-rel", "wt-rel", "completed", "2030-01-01T00:00:00Z");
+    insert_agent_run(
+        &conn,
+        "ar-rel",
+        "wt-rel",
+        "completed",
+        "2030-01-01T00:00:00Z",
+    );
     conn.execute(
         "INSERT INTO workflow_runs (id, workflow_name, worktree_id, parent_run_id, status, started_at) \
          VALUES ('wf-rel', 'release', 'wt-rel', 'ar-rel', 'running', '2030-01-01T00:00:00Z')",
@@ -4415,7 +4430,11 @@ fn test_cleanup_looks_up_base_branches_in_the_one_call_per_remote() {
         &rel.repo_id,
         "feat-other",
         "feat/other",
-        rel.tmp.path().join("workspaces/rel/feat-other").to_str().unwrap(),
+        rel.tmp
+            .path()
+            .join("workspaces/rel/feat-other")
+            .to_str()
+            .unwrap(),
     );
     conn.execute(
         "UPDATE worktrees SET base_branch = :base WHERE id = 'wt-other'",
@@ -4437,7 +4456,10 @@ fn test_cleanup_looks_up_base_branches_in_the_one_call_per_remote() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     let mut branches = calls[0].1.clone();
     branches.sort();
-    assert_eq!(branches, ["chore/release-1.0.0", "feat/other", "release/1.0.0"]);
+    assert_eq!(
+        branches,
+        ["chore/release-1.0.0", "feat/other", "release/1.0.0"]
+    );
     assert_eq!(result.cleaned, 1);
 }
 
