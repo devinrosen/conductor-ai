@@ -67,7 +67,12 @@
 # that names the failing checks, test names and the first compiler or clippy
 # errors (or the failing script test cases), which implement reads as its prior
 # context. The FLOW_OUTPUT also
-# carries `passed` and `checks` ({name, status, summary}) as structured output.
+# carries `passed` and `checks` ({name, status, summary, seconds}) as structured output.
+# Check times (#4166): `seconds` is how long the check took, in whole seconds (0 for a
+# skipped check), and the PASS: line and the FAIL: [name] headers show it after each
+# name, `cargo build (82 s)`. The names themselves, and so the signature below, don't
+# change. `load_at_start` is the 1-minute load average when verify started, so a slow run
+# can be told apart from a busy machine; it is "" when it can't be read.
 # It also carries a failure signature (#3486): `failures`, a sorted, unique list
 # of `<check>: <item>` entries (one per compiler or clippy error and location,
 # failing test, validate FAIL line, failed smoke or failing script test case; the
@@ -111,7 +116,8 @@
 # Env: FEATURE_BASE_BRANCH (default main; passed on to [[test_when]] commands). VERIFY_CRATES overrides the crate
 # list (space-separated), for testing. VERIFY_CONFIG overrides the config path. VERIFY_RERUNS (default 5),
 # VERIFY_RERUN_MAX_TESTS (default 50) and VERIFY_RERUN_BUDGET (default 120, seconds)
-# bound the flaky-test rerun.
+# bound the flaky-test rerun. VERIFY_LOADAVG_FILE replaces /proc/loadavg as the first source
+# of load_at_start, for testing.
 #
 # Call sites: ticket-to-pr.wf, iterate-pr.wf and quick-fix-pr.wf call this as
 # `script verify` with FEATURE_BASE_BRANCH = {{feature_base_branch}} (twice in
@@ -160,6 +166,28 @@ if [ -n "${start_sha}" ] && st=$(git status --porcelain --untracked-files=no 2>/
   start_clean=1
 fi
 
+# load_avg_1m — the 1-minute load average (#4166), from ${VERIFY_LOADAVG_FILE:-/proc/loadavg}
+# (Linux), else `sysctl -n vm.loadavg` (macOS: `{ 1.23 1.45 1.67 }`), else uptime (the first
+# number after `load average[s]:`, a decimal comma read as a dot). Prints "" when none of
+# them gives a number; never fails.
+load_avg_1m() {
+  local v="" f="${VERIFY_LOADAVG_FILE:-/proc/loadavg}" num_re='^[0-9]+([.][0-9]+)?$'
+  if [ -r "${f}" ]; then
+    v=$(awk '{ print $1; exit }' "${f}" 2>/dev/null)
+  fi
+  if ! [[ ${v} =~ ${num_re} ]]; then
+    v=$({ sysctl -n vm.loadavg | tr -d '{}' | awk '{ print $1; exit }'; } 2>/dev/null)
+  fi
+  if ! [[ ${v} =~ ${num_re} ]]; then
+    v=$({ uptime | sed -n -E 's/.*load averages?:[[:space:]]*([0-9]+([.,][0-9]+)?).*/\1/p' | head -n 1 | tr ',' '.'; } 2>/dev/null)
+  fi
+  [[ ${v} =~ ${num_re} ]] || v=""
+  printf '%s' "${v}"
+  return 0
+}
+# Read before the config, so that every output, a config error's too, carries it.
+load_at_start=$(load_avg_1m)
+
 max_context=6000
 
 checks_json='[]'
@@ -178,9 +206,9 @@ emit() {
     tested_sha="${start_sha}"
   fi
   echo "<<<FLOW_OUTPUT>>>"
-  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" --arg fix_checks "${fix_checks}" --arg tested_sha "${tested_sha}" \
+  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" --arg fix_checks "${fix_checks}" --arg tested_sha "${tested_sha}" --arg load "${load_at_start}" \
     '($sig | split("\n") | map(select(. != "")) | unique) as $f
-     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique), fix_checks: $fix_checks, tested_sha: $tested_sha}'
+     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique), fix_checks: $fix_checks, tested_sha: $tested_sha, load_at_start: $load}'
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
@@ -224,11 +252,23 @@ name_leaky() {
   fi
 }
 
+# Check timer (#4166): start_check sets check_t0 just before a check's command, and the
+# next record consumes it as the check's `seconds` (whole seconds from SECONDS). A record
+# with no timer set (a skip, or a second record after a timed one) gets 0.
+check_t0=""
+start_check() { check_t0=${SECONDS}; }
+
 # record NAME STATUS SUMMARY [DETAIL [ITEMS]]
 # ITEMS (newline-separated) are the failure signature entries of a failing check;
-# without any, the check name alone is the entry.
+# without any, the check name alone is the entry. The PASS: names and the FAIL: [name]
+# headers carry the time, ` (N s)`; the signature entries keep the bare name.
 record() {
-  checks_json=$(jq -c --arg n "$1" --arg s "$2" --arg m "$3" '. + [{name: $n, status: $s, summary: $m}]' <<< "${checks_json}")
+  local secs=0
+  if [ -n "${check_t0}" ]; then
+    secs=$((SECONDS - check_t0))
+  fi
+  check_t0=""
+  checks_json=$(jq -c --arg n "$1" --arg s "$2" --arg m "$3" --argjson secs "${secs}" '. + [{name: $n, status: $s, summary: $m, seconds: $secs}]' <<< "${checks_json}")
   case "$2" in
     fail)
       failed=1
@@ -240,10 +280,10 @@ $(printf '%s\n' "$5" | grep . | sed "s|^|$1: |")"
 $1"
       fi
       fail_details="${fail_details}
-[$1] $3${4:+
+[$1 (${secs} s)] $3${4:+
 $4}"
       ;;
-    pass) pass_names="${pass_names:+${pass_names}, }$1" ;;
+    pass) pass_names="${pass_names:+${pass_names}, }$1 (${secs} s)" ;;
   esac
 }
 
@@ -429,6 +469,7 @@ run_cmd_check() {
   local name="$1" cmd="$2" log status=0
   cmd_log_n=$((cmd_log_n + 1))
   log="${logs}/cmd-${cmd_log_n}.log"
+  start_check
   bash -c "${cmd}" > "${log}" 2>&1 < /dev/null || status=$?
   if [ "${status}" -eq 0 ]; then
     record "${name}" pass "ok"
@@ -445,6 +486,7 @@ $(cmd_errors "${log}")"
 # entry), so a failure's detail is the failing run's, with the failing tests it names. A
 # failure's signature entry is NAME alone.
 run_test_when() {
+  start_check
   FEATURE_BASE_BRANCH="${base}" tw_run "$1" "$2" "$3" "${logs}" "$4"
   if [ "${TW_STATUS}" = "pass" ]; then
     record "$1" pass "${TW_SUMMARY}"
@@ -481,6 +523,7 @@ fi
 # --- cargo build -------------------------------------------------------------
 # The other checks would only repeat a build failure, so they're skipped then.
 if [ "${cmd_mode}" -eq 0 ]; then
+  start_check
   if cargo build > "${logs}/build.log" 2>&1; then
     build_ok=1
     record "cargo build" pass "ok"
@@ -501,6 +544,7 @@ if [ "${cmd_mode}" -eq 0 ] && [ "${failed}" -eq 0 ]; then
     read -ra features <<< "$(vc_features "${crate}")"
     log="${logs}/nextest-${crate}.log"
     nextest_status=0
+    start_check
     cargo nextest run -p "${crate}" --no-fail-fast --no-tests=pass "${features[@]+"${features[@]}"}" > "${log}" 2>&1 || nextest_status=$?
     summary=$(grep -E '^\s*Summary \[' "${log}" | tail -n 1 | sed -E 's/^[[:space:]]*Summary \[[^]]*\][[:space:]]*//')
     leaks=$(leaky_tests "${log}")
@@ -608,6 +652,8 @@ ${panics}}" "${all_failing}"
       rerun_done=${i}
       i=$((i + 1))
     done
+    # The flaky check's time is the whole rerun loop.
+    check_t0=${rerun_start}
     if [ "${rerun_fail_at}" -eq 0 ]; then
       cap_note=""
       [ "${rerun_capped}" -eq 1 ] && cap_note=" (stopped at the ${rerun_budget}s time cap)"
@@ -622,6 +668,7 @@ ${rerun_fail_detail}" "${rerun_fail_names}"
   # --- cargo clippy, per crate -----------------------------------------------
   for crate in ${crates[@]+"${crates[@]}"}; do
     log="${logs}/clippy-${crate}.log"
+    start_check
     if cargo clippy -p "${crate}" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings > "${log}" 2>&1; then
       record "cargo clippy -p ${crate}" pass "no warnings"
     else
@@ -664,7 +711,7 @@ done
 if [ "${validate_pipeline}" -eq 1 ]; then
   if [ "${cmd_mode}" -eq 0 ] && [ "${build_ok}" -eq 0 ]; then
     record "conductor workflow validate" skipped "not run: cargo build failed"
-  elif "${conductor_cmd[@]}" workflow validate --all ${VC_TEMPLATES:+--templates} --path . > "${logs}/validate.log" 2>&1; then
+  elif start_check && "${conductor_cmd[@]}" workflow validate --all ${VC_TEMPLATES:+--templates} --path . > "${logs}/validate.log" 2>&1; then
     record "conductor workflow validate" pass "$(tail -n 1 "${logs}/validate.log")"
   else
     record "conductor workflow validate" fail "workflow or template validation failed" "$(grep -E '^(FAIL|\s*✗)' "${logs}/validate.log" | head -n 40 | grep . || tail -n 5 "${logs}/validate.log")" "$(grep -E '^(FAIL|\s*✗)' "${logs}/validate.log" | sed -E 's/^[[:space:]]+//' | sort -u)"
@@ -689,6 +736,7 @@ if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${vali
     smoke_status=0
     # The targets are the plan's (smokes, smoke_skips), passed as SMOKE_PLAN.
     printf '%s\n' "${VC_PLAN}" > "${logs}/plan.json"
+    start_check
     # The layer variables go back for this one call: a repo's override needs them to find
     # lib-path.sh and the base's libraries.
     smoke_out=$(CONDUCTOR_PIPELINE_REPO="${layer_repo}" CONDUCTOR_PIPELINE_BASE="${layer_base}" \
@@ -715,6 +763,7 @@ if [ "${script_tests}" -eq 1 ]; then
     record "pipeline script tests" skipped "not run: no .conductor/tests/run.sh"
   else
     script_status=0
+    start_check
     bash .conductor/tests/run.sh > "${log}" 2>&1 || script_status=$?
     summary=$(grep -E '^passed: [0-9]+, failed: [0-9]+$' "${log}" | tail -n 1)
     if [ "${script_status}" -eq 0 ]; then
@@ -733,6 +782,7 @@ fi
 # couldn't format the code, usually a parse error. Command mode's lint commands cover
 # formatting instead.
 if [ "${cmd_mode}" -eq 0 ]; then
+  start_check
   if cargo fmt --all --check -- --color never > "${logs}/fmt.log" 2>&1; then
     record "cargo fmt" pass "ok"
   else

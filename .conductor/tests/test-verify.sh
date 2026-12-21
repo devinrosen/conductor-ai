@@ -40,6 +40,8 @@ conductor-web conductor-web"
     if [ -f "$CARGO_STUB_DIR/bump_runkon_schema" ]; then
       sqlite3 "$CONDUCTOR_HOME/conductor.db" "INSERT INTO runkon_queue_schema_versions VALUES (8)"
     fi
+    # slow_build: the build takes a second, so its time is at least 1 (#4166).
+    [ -f "$CARGO_STUB_DIR/slow_build" ] && sleep 1
     if [ -f "$CARGO_STUB_DIR/fail_build" ]; then
       # build_errors: the file's content is the compiler output (several errors)
       if [ -f "$CARGO_STUB_DIR/build_errors" ]; then
@@ -136,7 +138,7 @@ templates = "conductor-core/templates"
 conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -881,6 +883,7 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_marker has_failures
 assert_jq '(.checks | length) == 1 and .checks[0].name == "verify config" and .checks[0].status == "fail"'
 assert_context_contains ".conductor/verify.toml:1"
+assert_jq '(.load_at_start | type) == "string" and .checks[0].seconds == 0'
 [ ! -e "$STUB_DIR/calls" ] || fail "something ran: $(cat "$STUB_DIR/calls")"
 unset REPO_CONFIG
 
@@ -1118,7 +1121,7 @@ assert_exit 0
 assert_marker has_failures
 assert_jq '.passed == false'
 assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "fail" and (.summary | startswith("failed run 2 of 3"))'
-assert_context_contains "[test_when: tw-cmd] failed run 2 of 3"
+assert_jq '.context | test("\\[test_when: tw-cmd \\([0-9]+ s\\)\\] failed run 2 of 3")'
 assert_context_contains "Command: tw-cmd"
 assert_context_contains "Failing tests: not recognised in the output"
 assert_context_contains "error: ui test failed on run 2"
@@ -1258,5 +1261,70 @@ assert_marker has_failures
 assert_eq "fail" "$(smoke_status)" "smokes status"
 assert_context_contains "smoke-workflows.py"
 assert_context_contains "smoke-workflows.sh"
+
+# --- check times and load_at_start (#4166) -----------------------------------------
+case_begin "times: every check has seconds, and the PASS: line shows them after the names"
+new_repo "$PASSING"
+touch "$STUB_DIR/slow_build"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn t() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_exit 0
+assert_no_markers
+assert_jq 'all(.checks[]; (.seconds | type) == "number" and .seconds >= 0)'
+assert_jq '[.checks[] | select(.name == "cargo build")][0].seconds >= 1'
+assert_jq '.context | test("^PASS: cargo build \\([0-9]+ s\\), cargo nextest -p conductor-core \\([0-9]+ s\\), ")'
+assert_jq '.context | test("cargo fmt \\([0-9]+ s\\)\\.$")'
+
+case_begin "times: a failed build's header shows its time; skips have 0 and the signature keeps bare names"
+new_repo "$PASSING"
+touch "$STUB_DIR/fail_build"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn t() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+assert_jq '.context | test("\\[cargo build \\([0-9]+ s\\)\\] build failed")'
+assert_jq '[.checks[] | select(.status == "skipped") | .seconds] | length > 0 and all(. == 0)'
+assert_jq '.failures | length > 0 and all(startswith("cargo build: ") or . == "cargo build")'
+assert_jq '.failures | all(test("\\([0-9]+ s\\)") | not)'
+
+case_begin "load_at_start: read from the load file"
+new_repo "$PASSING"
+loadf=$(scratch_dir)/loadavg
+echo "2.50 1.00 0.50 1/100 123" > "$loadf"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_LOADAVG_FILE="$loadf"
+assert_exit 0
+assert_jq '.load_at_start == "2.50"'
+
+# Stubs for sysctl and uptime, first on PATH only in the cases that pass LOAD_BIN.
+LOAD_BIN=$(scratch_dir)
+case_begin "load_at_start: empty, not a failure, when nothing can be read"
+new_repo "$PASSING"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$LOAD_BIN/sysctl"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$LOAD_BIN/uptime"
+chmod +x "$LOAD_BIN/sysctl" "$LOAD_BIN/uptime"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_LOADAVG_FILE=/nonexistent PATH="$LOAD_BIN:$PATH"
+assert_exit 0
+assert_no_markers
+assert_jq '.load_at_start == ""'
+
+case_begin "load_at_start: from sysctl when the load file is missing"
+new_repo "$PASSING"
+printf '#!/usr/bin/env bash\necho "{ 3.10 2.00 1.00 }"\n' > "$LOAD_BIN/sysctl"
+chmod +x "$LOAD_BIN/sysctl"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_LOADAVG_FILE=/nonexistent PATH="$LOAD_BIN:$PATH"
+assert_exit 0
+assert_jq '.load_at_start == "3.10"'
+
+case_begin "load_at_start: from uptime, with a decimal comma"
+new_repo "$PASSING"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$LOAD_BIN/sysctl"
+printf '#!/usr/bin/env bash\necho " 10:00  up 1 day, 2 users, load average: 4,20, 3,00, 2,00"\n' > "$LOAD_BIN/uptime"
+chmod +x "$LOAD_BIN/sysctl" "$LOAD_BIN/uptime"
+commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_LOADAVG_FILE=/nonexistent PATH="$LOAD_BIN:$PATH"
+assert_exit 0
+assert_jq '.load_at_start == "4.20"'
 
 finish

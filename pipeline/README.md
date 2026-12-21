@@ -2118,7 +2118,9 @@ below. A child sees only the inputs it is passed and the host variables
   attempts (the second only when `verify-progress.sh` sees the failures shrink) with `fmt-fix`
   between them, then `fail-verify.sh`. Optionally a step named `verify` whose structured output
   has verify.sh's shape (`passed`, `checks`, `smokes`) fills the PR body's `## Verification` and
-  `## Smokes`; without one those sections are left out. That step may also emit `fix_checks`, the
+  `## Smokes`; without one those sections are left out. A passed check's `seconds`, how long
+  it took (#4166), shows in that list; base `verify.sh` also records `load_at_start`, the
+  1-minute load average when it started, empty when it can't be read. That step may also emit `fix_checks`, the
   commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
   [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
   commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
