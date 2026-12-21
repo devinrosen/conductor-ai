@@ -855,7 +855,12 @@ fn all_tools() -> Vec<Tool> {
              usage check) before it starts that ticket; `checking` lists those tickets. A ticket \
              that isn't ready is held as not ready with its questions. `check: false`, or \
              `[repos.<slug>] queue_check = false` in the user config, turns the check off. \
-             Returns the items added and the tickets skipped with reasons.",
+             A milestone add targets the milestone's release branch (release/<milestone>) \
+             when `base` is left out, and is refused, adding nothing, when that branch isn't on \
+             origin; `base` set to the repo's default branch is refused while the release \
+             branch exists unless `force_base` is true. Returns the items added, the tickets \
+             skipped with reasons, `base_branch` and, when the add chose the base itself, \
+             `base_note`.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -873,7 +878,9 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "base",
                     "string",
-                    "Branch the PRs target (default: the repo's default branch)",
+                    "Branch the PRs target (default: with milestone, the milestone's release \
+                     branch release/<milestone>, refused when it doesn't exist; otherwise the \
+                     repo's default branch)",
                     false,
                 ),
                 (
@@ -886,6 +893,13 @@ fn all_tools() -> Vec<Tool> {
                     "force",
                     "boolean",
                     "Queue an explicitly named umbrella issue instead of refusing it",
+                    false,
+                ),
+                (
+                    "force_base",
+                    "boolean",
+                    "With milestone, allow base set to the repo's default branch when the \
+                     milestone's release branch exists",
                     false,
                 ),
                 (

@@ -127,6 +127,21 @@ already fixed is `closed`: finished, with no PR merged.
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
   [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
   the order bullet below).
+- **Base** (#4146). `conductor queue add <repo> --milestone X.Y.Z` (MCP `conductor_queue_add`
+  with `milestone`) targets the milestone's release branch, `release/X.Y.Z`, when `--base` is
+  left out and that branch is on origin (asked with `git ls-remote`, so a branch cut elsewhere
+  counts before a fetch). The add prints `base: release/X.Y.Z (the milestone's release branch)`
+  first, and its report has `base_branch` and `base_note`. Without the release branch it is
+  refused, adding nothing, with the command that cuts it
+  (`git push origin origin/<default>:refs/heads/release/X.Y.Z`) or `--base <branch>` to choose
+  one. When origin can't be asked (offline, failed authentication, no `origin`), the add fails,
+  adding nothing, and says which option gets past the lookup.
+  `--base <the repo's default branch>` is refused while the release branch exists, unless
+  `--force-base` (MCP `force_base: true`); any other `--base` is used as given. The base is
+  chosen before the milestone is listed, so a refusal writes nothing. Named tickets (no
+  `--milestone`) still default to the repo's default branch, and `--force-base` does nothing
+  for them. Every add report has `base_branch`, the base used; `base_note` is there only when
+  the add chose the base itself.
 - **Order** (#4023, #4036). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
   `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
   order given (a milestone in issue order), directly before or after a queued ticket instead of at
@@ -469,7 +484,7 @@ JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `ste
 max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its slot back between
                      # its agent steps and while it waits at a human gate. 0 counts as 1.
                      # Change it without a restart: conductor queue pool set agent <n>
-poll_secs = 10       # seconds between polls
+poll_secs = 10       # the longest wait between polls; the runner polls sooner when something happens
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time
@@ -549,8 +564,26 @@ The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` 
 
 ## What the runner does each poll
 
+**What wakes the runner** (#4130). The runner polls as soon as something is written that can let
+work start: a run ends or suspends for a place, a place is given back, a gate is answered (from the
+CLI, MCP, the web API or the TUI), an item is added, retried, moved or let go from a hold
+(`queue hold --clear` too), a pause or a usage hold is cleared, a pool is resized, or
+`queue stop` is asked. Each of these raises a counter in the database (`runkon_wake`) in the same
+transaction as the write, and the runner reads it ten times a second while it waits. Two polls
+start at least half a second apart, so a burst of events costs one poll per half second. `poll_secs`
+is the longest wait when nothing happens: it covers what has no event, such as leases and time
+limits that run out and usage holds that end by themselves. A run's end reaches what follows it in
+two polls, one that moves the item on and one that starts its next step (a poll that moved an item
+is always followed by another, half a second after it started), so the next step starts within about
+a second instead of up to two `poll_secs`.
+
+A woken poll asks GitHub no more often than polls every 10 seconds did: the lookups below keep their
+limit of once a minute, and after an item moved they are asked afresh at most once every 10
+seconds. The merge holds of an approved item (`[[queue.hold_merge]]`) are read when the runner
+first sees it approved, then at most once a minute.
+
 Right after the machine wakes from sleep every lease looks expired, so the runner skips its polls
-until live engines had time to renew theirs. Then, at each poll:
+until live engines had time to renew theirs, whatever wakes it. Then, at each poll:
 
 1. **Merges made outside the queue.** Marks `merged` an item parked at merge (`verify-and-merge`
    refused it, it needs a sign-off, or it is held for a person to merge) whose PR a person merged

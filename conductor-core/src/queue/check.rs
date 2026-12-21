@@ -617,7 +617,17 @@ pub(super) fn throttle_due<K: Eq + Hash>(
     key: K,
     now: DateTime<Utc>,
 ) -> bool {
-    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
+    throttle_due_every(last, key, now, CHECKOUT_SYNC_EVERY)
+}
+
+/// [`throttle_due`] once per `every`.
+pub(super) fn throttle_due_every<K: Eq + Hash>(
+    last: &mut HashMap<K, DateTime<Utc>>,
+    key: K,
+    now: DateTime<Utc>,
+    every: Duration,
+) -> bool {
+    let every = chrono::Duration::seconds(every.as_secs() as i64);
     if last.get(&key).is_some_and(|at| now - *at < every) {
         return false;
     }
