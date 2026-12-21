@@ -83,6 +83,7 @@ from every route.";
         crate::routes::workflows::get_workflow_steps,
         crate::routes::workflows::get_workflow_step_log,
         crate::routes::workflows::cancel_workflow,
+        crate::routes::workflows::dismiss_workflow_run,
         crate::routes::workflows::resume_workflow_endpoint,
         crate::routes::workflows::get_gate_plan,
         crate::routes::workflows::approve_gate,

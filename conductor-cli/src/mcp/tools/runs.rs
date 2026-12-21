@@ -103,6 +103,7 @@ pub(super) fn tool_list_runs(
         include_inactive,
         top_level_only,
         include_dry_run: get_bool_arg(args, "include_dry_run"),
+        exclude_dismissed: get_bool_arg(args, "exclude_dismissed"),
     };
 
     // worktree filter is repo-scoped and meaningless without a repo
@@ -371,6 +372,26 @@ pub(super) fn tool_cancel_run(
     }
 }
 
+pub(super) fn tool_dismiss_run(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let run_id = require_arg!(args, "run_id");
+    let undo = get_bool_arg(args, "undo");
+    match conductor_core::workflow::dismiss_run(&conductor.conn, run_id, !undo) {
+        Ok(run) if undo => tool_ok(format!(
+            "Workflow run {} ('{}', {}) is no longer dismissed.",
+            run_id, run.workflow_name, run.status
+        )),
+        Ok(run) => tool_ok(format!(
+            "Workflow run {} ('{}', {}) dismissed. conductor_list_runs with \
+             exclude_dismissed=true leaves it out; undo with undo=true.",
+            run_id, run.workflow_name, run.status
+        )),
+        Err(e) => tool_err(e),
+    }
+}
+
 pub(super) fn tool_resume_run(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
@@ -390,6 +411,10 @@ pub(super) fn tool_resume_run(
 
     if let Err(e) = validate_resume_preconditions(&run.status, false, from_step.as_deref()) {
         return tool_err(e);
+    }
+    // Refused here too, before usage admission, so the caller gets the refusal at once (#4078).
+    if let Some(refusal) = conductor_core::workflow::dismissed_run_refusal(&run) {
+        return tool_err(refusal);
     }
 
     // Usage admission (#3491), checked here and passed on: the probe can take
@@ -1153,6 +1178,101 @@ mod tests {
         assert_eq!(runs_a[0].workflow_name, "wf-a");
         assert_eq!(runs_b.len(), 1, "expected 1 run for repo-b");
         assert_eq!(runs_b[0].workflow_name, "wf-b");
+    }
+
+    #[test]
+    fn test_dismiss_run_and_undo() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (_f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Failed);
+
+        let result = tool_dismiss_run(&conductor, &args_with("run_id", &run_id));
+        assert_ne!(result.is_error, Some(true), "{}", result_text(&result));
+        assert!(result_text(&result).contains("dismissed"));
+        let run = conductor_core::workflow::get_workflow_run(&conductor.conn, &run_id)
+            .unwrap()
+            .unwrap();
+        assert!(run.dismissed);
+        assert_eq!(run.status, WorkflowRunStatus::Failed, "status is kept");
+
+        let mut args = args_with("run_id", &run_id);
+        args.insert("undo".into(), Value::Bool(true));
+        let result = tool_dismiss_run(&conductor, &args);
+        assert_ne!(result.is_error, Some(true), "{}", result_text(&result));
+        assert!(result_text(&result).contains("no longer dismissed"));
+        let run = conductor_core::workflow::get_workflow_run(&conductor.conn, &run_id)
+            .unwrap()
+            .unwrap();
+        assert!(!run.dismissed);
+    }
+
+    #[test]
+    fn test_dismiss_run_refuses_a_running_run() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (_f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Running);
+        let result = tool_dismiss_run(&conductor, &args_with("run_id", &run_id));
+        assert_eq!(result.is_error, Some(true));
+        assert!(err_text(&result).contains("running"), "{}", err_text(&result));
+        let run = conductor_core::workflow::get_workflow_run(&conductor.conn, &run_id)
+            .unwrap()
+            .unwrap();
+        assert!(!run.dismissed);
+    }
+
+    #[test]
+    fn test_resume_run_refuses_a_dismissed_run() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (_f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Failed);
+        conductor_core::workflow::dismiss_run(&conductor.conn, &run_id, true).unwrap();
+        let result = tool_resume_run(&conductor, &args_with("run_id", &run_id));
+        assert_eq!(result.is_error, Some(true));
+        let text = err_text(&result);
+        assert!(
+            text.contains(&format!("conductor workflow dismiss {run_id} --undo")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_list_runs_exclude_dismissed() {
+        let (_f, conductor) = make_test_conductor();
+        let (kept, gone) = {
+            let conn = conductor_core::db::open_database(_f.path()).expect("open db");
+            conn.execute(
+                "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+                 VALUES ('r1', 'test-repo', '/tmp/repo', 'https://github.com/test/repo.git', '/tmp/ws', '2024-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let kept = create_list_run(&conn, "flow-kept", None, Some("r1"));
+            let gone = create_list_run(&conn, "flow-gone", None, Some("r1"));
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'stopped' WHERE id IN (?1, ?2)",
+                rusqlite::params![kept, gone],
+            )
+            .unwrap();
+            conductor_core::workflow::dismiss_run(&conn, &gone, true).unwrap();
+            (kept, gone)
+        };
+
+        for repo in [None, Some("test-repo")] {
+            let mut args = empty_args();
+            if let Some(repo) = repo {
+                args.insert("repo".into(), Value::String(repo.into()));
+            }
+            let text = result_text(&tool_list_runs(&conductor, &args));
+            assert!(text.contains(&kept), "{repo:?}: {text}");
+            assert!(text.contains(&gone), "{repo:?}: the default keeps it: {text}");
+            assert!(text.contains("dismissed: true"), "{repo:?}: {text}");
+
+            args.insert("exclude_dismissed".into(), Value::Bool(true));
+            let text = result_text(&tool_list_runs(&conductor, &args));
+            assert!(text.contains(&kept), "{repo:?}: {text}");
+            assert!(!text.contains(&gone), "{repo:?}: {text}");
+            assert!(!text.contains("dismissed: true"), "{repo:?}: {text}");
+        }
     }
 
     #[test]

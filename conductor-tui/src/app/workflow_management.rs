@@ -1813,7 +1813,7 @@ impl App {
             }
         };
 
-        if !run.status.is_terminal() {
+        if !conductor_core::workflow::is_ended_for_dismissal(&run.status) {
             self.state.status_message =
                 Some("Cannot dismiss an active run — cancel it first (x)".to_string());
             return;

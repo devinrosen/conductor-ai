@@ -2347,6 +2347,17 @@ pub fn final_run_refusal(status: &WorkflowRunStatus) -> Option<&'static str> {
     }
 }
 
+/// The refusal for resuming a dismissed run, naming how to undo the dismissal (#4078).
+/// `None` for a run that isn't dismissed.
+pub fn dismissed_run_refusal(run: &runkon_flow::types::WorkflowRun) -> Option<String> {
+    run.dismissed.then(|| {
+        format!(
+            "run {id} is dismissed; undo the dismissal first: conductor workflow dismiss {id} --undo",
+            id = run.id
+        )
+    })
+}
+
 /// Validate resume preconditions that can be checked from status alone.
 ///
 /// Shared by the core `resume_workflow` function and the web endpoint so that
@@ -2469,6 +2480,14 @@ fn resume_workflow_with(
             })?;
 
         validate_resume_preconditions(&wf_run.status, input.restart, input.from_step)?;
+
+        // A dismissed top-level run isn't resumable until the dismissal is undone (#4078). A
+        // parent's resume of a child that was dismissed on its own still goes ahead.
+        if parent.is_none() {
+            if let Some(refusal) = dismissed_run_refusal(&wf_run) {
+                return Err(ConductorError::Workflow(refusal));
+            }
+        }
 
         // Load steps for --from-step validation and skip-count logging.
         // Note: FlowEngine::resume() issues a second get_steps() query after all
@@ -4723,6 +4742,49 @@ mod tests {
             inputs.get("auto_rereview").map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn resume_workflow_standalone_refuses_a_dismissed_run() {
+        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let snapshot = serde_json::to_string(&make_wf(vec![])).unwrap();
+        let run_id = {
+            let conn = crate::test_helpers::open_test_db_file(db_file.path());
+            let id = insert_failed_run_with_repo(&conn, Some(&snapshot));
+            crate::workflow::dismiss_run(&conn, &id, true).unwrap();
+            id
+        };
+
+        let params = make_resume_standalone(&run_id, None, false, db_file.path().to_path_buf());
+        let err = resume_workflow_standalone(&params).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("conductor workflow dismiss {run_id} --undo")),
+            "the refusal must say how to undo the dismissal, got: {err}"
+        );
+
+        let conn = crate::test_helpers::open_test_db_file(db_file.path());
+        let run = crate::workflow::get_workflow_run(&conn, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, WorkflowRunStatus::Failed, "nothing was reset");
+        assert!(run.dismissed);
+
+        // Once undone, the same run resumes.
+        crate::workflow::dismiss_run(&conn, &run_id, false).unwrap();
+        drop(conn);
+        resume_workflow_standalone(&params).expect("an undismissed run resumes");
+    }
+
+    #[test]
+    fn dismissed_run_refusal_only_for_a_dismissed_run() {
+        let conn = crate::test_helpers::create_test_conn();
+        let id = insert_failed_run_with_repo(&conn, None);
+        let run = crate::workflow::get_workflow_run(&conn, &id).unwrap().unwrap();
+        assert_eq!(dismissed_run_refusal(&run), None);
+        let run = crate::workflow::dismiss_run(&conn, &id, true).unwrap();
+        let refusal = dismissed_run_refusal(&run).expect("dismissed run is refused");
+        assert!(refusal.contains(&format!("conductor workflow dismiss {id} --undo")));
     }
 
     #[test]

@@ -879,18 +879,28 @@ pub fn handle_workflow(
                 }
             }
         }
-        WorkflowCommands::Runs { repo, worktree } => {
+        WorkflowCommands::Runs {
+            repo,
+            worktree,
+            exclude_dismissed,
+        } => {
             let repo_mgr = RepoManager::new(conn, config);
             let r = repo_mgr.get_by_slug(&repo)?;
 
             let agent_mgr = conductor_core::agent::AgentManager::new(conn);
-            let runs = if let Some(wt_slug) = worktree {
+            let mut runs = if let Some(wt_slug) = worktree {
                 let wt_mgr = WorktreeManager::new(conn, config);
                 let wt = wt_mgr.get_by_slug_or_branch(&r.id, &wt_slug)?;
                 agent_mgr.list_for_worktree(&wt.id)?
             } else {
                 agent_mgr.list_for_repo(&r.id)?
             };
+            if exclude_dismissed {
+                // The list shows each workflow's driver agent run, so drop the drivers of the
+                // dismissed workflow runs.
+                let dismissed = conductor_core::workflow::dismissed_parent_run_ids(conn, &r.id)?;
+                runs.retain(|run| !dismissed.contains(&run.id));
+            }
 
             if runs.is_empty() {
                 println!("No workflow runs found.");
@@ -1626,6 +1636,17 @@ pub fn handle_workflow(
                 }
             }
         }
+        WorkflowCommands::Dismiss { id, undo } => {
+            match conductor_core::workflow::dismiss_run(conn, &id, !undo) {
+                Ok(_) if undo => println!("Workflow run {id} no longer dismissed."),
+                Ok(_) => println!("Workflow run {id} dismissed."),
+                Err(e) => {
+                    let verb = if undo { "undo the dismissal of" } else { "dismiss" };
+                    eprintln!("Failed to {verb} workflow run {id}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         WorkflowCommands::GateApprove { run_id, step_id } => {
             let answer = GateAnswer::Approve {
                 feedback: None,
@@ -1662,9 +1683,23 @@ pub fn handle_workflow(
             answer_named_gate(conn, &run_id, step_id, answer, done)?;
         }
         WorkflowCommands::Purge {
+            run,
+            dry_run,
+            ..
+        } if !run.is_empty() => {
+            let ids: Vec<&str> = run.iter().map(String::as_str).collect();
+            let count = conductor_core::workflow::purge_runs(conn, &ids, dry_run)?;
+            if dry_run {
+                println!("Would purge {count} workflow run(s) (including child runs) (dry run).");
+            } else {
+                println!("Purged {count} workflow run(s) (including child runs).");
+            }
+        }
+        WorkflowCommands::Purge {
             repo,
             status,
             dry_run,
+            run: _,
         } => {
             const ALLOWED: &[&str] = &["completed", "failed", "cancelled", "stopped"];
             let status_val = status.as_deref().unwrap_or("all");

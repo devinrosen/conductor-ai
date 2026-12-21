@@ -166,10 +166,10 @@ pub struct WorkflowRunResponse {
     wait: Option<Wait>,
 }
 
-/// A run that was cancelled, or that is being resumed.
+/// A run that was cancelled, is being resumed, or was dismissed or undismissed.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct RunActionResponse {
-    /// `cancelled` or `resuming`.
+    /// `cancelled`, `resuming`, `dismissed` or `undismissed`.
     status: &'static str,
     run_id: String,
 }
@@ -311,6 +311,8 @@ pub struct ListAllRunsQuery {
     /// least this, from 0 to 100. Without a `status`, completed, failed and stopped runs are
     /// listed, because a run in progress has no percentiles.
     pub min_percentile: Option<f64>,
+    /// Leave out runs dismissed with `POST /api/workflows/runs/{id}/dismiss`. Defaults to false.
+    pub exclude_dismissed: Option<bool>,
 }
 
 /// Response header naming the filters applied to a run list, so a client can tell a filtered
@@ -318,11 +320,17 @@ pub struct ListAllRunsQuery {
 const FILTERS_HEADER: &str = "x-conductor-filters";
 
 /// The [`FILTERS_HEADER`] header, or no header when no filter is applied.
-fn applied_filters_header(top_level_only: bool, ticket: bool, min_percentile: bool) -> HeaderMap {
+fn applied_filters_header(
+    top_level_only: bool,
+    ticket: bool,
+    min_percentile: bool,
+    exclude_dismissed: bool,
+) -> HeaderMap {
     let applied: Vec<&str> = [
         ("top_level_only", top_level_only),
         ("ticket", ticket),
         ("min_percentile", min_percentile),
+        ("exclude_dismissed", exclude_dismissed),
     ]
     .into_iter()
     .filter_map(|(name, applied)| applied.then_some(name))
@@ -363,8 +371,8 @@ fn default_include_inactive(
         (status = 200, description = "List of workflow runs", body = Vec<WorkflowRunResponse>,
             headers(
                 ("X-Conductor-Filters" = String, description = "The filters applied to this \
-                    response, out of `top_level_only`, `ticket` and `min_percentile`, in that \
-                    order and separated by a comma and a space. Absent when none is applied. A \
+                    response, out of `top_level_only`, `ticket`, `min_percentile` and \
+                    `exclude_dismissed`, in that order and separated by a comma and a space. Absent when none is applied. A \
                     filter that was asked for and isn't named was ignored by an older server.")
             )
         ),
@@ -441,6 +449,7 @@ pub async fn list_all_workflow_runs_handler(
     let include_inactive =
         default_include_inactive(listed, params.worktree.as_deref(), params.include_inactive);
     let top_level_only = params.top_level_only.unwrap_or(false);
+    let exclude_dismissed = params.exclude_dismissed.unwrap_or(false);
     let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
     let runs = conductor_core::workflow::list_workflow_runs_page(
         &db,
@@ -455,6 +464,7 @@ pub async fn list_all_workflow_runs_handler(
             top_level_only,
             limit: effective_runs_limit(params.limit),
             offset: params.offset.unwrap_or(0),
+            exclude_dismissed,
         },
     )?;
 
@@ -632,6 +642,7 @@ pub async fn list_all_workflow_runs_handler(
             top_level_only,
             ticket.is_some(),
             params.min_percentile.is_some(),
+            exclude_dismissed,
         ),
         Json(responses),
     ))
@@ -853,6 +864,76 @@ pub async fn cancel_workflow(
     }))
 }
 
+/// Query params for POST /api/workflows/runs/{id}/dismiss
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct DismissRunQuery {
+    /// Clear the dismissal instead of setting it. Defaults to false.
+    pub undo: Option<bool>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/workflows/runs/{id}/dismiss",
+    params(
+        ("id" = String, Path, description = "Workflow run ID"),
+        DismissRunQuery,
+    ),
+    responses(
+        (status = 200, description = "The run is dismissed (`status` is `dismissed`), or no longer dismissed (`undismissed`)", body = RunActionResponse),
+        (status = 400, description = "Not called from localhost, or a malformed query string",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the run hasn't ended (it is pending, running, waiting or cancelling; `code` is `run_not_dismissable`)", body = ErrorResponse),
+        (status = 500, description = "An internal error", body = ErrorResponse),
+    ),
+    tag = "workflows",
+    extensions(("x-localhost-only" = json!(true))),
+)]
+/// Dismiss an ended workflow run, or undo the dismissal.
+///
+/// Run lists asked to leave out dismissed runs (`exclude_dismissed=true`) drop a dismissed run.
+/// Only an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.
+/// The run keeps its status and history, and a dismissed run can't be resumed until the
+/// dismissal is undone. `undo=true` clears the flag, in any status.
+///
+/// Only requests from localhost are accepted.
+pub async fn dismiss_workflow_run(
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DismissRunQuery>,
+) -> Result<Json<RunActionResponse>, ApiError> {
+    super::ensure_loopback(peer, "dismissing a run")?;
+    let undo = query.undo.unwrap_or(false);
+    let db = state.db.lock().await;
+
+    let run = conductor_core::workflow::get_workflow_run(&db, &id)?
+        .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
+    if !undo && !conductor_core::workflow::is_ended_for_dismissal(&run.status) {
+        return Err(ApiError::Conflict(Box::new(ErrorResponse {
+            code: Some("run_not_dismissable"),
+            ..ErrorResponse::new(format!(
+                "cannot dismiss run '{id}': status is '{}'; only an ended run (completed, \
+                 failed, stopped, needs_resume or cancelled) can be dismissed",
+                run.status
+            ))
+        })));
+    }
+    let run = conductor_core::workflow::dismiss_run(&db, &id, !undo)?;
+
+    // The status is unchanged; the event tells other clients to fetch the run again.
+    state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
+        run_id: id.clone(),
+        worktree_id: run.worktree_id.clone(),
+        status: run.status.to_string(),
+    });
+
+    Ok(Json(RunActionResponse {
+        status: if undo { "undismissed" } else { "dismissed" },
+        run_id: id,
+    }))
+}
+
 #[utoipa::path(
     post,
     path = "/api/workflows/runs/{id}/resume",
@@ -864,7 +945,7 @@ pub async fn cancel_workflow(
         (status = 202, description = "Workflow resume started", body = RunActionResponse),
         (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
-        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), or the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
         (status = 500, description = "The run is running, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
@@ -875,7 +956,8 @@ pub async fn cancel_workflow(
 ///
 /// It answers as soon as the run is accepted; the run then continues in the background.
 /// A completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or
-/// without `restart`.
+/// without `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal
+/// is undone.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -904,6 +986,14 @@ pub async fn resume_workflow_endpoint(
         }
         validate_resume_preconditions(&run.status, restart, from_step.as_deref())
             .map_err(ApiError::Core)?;
+        // Refused before usage admission, so no probe is spent on it (#4078).
+        if let Some(refusal) = conductor_core::workflow::dismissed_run_refusal(&run) {
+            tracing::warn!("resume of run {id} refused: {refusal}");
+            return Err(ApiError::Conflict(Box::new(ErrorResponse {
+                code: Some("run_dismissed"),
+                ..ErrorResponse::new(refusal)
+            })));
+        }
         (
             run.workflow_name.clone(),
             run.target_label.clone(),
@@ -1698,6 +1788,12 @@ mod tests {
             (
                 "?min_percentile=0&ticket=41&top_level_only=true",
                 Some("top_level_only, ticket, min_percentile"),
+            ),
+            ("?exclude_dismissed=false", None),
+            ("?exclude_dismissed=true", Some("exclude_dismissed")),
+            (
+                "?exclude_dismissed=true&top_level_only=true",
+                Some("top_level_only, exclude_dismissed"),
             ),
         ] {
             let uri = format!("/api/workflows/runs{query}");
@@ -2899,6 +2995,146 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["log"], "deploy iteration 1 log");
+    }
+
+    // --- POST /api/workflows/runs/{id}/dismiss (#4078) ---
+
+    async fn post_dismiss(
+        state: AppState,
+        uri: String,
+        peer: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let response = api_router().with_state(state).oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn stored_dismissed(state: &AppState, run_id: &str) -> bool {
+        let db = state.db.blocking_lock();
+        conductor_core::workflow::get_workflow_run(&db, run_id)
+            .unwrap()
+            .unwrap()
+            .dismissed
+    }
+
+    fn dismiss_on(state: &AppState, id: &str) {
+        let db = state.db.blocking_lock();
+        conductor_core::workflow::dismiss_run(&db, id, true).unwrap();
+    }
+
+    #[test]
+    fn dismiss_run_and_undo() {
+        let state = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
+        let uri = format!("/api/workflows/runs/{id}/dismiss");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let (status, body) = rt.block_on(post_dismiss(state.clone(), uri.clone(), "127.0.0.1:0"));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!({"status": "dismissed", "run_id": id}));
+        assert!(stored_dismissed(&state, &id));
+
+        let (status, body) = rt.block_on(post_dismiss(
+            state.clone(),
+            format!("{uri}?undo=true"),
+            "127.0.0.1:0",
+        ));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "undismissed");
+        assert!(!stored_dismissed(&state, &id));
+    }
+
+    #[test]
+    fn dismiss_running_run_is_409() {
+        let state = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0).remove(0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (status, body) = rt.block_on(post_dismiss(
+            state.clone(),
+            format!("/api/workflows/runs/{id}/dismiss"),
+            "127.0.0.1:0",
+        ));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "run_not_dismissable");
+        assert!(!stored_dismissed(&state, &id));
+    }
+
+    #[tokio::test]
+    async fn dismiss_unknown_run_is_404() {
+        let (status, _) = post_dismiss(
+            empty_state(),
+            "/api/workflows/runs/nope/dismiss".to_string(),
+            "127.0.0.1:0",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn dismiss_rejects_non_loopback_request() {
+        let state = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (status, body) = rt.block_on(post_dismiss(
+            state.clone(),
+            format!("/api/workflows/runs/{id}/dismiss"),
+            "192.168.1.100:0",
+        ));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!stored_dismissed(&state, &id));
+    }
+
+    #[test]
+    fn runs_exclude_dismissed_drops_only_dismissed_runs() {
+        let state = seeded_state();
+        let ids = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 2, 0);
+        dismiss_on(&state, &ids[0]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (status, body) =
+            rt.block_on(get_response("/api/workflows/runs?status=failed", state.clone()));
+        assert_eq!(status, StatusCode::OK);
+        let all = ids_of(&body);
+        assert!(all.contains(&ids[0]) && all.contains(&ids[1]), "{all:?}");
+        let (status, body) = rt.block_on(get_response(
+            "/api/workflows/runs?status=failed&exclude_dismissed=true",
+            state,
+        ));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids_of(&body), vec![ids[1].clone()]);
+    }
+
+    #[test]
+    fn resume_dismissed_run_is_409() {
+        let state = seeded_state();
+        let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
+        dismiss_on(&state, &id);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workflows/runs/{id}/resume"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let body: serde_json::Value = rt.block_on(async {
+            let response = api_router().with_state(state).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        });
+        assert_eq!(body["code"], "run_dismissed", "{body}");
+        assert_error_contains(&body, &format!("conductor workflow dismiss {id} --undo"));
     }
 
     // --- gate loopback guard tests ---
