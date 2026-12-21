@@ -5,7 +5,7 @@
 # (from check-pr-ready), DRY_RUN (print the comment instead of posting it).
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
-# changed exits 1 without posting, so nothing the agent altered can be merged.
+# changed (the error names the files) exits 1 without posting, so nothing the agent altered can be merged.
 # SHOWN_CRITERIA: set only for the second check, after a conflicting base merge: merge-gate.sh's
 # shown_criteria. A criterion that needs a person and isn't in it (every one, when nobody was
 # asked) stops the run after the report is posted, so it is never merged unasked (#3855).
@@ -52,6 +52,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-criteria.sh
 source "$(lib_path lib-criteria.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -97,7 +99,7 @@ echo "${PRIOR_OUTPUT}" | jq -e "${CRITERIA_JQ_DEFS}"'.verified == true and ([.cr
   && fail "report says verified but a criterion has status fail; nothing was merged"
 
 [ "$(git rev-parse HEAD)" = "${HEAD_SHA}" ] || refuse "the branch head moved during verification; re-run verify-and-merge"
-[ -z "$(git status --porcelain)" ] || fail "verify-acceptance left changes in the worktree; nothing was merged"
+[ -z "$(git status --porcelain)" ] || fail "verify-acceptance left changes in the worktree; nothing was merged: $(dirty_files)"
 
 VERIFIED=$(echo "${PRIOR_OUTPUT}" | jq -r '.verified')
 # One verdict drives the heading, the Verdict cell, the duplicate check and the stop reason.

@@ -2979,9 +2979,12 @@ assert_stderr_contains "unreadable"
 case_begin "post-verification: a dirty tree is an error, not a refusal"
 new_case
 echo x > "$repo/stray.txt"
+echo x > "$repo/README.md-E"
 run_post "$OK_REPORT"
 assert_exit 1
 assert_stderr_contains "left changes in the worktree"
+assert_stderr_contains '`stray.txt` (untracked)'
+assert_stderr_contains '`README.md-E` (untracked; likely a `sed -i` backup of `README.md`: delete it)'
 assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
