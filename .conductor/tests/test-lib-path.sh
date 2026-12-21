@@ -123,6 +123,30 @@ echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
 resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
 assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
 
+# base_caller NAME — like resolve, from a caller that sits in the base's scripts folder.
+base_caller() {
+  cp "$OWN/lib-path.sh" "$OWN/caller.sh" "$BASE/scripts/"
+  OWN="$BASE/scripts" resolve "$1" "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+}
+
+case_begin "a base caller takes the repo's x.py over its own x.sh"
+make_layers
+echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
+base_caller x
+assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
+
+case_begin "a base caller falls back to its own x.sh with no repo override"
+make_layers
+echo base > "$BASE/scripts/x.sh"
+base_caller x
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
+case_begin "a base caller keeps its own copy of a library named with its ending"
+make_layers
+echo repo > "$REPO/scripts/lib-x.sh"; echo base > "$BASE/scripts/lib-x.sh"
+base_caller lib-x.sh
+assert_exit 0; assert_eq "$BASE/scripts/lib-x.sh" "$STDOUT" "resolved path"
+
 case_begin "a name with .sh is still exact"
 make_layers
 echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"

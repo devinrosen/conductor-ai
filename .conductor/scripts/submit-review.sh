@@ -775,9 +775,10 @@ fi
 # A repo's own sections (#3665): review-body-sections.sh in the repo's scripts (the base ships
 # none), for what only the repo knows, such as the result of its hook-before-review check.
 # Its stdout goes here, before the findings; output past HOOK_MAX_CHARS is cut. Like all visible
-# text, it is defused below, before the markers. A failing hook is a warning, never a failure.
+# text, it is defused below, before the markers. A failing hook is a warning, never a failure, and
+# so is a lookup that fails for any reason but the hook not being there (two files for it).
 HOOK_MAX_CHARS=20000
-if HOOK_SCRIPT=$(lib_path review-body-sections 2>/dev/null); then # lib_path-optional
+if HOOK_SCRIPT=$(lib_path review-body-sections 2>&1); then # lib_path-optional
   REVIEW_DATA_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_data.XXXXXXXXXX")
   echo "${PRIOR_OUTPUT}" > "${REVIEW_DATA_FILE}"
   echo "Running the repo's review body sections hook: ${HOOK_SCRIPT}"
@@ -797,6 +798,9 @@ ${HOOK_OUT}"
     echo "Warning: review-body-sections.sh exited non-zero; its sections are left out of the review." >&2
   fi
   rm -f "${REVIEW_DATA_FILE}"
+elif [[ "${HOOK_SCRIPT}" != *"review-body-sections not found"* ]]; then
+  # On failure HOOK_SCRIPT holds lib_path's message.
+  echo "Warning: the review-body-sections hook did not run; its sections are left out of the review. ${HOOK_SCRIPT}" >&2
 fi
 
 # Findings only a person can clear (#3986): an uncited removed or flipped test. This section says

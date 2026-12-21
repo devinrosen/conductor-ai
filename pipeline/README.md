@@ -881,7 +881,8 @@ the findings. The hook gets these env vars:
 `<!--` is defused to `&lt;!--` in the whole visible body, the hook's output included, so neither a
 hook nor text from an agent or a PR reply can plant a conductor marker (#3787). Output past 20000
 characters is cut. A non-zero exit is a warning on stderr: the review goes out without the
-hook's sections. For example, the base-merge section aperture-live-ios writes from its
+hook's sections. So are two files for the hook (`review-body-sections.sh` and `.py`): neither
+runs, and the warning names both. For example, the base-merge section aperture-live-ios writes from its
 `hook-before-review` result:
 
 ```bash
@@ -1322,7 +1323,8 @@ a resume or child run gets the base version recorded on the run.
 
 `lib-path.sh` defines `lib_path NAME`, which prints the first existing file among the
 calling file's own folder, `$CONDUCTOR_PIPELINE_REPO/scripts` and
-`$CONDUCTOR_PIPELINE_BASE/scripts`, and fails with a message when none has it. Every base
+`$CONDUCTOR_PIPELINE_BASE/scripts`, and fails with a message when none has it (one exception
+to this order, for sibling scripts that base scripts run, is below). Every base
 script loads its libraries and sibling scripts this way, after a one-line bootstrap that
 loads `lib-path.sh` from its own folder or the base:
 
@@ -1346,13 +1348,16 @@ lib_run "$(lib_path pr-body)"
 `lib_path NAME` with no `.` in NAME takes, in each folder, the file NAME when there is one,
 otherwise the one `NAME.<ending>` with a script ending; two in one folder are an error that
 names both, and the first folder with a match wins. A NAME with an ending (`lib-gh-retry.sh`,
-`pr-body.sh`) is found by that exact name. So a repo's `pr-body.py` replaces the base's
-`pr-body.sh` for every base script that runs it. `lib_path`'s list of endings is a copy of
+`pr-body.sh`) is found by that exact name. When a base script looks up a name without an
+ending, the repo's folder is searched before the base script's own, so a repo's `pr-body.py`
+(or `pr-body.sh`) replaces the base's `pr-body.sh` for every base script that runs it, as it
+does for a `run` step. `lib_path`'s list of endings is a copy of
 runkon's `SCRIPT_ENDINGS`.
 
 A repo override of a script then needs no copies of the libraries it loads: use the same
 bootstrap and `lib_path`. A library the repo does keep overrides the base's only for scripts
-in the repo layer; a base script keeps loading its own folder's copy. Notes:
+in the repo layer; a base script keeps loading its own folder's copy, since it asks for a
+library by its full name. Notes:
 
 - It needs conductor 0.25.0 or later; an older binary doesn't export the variables.
 - A workflow input named `pipeline_base` or `pipeline_repo` would shadow the variable

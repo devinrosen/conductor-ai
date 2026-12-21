@@ -13,6 +13,9 @@
 # folder the exact file NAME wins, else the one file NAME.<ending> with an ending from the list
 # below, so a repo's pr-body.py replaces the base's pr-body.sh. The first folder with a match
 # wins. Two NAME.<ending> files in one folder are an error that names both.
+# One difference in order for a NAME with no ".": when the caller is the base's own script (its
+# folder is $CONDUCTOR_PIPELINE_BASE/scripts), the repo's folder is searched before it, so the
+# repo's override of a sibling script applies to base callers as it does to a `run` step.
 #
 # A repo override of a base script therefore needs no copies of the libraries it loads.
 #
@@ -62,6 +65,12 @@ lib_path() {
   local own
   own="$(cd "$(dirname "${BASH_SOURCE[1]:-$0}")" 2>/dev/null && pwd)" || own=""
   local dirs=() dir matches count
+  # A base script looking up a script to run takes the repo's override before its own copy.
+  # Sourced libraries (a NAME with an ending) keep the caller's folder first.
+  if [[ "${name}" != *.* ]] && [ -n "${CONDUCTOR_PIPELINE_BASE:-}" ] \
+    && [ "${own}" -ef "${CONDUCTOR_PIPELINE_BASE}/scripts" ]; then
+    own=""
+  fi
   [ -n "${own}" ] && dirs+=("${own}")
   [ -n "${CONDUCTOR_PIPELINE_REPO:-}" ] && dirs+=("${CONDUCTOR_PIPELINE_REPO}/scripts")
   [ -n "${CONDUCTOR_PIPELINE_BASE:-}" ] && dirs+=("${CONDUCTOR_PIPELINE_BASE}/scripts")
