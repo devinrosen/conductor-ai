@@ -911,20 +911,42 @@ pub fn delete_run(conn: &Connection, run_id: &str) -> Result<()> {
     delete_run_recursive(conn, run_id)
 }
 
+/// The recursive CTE that collects every descendant of `:root` through
+/// `parent_workflow_run_id`. The one traversal [`descendant_runs`] and
+/// [`delete_run_recursive`] share.
+const DESCENDANTS_CTE: &str = "WITH RECURSIVE descendants(id) AS (
+         SELECT id FROM workflow_runs WHERE parent_workflow_run_id = :root
+         UNION ALL
+         SELECT r.id FROM workflow_runs r
+           JOIN descendants d ON r.parent_workflow_run_id = d.id
+     )";
+
+/// Every descendant of `run_id` as `(id, status)`, not the run itself.
+fn descendant_runs(conn: &Connection, run_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "{DESCENDANTS_CTE}
+         SELECT w.id, w.status FROM workflow_runs w
+          WHERE w.id IN (SELECT id FROM descendants)"
+    ))?;
+    let descendants = stmt
+        .query_map(named_params![":root": run_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(descendants)
+}
+
 fn delete_run_recursive(conn: &Connection, run_id: &str) -> Result<()> {
     // A single recursive CTE collects all descendants plus the root, then
     // deletes them in one statement.  SQLite checks the self-referential FK
     // (parent_workflow_run_id) at statement end, not row-by-row, so deleting
     // parent and children together never produces an intermediate violation.
     conn.execute(
-        "WITH RECURSIVE descendants(id) AS (
-                 SELECT id FROM workflow_runs WHERE parent_workflow_run_id = :root
-                 UNION ALL
-                 SELECT r.id FROM workflow_runs r
-                   JOIN descendants d ON r.parent_workflow_run_id = d.id
-             )
+        &format!(
+            "{DESCENDANTS_CTE}
              DELETE FROM workflow_runs
-              WHERE id IN (SELECT id FROM descendants) OR id = :root",
+              WHERE id IN (SELECT id FROM descendants) OR id = :root"
+        ),
         named_params![":root": run_id],
     )?;
     Ok(())
@@ -964,26 +986,11 @@ pub fn purge_runs(conn: &Connection, run_ids: &[&str], dry_run: bool) -> Result<
         if !crate::workflow::is_ended_for_dismissal(&status) {
             return Err(ConductorError::InvalidInput(format!(
                 "cannot purge run '{run_id}': status is '{status}'; only an ended run \
-                 (completed, failed, stopped, needs_resume or cancelled) can be purged. \
-                 Cancel it first."
+                 ({}) can be purged. Cancel it first.",
+                super::lifecycle::ENDED_STATUSES_TEXT
             )));
         }
-        let mut stmt = conn.prepare_cached(
-            "WITH RECURSIVE descendants(id) AS (
-                 SELECT id FROM workflow_runs WHERE parent_workflow_run_id = :root
-                 UNION ALL
-                 SELECT r.id FROM workflow_runs r
-                   JOIN descendants d ON r.parent_workflow_run_id = d.id
-             )
-             SELECT w.id, w.status FROM workflow_runs w
-              WHERE w.id IN (SELECT id FROM descendants)",
-        )?;
-        let descendants = stmt
-            .query_map(named_params![":root": run_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (child_id, child_status) in descendants {
+        for (child_id, child_status) in descendant_runs(conn, run_id)? {
             let live = child_status
                 .parse::<WorkflowRunStatus>()
                 .map(|s| !crate::workflow::is_ended_for_dismissal(&s))

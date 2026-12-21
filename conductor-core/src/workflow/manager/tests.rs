@@ -4347,7 +4347,7 @@ fn dismiss_run_refuses_a_live_run() {
         set_run_status(&conn, &run.id, status);
         let err = crate::workflow::dismiss_run(&conn, &run.id, true).unwrap_err();
         assert!(
-            matches!(err, crate::error::ConductorError::InvalidInput(_)),
+            matches!(err, crate::error::ConductorError::RunNotDismissable(_)),
             "{status}: {err}"
         );
         assert!(err.to_string().contains(status), "{status}: {err}");

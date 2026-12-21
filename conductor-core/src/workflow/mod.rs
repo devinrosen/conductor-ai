@@ -103,7 +103,7 @@ pub use manager::lifecycle::{
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub use manager::queries::{
-    active_run_counts_by_repo, count_running_root_runs, dismissed_parent_run_ids,
+    active_run_counts_by_repo, count_running_root_runs,
     effective_run_statuses, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
     get_active_steps_for_runs, get_completed_run_timelines, get_current_step_attempts_for_runs,

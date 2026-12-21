@@ -907,19 +907,13 @@ pub async fn dismiss_workflow_run(
     let undo = query.undo.unwrap_or(false);
     let db = state.db.lock().await;
 
-    let run = conductor_core::workflow::get_workflow_run(&db, &id)?
-        .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
-    if !undo && !conductor_core::workflow::is_ended_for_dismissal(&run.status) {
-        return Err(ApiError::Conflict(Box::new(ErrorResponse {
+    let run = conductor_core::workflow::dismiss_run(&db, &id, !undo).map_err(|e| match e {
+        ConductorError::RunNotDismissable(message) => ApiError::Conflict(Box::new(ErrorResponse {
             code: Some("run_not_dismissable"),
-            ..ErrorResponse::new(format!(
-                "cannot dismiss run '{id}': status is '{}'; only an ended run (completed, \
-                 failed, stopped, needs_resume or cancelled) can be dismissed",
-                run.status
-            ))
-        })));
-    }
-    let run = conductor_core::workflow::dismiss_run(&db, &id, !undo)?;
+            ..ErrorResponse::new(message)
+        })),
+        other => ApiError::Core(other),
+    })?;
 
     // The status is unchanged; the event tells other clients to fetch the run again.
     state.events.emit(ConductorEvent::WorkflowRunStatusChanged {

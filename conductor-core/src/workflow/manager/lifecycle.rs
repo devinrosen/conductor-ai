@@ -681,10 +681,14 @@ pub fn is_ended_for_dismissal(status: &WorkflowRunStatus) -> bool {
     status.is_terminal() || *status == WorkflowRunStatus::NeedsResume
 }
 
+/// The ended statuses, as the refusals for dismissing and purging a live run list them.
+pub(crate) const ENDED_STATUSES_TEXT: &str =
+    "completed, failed, stopped, needs_resume or cancelled";
+
 /// Set or clear the run's `dismissed` flag and return the run as it now is (#4078).
 ///
 /// Dismissing needs an ended run ([`is_ended_for_dismissal`]); a live run is refused with
-/// [`ConductorError::InvalidInput`]. Undo (`dismissed == false`) is allowed in any status. The
+/// [`ConductorError::RunNotDismissable`]. Undo (`dismissed == false`) is allowed in any status. The
 /// run keeps its status and history. An unknown id gives
 /// [`ConductorError::WorkflowRunNotFound`].
 pub fn dismiss_run(
@@ -698,10 +702,9 @@ pub fn dismiss_run(
         }
     })?;
     if dismissed && !is_ended_for_dismissal(&run.status) {
-        return Err(ConductorError::InvalidInput(format!(
-            "cannot dismiss run '{run_id}': status is '{}'; only an ended run (completed, \
-             failed, stopped, needs_resume or cancelled) can be dismissed. Cancel a live run \
-             first.",
+        return Err(ConductorError::RunNotDismissable(format!(
+            "cannot dismiss run '{run_id}': status is '{}'; only an ended run \
+             ({ENDED_STATUSES_TEXT}) can be dismissed. Cancel a live run first.",
             run.status
         )));
     }

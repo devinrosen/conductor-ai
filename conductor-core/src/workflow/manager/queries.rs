@@ -49,6 +49,13 @@ const TOP_LEVEL_FILTER: &str = concat!("(:top_level_only = 0 OR ", top_level_pre
 /// Predicate (bound by `:include_dry_run`) that hides dry-run runs: `validate --dry-run`
 /// smokes (and their child runs, which carry `dry_run = 1` too) and runs started with
 /// `dry_run`. Qualified so it works both with and without the `worktrees` join.
+/// A run that is not dismissed (#4078): the one predicate every run list shares.
+const NOT_DISMISSED: &str = "workflow_runs.dismissed = 0";
+
+/// The `:exclude_dismissed` switch around [`NOT_DISMISSED`], for the queries that bind it.
+fn dismissed_filter() -> String {
+    format!("(:exclude_dismissed = 0 OR {NOT_DISMISSED})")
+}
 const DRY_RUN_FILTER: &str = "(:include_dry_run = 1 OR workflow_runs.dry_run = 0)";
 
 /// Predicate for lists that never show dry-run runs (no `include_dry_run` opt-in).
@@ -602,8 +609,9 @@ pub fn list_workflow_runs_by_repo_id_filtered(
                    AND (:status IS NULL OR workflow_runs.status = :status) \
                    AND {TOP_LEVEL_FILTER} \
                    AND {DRY_RUN_FILTER} \
-                   AND (:exclude_dismissed = 0 OR workflow_runs.dismissed = 0) \
-                 ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
+                   AND {dismissed} \
+                 ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset",
+            dismissed = dismissed_filter()
         ),
         named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":exclude_dismissed": flags.exclude_dismissed, ":limit": limit as i64, ":offset": offset as i64 },
     )
@@ -630,8 +638,9 @@ pub fn list_workflow_runs_filtered_paginated(
                    AND (:status IS NULL OR status = :status) \
                    AND {TOP_LEVEL_FILTER} \
                    AND {DRY_RUN_FILTER} \
-                   AND (:exclude_dismissed = 0 OR workflow_runs.dismissed = 0) \
-                 ORDER BY started_at DESC LIMIT :limit OFFSET :offset"
+                   AND {dismissed} \
+                 ORDER BY started_at DESC LIMIT :limit OFFSET :offset",
+            dismissed = dismissed_filter()
         ),
         named_params! { ":worktree_id": worktree_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":exclude_dismissed": flags.exclude_dismissed, ":limit": limit as i64, ":offset": offset as i64 },
     )
@@ -1108,7 +1117,7 @@ pub fn list_workflow_runs_page(
         clauses.push(NOT_DRY_RUN.to_string());
     }
     if f.exclude_dismissed {
-        clauses.push("workflow_runs.dismissed = 0".to_string());
+        clauses.push(NOT_DISMISSED.to_string());
     }
     let where_sql = if clauses.is_empty() {
         "1 = 1".to_string()
@@ -1127,28 +1136,6 @@ pub fn list_workflow_runs_page(
              LIMIT ? OFFSET ?"
     );
     query_runs(conn, &sql, rusqlite::params_from_iter(params.iter()))
-}
-
-/// The driver agent run (`parent_run_id`) of each dismissed workflow run in the repo, direct
-/// or through the run's worktree. `conductor workflow runs --exclude-dismissed` lists driver
-/// agent runs, so it drops these (#4078).
-pub fn dismissed_parent_run_ids(
-    conn: &Connection,
-    repo_id: &str,
-) -> Result<std::collections::HashSet<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT workflow_runs.parent_run_id \
-             FROM workflow_runs \
-             LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
-             WHERE workflow_runs.dismissed = 1 \
-               AND (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id)",
-    )?;
-    let ids = stmt
-        .query_map(named_params! { ":repo_id": repo_id }, |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(ids)
 }
 
 /// Batch-lookup the parent `workflow_run_id` for a set of agent run IDs.

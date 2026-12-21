@@ -888,19 +888,15 @@ pub fn handle_workflow(
             let r = repo_mgr.get_by_slug(&repo)?;
 
             let agent_mgr = conductor_core::agent::AgentManager::new(conn);
-            let mut runs = if let Some(wt_slug) = worktree {
+            // The list shows each workflow's driver agent run; core drops the drivers of
+            // dismissed workflow runs when asked.
+            let runs = if let Some(wt_slug) = worktree {
                 let wt_mgr = WorktreeManager::new(conn, config);
                 let wt = wt_mgr.get_by_slug_or_branch(&r.id, &wt_slug)?;
-                agent_mgr.list_for_worktree(&wt.id)?
+                agent_mgr.list_for_worktree_filtered(&wt.id, exclude_dismissed)?
             } else {
-                agent_mgr.list_for_repo(&r.id)?
+                agent_mgr.list_for_repo_filtered(&r.id, exclude_dismissed)?
             };
-            if exclude_dismissed {
-                // The list shows each workflow's driver agent run, so drop the drivers of the
-                // dismissed workflow runs.
-                let dismissed = conductor_core::workflow::dismissed_parent_run_ids(conn, &r.id)?;
-                runs.retain(|run| !dismissed.contains(&run.id));
-            }
 
             if runs.is_empty() {
                 println!("No workflow runs found.");
