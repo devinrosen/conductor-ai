@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # post-verification.sh — posts verify-and-merge's report on the PR (#3407), and stops
 # the run when verification failed or was incomplete.
-# Env vars: PRIOR_OUTPUT (verify-acceptance's structured output), SUITE_REPORT (below), PR_NUMBER, HEAD_SHA
-# (from check-pr-ready), DRY_RUN (print the comment instead of posting it).
+# Env vars: PRIOR_OUTPUT (verify-acceptance's structured output), PRIOR_CONTEXTS (below), SUITE_REPORT
+# (below), PR_NUMBER, HEAD_SHA (from check-pr-ready), DRY_RUN (print the comment instead of posting it).
+#
+# PRIOR_CONTEXTS: the run's prior_contexts. In verify-and-merge the wait for still-running checks
+# and its recheck come after verify-acceptance (#4187), so prior_output is then the recheck's
+# output, not the report. When PRIOR_CONTEXTS is a JSON array with an entry for the step
+# verify-acceptance, the last such entry's structured_output is the report, used instead of
+# PRIOR_OUTPUT. Unset, an unfilled `{{...}}` placeholder, not an array, or no such entry (the
+# child workflows' post steps, an older workflow copy) keeps PRIOR_OUTPUT. SUITE_REPORT still wins.
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
 # changed (the error names the files) exits 1 without posting, so nothing the agent altered can be merged.
@@ -81,6 +88,18 @@ AFTER_FIX=$(flag AFTER_FIX)
 if [ -n "${SHOWN_CRITERIA+set}" ]; then
   echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
     || fail "could not read the criteria shown at human_review; nothing was merged"
+fi
+
+# The step name is fixed here, as in merge-gate.sh. A structured_output that isn't a JSON object
+# becomes null, which the report check below refuses.
+if [ -n "${PRIOR_CONTEXTS:-}" ] && [[ "${PRIOR_CONTEXTS}" != "{{"* ]] \
+  && jq -e 'type == "array" and any(.[]; type == "object" and .step == "verify-acceptance")' \
+    <<< "${PRIOR_CONTEXTS}" >/dev/null 2>&1; then
+  PRIOR_OUTPUT=$(jq -c '
+    [ .[] | select(type == "object" and .step == "verify-acceptance") ] | last
+    | .structured_output
+    | if type == "string" then (try fromjson catch null) else . end
+  ' <<< "${PRIOR_CONTEXTS}" 2>/dev/null) || PRIOR_OUTPUT=""
 fi
 
 SUITE_FAILED=""
