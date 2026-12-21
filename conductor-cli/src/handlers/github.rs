@@ -56,13 +56,8 @@ fn check_text(
             }
         },
     };
-    match private_names::check_post(
-        &conductor.conn,
-        &conductor.config,
-        source,
-        &target,
-        &[&text],
-    ) {
+    let guard = private_names::PrivateNamesGuard::new(&conductor.conn, &conductor.config, source);
+    match guard.check_target(&target, &[&text]) {
         Ok(CheckOutcome::PrivateTarget) | Ok(CheckOutcome::Allowed) => EXIT_ALLOWED,
         Err(ConductorError::PrivateNamesInText(refusal)) => {
             for m in &refusal.matches {

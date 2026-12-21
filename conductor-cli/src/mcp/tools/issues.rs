@@ -456,10 +456,12 @@ mod tests {
     fn test_create_gh_issue_same_body_to_private_repo_passes_the_check() {
         // The real `gh issue create` isn't reached in a test: the check itself is asserted.
         let (_f, conductor, source) = private_and_public();
-        let outcome = conductor_core::private_names::check_post(
+        let outcome = conductor_core::private_names::PrivateNamesGuard::new(
             &conductor.conn,
             &conductor.config,
             &source,
+        )
+        .check_target(
             "secret-app",
             &[
                 "Crash on start",

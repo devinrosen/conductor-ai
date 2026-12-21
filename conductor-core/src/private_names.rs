@@ -483,7 +483,7 @@ impl PrivateNamesRefusal {
     }
 }
 
-/// What [`check_post`] decided when it didn't refuse.
+/// What [`PrivateNamesGuard::check_target`] decided when it didn't refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckOutcome {
     /// The target is private: nothing was checked.
@@ -513,24 +513,8 @@ pub fn resolve_target(repos: &[Repo], target: &str) -> Result<(String, String)> 
     }
 }
 
-/// Check `texts` before posting them to `target` (a registered slug or `owner/name`).
-///
-/// A private target is never checked. A public or unknown one is refused with
-/// [`ConductorError::PrivateNamesInText`] when the text names a private registered repo.
-pub fn check_post(
-    conn: &Connection,
-    config: &Config,
-    source: &dyn VisibilitySource,
-    target: &str,
-    texts: &[&str],
-) -> Result<CheckOutcome> {
-    let repos = RepoManager::new(conn, config).list()?;
-    let (owner, name) = resolve_target(&repos, target)?;
-    check_texts(&repos, config, source, &owner, &name, texts)
-}
-
-/// [`check_post`] with the repos already listed and the target resolved.
-pub fn check_texts(
+/// The check itself, with the repos already listed and the target resolved.
+fn check_texts(
     repos: &[Repo],
     config: &Config,
     source: &dyn VisibilitySource,
@@ -582,8 +566,27 @@ impl<'a> PrivateNamesGuard<'a> {
 
     /// `Ok(())` when `texts` may be posted to `owner/name`.
     pub fn check(&self, owner: &str, name: &str, texts: &[&str]) -> Result<()> {
+        self.run(|_| Ok((owner.to_string(), name.to_string())), texts)
+            .map(|_| ())
+    }
+
+    /// Check `texts` before posting them to `target` (a registered slug or `owner/name`).
+    ///
+    /// A private target is never checked. A public or unknown one is refused with
+    /// [`ConductorError::PrivateNamesInText`] when the text names a private registered repo.
+    pub fn check_target(&self, target: &str, texts: &[&str]) -> Result<CheckOutcome> {
+        self.run(|repos| resolve_target(repos, target), texts)
+    }
+
+    /// The one place that lists the registered repos and runs the check.
+    fn run(
+        &self,
+        resolve: impl FnOnce(&[Repo]) -> Result<(String, String)>,
+        texts: &[&str],
+    ) -> Result<CheckOutcome> {
         let repos = RepoManager::new(self.conn, self.config).list()?;
-        check_texts(&repos, self.config, self.source, owner, name, texts).map(|_| ())
+        let (owner, name) = resolve(&repos)?;
+        check_texts(&repos, self.config, self.source, &owner, &name, texts)
     }
 }
 
@@ -1013,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn check_post_reads_registered_repos() {
+    fn guard_check_target_reads_registered_repos() {
         let conn = crate::test_helpers::create_test_conn();
         let config = Config::default();
         let mgr = RepoManager::new(&conn, &config);
@@ -1032,14 +1035,17 @@ mod tests {
         )
         .unwrap();
         let (_, src) = setup();
-        let err = check_post(&conn, &config, &src, "open-tool", &["secret-ios"]).unwrap_err();
+        let guard = PrivateNamesGuard::new(&conn, &config, &src);
+        let err = guard
+            .check_target("open-tool", &["secret-ios"])
+            .unwrap_err();
         assert!(matches!(err, ConductorError::PrivateNamesInText(_)));
         assert_eq!(
-            check_post(&conn, &config, &src, "secret-ios", &["secret-ios"]).unwrap(),
+            guard.check_target("secret-ios", &["secret-ios"]).unwrap(),
             CheckOutcome::PrivateTarget
         );
         assert_eq!(
-            check_post(&conn, &config, &src, "acme/secret-ios", &["x"]).unwrap(),
+            guard.check_target("acme/secret-ios", &["x"]).unwrap(),
             CheckOutcome::PrivateTarget
         );
     }
