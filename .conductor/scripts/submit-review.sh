@@ -363,6 +363,17 @@ fi
 # ---------------------------------------------------------------------------
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
 
+# Check every text this run will post before anything changes on the PR (#4176): the findings
+# that go into the review body and the off-diff and warning issues. A refused or failed check
+# must leave the PR as it was: no earlier review dismissed, no issue filed, no review posted.
+PRE_CHECK_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r '
+  [ (.blocking_findings // [])[]?, (.off_diff_findings // [])[]?, (.nonblocking_warnings // [])[]? ]
+  | .[] | objects | [(.title // ""), (.file // ""), (.message // "")] | join("\n")')
+if ! check_text_string_before_post "${OWNER_REPO:-}" "${PRE_CHECK_TEXT}"; then
+  echo "No review was posted on PR #${PR_NUMBER}: the findings name a private registered repo (${CHECK_TEXT_MATCHES}). Reword them (docs/private-names.md) and resume. No earlier review was dismissed and no issue was filed." >&2
+  exit 1
+fi
+
 EARLIER_COMMENT_IDS=""
 if [ "${DELIVERY}" = "comment" ]; then
   # Only trusted, not yet folded conductor comments: anyone can post the marker, and folding
