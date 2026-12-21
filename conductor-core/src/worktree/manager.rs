@@ -1229,8 +1229,9 @@ impl<'a> WorktreeManager<'a> {
         ticket_closed_hint: Option<bool>,
         merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
     ) -> Result<Worktree> {
-        // Merged or abandoned: a closed ticket, then a merged PR for the branch, then
-        // `git branch --merged` against the base branch (see `is_worktree_merged`).
+        // Merged or abandoned: a closed ticket, then a merged PR for the branch, then one for
+        // a release worktree's base branch, then `git branch --merged` against the base branch
+        // (see `is_worktree_merged`).
         let ticket_closed = ticket_closed_hint.unwrap_or_else(|| {
             worktree
                 .ticket_id
@@ -1246,8 +1247,13 @@ impl<'a> WorktreeManager<'a> {
                 })
                 .unwrap_or(false)
         });
+        let default_branch = crate::repo::resolve_default_branch(
+            &repo.slug,
+            &repo.local_path,
+            &self.config.defaults.default_branch,
+        );
         let (is_merged, pr_number) =
-            Self::is_worktree_merged(repo, &worktree, ticket_closed, merged_pr);
+            Self::is_worktree_merged(repo, &worktree, &default_branch, ticket_closed, merged_pr);
         let new_status = if is_merged {
             WorktreeStatus::Merged
         } else {
@@ -1285,11 +1291,16 @@ impl<'a> WorktreeManager<'a> {
     /// 2. A merged PR for the branch exists on the GitHub remote. This covers squash and
     ///    rebase merges and release-branch bases. A PR merged before the worktree was
     ///    created belongs to an earlier use of the branch name and is ignored.
-    /// 3. `git branch --merged` against the worktree's base branch, then against the
+    /// 3. A merged PR whose head is the worktree's base branch, when that base isn't the
+    ///    repo's default branch and the PR carried the worktree's own commit: a release
+    ///    worktree pushes its commit to `release/X.Y.Z`, the release PR's head (see
+    ///    [`merged_via_base_branch`]).
+    /// 4. `git branch --merged` against the worktree's base branch, then against the
     ///    repo's default branch (repos without GitHub, or when `gh` fails).
     fn is_worktree_merged(
         repo: &crate::repo::Repo,
         worktree: &Worktree,
+        default_branch: &str,
         ticket_closed: bool,
         merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
     ) -> (bool, Option<u64>) {
@@ -1313,16 +1324,20 @@ impl<'a> WorktreeManager<'a> {
             );
         }
 
-        let base = worktree
-            .base_branch
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .unwrap_or(&repo.default_branch);
+        let release_base = non_default_base(worktree, default_branch);
+        if let Some(base) = release_base {
+            let base_pr = merged_pr(&repo.remote_url, base);
+            if let Some(pr) =
+                merged_via_base_branch(&repo.local_path, worktree, default_branch, base_pr.as_ref())
+            {
+                return (true, pr.number);
+            }
+        }
+
         let merged_into = |target: &str| {
             crate::git::is_branch_merged_local(&repo.local_path, &worktree.branch, target)
         };
-        let is_merged =
-            merged_into(base) || (base != repo.default_branch && merged_into(&repo.default_branch));
+        let is_merged = release_base.is_some_and(merged_into) || merged_into(default_branch);
         (is_merged, None)
     }
 
@@ -1711,6 +1726,13 @@ impl<'a> WorktreeManager<'a> {
     /// agent run is kept, logged and reported in `kept_for_active_run`; it stays active and a
     /// later pass removes it once the run ends.
     ///
+    /// A release worktree (cut from `release/X.Y.Z`, its commit pushed to that branch) has no
+    /// PR of its own: the release PR's head is its base branch. When the worktree's own branch
+    /// has no merged PR that counts, the merged PR whose head is its base branch counts instead,
+    /// if the base isn't the repo's default branch, the PR merged after the worktree was
+    /// created, and the worktree's HEAD is the PR's head commit, made after the worktree was
+    /// created. Only the worktree's own branch is deleted, never the base branch.
+    ///
     /// When `repo_slug` is `Some`, only worktrees for that repo are checked.
     /// Returns the number of worktrees cleaned up and the ones kept.
     pub fn cleanup_merged_worktrees(&self, repo_slug: Option<&str>) -> Result<MergedCleanup> {
@@ -1745,9 +1767,33 @@ impl<'a> WorktreeManager<'a> {
             None => query_collect(self.conn, &query, [], map_worktree_with_repo_row)?,
         };
 
+        // Each repo's default branch, resolved once per repo: a release worktree's base
+        // branch is looked up only when it isn't the default.
+        let mut default_branches: HashMap<&str, String> = HashMap::new();
+        for c in &rows {
+            default_branches
+                .entry(c.repo_slug.as_str())
+                .or_insert_with(|| {
+                    crate::repo::resolve_default_branch(
+                        &c.repo_slug,
+                        &c.repo_path,
+                        &self.config.defaults.default_branch,
+                    )
+                });
+        }
+        fn default_branch_of<'m>(branches: &'m HashMap<&str, String>, slug: &str) -> &'m str {
+            branches.get(slug).map(String::as_str).unwrap_or_default()
+        }
+
+        // One lookup per remote holds the worktrees' own branches and their non-default base
+        // branches (a release worktree's PR has the base branch as its head).
         let merged_by_remote = merged_prs_by_remote(
-            rows.iter()
-                .map(|c| (c.remote_url.as_str(), c.wt.branch.as_str())),
+            rows.iter().flat_map(|c| {
+                let remote = c.remote_url.as_str();
+                let default = default_branch_of(&default_branches, &c.repo_slug);
+                let base_pair = non_default_base(&c.wt, default).map(|base| (remote, base));
+                std::iter::once((remote, c.wt.branch.as_str())).chain(base_pair)
+            }),
             merge_check,
         );
 
@@ -1766,32 +1812,43 @@ impl<'a> WorktreeManager<'a> {
                 remote_url,
                 repo_slug: repo_slug_str,
             } = cand;
+            let default_branch = default_branch_of(&default_branches, repo_slug_str);
             let wt_id = &wt.id;
             let branch = &wt.branch;
             let wt_path = &wt.path;
             let repo_id = &wt.repo_id;
             let base_branch = wt.base_branch.as_deref().unwrap_or_default();
             let wt_created_at = wt.created_at.as_str();
-            let Some(merged) = lookup_merged(&merged_by_remote, remote_url, branch) else {
+            let own = lookup_merged(&merged_by_remote, remote_url, branch).filter(|merged| {
+                let merged_at = &merged.merged_at;
+                // If the worktree was created AFTER the PR was merged, the branch name is being
+                // reused for a new worktree — that PR doesn't count.
+                let reused = !merged_at.is_empty()
+                    && !wt_created_at.is_empty()
+                    && wt_created_at > merged_at.as_str();
+                if reused {
+                    tracing::debug!(
+                        worktree = %wt_id,
+                        branch = %branch,
+                        wt_created_at = %wt_created_at,
+                        merged_at = %merged_at,
+                        "skipping cleanup: worktree was created after PR was merged (branch reuse)"
+                    );
+                }
+                !reused
+            });
+            // A release worktree's commit goes to its base branch, so its PR's head is the
+            // base branch: fall back to that PR when it carried this worktree's own commit.
+            let Some(merged) = own.or_else(|| {
+                merged_via_base_branch(
+                    repo_path,
+                    wt,
+                    default_branch,
+                    lookup_merged(&merged_by_remote, remote_url, base_branch),
+                )
+            }) else {
                 continue;
             };
-            let merged_at = &merged.merged_at;
-
-            // If the worktree was created AFTER the PR was merged, the branch name is being
-            // reused for a new worktree — do not clean it up.
-            if !merged_at.is_empty()
-                && !wt_created_at.is_empty()
-                && wt_created_at > merged_at.as_str()
-            {
-                tracing::debug!(
-                    worktree = %wt_id,
-                    branch = %branch,
-                    wt_created_at = %wt_created_at,
-                    merged_at = %merged_at,
-                    "skipping cleanup: worktree was created after PR was merged (branch reuse)"
-                );
-                continue;
-            }
 
             // A run may keep working in the directory after the PR merges (squash-merge and
             // close steps); deleting it underneath the run breaks every later command.
