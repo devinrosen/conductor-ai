@@ -2871,7 +2871,8 @@ fn a_cancelled_run_records_its_totals() {
     let status = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
         .unwrap()
-        .status;
+        .status
+        .clone();
     assert_eq!(status, WorkflowRunStatus::Cancelled);
     assert_totals(&conn, &run.id, Some(0.75), 45_000);
 }
