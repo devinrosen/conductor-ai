@@ -134,7 +134,9 @@ already fixed is `closed`: finished, with no PR merged.
   first, and its report has `base_branch` and `base_note`. Without the release branch it is
   refused, adding nothing, with the command that cuts it
   (`git push origin origin/<default>:refs/heads/release/X.Y.Z`) or `--base <branch>` to choose
-  one. `--base <the repo's default branch>` is refused while the release branch exists, unless
+  one. When origin can't be asked (offline, failed authentication, no `origin`), the add fails,
+  adding nothing, and says which option gets past the lookup.
+  `--base <the repo's default branch>` is refused while the release branch exists, unless
   `--force-base` (MCP `force_base: true`); any other `--base` is used as given. The base is
   chosen before the milestone is listed, so a refusal writes nothing. Named tickets (no
   `--milestone`) still default to the repo's default branch, and `--force-base` does nothing

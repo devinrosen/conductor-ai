@@ -70,7 +70,7 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::tickets::{Ticket, TicketSyncer};
+use crate::tickets::{Ticket, TicketInput, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
 use crate::workflow::{DelayLevel, LimitSource, StepDelay, WaitGateSummary, WorkflowRunStatus};
 
@@ -876,10 +876,53 @@ pub fn enqueue(
     check: bool,
     at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
+    enqueue_listing(
+        conn,
+        repo,
+        source,
+        base,
+        workflow,
+        force,
+        force_base,
+        lookup,
+        check,
+        at,
+        &list_milestone_tickets,
+    )
+}
+
+/// Lists a milestone's open tickets on GitHub, by the milestone's title.
+pub fn list_milestone_tickets(repo: &Repo, title: &str) -> Result<Vec<TicketInput>> {
+    let (owner, name) = crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "{} has no GitHub remote; a milestone needs one",
+            repo.slug
+        ))
+    })?;
+    let number = crate::github::find_milestone_number(&owner, &name, title, None)?;
+    crate::github::fetch_milestone_issues(&owner, &name, number, None)
+}
+
+/// [`enqueue`], with the milestone listing given by the caller, so tests run without `gh`.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_listing(
+    conn: &Connection,
+    repo: &Repo,
+    source: AddSource<'_>,
+    base: Option<&str>,
+    workflow: Option<&str>,
+    force: bool,
+    force_base: bool,
+    lookup: &dyn MergeLookup,
+    check: bool,
+    at: Option<&QueuePlace>,
+    list_milestone: &dyn Fn(&Repo, &str) -> Result<Vec<TicketInput>>,
+) -> Result<AddReport> {
     // A milestone's base is chosen first, so a refusal lists and writes nothing.
     let chosen = match source {
         AddSource::Milestone(title) => Some(milestone_base(repo, title, base, force_base, &|b| {
             crate::worktree::remote_branch_exists(std::path::Path::new(&repo.local_path), b)
+                .map_err(|e| release_probe_error(e, repo, b, base))
         })?),
         AddSource::Tickets(_) => None,
     };
@@ -890,15 +933,7 @@ pub fn enqueue(
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
         AddSource::Milestone(title) => {
-            let (owner, name) =
-                crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
-                    ConductorError::InvalidInput(format!(
-                        "{} has no GitHub remote; a milestone needs one",
-                        repo.slug
-                    ))
-                })?;
-            let number = crate::github::find_milestone_number(&owner, &name, title, None)?;
-            let mut inputs = crate::github::fetch_milestone_issues(&owner, &name, number, None)?;
+            let mut inputs = list_milestone(repo, title)?;
             inputs.sort_by_key(|t| t.source_id.parse::<u64>().unwrap_or(u64::MAX));
             syncer.upsert_tickets(&repo.id, &inputs)?;
             inputs
@@ -922,6 +957,34 @@ pub fn enqueue(
     )?;
     report.base_note = chosen.and_then(|c| c.note);
     Ok(report)
+}
+
+/// A failed release branch lookup, with what was being checked and how to add without it.
+fn release_probe_error(
+    error: ConductorError,
+    repo: &Repo,
+    release: &str,
+    base: Option<&str>,
+) -> ConductorError {
+    let ConductorError::Git(mut failure) = error else {
+        return error;
+    };
+    let default = &repo.default_branch;
+    // The default branch is only taken unchecked with `force_base`.
+    let way_out = if base.map(str::trim) == Some(default.as_str()) {
+        format!("pass --force-base (MCP: force_base: true) to queue against {default} unchecked")
+    } else {
+        format!(
+            "pass --base <branch> (MCP: base) to choose one (with --force-base, MCP: \
+             force_base: true, for {default})"
+        )
+    };
+    failure.stderr = format!(
+        "couldn't check origin for {release} in {}: {}; nothing was added. To add anyway, {way_out}",
+        repo.local_path,
+        failure.stderr.trim()
+    );
+    ConductorError::Git(failure)
 }
 
 /// What an add does with a ticket that other tickets name as their umbrella.

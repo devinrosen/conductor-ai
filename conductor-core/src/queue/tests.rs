@@ -705,6 +705,53 @@ fn enqueue_milestone_without_a_release_branch_adds_nothing() {
 }
 
 #[test]
+fn a_failed_release_branch_lookup_says_how_to_add_and_adds_nothing() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    // No `origin` to ask.
+    crate::test_helpers::git_fixture(dir.path(), &["init", "-q"]);
+    let mut repo = main_repo(&f);
+    repo.local_path = dir.path().to_string_lossy().into_owned();
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    let failure = |base: Option<&str>| {
+        let err = enqueue_listing(
+            &f.conn,
+            &repo,
+            AddSource::Milestone("9.9.9"),
+            base,
+            None,
+            false,
+            false,
+            &lookup,
+            false,
+            None,
+            &|_, _| panic!("the milestone must not be listed"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConductorError::Git(_)), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("couldn't check origin for release/9.9.9")
+                && msg.contains(&repo.local_path)
+                && msg.contains("nothing was added"),
+            "{msg}"
+        );
+        msg
+    };
+    let msg = failure(None);
+    assert!(msg.contains("pass --base <branch> (MCP: base)"), "{msg}");
+    let msg = failure(Some("main"));
+    assert!(
+        msg.contains("pass --force-base (MCP: force_base: true)") && !msg.contains("<branch>"),
+        "{msg}"
+    );
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
 fn enqueue_tickets_reports_an_unknown_ticket() {
     let f = Fixture::new();
     f.ticket("alpha", "1");
