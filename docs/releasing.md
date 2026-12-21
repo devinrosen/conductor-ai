@@ -8,6 +8,35 @@ Each release has a GitHub milestone and a `release/X.Y.Z` branch cut from `main`
 
 The rule for a minor (0.X.0) or patch (0.X.Y) release is in [CLAUDE.md](../CLAUDE.md#choosing-the-version). The migration part was already the practice: from v0.16.0 to v0.29.2 the schema version changed only in 0.X.0 releases (0.17.0, 0.18.0, 0.23.0, 0.24.0 and 0.28.0).
 
+## Starting a milestone
+
+The steps that take a planned milestone into the queue. Each is a command, so a session can repeat them; improve this list when a start goes wrong.
+
+1. **Cut the release branch** from `main`, unless the milestone continues an open release (then from that branch). The version comes from [Choosing the version](#choosing-the-version).
+
+   ```bash
+   git fetch origin
+   git push origin origin/main:refs/heads/release/X.Y.Z
+   ```
+
+2. **Record each dependency as a GitHub "blocked by" link**, not only in the issue text. The queue reads the links and holds an item until its blocker merges, across repos too. Words like "Needs #N" aren't read.
+
+   ```bash
+   gh api -X POST repos/<owner>/<repo>/issues/<n>/dependencies/blocked_by \
+     -F issue_id=$(gh api repos/<owner>/<repo>/issues/<blocker> --jq .id)
+   ```
+
+3. **Sync the tickets**, a full sync (`conductor tickets sync conductor-ai`, or `conductor_sync_tickets` with no ticket), so new issues, milestones and links are known.
+4. **Back up the database** when the milestone adds a migration or moves to a runkon with a newer schema: `sqlite3 ~/.conductor/conductor.db ".backup '$HOME/.conductor/backups/conductor-<date>-before-X.Y.Z.db'"`, then `PRAGMA integrity_check` on the copy. A backup made while conductor runs is consistent: `.backup` copies a snapshot.
+5. **Queue the milestone against the release branch, never `main`:**
+
+   ```bash
+   conductor queue add conductor-ai --milestone X.Y.Z --base release/X.Y.Z
+   ```
+
+   Check `base_branch` in the result. An item queued against the wrong base can be taken out with `conductor queue remove` before its check or run starts, and added again.
+6. **Start the runner** (`conductor queue run`; it reports itself if it already runs), then watch with `conductor queue wait --repo conductor-ai --json`. Each ticket gets its ready check first: a ticket held as not ready lists its questions, answered with a comment on the issue.
+
 ## Per-issue PRs
 
 Per-issue PRs target the release branch and are squash-merged, one issue per PR, with a written commit message (not the default list of commits). The `verify-and-merge` workflow verifies a reviewed PR against its issue and squash-merges it ([workflow/verify-and-merge.md](workflow/verify-and-merge.md)).
