@@ -546,6 +546,10 @@ const STEP_KEYS: &[&str] = &[
     "fan_out_failed",
     "fan_out_skipped",
     "step_error",
+    "progress",
+    "last_output_at",
+    "script_file",
+    "script_layer",
 ];
 
 /// Assert that `value` is an object with exactly the keys in `groups`.

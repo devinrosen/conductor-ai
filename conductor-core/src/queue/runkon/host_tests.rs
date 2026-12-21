@@ -623,7 +623,12 @@ impl Fixture {
         });
         let github = Arc::default();
         let now = Utc::now();
-        let runner = RunnerConfig::default();
+        // One round per poll, as `runner_config` sets it: with more, the next merge can be
+        // granted before the base check it waits for is queued.
+        let runner = RunnerConfig {
+            max_rounds: 1,
+            ..RunnerConfig::default()
+        };
         let (host, driver) = start_driver(
             &db, &config, &store, &pools, &launcher, &github, &runner, now,
         );

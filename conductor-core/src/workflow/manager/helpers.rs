@@ -227,7 +227,29 @@ pub(in crate::workflow) fn row_to_workflow_step(
         fan_out_failed: row.get::<_, Option<i64>>("fan_out_failed")?.unwrap_or(0),
         fan_out_skipped: row.get::<_, Option<i64>>("fan_out_skipped")?.unwrap_or(0),
         step_error: row.get::<_, Option<String>>("step_error")?,
+        progress: read_step_progress(row)?,
+        last_output_at: row.get("last_output_at")?,
+        script_file: row.get("script_file")?,
+        script_layer: row.get("script_layer")?,
     })
+}
+
+/// A step row's stored `progress`, as runkon's store reads it: a value that doesn't parse is
+/// logged and reads as none, since progress is for display only and must never fail a read.
+fn read_step_progress(
+    row: &rusqlite::Row,
+) -> rusqlite::Result<Option<runkon_flow::types::StepProgress>> {
+    let Some(json) = row.get::<_, Option<String>>("progress")? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&json) {
+        Ok(progress) => Ok(Some(progress)),
+        Err(e) => {
+            let id: String = row.get("id")?;
+            tracing::warn!("Malformed progress JSON in step {id}: {e}");
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]

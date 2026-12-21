@@ -25,7 +25,8 @@ use crate::queue::{
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
-    self, database_of_0_35, insert_test_repo, make_ticket, open_test_db_file, queue_fixture as fx,
+    self, database_of_0_35, database_of_0_36, insert_test_repo, make_ticket, open_test_db_file,
+    queue_fixture as fx,
 };
 use crate::tickets::TicketSyncer;
 
@@ -910,6 +911,128 @@ fn a_database_of_0_35_opens_with_its_queue_unchanged() {
     let retried = queue::get_item(&conn, &items[1].id).unwrap();
     assert_eq!(retried.state, QueueState::Pending);
     assert_eq!(retried.parked_reason, None);
+}
+
+/// The tables of a database of 0.36 whose rows must come through an upgrade as they were.
+const KEPT_OF_0_36: [&str; 9] = [
+    "runkon_queue_items",
+    "runkon_queue_parks",
+    "runkon_queue_results",
+    "runkon_queue_after",
+    "runkon_pool_specs",
+    "tickets",
+    "agent_runs",
+    "workflow_runs",
+    "workflow_run_steps",
+];
+
+/// Opening it migrates conductor's tables (108) and runkon's queue and pool tables, and changes no
+/// row: the queue, the pools, the ticket checks and the runs read as 0.36.0 showed them.
+#[test]
+fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conductor.db");
+    let made = database_of_0_36(&path);
+    let before = KEPT_OF_0_36.map(|table| dump(&made, table));
+    let step_columns = before[8][0].len();
+    drop(made);
+
+    let conn = crate::db::open_database(&path).unwrap();
+
+    let versions = ["queue", "pool"].map(|store| {
+        let sql = format!("SELECT MAX(version) FROM runkon_{store}_schema_versions");
+        conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    });
+    assert_eq!(
+        versions,
+        [
+            runkon_queue::QUEUE_SCHEMA_VERSION,
+            runkon_pool::POOL_SCHEMA_VERSION
+        ]
+    );
+    let mut after = KEPT_OF_0_36.map(|table| dump(&conn, table));
+    // Migration 108 adds four step columns at the end, NULL on every row of 0.36.
+    for row in &mut after[8] {
+        let added = row.split_off(step_columns);
+        assert_eq!(added, vec![Value::Null; 4]);
+    }
+    for ((table, before), after) in KEPT_OF_0_36.iter().zip(&before).zip(&after) {
+        assert_eq!(after, before, "{table}");
+    }
+
+    // The queue as `conductor queue status --all --json` of 0.36.0 showed it.
+    let items = queue::list_items(&conn).unwrap();
+    let shown: Vec<_> = items
+        .iter()
+        .map(|i| (i.label(), i.state, i.parked_from, i.check_state()))
+        .collect();
+    let due = Some(CheckState::Due);
+    assert_eq!(
+        shown,
+        [
+            ("alpha#5".to_string(), QueueState::Ready, None, None),
+            (
+                "alpha#1".to_string(),
+                QueueState::Parked,
+                Some(ParkedFrom::Run),
+                None
+            ),
+            ("alpha#2".to_string(), QueueState::Pending, None, due),
+            (
+                "alpha#3".to_string(),
+                QueueState::Parked,
+                Some(ParkedFrom::Run),
+                due
+            ),
+            ("alpha#4".to_string(), QueueState::Pending, None, due),
+        ]
+    );
+    let reason = items[1].parked_reason.as_deref().unwrap();
+    assert!(reason.starts_with("couldn't start: admission check"));
+    let fixing = items[1].being_fixed.as_ref().unwrap();
+    assert_eq!(fixing.note, "looking at it");
+    assert_eq!(
+        items[3].parked_reason.as_deref(),
+        Some("Which repos does this cover?\nIs a migration allowed?")
+    );
+    let check = items[3].check.as_ref().unwrap();
+    assert_eq!(check.verdict, Some(Verdict::NotReady));
+    let check = items[4].check.as_ref().unwrap();
+    assert_eq!(check.verdict, Some(Verdict::Ready));
+    assert_eq!(check.questions.as_deref(), Some("looked at the ticket"));
+    let hold = items[4].hold.as_ref().unwrap();
+    assert_eq!(hold.item_id, items[2].id);
+
+    use runkon_pool::PoolStore as _;
+    let pools = queue::store::Stores::on(&conn).unwrap().pools().unwrap();
+    let sizes = pools.sizes(Utc::now()).unwrap();
+    let sizes: Vec<_> = sizes
+        .iter()
+        .map(|s| {
+            let (default, live) = (s.default_capacity, s.override_capacity);
+            (s.key.as_str(), default, live, s.override_until)
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            ("agent", Some(1), Some(3), None),
+            ("check", Some(1), None, None),
+            ("merge:*", Some(1), None, None),
+        ]
+    );
+
+    // The runs read through conductor's own queries, and their steps through runkon's columns.
+    let gate = crate::workflow::get_workflow_run(&conn, "01MAB5Z8WQQEBH3D2A29SDHQRF")
+        .unwrap()
+        .unwrap();
+    assert_eq!(gate.run.status, crate::workflow::WorkflowRunStatus::Waiting);
+    let steps = crate::workflow::get_workflow_steps(&conn, &gate.run.id).unwrap();
+    let names: Vec<_> = steps.iter().map(|s| s.step_name.as_str()).collect();
+    assert_eq!(names, ["before", "human_approval"]);
+    assert!(steps
+        .iter()
+        .all(|s| s.progress.is_none() && s.script_file.is_none()));
 }
 
 // ---------------------------------------------------------------------------------------

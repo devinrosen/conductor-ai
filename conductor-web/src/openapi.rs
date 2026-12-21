@@ -131,9 +131,15 @@ impl Modify for BearerAuth {
 /// Adds runkon's description of the pool routes, as [`crate::pools::router`] serves them.
 struct PoolRoutes;
 
+/// The operations [`crate::pools::router`] mounts: the pools', with no queue or runs, so the
+/// description has the pool routes only.
+fn pool_routes() -> runkon_http::Ops {
+    runkon_http::Ops::from(conductor_core::queue::pools::pools_to_describe())
+}
+
 impl Modify for PoolRoutes {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        let mut pools = runkon_http::openapi::with_changes();
+        let mut pools = runkon_http::openapi::with_changes(&pool_routes());
         // Conductor has an event stream of its own, at the same path.
         pools.paths.paths.remove("/events");
         if let Some(components) = &mut pools.components {
@@ -369,7 +375,9 @@ mod tests {
 
         // `pools::router` forwards every path under `/api/pools` to runkon's router, which is
         // made from the same table as this description.
-        let runkon = serde_json::to_value(runkon_http::openapi::with_changes()).unwrap();
+        let runkon =
+            serde_json::to_value(runkon_http::openapi::with_changes(&super::pool_routes()))
+                .unwrap();
         let served: BTreeSet<(String, String)> = operations(&runkon)
             .filter(|op| op.path != "/events")
             .map(|op| (op.method.to_string(), format!("/api{}", op.path)))

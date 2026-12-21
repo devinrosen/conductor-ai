@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (106 migrations)
+%% Entity-relationship diagram for conductor.db (107 migrations)
 erDiagram
 
     _conductor_meta {
@@ -244,6 +244,10 @@ erDiagram
         real cost_usd
         int num_turns
         int duration_ms
+        text progress
+        text last_output_at
+        text script_file
+        text script_layer
     }
 
     workflow_run_waits {

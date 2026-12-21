@@ -76,6 +76,15 @@ pub fn open_pools(db: &Path) -> Result<PoolOps> {
     }))
 }
 
+/// Pool operations over an empty store of no database, to describe the pool routes with: runkon's
+/// OpenAPI description takes the operations it describes, and reads from them only which routes
+/// they mount (runkon 0.22). Pools only, as the web server mounts them.
+pub fn pools_to_describe() -> PoolOps {
+    let store = runkon_pool::InMemoryPoolStore::new(Vec::new())
+        .expect("an empty list of pool sizes is valid");
+    PoolOps::new(Arc::new(store))
+}
+
 /// [`open_pools`] on the file `conn` is open on.
 pub fn open_pools_of(conn: &Connection) -> Result<PoolOps> {
     let db = connection_db_path(conn)
