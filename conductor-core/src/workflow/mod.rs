@@ -65,9 +65,9 @@ pub fn injected_variable_keys() -> &'static [&'static str] {
 
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
-    drive_pending_run, execute_workflow_standalone, fill_ticket_id_input, final_run_refusal,
-    missing_required_workflow_inputs, refuse_mismatched_ticket_input, resolve_ticket_input,
-    resume_run_in_pools, resume_workflow, resume_workflow_standalone,
+    dismissed_run_refusal, drive_pending_run, execute_workflow_standalone, fill_ticket_id_input,
+    final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
+    resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
 };
 pub use estimation::{
@@ -95,11 +95,11 @@ pub use manager::gate_plan::{
 };
 pub use manager::lifecycle::{
     cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets,
-    fail_workflow_run, get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics,
-    record_followed_workflow_run_pipeline, set_dismissed, set_waiting_on,
-    set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
-    set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,
-    FailedRunWrite, RecordedPipeline,
+    dismiss_run, fail_workflow_run, get_workflow_run_pipeline, is_ended_for_dismissal,
+    mark_run_resuming, persist_workflow_metrics, record_followed_workflow_run_pipeline,
+    set_dismissed, set_waiting_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
+    set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
+    update_workflow_status_guarded, FailedRunWrite, RecordedPipeline,
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub use manager::queries::{
@@ -124,7 +124,7 @@ pub use manager::queries::{
 pub use manager::recovery::{
     delete_orphaned_pending_steps, delete_run, detect_stale_workflow_runs,
     find_resumable_child_run, get_completed_step_keys, mark_interrupted_steps_failed, purge,
-    purge_count, reap_finalization_stuck_workflow_runs, reap_orphaned_script_steps,
+    purge_count, purge_runs, reap_finalization_stuck_workflow_runs, reap_orphaned_script_steps,
     reap_orphaned_workflow_runs, reap_stale_workflow_runs, recover_stuck_steps_from_db,
     run_workflow_maintenance, supersede_steps_from_position, superseded_from_step_msg,
     ReapedStaleRun, StaleWorkflowRun, INTERRUPTED_STEP_MSG, SUPERSEDED_ON_RESTART_MSG,

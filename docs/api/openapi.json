@@ -3456,13 +3456,13 @@
         "type": "object"
       },
       "RunActionResponse": {
-        "description": "A run that was cancelled, or that is being resumed.",
+        "description": "A run that was cancelled, is being resumed, or was dismissed or undismissed.",
         "properties": {
           "run_id": {
             "type": "string"
           },
           "status": {
-            "description": "`cancelled` or `resuming`.",
+            "description": "`cancelled`, `resuming`, `dismissed` or `undismissed`.",
             "type": "string"
           }
         },
@@ -6522,6 +6522,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "description": "Leave out runs dismissed with `POST /api/workflows/runs/{id}/dismiss`. Defaults to false.",
+            "in": "query",
+            "name": "exclude_dismissed",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -6539,7 +6551,7 @@
             "description": "List of workflow runs",
             "headers": {
               "X-Conductor-Filters": {
-                "description": "The filters applied to this response, out of `top_level_only`, `ticket` and `min_percentile`, in that order and separated by a comma and a space. Absent when none is applied. A filter that was asked for and isn't named was ignored by an older server.",
+                "description": "The filters applied to this response, out of `top_level_only`, `ticket`, `min_percentile` and `exclude_dismissed`, in that order and separated by a comma and a space. Absent when none is applied. A filter that was asked for and isn't named was ignored by an older server.",
                 "schema": {
                   "type": "string"
                 }
@@ -6690,6 +6702,97 @@
         "tags": [
           "workflows"
         ]
+      }
+    },
+    "/api/workflows/runs/{id}/dismiss": {
+      "post": {
+        "description": "Run lists asked to leave out dismissed runs (`exclude_dismissed=true`) drop a dismissed run.\nOnly an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.\nThe run keeps its status and history, and a dismissed run can't be resumed until the\ndismissal is undone. `undo=true` clears the flag, in any status.\n\nOnly requests from localhost are accepted.",
+        "operationId": "dismiss_workflow_run",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Clear the dismissal instead of setting it. Defaults to false.",
+            "in": "query",
+            "name": "undo",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunActionResponse"
+                }
+              }
+            },
+            "description": "The run is dismissed (`status` is `dismissed`), or no longer dismissed (`undismissed`)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not called from localhost, or a malformed query string"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed: the run hasn't ended (it is pending, running, waiting or cancelling; `code` is `run_not_dismissable`)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An internal error"
+          }
+        },
+        "summary": "Dismiss an ended workflow run, or undo the dismissal.",
+        "tags": [
+          "workflows"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/workflows/runs/{id}/gate/approve": {
@@ -6967,7 +7070,7 @@
     },
     "/api/workflows/runs/{id}/resume": {
       "post": {
-        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`.",
+        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal\nis undone.",
         "operationId": "resume_workflow_endpoint",
         "parameters": [
           {
@@ -7030,7 +7133,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), or the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead)"
+            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
           },
           "415": {
             "content": {

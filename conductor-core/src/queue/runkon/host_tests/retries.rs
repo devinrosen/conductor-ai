@@ -566,3 +566,30 @@ fn starting_an_already_fixed_item_over_clears_its_marker() {
     assert_eq!(one.state, QueueState::Running);
     assert_eq!(one.already_fixed, None);
 }
+
+/// A dismissed run isn't resumed: the host refuses it and launches nothing (#4078).
+#[test]
+fn the_host_refuses_to_resume_a_dismissed_run() {
+    use runkon_queue::QueueHost as _;
+    let f = parked_chain();
+    let run = f.run_of(1);
+    crate::workflow::dismiss_run(&f.conn, &run, true).unwrap();
+    let resume = RunResume {
+        reason: ResumeReason::Died,
+        pool_priority: 0,
+        agent_pool: None,
+        start_place: None,
+        gate_place: None,
+    };
+    let err = f.host.resume_run(&run, &resume).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("conductor workflow dismiss {run} --undo")),
+        "{err}"
+    );
+    assert!(f.fake().resumes.is_empty());
+
+    crate::workflow::dismiss_run(&f.conn, &run, false).unwrap();
+    f.host.resume_run(&run, &resume).unwrap();
+    assert_eq!(f.fake().resumes.len(), 1, "an undismissed run resumes");
+}

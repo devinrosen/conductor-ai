@@ -489,6 +489,9 @@ pub(crate) fn format_run_extra_lines(
     if run.dry_run {
         out.push_str("dry_run: true\n");
     }
+    if run.dismissed {
+        out.push_str("dismissed: true\n");
+    }
     push_stop_lines(&mut out, run);
     if let Some(ended) = run.ended_at.as_deref() {
         out.push_str(&format!("ended_at: {ended}\n"));
