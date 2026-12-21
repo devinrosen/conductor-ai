@@ -1436,7 +1436,9 @@ failed one's note. `queue add` says how many tickets will be checked.
 
 A repo can add rules to the ready check in `.conductor/ready-check.md`, in plain words (#4011).
 Without the file, the check applies only the shared criteria
-([Qualifying a ticket](../pipeline/README.md#qualifying-a-ticket)).
+([Qualifying a ticket](../pipeline/README.md#qualifying-a-ticket)). The file can link the
+pipeline base's [ticket guide](../.conductor/prompts/writing-tickets.md), which covers the shared
+criteria, and add only the repo's own rules.
 
 For example, a repo whose screens need a design sign-off before work starts:
 
