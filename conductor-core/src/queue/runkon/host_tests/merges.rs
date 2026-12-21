@@ -125,7 +125,11 @@ impl Fixture {
 
     /// The merge that `queue status` says item `n` waits for.
     fn waiting_for_merge(&self, n: usize) -> Option<WaitingForMerge> {
-        let id = self.item(n).id;
+        self.waiting_for_merge_of_id(self.item(n).id)
+    }
+
+    /// The merge that `queue status` says the item with `id` waits for.
+    fn waiting_for_merge_of_id(&self, id: String) -> Option<WaitingForMerge> {
         let entries = snapshot(&self.conn, &self.config).unwrap();
         let mut entries = entries.into_iter();
         entries.find(|e| e.item.id == id)?.waiting_for_merge
@@ -863,11 +867,7 @@ impl Fixture {
                 ..Default::default()
             },
         );
-        let f = Self::build(config);
-        for i in 1..=n {
-            f.add("alpha", &i.to_string(), "main", None);
-        }
-        f
+        Self::with_config(config, n)
     }
 
     /// Write alpha's `ticket-to-pr` in its checkout, with the input that merges the base before
@@ -901,10 +901,7 @@ impl Fixture {
 
     /// The merge that `queue status` says the item `label` (`<repo>#<n>`) waits for.
     fn waiting_for_merge_of(&self, label: &str) -> Option<WaitingForMerge> {
-        let id = self.item_of(label).id;
-        let entries = snapshot(&self.conn, &self.config).unwrap();
-        let mut entries = entries.into_iter();
-        entries.find(|e| e.item.id == id)?.waiting_for_merge
+        self.waiting_for_merge_of_id(self.item_of(label).id)
     }
 }
 
