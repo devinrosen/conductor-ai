@@ -469,7 +469,7 @@ JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `ste
 max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its slot back between
                      # its agent steps and while it waits at a human gate. 0 counts as 1.
                      # Change it without a restart: conductor queue pool set agent <n>
-poll_secs = 10       # seconds between polls
+poll_secs = 10       # the longest wait between polls; the runner polls sooner when something happens
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time
@@ -549,8 +549,25 @@ The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` 
 
 ## What the runner does each poll
 
+**What wakes the runner** (#4130). The runner polls as soon as something is written that can let
+work start: a run ends or suspends for a place, a place is given back, a gate is answered (from the
+CLI, MCP, the web API or the TUI), an item is added, retried, moved or let go from a hold
+(`queue hold --clear` too), a pause or a usage hold is cleared, a pool is resized, or
+`queue stop` is asked. Each of these raises a counter in the database (`runkon_wake`) in the same
+transaction as the write, and the runner reads it ten times a second while it waits. Two polls
+start at least half a second apart, so a burst of events costs one poll per half second. `poll_secs`
+is the longest wait when nothing happens: it covers what has no event, such as leases and time
+limits that run out and usage holds that end by themselves. A run's end reaches what follows it in
+two polls, one that moves the item on and one that starts its next step, so the next step starts
+within about a second instead of up to two `poll_secs`.
+
+A woken poll asks GitHub no more often than polls every 10 seconds did: the lookups below keep their
+limit of once a minute, and after an item moved they are asked afresh at most once every 10
+seconds. The merge holds of an approved item (`[[queue.hold_merge]]`) are read when the runner
+first sees it approved, then at most once a minute.
+
 Right after the machine wakes from sleep every lease looks expired, so the runner skips its polls
-until live engines had time to renew theirs. Then, at each poll:
+until live engines had time to renew theirs, whatever wakes it. Then, at each poll:
 
 1. **Merges made outside the queue.** Marks `merged` an item parked at merge (`verify-and-merge`
    refused it, it needs a sign-off, or it is held for a person to merge) whose PR a person merged

@@ -35,7 +35,7 @@ use super::mapping::RunkonItem;
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
-use crate::queue::check::{checks_pending, held_key};
+use crate::queue::check::{checks_pending, held_key, throttle_due_every};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
 use crate::queue::outside::drop_dead_waiters;
@@ -203,6 +203,9 @@ pub struct QueueDriver {
     was_busy: Option<bool>,
     /// The notes this runner wrote last.
     notes: RunnerNotes,
+    /// When each approved item's merge hold rules were last read: at most once per
+    /// [`READINESS_EVERY`], however often the wake signal starts a poll (#4130).
+    merge_holds_read: HashMap<ItemId, DateTime<Utc>>,
 }
 
 impl QueueDriver {
@@ -217,6 +220,7 @@ impl QueueDriver {
             not_ready_announced: None,
             was_busy: None,
             notes: RunnerNotes::default(),
+            merge_holds_read: HashMap::new(),
         }
     }
 
@@ -639,13 +643,25 @@ impl QueueDriver {
     fn hold_merges(
         &mut self,
         conn: &Connection,
-        _now: DateTime<Utc>,
+        now: DateTime<Utc>,
         report: &mut DriverReport,
     ) -> HostResult<()> {
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
+        // An item seen approved again later reads its rules at once.
+        let approved: HashSet<ItemId> = snapshot
+            .pairs()
+            .filter(|(_, view)| view.state == QueueState::Approved)
+            .map(|(item, _)| item.id)
+            .collect();
+        self.merge_holds_read.retain(|id, _| approved.contains(id));
         for (item, view) in snapshot.pairs() {
             if view.state != QueueState::Approved || item.payload.hold.is_some() {
+                continue;
+            }
+            // Always due the first time the item is seen approved, so a hold is decided before
+            // its merge is granted.
+            if !throttle_due_every(&mut self.merge_holds_read, item.id, now, READINESS_EVERY) {
                 continue;
             }
             let held = match merge_hold(conn, &host.config, view) {

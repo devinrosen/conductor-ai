@@ -1,10 +1,10 @@
 //! The queue runner's loop: the one process per database that polls the [`QueueDriver`].
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use runkon_pool::{PoolStore, SqlitePoolStore};
+use runkon_pool::{PoolStore, SqlitePoolStore, SqliteWakeSignal};
 use runkon_queue::{QueueError, Runner, RunnerConfig, RunnerStores, SqliteQueueStore};
 use rusqlite::Connection;
 
@@ -28,6 +28,16 @@ use crate::workflow::manager::lease::lease_confirm_window;
 
 /// How often a runner that was told to stop looks at the base check it waits for.
 const BASE_CHECK_POLL: Duration = Duration::from_secs(1);
+
+/// The shortest time between the starts of two polls when the wake signal ends the wait (#4130).
+/// A run's end reaches its follow-up in two polls: one moves the item on, the next runs the merge
+/// hold and base check passes and grants its place. runkon's 1 s default puts that over 2 s at
+/// worst. A woken poll costs database reads only: its GitHub calls are limited apart.
+pub(super) const MIN_POLL_GAP: Duration = Duration::from_millis(500);
+
+/// How often the runner reads the wake signal while it waits for the next poll: one small read
+/// transaction, which takes no write lock.
+pub(super) const WAKE_CHECK: Duration = Duration::from_millis(100);
 
 /// How the runner's loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,22 +66,7 @@ pub fn run_loop(
         Started::Runner(driver) => driver,
         Started::AlreadyRunning { pid } => return Ok(LoopEnd::AlreadyRunning { pid }),
     };
-    let poll = Duration::from_secs(config.queue.poll_secs.max(1));
-    let end = loop {
-        if settled(awake_for()) {
-            match driver.poll(Utc::now()) {
-                Ok(report) if report.poll.stop => break LoopEnd::Stopped,
-                Ok(_) => {}
-                Err(QueueError::RunnerHeld { .. }) => break LoopEnd::LostClaim,
-                // A busy database, say: tried again at the next poll.
-                Err(e) => {
-                    tracing::warn!("queue runner: a poll failed: {e}");
-                    driver.note_failed_poll(&e);
-                }
-            }
-        }
-        std::thread::sleep(poll);
-    };
+    let end = drive(&mut driver, &awake_for);
     finish(&mut driver);
     if let Err(e) = driver.runner().shutdown(Utc::now()) {
         tracing::warn!("queue runner: giving its lease up: {e}");
@@ -83,6 +78,45 @@ pub fn run_loop(
         }
     }
     Ok(end)
+}
+
+/// Poll `driver` until it is asked to stop or another runner takes over. Between two polls it
+/// waits for the wake signal, at most `poll_secs` and at least [`MIN_POLL_GAP`]. `awake` says how
+/// long the machine has been awake; no poll runs until live engines had time to renew their
+/// leases after a wake from sleep ([`settled`]).
+pub(super) fn drive(driver: &mut QueueDriver, awake: &dyn Fn() -> Option<Duration>) -> LoopEnd {
+    let interval = driver.runner().config().poll_interval;
+    loop {
+        let since_wake = awake();
+        if !settled(since_wake) {
+            std::thread::sleep(until_settled(since_wake).min(interval));
+            continue;
+        }
+        // Taken before the poll, so an event written during it starts the next one.
+        let mark = driver.runner().wake_mark();
+        let started = Instant::now();
+        match driver.poll(Utc::now()) {
+            Ok(report) if report.poll.stop => return LoopEnd::Stopped,
+            Ok(_) => {}
+            Err(QueueError::RunnerHeld { .. }) => return LoopEnd::LostClaim,
+            // A busy database, say: tried again at the next poll.
+            Err(e) => {
+                tracing::warn!("queue runner: a poll failed: {e}");
+                driver.note_failed_poll(&e);
+            }
+        }
+        if driver.runner().wait_for_next_poll(&mark, started) {
+            return LoopEnd::Stopped;
+        }
+    }
+}
+
+/// How long until [`settled`]: what is left of [`lease_confirm_window`] after a wake from sleep,
+/// or zero.
+pub(crate) fn until_settled(awake: Option<Duration>) -> Duration {
+    awake.map_or(Duration::ZERO, |awake| {
+        lease_confirm_window().saturating_sub(awake)
+    })
 }
 
 /// Wait for the base check in flight, so that no half-done merge is left in a worktree (#3934). A
@@ -138,6 +172,7 @@ pub(super) fn start_driver(
     let pools: Arc<dyn PoolStore> =
         Arc::new(RunPoolStore::open(&path, &config.queue)?.of_runner(db::open_database(&path)?));
     let runs = Arc::new(Mutex::new(db::open_database(&path)?));
+    let wake_path = path.clone();
     let host = Arc::new(ConductorQueueHost::new(
         path,
         config.clone(),
@@ -159,7 +194,9 @@ pub(super) fn start_driver(
         Utc::now(),
     );
     let runner = match started {
-        Ok(runner) => runner,
+        // Polls as soon as a store raises the wake counter, on a connection of its own so its
+        // reads never wait for another's mutex (#4130).
+        Ok(runner) => runner.watch(Arc::new(SqliteWakeSignal::open(&wake_path)?)),
         Err(QueueError::RunnerHeld { runner }) => {
             let (pid, _) = runner_of_label(&runner.label);
             return Ok(Started::AlreadyRunning { pid });
@@ -176,7 +213,7 @@ pub(super) fn start_driver(
 
 /// The runner's settings: the leases outlast a few polls, and `[general] auto_resume_limit` says
 /// how often a dead run is resumed before its item parks.
-fn runner_config(config: &Config) -> RunnerConfig {
+pub(super) fn runner_config(config: &Config) -> RunnerConfig {
     let default = RunnerConfig::default();
     let poll_secs = config.queue.poll_secs.max(1);
     let lease = runner_lease_secs(config);
@@ -187,10 +224,12 @@ fn runner_config(config: &Config) -> RunnerConfig {
         claim_lease: default.claim_lease.max(lease),
         place_lease: default.place_lease.max(lease),
         max_resumes: config.general.auto_resume_limit,
-        // One grant-and-advance round per poll, as before runkon 0.22. `wake_check` and
-        // `min_poll_gap` stay at runkon's defaults: they act only with `Runner::watch`, which
-        // conductor doesn't call. #4101, or a follow-up, turns on several rounds and the wake-up.
+        // One grant-and-advance round per poll: the merge hold and base check passes run around
+        // runkon's poll, so an item approved in a poll must not be granted its merge before they
+        // see it. A run's end reaches its follow-up in two short polls instead (#4130).
         max_rounds: 1,
+        wake_check: WAKE_CHECK,
+        min_poll_gap: MIN_POLL_GAP.min(Duration::from_secs(poll_secs)),
         ..default
     }
 }
@@ -210,6 +249,20 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_after_a_wake_from_sleep_is_what_is_left_of_the_window() {
+        let window = lease_confirm_window();
+        assert_eq!(until_settled(Some(Duration::ZERO)), window);
+        let rest = until_settled(Some(window / 4));
+        assert_eq!(rest, window - window / 4);
+        assert!(!settled(Some(window - rest - Duration::from_millis(1))));
+        // Once it has waited that long, it polls.
+        assert!(settled(Some(window / 4 + rest)));
+        assert_eq!(until_settled(Some(window)), Duration::ZERO);
+        assert_eq!(until_settled(Some(window * 2)), Duration::ZERO);
+        assert_eq!(until_settled(None), Duration::ZERO);
+    }
+
+    #[test]
     fn the_config_sets_the_resumes_and_leases_that_outlast_the_polls() {
         let mut config = Config::default();
         config.general.auto_resume_limit = 0;
@@ -223,6 +276,10 @@ mod tests {
         config.queue.poll_secs = 3600;
         let runner = runner_config(&config);
         assert_eq!(runner.max_resumes, 5);
+        // The runner polls soon after a wake, and `poll_secs` is the longest wait.
+        assert_eq!(runner.poll_interval, Duration::from_secs(3600));
+        assert_eq!(runner.min_poll_gap, MIN_POLL_GAP);
+        assert_eq!(runner.wake_check, WAKE_CHECK);
         let three_polls = chrono::Duration::hours(3);
         assert_eq!(runner.runner_lease, three_polls);
         assert!(runner.claim_lease >= three_polls && runner.place_lease >= three_polls);

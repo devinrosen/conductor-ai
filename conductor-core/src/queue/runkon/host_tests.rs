@@ -17,6 +17,7 @@ mod notices;
 mod retries;
 mod scenarios;
 mod ticket_runs;
+mod wake;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::types::GatePlace;
-use runkon_pool::{Holder, Place, PoolKey, PoolStore, SqlitePoolStore};
+use runkon_pool::{Holder, Place, PoolKey, PoolStore, SqlitePoolStore, SqliteWakeSignal};
 use runkon_queue::{
     AfterTarget, ItemId, NewItem, ParkReason, PhaseState, QueueError, QueueEvent, QueueStore,
     ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerStores,
@@ -512,6 +513,37 @@ fn take_gate_place(
     }
 }
 
+/// Give `run_id` a completed `review-pr` child whose aggregator says `approved`.
+fn write_review(conn: &Connection, run_id: &str, approved: bool) {
+    let worktree: String = conn
+        .query_row(
+            "SELECT worktree_id FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let review = seed_workflow_run_on_worktree(
+        conn,
+        &worktree,
+        "review-pr",
+        WorkflowRunStatus::Completed,
+        Some(run_id),
+        None,
+    );
+    conn.execute(
+        "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+         position, started_at, iteration, structured_output) \
+         VALUES (?1, ?2, 'review-aggregator', 'actor', 'completed', 0, \
+         '2026-01-01T00:00:00Z', 0, ?3)",
+        rusqlite::params![
+            format!("{review}-agg"),
+            review,
+            format!(r#"{{"markers":[],"context":"c","overall_approved":{approved}}}"#)
+        ],
+    )
+    .unwrap();
+}
+
 /// A hook on every `queue.*` event that does nothing. Each notification leaves a row in
 /// `notification_log`, which the tests count.
 fn counting_config() -> Config {
@@ -576,7 +608,9 @@ fn start_driver(
         runner.clone(),
         now,
     )
-    .unwrap();
+    .unwrap()
+    // As `run_loop` does: only `drive` waits on it (#4130).
+    .watch(Arc::new(SqliteWakeSignal::open(db).unwrap()));
     let driver = QueueDriver::new(host.clone(), runner);
     (host, driver)
 }
@@ -606,6 +640,17 @@ impl Fixture {
     }
 
     fn build(config: Config) -> Self {
+        // One round per poll, as `runner_config` sets it: with more, the next merge can be
+        // granted before the base check it waits for is queued.
+        let runner = RunnerConfig {
+            max_rounds: 1,
+            ..RunnerConfig::default()
+        };
+        Self::build_on(config, runner, Utc::now())
+    }
+
+    /// [`Self::build`] with the runner's settings `runner`, its clock starting at `now`.
+    fn build_on(config: Config, runner: RunnerConfig, now: DateTime<Utc>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_test_db_file(&dir.path().join("conductor.db"));
         let alpha_dir = tempfile::tempdir().unwrap();
@@ -622,13 +667,6 @@ impl Fixture {
             base_check: Arc::new(Mutex::new(Some(CheckOutcome::Passed { note: None }))),
         });
         let github = Arc::default();
-        let now = Utc::now();
-        // One round per poll, as `runner_config` sets it: with more, the next merge can be
-        // granted before the base check it waits for is queued.
-        let runner = RunnerConfig {
-            max_rounds: 1,
-            ..RunnerConfig::default()
-        };
         let (host, driver) = start_driver(
             &db, &config, &store, &pools, &launcher, &github, &runner, now,
         );
@@ -709,6 +747,10 @@ impl Fixture {
 
     fn advance(&self, secs: i64) {
         self.now.set(self.now.get() + Duration::seconds(secs));
+    }
+
+    fn advance_ms(&self, ms: i64) {
+        self.now.set(self.now.get() + Duration::milliseconds(ms));
     }
 
     /// One poll, a second after the last.
@@ -1031,35 +1073,7 @@ impl Fixture {
 
     /// Give `run_id` a completed `review-pr` child whose aggregator says `approved`.
     fn review(&self, run_id: &str, approved: bool) {
-        let worktree: String = self
-            .conn
-            .query_row(
-                "SELECT worktree_id FROM workflow_runs WHERE id = ?1",
-                [run_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let review = seed_workflow_run_on_worktree(
-            &self.conn,
-            &worktree,
-            "review-pr",
-            WorkflowRunStatus::Completed,
-            Some(run_id),
-            None,
-        );
-        self.conn
-            .execute(
-                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
-                 position, started_at, iteration, structured_output) \
-                 VALUES (?1, ?2, 'review-aggregator', 'actor', 'completed', 0, \
-                 '2026-01-01T00:00:00Z', 0, ?3)",
-                rusqlite::params![
-                    format!("{review}-agg"),
-                    review,
-                    format!(r#"{{"markers":[],"context":"c","overall_approved":{approved}}}"#)
-                ],
-            )
-            .unwrap();
+        write_review(&self.conn, run_id, approved);
     }
 
     /// End item `n`'s ticket run as completed with an approved review.

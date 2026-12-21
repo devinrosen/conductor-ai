@@ -506,7 +506,7 @@ impl Config {
 /// ```toml
 /// [queue]
 /// max_concurrent = 1  # `conductor queue pool set agent <n>` changes it while the runner runs
-/// poll_secs = 10
+/// poll_secs = 10  # the longest wait between polls; it polls sooner when something happens
 /// stall_margin = 2.0  # a step is slow past its usual time (p95) times this (#4003)
 ///
 /// [queue.pools]
@@ -525,7 +525,10 @@ pub struct QueueConfig {
     /// until it is reset.
     #[serde(default = "default_queue_max_concurrent")]
     pub max_concurrent: u32,
-    /// Seconds between the runner's polls.
+    /// The longest wait, in seconds, between the runner's polls. The runner polls sooner, at most
+    /// every half second, when something is written that can let work start: a run ends, a place
+    /// is given back, a gate is answered (#4130). This covers what has no event: leases and time
+    /// limits that run out, usage holds that end by themselves.
     #[serde(default = "default_queue_poll_secs")]
     pub poll_secs: u64,
     /// `[queue.pools]`: how many places each pool has that a repo's steps take turns in

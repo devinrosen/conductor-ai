@@ -336,6 +336,14 @@ pub fn setup_db() -> Connection {
     conn
 }
 
+/// runkon's wake counter (`runkon_wake`), which a write raises when it can let queue work start.
+pub fn wake_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count FROM runkon_wake WHERE id = 1", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
 /// Insert a `workflow_runs` row with test defaults. Turns foreign keys off because
 /// `parent_run_id` points at a placeholder agent run.
 pub fn insert_test_wf_run(

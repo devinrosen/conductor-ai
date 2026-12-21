@@ -345,6 +345,8 @@ pub fn clear_hold(conn: &Connection, spec: &str) -> Result<QueueItem> {
         stored.payload.hold_ended = None;
         Ok(())
     })?;
+    // A payload edit doesn't wake the runner by itself, and the merge may start now (#4130).
+    crate::db::raise_wake(conn)?;
     get_item(conn, &item.id)
 }
 

@@ -222,6 +222,12 @@ pub(super) struct HostState {
     pub(super) merged: Vec<QueueItem>,
 }
 
+/// The shortest time between two forgets of the GitHub lookups after an item moved: the default
+/// `poll_secs`, so a poll the wake signal starts never asks GitHub more often than the runner did
+/// when it polled every 10 seconds (#4130). Without a move, the lookups are forgotten every
+/// [`READINESS_EVERY`].
+pub(super) const MOVED_FORGET_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Why a phase couldn't start, for [`QueueHost::start_failed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartProblem {
@@ -407,6 +413,7 @@ impl ConductorQueueHost {
     /// [`QueueHost::describe`] shows, which may not read anything itself.
     pub(super) fn begin_poll(&self, conn: &Connection, now: DateTime<Utc>) -> HostResult<()> {
         let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        let moved_gap = chrono::Duration::seconds(MOVED_FORGET_GAP.as_secs() as i64);
         let forget = {
             let mut state = self.state();
             state.now = Some(now);
@@ -415,7 +422,12 @@ impl ConductorQueueHost {
             state.merge_admitted.clear();
             state.admitted.clear();
             state.rereads = 0;
-            let due = state.moved || state.lookup_forgotten.is_none_or(|at| now - at >= every);
+            // A moved item makes the lookups old, but polls the wake signal starts must not ask
+            // GitHub more often than polls every `poll_secs` did (#4130): `moved` waits for the
+            // gap.
+            let due = state.lookup_forgotten.is_none_or(|at| {
+                now - at >= every || (state.moved && now - at >= moved_gap)
+            });
             if due {
                 state.moved = false;
                 state.lookup_forgotten = Some(now);

@@ -494,6 +494,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_status_written_to_an_end_raises_the_wake_counter() {
+        // runkon's store raises it for a run's end; ConductorPersistence delegates to it (#4130).
+        let h = Answered::new();
+        let count = || crate::test_helpers::wake_count(&h.conn.lock().unwrap());
+        let before = count();
+        h.persistence
+            .update_run_status("run1", WorkflowRunStatus::Running, None, None, Utc::now())
+            .unwrap();
+        assert_eq!(count(), before, "a run that goes on wakes no one");
+        h.persistence
+            .update_run_status(
+                "run1",
+                WorkflowRunStatus::Completed,
+                Some("done"),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(count() > before, "a run's end must wake the queue runner");
+    }
+
+    #[test]
     fn an_answer_for_a_gate_of_another_run_is_refused() {
         let h = Answered::new();
         {

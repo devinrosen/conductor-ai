@@ -43,7 +43,8 @@ const MIN_LEASE_SECS: u64 = 60;
 pub(crate) const SILENT_RUNNER_GRACE: Duration = Duration::from_secs(60);
 
 /// How often the runner re-evaluates which `pending` items became `ready` (each evaluation
-/// asks GitHub), unless a run just ended.
+/// asks GitHub). After an item moves it asks again sooner, but never within `MOVED_FORGET_GAP`
+/// (10 s) of the last time, however often the wake signal starts a poll (#4130).
 pub const READINESS_EVERY: Duration = Duration::from_secs(60);
 
 /// How long starts are held after an admission refusal that names no reset time.
@@ -308,6 +309,11 @@ pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
         return Ok(None);
     };
     let asked = Stores::on(conn)?.queue.request_stop(Utc::now())?;
+    if asked {
+        // runkon's store doesn't wake the runner for a stop; without this, it would exit only
+        // after the longest wait between polls (#4130).
+        crate::db::raise_wake(conn)?;
+    }
     Ok(asked.then_some(pid))
 }
 
