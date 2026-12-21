@@ -389,9 +389,17 @@ fn structured(entry: &serde_json::Map<String, Value>) -> Value {
     }
 }
 
-/// `- <name>`, then `: <summary>` when the summary isn't empty.
+/// `- <name>`, then ` (<n> s)` when a check that ran has its time as `seconds` (#4166), then
+/// `: <summary>` when the summary isn't empty. A check without `seconds` (an older verify)
+/// and a skipped one show no time.
 fn check_line(check: &Value) -> Res<String> {
-    let line = concat("- ", index(check, "name")?, "a check's name")?;
+    let mut line = concat("- ", index(check, "name")?, "a check's name")?;
+    let skipped = index(check, "status")?.and_then(Value::as_str) == Some("skipped");
+    if !skipped {
+        if let Some(secs) = index(check, "seconds")?.and_then(Value::as_u64) {
+            line = format!("{line} ({secs} s)");
+        }
+    }
     let summary = index(check, "summary")?;
     if non_empty(summary)? {
         return concat(&format!("{line}: "), summary, "a check's summary");

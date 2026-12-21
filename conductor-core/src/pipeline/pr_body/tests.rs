@@ -698,6 +698,35 @@ fn the_tested_commit_is_named_and_recorded_in_comments() {
 }
 
 #[test]
+fn passed_checks_show_their_time_and_the_passed_names_stay_bare() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "tested_sha": TESTED, "checks": [
+            {"name": "cargo build", "status": "pass", "summary": "ok", "seconds": 82},
+            {"name": "cargo fmt", "status": "pass", "summary": "", "seconds": 2},
+            {"name": "cargo clippy -p x", "status": "pass", "summary": "no warnings"},
+            {"name": "test_when: ui-tests", "status": "skipped", "summary": "skipped: no change", "seconds": 0}
+        ]})),
+    );
+    let out = verification_at(&[v], None);
+    assert!(
+        out.contains(
+            "- cargo build (82 s): ok\n- cargo fmt (2 s)\n- cargo clippy -p x: no warnings\n\
+             - test_when: ui-tests: skipped: no change"
+        ),
+        "{out}"
+    );
+    let passed = out
+        .lines()
+        .find_map(|l| l.strip_prefix("<!-- conductor:verified-passed "))
+        .and_then(|l| l.strip_suffix(" -->"))
+        .expect("passed comment");
+    let names: Vec<String> = serde_json::from_str(passed).expect("passed list is JSON");
+    assert_eq!(names, ["cargo build", "cargo fmt", "cargo clippy -p x"]);
+}
+
+#[test]
 fn a_head_other_than_the_tested_commit_is_flagged() {
     let same = verification_at(&[verify_tested(TESTED)], Some(TESTED));
     assert!(!same.contains("Commits followed it"), "{same}");
