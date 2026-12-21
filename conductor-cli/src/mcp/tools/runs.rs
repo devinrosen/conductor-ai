@@ -1213,7 +1213,11 @@ mod tests {
         let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Running);
         let result = tool_dismiss_run(&conductor, &args_with("run_id", &run_id));
         assert_eq!(result.is_error, Some(true));
-        assert!(err_text(&result).contains("running"), "{}", err_text(&result));
+        assert!(
+            err_text(&result).contains("running"),
+            "{}",
+            err_text(&result)
+        );
         let run = conductor_core::workflow::get_workflow_run(&conductor.conn, &run_id)
             .unwrap()
             .unwrap();
@@ -1264,7 +1268,10 @@ mod tests {
             }
             let text = result_text(&tool_list_runs(&conductor, &args));
             assert!(text.contains(&kept), "{repo:?}: {text}");
-            assert!(text.contains(&gone), "{repo:?}: the default keeps it: {text}");
+            assert!(
+                text.contains(&gone),
+                "{repo:?}: the default keeps it: {text}"
+            );
             assert!(text.contains("dismissed: true"), "{repo:?}: {text}");
 
             args.insert("exclude_dismissed".into(), Value::Bool(true));

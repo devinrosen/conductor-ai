@@ -4780,7 +4780,9 @@ mod tests {
     fn dismissed_run_refusal_only_for_a_dismissed_run() {
         let conn = crate::test_helpers::create_test_conn();
         let id = insert_failed_run_with_repo(&conn, None);
-        let run = crate::workflow::get_workflow_run(&conn, &id).unwrap().unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, &id)
+            .unwrap()
+            .unwrap();
         assert_eq!(dismissed_run_refusal(&run), None);
         let run = crate::workflow::dismiss_run(&conn, &id, true).unwrap();
         let refusal = dismissed_run_refusal(&run).expect("dismissed run is refused");

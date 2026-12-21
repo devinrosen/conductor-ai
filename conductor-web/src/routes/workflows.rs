@@ -3041,7 +3041,10 @@ mod tests {
 
         let (status, body) = rt.block_on(post_dismiss(state.clone(), uri.clone(), "127.0.0.1:0"));
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, serde_json::json!({"status": "dismissed", "run_id": id}));
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "dismissed", "run_id": id})
+        );
         assert!(stored_dismissed(&state, &id));
 
         let (status, body) = rt.block_on(post_dismiss(
@@ -3100,8 +3103,10 @@ mod tests {
         let ids = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 2, 0);
         dismiss_on(&state, &ids[0]);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (status, body) =
-            rt.block_on(get_response("/api/workflows/runs?status=failed", state.clone()));
+        let (status, body) = rt.block_on(get_response(
+            "/api/workflows/runs?status=failed",
+            state.clone(),
+        ));
         assert_eq!(status, StatusCode::OK);
         let all = ids_of(&body);
         assert!(all.contains(&ids[0]) && all.contains(&ids[1]), "{all:?}");

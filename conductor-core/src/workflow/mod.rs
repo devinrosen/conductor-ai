@@ -66,8 +66,8 @@ pub fn injected_variable_keys() -> &'static [&'static str] {
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, create_pending_run,
     dismissed_run_refusal, drive_pending_run, execute_workflow_standalone, fill_ticket_id_input,
-    final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input, resolve_ticket_input,
-    resume_run_in_pools, resume_workflow, resume_workflow_standalone,
+    final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
+    resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
 };
 pub use estimation::{
@@ -97,22 +97,20 @@ pub use manager::lifecycle::{
     cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets,
     dismiss_run, fail_workflow_run, get_workflow_run_pipeline, is_ended_for_dismissal,
     mark_run_resuming, persist_workflow_metrics, record_followed_workflow_run_pipeline,
-    set_dismissed, set_waiting_on,
-    set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
-    set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,
-    FailedRunWrite, RecordedPipeline,
+    set_dismissed, set_waiting_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
+    set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
+    update_workflow_status_guarded, FailedRunWrite, RecordedPipeline,
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, dismissed_parent_run_ids,
-    effective_run_statuses,
-    find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,
-    get_active_chain_for_run, get_active_run_for_worktree, get_active_steps_for_runs,
-    get_completed_run_timelines, get_current_step_attempts_for_runs, get_plan_estimates_for_runs,
-    get_progress_steps_for_runs, get_step_by_id, get_step_summaries_and_attempts_for_runs,
-    get_step_summaries_for_runs, get_steps_for_runs, get_workflow_run,
-    get_workflow_run_ids_for_agent_runs, get_workflow_run_status, get_workflow_spike_baseline,
-    get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
+    effective_run_statuses, find_step_by_name_and_iteration, find_waiting_gate,
+    find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
+    get_active_steps_for_runs, get_completed_run_timelines, get_current_step_attempts_for_runs,
+    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_step_by_id,
+    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
+    get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
+    get_workflow_spike_baseline, get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
     list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
     list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,

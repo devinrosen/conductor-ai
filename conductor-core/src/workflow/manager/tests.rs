@@ -4321,7 +4321,13 @@ fn set_run_status(conn: &rusqlite::Connection, run_id: &str, status: &str) {
 #[test]
 fn dismiss_run_accepts_every_ended_status_and_undoes() {
     let conn = setup_db();
-    for status in ["completed", "failed", "stopped", "needs_resume", "cancelled"] {
+    for status in [
+        "completed",
+        "failed",
+        "stopped",
+        "needs_resume",
+        "cancelled",
+    ] {
         let run = create_worktree_run(&conn, "w1");
         set_run_status(&conn, &run.id, status);
         let dismissed = crate::workflow::dismiss_run(&conn, &run.id, true).unwrap();

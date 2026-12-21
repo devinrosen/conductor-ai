@@ -1641,7 +1641,11 @@ pub fn handle_workflow(
                 Ok(_) if undo => println!("Workflow run {id} no longer dismissed."),
                 Ok(_) => println!("Workflow run {id} dismissed."),
                 Err(e) => {
-                    let verb = if undo { "undo the dismissal of" } else { "dismiss" };
+                    let verb = if undo {
+                        "undo the dismissal of"
+                    } else {
+                        "dismiss"
+                    };
                     eprintln!("Failed to {verb} workflow run {id}: {e}");
                     std::process::exit(1);
                 }
@@ -1682,11 +1686,7 @@ pub fn handle_workflow(
             let done = "approved with feedback";
             answer_named_gate(conn, &run_id, step_id, answer, done)?;
         }
-        WorkflowCommands::Purge {
-            run,
-            dry_run,
-            ..
-        } if !run.is_empty() => {
+        WorkflowCommands::Purge { run, dry_run, .. } if !run.is_empty() => {
             let ids: Vec<&str> = run.iter().map(String::as_str).collect();
             let count = conductor_core::workflow::purge_runs(conn, &ids, dry_run)?;
             if dry_run {

@@ -1456,7 +1456,10 @@ mod tests {
     fn test_workflow_dismiss_parses() {
         for (argv, want) in [
             (vec!["conductor", "workflow", "dismiss", "r1"], false),
-            (vec!["conductor", "workflow", "dismiss", "r1", "--undo"], true),
+            (
+                vec!["conductor", "workflow", "dismiss", "r1", "--undo"],
+                true,
+            ),
         ] {
             match Cli::try_parse_from(argv).unwrap().command {
                 Commands::Workflow {
