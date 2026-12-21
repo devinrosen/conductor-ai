@@ -500,6 +500,9 @@ max_concurrent = 1   # agent steps of ticket runs going at once; a run gives its
                      # its agent steps and while it waits at a human gate. 0 counts as 1.
                      # Change it without a restart: conductor queue pool set agent <n>
 poll_secs = 10       # the longest wait between polls; the runner polls sooner when something happens
+recheck_after_seconds = 90  # a held ticket that changed is checked again once it has been
+                            # unchanged this long; each change starts it over. 0 checks at once,
+                            # and more than a year counts as a year
 stall_margin = 2.0          # a step is slow past its usual time (p95) times this; 1 or more
 stall_floor_minutes = 10    # no limit is below this; also how long a stalled step made no progress
 stall_window_days = 90      # runs older than this don't count toward the usual time
@@ -1280,14 +1283,23 @@ verdict.
 - **Answering.** Edit the ticket, comment on it, or add or remove a label. The runner re-reads each held ticket with
   `gh` when a ticket sync saw it, and otherwise every 5 minutes (the sync doesn't fetch
   comments). A change to the repo's `.conductor/ready-check.md` on the base branch counts too.
-  Once its fingerprint changed, the item goes back to `pending`, its check is due
-  again, and it starts once it passes. Its dependents are released meanwhile.
+  Once its fingerprint changed, the runner waits until it has stayed unchanged for
+  `[queue] recheck_after_seconds` (default 90) before it checks the ticket again, and reads it
+  once more when that time is up (#4005). Each change it sees in that time starts the wait over, so
+  answering in a few edits (the body, then a comment, then a correction) gets one check. Meanwhile
+  the item stays held, with a note that it is waiting for its edits to settle. Then the item goes
+  back to `pending`, its check is due again, and it starts once it passes. Its dependents are
+  released meanwhile. A ticket that changed while its check ran is checked once more after it,
+  however many edits it had. That is also so when the check found it ready: it is held, with a
+  reason that says it changed during its check and isn't in a `queue.items_not_ready`
+  notification, and doesn't start before the second check passes.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`
   `check_again` in MCP and `POST /api/queue/{item_id}/retry`). It forgets the verdict and checks
-  the ticket once more. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are
-  refused for a held ticket.
+  the ticket once more, at once: it doesn't wait for `recheck_after_seconds`, also while a
+  change settles. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are refused for
+  a held ticket.
 - **A check that fails** (an error, not a verdict: the run failed, was cancelled, couldn't start
   or gave no verdict; the ticket couldn't be read; a ticket outside GitHub) doesn't hold the
   ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. That isn't a
