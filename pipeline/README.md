@@ -1454,6 +1454,9 @@ include_conductor = true        # default: false. Classify .conductor/ files lik
 [fix]                           # the fix-verify agent, in either mode (conductor 0.34.0+)
 run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
 
+[acceptance]                    # verify-acceptance's probes, in either mode (conductor 0.37.3+)
+probe_copy = ["target"]         # default: none. Build output copied into a probe worktree
+
 [[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
 paths = ["**/*.kt"]             # path globs (below); the files the pattern applies to
 pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the test name
@@ -1724,6 +1727,63 @@ The fixer then runs nothing, as before. A repo without `[fix]` gets the default 
 conductor, but writing the table needs conductor 0.34.0 or later: an older
 `pipeline verify-config` rejects it as an unknown table, so add it after upgrading. A repo whose
 own `verify.sh` or `verify.wf` emits no `fix_checks` keeps the old behaviour.
+
+#### Warm probes for verify-acceptance: `[acceptance] probe_copy`
+
+To prove some criteria, `verify-acceptance` builds a tree other than HEAD's: one with a compile
+error inserted, a fix reverted to show the "before" case, or an older commit. It must leave its
+own worktree clean, so it runs such a probe in a second tree. A fresh tree has no build output,
+so each probe used to compile the whole project, competing for CPU with every other verify on
+the machine (#4194). `probe_copy` lists the build output the agent copies into the probe first:
+
+```toml
+[acceptance]
+probe_copy = ["target"]
+```
+
+The brief's procedure for a probe:
+
+1. Build HEAD in the PR's worktree (verify-acceptance does that first anyway).
+2. `git worktree add --detach` the probe under `$TMPDIR`. A worktree shares the object store, so
+   it costs far less than a clone, and `--detach` creates no branch.
+3. Copy each listed path that exists to the same relative path in the probe, before the probe's
+   first build and before any change: `cp -c -R -p` on macOS (an APFS clone), and
+   `cp -R -p --reflink=auto`, or plain `cp -R -p`, elsewhere.
+4. Make the change in the probe, then build and run there.
+5. `git worktree remove --force` the probe, `rm -rf` its temp folder and `git worktree prune`,
+   even after a failure.
+
+It copies rather than shares. Pointing the probe's build at the worktree's folders (a
+`CARGO_TARGET_DIR` or DerivedData path aimed there) would let a probe build of the changed tree
+overwrite the worktree's binaries, which verify and the agent's other checks then run.
+
+What a copy costs depends on the filesystem. On APFS, `cp -c` clones each file, so even a large
+`target/` copies in seconds and takes no space until either side writes. On a Linux filesystem
+with reflinks (btrfs, XFS) `--reflink=auto` does the same. On one without them (ext4) it is a
+full copy, and copying a target dir of several gigabytes can cost more than the build it saves.
+Leave the setting out there.
+
+`-p` keeps the copied output's modification times. Cargo decides whether a path crate's output
+is fresh by comparing those times with its sources, and the probe's sources are freshly checked
+out, so newer: the repo's own crates rebuild in the probe, and everything built from outside the
+checkout (registry and git dependencies) is reused. That never leaves stale output, even for a
+crate the probe checks out at another revision. In conductor-ai that means the workspace crates
+rebuild and its registry dependencies don't. `.conductor/tests/test-probe-copy.sh` shows it
+on a fixture: a cold build compiles 6 crates, the probe only the edited one.
+
+Each entry is a path relative to the repo root: a folder or a file, not empty, absolute, `.`,
+under `..`, a glob, or `.git`. A trailing `/` is dropped. A listed path missing from the worktree
+(nothing built yet) is skipped. A repo without the table copies nothing, and its probes build
+from nothing, as before.
+
+The table is mode-neutral, so a `[commands]` repo can list its own output, such as an iOS
+repo's DerivedData folder when its build scripts keep it inside the checkout. A DerivedData
+folder outside the checkout, or a shared compiler cache such as sccache, is the repo's own
+build configuration, not this table's.
+
+A repo without `[acceptance]` works with any conductor, but writing the table needs conductor
+0.37.3 or later: an older `pipeline verify-config` rejects it as an unknown table, so add it
+after upgrading.
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy

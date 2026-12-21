@@ -59,10 +59,24 @@ Steps:
 6. Set `verified` to true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
 7. List in `defects` the smaller problems you saw that fail no criterion and no check: a clipped outline, a misaligned label, a misleading message. One sentence each, saying where. They don't change `verified`; a fix after a failed verification may take them on. Leave it empty when there are none.
 
+## Probes that need a changed tree
+
+Some criteria need a tree other than HEAD's to prove: an inserted compile error, a reverted fix to show the "before" case, an older commit. Run such a probe in a separate worktree, never in this one, and warm it with this worktree's build output when the repo lists any:
+
+1. Build the branch in this worktree first (step 4 does), so the output you copy is HEAD's.
+2. Add the probe as a detached worktree under `$TMPDIR`; don't clone the repo, since a worktree shares its object store: `probe=$(mktemp -d "${TMPDIR:-/tmp}/probe.XXXXXX")/tree; git worktree add --detach "$probe" HEAD`.
+3. Read `probe_copy` in the `[acceptance]` table of `.conductor/verify.toml`: a list of paths relative to the repo root, such as `["target"]`. Copy each listed path that exists in this worktree to the same relative path in the probe, before the probe's first build and before you change anything there:
+   - macOS: `cp -c -R -p <this worktree>/<path> "$probe/<path>"` (an APFS clone, close to free);
+   - elsewhere: `cp -R -p --reflink=auto <src> <dst>`, or `cp -R -p <src> <dst>` where `--reflink` isn't supported.
+
+   Keep `-p`: the copy keeps the output's modification times, so the probe's checked-out sources, newer than it, still rebuild, and only output built from outside the checkout (registry dependencies) is reused. Create the destination's parent folder first. Copy into the probe only, never back, and never point the probe's build at this worktree's folders (no `CARGO_TARGET_DIR` or DerivedData path aimed here): a probe build would overwrite this worktree's output. Without the file, the table or any entries, copy nothing; the probe builds from nothing, as before.
+4. Then make the change in the probe (an edit, `git checkout <rev> -- <paths>`, `git revert --no-commit <sha>`), and build and run there.
+5. When done, even after a failure, remove it: `git worktree remove --force "$probe"`, then `rm -rf` its temp folder and run `git worktree prune`.
+
 Rules:
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.
-- Never edit tracked files, commit, push, comment on, merge or close anything.
-- Leave the working tree clean: put scratch output under `$TMPDIR`. A tree you changed is refused after you finish.
+- Never edit this worktree's tracked files (a probe worktree's are yours to change), commit, push, comment on, merge or close anything.
+- Leave the working tree clean: put scratch output under `$TMPDIR`, and make any change a criterion needs in a probe worktree there (see *Probes that need a changed tree*). A tree you changed is refused after you finish.
 - Never install binaries over the user's own (a repo's install script, `cargo install`, `npm install -g` and the like); run the binaries built in this worktree.
 - Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so. For `conductor`, a scratch home means setting `CONDUCTOR_HOME` to a temp dir and unsetting `CONDUCTOR_DB_PATH`, which otherwise wins and can name the real database.
 - Report what happened, including failures. Do not soften a failed criterion.

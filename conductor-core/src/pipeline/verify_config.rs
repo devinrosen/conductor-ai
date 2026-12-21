@@ -19,7 +19,8 @@
 //!   `repeat` a whole number from 1 to 100, no other key), `[fix]` (#3990: `run_checks`,
 //!   true or false, the only key; mode-neutral) and `[[test_pattern]]` (#3986: non-empty
 //!   `paths` of relative globs, a `pattern` regex that compiles and has a capture group, no
-//!   other key);
+//!   other key) and `[acceptance]` (#4194: `probe_copy`, repo-relative paths without `..`,
+//!   globs or `.git`, the only key; mode-neutral);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
 //!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
 //!   keys with it, an incomplete `[prebuild]`, and a `[path_crates]` crate missing from
@@ -129,6 +130,16 @@ impl Default for FixSettings {
     }
 }
 
+/// `[acceptance]` (#4194): settings of the verify-acceptance agent. Mode-neutral: it works
+/// with and without `[commands]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AcceptanceSettings {
+    /// Build-output paths, relative to the repo root and without a trailing slash, that the
+    /// agent copies from this worktree into a probe worktree before the probe's first build.
+    /// Empty when absent: a probe builds from nothing.
+    pub probe_copy: Vec<String>,
+}
+
 /// One `[[test_when]]` entry (#3785): a command verify runs, up to `repeat` times, when the
 /// PR changes a path matching one of `paths`. Mode-neutral: it works with and without
 /// `[commands]`.
@@ -181,6 +192,7 @@ pub struct VerifyConfig {
     pub fix: FixSettings,
     /// `[[test_pattern]]`, in document order.
     pub test_patterns: Vec<TestPattern>,
+    pub acceptance: AcceptanceSettings,
 }
 
 impl Default for VerifyConfig {
@@ -200,6 +212,7 @@ impl Default for VerifyConfig {
             test_when: Vec::new(),
             fix: FixSettings::default(),
             test_patterns: Vec::new(),
+            acceptance: AcceptanceSettings::default(),
         }
     }
 }
@@ -259,6 +272,7 @@ impl VerifyConfig {
     /// `_VC_CFG_CRATES` / `_VC_CFG_CRATES_SET` carry `crates` to it. `[[test_when]]` has no
     /// variable: verify.sh reads the entries, already matched, from `verify-plan`.
     /// `VC_TEST_PATTERNS` lists `[[test_pattern]]` as `path<TAB>pattern` lines, one per glob.
+    /// `VC_ACCEPTANCE_PROBE_COPY` lists `[acceptance] probe_copy`, one path per line.
     pub fn to_shell(&self) -> String {
         let flag = |b: bool| String::from(if b { "1" } else { "0" });
         let pairs = |lists: &[KeyList]| {
@@ -330,6 +344,10 @@ impl VerifyConfig {
             ("VC_CMD_LINT", cmd_list(|c| &c.lint)),
             ("VC_CMD_FIX", cmd_list(|c| &c.fix)),
             ("VC_FIX_RUN_CHECKS", flag(self.fix.run_checks)),
+            (
+                "VC_ACCEPTANCE_PROBE_COPY",
+                self.acceptance.probe_copy.join("\n"),
+            ),
             (
                 "VC_TEST_PATTERNS",
                 self.test_patterns
@@ -512,6 +530,7 @@ const TABLES: &[&str] = &[
     "review",
     "commands",
     "fix",
+    "acceptance",
 ];
 
 impl Builder<'_> {
@@ -551,6 +570,7 @@ impl Builder<'_> {
                     "review" => self.review(entries)?,
                     "commands" => self.commands(entries)?,
                     "fix" => self.fix(entries)?,
+                    "acceptance" => self.acceptance(entries)?,
                     _ => self.key_lists(t, entries)?,
                 }
             }
@@ -657,6 +677,26 @@ impl Builder<'_> {
                     }
                 },
                 _ => return Err(self.unknown_key(at, &name, "fix")),
+            }
+        }
+        Ok(())
+    }
+
+    /// `[acceptance]` (#4194): `probe_copy`, an array of repo-relative paths, is its only
+    /// key. A trailing `/` is stripped, as for `templates`.
+    fn acceptance(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            match name.as_str() {
+                "probe_copy" => {
+                    self.cfg.acceptance.probe_copy = self
+                        .list("acceptance", &name, value, at)?
+                        .into_iter()
+                        .map(|p| p.strip_suffix('/').unwrap_or(&p).to_string())
+                        .collect()
+                }
+                _ => return Err(self.unknown_key(at, &name, "acceptance")),
             }
         }
         Ok(())
@@ -1009,9 +1049,27 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
             "test_pattern paths are globs on the repo-relative path, not empty or absolute, got `{v}`"
         ),
         ("test_pattern", "pattern") => return test_pattern_rule(v),
+        ("acceptance", "probe_copy") if !probe_copy_ok(v) => format!(
+            "probe_copy entries are paths relative to the repo root (no .., globs or .git), got `{v}`"
+        ),
         _ => return None,
     };
     Some(broken)
+}
+
+/// Whether `v` is a usable `[acceptance] probe_copy` entry: a repo-relative path (a trailing
+/// `/` allowed), not empty, `.` or absolute, without a `..` segment or glob characters, and
+/// not `.git` or anything under it.
+fn probe_copy_ok(v: &str) -> bool {
+    let path = v.strip_suffix('/').unwrap_or(v);
+    if path.is_empty() || path.starts_with('/') || path.contains(['*', '?', '[']) {
+        return false;
+    }
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    !segments.is_empty() && !segments.contains(&"..") && segments.first() != Some(&".git")
 }
 
 /// Why a `[[test_pattern]]` regex can't be used: empty, not a valid `regex_lite` regex, or
