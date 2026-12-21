@@ -18,6 +18,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-release-config.sh
 source "$(lib_path lib-release-config.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 refuse() { printf 'FLOW_STOP: release not pushed: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
@@ -30,7 +32,7 @@ DRY_RUN=$(clean DRY_RUN)
 [[ "${START_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid start SHA (got '${START_SHA}')"
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] \
-  || refuse "the worktree has uncommitted changes after the version step; a version hook must commit what it changes"
+  || refuse "the worktree has uncommitted changes after the version step; a version hook must commit what it changes: $(dirty_files --untracked-files=no)"
 HEAD_SHA=$(git rev-parse HEAD)
 git merge-base --is-ancestor "${START_SHA}" HEAD \
   || refuse "HEAD (${HEAD_SHA:0:7}) doesn't contain the tested commit ${START_SHA:0:7}"

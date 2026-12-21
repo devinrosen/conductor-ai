@@ -41,3 +41,9 @@ If the prior context includes workflow validation errors:
    ```
    If it fails to run, use the fallback the Developer context names, if any.
 4. Bundle workflow fixes into the same commit as any lint fixes.
+
+## Leave the worktree clean
+
+Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.
+
+Before you finish, run `git status --short`. Every change must be committed or removed. Delete untracked files you made (sed backups such as `file-E`, `file-e` or `file.bak`, scratch notes, logs, test output, copies of a file); never commit them. Put scratch work under `$TMPDIR`, not in the worktree. If you can't tell whether a file should stay, leave it and name it in your FLOW_OUTPUT context rather than leaving it silently. The merge refuses a worktree with any uncommitted or untracked file.

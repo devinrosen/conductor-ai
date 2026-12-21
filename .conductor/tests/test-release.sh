@@ -365,6 +365,7 @@ echo changed >> README.md
 ready
 assert_exit 1
 assert_stderr_contains "the worktree has uncommitted changes"
+assert_stderr_contains '`README.md`'
 
 # ---------------------------------------------------------------- push-release.sh
 
@@ -409,6 +410,7 @@ echo dirty >> README.md
 run_script push-release.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" DRY_RUN=false
 assert_exit 1
 assert_stderr_contains "a version hook must commit what it changes"
+assert_stderr_contains '`README.md`'
 
 # ---------------------------------------------------------------- fetch-release-changes.sh
 

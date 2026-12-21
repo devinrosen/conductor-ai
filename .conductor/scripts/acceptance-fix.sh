@@ -88,6 +88,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-git-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 # check_commits — the safety checks over HEAD_SHA..HEAD; sets HEAD.
 check_commits() {
@@ -97,7 +99,9 @@ check_commits() {
     || refuse "the fix's head ${HEAD:0:7} does not descend from ${HEAD_SHA:0:7}"
   [ "${HEAD}" != "${HEAD_SHA}" ] || refuse "the fixing agent reported a fix but made no commit"
   [ -z "$(git rev-list --merges "${HEAD_SHA}..HEAD")" ] || refuse "the fix includes a merge commit"
-  [ -z "$(git status --porcelain)" ] || refuse "the fix left uncommitted changes"
+  # The list is refuse's argument, so it is taken before refuse resets and cleans the checkout;
+  # built inside refuse it would always be empty.
+  [ -z "$(git status --porcelain)" ] || refuse "the fix left uncommitted changes: $(dirty_files)"
 }
 
 if [ "${STAGE}" = "check" ]; then

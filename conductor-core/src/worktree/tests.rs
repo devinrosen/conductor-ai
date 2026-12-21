@@ -3370,6 +3370,24 @@ fn cleanup_all_merged(conn: &Connection) -> super::MergedCleanup {
         .unwrap()
 }
 
+/// `setup_db` with its repo and worktree under a private directory that stays empty. Cleanup
+/// reads both paths from disk, so anything at the shared `/tmp` defaults keeps the worktree.
+fn setup_cleanup_db() -> (TempDir, Connection) {
+    let tmp = TempDir::new().unwrap();
+    let conn = crate::test_helpers::setup_db();
+    conn.execute(
+        "UPDATE repos SET local_path = :path WHERE id = 'r1'",
+        named_params! { ":path": tmp.path().join("repo").to_str().unwrap() },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE worktrees SET path = :path WHERE id = 'w1'",
+        named_params! { ":path": tmp.path().join("feat-test").to_str().unwrap() },
+    )
+    .unwrap();
+    (tmp, conn)
+}
+
 fn w1_status(conn: &Connection) -> String {
     conn.query_row("SELECT status FROM worktrees WHERE id = 'w1'", [], |row| {
         row.get("status")
@@ -3402,7 +3420,7 @@ fn test_cleanup_keeps_worktree_with_live_workflow_run_then_cleans_after_it_ends(
         "needs_resume",
         "cancelling",
     ] {
-        let conn = crate::test_helpers::setup_db();
+        let (_tmp, conn) = setup_cleanup_db();
         insert_workflow_run_on_w1(&conn, "wf1", live);
 
         let out = cleanup_all_merged(&conn);
@@ -3437,7 +3455,7 @@ fn test_cleanup_not_blocked_by_final_workflow_runs() {
 #[test]
 fn test_cleanup_keeps_worktree_with_live_agent_run() {
     for live in ["running", "waiting_for_feedback", "idle"] {
-        let conn = crate::test_helpers::setup_db();
+        let (_tmp, conn) = setup_cleanup_db();
         insert_agent_run(&conn, "ar1", "w1", live, "2024-01-01T00:00:00Z");
         let out = cleanup_all_merged(&conn);
         assert_eq!(out.cleaned, 0, "{live}");
@@ -3528,7 +3546,7 @@ fn merged_pr_7(
 
 #[test]
 fn test_cleanup_fires_worktree_removed_once_with_fields() {
-    let conn = crate::test_helpers::setup_db();
+    let (_tmp, conn) = setup_cleanup_db();
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("out.txt");
     let config = recording_hook("worktree.removed", &out);

@@ -26,6 +26,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-git-retry.sh
 source "$(lib_path lib-git-retry.sh)"
+# shellcheck source=lib-dirty-tree.sh
+source "$(lib_path lib-dirty-tree.sh)"
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -79,7 +81,7 @@ if [ "${#LINE[@]}" -ne 3 ] || [ "${LINE[1]}" != "${HEAD_SHA}" ] \
   refuse "the head ${HEAD:0:7} is not one merge of ${BASE_BRANCH} into ${HEAD_SHA:0:7}; ${BY_HAND}"
 fi
 [ -z "$(git status --porcelain)" ] \
-  || refuse "the merge of ${BASE_BRANCH} left uncommitted changes; ${BY_HAND}"
+  || refuse "the merge of ${BASE_BRANCH} left uncommitted changes ($(dirty_files)); ${BY_HAND}"
 
 # --cc lists the files that differ from both parents: those the merge resolved.
 RESOLVED=$(mktemp "${TMPDIR:-/tmp}/base_merge.XXXXXX")
