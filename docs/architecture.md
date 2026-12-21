@@ -130,4 +130,5 @@ runkon-queue and runkon-pool keep their own tables in the same file, each with i
 - [workflow/language.md](workflow/language.md): the `.wf` language
 - [diagrams/](diagrams/): Mermaid diagrams of the schema, data flow and state machines
 - [development.md](development.md): building, testing, CI and pipeline changes
+- [milestones.md](milestones.md): planning a milestone, starting it in the queue, changing it, merging its PRs
 - [releasing.md](releasing.md): the release process

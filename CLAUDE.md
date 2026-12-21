@@ -118,7 +118,7 @@ Decide when the milestone is created, and again if its contents change.
 
 ### Steps
 
-Read [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
+Read [docs/milestones.md](docs/milestones.md) before starting a milestone or changing one (steps 1 and 2: the release branch, the queue, splitting and moving tickets), and [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
 
 The `release` workflow runs steps 3 to 5, with a person's approval at its gate before the merge, while the queue is idle ([docs/releasing.md](docs/releasing.md#release-workflow)). The manual steps below stay the fallback.
 
