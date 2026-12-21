@@ -1493,7 +1493,10 @@ mod tests {
         git_fixture(dir, &["clone", "-q", &bare, "work"]);
         let work = dir.join("work");
         for b in branches {
-            git_fixture(&work, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]);
+            git_fixture(
+                &work,
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")],
+            );
         }
         work
     }

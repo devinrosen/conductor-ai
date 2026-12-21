@@ -653,7 +653,10 @@ mod tests {
         git_fixture(dir.path(), &["clone", "-q", &bare, "checkout"]);
         let checkout = dir.path().join("checkout");
         for b in extra {
-            git_fixture(&checkout, &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")]);
+            git_fixture(
+                &checkout,
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{b}")],
+            );
         }
         c.conn
             .execute(
