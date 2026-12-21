@@ -28,7 +28,7 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 | `recheck-after-rereview` | Only on `needs_rereview`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it needs an All Clear review on the new head. |
 | `resolve-base-conflict` | Only on `check-pr-ready.base_conflicts` (see "A conflict at the start"): a workflow that runs the `resolve-base-merge` agent, `push-base-merge` and a full `review-pr`. |
 | `wait-for-start-conflict-checks` | Only on `check-pr-ready.base_conflicts`: `wait-for-pr-checks.sh` on the resolved head. |
-| `recheck-after-start-conflicts` | Only on `check-pr-ready.base_conflicts`: `check-pr-ready` again, with `AUTO_REREVIEW=false`, `WAIT_FOR_CHECKS=false`, `SIGNED_OFF=false`, `DEFER_BASE=true` and no `WORKFLOW_RUN_ID`, so the full review must be All Clear on the resolved head. A review that isn't refuses with that rule: after a conflict an agent resolved, the review on the resolved head must be All Clear; earlier acceptances don't count. Run `iterate-pr` to fix or answer the findings. |
+| `recheck-after-start-conflicts` | Only on `check-pr-ready.base_conflicts`: `check-pr-ready` again, with `AUTO_REREVIEW=false`, `WAIT_FOR_CHECKS=false`, `SIGNED_OFF=false`, `DEFER_BASE=true`, `POST_CONFLICT=true` and no `WORKFLOW_RUN_ID`, so the full review must be All Clear on the resolved head. A review that isn't refuses with that rule: after a conflict an agent resolved, the review on the resolved head must be All Clear; earlier acceptances don't count. Run `iterate-pr` to fix or answer the findings. |
 | `recheck-pr-ready` | Only after a base merge (this run's or an earlier one's): `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it confirms the new review is on the head and All Clear. With `DEFER_BASE=true` a base that moved again doesn't refuse; `sync-base` merges it in. |
 | `merged-suites` | Only when the branch holds a merge of its base (check-pr-ready's `merged_from`): runs the path-triggered `[[test_when]]` suites that the PR or the merge touches on the merged head, with `ON_FAIL=report` (see "Path-triggered suites after a base merge"). A failure emits `suites_failed` and a failed report, `suite_report`; a pass emits `suites_passed` and `suites_head` for `verify-acceptance`. Without one it does nothing. |
 | `verify-acceptance` | Skipped on `merged-suites.suites_failed`. An agent reads the linked issue's acceptance criteria and the diff, follows `.conductor/verify-recipe.md`, builds and exercises the branch, and returns a status with evidence per criterion (see "Criteria that need a person"). It changes nothing. |
@@ -210,7 +210,7 @@ It counts only when all of these hold:
 
 With an older conductor, or without a run ID, nothing is accepted and the review refuses as before.
 
-After a conflict an agent resolved (`recheck-after-start-conflicts`, which passes no run ID on purpose), the refusal says that the review on the resolved head must be All Clear, that earlier acceptances don't count, and to run `iterate-pr` to fix or answer the findings.
+After a conflict an agent resolved (`recheck-after-start-conflicts`, which passes no run ID and `POST_CONFLICT=true` on purpose), the refusal says that the review on the resolved head must be All Clear, that earlier acceptances don't count, and to run `iterate-pr` to fix or answer the findings.
 
 ## Sign-off
 

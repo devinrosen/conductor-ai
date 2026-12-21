@@ -83,13 +83,14 @@
 # pushed, and emits base_conflicts with head_sha (the PR head) and conflict_files (the unmerged
 # paths, at most 20, comma-separated). The workflow then has the resolve-base-merge agent
 # resolve it, pushes the merge, reviews the whole PR, waits for the checks and rechecks with
-# AUTO_REREVIEW=false, SIGNED_OFF=false, DEFER_BASE=true and no WORKFLOW_RUN_ID: the full review
-# must be All Clear, a sign_off or accepted findings don't cover the agent's resolution, and a base
-# that moves again is left to sync-base, so there is only one automatic round. A review there that
-# isn't All Clear refuses with that rule and points to iterate-pr, not at a missing run ID (#4210).
-# base_conflicts
-# takes priority over a stale review, needs_rereview and checks_pending (the full review and the
-# wait after the push cover them); every earlier refusal still comes first. Accepted findings
+# AUTO_REREVIEW=false, SIGNED_OFF=false, DEFER_BASE=true, POST_CONFLICT=true and no WORKFLOW_RUN_ID:
+# the full review must be All Clear, a sign_off or accepted findings don't cover the agent's
+# resolution, and a base that moves again is left to sync-base, so there is only one automatic
+# round. A review there that isn't All Clear refuses with that rule and points to iterate-pr, not
+# at a missing run ID (#4210). POST_CONFLICT (true or false, default false) is that mode named
+# outright; any other call that leaves the run ID out still gets the missing-run-ID reason.
+# base_conflicts takes priority over a stale review, needs_rereview and checks_pending (the full
+# review and the wait after the push cover them); every earlier refusal still comes first. Accepted findings
 # refuse a conflict and point to iterate-pr: a full review would raise them again.
 #
 # A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
@@ -216,11 +217,11 @@ plain_merges() {
 }
 
 # post_conflict_recheck: true for recheck-after-start-conflicts, the recheck after an agent
-# resolved a conflict with the base (see the header). It is the only call with no WORKFLOW_RUN_ID
-# and DEFER_BASE=true, AUTO_REREVIEW=false and SIGNED_OFF=false; it leaves the run ID out on
-# purpose, because no earlier acceptance covers the agent's resolution.
+# resolved a conflict with the base (see the header). It is set by POST_CONFLICT=true, which that
+# call passes while leaving the run ID out on purpose, because no earlier acceptance covers the
+# agent's resolution.
 post_conflict_recheck() {
-  [ -z "${WORKFLOW_RUN_ID:-}" ] && is_true "${DEFER_BASE}" && ! is_true "${AUTO_REREVIEW}" && ! is_true "${SIGNED_OFF}"
+  is_true "${POST_CONFLICT}"
 }
 
 # find_acceptance REVIEW: true when a person accepted this review's blocking findings at its
@@ -473,6 +474,8 @@ SIGNED_OFF_SHA="${SIGNED_OFF_SHA:-}"
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit: '${SIGNED_OFF_SHA}'"
 DEFER_BASE="${DEFER_BASE:-false}"
 case "${DEFER_BASE}" in true | false) ;; *) fail "DEFER_BASE must be true or false, got '${DEFER_BASE}'" ;; esac
+POST_CONFLICT="${POST_CONFLICT:-false}"
+case "${POST_CONFLICT}" in true | false) ;; *) fail "POST_CONFLICT must be true or false, got '${POST_CONFLICT}'" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
 # number_or_default NAME DEFAULT: unset, empty or an unresolved {{…}} takes the default;
