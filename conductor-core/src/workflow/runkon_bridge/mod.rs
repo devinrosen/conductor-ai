@@ -131,13 +131,15 @@ pub(super) fn build_rk_action_registry(
     conn: Arc<Mutex<rusqlite::Connection>>,
     db_path: &std::path::Path,
     runtime_override: Option<String>,
+    agent_bin: Option<std::path::PathBuf>,
 ) -> runkon_flow::traits::action_executor::ActionRegistry {
     let adapter = RkActionExecutorAdapter::new(
         config.clone(),
         conn,
         db_path.to_path_buf(),
         runtime_override,
-    );
+    )
+    .with_agent_bin(agent_bin);
     runkon_flow::traits::action_executor::ActionRegistry::from_executors(
         std::collections::HashMap::new(),
         Some(Box::new(adapter)),

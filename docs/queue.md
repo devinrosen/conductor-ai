@@ -666,6 +666,41 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
 - **The repo still needs a lock of its own** for what takes no place: runs started outside the queue,
   and the suites that the `verify-acceptance` agent of a merge runs itself.
 
+### Giving the agent slot back during long tool calls
+
+An agent step holds its slot for the whole step, also while its agent only waits for a tool call,
+such as a UI test suite that runs for many minutes. No model works then, and other tickets wait for
+the slot. A repo can let such a step give its slot back while it waits (#4152). It is off by default:
+
+```toml
+# .conductor/pipeline.toml
+[queue]
+give_back_slot_after = "2m"
+```
+
+- **The value** is a whole number and a unit, `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`), at least
+  `10s`. Anything else is refused like any other `pipeline.toml` error, and a new run doesn't start.
+- **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for
+  [`[resources]`](#a-pool-for-a-repos-own-step). It is read each time a run starts or is resumed,
+  so a change counts from the next resume. A file that can't be read then is logged as a warning,
+  and that run keeps its slot during tool calls.
+- **What counts as long.** The slot goes back while every open tool call of the step's agent has
+  run longer than the setting, and none of them runs a subagent (a `Task` or `Agent` call counts as
+  working). The run takes the slot back the moment that stops being true: a call ends, or a new
+  one starts.
+- **Which slot.** Only the place a run holds itself for one agent: that of an agent `call` step, in
+  the pool the step needs. A `parallel` block's place, a parent's place that a child run uses, and
+  the gate place are never given back, nor any place for a script.
+- **Two agents at once.** While the slot is away, the pool may grant it to the next run. When the
+  first run's call ends, it takes its slot back at once, even when the pool is full, so that its
+  agent never waits. For a while then more agents work than the pool's size; the pool grants no one
+  else until it is back under its size.
+- **Every run of the repo that takes places** gets it: new runs, child runs (which keep their
+  parent's setting) and resumed runs, and [runs outside the queue](#runs-outside-the-queue-in-a-pool)
+  in a pool too.
+- It needs **conductor 0.37.0** or later: older binaries refuse a `pipeline.toml` with this key, so
+  upgrade every installed binary before committing it. No base script reads it.
+
 ## After a restart
 
 A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing

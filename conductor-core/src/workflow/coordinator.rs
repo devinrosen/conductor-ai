@@ -1118,6 +1118,10 @@ struct TreePools {
 /// started outside the queue has its pool on its row, also when it is resumed, and that is filled
 /// in here. In a tree started outside the queue the step resources of `def` are cleared, as only
 /// its agent steps take places.
+///
+/// A root that takes places also gets the repo's `[queue] give_back_slot_after` (#4152), read
+/// from `working_dir` and `repo_path` at each start and resume. A child keeps the setting of its
+/// parent's exec config.
 #[allow(clippy::too_many_arguments)]
 fn tree_pools(
     shared_conn: &Arc<std::sync::Mutex<Connection>>,
@@ -1128,10 +1132,16 @@ fn tree_pools(
     exec_config: &mut runkon_flow::types::WorkflowExecConfig,
     config: &Config,
     bin_dir: Option<&std::path::Path>,
+    working_dir: &std::path::Path,
+    repo_path: &std::path::Path,
 ) -> Result<TreePools> {
     if let Some(parent) = parent {
         if parent.outside {
             crate::pipeline::clear_step_resources(def);
+        }
+        // A new child's exec config is a copy of its parent's; a resumed one's is built afresh.
+        if exec_config.long_tool_calls.is_none() {
+            exec_config.long_tool_calls = parent.ctx.exec_config.long_tool_calls;
         }
         return Ok(TreePools {
             store: parent.pools.clone(),
@@ -1148,6 +1158,9 @@ fn tree_pools(
         exec_config.pool_priority = crate::queue::outside::OUTSIDE_PRIORITY;
     }
     let store = run_pool_store(db, exec_config, &config.queue)?;
+    if store.is_some() && exec_config.long_tool_calls.is_none() {
+        exec_config.long_tool_calls = Some(run_long_tool_calls(working_dir, repo_path, run_id));
+    }
     Ok(TreePools {
         store: store.map(|store| -> Arc<dyn runkon_pool::PoolStore> {
             if outside {
@@ -1157,6 +1170,23 @@ fn tree_pools(
             }
         }),
         outside,
+    })
+}
+
+/// Whether the agent steps of the root run `run_id` give their place back during long tool
+/// calls: the repo's `[queue] give_back_slot_after`. A file that can't be read keeps the places:
+/// a new run already stopped on a bad file, so this is one that went bad since (#4152).
+fn run_long_tool_calls(
+    working_dir: &std::path::Path,
+    repo_path: &std::path::Path,
+    run_id: &str,
+) -> runkon_flow::LongToolCalls {
+    crate::pipeline::long_tool_calls(working_dir, repo_path).unwrap_or_else(|e| {
+        tracing::warn!(
+            run_id,
+            "reading [queue] give_back_slot_after: {e}; keeping the agent's place during tool calls"
+        );
+        runkon_flow::LongToolCalls::Hold
     })
 }
 
@@ -1381,6 +1411,7 @@ fn build_rk_engine_components(
     smoke: Option<&super::SmokeStop>,
     follower: Arc<crate::pipeline::PinFollower>,
     pools: &TreePools,
+    agent_bin: Option<std::path::PathBuf>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::engine_store::ConductorPersistence::new(Arc::clone(shared_conn)),
@@ -1392,6 +1423,7 @@ fn build_rk_engine_components(
             Arc::clone(shared_conn),
             db,
             runtime_override,
+            agent_bin,
         ),
     });
     let child_runner: Arc<dyn runkon_flow::engine::ChildWorkflowRunner> = Arc::new(
@@ -2081,6 +2113,8 @@ fn run_engine(
         &mut rk_exec_config,
         config,
         params.conductor_bin_dir.as_deref(),
+        std::path::Path::new(&params.working_dir),
+        std::path::Path::new(&params.repo_path),
     )?;
     // A run without a worktree, repo and ticket can't be resumed: its checkout is temporary. So
     // it waits for a place in its own process.
@@ -2112,6 +2146,7 @@ fn run_engine(
         params.smoke.as_ref(),
         follower.clone(),
         &pools,
+        params.agent_bin.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -2735,6 +2770,8 @@ fn resume_workflow_with(
         &mut exec_config,
         config,
         input.conductor_bin_dir.as_deref(),
+        std::path::Path::new(&worktree_path),
+        std::path::Path::new(&repo_path),
     )?;
     let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
@@ -2752,6 +2789,7 @@ fn resume_workflow_with(
         None,
         follower.clone(),
         &tree,
+        None,
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -5104,5 +5142,126 @@ mod usage_admission_tests {
             "reason: {reason}"
         );
         assert_eq!(kept.body, OLD_CRITERION);
+    }
+}
+
+/// `[queue] give_back_slot_after` on the runs (#4152).
+#[cfg(test)]
+mod long_tool_calls_tests {
+    use super::*;
+    use runkon_flow::LongToolCalls;
+    use std::time::Duration;
+
+    fn write_pipeline_toml(root: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(root.join(".conductor")).unwrap();
+        std::fs::write(root.join(".conductor/pipeline.toml"), body).unwrap();
+    }
+
+    #[test]
+    fn a_root_run_reads_the_setting_and_keeps_its_place_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            run_long_tool_calls(dir.path(), dir.path(), "r"),
+            LongToolCalls::Hold
+        );
+        write_pipeline_toml(dir.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
+        assert_eq!(
+            run_long_tool_calls(dir.path(), dir.path(), "r"),
+            LongToolCalls::GiveBackAfter(Duration::from_secs(120))
+        );
+    }
+
+    /// A file that went bad after the run started, as at a resume: the run goes on, holding its
+    /// place.
+    #[test]
+    fn a_file_that_cannot_be_read_keeps_the_place() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pipeline_toml(dir.path(), "[queue]\ngive_back_slot_after = \"5s\"\n");
+        assert_eq!(
+            run_long_tool_calls(dir.path(), dir.path(), "r"),
+            LongToolCalls::Hold
+        );
+        write_pipeline_toml(dir.path(), "[queue\n");
+        assert_eq!(
+            run_long_tool_calls(dir.path(), dir.path(), "r"),
+            LongToolCalls::Hold
+        );
+    }
+
+    fn parent_ctx(
+        long_tool_calls: Option<LongToolCalls>,
+    ) -> runkon_flow::engine::ChildWorkflowContext {
+        use runkon_flow::events::EventSink;
+        runkon_flow::engine::ChildWorkflowContext::new(
+            Arc::new(runkon_flow::traits::run_context::NoopRunContext::with_vars(
+                HashMap::new(),
+            )) as Arc<dyn runkon_flow::traits::run_context::RunContext>,
+            vec![],
+            "parent-run".to_string(),
+            None,
+            runkon_flow::types::WorkflowExecConfig {
+                long_tool_calls,
+                ..Default::default()
+            },
+            HashMap::new(),
+            Arc::<[Arc<dyn EventSink>]>::from(vec![]),
+        )
+    }
+
+    /// A child, new or resumed, has its parent's setting, not the one of the file in its own
+    /// directory.
+    #[test]
+    fn a_child_run_keeps_its_parents_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pipeline_toml(dir.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
+        let conn = Arc::new(std::sync::Mutex::new(
+            crate::test_helpers::create_test_conn(),
+        ));
+        let mut def = runkon_flow::dsl::parse_workflow_str(
+            "workflow w {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call a\n}\n",
+            "<test>",
+        )
+        .unwrap();
+        let tree_of = |parent_setting: Option<LongToolCalls>,
+                       own: Option<LongToolCalls>,
+                       def: &mut WorkflowDef| {
+            let ctx = parent_ctx(parent_setting);
+            let parent = ParentRun {
+                ctx: &ctx,
+                pools: None,
+                outside: false,
+            };
+            let mut exec_config = runkon_flow::types::WorkflowExecConfig {
+                long_tool_calls: own,
+                ..Default::default()
+            };
+            tree_pools(
+                &conn,
+                dir.path(),
+                "child-run",
+                Some(&parent),
+                def,
+                &mut exec_config,
+                &Config::default(),
+                None,
+                dir.path(),
+                dir.path(),
+            )
+            .unwrap();
+            exec_config.long_tool_calls
+        };
+        let thirty = LongToolCalls::GiveBackAfter(Duration::from_secs(30));
+        // A resumed child: its exec config is built afresh.
+        assert_eq!(tree_of(Some(thirty), None, &mut def), Some(thirty));
+        assert_eq!(tree_of(None, None, &mut def), None);
+        // A new child: its exec config is a copy of its parent's.
+        assert_eq!(
+            tree_of(
+                Some(LongToolCalls::Hold),
+                Some(LongToolCalls::Hold),
+                &mut def
+            ),
+            Some(LongToolCalls::Hold)
+        );
     }
 }

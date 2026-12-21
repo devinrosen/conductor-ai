@@ -384,6 +384,7 @@ impl ConductorChildWorkflowRunner {
             // A child uses its root's pool, so neither is read.
             started_by: crate::queue::assignments::Runs::Outside,
             github_repo: None,
+            agent_bin: None,
         }
     }
 

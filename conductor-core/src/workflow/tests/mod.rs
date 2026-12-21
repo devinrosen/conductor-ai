@@ -5,6 +5,8 @@ pub(super) mod common;
 mod gates;
 #[cfg(unix)]
 mod hooks;
+#[cfg(unix)]
+mod long_tool_calls;
 mod manager;
 mod output;
 #[cfg(unix)]

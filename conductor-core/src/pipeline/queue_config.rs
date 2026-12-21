@@ -3,8 +3,14 @@
 //! `[[queue.hold_merge]]` rules name the PRs a person merges, such as user-facing PRs into a
 //! release branch that QA merges after testing a build. The queue runner parks a finished item
 //! that matches a rule as `held` instead of starting `verify-and-merge` on it.
+//!
+//! `give_back_slot_after = "2m"` (#4152) lets an agent step give its place in the agent pool
+//! back while its agent only waits on tool calls that have run longer than that.
 
 use std::path::Path;
+use std::time::Duration;
+
+use runkon_flow::LongToolCalls;
 
 use serde::Deserialize;
 
@@ -17,7 +23,16 @@ pub struct QueueConfig {
     /// `[[queue.hold_merge]]`: the PRs the queue must not merge, because a person does.
     #[serde(default)]
     pub hold_merge: Vec<HoldMergeRule>,
+    /// `give_back_slot_after = "2m"`: an agent step gives its agent-pool place back while every
+    /// open tool call of its agent has run longer than this. Off when unset. At least
+    /// [`MIN_GIVE_BACK_SLOT_AFTER`].
+    #[serde(default)]
+    pub give_back_slot_after: Option<String>,
 }
+
+/// The shortest `give_back_slot_after`: a shorter one would give places back between the quick
+/// calls of an agent that works.
+pub const MIN_GIVE_BACK_SLOT_AFTER: Duration = Duration::from_secs(10);
 
 /// One `[[queue.hold_merge]]` rule. An item matches when its ticket's tracker is `source_type`
 /// (any tracker when unset) and its base branch matches the `base` glob.
@@ -58,8 +73,58 @@ impl QueueConfig {
                 }
             }
         }
+        if let Some(value) = &self.give_back_slot_after {
+            let d = parse_duration(value).ok_or_else(|| {
+                format!(
+                    "`[queue] give_back_slot_after`: \"{value}\" is not a duration such as \
+                     \"90s\", \"2m\" or \"1h\""
+                )
+            })?;
+            if d < MIN_GIVE_BACK_SLOT_AFTER {
+                return Err(format!(
+                    "`[queue] give_back_slot_after`: \"{value}\" is shorter than the minimum, {}s",
+                    MIN_GIVE_BACK_SLOT_AFTER.as_secs()
+                ));
+            }
+        }
         Ok(())
     }
+
+    /// `give_back_slot_after` as a duration: `None` when unset. The file was validated when it
+    /// was read, so a value that doesn't parse can't reach here; it counts as unset.
+    pub fn give_back_slot_after(&self) -> Option<Duration> {
+        self.give_back_slot_after
+            .as_deref()
+            .and_then(parse_duration)
+    }
+}
+
+/// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
+/// No space, no fraction, no other unit.
+fn parse_duration(value: &str) -> Option<Duration> {
+    let (digits, unit_secs) = [("s", 1), ("m", 60), ("h", 3600)]
+        .into_iter()
+        .find_map(|(unit, secs)| value.strip_suffix(unit).map(|digits| (digits, secs)))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    n.checked_mul(unit_secs).map(Duration::from_secs)
+}
+
+/// Whether the agent steps of a run in `working_dir` give their place back during long tool
+/// calls: `[queue] give_back_slot_after` of the worktree's `pipeline.toml` when the file
+/// exists (it shadows the repo's as a whole, as `[resources]` does), else the repo's. `Hold`
+/// when neither sets it. An invalid file is an error.
+pub fn long_tool_calls(working_dir: &Path, repo_path: &Path) -> Result<LongToolCalls> {
+    let read = |root: &Path| Ok(super::pin::read_pipeline_toml(root)?.map(|p| p.queue));
+    let queue = super::resolve::layered_pipeline_setting(working_dir, repo_path, read)?.flatten();
+    Ok(
+        match queue.as_ref().and_then(QueueConfig::give_back_slot_after) {
+            Some(d) => LongToolCalls::GiveBackAfter(d),
+            None => LongToolCalls::Hold,
+        },
+    )
 }
 
 impl HoldMergeRule {
@@ -160,6 +225,7 @@ mod tests {
     fn validate_refuses_empty_fields() {
         let ok = QueueConfig {
             hold_merge: vec![rule(Some("jira"), "release/*")],
+            give_back_slot_after: None,
         };
         assert!(ok.validate().is_ok());
         let mut bad = ok.clone();
@@ -171,5 +237,87 @@ mod tests {
         let mut bad = ok;
         bad.hold_merge[0].source_type = Some(String::new());
         assert!(bad.validate().unwrap_err().contains("`source_type`"));
+    }
+
+    fn with_give_back(value: &str) -> QueueConfig {
+        QueueConfig {
+            give_back_slot_after: Some(value.to_string()),
+            ..QueueConfig::default()
+        }
+    }
+
+    #[test]
+    fn give_back_slot_after_parses_seconds_minutes_and_hours() {
+        assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
+        for bad in [
+            "", "s", "2", "2 m", " 2m", "2M", "1.5m", "-2m", "2d", "abc", "m2", "2é",
+        ] {
+            assert_eq!(parse_duration(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            with_give_back("2m").give_back_slot_after(),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(QueueConfig::default().give_back_slot_after(), None);
+    }
+
+    #[test]
+    fn give_back_slot_after_is_at_least_ten_seconds() {
+        assert!(with_give_back("10s").validate().is_ok());
+        assert!(with_give_back("2m").validate().is_ok());
+        for bad in ["9s", "0s", "0m", "abc", "2", "2 m"] {
+            let err = with_give_back(bad).validate().unwrap_err();
+            assert!(
+                err.contains("`[queue] give_back_slot_after`"),
+                "{bad:?}: {err}"
+            );
+            assert!(err.contains(bad), "{bad:?}: {err}");
+        }
+    }
+
+    fn write_pipeline_toml(root: &Path, body: &str) {
+        std::fs::create_dir_all(root.join(".conductor")).unwrap();
+        std::fs::write(root.join(".conductor/pipeline.toml"), body).unwrap();
+    }
+
+    #[test]
+    fn long_tool_calls_reads_the_worktree_file_else_the_repo_file() {
+        let repo = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        // No file anywhere: the place is held.
+        assert_eq!(
+            long_tool_calls(worktree.path(), repo.path()).unwrap(),
+            LongToolCalls::Hold
+        );
+        // A `[queue]`-only file needs no `base`.
+        write_pipeline_toml(repo.path(), "[queue]\ngive_back_slot_after = \"2m\"\n");
+        assert_eq!(
+            long_tool_calls(worktree.path(), repo.path()).unwrap(),
+            LongToolCalls::GiveBackAfter(Duration::from_secs(120))
+        );
+        // The worktree's file shadows the repo's as a whole, also when it doesn't set it.
+        write_pipeline_toml(worktree.path(), "[queue]\ngive_back_slot_after = \"30s\"\n");
+        assert_eq!(
+            long_tool_calls(worktree.path(), repo.path()).unwrap(),
+            LongToolCalls::GiveBackAfter(Duration::from_secs(30))
+        );
+        write_pipeline_toml(worktree.path(), "[resources]\nverify = \"simulator\"\n");
+        assert_eq!(
+            long_tool_calls(worktree.path(), repo.path()).unwrap(),
+            LongToolCalls::Hold
+        );
+    }
+
+    #[test]
+    fn long_tool_calls_refuses_a_bad_value_naming_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        write_pipeline_toml(root.path(), "[queue]\ngive_back_slot_after = \"5s\"\n");
+        let err = long_tool_calls(root.path(), root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("give_back_slot_after"), "{err}");
+        assert!(err.contains("pipeline.toml"), "{err}");
     }
 }
