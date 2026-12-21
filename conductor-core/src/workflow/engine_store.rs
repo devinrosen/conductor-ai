@@ -728,6 +728,7 @@ mod tests {
                 top_level_only,
                 limit: 1000,
                 offset: 0,
+                exclude_dismissed: false,
             };
             list_workflow_runs_page(&conn.lock().unwrap(), &filter)
                 .unwrap()

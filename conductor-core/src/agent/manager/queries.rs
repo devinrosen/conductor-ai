@@ -62,14 +62,25 @@ impl<'a> AgentManager<'a> {
     }
 
     pub fn list_for_worktree(&self, worktree_id: &str) -> Result<Vec<AgentRun>> {
+        self.list_for_worktree_filtered(worktree_id, false)
+    }
+
+    /// Like [`Self::list_for_worktree`]; with `exclude_dismissed`, also leaves out the agent
+    /// runs that drive a dismissed workflow run (#4078).
+    pub fn list_for_worktree_filtered(
+        &self,
+        worktree_id: &str,
+        exclude_dismissed: bool,
+    ) -> Result<Vec<AgentRun>> {
         let mut runs = query_collect(
             self.conn,
             &format!(
-                "{AGENT_RUN_SELECT} WHERE worktree_id = :worktree_id AND {} \
+                "{AGENT_RUN_SELECT} WHERE worktree_id = :worktree_id AND {} AND {} \
                  ORDER BY started_at DESC",
-                not_dry_run_driver("agent_runs")
+                not_dry_run_driver("agent_runs"),
+                not_dismissed_driver("agent_runs")
             ),
-            named_params! { ":worktree_id": worktree_id },
+            named_params! { ":worktree_id": worktree_id, ":exclude_dismissed": exclude_dismissed },
             row_to_agent_run,
         )?;
         self.populate_plans(&mut runs)?;
@@ -78,6 +89,16 @@ impl<'a> AgentManager<'a> {
 
     /// List all agent runs for a repo (across all its worktrees), newest first.
     pub fn list_for_repo(&self, repo_id: &str) -> Result<Vec<AgentRun>> {
+        self.list_for_repo_filtered(repo_id, false)
+    }
+
+    /// Like [`Self::list_for_repo`]; with `exclude_dismissed`, also leaves out the agent runs
+    /// that drive a dismissed workflow run (#4078).
+    pub fn list_for_repo_filtered(
+        &self,
+        repo_id: &str,
+        exclude_dismissed: bool,
+    ) -> Result<Vec<AgentRun>> {
         // Cannot use AGENT_RUN_SELECT here: the JOIN requires the `a.` alias.
         // NULL for plan is intentional — populated separately via `populate_plans`
         // to avoid loading steps for every row in the JOIN.
@@ -87,11 +108,12 @@ impl<'a> AgentManager<'a> {
                 "SELECT {AGENT_RUN_COLS_A_NULL_PLAN} \
                  FROM agent_runs a \
                  JOIN worktrees w ON a.worktree_id = w.id \
-                 WHERE w.repo_id = :repo_id AND {} \
+                 WHERE w.repo_id = :repo_id AND {} AND {} \
                  ORDER BY a.started_at DESC",
-                not_dry_run_driver("a")
+                not_dry_run_driver("a"),
+                not_dismissed_driver("a")
             ),
-            named_params! { ":repo_id": repo_id },
+            named_params! { ":repo_id": repo_id, ":exclude_dismissed": exclude_dismissed },
             row_to_agent_run,
         )?;
         self.populate_plans(&mut runs)?;
@@ -309,6 +331,15 @@ fn not_dry_run_driver(alias: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM workflow_runs wr \
          WHERE wr.parent_run_id = {alias}.id AND wr.dry_run = 1)"
+    )
+}
+
+/// SQL predicate that, when `:exclude_dismissed` is set, hides the agent runs that drive a
+/// dismissed workflow run (#4078). `alias` qualifies the agent run's `id` column.
+fn not_dismissed_driver(alias: &str) -> String {
+    format!(
+        "(:exclude_dismissed = 0 OR NOT EXISTS (SELECT 1 FROM workflow_runs wd \
+         WHERE wd.parent_run_id = {alias}.id AND wd.dismissed = 1))"
     )
 }
 
@@ -848,6 +879,61 @@ mod tests {
         );
         // Lookup by id still sees the driver.
         assert!(mgr.get_run(&driver.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_list_filtered_drops_drivers_of_dismissed_runs() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+             VALUES ('r2', 'other-repo', '/tmp/other', 'https://github.com/test/other.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+             VALUES ('w3', 'r2', 'feat-other', 'feat/other', '/tmp/ws2/other', 'active', '2024-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+
+        let mgr = AgentManager::new(&conn);
+        let driver_of = |wt: &str, dismissed: bool| {
+            let driver = mgr.create_run(Some(wt), "workflow", None).unwrap();
+            let run = crate::workflow::create_workflow_run(
+                &conn,
+                "wf",
+                Some(wt),
+                &driver.id,
+                false,
+                "manual",
+                None,
+            )
+            .unwrap();
+            crate::workflow::set_dismissed(&conn, &run.id, dismissed).unwrap();
+            driver.id
+        };
+        let dismissed = driver_of("w1", true);
+        let kept = driver_of("w1", false);
+        let other_repo = driver_of("w3", true);
+
+        let ids = |runs: Vec<crate::agent::AgentRun>| -> Vec<String> {
+            runs.into_iter().map(|r| r.id).collect()
+        };
+        let all = ids(mgr.list_for_repo_filtered("r1", false).unwrap());
+        assert!(all.contains(&dismissed) && all.contains(&kept));
+        assert_eq!(
+            ids(mgr.list_for_repo_filtered("r1", true).unwrap()),
+            vec![kept.clone()]
+        );
+        assert_eq!(
+            ids(mgr.list_for_worktree_filtered("w1", true).unwrap()),
+            vec![kept.clone()]
+        );
+        // A dismissed run in another repo is not in this repo's list either way.
+        assert!(!all.contains(&other_repo));
+        assert_eq!(
+            ids(mgr.list_for_repo_filtered("r2", true).unwrap()),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

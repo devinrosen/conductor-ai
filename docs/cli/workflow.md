@@ -20,10 +20,11 @@ Commands:
   validate               Validate a workflow definition (agents, schemas, scripts, gate types, variables)
   resume                 Resume a failed or stalled workflow run
   cancel                 Cancel a running or waiting workflow
+  dismiss                Dismiss an ended workflow run so lists that leave out dismissed runs drop it (`--undo` to clear)
   gate-approve           Approve a pending human gate
   gate-reject            Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
   gate-feedback          Provide feedback and approve a pending human gate
-  purge                  Delete completed, failed, and cancelled workflow runs
+  purge                  Delete completed, failed, stopped and cancelled workflow runs, or only the runs named with `--run`
   template-list          List available workflow templates (built-in scaffolding)
   template-show          Show details of a workflow template
   from-template          Scaffold a new workflow from a built-in template (agent-assisted)
@@ -55,7 +56,7 @@ Options:
 ```text
 List workflow run history for a repository
 
-Usage: conductor workflow runs <REPO> [WORKTREE]
+Usage: conductor workflow runs [OPTIONS] <REPO> [WORKTREE]
 
 Arguments:
   <REPO>
@@ -65,6 +66,9 @@ Arguments:
           Filter by worktree slug, branch or path
 
 Options:
+      --exclude-dismissed
+          Leave out runs dismissed with `conductor workflow dismiss`
+
   -h, --help
           Print help
 ```
@@ -427,6 +431,29 @@ Options:
           Print help
 ```
 
+## conductor workflow dismiss
+
+```text
+Dismiss an ended workflow run so lists that leave out dismissed runs drop it (`--undo` to clear)
+
+Usage: conductor workflow dismiss [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>
+          Workflow run ID
+
+Options:
+      --undo
+          Clear the dismissal
+
+  -h, --help
+          Print help
+
+Only an ended run (completed, failed, stopped, needs_resume or cancelled) can be dismissed.
+The run keeps its status and history. A dismissed run can't be resumed until the dismissal is undone with --undo.
+To delete a run instead, use: conductor workflow purge --run <RUN_ID>
+```
+
 ## conductor workflow gate-approve
 
 ```text
@@ -509,7 +536,7 @@ The answer is refused if that gate was already answered, even when a later gate 
 ## conductor workflow purge
 
 ```text
-Delete completed, failed, and cancelled workflow runs
+Delete completed, failed, stopped and cancelled workflow runs, or only the runs named with `--run`
 
 Usage: conductor workflow purge [OPTIONS]
 
@@ -519,6 +546,9 @@ Options:
 
       --status <STATUS>
           Filter by status: completed, failed, cancelled, stopped, all (default: all terminal)
+
+      --run <RUN_ID>
+          Delete only this ended run (completed, failed, stopped, needs_resume or cancelled) and its child runs. Repeat to name more runs. A live run is refused
 
       --dry-run
           Print what would be deleted without deleting

@@ -289,6 +289,7 @@ fn page_filter<'a>(
         top_level_only: false,
         limit,
         offset,
+        exclude_dismissed: false,
     }
 }
 
@@ -1048,6 +1049,7 @@ fn test_list_workflow_runs_by_repo_id_filtered_with_status() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1088,6 +1090,7 @@ fn test_list_workflow_runs_by_repo_id_filtered_none_returns_all() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1235,6 +1238,7 @@ fn test_list_all_workflow_runs_filtered_paginated_with_status() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1274,6 +1278,7 @@ fn test_list_all_workflow_runs_filtered_paginated_none() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1301,6 +1306,7 @@ fn test_list_all_workflow_runs_filtered_paginated_excludes_inactive_worktrees() 
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1340,6 +1346,7 @@ fn test_list_all_workflow_runs_filtered_paginated_include_inactive() {
             include_inactive: true,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1361,6 +1368,7 @@ fn test_list_all_workflow_runs_filtered_paginated_include_inactive() {
             include_inactive: true,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -1398,6 +1406,7 @@ fn test_list_workflow_runs_by_repo_id_filtered_include_inactive() {
                 include_inactive: false,
                 top_level_only: false,
                 include_dry_run: false,
+                exclude_dismissed: false,
             },
         )
         .unwrap();
@@ -1412,6 +1421,7 @@ fn test_list_workflow_runs_by_repo_id_filtered_include_inactive() {
                 include_inactive: true,
                 top_level_only: false,
                 include_dry_run: false,
+                exclude_dismissed: false,
             },
         )
         .unwrap();
@@ -3661,6 +3671,7 @@ fn test_list_runs_top_level_only_applies_before_pagination() {
             include_inactive: false,
             top_level_only: false,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -3676,6 +3687,7 @@ fn test_list_runs_top_level_only_applies_before_pagination() {
             include_inactive: false,
             top_level_only: true,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -3691,6 +3703,7 @@ fn test_list_runs_top_level_only_applies_before_pagination() {
             include_inactive: false,
             top_level_only: true,
             include_dry_run: false,
+            exclude_dismissed: false,
         },
     )
     .unwrap();
@@ -4293,4 +4306,167 @@ fn cancelling_a_usage_limit_resume_raises_the_wake_counter() {
         )
         .unwrap();
     assert_eq!(status, "cancelled");
+}
+
+// ── dismiss_run and the exclude_dismissed filter (#4078) ──────────────────
+
+fn set_run_status(conn: &rusqlite::Connection, run_id: &str, status: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = ?1 WHERE id = ?2",
+        rusqlite::params![status, run_id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn dismiss_run_accepts_every_ended_status_and_undoes() {
+    let conn = setup_db();
+    for status in [
+        "completed",
+        "failed",
+        "stopped",
+        "needs_resume",
+        "cancelled",
+    ] {
+        let run = create_worktree_run(&conn, "w1");
+        set_run_status(&conn, &run.id, status);
+        let dismissed = crate::workflow::dismiss_run(&conn, &run.id, true).unwrap();
+        assert!(dismissed.dismissed, "{status} run must be dismissable");
+        assert_eq!(dismissed.status.to_string(), status, "status is kept");
+        let undone = crate::workflow::dismiss_run(&conn, &run.id, false).unwrap();
+        assert!(!undone.dismissed, "{status} run must be undismissable");
+        assert_eq!(undone.status.to_string(), status);
+    }
+}
+
+#[test]
+fn dismiss_run_refuses_a_live_run() {
+    let conn = setup_db();
+    for status in ["pending", "running", "waiting", "cancelling"] {
+        let run = create_worktree_run(&conn, "w1");
+        set_run_status(&conn, &run.id, status);
+        let err = crate::workflow::dismiss_run(&conn, &run.id, true).unwrap_err();
+        assert!(
+            matches!(err, crate::error::ConductorError::RunNotDismissable(_)),
+            "{status}: {err}"
+        );
+        assert!(err.to_string().contains(status), "{status}: {err}");
+        let run = crate::workflow::get_workflow_run(&conn, &run.id)
+            .unwrap()
+            .unwrap();
+        assert!(!run.dismissed, "{status} run must stay undismissed");
+    }
+}
+
+#[test]
+fn dismiss_run_unknown_id_is_not_found() {
+    let conn = setup_db();
+    let err = crate::workflow::dismiss_run(&conn, "no-such-run", true).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::ConductorError::WorkflowRunNotFound { .. }
+    ));
+}
+
+#[test]
+fn is_ended_for_dismissal_covers_needs_resume() {
+    use crate::workflow::is_ended_for_dismissal;
+    assert!(is_ended_for_dismissal(&WorkflowRunStatus::NeedsResume));
+    assert!(is_ended_for_dismissal(&WorkflowRunStatus::Completed));
+    assert!(!is_ended_for_dismissal(&WorkflowRunStatus::Running));
+    assert!(!is_ended_for_dismissal(&WorkflowRunStatus::Cancelling));
+}
+
+#[test]
+fn list_workflow_runs_page_exclude_dismissed_drops_only_the_dismissed_run() {
+    let conn = setup_db();
+    let kept = create_worktree_run(&conn, "w1");
+    let gone = create_worktree_run(&conn, "w1");
+    set_run_status(&conn, &kept.id, "failed");
+    set_run_status(&conn, &gone.id, "failed");
+    crate::workflow::dismiss_run(&conn, &gone.id, true).unwrap();
+    let statuses = [WorkflowRunStatus::Failed];
+    let ids = |exclude_dismissed: bool| -> Vec<String> {
+        let f = crate::workflow::WorkflowRunListFilter {
+            exclude_dismissed,
+            ..page_filter(&statuses, false, 50, 0)
+        };
+        crate::workflow::list_workflow_runs_page(&conn, &f)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id.clone())
+            .collect()
+    };
+    let filtered = ids(true);
+    assert!(filtered.contains(&kept.id));
+    assert!(!filtered.contains(&gone.id));
+    let all = ids(false);
+    assert!(all.contains(&kept.id));
+    assert!(all.contains(&gone.id), "the default keeps dismissed runs");
+}
+
+#[test]
+fn scoped_run_lists_exclude_dismissed_only_when_asked() {
+    let conn = setup_db();
+    let kept = create_repo_run(&conn, "r1");
+    let gone = create_repo_run(&conn, "r1");
+    let wt_kept = create_worktree_run(&conn, "w1");
+    let wt_gone = create_worktree_run(&conn, "w1");
+    for id in [&kept.id, &gone.id, &wt_kept.id, &wt_gone.id] {
+        set_run_status(&conn, id, "stopped");
+    }
+    crate::workflow::dismiss_run(&conn, &gone.id, true).unwrap();
+    crate::workflow::dismiss_run(&conn, &wt_gone.id, true).unwrap();
+    let flags = |exclude_dismissed| crate::workflow::RunListFlags {
+        exclude_dismissed,
+        ..Default::default()
+    };
+    let ids = |runs: Vec<ConductorWorkflowRun>| -> Vec<String> {
+        runs.into_iter().map(|r| r.id.clone()).collect()
+    };
+
+    let repo = |x| {
+        ids(crate::workflow::list_workflow_runs_by_repo_id_filtered(
+            &conn,
+            "r1",
+            50,
+            0,
+            None,
+            flags(x),
+        )
+        .unwrap())
+    };
+    assert!(repo(true).contains(&kept.id));
+    assert!(!repo(true).contains(&gone.id));
+    assert!(repo(false).contains(&gone.id));
+
+    let wt = |x| {
+        ids(crate::workflow::list_workflow_runs_filtered_paginated(
+            &conn,
+            "w1",
+            None,
+            50,
+            0,
+            flags(x),
+        )
+        .unwrap())
+    };
+    assert!(wt(true).contains(&wt_kept.id));
+    assert!(!wt(true).contains(&wt_gone.id));
+    assert!(wt(false).contains(&wt_gone.id));
+
+    let all = |x| {
+        ids(crate::workflow::list_all_workflow_runs_filtered_paginated(
+            &conn,
+            None,
+            50,
+            0,
+            flags(x),
+        )
+        .unwrap())
+    };
+    assert!(!all(true).contains(&gone.id));
+    assert!(!all(true).contains(&wt_gone.id));
+    assert!(all(true).contains(&kept.id));
+    assert!(all(false).contains(&gone.id));
 }

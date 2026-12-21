@@ -674,6 +674,48 @@ pub fn set_dismissed(conn: &Connection, run_id: &str, dismissed: bool) -> Result
     Ok(())
 }
 
+/// Whether a run with `status` has ended for dismissal and `purge --run`: a terminal status
+/// (`completed`, `failed`, `stopped`, `cancelled`) or `needs_resume`. A `pending`, `running`,
+/// `waiting` or `cancelling` run is still live.
+pub fn is_ended_for_dismissal(status: &WorkflowRunStatus) -> bool {
+    status.is_terminal() || *status == WorkflowRunStatus::NeedsResume
+}
+
+/// The ended statuses, as the refusals for dismissing and purging a live run list them.
+pub(crate) const ENDED_STATUSES_TEXT: &str =
+    "completed, failed, stopped, needs_resume or cancelled";
+
+/// Set or clear the run's `dismissed` flag and return the run as it now is (#4078).
+///
+/// Dismissing needs an ended run ([`is_ended_for_dismissal`]); a live run is refused with
+/// [`ConductorError::RunNotDismissable`]. Undo (`dismissed == false`) is allowed in any status. The
+/// run keeps its status and history. An unknown id gives
+/// [`ConductorError::WorkflowRunNotFound`].
+pub fn dismiss_run(
+    conn: &Connection,
+    run_id: &str,
+    dismissed: bool,
+) -> Result<ConductorWorkflowRun> {
+    let run = super::queries::get_workflow_run(conn, run_id)?.ok_or_else(|| {
+        ConductorError::WorkflowRunNotFound {
+            id: run_id.to_string(),
+        }
+    })?;
+    if dismissed && !is_ended_for_dismissal(&run.status) {
+        return Err(ConductorError::RunNotDismissable(format!(
+            "cannot dismiss run '{run_id}': status is '{}'; only an ended run \
+             ({ENDED_STATUSES_TEXT}) can be dismissed. Cancel a live run first.",
+            run.status
+        )));
+    }
+    set_dismissed(conn, run_id, dismissed)?;
+    super::queries::get_workflow_run(conn, run_id)?.ok_or_else(|| {
+        ConductorError::WorkflowRunNotFound {
+            id: run_id.to_string(),
+        }
+    })
+}
+
 /// What [`fail_workflow_run`] did to the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedRunWrite {

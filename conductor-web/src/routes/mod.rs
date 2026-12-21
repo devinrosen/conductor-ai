@@ -89,6 +89,10 @@ pub fn api_router() -> Router<AppState> {
             post(workflows::cancel_workflow),
         )
         .route(
+            "/api/workflows/runs/{id}/dismiss",
+            post(workflows::dismiss_workflow_run),
+        )
+        .route(
             "/api/workflows/runs/{id}/resume",
             post(workflows::resume_workflow_endpoint),
         )

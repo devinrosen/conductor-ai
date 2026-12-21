@@ -61,6 +61,7 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_take_over_session",
     "conductor_set_base_branch",
     "conductor_cancel_run",
+    "conductor_dismiss_run",
     // Blocks by design until the run finishes or times out, so it must not get the read timeout.
     "conductor_wait_run",
     "conductor_resume_run",
@@ -369,6 +370,8 @@ fn all_tools() -> Vec<Tool> {
              Pass top_level_only=true to hide child runs. \
              Dry runs (`conductor workflow validate --dry-run` smokes and runs started with dry_run) and their \
              child runs are hidden unless include_dry_run=true; each dry-run row shows dry_run: true. \
+             Runs dismissed with conductor_dismiss_run stay in and show dismissed: true, unless \
+             exclude_dismissed=true leaves them out. \
              For full step detail and conversation log on a specific run, read the `conductor://run/{run_id}` resource.",
             schema_typed(&[
                 (
@@ -412,6 +415,12 @@ fn all_tools() -> Vec<Tool> {
                     "include_dry_run",
                     "boolean",
                     "Include dry-run runs (validate --dry-run smokes and runs started with dry_run) and their child runs (default false)",
+                    false,
+                ),
+                (
+                    "exclude_dismissed",
+                    "boolean",
+                    "Leave out runs dismissed with conductor_dismiss_run (default false)",
                     false,
                 ),
             ]),
@@ -687,6 +696,23 @@ fn all_tools() -> Vec<Tool> {
              the run is marked cancelled. A run that failed on a usage limit and is waiting \
              to resume (it has a resume time) can be cancelled too: its waiter is stopped.",
             schema(&[("run_id", "Workflow run ID to cancel", true)]),
+        ),
+        Tool::new(
+            "conductor_dismiss_run",
+            "Dismiss an ended workflow run (completed, failed, stopped, needs_resume or cancelled), \
+             so run lists that leave out dismissed runs drop it. A pending, running, waiting or \
+             cancelling run is refused. The run keeps its status and history. A dismissed run \
+             can't be resumed until the dismissal is undone with undo=true. \
+             conductor_list_runs with exclude_dismissed=true leaves it out.",
+            schema_typed(&[
+                ("run_id", "string", "Workflow run ID to dismiss", true),
+                (
+                    "undo",
+                    "boolean",
+                    "Clear the dismissal instead (default false)",
+                    false,
+                ),
+            ]),
         ),
         Tool::new(
             "conductor_list_workflows",
@@ -1782,6 +1808,7 @@ pub(super) fn dispatch_tool(
         "conductor_take_over_session" => worktrees::tool_take_over_session(conductor, args),
         "conductor_set_base_branch" => worktrees::tool_set_base_branch(conductor, args),
         "conductor_cancel_run" => runs::tool_cancel_run(conductor, args),
+        "conductor_dismiss_run" => runs::tool_dismiss_run(conductor, args),
         "conductor_wait_run" => runs::tool_wait_run(conductor, args, progress),
         "conductor_list_workflows" => workflows::tool_list_workflows(conductor, args),
         "conductor_list_repos" => repos::tool_list_repos(conductor),
