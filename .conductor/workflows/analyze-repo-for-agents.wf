@@ -14,7 +14,7 @@ workflow analyze-repo-for-agents {
   }
 
   script collect-file-sizes {
-    run = ".conductor/scripts/collect-file-sizes.sh"
+    run = ".conductor/scripts/collect-file-sizes"
     env = { FOCUS = "{{focus}}" THRESHOLD_LINES = "{{threshold_lines}}" }
   }
   call identify-large-files

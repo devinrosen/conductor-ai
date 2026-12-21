@@ -23,7 +23,7 @@ workflow lint-fix {
   }
 
   script analyze-lint {
-    run = ".conductor/scripts/analyze-lint.sh"
+    run = ".conductor/scripts/analyze-lint"
   }
 
   // Each iteration fixes, then re-analyzes, so the `while` condition reflects
@@ -40,13 +40,13 @@ workflow lint-fix {
       }
 
       script reanalyze-lint {
-        run = ".conductor/scripts/analyze-lint.sh"
+        run = ".conductor/scripts/analyze-lint"
       }
     } while reanalyze-lint.has_lint_errors
 
     // The last step only after a successful fix: emits lint_fixed.
     script lint-fix-done {
-      run = ".conductor/scripts/lint-fix-done.sh"
+      run = ".conductor/scripts/lint-fix-done"
     }
   }
 }

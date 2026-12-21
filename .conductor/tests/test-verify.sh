@@ -1231,4 +1231,32 @@ assert_eq "fail" "$(build_status)" "build status"
 assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "skipped" and .summary == "not run: cargo build failed"'
 assert_eq "" "$(tw_calls)" "test_when runs"
 
+# verify.sh runs from the base here ($SCRIPTS' own .conductor), with the override in a repo layer.
+case_begin "a repo layer's smoke-workflows override runs from a base verify.sh, with the layer variables (#4127)"
+new_repo "$PASSING"
+layer=$(scratch_dir)
+mkdir -p "$layer/scripts"
+cat > "$layer/scripts/smoke-workflows.py" <<'STUB'
+#!/usr/bin/env bash
+jq -n --arg d "${CONDUCTOR_PIPELINE_BASE:-unset}|${CONDUCTOR_PIPELINE_REPO:-unset}" \
+  '{smokes: [{workflow: "from-override", reason: "changed", status: "pass", run_id: "", detail: $d}]}'
+STUB
+chmod +x "$layer/scripts/smoke-workflows.py"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+base_layer=$(dirname "$SCRIPTS")
+run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_PIPELINE_BASE="$base_layer" CONDUCTOR_PIPELINE_REPO="$layer"
+assert_exit 0
+assert_eq "pass" "$(smoke_status)" "smokes status"
+assert_jq ".smokes[0].workflow == \"from-override\" and .smokes[0].detail == \"$base_layer|$layer\""
+
+case_begin "two repo files for smoke-workflows fail the smokes check, naming both (#4127)"
+new_repo "$PASSING"
+cp "$layer/scripts/smoke-workflows.py" "$layer/scripts/smoke-workflows.sh"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_PIPELINE_BASE="$base_layer" CONDUCTOR_PIPELINE_REPO="$layer"
+assert_marker has_failures
+assert_eq "fail" "$(smoke_status)" "smokes status"
+assert_context_contains "smoke-workflows.py"
+assert_context_contains "smoke-workflows.sh"
+
 finish

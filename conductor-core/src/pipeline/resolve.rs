@@ -29,7 +29,7 @@ use super::base::{
     BASE_DIR_ENV,
 };
 use super::pin::{compare_versions, read_pin};
-use super::read_repo_tree;
+use super::{read_repo_tree, script_override_candidates};
 use crate::error::{ConductorError, Result};
 
 /// A pinned base that a run resolved.
@@ -807,14 +807,24 @@ fn locate_with(
     }
 }
 
-/// Pipeline paths present both in the base and in the worktree or repo.
+/// The worktree's or repo's pipeline files that override a base file: the same path, or for a
+/// base script the same name with another ending (`scripts/verify.py` for the base's
+/// `scripts/verify.sh`, see [`script_override_candidates`]). Each layer is matched on its own,
+/// and two files for one base script are both listed: the run's step lookup reports that when
+/// a step uses the script, so a run that never does isn't stopped here.
 fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Result<Vec<String>> {
     let base_files = keys_of(base_path)?;
-    let mut mine = keys_of(working_dir)?;
+    let mut layers = vec![keys_of(working_dir)?];
     if !repo_layer_is_worktree(working_dir, repo_path) {
-        mine.extend(keys_of(repo_path)?);
+        layers.push(keys_of(repo_path)?);
     }
-    Ok(mine.intersection(&base_files).cloned().collect())
+    let mut found = BTreeSet::new();
+    for mine in &layers {
+        for key in &base_files {
+            found.extend(script_override_candidates(key, &base_files, mine));
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 /// The pipeline file paths under `<root>/.conductor`; empty when the root has none.
@@ -1468,6 +1478,39 @@ mod worktree_layer_tests {
         assert_eq!(
             RunPipeline::pinned_version(wt.path(), checkout.path()).unwrap(),
             Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn overrides_record_a_script_in_another_language() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(
+            cache.path(),
+            "9.9.9",
+            &[
+                ("scripts/a.sh", "a"),
+                ("scripts/b.sh", "b"),
+                ("scripts/lib-c.sh", "c"),
+            ],
+        );
+        let base = cache.path().join("9.9.9");
+        let checkout = tree(None, &[]);
+        let wt = tree(
+            None,
+            &[
+                ("scripts/b.py", "mine"),
+                ("scripts/lib-c.py", "not a library override"),
+            ],
+        );
+        assert_eq!(
+            overrides_of(&base, wt.path(), checkout.path()).unwrap(),
+            vec!["scripts/b.py".to_string()]
+        );
+        // Two files for one script are both recorded, not an error.
+        let two = tree(None, &[("scripts/b.py", "mine"), ("scripts/b.sh", "mine")]);
+        assert_eq!(
+            overrides_of(&base, two.path(), checkout.path()).unwrap(),
+            vec!["scripts/b.py".to_string(), "scripts/b.sh".to_string()]
         );
     }
 

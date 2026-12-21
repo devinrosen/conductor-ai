@@ -186,4 +186,17 @@ assert_exit 0
 assert_marker has_replies
 assert_jq '.replies | map(.id) == [21]'
 
+case_begin "fetch-change-requests: two repo files for fetch-pr-replies are named on stderr (#4127)"
+new_case
+twice=$(scratch_dir)
+mkdir -p "$twice/scripts"
+cp "$SCRIPTS/fetch-pr-replies.sh" "$twice/scripts/"
+cp "$SCRIPTS/fetch-pr-replies.sh" "$twice/scripts/fetch-pr-replies.py"
+run_script fetch-change-requests.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 \
+  CONDUCTOR_PIPELINE_BASE="$(dirname "$SCRIPTS")" CONDUCTOR_PIPELINE_REPO="$twice"
+assert_exit 0
+assert_stderr_contains "fetch-pr-replies.py"
+assert_stderr_contains "fetch-pr-replies.sh"
+assert_context_contains "Could not read PR replies"
+
 finish

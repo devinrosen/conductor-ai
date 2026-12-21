@@ -101,12 +101,12 @@ else
 fi
 
 SMOKE_SCRIPT="${RELEASE_SMOKE_SCRIPT:-}"
-[ -n "${SMOKE_SCRIPT}" ] || SMOKE_SCRIPT=$(lib_path smoke-workflows.sh) || exit 1
+[ -n "${SMOKE_SCRIPT}" ] || SMOKE_SCRIPT=$(lib_path smoke-workflows) || exit 1
 ERR=$(mktemp "${TMPDIR:-/tmp}/release_smokes.XXXXXX")
 trap 'rm -f "${ERR}"' EXIT
 OUT=$(printf '%s\n' .conductor/workflows/ticket-to-pr.wf .conductor/workflows/iterate-pr.wf \
   .conductor/workflows/review-pr.wf .conductor/workflows/verify-and-merge.wf \
-  | bash "${SMOKE_SCRIPT}" 2>"${ERR}")
+  | lib_run "${SMOKE_SCRIPT}" 2>"${ERR}")
 RC=$?
 if ! jq -e '(.smokes | type) == "array"' >/dev/null 2>&1 <<< "${OUT}"; then
   tail -n 20 "${ERR}" >&2

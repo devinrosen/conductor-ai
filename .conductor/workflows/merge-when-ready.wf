@@ -24,7 +24,7 @@ workflow merge-when-ready {
   }
 
   script merge-and-close {
-    run = ".conductor/scripts/merge-and-close.sh"
+    run = ".conductor/scripts/merge-and-close"
     as  = "merger"
     env = { TICKET_NUMBER = "{{ticket_source_id}}" }
   }

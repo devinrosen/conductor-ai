@@ -239,6 +239,20 @@ if ! grep -q 'cargo' "$REPO_ROOT/.conductor/prompts/developer-context.md" 2>/dev
   fail "conductor-ai's own developer-context.md lost its cargo rules"
 fi
 
+# script_exists PATH — PATH exists, or (#4127) PATH has no ending and exactly one PATH.<ending>
+# file exists, the way a workflow's `run` and lib_path find a script named without its ending.
+script_exists() {
+  local path="$1" f n=0
+  [ -e "$path" ] && return 0
+  case "$(basename "$path")" in *.*) return 1 ;; esac
+  for f in "$path".*; do
+    [ -f "$f" ] || continue
+    case "${f#"$path".}" in *.*) continue ;; esac
+    n=$((n + 1))
+  done
+  [ "$n" -eq 1 ]
+}
+
 # check_base_refs DIR — static check that every workflow in DIR/.conductor refers only to
 # files DIR/.conductor contains. Prints one line per dangling reference. Optional calls
 # (`call workflow hook-x { optional = true }`) are skipped: they are hook points a repo fills.
@@ -272,7 +286,7 @@ check_base_refs() {
           fi ;;
       esac
       for p in $(printf '%s\n' "$line" | grep -oE 'run[[:space:]]*=[[:space:]]*"\.conductor/[^"]*"' | sed -E 's/^[^"]*"\.conductor\///; s/"$//'); do
-        [ -e "$root/$p" ] || echo "$wf: run $p -> $p"
+        script_exists "$root/$p" || echo "$wf: run $p -> $p"
       done
       for name in $(printf '%s\n' "$line" | grep -oE '(^|[[:space:]{])workflow[[:space:]]*=[[:space:]]*"[^"]*"' | sed -E 's/^[^"]*"//; s/"$//'); do
         [ -f "$root/workflows/$name.wf" ] || echo "$wf: workflow $name -> workflows/$name.wf"
@@ -291,8 +305,9 @@ check_base_refs() {
   for f in "$root"/scripts/*.sh; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = lib-path.sh ] && continue
-    for name in $(grep -v 'lib_path-optional' "$f" | grep -oE 'lib_path [a-z][a-z0-9.-]*\.sh' | sed 's/^lib_path //' | sort -u); do
-      [ -f "$root/scripts/$name" ] || echo "$(basename "$f"): lib_path $name -> scripts/$name"
+    for name in $(grep -v 'lib_path-optional' "$f" | grep -vE '^[[:space:]]*#' \
+        | grep -oE 'lib_path [a-z][a-z0-9.-]*' | sed 's/^lib_path //' | sort -u); do
+      script_exists "$root/scripts/$name" || echo "$(basename "$f"): lib_path $name -> scripts/$name"
     done
   done
 }
@@ -385,6 +400,24 @@ got=$(check_base_refs "$refs")
 case "$got" in *"workflows/missing.wf"*) ;; *) fail "dangling call before an optional one not reported: $got" ;; esac
 case "$got" in *"workflows/missing-block.wf"*) ;; *) fail "dangling block call not reported: $got" ;; esac
 case "$got" in *"hook-y"*|*"hook-z"*) fail "optional calls reported: $got" ;; esac
+
+case_begin "check_base_refs resolves a run and a lib_path named without the ending (#4127)"
+new_refs_fixture
+cat > "$refs/.conductor/workflows/w.wf" <<'EOF2'
+workflow w {
+  script s {
+    run = ".conductor/scripts/ok"
+  }
+  script t {
+    run = ".conductor/scripts/missing"
+  }
+}
+EOF2
+printf 'lib_run "$(lib_path ok)"\nlib_run "$(lib_path nope)"\n# lib_path commented\n' > "$refs/.conductor/scripts/user.sh"
+got=$(check_base_refs "$refs")
+case "$got" in *"run scripts/missing -> scripts/missing"*) ;; *) fail "dangling ending-less run not reported: $got" ;; esac
+case "$got" in *"lib_path nope -> scripts/nope"*) ;; *) fail "dangling ending-less lib_path not reported: $got" ;; esac
+case "$got" in *"scripts/ok"*|*"commented"*) fail "resolving or commented names reported: $got" ;; esac
 
 case_begin "check_base_refs reports a lib_path of a file the base lacks"
 new_refs_fixture

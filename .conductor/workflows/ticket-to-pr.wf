@@ -29,7 +29,7 @@ workflow ticket-to-pr {
   // hook-context, so it doesn't shift resume's occurrence matching of the hook-context steps
   // below. Ticket values a run doesn't have arrive as "" (pipeline/README.md, Hooks).
   script hook-context-start {
-    run = ".conductor/scripts/hook-context.sh"
+    run = ".conductor/scripts/hook-context"
     env = {
       PRIOR_CONTEXTS = "{{prior_contexts}}"
       PR_NUMBER      = "{{pr_number}}"
@@ -73,7 +73,7 @@ workflow ticket-to-pr {
   // unchanged, so resume's occurrence matching is unaffected.
   if plan.already_fixed {
     script report-already-fixed {
-      run = ".conductor/scripts/report-already-fixed.sh"
+      run = ".conductor/scripts/report-already-fixed"
       env = {
         PRIOR_OUTPUT        = "{{prior_output}}"
         TICKET_SOURCE_TYPE  = "{{ticket_source_type}}"
@@ -89,7 +89,7 @@ workflow ticket-to-pr {
     // default nobody chose (#3128). The answer reaches implement as gate_feedback.
     if plan.needs_decision {
       script show-plan-decisions {
-        run = ".conductor/scripts/show-plan-decisions.sh"
+        run = ".conductor/scripts/show-plan-decisions"
         env = { PRIOR_OUTPUT = "{{prior_output}}" }
       }
       gate human_review {
@@ -119,7 +119,7 @@ workflow ticket-to-pr {
     }
 
     script fmt-fix-pre-verify {
-      run = ".conductor/scripts/fmt-fix.sh"
+      run = ".conductor/scripts/fmt-fix"
       env = {
         FMT_FIX_ALLOW_FAILURE = "1"
       }
@@ -129,7 +129,7 @@ workflow ticket-to-pr {
     // doesn't test, pending insta snapshots) goes to fix-precheck with the
     // compiler output or snapshot diffs before verify runs (#3238).
     script precheck-tests {
-      run = ".conductor/scripts/precheck-tests.sh"
+      run = ".conductor/scripts/precheck-tests"
       env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
     }
 
@@ -142,7 +142,7 @@ workflow ticket-to-pr {
         as      = "developer"
       }
       script fmt-fix-post-precheck {
-        run = ".conductor/scripts/fmt-fix.sh"
+        run = ".conductor/scripts/fmt-fix"
         env = {
           FMT_FIX_ALLOW_FAILURE = "1"
         }
@@ -156,7 +156,7 @@ workflow ticket-to-pr {
     call workflow lint-fix
 
     script fmt-fix {
-      run = ".conductor/scripts/fmt-fix.sh"
+      run = ".conductor/scripts/fmt-fix"
     }
 
 
@@ -167,7 +167,7 @@ workflow ticket-to-pr {
     // named the same before every hook: each run re-exports every field, so the latest wins,
     // and resume matches repeated names by occurrence.
     script hook-context {
-      run = ".conductor/scripts/hook-context.sh"
+      run = ".conductor/scripts/hook-context"
       env = {
         PRIOR_CONTEXTS = "{{prior_contexts}}"
         PR_NUMBER      = "{{pr_number}}"
@@ -191,7 +191,7 @@ workflow ticket-to-pr {
       }
     }
     script push-and-pr {
-      run = ".conductor/scripts/push-and-pr.sh"
+      run = ".conductor/scripts/push-and-pr"
       as  = "developer"
       env = {
         FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
@@ -212,7 +212,7 @@ workflow ticket-to-pr {
       // the end, after review and any merge. Skipped when absent.
       // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
       script hook-context {
-        run = ".conductor/scripts/hook-context.sh"
+        run = ".conductor/scripts/hook-context"
         env = {
           PRIOR_CONTEXTS = "{{prior_contexts}}"
           PR_NUMBER      = "{{pr_number}}"
@@ -274,7 +274,7 @@ workflow ticket-to-pr {
         }
 
         script merge-and-close {
-          run = ".conductor/scripts/merge-and-close.sh"
+          run = ".conductor/scripts/merge-and-close"
           as  = "merger"
           env = { TICKET_NUMBER = "{{ticket_source_id}}" }
         }
@@ -284,7 +284,7 @@ workflow ticket-to-pr {
       // iterated (and merged, when auto_merge is set). Skipped when no layer has one.
       // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
       script hook-context {
-        run = ".conductor/scripts/hook-context.sh"
+        run = ".conductor/scripts/hook-context"
         env = {
           PRIOR_CONTEXTS = "{{prior_contexts}}"
           PR_NUMBER      = "{{pr_number}}"

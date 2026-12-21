@@ -1309,6 +1309,19 @@ run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 1
 assert_stderr_contains "a person must approve"
 
+case_begin "sign-off rule: a review-pipeline script in another language (submit-review.py) counts (#4127)"
+new_commit_case .conductor/scripts/submit-review.py
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+assert_stderr_contains ".conductor/scripts/submit-review.py"
+
+case_begin "sign-off rule: a backup of a review-pipeline script (submit-review.sh.bak) does not count"
+new_commit_case .conductor/scripts/submit-review.sh.bak
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+
 case_begin "sign-off rule: a pipeline file that only a base merge brought in does not count (#3610)"
 new_case
 git checkout -q main && commit_file "$repo" .conductor/agents/review-foo.md base "base pipeline change" && git push -q origin main:release/0.22.2 && git checkout -q feature

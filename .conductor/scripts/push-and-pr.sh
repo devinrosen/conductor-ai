@@ -56,7 +56,7 @@ pr_title=$(git log --reverse --no-merges --format=%s "origin/$base..HEAD" | sed 
 # pr-body.sh builds it from PRIOR_CONTEXTS; without usable contexts, fall back to
 # --fill (the commits' bodies), as before.
 build_pr_body() {
-  bash "$(lib_path pr-body.sh)"
+  lib_run "$(lib_path pr-body)"
 }
 
 # Warn (never fail) when the contexts can't be read, separately from the
@@ -76,7 +76,7 @@ rm -f "$pr_body_err"
 # The plan gate's decisions, exported as plan_decisions so review-pr shows them to every
 # reviewer (#3484). Same text as the PR body's ## Decisions section. Never fails the step.
 plan_decisions=""
-if ! plan_decisions=$(PR_BODY_SECTION=decisions bash "$(lib_path pr-body.sh)" 2>/dev/null); then
+if ! plan_decisions=$(script=$(lib_path pr-body) && PR_BODY_SECTION=decisions lib_run "${script}" 2>/dev/null); then
   echo "WARNING: could not build the plan decisions for review-pr; reviewers will not see them" >&2
   plan_decisions=""
 fi

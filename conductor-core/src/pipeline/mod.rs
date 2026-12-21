@@ -91,7 +91,7 @@ pub use verify_plan::{
     CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -149,7 +149,13 @@ impl BaseSource {
 /// A file present on both sides with different content.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Override {
+    /// The repo's file, relative to `.conductor/`.
     pub path: String,
+    /// The base's file this one overrides, when its name differs from [`path`](Self::path):
+    /// a repo's `scripts/verify.py` overrides the base's `scripts/verify.sh` (#4127). See
+    /// [`script_override_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
     /// Lines added going from the reference to the repo's copy.
     pub added: usize,
     /// Lines removed going from the reference to the repo's copy.
@@ -169,6 +175,21 @@ pub struct Override {
 }
 
 impl Override {
+    /// The base's file this one overrides: [`base_path`](Self::base_path), else
+    /// [`path`](Self::path).
+    pub fn base_key(&self) -> &str {
+        self.base_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The path as shown in lists: `scripts/verify.py (overrides scripts/verify.sh)` when the
+    /// names differ, else the path.
+    pub fn path_label(&self) -> String {
+        match &self.base_path {
+            Some(base) => format!("{} (overrides {base})", self.path),
+            None => self.path.clone(),
+        }
+    }
+
     /// The diff size as shown in lists: `binary` or `+<added> -<removed>`.
     pub fn size_label(&self) -> String {
         if self.binary {
@@ -214,12 +235,7 @@ impl DriftReport {
         base_commit: String,
         base_source: BaseSource,
         base_checksum: Option<String>,
-        (unchanged, overrides, missing, repo_only): (
-            Vec<String>,
-            Vec<Override>,
-            Vec<String>,
-            Vec<String>,
-        ),
+        (unchanged, overrides, missing, repo_only): Comparison,
     ) -> Self {
         let mut report = DriftReport {
             repo_path: repo_root.display().to_string(),
@@ -440,28 +456,109 @@ fn read_blobs(
     Ok(())
 }
 
+/// Whether `ending` is one of runkon's script endings, compared case-insensitively.
+fn is_script_ending(ending: &str) -> bool {
+    runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str())
+}
+
+/// The name without the ending of a base script a repo may override in any language (#4127):
+/// a key `scripts/<stem>.<ending>` directly under `scripts/`, whose ending is one segment in
+/// [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS) and whose stem has no `.` and isn't
+/// a library's (`lib-*`): libraries are sourced by their full name. `None` for any other key.
+fn overridable_script_stem(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("scripts/")?;
+    if name.contains('/') {
+        return None;
+    }
+    let (stem, ending) = name.split_once('.')?;
+    if stem.is_empty() || stem.starts_with("lib-") || ending.contains('.') {
+        return None;
+    }
+    is_script_ending(ending).then_some(stem)
+}
+
+/// The repo files (keys of `repo`) that override the base's file `key`, the way a run finds a
+/// script named without its ending (#4127). A base script `scripts/<stem>.<ending>` (see
+/// [`overridable_script_stem`]) is overridden by the repo's `scripts/<stem>` when it has one,
+/// else by each `scripts/<stem>.<e>` with `e` a script ending, leaving out another file of the
+/// base's own (`base` holds the base's keys). Any other key is overridden only by itself.
+/// More than one result means the repo has two overrides of one script.
+pub fn script_override_candidates(
+    key: &str,
+    base: &BTreeSet<String>,
+    repo: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(stem) = overridable_script_stem(key) else {
+        return repo.get(key).cloned().into_iter().collect();
+    };
+    let exact = format!("scripts/{stem}");
+    if repo.contains(&exact) {
+        return vec![exact];
+    }
+    let prefix = format!("{exact}.");
+    repo.range(prefix.clone()..)
+        .take_while(|k| k.starts_with(&prefix))
+        .filter(|k| {
+            let ending = &k[prefix.len()..];
+            !ending.contains(['.', '/']) && is_script_ending(ending)
+        })
+        .filter(|k| k.as_str() == key || !base.contains(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The error for two or more repo files that override the base's `key`.
+fn two_overrides_error(key: &str, files: &[String]) -> ConductorError {
+    let named: Vec<String> = files.iter().map(|f| format!("`.conductor/{f}`")).collect();
+    let (last, rest) = named.split_last().expect("two or more files");
+    ConductorError::InvalidInput(format!(
+        "{} and {last} both override the base's {key}; keep one",
+        rest.join(", ")
+    ))
+}
+
+/// The four lists of a [`compare`]: `(unchanged, overrides, missing, repo_only)`.
+pub type Comparison = (Vec<String>, Vec<Override>, Vec<String>, Vec<String>);
+
 /// Categorize files. Returns `(unchanged, overrides, missing, repo_only)`, each sorted.
-pub fn compare(
-    reference: &FileTree,
-    repo: &FileTree,
-) -> (Vec<String>, Vec<Override>, Vec<String>, Vec<String>) {
+///
+/// A base script is matched to the repo's file of the same name with any one script ending
+/// (see [`script_override_candidates`]): the repo's `scripts/verify.py` is an override of the
+/// base's `scripts/verify.sh`, with [`Override::base_path`] set, and `unchanged` lists the
+/// repo's file. Two repo files for one base script are an error that names both.
+pub fn compare(reference: &FileTree, repo: &FileTree) -> Result<Comparison> {
+    let base_keys: BTreeSet<String> = reference.keys().cloned().collect();
+    let repo_keys: BTreeSet<String> = repo.keys().cloned().collect();
     let mut unchanged = Vec::new();
     let mut overrides = Vec::new();
     let mut missing = Vec::new();
-    let mut repo_only = Vec::new();
+    let mut used = BTreeSet::new();
     for (path, base) in reference {
-        match repo.get(path) {
-            None => missing.push(path.clone()),
-            Some(mine) if mine == base => unchanged.push(path.clone()),
-            Some(mine) => overrides.push(diff_stat(path, base, mine)),
+        let candidates = script_override_candidates(path, &base_keys, &repo_keys);
+        let mine_path = match candidates.as_slice() {
+            [] => {
+                missing.push(path.clone());
+                continue;
+            }
+            [one] => one,
+            many => return Err(two_overrides_error(path, many)),
+        };
+        used.insert(mine_path.clone());
+        let mine = &repo[mine_path];
+        if mine == base {
+            unchanged.push(mine_path.clone());
+        } else {
+            let mut o = diff_stat(mine_path, base, mine);
+            if mine_path != path {
+                o.base_path = Some(path.clone());
+            }
+            overrides.push(o);
         }
     }
-    for path in repo.keys() {
-        if !reference.contains_key(path) {
-            repo_only.push(path.clone());
-        }
-    }
-    (unchanged, overrides, missing, repo_only)
+    let repo_only = repo_keys.difference(&used).cloned().collect();
+    unchanged.sort();
+    overrides.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((unchanged, overrides, missing, repo_only))
 }
 
 fn diff_stat(path: &str, base: &[u8], mine: &[u8]) -> Override {
@@ -500,7 +597,9 @@ pub const MAX_BASE_DIFF_CHARS: usize = 4000;
 /// Mark each override whose base copy changed between `old_tree` (the base at `from`) and
 /// `new_tree` (the reference, at `to`): its bytes differ, or `old_tree` lacks the path (the
 /// base added the file since `from`). A marked override gets the base's diff, capped (see
-/// [`base_diff`]). An override whose path `new_tree` lacks is left alone.
+/// [`base_diff`]). An override whose base file `new_tree` lacks is left alone. The base's
+/// file is [`Override::base_key`], so a repo's `verify.py` is marked when the base's
+/// `verify.sh` changed.
 pub fn mark_base_changes(
     overrides: &mut [Override],
     old_tree: &FileTree,
@@ -509,15 +608,16 @@ pub fn mark_base_changes(
     to: &str,
 ) {
     for o in overrides.iter_mut() {
-        let Some(new) = new_tree.get(&o.path) else {
+        let key = o.base_key().to_string();
+        let Some(new) = new_tree.get(&key) else {
             continue;
         };
-        let old = old_tree.get(&o.path);
+        let old = old_tree.get(&key);
         if old == Some(new) {
             continue;
         }
         o.base_changed = true;
-        o.base_diff = base_diff(&o.path, old.map(Vec::as_slice), new, from, to);
+        o.base_diff = base_diff(&key, old.map(Vec::as_slice), new, from, to);
     }
 }
 
@@ -777,7 +877,7 @@ pub fn drift_against_base(
 ) -> Result<(DriftReport, FileTree)> {
     let repo_tree = read_repo_tree(repo_root)?;
     let base_tree = read_repo_tree(&fetched.path)?;
-    let comparison = compare(&base_tree, &repo_tree);
+    let comparison = compare(&base_tree, &repo_tree)?;
     let report = DriftReport::from_comparison(
         repo_root,
         fetched.version.clone(),
@@ -801,7 +901,7 @@ pub fn drift(
     let repo_tree = read_repo_tree(repo_root)?;
     let (git_dir, source) = resolve_base_source(source_checkout, base_ref, cache_dir, clone_url)?;
     let (commit, ref_tree) = read_ref_tree(&git_dir, base_ref)?;
-    let comparison = compare(&ref_tree, &repo_tree);
+    let comparison = compare(&ref_tree, &repo_tree)?;
     let report = DriftReport::from_comparison(
         repo_root,
         base_ref.to_string(),
@@ -866,7 +966,7 @@ mod tests {
             ("d", &[0xfe]),
             ("z", b""),
         ]);
-        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo);
+        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
         assert_eq!(unchanged, ["a"]);
         assert_eq!(missing, ["c"]);
         assert_eq!(repo_only, ["z"]);
@@ -889,6 +989,106 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn compare_matches_a_script_in_another_language() {
+        let reference = tree(&[
+            ("scripts/verify.sh", b"base\n"),
+            ("scripts/same.sh", b"same\n"),
+            ("workflows/t.wf", b"wf\n"),
+        ]);
+        let repo = tree(&[
+            ("scripts/verify.py", b"mine\n"),
+            ("scripts/same.rb", b"same\n"),
+            ("workflows/t.py", b"not a script override\n"),
+        ]);
+        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
+        assert_eq!(unchanged, ["scripts/same.rb"]);
+        assert_eq!(missing, ["workflows/t.wf"]);
+        assert_eq!(repo_only, ["workflows/t.py"]);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].path, "scripts/verify.py");
+        assert_eq!(overrides[0].base_path.as_deref(), Some("scripts/verify.sh"));
+        assert_eq!(overrides[0].base_key(), "scripts/verify.sh");
+        assert_eq!(
+            overrides[0].path_label(),
+            "scripts/verify.py (overrides scripts/verify.sh)"
+        );
+        // The exact name leaves base_path out of the JSON.
+        let (_, exact, _, _) =
+            compare(&reference, &tree(&[("scripts/verify.sh", b"mine\n")])).unwrap();
+        assert_eq!(exact[0].base_path, None);
+        let json = serde_json::to_value(&exact[0]).unwrap();
+        assert!(json.get("base_path").is_none(), "{json}");
+    }
+
+    #[test]
+    fn compare_two_overrides_of_one_script_is_an_error_naming_both() {
+        let reference = tree(&[("scripts/verify.sh", b"base\n")]);
+        let repo = tree(&[("scripts/verify.sh", b"a\n"), ("scripts/verify.py", b"b\n")]);
+        let err = compare(&reference, &repo).unwrap_err().to_string();
+        assert!(err.contains("`.conductor/scripts/verify.py`"), "{err}");
+        assert!(err.contains("`.conductor/scripts/verify.sh`"), "{err}");
+        assert!(err.contains("scripts/verify.sh; keep one"), "{err}");
+    }
+
+    #[test]
+    fn compare_keeps_libraries_backups_and_other_files_exact() {
+        let reference = tree(&[
+            ("scripts/lib-x.sh", b"lib\n"),
+            ("scripts/run.sh", b"run\n"),
+            ("agents/a.md", b"a\n"),
+        ]);
+        let repo = tree(&[
+            ("scripts/lib-x.py", b"lib\n"),
+            ("scripts/run.sh.bak", b"run\n"),
+            ("scripts/.run.sh", b"run\n"),
+            ("scripts/run.md", b"run\n"),
+            ("agents/a.txt", b"a\n"),
+        ]);
+        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
+        assert!(
+            unchanged.is_empty() && overrides.is_empty(),
+            "{unchanged:?} {overrides:?}"
+        );
+        assert_eq!(
+            missing,
+            ["agents/a.md", "scripts/lib-x.sh", "scripts/run.sh"]
+        );
+        assert_eq!(repo_only.len(), 5);
+    }
+
+    #[test]
+    fn compare_prefers_the_name_without_an_ending() {
+        let reference = tree(&[("scripts/run.sh", b"run\n")]);
+        let repo = tree(&[("scripts/run", b"mine\n"), ("scripts/run.py", b"other\n")]);
+        let (_, overrides, _, repo_only) = compare(&reference, &repo).unwrap();
+        assert_eq!(overrides[0].path, "scripts/run");
+        assert_eq!(repo_only, ["scripts/run.py"]);
+    }
+
+    #[test]
+    fn mark_base_changes_marks_an_override_in_another_language() {
+        let old = tree(&[("scripts/x.sh", b"v1\n"), ("scripts/y.sh", b"same\n")]);
+        let new = tree(&[("scripts/x.sh", b"v2\n"), ("scripts/y.sh", b"same\n")]);
+        let mut overrides = vec![
+            Override {
+                path: "scripts/x.py".into(),
+                base_path: Some("scripts/x.sh".into()),
+                ..Default::default()
+            },
+            Override {
+                path: "scripts/y.py".into(),
+                base_path: Some("scripts/y.sh".into()),
+                ..Default::default()
+            },
+        ];
+        mark_base_changes(&mut overrides, &old, &new, "0.25.0", "0.26.0");
+        assert!(overrides[0].base_changed);
+        let diff = overrides[0].base_diff.as_deref().unwrap();
+        assert!(diff.contains("--- base 0.25.0/scripts/x.sh"), "{diff}");
+        assert!(!overrides[1].base_changed);
     }
 
     #[test]

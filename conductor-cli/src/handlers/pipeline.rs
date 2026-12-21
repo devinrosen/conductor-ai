@@ -524,7 +524,10 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
         } else {
             ""
         };
-        out.push_str(&format!("  {}  {size}{changed}{stale}\n", k.file.path));
+        out.push_str(&format!(
+            "  {}  {size}{changed}{stale}\n",
+            k.file.path_label()
+        ));
         if k.file.base_changed {
             out.push_str(&indented_base_diff(&k.file));
         }
@@ -1251,11 +1254,13 @@ pub fn render_drift_text(r: &DriftReport) -> String {
                 _ => String::new(),
             };
             if o.binary {
-                out.push_str(&format!("  {}  (binary){changed}\n", o.path));
+                out.push_str(&format!("  {}  (binary){changed}\n", o.path_label()));
             } else {
                 out.push_str(&format!(
                     "  {}  +{} -{}{changed}\n",
-                    o.path, o.added, o.removed
+                    o.path_label(),
+                    o.added,
+                    o.removed
                 ));
             }
             if o.base_changed {
@@ -1520,6 +1525,7 @@ mod tests {
                     binary: false,
                     base_changed: true,
                     base_diff: Some("@@ -1 +1 @@\n-v1\n+v2\n".into()),
+                    base_path: None,
                 },
                 stale_copy_of_from: false,
             },
@@ -1659,6 +1665,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(exit_code(&report(vec![o], vec![])), 2);
+    }
+
+    #[test]
+    fn text_names_the_base_script_an_override_in_another_language_replaces() {
+        let o = Override {
+            path: "scripts/verify.py".into(),
+            base_path: Some("scripts/verify.sh".into()),
+            added: 4,
+            removed: 2,
+            ..Default::default()
+        };
+        let text = render_drift_text(&report(vec![o], vec![]));
+        assert!(
+            text.contains("scripts/verify.py (overrides scripts/verify.sh)  +4 -2"),
+            "{text}"
+        );
     }
 
     #[test]
