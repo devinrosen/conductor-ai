@@ -75,6 +75,49 @@ workflow iterate-pr {
 
     if rebase-worktree.pulled_new_commits {
       call workflow lint-fix
+
+      // Push what that lint-fix committed before the review (#4170): review-pr reviews HEAD,
+      // and submit-review can't post on a commit the PR doesn't have. unpushed-commits finds
+      // HEAD ahead of its tracking ref only when there is something to push, so a lint-fix that
+      // committed nothing runs no hook and no push. The push is named push-lint-fix, not push:
+      // `while push.pushed_new_commits` must read only the end-of-cycle push, or a cycle that
+      // pushed only this fix and then reviewed clean would loop again. hook-context-lint-fix is
+      // named apart from hook-context, as hook-context-start is, so it doesn't shift resume's
+      // occurrence matching of the hook-context steps below.
+      script unpushed-commits {
+        run = ".conductor/scripts/unpushed-commits"
+      }
+
+      if unpushed-commits.has_unpushed_commits {
+        script hook-context-lint-fix {
+          run = ".conductor/scripts/hook-context"
+          env = {
+            PRIOR_CONTEXTS = "{{prior_contexts}}"
+            PR_NUMBER      = "{{pr_number}}"
+            PR_URL         = "{{pr_url}}"
+          }
+        }
+        call workflow hook-before-push {
+          optional = true
+          inputs {
+            pr_number       = "{{hook_pr_number}}"
+            pr_url          = "{{hook_pr_url}}"
+            head_sha        = "{{hook_head_sha}}"
+            verify_result   = "{{hook_verify_result}}"
+            verify_failures = "{{hook_verify_failures}}"
+            verify_runs     = "{{hook_verify_runs}}"
+            review_verdict  = "{{hook_review_verdict}}"
+            review_rounds   = "{{hook_review_rounds}}"
+            review_blocking = "{{hook_review_blocking}}"
+            review_summary  = "{{hook_review_summary}}"
+            pr_created      = "{{hook_pr_created}}"
+          }
+        }
+        script push-lint-fix {
+          run = ".conductor/scripts/push"
+          as  = "developer"
+        }
+      }
     }
 
     // Collect what trusted authors (OWNER, MEMBER, COLLABORATOR) asked for on the

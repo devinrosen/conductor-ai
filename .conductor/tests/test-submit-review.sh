@@ -1044,6 +1044,37 @@ run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$(git rev-parse HEAD)"
 assert_exit_nonzero
 assert_stderr_contains "HTTP 422"
 
+# --- a reviewed commit that was never pushed (#4170) ---------------------------
+# The PR head is HEAD~1 and the reviewers read HEAD: a lint-fix commit left unpushed. An earlier
+# conductor review is open and an off-diff finding would be filed, so a dismissal or an issue
+# would show; nothing may be posted, dismissed or filed.
+UNPUSHED_OFFDIFF='{"overall_approved":false,"reviewed_by":"Correctness, Security","summary":"s",
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Correctness","message":"m"}],
+  "off_diff_findings":[{"file":"README.md","line":1,"severity":"warning","title":"old","reviewer":"Security","message":"pre-existing","labels":[]}]}'
+for delivery in formal comment; do
+  case_begin "$delivery delivery, the reviewed commit was never pushed: the step fails, nothing posted, dismissed or filed (#4170)"
+  new_case
+  commit_file "$repo" src/lint.txt fixed "lint fix"
+  git rev-parse HEAD~1 > "$stub/head"
+  echo "[$(review 4000 'conductor-ai-reviewer[bot]' Bot "$OLD" | jq -c '.state = "APPROVED"')]" > "$stub/reviews.json"
+  before=$(cat "$stub/reviews.json")
+  run_submit PRIOR_OUTPUT="$UNPUSHED_OFFDIFF" FILE_OFF_DIFF=true REVIEW_DELIVERY="$delivery" \
+    REVIEW_HEAD="$(git rev-parse HEAD)"
+  assert_exit_nonzero
+  assert_stderr_contains "the reviewed commit $(git rev-parse --short=7 HEAD) was never pushed; the PR head $(git rev-parse --short=7 HEAD~1) is behind it (1 commit(s))"
+  assert_stderr_contains "No review was posted"
+  assert_stderr_contains "To continue: push the branch"
+  case "$STDERR" in *"the PR head moved"*) fail "called a moved head: $STDERR" ;; esac
+  assert_stdout_not_contains "FLOW_OUTPUT"
+  assert_stdout_not_contains "Dismissing stale conductor review"
+  [ -f "$stub/posted" ] && fail "a review was posted: $(cat "$stub/posted")"
+  [ -f "$stub/commit_ids" ] && fail "a review was anchored: $(cat "$stub/commit_ids")"
+  [ -f "$stub/comment_body" ] && fail "a review comment was posted"
+  [ -f "$stub/order" ] && fail "a comment was posted or folded: $(cat "$stub/order")"
+  [ -f "$stub/titles" ] && fail "an issue was filed: $(cat "$stub/titles")"
+  assert_eq "$before" "$(cat "$stub/reviews.json")" "the PR's reviews"
+done
+
 case_begin "review_id and review_url come from the POST response, not the lookup (#3860)"
 new_case
 git rev-parse HEAD > "$stub/head"

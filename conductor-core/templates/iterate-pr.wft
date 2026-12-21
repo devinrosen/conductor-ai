@@ -46,6 +46,19 @@ workflow iterate-pr {
 
     if rebase-worktree.pulled_new_commits {
       call workflow lint-fix
+
+      // Push what that lint-fix committed before the review, which reviews HEAD. Skipped when
+      // HEAD isn't ahead of its tracking ref. Not named push: the loop reads push's markers.
+      script unpushed-commits {
+        run = ".conductor/scripts/unpushed-commits"
+      }
+      if unpushed-commits.has_unpushed_commits {
+        call workflow hook-before-push { optional = true }
+        script push-lint-fix {
+          run = ".conductor/scripts/push"
+          as  = "developer"
+        }
+      }
     }
 
     script review-scope {
@@ -66,6 +79,7 @@ workflow iterate-pr {
         with = ["developer-context"]
         as = "developer"
       }
+      call workflow lint-fix
       script fmt-fix {
         run = ".conductor/scripts/fmt-fix"
       }
@@ -76,7 +90,6 @@ workflow iterate-pr {
         run = ".conductor/scripts/push"
         as  = "developer"
       }
-      call workflow lint-fix
     }
   } while review-pr.has_blocking_findings
 
