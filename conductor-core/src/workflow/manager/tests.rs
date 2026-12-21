@@ -2980,6 +2980,32 @@ fn recorded_costs_give_a_spike_baseline_and_a_cost_spike() {
         events.iter().any(|e| e.kind == "workflow_run.duration_spike"),
         "the run has a duration, so a duration-spike event is built too"
     );
+
+    // Firing runs the user's cost-spike hook, once however often the run is seen.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dedup.db");
+    crate::test_helpers::open_test_db_file(&db);
+    let dedup: std::sync::Arc<dyn runkon_notify::DedupStore> =
+        std::sync::Arc::new(crate::notify::SqliteDedupStore::new(db));
+    let out = dir.path().join("out.txt");
+    let hooks = vec![crate::config::HookConfig::shell(
+        "workflow_run.cost_spike",
+        format!("echo $RUNKON_NOTIFY_FIELD_RUN_ID >> {}", out.display()),
+    )];
+    for _ in 0..2 {
+        crate::notify::fire_spike_notifications(
+            &conn,
+            &crate::config::NotificationConfig::default(),
+            crate::notify::NotifyHooks::user_only(&hooks),
+            dedup.clone(),
+            &transition_of(&run),
+            &run.run,
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        format!("{}\n", run.id)
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────
