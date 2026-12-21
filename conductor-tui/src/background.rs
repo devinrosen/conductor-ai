@@ -150,82 +150,15 @@ pub fn spawn_db_poller(
                             );
 
                             // Fire cost/duration spike notifications for completed root runs.
-                            if t.succeeded && t.parent_workflow_run_id.is_none() {
-                                if let Ok(Some(baseline)) =
-                                    conductor_core::workflow::get_workflow_spike_baseline(
-                                        conn,
-                                        &t.workflow_name,
-                                        30,
-                                        5,
-                                    )
-                                {
-                                    // Cost spike detection
-                                    if let Some(run) = run_by_id.get(t.run_id.as_str()) {
-                                        let metrics =
-                                            run.run
-                                                .extensions
-                                                .get::<conductor_core::workflow::LlmRunMetrics>();
-                                        if let Some(cost_usd) =
-                                            metrics.as_ref().and_then(|m| m.total_cost_usd)
-                                        {
-                                            if baseline.avg_cost_usd > 0.0 {
-                                                let multiple = cost_usd / baseline.avg_cost_usd;
-                                                crate::notify::fire_cost_spike_notification(
-                                                    conn,
-                                                    &config.notifications,
-                                                    config.notify_hooks(),
-                                                    dedup_store.clone(),
-                                                    &crate::notify::CostSpikeArgs {
-                                                        common: crate::notify::SpikeCommon {
-                                                            run_id: &t.run_id,
-                                                            workflow_name: &t.workflow_name,
-                                                            target_label: t.target_label.as_deref(),
-                                                            multiple,
-                                                            duration_ms: run.total_duration_ms,
-                                                            repo_slug: &t.repo_slug,
-                                                            branch: &t.branch,
-                                                            parent_workflow_run_id: t
-                                                                .parent_workflow_run_id
-                                                                .as_deref(),
-                                                            repo_id: t.repo_id.as_deref(),
-                                                            worktree_id: t.worktree_id.as_deref(),
-                                                        },
-                                                        cost_usd,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                        // Duration spike detection
-                                        if let Some(dur_ms) = run.total_duration_ms {
-                                            if baseline.p75_duration_ms > 0.0 {
-                                                let multiple =
-                                                    dur_ms as f64 / baseline.p75_duration_ms;
-                                                crate::notify::fire_duration_spike_notification(
-                                                    conn,
-                                                    &config.notifications,
-                                                    config.notify_hooks(),
-                                                    dedup_store.clone(),
-                                                    &crate::notify::DurationSpikeArgs {
-                                                        common: crate::notify::SpikeCommon {
-                                                            run_id: &t.run_id,
-                                                            workflow_name: &t.workflow_name,
-                                                            target_label: t.target_label.as_deref(),
-                                                            multiple,
-                                                            duration_ms: run.total_duration_ms,
-                                                            repo_slug: &t.repo_slug,
-                                                            branch: &t.branch,
-                                                            parent_workflow_run_id: t
-                                                                .parent_workflow_run_id
-                                                                .as_deref(),
-                                                            repo_id: t.repo_id.as_deref(),
-                                                            worktree_id: t.worktree_id.as_deref(),
-                                                        },
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
+                            if let Some(run) = run_by_id.get(t.run_id.as_str()) {
+                                conductor_core::notify::fire_spike_notifications(
+                                    conn,
+                                    &config.notifications,
+                                    config.notify_hooks(),
+                                    dedup_store.clone(),
+                                    &t,
+                                    &run.run,
+                                );
                             }
                         }
 

@@ -9,6 +9,10 @@
 //! Working time leaves out the waits for a person, a queue slot and a usage limit. Gate steps
 //! give the first. The other two are in `workflow_run_waits`, see [`open_wait`].
 //!
+//! The same update stores the run's total cost and wall time in `total_cost_usd` and
+//! `total_duration_ms` (#4057), which the API, the run-end notifications and the spike baseline
+//! read. The cost is the same run-tree cost as `tree_cost_usd`, so the two never disagree.
+//!
 //! A run in progress has no figures. How long it has waited so far is worked out from the same
 //! waits each time the run is read, see [`fill_waits_so_far`] (#4084).
 //!
@@ -130,6 +134,8 @@ struct EndedRun {
 struct Measures {
     cost_usd: Option<f64>,
     active_ms: Option<i64>,
+    /// Wall time from start to end, waits included.
+    wall_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -319,14 +325,25 @@ fn measure(conn: &Connection, run: &EndedRun) -> Result<Measures> {
     Ok(Measures {
         cost_usd: tree_cost(conn, &run.id)?,
         active_ms: active_ms(conn, run)?,
+        wall_ms: wall_ms(run),
     })
 }
 
-/// Store the figures, unless the run was resumed since it was read.
+/// The run's wall time, from start to end. `None` when a time can't be read.
+fn wall_ms(run: &EndedRun) -> Option<i64> {
+    let start = read_time(&run.id, &run.started_at)?;
+    let end = read_time(&run.id, &run.ended_at)?;
+    Some((end - start).num_milliseconds().max(0))
+}
+
+/// Store the figures, unless the run was resumed since it was read. `total_cost_usd` and
+/// `total_duration_ms` are written for every ended run, root or child, cancelled or dry: the
+/// spike baseline picks the runs it compares itself.
 fn store(conn: &Connection, run: &EndedRun, m: Measures, p: Percentiles) -> Result<()> {
     conn.execute(
         &format!(
             "UPDATE workflow_runs SET tree_cost_usd = :cost, active_duration_ms = :active, \
+                 total_cost_usd = :cost, total_duration_ms = :wall, \
                  cost_percentile = :cost_percentile, \
                  duration_percentile = :duration_percentile, figures_ended_at = ended_at \
              WHERE id = :id AND ended_at = :ended_at \
@@ -335,6 +352,7 @@ fn store(conn: &Connection, run: &EndedRun, m: Measures, p: Percentiles) -> Resu
         named_params! {
             ":cost": m.cost_usd,
             ":active": m.active_ms,
+            ":wall": m.wall_ms,
             ":cost_percentile": p.cost,
             ":duration_percentile": p.duration,
             ":id": run.id,
