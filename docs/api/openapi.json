@@ -1065,6 +1065,13 @@
           "message": {
             "description": "What went wrong, for a person.",
             "type": "string"
+          },
+          "status": {
+            "description": "The status of what a refusal is about, when that is its reason: a gate's status for\n`gate_not_waiting`, a run's for `run_ended`. Left out otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1483,7 +1490,10 @@
       "IdKind": {
         "description": "What a [`RefusedId`] names. A release may add kinds.",
         "enum": [
-          "pool"
+          "pool",
+          "item",
+          "run",
+          "step"
         ],
         "type": "string"
       },
@@ -2984,7 +2994,7 @@
         "description": "An id a [`Refusal`] is about.",
         "properties": {
           "id": {
-            "description": "The id as the caller gave it, which for `invalid_pool_id` isn't a valid id.",
+            "description": "The id as the caller gave it, which for `invalid_pool_id` and `invalid_item_id` isn't\na valid id.",
             "type": "string"
           },
           "kind": {
@@ -3720,6 +3730,37 @@
         ],
         "type": "object"
       },
+      "StepProgress": {
+        "description": "How far a running script step is, as it reported with a line such as\n`<<<PROGRESS>>> {\"doing\": \"UI tests\", \"done\": 43, \"total\": 74}`.\n\nFor display only. `doing` is stripped of control characters and cut to\n[`PROGRESS_DOING_MAX_CHARS`](crate::constants::PROGRESS_DOING_MAX_CHARS) characters.",
+        "properties": {
+          "doing": {
+            "description": "What the script is doing, as short text.",
+            "type": "string"
+          },
+          "done": {
+            "description": "How many units of work are done.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "How many units of work there are.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "doing"
+        ],
+        "type": "object"
+      },
       "StillWins": {
         "description": "An assignment that a change didn't touch because it is more specific, and how to change it.",
         "properties": {
@@ -4393,6 +4434,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "last_output_at": {
+            "description": "When a script step last printed anything (RFC 3339), written with `progress` at\nmost once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the\nstep runs. Cleared like `progress`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "markers_out": {
             "type": [
               "string",
@@ -4416,6 +4464,17 @@
             "format": "int64",
             "type": "integer"
           },
+          "progress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StepProgress",
+                "description": "The newest progress a script step reported with a\n[`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line, written at most once per\n[`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the step runs.\nDisplay only: no condition, marker, output or retry reads it. A retry's row, and a\nrow reopened on resume, start without one; a step that ended keeps its last value."
+              }
+            ]
+          },
           "result_text": {
             "type": [
               "string",
@@ -4428,6 +4487,20 @@
           },
           "role": {
             "type": "string"
+          },
+          "script_file": {
+            "description": "The file a script step's attempt ran: the canonical path of a file found through\nthe layered lookup, or the worktree path of a `run` found in the worktree as\nwritten. `None` for other steps and for a script `run` that is a shell command.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "script_layer": {
+            "description": "The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the\nindex of the fallback root). Set together with `script_file`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "started_at": {
             "type": [

@@ -339,7 +339,8 @@ fn run_own(conn: &Connection) -> Result<()> {
 /// Conductor owns those tables and never runs runkon-flow's own `migrate` on them, so the step
 /// columns every step read names, the indexes `list_runs` reads by and the wake counter come from
 /// here. One transaction that checks the version again, as 106. Only what is missing is added,
-/// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables.
+/// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables or
+/// the columns the indexes are on.
 fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
     if read_schema_version(conn)? >= 108 {
         return Ok(());
@@ -350,7 +351,11 @@ fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
         if table_exists(&tx, "workflow_run_steps")? {
             add_missing_columns(&tx, "workflow_run_steps", sql)?;
         }
-        if table_exists(&tx, "workflow_runs")? {
+        let mut indexable = true;
+        for column in ["workflow_name", "parent_workflow_run_id", "status"] {
+            indexable &= column_exists(&tx, "workflow_runs", column)?;
+        }
+        if indexable {
             let indexes: Vec<&str> = sql
                 .lines()
                 .filter(|l| !l.starts_with("ALTER TABLE"))
