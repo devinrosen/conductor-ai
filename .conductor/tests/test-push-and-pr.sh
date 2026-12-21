@@ -250,4 +250,17 @@ assert_no_marker pr_created
 assert_jq '.pr_created == "false"'
 [ ! -s "$stub/calls" ] || fail "gh was called: $(cat "$stub/calls")"
 
+case_begin "two repo files for pr-body are named on stderr, and the PR is still created (#4127)"
+new_case
+twice=$(scratch_dir)
+mkdir -p "$twice/scripts"
+cp "$SCRIPTS/pr-body.sh" "$twice/scripts/"
+cp "$SCRIPTS/pr-body.sh" "$twice/scripts/pr-body.py"
+run_pap "PRIOR_CONTEXTS=$CTX" CONDUCTOR_PIPELINE_BASE="$(dirname "$SCRIPTS")" CONDUCTOR_PIPELINE_REPO="$twice"
+assert_exit 0
+assert_marker pr_created
+assert_stderr_contains "pr-body.py"
+assert_stderr_contains "pr-body.sh"
+assert_stderr_contains "could not build the plan decisions"
+
 finish

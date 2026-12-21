@@ -32,21 +32,21 @@ workflow quick-fix-pr {
   }
 
   script verify {
-    run = ".conductor/scripts/verify.sh"
+    run = ".conductor/scripts/verify"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }
 
   call workflow lint-fix
 
   script fmt-fix {
-    run = ".conductor/scripts/fmt-fix.sh"
+    run = ".conductor/scripts/fmt-fix"
   }
 
   // Extension point: a repo's hook-before-push workflow runs here. Skipped when absent.
   call workflow hook-before-push { optional = true }
 
   script push-and-pr {
-    run = ".conductor/scripts/push-and-pr.sh"
+    run = ".conductor/scripts/push-and-pr"
     as  = "developer"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }
@@ -57,7 +57,7 @@ workflow quick-fix-pr {
     call workflow hook-after-pr-opened { optional = true }
 
     script review-scope {
-      run = ".conductor/scripts/review-scope.sh"
+      run = ".conductor/scripts/review-scope"
       env = { PR_NUMBER = "{{pr_number}}" }
     }
 
@@ -75,19 +75,19 @@ workflow quick-fix-pr {
       }
 
       script fmt-fix-review {
-        run = ".conductor/scripts/fmt-fix.sh"
+        run = ".conductor/scripts/fmt-fix"
       }
 
       // Extension point, as hook-before-push but under its own name (two same-named calls collide).
       call workflow hook-before-push-review { optional = true }
 
       script push {
-        run = ".conductor/scripts/push.sh"
+        run = ".conductor/scripts/push"
         as  = "developer"
       }
 
       script review-scope-rereview {
-        run = ".conductor/scripts/review-scope.sh"
+        run = ".conductor/scripts/review-scope"
         env = { PR_NUMBER = "{{pr_number}}" }
       }
 

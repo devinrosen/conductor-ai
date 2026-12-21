@@ -83,6 +83,97 @@ EOF2
 STDOUT=$(cd "$OWN" && bash fn.sh 2>&1); EXIT=$?
 assert_exit 0; assert_eq "$OWN/lib-x.sh" "$STDOUT" "resolved path"
 
+case_begin "a name without an ending finds x.sh (#4127)"
+make_layers
+echo base > "$BASE/scripts/x.sh"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
+case_begin "a name without an ending finds x.py"
+make_layers
+echo repo > "$REPO/scripts/x.py"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
+
+case_begin "the exact name wins over x.py in one folder"
+make_layers
+echo repo > "$REPO/scripts/x"; echo repo > "$REPO/scripts/x.py"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO"
+assert_exit 0; assert_eq "$REPO/scripts/x" "$STDOUT" "resolved path"
+
+case_begin "x.sh and x.py in one folder are an error naming both"
+make_layers
+echo repo > "$REPO/scripts/x.sh"; echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 1; assert_eq "" "$STDOUT" "stdout"
+assert_stderr_contains "more than one file"
+assert_stderr_contains "$REPO/scripts/x.py"
+assert_stderr_contains "$REPO/scripts/x.sh"
+
+case_begin "backup, hidden and data files never match a name without an ending"
+make_layers
+echo repo > "$REPO/scripts/x.sh.bak"; echo repo > "$REPO/scripts/.x.sh"; echo repo > "$REPO/scripts/x.md"
+echo base > "$BASE/scripts/x.sh"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
+case_begin "the repo's x.py beats the base's x.sh"
+make_layers
+echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
+
+# base_caller NAME — like resolve, from a caller that sits in the base's scripts folder.
+base_caller() {
+  cp "$OWN/lib-path.sh" "$OWN/caller.sh" "$BASE/scripts/"
+  OWN="$BASE/scripts" resolve "$1" "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+}
+
+case_begin "a base caller takes the repo's x.py over its own x.sh"
+make_layers
+echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
+base_caller x
+assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
+
+case_begin "a base caller falls back to its own x.sh with no repo override"
+make_layers
+echo base > "$BASE/scripts/x.sh"
+base_caller x
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
+case_begin "a base caller keeps its own copy of a library named with its ending"
+make_layers
+echo repo > "$REPO/scripts/lib-x.sh"; echo base > "$BASE/scripts/lib-x.sh"
+base_caller lib-x.sh
+assert_exit 0; assert_eq "$BASE/scripts/lib-x.sh" "$STDOUT" "resolved path"
+
+case_begin "a name with .sh is still exact"
+make_layers
+echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
+resolve x.sh "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+resolve x.rb "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 1; assert_stderr_contains "x.rb not found"
+
+case_begin "lib_run runs a .sh without +x through bash and an executable .py by its shebang"
+make_layers
+cat > "$OWN/run.sh" <<'EOF2'
+#!/usr/bin/env bash
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib-path.sh"
+lib_run "$(lib_path "$1")" arg1
+EOF2
+printf 'echo "sh:$1"\n' > "$REPO/scripts/s.sh"
+chmod -x "$REPO/scripts/s.sh"
+STDOUT=$(env "CONDUCTOR_PIPELINE_REPO=$REPO" bash "$OWN/run.sh" s 2>/dev/null); EXIT=$?
+assert_exit 0; assert_eq "sh:arg1" "$STDOUT" "a .sh without +x"
+if command -v python3 >/dev/null 2>&1; then
+  printf '#!/usr/bin/env python3\nimport sys\nprint("py:" + sys.argv[1])\n' > "$REPO/scripts/p.py"
+  chmod +x "$REPO/scripts/p.py"
+  STDOUT=$(env "CONDUCTOR_PIPELINE_REPO=$REPO" bash "$OWN/run.sh" p 2>/dev/null); EXIT=$?
+  assert_exit 0; assert_eq "py:arg1" "$STDOUT" "an executable .py"
+fi
+
 # A repo override with no library copies: a copy of a real library-loading script.
 case_begin "a repo override with no library copies runs against the base layer"
 repo=$(scratch_repo)

@@ -32,7 +32,7 @@ workflow review-pr {
   // Without this, reviewer agents and detect-* scripts each run their own
   // `gh pr view` and the silent fallback to `main` corrupts the diff. #2736.
   script resolve-pr-base {
-    run     = ".conductor/scripts/resolve-pr-base.sh"
+    run     = ".conductor/scripts/resolve-pr-base"
     retries = 1
   }
   // Resolve the scope input (auto, full or incremental + since) to full or incremental.
@@ -43,7 +43,7 @@ workflow review-pr {
   // An unknown scope fails here. Never name this step review-*: aggregate-reviews.sh
   // counts every review-* step as a reviewer.
   script resolve-scope {
-    run = ".conductor/scripts/review-scope.sh"
+    run = ".conductor/scripts/review-scope"
     env = {
       PR_NUMBER = "{{pr_number}}"
       SCOPE     = "{{scope}}"
@@ -56,7 +56,7 @@ workflow review-pr {
   // structured data (previous_blocking, previous_head, previous_needs_check) that
   // review-reply-check and the aggregator account for (#3587). Never fails the review.
   script fetch-previous-round {
-    run = ".conductor/scripts/fetch-previous-round.sh"
+    run = ".conductor/scripts/fetch-previous-round"
     env = {
       PR_NUMBER           = "{{pr_number}}"
       TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
@@ -68,7 +68,7 @@ workflow review-pr {
   // conductor-ai-coder[bot], which GitHub reports as CONTRIBUTOR, so it is listed here.
   // Never fails the review.
   script fetch-plan-decisions {
-    run = ".conductor/scripts/fetch-plan-decisions.sh"
+    run = ".conductor/scripts/fetch-plan-decisions"
     env = {
       PLAN_DECISIONS      = "{{plan_decisions}}"
       PR_NUMBER           = "{{pr_number}}"
@@ -83,7 +83,7 @@ workflow review-pr {
   // {{prior_output}} (the aggregator's), and never name it review-*: aggregate-reviews.sh
   // counts every review-* step as a reviewer.
   script pipeline-notice {
-    run = ".conductor/scripts/review-notice.sh"
+    run = ".conductor/scripts/review-notice"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       PR_NUMBER   = "{{pr_number}}"
@@ -93,7 +93,7 @@ workflow review-pr {
   // review (scope + since) decides from the commits since the last review,
   // not the whole PR (#3252).
   script detect-file-types {
-    run = ".conductor/scripts/detect-file-types.sh"
+    run = ".conductor/scripts/detect-file-types"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
@@ -101,7 +101,7 @@ workflow review-pr {
     }
   }
   script detect-workflow-changes {
-    run = ".conductor/scripts/detect-workflow-changes.sh"
+    run = ".conductor/scripts/detect-workflow-changes"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
@@ -114,7 +114,7 @@ workflow review-pr {
   // section. Never fails the review. Never name it review-*: aggregate-reviews.sh counts every
   // review-* step as a reviewer.
   script detect-removed-tests {
-    run = ".conductor/scripts/detect-removed-tests.sh"
+    run = ".conductor/scripts/detect-removed-tests"
     env = {
       BASE_BRANCH      = "{{base_branch}}"
       PR_NUMBER        = "{{pr_number}}"
@@ -130,7 +130,7 @@ workflow review-pr {
   // hook-reviewers. Keep REVIEWERS in step with the two reviewer blocks below. Never name it
   // review-*, and keep the name: the aggregator reads the last select-reviewers entry.
   script select-reviewers {
-    run = ".conductor/scripts/select-reviewers.sh"
+    run = ".conductor/scripts/select-reviewers"
     env = {
       ONLY_REVIEWERS      = "{{only_reviewers}}"
       PR_NUMBER           = "{{pr_number}}"
@@ -147,7 +147,7 @@ workflow review-pr {
   if detect-workflow-changes.has_workflow_changes {
     unless select-reviewers.skip_validate_workflows {
       script validate-workflows {
-        run = ".conductor/scripts/validate-workflows.sh"
+        run = ".conductor/scripts/validate-workflows"
         env = { BASE_BRANCH = "{{base_branch}}" }
       }
     }
@@ -233,7 +233,7 @@ workflow review-pr {
   // is also set when any file changed since a previous-round finding was raised, not only the
   // file it cites: the fix may be in another one, such as a new test file (#3587, #3783).
   script fetch-pr-replies {
-    run = ".conductor/scripts/fetch-pr-replies.sh"
+    run = ".conductor/scripts/fetch-pr-replies"
     env = {
       PR_NUMBER            = "{{pr_number}}"
       TRUSTED_REVIEW_BOTS  = "conductor-ai-reviewer[bot]"
@@ -253,7 +253,7 @@ workflow review-pr {
   // Deterministic: approval, blocking and off-diff findings and labels come
   // from the reviewers' outputs, with no model call (#3064).
   script review-aggregator {
-    run = ".conductor/scripts/aggregate-reviews.sh"
+    run = ".conductor/scripts/aggregate-reviews"
     env = {
       PRIOR_CONTEXTS = "{{prior_contexts}}"
     }
@@ -267,7 +267,7 @@ workflow review-pr {
   // script instead of overriding submit-review.sh. With comment delivery, TRUSTED_REVIEW_BOTS
   // lets it fold the reviewer app's earlier review comments (#3779).
   script submit-review {
-    run = ".conductor/scripts/submit-review.sh"
+    run = ".conductor/scripts/submit-review"
     as  = "reviewer"
     env = {
       PRIOR_OUTPUT           = "{{prior_output}}"

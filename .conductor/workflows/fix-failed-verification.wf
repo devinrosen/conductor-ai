@@ -28,7 +28,7 @@ workflow fix-failed-verification {
   // A declined or unsafe fix (review-pipeline or verification files, a merge commit, a dirty
   // tree) stops the run, pushes nothing and puts the checkout back on head_sha.
   script check-acceptance-fix {
-    run = ".conductor/scripts/acceptance-fix.sh"
+    run = ".conductor/scripts/acceptance-fix"
     as  = "developer"
     env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
   }
@@ -40,7 +40,7 @@ workflow fix-failed-verification {
   // The same checks over every new commit, then the push, a PR comment with each fix and the
   // reason for each changed test, and head_sha and rereview_since for the review.
   script push-acceptance-fix {
-    run = ".conductor/scripts/acceptance-fix.sh"
+    run = ".conductor/scripts/acceptance-fix"
     as  = "developer"
     env = { STAGE = "push" FIX_REPORT = "{{fix_report}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }

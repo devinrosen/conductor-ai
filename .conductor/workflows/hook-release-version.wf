@@ -17,7 +17,7 @@ workflow hook-release-version {
 
   // `release: X.Y.Z` in the worktree; release's push-release pushes it.
   script release-bump {
-    run     = ".conductor/scripts/release-bump.sh"
+    run     = ".conductor/scripts/release-bump"
     env     = { VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
     timeout = 900
   }

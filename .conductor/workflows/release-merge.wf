@@ -21,7 +21,7 @@ workflow release-merge {
   }
 
   script merge-release {
-    run = ".conductor/scripts/merge-release.sh"
+    run = ".conductor/scripts/merge-release"
     env = { PR_NUMBER = "{{pr_number}}" REPO = "{{repo}}" APPROVED_HEAD = "{{approved_head}}" MERGE_METHOD = "{{merge_method}}" DRY_RUN = "{{dry_run}}" }
   }
 }

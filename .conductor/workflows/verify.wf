@@ -38,7 +38,7 @@ workflow verify {
 
   if lint-fix.lint_fixed {
     script fmt-fix-post-lint {
-      run = ".conductor/scripts/fmt-fix.sh"
+      run = ".conductor/scripts/fmt-fix"
       env = {
         FMT_FIX_ALLOW_FAILURE = "1"
       }
@@ -46,7 +46,7 @@ workflow verify {
   }
 
   script verify {
-    run = ".conductor/scripts/verify.sh"
+    run = ".conductor/scripts/verify"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }
 
@@ -57,13 +57,13 @@ workflow verify {
       as      = "developer"
     }
     script fmt-fix-pre-reverify {
-      run = ".conductor/scripts/fmt-fix.sh"
+      run = ".conductor/scripts/fmt-fix"
       env = {
         FMT_FIX_ALLOW_FAILURE = "1"
       }
     }
     script verify {
-      run = ".conductor/scripts/verify.sh"
+      run = ".conductor/scripts/verify"
       env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
     }
 
@@ -74,7 +74,7 @@ workflow verify {
     // larger failure list stops below.
     if verify.has_failures {
       script verify-progress {
-        run = ".conductor/scripts/verify-progress.sh"
+        run = ".conductor/scripts/verify-progress"
         env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
       }
 
@@ -85,13 +85,13 @@ workflow verify {
           as      = "developer"
         }
         script fmt-fix-pre-final-verify {
-          run = ".conductor/scripts/fmt-fix.sh"
+          run = ".conductor/scripts/fmt-fix"
           env = {
             FMT_FIX_ALLOW_FAILURE = "1"
           }
         }
         script verify {
-          run = ".conductor/scripts/verify.sh"
+          run = ".conductor/scripts/verify"
           env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
         }
       }
@@ -101,7 +101,7 @@ workflow verify {
       // the third if it ran, else the second.
       if verify.has_failures {
         script fail-verify {
-          run = ".conductor/scripts/fail-verify.sh"
+          run = ".conductor/scripts/fail-verify"
           env = { VERIFY_CONTEXT = "{{prior_context}}" }
         }
       }

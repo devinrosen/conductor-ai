@@ -22,7 +22,7 @@ workflow hook-release-after-merge {
   // Exports release_manual_step, which release-done prints. finish.sh reinstalls conductor,
   // which this run is using, so it stays a command for a person.
   script release-after-merge {
-    run = ".conductor/scripts/release-after-merge.sh"
+    run = ".conductor/scripts/release-after-merge"
     env = { VERSION = "{{version}}" REPO = "{{repo}}" MERGE_COMMIT = "{{merge_commit}}" }
   }
 }

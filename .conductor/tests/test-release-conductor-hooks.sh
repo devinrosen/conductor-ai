@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # conductor-ai's fillings of the `release` workflow's hooks (#3842): release-check-migration.sh (no
-# migration in a patch release, conductor's or a runkon schema raise (#4120), and the gate note), release-bump.sh (bump.sh once, skipped when the
+# migration in a patch release, conductor's or a runkon schema raise (#4120), only numbered
+# migration files and not fixtures (#4158), and the gate note), release-bump.sh (bump.sh once, skipped when the
 # version commit is there, its refusals as a stop, and a dry run that leaves nothing),
 # release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
 # release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110) and
@@ -127,6 +128,31 @@ assert_jq '.release_gate_note | startswith("Migration: yes (099_new.sql)")'
 case_begin "release-check-migration: a changed, not added, migration doesn't count"
 new_repo
 commit_file "$WT" conductor-core/src/db/migrations/098_old.sql "-- edited" "fix: comment"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 0
+assert_jq '.release_gate_note == "Migration: no."'
+
+case_begin "release-check-migration: a fixture alone isn't a migration (#4158)"
+new_repo
+commit_file "$WT" conductor-core/src/db/migrations/fixtures/v0_31_0.sql "-- 0.31.0 db" "test: a fixture"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 0
+assert_jq '.release_gate_note == "Migration: no."'
+
+case_begin "release-check-migration: a migration and a fixture name only the migration (#4158)"
+commit_file "$WT" conductor-core/src/db/migrations/099_new.sql "-- new" "feat: a migration"
+run_script release-check-migration.sh VERSION=0.32.0 DEFAULT_BRANCH=main
+assert_exit 0
+assert_jq '.release_gate_note == "Migration: yes (099_new.sql); upgrade every installed binary together."'
+
+case_begin "release-check-migration: a patch release with a migration and a fixture names only the migration (#4158)"
+run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
+assert_exit 1
+assert_stderr_contains "adds a migration (099_new.sql); move the ticket"
+
+case_begin "release-check-migration: a file not named like a migration doesn't count (#4158)"
+new_repo
+commit_file "$WT" conductor-core/src/db/migrations/README.md "notes" "docs: migrations readme"
 run_script release-check-migration.sh VERSION=0.32.1 DEFAULT_BRANCH=main
 assert_exit 0
 assert_jq '.release_gate_note == "Migration: no."'

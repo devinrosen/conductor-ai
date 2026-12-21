@@ -87,11 +87,58 @@ pub fn restore_usage_resume(
     target: &str,
     waiter_pid: Option<u32>,
 ) -> Result<()> {
-    conn.execute(
-        "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2, \
-         usage_limit_resumes = MAX(usage_limit_resumes - 1, 0) \
-         WHERE id = ?3 AND status = 'failed' AND resume_after IS NULL",
-        params![target, waiter_pid.map(i64::from), run_id],
-    )?;
-    Ok(())
+    crate::db::with_savepoint(conn, "restore_usage_resume", || {
+        let changed = conn.execute(
+            "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2, \
+             usage_limit_resumes = MAX(usage_limit_resumes - 1, 0) \
+             WHERE id = ?3 AND status = 'failed' AND resume_after IS NULL",
+            params![target, waiter_pid.map(i64::from), run_id],
+        )?;
+        // A waiter that gives up leaves a plainly failed run, so its queue item can move on
+        // (#4130).
+        if changed > 0 && waiter_pid.is_none() {
+            crate::db::raise_wake(conn)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers;
+
+    use crate::test_helpers::wake_count;
+
+    fn failed_run(conn: &Connection) -> String {
+        test_helpers::insert_test_wf_run(conn, "run-1", "ticket-to-pr", "failed", None);
+        conn.execute(
+            "UPDATE workflow_runs SET resume_after = NULL, resume_waiter_pid = 42 WHERE id = 'run-1'",
+            [],
+        )
+        .unwrap();
+        "run-1".to_string()
+    }
+
+    #[test]
+    fn a_waiter_that_gives_up_raises_the_wake_counter() {
+        let conn = test_helpers::create_test_conn();
+        let run_id = failed_run(&conn);
+        let before = wake_count(&conn);
+        restore_usage_resume(&conn, &run_id, "2026-12-20T10:00:00Z", None).unwrap();
+        assert_eq!(wake_count(&conn), before + 1);
+
+        // Nothing to restore now: no raise.
+        restore_usage_resume(&conn, &run_id, "2026-12-20T10:00:00Z", None).unwrap();
+        assert_eq!(wake_count(&conn), before + 1);
+    }
+
+    #[test]
+    fn a_waiter_that_waits_again_raises_nothing() {
+        let conn = test_helpers::create_test_conn();
+        let run_id = failed_run(&conn);
+        let before = wake_count(&conn);
+        restore_usage_resume(&conn, &run_id, "2026-12-20T10:00:00Z", Some(42)).unwrap();
+        assert_eq!(wake_count(&conn), before);
+    }
 }

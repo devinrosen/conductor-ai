@@ -24,6 +24,8 @@ source "$(dirname "$0")/lib.sh"
 #                 (default []), with a counter of its own, all_checks.n
 #   issues/N      the state of issue N (OPEN unless the file says CLOSED)
 #   comments.json existing PR comments (default [])
+#   inline.json   the PR's inline review comments (default [])
+#                 (both printed one per line when the call passes --jq, as `--jq '.[]'` does)
 #   comment       written: the body of `gh pr comment` (comment_fail makes it fail)
 #   edited        written: the body file of `gh pr edit` (edit_fail makes it fail)
 #   merge         written: the arguments of `gh pr merge`; merge.body is its body file
@@ -95,7 +97,14 @@ case "$1 $2" in
   "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
   "api --paginate")
     case "$*" in
-      *issues/*/comments*) cat "$d/comments.json" 2>/dev/null || echo '[]' ;;
+      *issues/*/comments*|*pulls/*/comments*)
+        case "$*" in *issues/*) f="$d/comments.json" ;; *) f="$d/inline.json" ;; esac
+        [ -f "$d/comments_fail" ] && { echo "gh stub: HTTP 502 comments" >&2; exit 1; }
+        [ -f "$f" ] || f=/dev/null
+        case " $* " in
+          *" --jq "*) jq -c '.[]' "$f" ;;
+          *) [ -s "$f" ] && cat "$f" || echo '[]' ;;
+        esac ;;
       *) cat "$d/reviews.json" ;;
     esac
     exit 0 ;;
@@ -914,7 +923,7 @@ set_pr ".headRefOid = \"$extra\""
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_marker needs_rereview
-assert_jq ".head_sha == \"$extra\" and .rereview_since == \"$head\""
+assert_jq ".head_sha == \"$extra\" and .rereview_since == \"$head\" and .rereview_scope == \"incremental\""
 run_ready AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "last conductor review (${head:0:7}) predates head $(git rev-parse --short=7 HEAD)"
@@ -1076,6 +1085,167 @@ assert_marker base_merged
 assert_no_marker needs_rereview
 assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$fix\""
 
+# --- a sign-off finding a person answered (#4141) ---
+
+# Sign-off findings (removed or flipped tests, #3986) on two test files.
+BF_SO='{"reviewer":"Test Coverage","file":"Tests/UI/LoginUITests.swift","line":12,"severity":"critical","sign_off":true,"message":"removed test testLogin"}'
+BF_SO2='{"reviewer":"Test Coverage","file":"Tests/UI/SignupUITests.swift","line":4,"severity":"critical","sign_off":true,"message":"removed test testSignup"}'
+SO_BLOCKING="blocking: Test Coverage Tests/UI/LoginUITests.swift:12"
+# pr_comment LOGIN TYPE ASSOC AT BODY [ID] — one PR (issue) comment, for comments.json.
+pr_comment() {
+  jq -nc --arg login "$1" --arg type "$2" --arg assoc "$3" --arg at "$4" --arg body "$5" --argjson id "${6:-101}" \
+    '{id: $id, html_url: "https://github.com/o/r/pull/7#issuecomment-\($id)", user: {login: $login, type: $type},
+      author_association: $assoc, created_at: $at, body: $body}'
+}
+# inline_comment LOGIN TYPE ASSOC AT PATH BODY [ID] — one inline review comment, for inline.json.
+inline_comment() {
+  jq -nc --arg login "$1" --arg type "$2" --arg assoc "$3" --arg at "$4" --arg path "$5" --arg body "$6" --argjson id "${7:-201}" \
+    '{id: $id, html_url: "https://github.com/o/r/pull/7#discussion_r\($id)", user: {login: $login, type: $type},
+      author_association: $assoc, created_at: $at, path: $path, line: 12, body: $body}'
+}
+# A reply after the review (blocked_review's default time is 2026-01-02T00:00:00Z).
+SO_AFTER=2026-01-02T01:00:00Z
+# sign_off_case [FINDINGS_JSON] — new_case with the head's review blocked by sign-off findings.
+sign_off_case() {
+  new_case
+  echo "[$(blocked_review "$head" "${1:-[$BF_SO]}")]" > "$stub/reviews.json"
+}
+# so_refused DESCRIPTION — the refusal a review that isn't All Clear gets today.
+so_refused() {
+  [ "$EXIT" = 1 ] || fail "$1: expected a refusal, exit $EXIT; stdout: $STDOUT"
+  case "$STDERR" in *"not All Clear"*"$SO_BLOCKING"*) ;; *) fail "$1: not the not-All-Clear refusal; stderr: $STDERR" ;; esac
+  assert_stop_marker
+}
+
+case_begin "a sign-off finding a person answered by basename: needs_rereview, a full review (#4141)"
+sign_off_case
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose by the new flow tests.")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker pr_ready
+assert_no_marker checks_pending
+assert_jq ".head_sha == \"$head\" and .rereview_since == \"\" and .rereview_scope == \"full\""
+assert_context_contains "sign-off findings"
+assert_context_contains "pat replied"
+assert_jq '.context | contains("a person must approve") | not'
+assert_eq "$head" "$(git rev-parse HEAD)" "head unchanged"
+# The recheck after the re-review: All Clear on the same head merges.
+echo "[$(blocked_review "$head" "[$BF_SO]"), $(review 2 MEMBER COMMENTED "$head" "$(review_body true)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$head\" and .rereview_since == \"\""
+# A re-review that raises it again refuses: the reply predates it, so no second round.
+echo "[$(blocked_review "$head" "[$BF_SO]"), $(blocked_review "$head" "[$BF_SO]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+so_refused "a reply before the newest review"
+
+case_begin "a sign-off finding answered by full path or by an inline comment: needs_rereview"
+sign_off_case
+echo "[$(pr_comment pat User MEMBER "$SO_AFTER" "OK to drop Tests/UI/LoginUITests.swift")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq '.rereview_since == ""'
+echo '[]' > "$stub/comments.json"
+echo "[$(inline_comment sam User COLLABORATOR "$SO_AFTER" Tests/UI/LoginUITests.swift "replaced on purpose")]" > "$stub/inline.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_context_contains "sam replied"
+
+case_begin "a sign-off finding with a reply that doesn't count: refused as before"
+sign_off_case
+for c in \
+  "bot|$(pr_comment 'app[bot]' Bot MEMBER "$SO_AFTER" "LoginUITests.swift is fine")" \
+  "bot login|$(pr_comment 'helper[bot]' User MEMBER "$SO_AFTER" "LoginUITests.swift is fine")" \
+  "pushback|$(pr_comment pat User OWNER "$SO_AFTER" "[Pushback on Test Coverage — LoginUITests.swift] replaced on purpose")" \
+  "clarify|$(pr_comment pat User OWNER "$SO_AFTER" "[Clarify on Test Coverage — LoginUITests.swift] why?")" \
+  "conductor marker|$(pr_comment pat User OWNER "$SO_AFTER" $'<!-- conductor-review-acceptance -->\nLoginUITests.swift')" \
+  "untrusted|$(pr_comment stranger User NONE "$SO_AFTER" "LoginUITests.swift is fine")" \
+  "before the review|$(pr_comment pat User OWNER 2026-01-01T00:00:00Z "LoginUITests.swift is fine")" \
+  "another file|$(pr_comment pat User OWNER "$SO_AFTER" "SignupUITests.swift is fine")" \
+  "prefixed basename|$(pr_comment pat User OWNER "$SO_AFTER" "xLoginUITests.swift is fine")" \
+  "suffixed basename|$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swiftx is fine")"; do
+  echo "[${c#*|}]" > "$stub/comments.json"
+  run_ready AUTO_REREVIEW=true
+  so_refused "${c%%|*}"
+done
+echo '[]' > "$stub/comments.json"
+echo "[$(inline_comment sam User COLLABORATOR "$SO_AFTER" Tests/UI/SignupUITests.swift "replaced on purpose")]" > "$stub/inline.json"
+run_ready AUTO_REREVIEW=true
+so_refused "an inline comment on another file"
+
+case_begin "a bot listed in TRUSTED_REVIEW_BOTS can't answer a sign-off finding"
+sign_off_case
+echo "[$(pr_comment 'app[bot]' Bot NONE "$SO_AFTER" "LoginUITests.swift is fine")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true TRUSTED_REVIEW_BOTS='app[bot]'
+so_refused "a listed bot"
+
+case_begin "a sign-off finding whose replies can't be read: refused, saying why on stderr"
+sign_off_case
+: > "$stub/comments_fail"
+run_ready AUTO_REREVIEW=true
+so_refused "comments not readable"
+assert_stderr_contains "HTTP 502 comments"
+assert_stderr_contains "could not read the PR comments on PR #7"
+assert_stderr_contains "could not read the inline comments on PR #7"
+rm "$stub/comments_fail"
+# fetch-pr-replies.sh itself failing, or giving no reply list.
+so_scripts=$(mktemp -d "$TEST_TMP/so-scripts.XXXXXX")
+cp "$SCRIPTS"/*.sh "$so_scripts/"
+real_scripts=$SCRIPTS
+SCRIPTS=$so_scripts
+printf 'echo "boom from replies" >&2\nexit 3\n' > "$so_scripts/fetch-pr-replies.sh"
+run_ready AUTO_REREVIEW=true
+so_refused "fetch-pr-replies fails"
+assert_stderr_contains "could not read the replies on PR #7 (fetch-pr-replies.sh exited 3: boom from replies"
+echo 'echo nothing' > "$so_scripts/fetch-pr-replies.sh"
+run_ready AUTO_REREVIEW=true
+so_refused "fetch-pr-replies prints no FLOW_OUTPUT"
+assert_stderr_contains "returned no reply list"
+SCRIPTS=$real_scripts
+
+case_begin "two sign-off findings: a reply must name each file"
+sign_off_case "[$BF_SO,$BF_SO2]"
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+so_refused "one of two files"
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose"),
+       $(pr_comment kim User MEMBER "$SO_AFTER" "and SignupUITests.swift too" 102)]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_context_contains "kim, pat replied"
+
+case_begin "a sign-off finding with another blocking finding: refused as before, listing both"
+sign_off_case "[$BF_SO,$BF2]"
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=true
+so_refused "a mixed review"
+assert_stderr_contains "$SO_BLOCKING, review-security src/b.rs:3"
+
+case_begin "a sign-off finding a person answered: auto_rereview=false or a dry run refuses"
+sign_off_case
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+run_ready AUTO_REREVIEW=false
+so_refused "auto_rereview=false"
+run_ready AUTO_REREVIEW=true DRY_RUN=true
+so_refused "a dry run"
+
+case_begin "a sign-off finding a person answered, with a check still running: needs_rereview, not checks_pending"
+sign_off_case
+echo "[$(pr_comment pat User OWNER "$SO_AFTER" "LoginUITests.swift was replaced on purpose")]" > "$stub/comments.json"
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker checks_pending
+run_ready AUTO_REREVIEW=true WAIT_FOR_CHECKS=false
+assert_exit 0
+assert_marker needs_rereview
+
 case_begin "one non-merge commit on a rebased history: refused, not an ancestor"
 new_commit_case
 git checkout -q -b old "$head~1" && commit_file "$repo" old.txt old "old line" && old=$(git rev-parse HEAD) && git checkout -q feature
@@ -1138,6 +1308,19 @@ new_commit_case .conductor/workflows/hook-reviewers.wf
 run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 1
 assert_stderr_contains "a person must approve"
+
+case_begin "sign-off rule: a review-pipeline script in another language (submit-review.py) counts (#4127)"
+new_commit_case .conductor/scripts/submit-review.py
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+assert_stderr_contains ".conductor/scripts/submit-review.py"
+
+case_begin "sign-off rule: a backup of a review-pipeline script (submit-review.sh.bak) does not count"
+new_commit_case .conductor/scripts/submit-review.sh.bak
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_marker needs_rereview
 
 case_begin "sign-off rule: a pipeline file that only a base merge brought in does not count (#3610)"
 new_case
@@ -4432,6 +4615,12 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
     case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
   done
 done
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
+done
+
 child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
 [ -f "$child" ] || fail "no resolve-base-conflict.wf"
 grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"

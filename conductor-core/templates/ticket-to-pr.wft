@@ -57,7 +57,7 @@ workflow ticket-to-pr {
   // comment on the issue with its evidence, and nothing below runs.
   if plan.already_fixed {
     script report-already-fixed {
-      run = ".conductor/scripts/report-already-fixed.sh"
+      run = ".conductor/scripts/report-already-fixed"
       env = {
         PRIOR_OUTPUT        = "{{prior_output}}"
         TICKET_SOURCE_TYPE  = "{{ticket_source_type}}"
@@ -71,7 +71,7 @@ workflow ticket-to-pr {
   unless plan.already_fixed {
     if plan.needs_decision {
       script show-plan-decisions {
-        run = ".conductor/scripts/show-plan-decisions.sh"
+        run = ".conductor/scripts/show-plan-decisions"
         env = { PRIOR_OUTPUT = "{{prior_output}}" }
       }
       gate human_review {
@@ -99,14 +99,14 @@ workflow ticket-to-pr {
     call workflow lint-fix
 
     script fmt-fix {
-      run = ".conductor/scripts/fmt-fix.sh"
+      run = ".conductor/scripts/fmt-fix"
     }
 
     // Extension point: a repo's hook-before-push workflow runs here. Skipped when absent.
     call workflow hook-before-push { optional = true }
 
     script push-and-pr {
-      run = ".conductor/scripts/push-and-pr.sh"
+      run = ".conductor/scripts/push-and-pr"
       as  = "developer"
       env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" PRIOR_CONTEXTS = "{{prior_contexts}}" PLAN_GATE_FEEDBACK = "{{human_review.feedback}}" }
     }
@@ -154,7 +154,7 @@ workflow ticket-to-pr {
         }
 
         script merge-and-close {
-          run = ".conductor/scripts/merge-and-close.sh"
+          run = ".conductor/scripts/merge-and-close"
           as  = "merger"
           env = { TICKET_NUMBER = "{{ticket_source_id}}" }
         }

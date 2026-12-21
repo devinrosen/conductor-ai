@@ -356,19 +356,26 @@ fn write_status(
 
     // Always clear blocked_on — the only way to enter Waiting (which sets
     // blocked_on) is through set_waiting_on().
-    let changed = conn.execute(
-        "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
-             ended_at = :ended_at, blocked_on = NULL, error = :error \
-         WHERE id = :id AND (:only_from IS NULL OR status = :only_from)",
-        named_params![
-            ":status": status,
-            ":result_summary": result_summary,
-            ":ended_at": ended_at,
-            ":error": error,
-            ":id": workflow_run_id,
-            ":only_from": only_from,
-        ],
-    )?;
+    let changed = crate::db::with_savepoint(conn, "write_run_status", || {
+        let changed = conn.execute(
+            "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
+                 ended_at = :ended_at, blocked_on = NULL, error = :error \
+             WHERE id = :id AND (:only_from IS NULL OR status = :only_from)",
+            named_params![
+                ":status": status,
+                ":result_summary": result_summary,
+                ":ended_at": ended_at,
+                ":error": error,
+                ":id": workflow_run_id,
+                ":only_from": only_from,
+            ],
+        )?;
+        // A run's end can let its queue item move on (#4130).
+        if changed > 0 && status.is_terminal() {
+            crate::db::raise_wake(conn)?;
+        }
+        Ok(changed)
+    })?;
     if changed > 0 && status.is_terminal() {
         record_best_effort(conn, workflow_run_id);
     }
@@ -459,14 +466,21 @@ fn cancel_pending_usage_resume(
         let _ = live_waiter;
     }
     let now = Utc::now().to_rfc3339();
-    conn.execute(
-        &format!(
-            "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
-                 {CLEAR_USAGE_LIMIT_SET} \
-             WHERE id = :id"
-        ),
-        named_params![":now": now, ":reason": reason, ":id": run_id],
-    )?;
+    crate::db::with_savepoint(conn, "cancel_pending_usage_resume", || {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
+                     {CLEAR_USAGE_LIMIT_SET} \
+                 WHERE id = :id"
+            ),
+            named_params![":now": now, ":reason": reason, ":id": run_id],
+        )?;
+        // The end of a usage hold can let its queue item move on (#4130).
+        if changed > 0 {
+            crate::db::raise_wake(conn)?;
+        }
+        Ok(())
+    })?;
     record_best_effort(conn, run_id);
     Ok(())
 }

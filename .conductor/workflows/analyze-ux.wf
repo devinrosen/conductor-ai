@@ -14,15 +14,15 @@ workflow analyze-ux {
   }
 
   script read-personas {
-    run = ".conductor/scripts/read-personas.sh"
+    run = ".conductor/scripts/read-personas"
   }
   script read-diagrams {
-    run = ".conductor/scripts/read-diagrams.sh"
+    run = ".conductor/scripts/read-diagrams"
   }
   call analyze-per-persona
   call write-analysis-report
   script push-and-pr {
-    run = ".conductor/scripts/push-and-pr.sh"
+    run = ".conductor/scripts/push-and-pr"
     as  = "developer"
     env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
   }

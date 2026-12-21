@@ -70,7 +70,7 @@ unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
 
 # Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
-VERIFIED_SHA_SCRIPT=$(lib_path verified-sha.sh 2>/dev/null) || VERIFIED_SHA_SCRIPT=""
+VERIFIED_SHA_SCRIPT=$(lib_path verified-sha) || VERIFIED_SHA_SCRIPT=""
 
 # emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD
 emit() {

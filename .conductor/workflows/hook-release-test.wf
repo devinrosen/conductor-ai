@@ -19,7 +19,7 @@ workflow hook-release-test {
   // shows them in the PR, the notes and the gate. A failure fails the run before the version
   // commit is pushed. The steps are long, so their timeouts are generous.
   script release-test-suite {
-    run     = ".conductor/scripts/release-test-suite.sh"
+    run     = ".conductor/scripts/release-test-suite"
     env     = { DRY_RUN = "{{dry_run}}" }
     timeout = 5400
   }
@@ -28,7 +28,7 @@ workflow hook-release-test {
   // of the home when the branch adds a migration. A worktree with no linked ticket (the release
   // worktree) smokes with the repo's oldest open synced issue; each skip shows its reason.
   script release-test-smokes {
-    run     = ".conductor/scripts/release-test-smokes.sh"
+    run     = ".conductor/scripts/release-test-smokes"
     env     = {
       DRY_RUN   = "{{dry_run}}"
       TICKET_ID = "{{#if ticket_id}}{{ticket_id}}{{/if}}"
@@ -40,7 +40,7 @@ workflow hook-release-test {
 
   // scripts/release/smoke-downstream.sh with the branch build.
   script release-test-downstream {
-    run     = ".conductor/scripts/release-test-downstream.sh"
+    run     = ".conductor/scripts/release-test-downstream"
     env     = { DRY_RUN = "{{dry_run}}" }
     timeout = 3600
   }

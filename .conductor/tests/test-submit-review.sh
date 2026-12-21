@@ -748,6 +748,20 @@ new_case
 run_submit
 assert_exit 0
 case "$(last_body)" in *"Base branch"*) fail "a section without a hook" ;; esac
+case "$STDERR" in *review-body-sections*) fail "a missing hook warned: $STDERR" ;; esac
+
+case_begin "hook: two files for the hook warn, naming both, and neither runs (#4127)"
+new_case
+hook=$(scratch_dir)
+mkdir -p "$hook/scripts"
+printf 'echo from-sh\n' > "$hook/scripts/review-body-sections.sh"
+printf 'print("from-py")\n' > "$hook/scripts/review-body-sections.py"
+run_submit CONDUCTOR_PIPELINE_REPO="$hook"
+assert_exit 0
+assert_stderr_contains "the review-body-sections hook did not run"
+assert_stderr_contains "review-body-sections.sh"
+assert_stderr_contains "review-body-sections.py"
+case "$(last_body)" in *from-sh* | *from-py*) fail "an ambiguous hook ran" ;; esac
 
 case_begin "a file-less blocking finding has no location; also_raised_by is named"
 new_case

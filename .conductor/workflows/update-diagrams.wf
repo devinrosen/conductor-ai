@@ -26,11 +26,11 @@ workflow update-diagrams {
     }
 
     script commit-diagrams {
-      run = ".conductor/scripts/commit-diagrams.sh"
+      run = ".conductor/scripts/commit-diagrams"
       env = { TICKET = "{{ticket}}" }
     }
     script push-and-pr {
-      run = ".conductor/scripts/push-and-pr.sh"
+      run = ".conductor/scripts/push-and-pr"
       as  = "developer"
       env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
     }
