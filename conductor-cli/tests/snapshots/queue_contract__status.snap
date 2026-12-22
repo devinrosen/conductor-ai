@@ -1929,7 +1929,7 @@
         "workflow": "ticket-to-pr"
       },
       "display": {
-        "detail": "slow: verify 512211.4 min, limit 45 min (the default; 0 runs in all repos, under 20)",
+        "detail": "slow: verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
         "icon": "run",
         "label": "Running",
         "tone": "info"
