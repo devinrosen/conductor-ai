@@ -2053,6 +2053,8 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as before. The
   command takes `--stage`, `--summary`, `--base`, `--repo` and `--config` for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
+  The one exception is a runner too old to have `pipeline verify` (conductor older than
+  0.38.0): no result, and a non-zero exit.
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,
@@ -2094,10 +2096,9 @@ verify result from .conductor/scripts/verify.py (repo layer) has no stage but ve
 
 `verify.sh` runs `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else `conductor`, never
 the checkout's own build or the file's `conductor` key (#3755). With a conductor older than
-0.38.0, which has no `pipeline verify`, it runs `verify-legacy.sh`, the shell verify of 0.37,
-with a warning, when a layer has it. conductor-ai keeps that file until 0.38.0 is installed and
-the pipeline base leaves it out, so in another repo the result is one failing `verify runner`
-check asking for conductor 0.38.0.
+0.38.0, which has no `pipeline verify`, it prints one line naming 0.38.0 and exits non-zero
+(`min_conductor` already keeps the base off older conductors). A missing or broken binary is
+one failing `verify runner` check instead.
 
 A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,

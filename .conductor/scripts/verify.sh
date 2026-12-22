@@ -25,10 +25,9 @@
 # is found here with lib_path, so a repo's override of it applies, and passed as
 # VERIFY_SMOKE_SCRIPT (or the lookup's error as VERIFY_SMOKE_LOOKUP_ERROR).
 #
-# A conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the shell
-# verify of 0.37, with a warning, when a pipeline layer has it: conductor-ai keeps it until
-# 0.38.0 is installed, and the pipeline base leaves it out. Without it, the result is one
-# failing `verify runner` check that asks for conductor 0.38.0.
+# A conductor without `pipeline verify` (older than 0.38.0) is the one case that exits non-zero
+# with no result: one stderr line asks for conductor 0.38.0. A failed check exits 0, and so does
+# a missing or broken binary, as one failing `verify runner` check.
 #
 # Call sites: ticket-to-pr.wf, iterate-pr.wf and quick-fix-pr.wf call this as `script verify`
 # with FEATURE_BASE_BRANCH = {{feature_base_branch}}, as does the quick-fix-pr.wft template. A
@@ -101,15 +100,11 @@ elif [ "${probe}" -eq 1 ]; then
       fi
     done
   fi
-  if [ -n "${found}" ]; then
-    cmd=("${found}")
-  elif legacy=$(lib_path verify-legacy.sh 2> /dev/null); then # lib_path-optional: the base leaves it out
-    echo "WARNING: \`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0); running ${legacy}" >&2
-    exec bash "${legacy}" "$@"
-  else
-    runner_fail "\`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0), which runs verify's checks; install conductor 0.38.0 or later (./install-cli.sh), or point VERIFY_CONFIG_CONDUCTOR at one"
-    exit 0
+  if [ -z "${found}" ]; then
+    echo "verify: \`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0); install conductor 0.38.0 or later (./install-cli.sh), or point VERIFY_CONFIG_CONDUCTOR at one" >&2
+    exit 1
   fi
+  cmd=("${found}")
 fi
 
 exec "${cmd[@]}" pipeline verify ${args[@]+"${args[@]}"} "$@"
