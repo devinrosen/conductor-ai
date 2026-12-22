@@ -710,6 +710,17 @@ pub(super) fn merge_end(
     }
 }
 
+/// The one rule for which workflow an item's finish runs (#4217): with a prepare phase,
+/// `prepare-merge` until it merges and `merge-prepared` for the merge; without one, the one-run
+/// `verify-and-merge`.
+pub(super) fn finish_workflow(prepares: bool, merging: bool) -> &'static str {
+    match (prepares, merging) {
+        (true, true) => MERGE_PREPARED_WORKFLOW,
+        (true, false) => PREPARE_WORKFLOW,
+        (false, _) => MERGE_WORKFLOW,
+    }
+}
+
 /// Why the completed `merge-prepared` run `run_id` sends its PR back to `prepare-merge`: its
 /// last [`PREPARED_OUTCOME_STEP`] completed with [`PREPARE_AGAIN_MARKER`], or said
 /// `prepare_again: "true"` in its output. `None` when it merged.
@@ -726,14 +737,24 @@ pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<St
     let Some((markers, output)) = step else {
         return Ok(None);
     };
-    let marked = markers
-        .as_deref()
-        .and_then(|m| serde_json::from_str::<Vec<String>>(m).ok())
-        .is_some_and(|m| m.iter().any(|x| x == PREPARE_AGAIN_MARKER));
-    let output: serde_json::Value = output
-        .as_deref()
-        .and_then(|o| serde_json::from_str(o).ok())
-        .unwrap_or_default();
+    // A step that wrote nothing is a plain merge, but one whose output can't be read is not: it
+    // may have asked to prepare again, so the caller leaves the item as it is.
+    let unreadable = |what: &str, e: serde_json::Error| {
+        ConductorError::Workflow(format!(
+            "{PREPARED_OUTCOME_STEP} of run {run_id} has unreadable {what}: {e}"
+        ))
+    };
+    let marked = match markers.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(m) => serde_json::from_str::<Vec<String>>(m)
+            .map_err(|e| unreadable("markers", e))?
+            .iter()
+            .any(|x| x == PREPARE_AGAIN_MARKER),
+        None => false,
+    };
+    let output: serde_json::Value = match output.as_deref().filter(|o| !o.trim().is_empty()) {
+        Some(o) => serde_json::from_str(o).map_err(|e| unreadable("output", e))?,
+        None => serde_json::Value::default(),
+    };
     let field = |key: &str| {
         output
             .get(key)

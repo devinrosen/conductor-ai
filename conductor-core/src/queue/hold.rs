@@ -139,7 +139,7 @@ pub enum EndAction {
 /// [`EndAction::ParkNow`] exactly when the held item is `approved` or `prepared`, ready for its
 /// finish step (#4217).
 pub fn on_end(holder: QueueState) -> EndAction {
-    if matches!(holder, QueueState::Approved | QueueState::Prepared) {
+    if holder.awaits_merge() {
         EndAction::ParkNow
     } else {
         EndAction::ParkWhenFinishReady
@@ -311,8 +311,7 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
     Stores::on(conn)?.update_row(conn, &item.id, Utc::now(), |stored, view| {
         // Of a hold and the runner's start of the merge, only one wins: the runner claims the
         // item first, and reads the hold before it claims.
-        let merge_claimed = matches!(view.state, QueueState::Approved | QueueState::Prepared)
-            && stored.claim.is_some();
+        let merge_claimed = view.state.awaits_merge() && stored.claim.is_some();
         if merge_claimed || may_hold(view.state).is_err() {
             return Err(ConductorError::InvalidInput(format!(
                 "{label} changed while it was being held (its merge may have started); check the \

@@ -673,21 +673,13 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
 /// merge run after a `prepare-merge` one, `prepare-merge` before that (#4217), else the one-run
 /// `verify-and-merge`.
 fn failed_workflow(item: &QueueItem) -> &'static str {
-    match (&item.prepare_run_id, &item.merge_run_id) {
-        (Some(_), Some(_)) => super::runner::MERGE_PREPARED_WORKFLOW,
-        (Some(_), None) => super::runner::PREPARE_WORKFLOW,
-        _ => super::runner::MERGE_WORKFLOW,
-    }
+    super::runner::finish_workflow(item.prepare_run_id.is_some(), item.merge_run_id.is_some())
 }
 
 /// The workflow a merge again of `item` runs: `prepare-merge` for an item that prepares its PR
 /// (#4217), else `verify-and-merge`.
 fn rerun_workflow(item: &QueueItem) -> &'static str {
-    if item.prepare_run_id.is_some() {
-        super::runner::PREPARE_WORKFLOW
-    } else {
-        super::runner::MERGE_WORKFLOW
-    }
+    super::runner::finish_workflow(item.prepare_run_id.is_some(), false)
 }
 
 /// The action `request` asks for, with the step to resume from. A refusal when it doesn't apply

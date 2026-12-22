@@ -372,7 +372,7 @@ fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
     let item = &row.view;
     // The runner claims an item before it starts a run for it, which changes nothing else.
     let claimed = row.item.has_live_claim(Utc::now());
-    if matches!(item.state, QueueState::Approved | QueueState::Prepared) {
+    if item.state.awaits_merge() {
         return Ok(claimed || item.may_finish());
     }
     if !item.state.is_active() {

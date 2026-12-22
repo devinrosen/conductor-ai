@@ -52,7 +52,7 @@ use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, run_inputs,
     start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS,
-    MERGE_PREPARED_WORKFLOW, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
+    finish_workflow, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::{
@@ -75,11 +75,7 @@ pub(super) const MAX_PREPARE_AGAIN: u32 = 3;
 /// The workflow `item`'s `merge` phase runs: `merge-prepared` after its `prepare` phase, or the
 /// one-run `verify-and-merge` for an item without one (#4217).
 pub(super) fn merge_workflow(item: &RunkonItem) -> &'static str {
-    if has_prepare(item) {
-        MERGE_PREPARED_WORKFLOW
-    } else {
-        MERGE_WORKFLOW
-    }
+    finish_workflow(has_prepare(item), true)
 }
 
 /// Why an item in a repo without `merge-prepared` doesn't prepare: the driver moves it to merge
@@ -375,6 +371,15 @@ fn tries(item: &RunkonItem) -> u32 {
     attempts.max(starts).saturating_add(1)
 }
 
+/// Why a start waits while the new base is brought into the approved PRs of its lane.
+fn base_check_wait(view: &QueueItem) -> String {
+    format!(
+        "the new {} is being brought into the approved PRs",
+        view.base_branch
+    )
+}
+
+/// What an item held for a person says: the rule's `reason`.
 fn person_merges(reason: &str) -> String {
     format!("a person merges it: {reason}")
 }
@@ -1264,8 +1269,8 @@ impl ConductorQueueHost {
         let class = classify_run(&conn, run_id).map_err(host_error)?;
         match phase.name.as_str() {
             CHECK_PHASE => self.check_is_over(&conn, item, run_id, class),
-            PREPARE_PHASE => self.prepare_is_over(&conn, item, run_id, class),
-            MERGE_PHASE => self.merge_is_over(&conn, item, run_id, class),
+            PREPARE_PHASE => self.merge_is_over(&conn, item, run_id, PREPARE_WORKFLOW, class),
+            MERGE_PHASE => self.merge_is_over(&conn, item, run_id, merge_workflow(item), class),
             _ => self.ticket_run_is_over(&conn, item, run_id, class),
         }
     }
@@ -1418,47 +1423,24 @@ impl ConductorQueueHost {
         })
     }
 
-    /// A `prepare-merge` run that completed has the PR prepared (#4217); one that needs a sign-off
-    /// or failed parks the item as a `verify-and-merge` run did.
-    fn prepare_is_over(
-        &self,
-        conn: &Connection,
-        item: &RunkonItem,
-        run_id: &str,
-        class: RunClass,
-    ) -> HostResult<RunVerdict> {
-        let view = self.view(conn, item)?;
-        Ok(
-            match merge_end(conn, run_id, &view.label(), PREPARE_WORKFLOW, class) {
-                MergeEnd::GoesOn => RunVerdict::Wait,
-                MergeEnd::Merged | MergeEnd::PrepareAgain(_) => RunVerdict::advance(),
-                MergeEnd::NeedsSignOff(reason) => {
-                    self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
-                    RunVerdict::Park {
-                        kind: KIND_SIGN_OFF.to_string(),
-                        reason,
-                    }
-                }
-                MergeEnd::Failed(error) => {
-                    self.edit(&item.id, |p| p.sign_off = None)?;
-                    RunVerdict::Fail { error }
-                }
-            },
-        )
-    }
-
+    /// The end of `item`'s `workflow` run, `prepare-merge` or the merge's. A `prepare-merge` run
+    /// that completed has the PR prepared (#4217); one that needs a sign-off or failed parks the
+    /// item as a `verify-and-merge` run did.
     fn merge_is_over(
         &self,
         conn: &Connection,
         item: &RunkonItem,
         run_id: &str,
+        workflow: &str,
         class: RunClass,
     ) -> HostResult<RunVerdict> {
         let view = self.view(conn, item)?;
-        let workflow = merge_workflow(item);
         Ok(
             match merge_end(conn, run_id, &view.label(), workflow, class) {
                 MergeEnd::GoesOn => RunVerdict::Wait,
+                MergeEnd::Merged | MergeEnd::PrepareAgain(_) if workflow == PREPARE_WORKFLOW => {
+                    RunVerdict::advance()
+                }
                 MergeEnd::Merged => {
                     let mut state = self.state();
                     if !state.merged.iter().any(|m| m.id == view.id) {
@@ -1637,6 +1619,35 @@ impl ConductorQueueHost {
         set_run_place(conn, run_id, Runs::Queue, pool)
     }
 
+    /// Why a rule leaves `item`'s merge to a person: the flag the driver recorded, or the rules
+    /// read now, where a merge starts. Rules that can't be read let it through to the start,
+    /// which parks it.
+    fn held_for_person(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+    ) -> Option<String> {
+        if let Some(reason) = &item.payload.hold_merge {
+            return Some(person_merges(reason));
+        }
+        match merge_hold(conn, &self.config, view) {
+            Ok(Some(reason)) => Some(person_merges(&reason)),
+            _ => None,
+        }
+    }
+
+    /// For rules that broke or changed since `may_start`: a hold found here puts the start off,
+    /// and the next `may_start` holds it. Rules that can't be read park the item.
+    fn check_person_hold(&self, conn: &Connection, view: &QueueItem) -> Result<(), QueueError> {
+        let held = merge_hold(conn, &self.config, view)
+            .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
+        match held {
+            Some(reason) => Err(QueueError::transient(person_merges(&reason))),
+            None => Ok(()),
+        }
+    }
+
     fn merge_waits(
         &self,
         conn: &Connection,
@@ -1653,21 +1664,13 @@ impl ConductorQueueHost {
         if let Some(reason) = &item.payload.hold_ended {
             return Ok(Some(reason.clone()));
         }
-        if let Some(reason) = &item.payload.hold_merge {
-            return Ok(Some(person_merges(reason)));
-        }
-        // The driver records the flag, but the rules decide here, where a merge starts. Rules
-        // that can't be read let it through to `prepare`, which parks it.
-        if let Ok(Some(reason)) = merge_hold(conn, &self.config, view) {
-            return Ok(Some(person_merges(&reason)));
+        if let Some(reason) = self.held_for_person(conn, item, view) {
+            return Ok(Some(reason));
         }
         {
             let state = self.state();
             if state.base_check_busy || state.base_check_lanes.contains(&lane_key(view)) {
-                return Ok(Some(format!(
-                    "the new {} is being brought into the approved PRs",
-                    view.base_branch
-                )));
+                return Ok(Some(base_check_wait(view)));
             }
         }
         // One at a gate gave its place up, so this merge can start beside it.
@@ -1705,17 +1708,11 @@ impl ConductorQueueHost {
         if !self.has_split(conn, item)? {
             return Ok(Some(NO_SPLIT.to_string()));
         }
-        if let Some(reason) = &item.payload.hold_merge {
-            return Ok(Some(person_merges(reason)));
-        }
-        if let Ok(Some(reason)) = merge_hold(conn, &self.config, view) {
-            return Ok(Some(person_merges(&reason)));
+        if let Some(reason) = self.held_for_person(conn, item, view) {
+            return Ok(Some(reason));
         }
         if self.state().base_check_lanes.contains(&lane_key(view)) {
-            return Ok(Some(format!(
-                "the new {} is being brought into the approved PRs",
-                view.base_branch
-            )));
+            return Ok(Some(base_check_wait(view)));
         }
         self.merge_refused(conn, &view.repo_id, now)
     }
@@ -1928,23 +1925,13 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 admission.map_err(StartProblem::into_error)?;
                 let view = self.view(&conn, item)?;
                 self.needs_worktree(&conn, &view, "prepare and merge its PR by hand")?;
-                let held = merge_hold(&conn, &self.config, &view)
-                    .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
-                if let Some(reason) = held {
-                    return Err(QueueError::transient(person_merges(&reason)));
-                }
+                self.check_person_hold(&conn, &view)?;
             }
             _ => {
                 admission.map_err(StartProblem::into_error)?;
                 let view = self.view(&conn, item)?;
                 self.needs_worktree(&conn, &view, "verify and merge its PR by hand")?;
-                // For rules that broke or changed since `may_start`. A hold found here puts
-                // the start off, and the next `may_start` holds it.
-                let held = merge_hold(&conn, &self.config, &view)
-                    .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
-                if let Some(reason) = held {
-                    return Err(QueueError::transient(person_merges(&reason)));
-                }
+                self.check_person_hold(&conn, &view)?;
             }
         }
         Ok(HashMap::new())

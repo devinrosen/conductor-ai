@@ -233,6 +233,11 @@ impl QueueState {
         )
     }
 
+    /// Waiting for its turn at the merge lane: `approved` or `prepared` (#4217).
+    pub fn awaits_merge(self) -> bool {
+        matches!(self, QueueState::Approved | QueueState::Prepared)
+    }
+
     /// Past its ticket run and not merged yet: `approved`, `preparing`, `prepared` or `merging`.
     pub fn is_finishing(self) -> bool {
         matches!(

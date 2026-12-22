@@ -74,6 +74,16 @@ impl Fixture {
 
     /// Item `n`'s `merge-prepared` run completes, sending the PR back to `prepare-merge`.
     fn sends_back(&self, n: usize) {
+        self.completes_with_outcome(
+            n,
+            &format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
+            r#"{"prepare_again":"true","reason":"base_moved","files":"src/a.rs"}"#,
+        );
+    }
+
+    /// Item `n`'s `merge-prepared` run completes with `markers` and `output` stored by its outcome
+    /// step.
+    fn completes_with_outcome(&self, n: usize, markers: &str, output: &str) {
         let run = self.merge_run_of(n);
         self.conn
             .execute(
@@ -85,8 +95,8 @@ impl Fixture {
                     format!("{run}-outcome"),
                     run,
                     PREPARED_OUTCOME_STEP,
-                    format!("[\"{PREPARE_AGAIN_MARKER}\"]"),
-                    r#"{"prepare_again":"true","reason":"base_moved","files":"src/a.rs"}"#,
+                    markers,
+                    output,
                 ],
             )
             .unwrap();
@@ -200,6 +210,17 @@ fn a_pr_sent_back_again_and_again_parks_for_a_person() {
     assert_eq!(f.state(1), QueueState::Parked);
     assert!(f.reason(1).contains("sent back 3 times"), "{}", f.reason(1));
     assert_eq!(f.park_notices(1), 1);
+}
+
+#[test]
+fn an_unreadable_outcome_is_not_taken_for_a_merge() {
+    let f = Fixture::split(1, 1);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    f.completes_with_outcome(1, "[\"prepare_again\"", "{not json");
+    // Neither merged nor sent back: it is asked again at the next poll.
+    assert_eq!(f.state(1), QueueState::Merging);
+    assert_ne!(f.state(1), QueueState::Merged);
 }
 
 #[test]

@@ -960,7 +960,7 @@ struct StoreHost<'a> {
 /// Approved, or prepared off the merge lane (#4217): it merges at its turn, so a merge into its
 /// base is brought into it first.
 fn waits_for_merge(view: &QueueItem) -> bool {
-    matches!(view.state, QueueState::Approved | QueueState::Prepared)
+    view.state.awaits_merge()
 }
 
 impl StoreHost<'_> {

@@ -51,7 +51,7 @@ fn pausable(state: QueueState) -> bool {
 /// an `approved` or `prepared` one unless the pause lets merges finish (#4040, #4217).
 pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
     pausable(state)
-        && (!matches!(state, QueueState::Approved | QueueState::Prepared) || pause.holds_merges())
+        && (!state.awaits_merge() || pause.holds_merges())
 }
 
 /// Whether nothing of `item` goes on while `pause` lasts, so `queue wait` doesn't wait for it.
@@ -175,7 +175,7 @@ pub(crate) fn resource_wait(
     let after = entry
         .waiting_after
         .as_ref()
-        .filter(|a| !a.hold || matches!(item.state, QueueState::Approved | QueueState::Prepared));
+        .filter(|a| !a.hold || item.state.awaits_merge());
     if let Some(after) = after {
         let pr = entries
             .iter()

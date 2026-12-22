@@ -67,7 +67,7 @@ pub(super) fn queue_checks_of(
         .into_iter()
         .filter(|i| {
             i.id != merged.id
-                && matches!(i.state, QueueState::Approved | QueueState::Prepared)
+                && i.state.awaits_merge()
                 && i.repo_id == merged.repo_id
                 && i.base_branch == merged.base_branch
         })
