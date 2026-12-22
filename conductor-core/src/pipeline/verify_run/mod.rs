@@ -1582,13 +1582,9 @@ impl Run<'_> {
         }
         let suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
         let log = self.log("script-tests");
-        let mut spec = Spec::bash_file(
-            ".conductor/tests/run.sh",
-            &self.opts.repo,
-            env,
-            log.clone(),
-        )
-        .with_timeout(self.timeout(None));
+        let mut spec =
+            Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())
+                .with_timeout(self.timeout(None));
         spec.args.extend(selection.args().iter().cloned());
         let t0 = Instant::now();
         let ended = self.exec(&spec);

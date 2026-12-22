@@ -344,14 +344,22 @@ mod tests {
         write(r, ".conductor/tests/fixtures/rel/one.json", "{}\n");
         write(r, ".conductor/tests/test-a.sh", "run_script a.sh X=1\n");
         write(r, ".conductor/tests/test-b.sh", "bash \"$SCRIPTS/b\"\n");
-        write(r, ".conductor/tests/test-y.sh", "source \"${SCRIPTS}/lib-y.sh\"\n");
+        write(
+            r,
+            ".conductor/tests/test-y.sh",
+            "source \"${SCRIPTS}/lib-y.sh\"\n",
+        );
         write(r, ".conductor/tests/test-c.sh", "run_script c.sh\n");
         write(
             r,
             ".conductor/tests/test-fix.sh",
             "cp \"$TESTS_DIR/fixtures/rel\"/*.json .\n",
         );
-        write(r, ".conductor/tests/test-wf.sh", "cat \"$WORKFLOWS/w.wf\"\n");
+        write(
+            r,
+            ".conductor/tests/test-wf.sh",
+            "cat \"$WORKFLOWS/w.wf\"\n",
+        );
         write(r, ".conductor/tests/test-other.sh", "true # fixtures/\n");
         dir
     }
@@ -406,7 +414,10 @@ mod tests {
     #[test]
     fn a_test_file_selects_itself() {
         let t = tree();
-        assert_eq!(files(&sel(&t, &[".conductor/tests/test-b.sh"])), ["test-b.sh"]);
+        assert_eq!(
+            files(&sel(&t, &[".conductor/tests/test-b.sh"])),
+            ["test-b.sh"]
+        );
     }
 
     #[test]
@@ -500,7 +511,10 @@ mod tests {
             .collect();
         assert!(!naming.is_empty());
         for name in naming {
-            assert!(chosen.contains(&name.as_str()), "{name} missing: {chosen:?}");
+            assert!(
+                chosen.contains(&name.as_str()),
+                "{name} missing: {chosen:?}"
+            );
         }
     }
 
