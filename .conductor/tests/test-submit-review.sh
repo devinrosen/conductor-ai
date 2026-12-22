@@ -23,6 +23,8 @@ source "$(dirname "$0")/lib.sh"
 #   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (default [])
 #   comment_body  written: the body of `gh pr comment`, which prints an #issuecomment-7001 URL
 #   order         written: "comment" per `gh pr comment`, "minimize ID" per minimizeComment
+#   review_order  written: "post" per posted formal review (reviews-API POST or `gh pr review`),
+#                 "dismiss ID" per `gh api --method PUT .../reviews/ID/dismissals` (#4213)
 #   issues.json   the open issues `gh issue list` prints (default [])
 #   titles        written: the --title of each `gh issue create`
 #   labels_applied written: the --label values of each `gh issue create`
@@ -57,6 +59,7 @@ case "$1 $2" in
       [ -f "$d/post_fail_422" ] && {
         echo "gh: Validation Failed: commit_id is not part of the pull request (HTTP 422)" >&2; exit 1; }
       req="$6"
+      echo post >> "$d/review_order"
       case "$(jq -r .event "$req")" in
         APPROVE) echo "--approve" >> "$d/posted" ;;
         REQUEST_CHANGES) echo "--request-changes" >> "$d/posted" ;;
@@ -76,6 +79,12 @@ case "$1 $2" in
         "$d/reviews.json" > "$d/reviews.new" && mv "$d/reviews.new" "$d/reviews.json"
       echo "$r"
       exit 0
+    fi
+    if [ "$3" = "PUT" ]; then
+      case "$4" in
+        repos/o/r/pulls/7/reviews/*/dismissals)
+          id="${4#repos/o/r/pulls/7/reviews/}"; echo "dismiss ${id%/dismissals}" >> "$d/review_order" ;;
+      esac
     fi
     exit 0 ;;
   "api graphql")
@@ -105,6 +114,7 @@ case "$1 $2" in
     flag="$4"
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && body_file="$2"; shift; done
     echo "$flag" >> "$d/posted"
+    echo post >> "$d/review_order"
     [ -f "$d/drop_post" ] && exit 0
     n=$(cat "$d/counter" 2>/dev/null || echo 5000)
     echo $((n + 1)) > "$d/counter"
@@ -302,6 +312,68 @@ assert_exit 1
 assert_stderr_contains "No earlier review was dismissed and no issue was filed"
 [ -f "$stub/posted" ] && fail "a review was posted"
 assert_eq "1" "$(jq -s 'length' "$stub/reviews.json")" "reviews on the PR"
+
+# --- the whole body is checked before the post; the earlier review is dismissed after it (#4213) ---
+# check-text stubs that act only on the built review body (it carries the marker), so the up-front
+# check of PRIOR_OUTPUT passes and the step-6 check decides. BODY_REFUSE refuses a body naming
+# secret-app; BODY_FAIL fails closed (exit 2, a gh error) on any body.
+body_check_stub() { # FILE MODE
+  cat > "$1" <<STUB
+#!/bin/sh
+f=""
+while [ \$# -gt 0 ]; do [ "\$1" = "--file" ] && f="\$2"; shift; done
+grep -q '<!-- conductor-review -->' "\$f" 2>/dev/null || exit 0
+case "$2" in
+  refuse) grep -q secret-app "\$f" || exit 0
+          echo "refused: names a private registered repo"; echo "match: secret-app"; exit 1 ;;
+  fail)   echo "gh: HTTP 502" >&2; exit 2 ;;
+esac
+STUB
+  chmod +x "$1"
+}
+BODY_PRIOR='{"overall_approved":false,"reviewed_by":"Correctness","summary":"see secret-app",
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Correctness","message":"m"}],
+  "answered_findings":[{"file":"src/a.txt","line":3,"reviewer":"Correctness","message":"m","reply":"as in secret-app","answered_by":"carol"}],
+  "off_diff_findings":[]}'
+for mode in refuse fail; do
+  case_begin "the step-6 body check ($mode) leaves the PR as it was: nothing posted, nothing dismissed (#4213)"
+  new_case
+  body_check_stub "$stub/check-text-body" "$mode"
+  echo "[$(review 4000 'conductor-ai-reviewer[bot]' Bot "$OLD" | jq -c '.state = "APPROVED"')]" > "$stub/reviews.json"
+  before=$(cat "$stub/reviews.json")
+  run_submit PRIOR_OUTPUT="$BODY_PRIOR" CHECK_TEXT_CONDUCTOR="$stub/check-text-body"
+  assert_exit 1
+  assert_stderr_contains "No review was posted on PR #7"
+  assert_stderr_contains "No earlier review was dismissed"
+  if [ "$mode" = refuse ]; then
+    assert_stderr_contains "private registered repo (secret-app)"
+  else
+    assert_stderr_contains "check-text failed (exit 2)"
+  fi
+  assert_stdout_not_contains "Dismissing"
+  [ -f "$stub/posted" ] && fail "a review was posted: $(cat "$stub/posted")"
+  [ -f "$stub/review_order" ] && fail "a review was posted or dismissed: $(cat "$stub/review_order")"
+  assert_eq "$before" "$(cat "$stub/reviews.json")" "the PR's reviews"
+done
+
+case_begin "the new review is posted first, then the earlier one is dismissed (#4213)"
+new_case
+git rev-parse HEAD > "$stub/head"
+echo "[$(review 4000 'conductor-ai-reviewer[bot]' Bot "$OLD" | jq -c '.state = "CHANGES_REQUESTED"')]" > "$stub/reviews.json"
+run_submit REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit 0
+assert_eq "post
+dismiss 4000" "$(cat "$stub/review_order" 2>/dev/null)" "post, then dismiss the earlier review"
+
+case_begin "a failed post dismisses nothing (#4213)"
+new_case
+git rev-parse HEAD > "$stub/head"
+touch "$stub/post_fail_422"
+echo "[$(review 4000 'conductor-ai-reviewer[bot]' Bot "$OLD" | jq -c '.state = "CHANGES_REQUESTED"')]" > "$stub/reviews.json"
+run_submit REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit_nonzero
+assert_stdout_not_contains "Dismissing"
+[ -f "$stub/review_order" ] && fail "a review was posted or dismissed: $(cat "$stub/review_order")"
 
 case_begin "decided findings are listed as not blocking and carried in the review data (#3484)"
 new_case
@@ -1101,7 +1173,8 @@ for delivery in review comment; do
   assert_stderr_contains "To continue: push the branch"
   case "$STDERR" in *"the PR head moved"*) fail "called a moved head: $STDERR" ;; esac
   assert_stdout_not_contains "FLOW_OUTPUT"
-  assert_stdout_not_contains "Dismissing stale conductor review"
+  assert_stdout_not_contains "Dismissing"
+  [ -f "$stub/review_order" ] && fail "a review was posted or dismissed: $(cat "$stub/review_order")"
   [ -f "$stub/posted" ] && fail "a review was posted: $(cat "$stub/posted")"
   [ -f "$stub/commit_ids" ] && fail "a review was anchored: $(cat "$stub/commit_ids")"
   [ -f "$stub/comment_body" ] && fail "a review comment was posted"

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# submit-review.sh — dismiss stale conductor review, file off-diff issues, submit formal review
+# submit-review.sh — file off-diff issues, submit formal review, then dismiss the earlier conductor
+# review (#4213)
 # (or, with `[review] delivery = "comment"` in .conductor/pipeline.toml, post the review as a
 # marked PR issue comment and fold the earlier ones; see lib-review-delivery.sh, #3626)
 # Called as a script step after review-aggregator. Env vars: PRIOR_OUTPUT, PR_NUMBER, DRY_RUN,
@@ -358,17 +359,19 @@ if [ -n "${REVIEW_HEAD_VAL}" ] && [ -n "${PR_HEAD_NOW}" ] && [ "${PR_HEAD_NOW}" 
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Dismiss any existing conductor review on this PR (comment delivery: list the earlier
-#    review comments, folded after the new one is posted in step 6a)
+# 3. List the earlier conductor reviews, dismissed after the new one is posted in step 6b
+#    (comment delivery: the earlier review comments, folded after the post in step 6a)
 # ---------------------------------------------------------------------------
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
 
 # Check every text this run will post before anything changes on the PR (#4176). The review
 # body and the off-diff and warning issues are built from the whole of PRIOR_OUTPUT (findings,
 # summary, answered replies, decided and unverified findings, suggestions), so every string in
-# it is checked, not a chosen few that could drift from what is posted. A refused or failed
-# check must leave the PR as it was: no earlier review dismissed, no issue filed, no review
-# posted. The check on the built body at step 6 stays as a backstop.
+# it is checked, not a chosen few that could drift from what is posted. This check stops a
+# refused run before any issue is filed: no earlier review dismissed, no issue filed, no review
+# posted. The check of the built body at step 6, which also covers the text this script adds
+# (carried, coverage, since-last-review and hook lines), gates the post. The earlier review is
+# dismissed only after the post (step 6b, #4213), so a refusal there leaves it standing.
 PRE_CHECK_TEXT=$(echo "${PRIOR_OUTPUT}" | jq -r '[.. | strings] | join("\n")')
 if ! check_text_string_before_post "${OWNER_REPO:-}" "${PRE_CHECK_TEXT}"; then
   echo "No review was posted on PR #${PR_NUMBER}: the findings name a private registered repo (${CHECK_TEXT_MATCHES}). Reword them (docs/private-names.md) and resume. No earlier review was dismissed and no issue was filed." >&2
@@ -390,6 +393,9 @@ fi
 # Only APPROVED and CHANGES_REQUESTED reviews can be dismissed. GitHub rejects
 # DISMISSED ones ("Can not dismiss a dismissed pull request review") and
 # COMMENTED ones, so skip them rather than log an expected error every round.
+# They are listed here, before the post, so the new review (same marker, same states) is never
+# in the list: the `gh pr review` fallback gives no id to leave out. Step 6b dismisses them
+# after the post (#4213), so a refused or failed post leaves the earlier review standing.
 # A failed listing or dismissal doesn't stop the new review from being posted,
 # but it's reported: a stale CHANGES_REQUESTED review left on the PR can block
 # the merge. gh_retry writes gh's error to stderr.
@@ -399,19 +405,8 @@ if [ "${DELIVERY}" = "comment" ]; then
 elif ! REVIEW_IDS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" \
   --jq '.[] | select((.body | contains("<!-- conductor-review -->"))
                      and (.state == "APPROVED" or .state == "CHANGES_REQUESTED")) | .id'); then
-  echo "Warning: could not list conductor reviews on PR #${PR_NUMBER}; stale reviews were not dismissed" >&2
+  echo "Warning: could not list conductor reviews on PR #${PR_NUMBER}; earlier reviews are not dismissed" >&2
   REVIEW_IDS=""
-fi
-
-if [ -n "${REVIEW_IDS}" ]; then
-  while IFS= read -r review_id; do
-    echo "Dismissing stale conductor review ${review_id}…"
-    if ! dismiss_err=$(gh api --method PUT \
-      "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
-      -f message="Superseded by new conductor review run." 2>&1 >/dev/null); then
-      echo "Warning: could not dismiss conductor review ${review_id}: ${dismiss_err}" >&2
-    fi
-  done <<< "${REVIEW_IDS}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1018,10 +1013,13 @@ REVIEW_REQUEST_FILE=""
 trap 'rm -f "${REVIEW_BODY_FILE}" ${REVIEW_REQUEST_FILE:+"${REVIEW_REQUEST_FILE}"}' EXIT
 echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
 
-# The review is checked before any of the ways below posts it (#4176): text naming a private
-# registered repo never goes to a public repo.
+# The whole review is checked before any of the ways below posts it (#4176): text naming a
+# private registered repo never goes to a public repo. This gates the post, and the earlier
+# review is dismissed only after the post (step 6b, #4213), so a refusal here, or a check that
+# fails closed, leaves the PR's earlier review standing. An issue filed in step 4 was checked on
+# its own before it was created.
 if ! check_text_before_post "${OWNER_REPO:-}" "${REVIEW_BODY_FILE}"; then
-  echo "No review was posted on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the findings (docs/private-names.md) and resume." >&2
+  echo "No review was posted on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the findings (docs/private-names.md) and resume. No earlier review was dismissed; any issue already filed was checked on its own." >&2
   exit 1
 fi
 
@@ -1133,6 +1131,22 @@ else
   fi
 
   echo "Review submitted successfully."
+
+  # 6b. Dismiss the earlier conductor reviews listed in step 3, after the post (#4213), so a
+  # refused or failed post never leaves the PR without a standing review. A failed post has
+  # already ended the step: set -e, and gh_retry returns gh's failure. A failed dismissal is only
+  # a warning.
+  if [ -n "${REVIEW_IDS}" ]; then
+    while IFS= read -r review_id; do
+      [ -z "${review_id}" ] && continue
+      echo "Dismissing earlier conductor review ${review_id}…"
+      if ! dismiss_err=$(gh api --method PUT \
+        "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
+        -f message="Superseded by new conductor review run." 2>&1 >/dev/null); then
+        echo "Warning: could not dismiss conductor review ${review_id}: ${dismiss_err}" >&2
+      fi
+    done <<< "${REVIEW_IDS}"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
