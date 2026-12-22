@@ -27,6 +27,11 @@
 //! (<filter>)'` and `--no-tests=fail` (a filter matching no test is stale config, not a pass),
 //! its check's summary ends `(filtered: -E '<filter>')`, and it gets no clippy check.
 //!
+//! `pipeline script tests` (#4275) runs only the `.conductor/tests` files the change can
+//! affect, chosen by [`script_select`], or every file when it can't tell. It sets `RUN_JOBS` to
+//! a fair share of the cores unless it is already set. Its summary adds the selection and the
+//! job count after run.sh's own line.
+//!
 //! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
 //! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
 //! passes at once. The schema tripwire ([`tripwire`]) reads the real database before and after
@@ -66,9 +71,11 @@ pub mod memo;
 pub mod readers;
 pub mod result;
 pub mod schema;
+pub mod script_select;
 pub mod store;
 pub mod tripwire;
 
+use crate::queue::runkon::item::DEFAULT_COMPUTE_PLACES;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -101,6 +108,9 @@ pub struct VerifyOptions {
     /// Leave the device stage for the end of the review when it would run (#4117): only with
     /// `stage` = device; the CLI refuses it otherwise.
     pub defer: bool,
+    /// The `compute` pool's size, which the caller reads from its config; `None` when it
+    /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
+    pub compute_places: Option<u32>,
 }
 
 /// How the command ends.
@@ -112,6 +122,24 @@ pub enum VerifyOutcome {
     Cancelled,
     /// `--summary` read a stage result that doesn't fit the schema (exit 1).
     Misfit(String),
+}
+
+/// `RUN_JOBS` for the script tests and, when `compute_places` wasn't given and `RUN_JOBS` isn't
+/// already set, a note that the default pool size was assumed.
+fn jobs_for(
+    existing: Option<&str>,
+    cpus: usize,
+    compute_places: Option<u32>,
+) -> (String, Option<String>) {
+    let jobs = script_select::run_jobs(
+        existing,
+        cpus,
+        compute_places.unwrap_or(DEFAULT_COMPUTE_PLACES),
+    );
+    let note = (compute_places.is_none() && existing.is_none_or(str::is_empty)).then(|| {
+        format!("compute pool size not given, assuming {DEFAULT_COMPUTE_PLACES} compute places")
+    });
+    (jobs, note)
 }
 
 /// The 1-minute load average when verify starts (#4166), found as verify.sh found it: the
@@ -1557,14 +1585,32 @@ impl Run<'_> {
             rec.skip(NAME, "not run: no .conductor/tests/run.sh");
             return;
         }
+        // Only the test files the change can affect (#4275), on a fair share of the cores.
+        let selection =
+            script_select::select(&self.opts.repo, &self.plan.changed, self.plan.unknown_diff);
+        let mut env = self.env.clone();
+        let existing = env
+            .iter()
+            .find(|(k, _)| k == "RUN_JOBS")
+            .map(|(_, v)| v.to_string_lossy().into_owned());
+        let (jobs, places_note) = jobs_for(
+            existing.as_deref(),
+            script_select::cpus(),
+            self.opts.compute_places,
+        );
+        if existing.as_deref().is_none_or(str::is_empty) {
+            env.retain(|(k, _)| k != "RUN_JOBS");
+            env.push(("RUN_JOBS".into(), jobs.clone().into()));
+        }
+        let mut suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
+        if let Some(note) = places_note {
+            suffix.push_str(&format!(" ({note})"));
+        }
         let log = self.log("script-tests");
-        let spec = Spec::bash_file(
-            ".conductor/tests/run.sh",
-            &self.opts.repo,
-            self.env.clone(),
-            log.clone(),
-        )
-        .with_timeout(self.timeout(None));
+        let mut spec =
+            Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())
+                .with_timeout(self.timeout(None));
+        spec.args.extend(selection.args().iter().cloned());
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1573,20 +1619,17 @@ impl Run<'_> {
         let secs = t0.elapsed().as_secs();
         let summary = readers::script_summary(&log);
         if ended.success() {
-            rec.pass(
-                NAME,
-                if summary.is_empty() {
-                    "passed"
-                } else {
-                    &summary
-                },
-                secs,
-            );
-        } else {
             let s = if summary.is_empty() {
-                format!("run.sh {}", ended.describe())
+                "passed".to_string()
             } else {
                 summary
+            };
+            rec.pass(NAME, &format!("{s}; {suffix}"), secs);
+        } else {
+            let s = if summary.is_empty() {
+                format!("run.sh {}; {suffix}", ended.describe())
+            } else {
+                format!("{summary}; {suffix}")
             };
             rec.fail(
                 NAME,

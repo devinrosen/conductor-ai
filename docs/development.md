@@ -103,7 +103,7 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 | **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit) |
 | **Test** | the required check: passes only when Detect Changes and Test Build succeeded and the two halves succeeded or were skipped |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
-| **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
+| **Pipeline Scripts** | `.conductor/tests/run.sh` (every file; verify runs only the affected ones), after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
@@ -209,7 +209,7 @@ A change under `.config/` runs all four crates' tests in verify and CI. `.conduc
 
 ## Pipeline changes
 
-**Scripts.** A change to `.conductor/scripts/*` needs `.conductor/tests/run.sh` to pass, and a fixture case for any new decision logic ([.conductor/tests/README.md](../.conductor/tests/README.md)).
+**Scripts.** A change to `.conductor/scripts/*` needs `.conductor/tests/run.sh` to pass, and a fixture case for any new decision logic ([.conductor/tests/README.md](../.conductor/tests/README.md)). Verify's `pipeline script tests` runs only the fixture files the change can affect, with `RUN_JOBS` set to the CPU count divided by the `compute` pool's size (at least 2) unless it is set; it runs every file when the diff is unknown, when `lib.sh`, `run.sh` or the scan changed, or when a changed file under `.conductor/` or `pipeline/` maps to no test file. Its summary names the selection. The rules are in [pipeline/README.md](../pipeline/README.md#verifys-stages-stages-flaky-and-output) (#4275). CI's Pipeline Scripts job, the release suite and `.conductor/tests/run.sh` with no file names still run every file, so run that to check them all locally.
 
 **Workflows and templates.** A PR that changes a `.conductor/workflows/*.wf` file or a workflow template (`conductor-core/templates/*.wft`) needs a passing smoke of each changed workflow before merge, with its run ID in the PR description:
 
