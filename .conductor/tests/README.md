@@ -40,7 +40,9 @@ and its lines) in file order as soon as that file and every one before it finish
 totals and the exit code are the same at any `-j`. The slowest files (`SLOW_FIRST` in run.sh) start
 first so they don't trail at the end; add a file there when it takes much longer than the rest. run.sh
 exports `RUN_JOBS`, so the extracted base's own suite in `test-pipeline-base.sh` runs as wide when
-`PIPELINE_BASE_FULL=1`.
+`PIPELINE_BASE_FULL=1`. Verify's `pipeline script tests` passes run.sh only the files a change can
+affect and its own `RUN_JOBS` share of the cores (#4275; see pipeline/README.md); a run with no file
+names still runs them all.
 
 With `--repo DIR`, run.sh runs `DIR/.conductor/tests/test-*.sh` and sets `CONDUCTOR_PIPELINE_BASE` (its own `.conductor`) and
 `CONDUCTOR_PIPELINE_REPO` (`DIR/.conductor`). A repo test sources the base's `lib.sh` with

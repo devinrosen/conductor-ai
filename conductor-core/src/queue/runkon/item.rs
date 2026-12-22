@@ -390,6 +390,12 @@ pub(crate) fn pool_size(config: &QueueConfig, pool: &PoolKey) -> u32 {
         .map_or(default, |size| (*size).max(1))
 }
 
+/// The `compute` pool's size from `config.toml` `[queue.pools]`, else [`DEFAULT_COMPUTE_PLACES`].
+/// The live size `conductor queue pool set` keeps in the database isn't read.
+pub fn compute_places(config: &crate::config::Config) -> u32 {
+    pool_size(&config.queue, &PoolKey::new(COMPUTE_POOL))
+}
+
 /// The pool of the merges into `base_branch` of the repo with slug `repo_slug`:
 /// `merge:{repo}/{base}`.
 pub fn merge_pool(repo_slug: &str, base_branch: &str) -> PoolKey {
