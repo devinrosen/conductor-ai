@@ -113,12 +113,12 @@ pub use after::{
     FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
-pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{
     add_items, add_items_at, add_items_checked, approve_item, clear, move_items_to, remove_item,
     remove_items, ClearReport,
 };
+pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
 pub use gate_answer::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;

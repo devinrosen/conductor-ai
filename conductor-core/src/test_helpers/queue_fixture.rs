@@ -766,7 +766,10 @@ pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, Str
     let agent = PoolKey::new(AGENT_POOL);
     let waiter = Holder::run(&run, "rebase");
     let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, Utc::now());
-    assert!(joined.unwrap(), "the prepare run didn't join the agents' line");
+    assert!(
+        joined.unwrap(),
+        "the prepare run didn't join the agents' line"
+    );
     (item, run)
 }
 

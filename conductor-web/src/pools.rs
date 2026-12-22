@@ -184,7 +184,12 @@ async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
     let (mut value, unpooled) = match read {
         Ok(Ok(read)) => read,
         Ok(Err(e)) => return list_failed("reading the unpooled steps and queue items failed", e),
-        Err(e) => return list_failed("reading the unpooled steps and queue items didn't finish", e),
+        Err(e) => {
+            return list_failed(
+                "reading the unpooled steps and queue items didn't finish",
+                e,
+            )
+        }
     };
     match serde_json::to_value(unpooled) {
         Ok(unpooled) => {

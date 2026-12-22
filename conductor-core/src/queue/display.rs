@@ -555,7 +555,13 @@ mod tests {
     fn the_stage_set_serializes_as_documented() {
         let names: Vec<String> = QueueStage::ALL
             .iter()
-            .map(|s| serde_json::to_value(s).unwrap().as_str().unwrap().to_string())
+            .map(|s| {
+                serde_json::to_value(s)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert_eq!(
             names,
@@ -596,9 +602,7 @@ mod tests {
                 QueueState::Running => (S::Running, T::Info, I::Run, "Running"),
                 QueueState::Gated => (S::NeedsYou, T::Attention, I::Alert, "Waiting at a gate"),
                 QueueState::Approved => (S::Approved, T::Success, I::Check, "Approved"),
-                QueueState::Preparing => {
-                    (S::Approved, T::Success, I::Check, "Preparing to merge")
-                }
+                QueueState::Preparing => (S::Approved, T::Success, I::Check, "Preparing to merge"),
                 QueueState::Prepared => (S::Approved, T::Success, I::Check, "Ready to merge"),
                 QueueState::Merging => (S::Merging, T::Info, I::Merge, "Merging"),
                 QueueState::Merged => (S::Done, T::Success, I::Check, "Merged"),
@@ -808,7 +812,10 @@ mod tests {
             active(&with_runs(QueueState::Preparing)),
             Some("PREP".into())
         );
-        assert_eq!(active(&with_runs(QueueState::Merging)), Some("MERGE".into()));
+        assert_eq!(
+            active(&with_runs(QueueState::Merging)),
+            Some("MERGE".into())
+        );
         for state in [
             QueueState::Pending,
             QueueState::Ready,

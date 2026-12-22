@@ -619,14 +619,14 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::queue::CheckState;
-    use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::queue::pools::LivePoolSize;
+    use conductor_core::queue::CheckState;
     use conductor_core::queue::{
         BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
         SignOff, WaitingForMerge, WaitingForSlot,
     };
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
+    use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
 
     #[test]
@@ -1240,7 +1240,11 @@ mod tests {
             (run_ended(), "running", "Running"),
             (at_a_gate(QueueState::Gated), "gated", "Waiting at a gate"),
             (answered_waiting_for_a_slot(), "ready", "Ready to start"),
-            (parked_behind_another(), "waiting", "Waiting on another item"),
+            (
+                parked_behind_another(),
+                "waiting",
+                "Waiting on another item",
+            ),
             (being_fixed(), "waiting", "Being fixed"),
             (waiting_after(), "pending", "Queued"),
             (sign_off, "sign-off", "Needs sign-off"),
