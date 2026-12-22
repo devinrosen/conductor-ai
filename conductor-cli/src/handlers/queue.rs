@@ -506,7 +506,8 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
             NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
         }
     } else if shown == QueueState::Ready.as_str() {
-        // Also a `gated` item whose answered gate waits for a free slot.
+        // Also a `gated` item whose answered gate waits for a free slot, until the runner's next
+        // poll makes it `running` (#4226).
         color::DEFAULT
     } else if e.run_lag().is_some() {
         // Its run ended or went on: nothing is in progress until the runner catches up (#3951).
