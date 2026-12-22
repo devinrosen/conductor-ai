@@ -40,9 +40,7 @@ impl Fixture {
 
     /// `origin/main`'s head is `head`, read at the runner's next look a minute on.
     fn remote_main(&self, head: &str) -> DriverReport {
-        self.fake()
-            .remote_heads
-            .insert("main".into(), head.into());
+        self.fake().remote_heads.insert("main".into(), head.into());
         self.advance(61);
         self.poll()
     }
@@ -89,7 +87,11 @@ fn after_a_merge_prepared_items_get_the_base_in_queue_order_one_at_a_time() {
     assert_eq!(f.fake().base_checks, [two, three]);
     assert_eq!(f.state(2), QueueState::Merging);
     assert_eq!(f.state(3), QueueState::Prepared);
-    assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 3, "none prepared again");
+    assert_eq!(
+        f.launches_of(PREPARE_WORKFLOW).len(),
+        3,
+        "none prepared again"
+    );
     assert_eq!(f.notices(PARKED), 0);
 }
 
@@ -106,7 +108,11 @@ fn a_base_change_outside_the_queue_is_noticed_within_a_minute_once_per_base() {
     assert_eq!(f.remote_reads(), reads + 1);
     assert!(report.base_checks.is_empty());
     f.poll();
-    assert_eq!(f.remote_reads(), reads + 1, "not read again within a minute");
+    assert_eq!(
+        f.remote_reads(),
+        reads + 1,
+        "not read again within a minute"
+    );
 
     // A direct push: not read before the minute is up, then checked.
     f.fake().remote_heads.insert("main".into(), "b".into());
@@ -191,9 +197,10 @@ fn an_approved_item_not_yet_preparing_still_parks_on_a_failed_check() {
     f.to_preparing(1);
     f.finish_prepare(1);
     // Its prepare-merge can't start: usage refuses it.
-    f.fake()
-        .refuse
-        .insert(MERGE_WORKFLOW.into(), Some(f.now.get() + Duration::hours(1)));
+    f.fake().refuse.insert(
+        MERGE_WORKFLOW.into(),
+        Some(f.now.get() + Duration::hours(1)),
+    );
     f.finish_approved(2);
     f.settle();
     assert_eq!(f.state(2), QueueState::Approved);
@@ -219,9 +226,10 @@ fn a_pr_sent_back_by_a_check_is_not_failed_by_another_merge_before_it_is_prepare
     f.edit(2, |p| p.hold = None);
 
     // Item 1's new prepare-merge waits for usage, so it is `approved` when item 2 merges.
-    f.fake()
-        .refuse
-        .insert(MERGE_WORKFLOW.into(), Some(f.now.get() + Duration::hours(1)));
+    f.fake().refuse.insert(
+        MERGE_WORKFLOW.into(),
+        Some(f.now.get() + Duration::hours(1)),
+    );
     f.set_base_check(Some(CheckOutcome::Failed(README_CONFLICT.into())));
     f.remote_main("a");
     f.remote_main("b");
@@ -267,9 +275,10 @@ fn a_retried_pr_is_not_failed_by_another_merge_before_it_is_prepared() {
     assert_eq!(f.state(2), QueueState::Prepared);
 
     // Item 1's merge fails, and item 2 takes the lane.
-    f.fake()
-        .refuse
-        .insert(MERGE_WORKFLOW.into(), Some(f.now.get() + Duration::hours(1)));
+    f.fake().refuse.insert(
+        MERGE_WORKFLOW.into(),
+        Some(f.now.get() + Duration::hours(1)),
+    );
     let merge = f.merge_run_of(1);
     f.fail_step(&merge, "merge", "the PR has conflicts", 0);
     f.set_base_check(None);

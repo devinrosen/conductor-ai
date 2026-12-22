@@ -44,9 +44,7 @@ use super::mapping::{
 };
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
-use crate::queue::base_check::{
-    lane_key, park_reason, queue_checks_in_lane, queue_checks_of,
-};
+use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key, throttle_due_every};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
@@ -1125,10 +1123,7 @@ impl StoreHost<'_> {
             Ok(Vec::new())
         })?;
         if moved.get() {
-            tracing::info!(
-                "queue: {} goes back to prepare: {reason}",
-                view.label()
-            );
+            tracing::info!("queue: {} goes back to prepare: {reason}", view.label());
             self.sent_back.push(view.label());
         }
         Ok(())
