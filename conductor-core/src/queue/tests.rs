@@ -2630,7 +2630,14 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
     assert_eq!(labels(&report.removed), removed);
     assert_eq!(
         labels(&report.in_flight),
-        ["running", "gated", "approved", "preparing", "prepared", "merging"]
+        [
+            "running",
+            "gated",
+            "approved",
+            "preparing",
+            "prepared",
+            "merging"
+        ]
     );
     let left: Vec<QueueState> = list_items(&f.conn)
         .unwrap()
