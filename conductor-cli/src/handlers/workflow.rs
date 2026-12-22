@@ -821,10 +821,10 @@ pub fn apply_base_dir_flag(command: &crate::commands::Commands) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
-    let config = conductor_core::config::load_config()?;
-    let db_path = conductor_core::config::db_path();
-    let conn = match conductor_core::db::open_database_read_only(&db_path) {
+/// Open the conductor database read-only for a static command, or warn on stderr and go
+/// without it.
+fn open_read_only_or_warn(db_path: &std::path::Path) -> Option<Connection> {
+    match conductor_core::db::open_database_read_only(db_path) {
         Ok(conn) => conn,
         Err(e) => {
             eprintln!(
@@ -833,7 +833,13 @@ pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
             );
             None
         }
-    };
+    }
+}
+
+pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
+    let config = conductor_core::config::load_config()?;
+    let db_path = conductor_core::config::db_path();
+    let conn = open_read_only_or_warn(&db_path);
     crate::helpers::check_prerequisites();
     validate(command, conn.as_ref(), &config)
 }
@@ -845,16 +851,7 @@ pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
 pub fn handle_static_diagram(command: WorkflowCommands) -> Result<()> {
     let config = conductor_core::config::load_config()?;
     let db_path = conductor_core::config::db_path();
-    let conn = match conductor_core::db::open_database_read_only(&db_path) {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!(
-                "warning: not using the conductor database at {}: {e}",
-                db_path.display()
-            );
-            None
-        }
-    };
+    let conn = open_read_only_or_warn(&db_path);
     diagram(command, conn.as_ref(), &config)
 }
 
@@ -953,14 +950,6 @@ fn diagram(command: WorkflowCommands, conn: Option<&Connection>, config: &Config
         from_file,
     )?;
 
-    // Fetch the repo's pinned pipeline base if it isn't cached, so a workflow (or a
-    // `call workflow` child) that exists only in the base resolves, as `validate` does.
-    conductor_core::pipeline::RunPipeline::resolve(
-        std::path::Path::new(&wt_path),
-        std::path::Path::new(&repo_path),
-        conductor_core::pipeline::FetchPolicy::FetchIfMissing,
-    )?;
-
     let options = DiagramOptions {
         depth,
         collapse_do,
@@ -971,14 +960,8 @@ fn diagram(command: WorkflowCommands, conn: Option<&Connection>, config: &Config
         },
         validate: !no_validate,
     };
-    let known_bots: std::collections::HashSet<String> =
-        config.github.apps.keys().cloned().collect();
-    let text = conductor_core::workflow::draw_diagram(
-        &source,
-        &wt_path,
-        &repo_path,
-        &options,
-        &known_bots,
+    let text = conductor_core::workflow::draw_diagram_for_config(
+        &source, &wt_path, &repo_path, &options, config,
     )?;
     print!("{text}");
     Ok(())

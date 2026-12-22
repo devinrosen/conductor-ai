@@ -87,7 +87,7 @@ with_diagrams() {
   local body="$1" section room
   room=$((PR_BODY_LIMIT - ${#body} - 2))
   [ "${room}" -gt 0 ] || { printf '%s\n' "${body}"; return 0; }
-  section=$(PR_BODY_ROOM="${room}" lib_run "$(lib_path workflow-diagrams)" 2>/dev/null) || section=""
+  section=$(PR_BODY_ROOM="${room}" lib_run "$(lib_path workflow-diagrams)") || section=""
   if [ -z "${section}" ]; then
     printf '%s\n' "${body}"
     return 0

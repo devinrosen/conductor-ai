@@ -172,6 +172,15 @@ body_in "$WF_REPO" "PRIOR_CONTEXTS=$FULL" "WORKFLOW_DIAGRAM_CONDUCTOR=$DIAGRAM_S
 assert_exit 0
 assert_stdout_not_contains "## Workflow diagrams"
 
+case_begin "workflow-diagrams.sh's skip note reaches the caller instead of being discarded"
+OLD_DRAW=$(scratch_dir)/old-draw
+printf '#!/bin/sh\necho "error: unrecognized subcommand diagram" >&2\nexit 2\n' > "$OLD_DRAW"
+chmod +x "$OLD_DRAW"
+body_in "$WF_REPO" "PRIOR_CONTEXTS=$FULL" PR_BODY_BASE=main "WORKFLOW_DIAGRAM_CONDUCTOR=$OLD_DRAW"
+assert_exit 0
+assert_stdout_not_contains "## Workflow diagrams"
+assert_stderr_contains "conductor older than 0.41.0"
+
 # A conductor that predates the subcommand, as clap reports it.
 OLD_DIR=$(scratch_dir)
 cat > "$OLD_DIR/conductor" <<'STUB'

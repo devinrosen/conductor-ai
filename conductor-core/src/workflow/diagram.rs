@@ -136,6 +136,26 @@ pub fn draw(
     draw_with_fallback(source, wt_path, repo_path, fallback, options, known_bots)
 }
 
+/// [`draw`] for a caller holding the loaded `config`: fetches the repo's pinned pipeline base
+/// when it isn't cached (so a workflow or `call workflow` child that exists only in the base
+/// resolves, as `workflow validate` does) and takes the known bots from `config.github.apps`.
+/// The CLI and the MCP tool both draw through this.
+pub fn draw_for_config(
+    source: &DiagramSource,
+    wt_path: &str,
+    repo_path: &str,
+    options: &DiagramOptions,
+    config: &crate::config::Config,
+) -> Result<String> {
+    crate::pipeline::RunPipeline::resolve(
+        Path::new(wt_path),
+        Path::new(repo_path),
+        crate::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+    let known_bots: HashSet<String> = config.github.apps.keys().cloned().collect();
+    draw(source, wt_path, repo_path, options, &known_bots)
+}
+
 /// [`draw`] with the pipeline base roots passed in.
 pub(crate) fn draw_with_fallback(
     source: &DiagramSource,

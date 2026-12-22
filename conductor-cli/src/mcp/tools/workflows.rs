@@ -186,15 +186,6 @@ pub(super) fn tool_workflow_diagram(
         },
     };
 
-    // Fetch the pinned pipeline base if it isn't cached, as the validate tool does.
-    if let Err(e) = conductor_core::pipeline::RunPipeline::resolve(
-        std::path::Path::new(&wt_path),
-        std::path::Path::new(&repo_path),
-        conductor_core::pipeline::FetchPolicy::FetchIfMissing,
-    ) {
-        return tool_err(e);
-    }
-
     let options = DiagramOptions {
         depth,
         collapse_do: get_bool_arg(args, "collapse_do"),
@@ -204,14 +195,8 @@ pub(super) fn tool_workflow_diagram(
         format,
         validate: !get_bool_arg(args, "no_validate"),
     };
-    let known_bots: std::collections::HashSet<String> =
-        config.github.apps.keys().cloned().collect();
-    match conductor_core::workflow::draw_diagram(
-        &source,
-        &wt_path,
-        &repo_path,
-        &options,
-        &known_bots,
+    match conductor_core::workflow::draw_diagram_for_config(
+        &source, &wt_path, &repo_path, &options, config,
     ) {
         Ok(text) => tool_ok(text),
         Err(e) => tool_err(e),
