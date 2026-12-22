@@ -497,8 +497,14 @@ mod tests {
             false,
         );
         let chosen = files(&s);
-        assert!(chosen.len() < 20, "{} files: {chosen:?}", chosen.len());
         let tests = read_tests(&repo.join(TESTS_DIR)).unwrap();
+        // Relative, not a fixed count: more scripts come to use the library as the tree grows.
+        assert!(
+            chosen.len() * 2 < tests.len(),
+            "{} of {} files: {chosen:?}",
+            chosen.len(),
+            tests.len()
+        );
         let naming: Vec<&String> = tests
             .iter()
             .filter(|(_, text)| text.contains("lib-gh-retry"))
