@@ -1351,26 +1351,39 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// A table key may not hold a tab or control character.
+    fn key_text(&self, name: &str, at: usize) -> R<()> {
+        if has_control(name) {
+            return Err(self
+                .src
+                .err_at(at, "a value contains a tab or control character"));
+        }
+        Ok(())
+    }
+
+    /// The key of `[path_crates]` or `[path_tests]`: a path relative to the repo root, returned
+    /// without its trailing slash.
+    fn path_key(&self, name: &str, at: usize, table: &str) -> R<String> {
+        self.key_text(name, at)?;
+        if name.is_empty() || name.starts_with('/') {
+            return Err(self.src.err_at(
+                at,
+                format!("{table} keys are paths relative to the repo root, not empty or absolute"),
+            ));
+        }
+        Ok(name.strip_suffix('/').unwrap_or(name).to_string())
+    }
+
     /// `[features]`, `[smoke_inputs]` or `[path_crates]`: any key, an array of strings each.
     fn key_lists(&mut self, table: &str, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
         for (key, value) in entries {
             let at = key.span().start;
             let name = key.into_inner();
-            if has_control(&name) {
-                return Err(self
-                    .src
-                    .err_at(at, "a value contains a tab or control character"));
-            }
+            self.key_text(&name, at)?;
             let items = self.checked_array(table, &name, value, at)?;
             let mut key = name.clone();
             if table == "path_crates" {
-                if name.is_empty() || name.starts_with('/') {
-                    return Err(self.src.err_at(
-                        at,
-                        "path_crates keys are paths relative to the repo root, not empty or absolute",
-                    ));
-                }
-                key = name.strip_suffix('/').unwrap_or(&name).to_string();
+                key = self.path_key(&name, at, table)?;
                 for (c, off) in &items {
                     self.path_crate_lines.push((key.clone(), c.clone(), *off));
                 }
@@ -1394,17 +1407,7 @@ impl Builder<'_> {
         for (key, value) in entries {
             let at = key.span().start;
             let name = key.into_inner();
-            if has_control(&name) {
-                return Err(self
-                    .src
-                    .err_at(at, "a value contains a tab or control character"));
-            }
-            if name.is_empty() || name.starts_with('/') {
-                return Err(self.src.err_at(
-                    at,
-                    "path_tests keys are paths relative to the repo root, not empty or absolute",
-                ));
-            }
+            let path = self.path_key(&name, at, "path_tests")?;
             let Raw::Table(crates) = value else {
                 return Err(self.src.err_at(
                     at,
@@ -1413,7 +1416,6 @@ impl Builder<'_> {
                     ),
                 ));
             };
-            let path = name.strip_suffix('/').unwrap_or(&name).to_string();
             let mut filters = Vec::new();
             for (krate, filter) in crates {
                 let off = krate.span().start;
