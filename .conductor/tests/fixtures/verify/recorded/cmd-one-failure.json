@@ -1,0 +1,35 @@
+{
+  "checks": [
+    {
+      "name": "build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "lint: sh lint.sh",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "test: sh t1.sh",
+      "seconds": 0,
+      "status": "fail",
+      "summary": "exited 1"
+    }
+  ],
+  "context": "FAIL:\n[test: sh t1.sh] exited 1\nCommand: sh t1.sh\nTest Case '-[AppTests testSignIn]' failed (0.1 seconds).\nerror: 1 test failed\nPASS: build, lint: sh lint.sh.",
+  "failure_count": 1,
+  "failures": [
+    "test: sh t1.sh"
+  ],
+  "fix_checks": "- Compile error: `sh build.sh`\n- Lint error: `sh lint.sh` (limit it to the changed files where the tool allows it)\n- Failing test: `sh t1.sh`, narrowed to that one test (skip it when the runner can't select one)",
+  "leaky": [],
+  "markers": [
+    "has_failures"
+  ],
+  "passed": false,
+  "smokes": [],
+  "tested_sha": "SHA"
+}

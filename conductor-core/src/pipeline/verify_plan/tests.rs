@@ -399,6 +399,9 @@ fn tw(paths_: &[&str], run: &str, repeat: u32) -> TestWhen {
         paths: paths(paths_),
         run: run.to_string(),
         repeat,
+        stage: crate::pipeline::verify_config::Stage::Test,
+        reader: None,
+        timeout: None,
     }
 }
 
@@ -800,4 +803,52 @@ fn resolve_crates_errors_and_fallbacks() {
         e,
         ".conductor/verify.toml: [path_crates] \".conductor\" lists `ghost`, which is not a checked crate (checked: app core)"
     );
+}
+
+// --- stage_of (#4114): each check verify records belongs to exactly one stage ------------
+
+#[test]
+fn every_check_belongs_to_exactly_one_stage() {
+    use crate::pipeline::verify_config::Stage;
+    let mut device = tw(&["ios/**"], "xcodebuild test", 1);
+    device.stage = Stage::Device;
+    let c = with_tw(cfg(), vec![tw(&["web/**"], "bun test", 1), device]);
+    let p = decide(None, &c, &crates(), &index());
+    assert_eq!(p.test_when.len(), 2);
+    let cases: Vec<(String, Stage)> = vec![
+        ("cargo fmt".into(), Stage::Lint),
+        ("cargo clippy -p conductor-core".into(), Stage::Lint),
+        ("lint: swiftlint lint".into(), Stage::Lint),
+        ("cargo build".into(), Stage::Build),
+        ("build".into(), Stage::Build),
+        ("test targets compile".into(), Stage::Build),
+        ("pending snapshots".into(), Stage::Build),
+        ("conductor workflow validate".into(), Stage::Build),
+        ("cargo nextest -p conductor-core".into(), Stage::Test),
+        ("test: make test".into(), Stage::Test),
+        ("flaky tests".into(), Stage::Test),
+        ("pipeline script tests".into(), Stage::Test),
+        ("workflow smokes".into(), Stage::Test),
+        (p.test_when[0].name.clone(), Stage::Test),
+        ("device: xcodebuild test".into(), Stage::Device),
+        (p.test_when[1].name.clone(), Stage::Device),
+    ];
+    for (check, stage) in &cases {
+        assert_eq!(stage_of(check, &p), Some(*stage), "stage of {check}");
+    }
+    // Every stage has at least one check.
+    for st in Stage::ALL {
+        assert!(cases.iter().any(|(_, s)| *s == st), "no check in {st}");
+    }
+}
+
+#[test]
+fn the_cross_stage_checks_and_unknown_names_have_no_stage() {
+    let p = decide(None, &cfg(), &crates(), &index());
+    for check in CROSS_STAGE_CHECKS {
+        assert_eq!(stage_of(check, &p), None, "{check}");
+    }
+    assert_eq!(stage_of("something else", &p), None);
+    // A test_when name with no matching entry in the plan is not guessed at.
+    assert_eq!(stage_of("test_when: bun test", &p), None);
 }

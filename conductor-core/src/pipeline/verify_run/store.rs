@@ -1,0 +1,294 @@
+//! Each stage's result, kept for the commit it ran on (#4114), and `--summary`, which merges
+//! them into one result of today's shape.
+//!
+//! Records live in the worktree's git directory, outside the working tree:
+//! `<git dir>/conductor-verify/<sha>/<stage>.json`, with the stage's result, `clean` (the
+//! tracked files were clean at the start and HEAD hadn't moved at the end) and `recorded_at`.
+//! A record is written to a temp file and renamed into place. Only the [`KEEP`] newest commits'
+//! directories are kept.
+//!
+//! `--summary` takes each stage's result from `PRIOR_CONTEXTS` (the engine sets it) when a
+//! `verify-<stage>` step left one, so an override that never calls conductor still counts, and
+//! from the records otherwise.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::result::{
+    context_from, pass_names, signature, unique_sorted, CheckRecord, StageStatus, VerifyResult,
+};
+use crate::pipeline::verify_config::{OutputSettings, Stage};
+
+/// How many commits' records are kept.
+pub const KEEP: usize = 20;
+/// The records' directory under the git directory.
+pub const DIR: &str = "conductor-verify";
+
+/// One stage's record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageRecord {
+    pub result: VerifyResult,
+    pub clean: bool,
+    pub recorded_at: String,
+}
+
+/// The records of one repo.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// The store of the repo or worktree at `repo` (`git rev-parse --absolute-git-dir`), `None`
+    /// outside git.
+    pub fn open(repo: &Path) -> Option<Store> {
+        let dir = super::git_out(repo, &["rev-parse", "--absolute-git-dir"])?;
+        (!dir.is_empty()).then(|| Store {
+            root: PathBuf::from(dir).join(DIR),
+        })
+    }
+
+    /// A store at `root` (tests).
+    pub fn at(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    fn path(&self, sha: &str, stage: Stage) -> PathBuf {
+        self.root.join(sha).join(format!("{stage}.json"))
+    }
+
+    /// Write `stage`'s record for `sha`, then prune old commits. Errors are warnings: verify's
+    /// result doesn't depend on the record.
+    pub fn write(
+        &self,
+        sha: &str,
+        stage: Stage,
+        result: &VerifyResult,
+        clean: bool,
+    ) -> Result<(), String> {
+        if sha.is_empty() {
+            return Err("no commit to record the result for".to_string());
+        }
+        let dir = self.root.join(sha);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let rec = StageRecord {
+            result: result.clone(),
+            clean,
+            recorded_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let json = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut tmp, json.as_bytes()).map_err(|e| e.to_string())?;
+        tmp.persist(self.path(sha, stage))
+            .map_err(|e| e.to_string())?;
+        self.prune(sha);
+        Ok(())
+    }
+
+    /// `stage`'s record for `sha`: `None` when there is none, `Err` when it can't be read.
+    pub fn read(&self, sha: &str, stage: Stage) -> Option<Result<StageRecord, String>> {
+        let p = self.path(sha, stage);
+        let text = std::fs::read_to_string(&p).ok()?;
+        Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display())))
+    }
+
+    /// Remove every commit's directory but the [`KEEP`] newest and `current`.
+    fn prune(&self, current: &str) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir() && e.file_name() != current)
+            .map(|e| {
+                let t = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (t, e.path())
+            })
+            .collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+        for (_, d) in dirs.into_iter().skip(KEEP.saturating_sub(1)) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// The last `verify-<stage>` entry of `PRIOR_CONTEXTS` (a JSON array of
+/// `{step, structured_output, …}`) with a structured output, parsed. `Err` when its output isn't
+/// JSON.
+pub fn prior_result(prior_contexts: &str, stage: Stage) -> Option<Result<Value, String>> {
+    let v: Value = serde_json::from_str(prior_contexts).ok()?;
+    let step = format!("verify-{stage}");
+    let entry = v
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|e| e.get("step").and_then(Value::as_str) == Some(step.as_str()))?;
+    let out = entry.get("structured_output")?;
+    match out {
+        Value::String(s) => Some(
+            serde_json::from_str(s)
+                .map_err(|e| format!("{step}'s structured output is not JSON: {e}")),
+        ),
+        Value::Object(_) => Some(Ok(out.clone())),
+        _ => None,
+    }
+}
+
+/// A stage's result for the merge, with whether it may count as tested.
+pub struct Got {
+    pub result: VerifyResult,
+    pub clean: bool,
+}
+
+/// The FAIL blocks of a stage result's context: its context without the `FAIL:` prefix and
+/// the `\nPASS: …` line verify appends.
+fn fail_part(r: &VerifyResult) -> String {
+    let mut ctx = r.context.as_str();
+    let passes = pass_names(&r.checks);
+    if !passes.is_empty() {
+        let tail = format!("\nPASS: {passes}.");
+        if let Some(stripped) = ctx.strip_suffix(tail.as_str()) {
+            ctx = stripped;
+        }
+    }
+    match ctx.strip_prefix("FAIL:") {
+        Some(rest) => rest.to_string(),
+        None => format!("\n{ctx}"),
+    }
+}
+
+/// Merge the stage results `got` (in `order`) into one result for `sha`, as a run without
+/// `--stage` gives it: checks, smokes and leaky concatenated, the signature recomputed,
+/// `passed` only when every stage passed, the context rebuilt, `fix_checks` and
+/// `load_at_start` from the first stage. The merge stops at the first failed stage, as a run
+/// does: later stages are `not_run`. A stage without a result, before any failure, fails as
+/// `verify: stage <s> has no result for <sha>`. `tested_sha` is `sha` when every result used
+/// was clean.
+pub fn merge(
+    order: &[Stage],
+    sha: &str,
+    mut got: Vec<(Stage, Option<Got>)>,
+    output: &OutputSettings,
+) -> VerifyResult {
+    let mut checks: Vec<CheckRecord> = Vec::new();
+    let mut fail_text = String::from("FAIL:");
+    let mut failures: Vec<String> = Vec::new();
+    let mut leaky: Vec<String> = Vec::new();
+    let mut smokes = Vec::new();
+    let mut stages: Vec<StageStatus> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    let mut first: Option<(String, String)> = None;
+    let mut all_clean = true;
+    let mut stopped = false;
+    for stage in order {
+        if stopped {
+            stages.push(StageStatus {
+                stage: *stage,
+                status: "not_run".to_string(),
+                seconds: 0,
+                note: None,
+            });
+            continue;
+        }
+        let slot = got
+            .iter_mut()
+            .find(|(s, _)| s == stage)
+            .and_then(|(_, g)| g.take());
+        let Some(g) = slot else {
+            let name = format!("verify: stage {stage} has no result for {sha}");
+            let summary = format!("no {stage} result was recorded for this commit; run `conductor pipeline verify --stage {stage}` first");
+            checks.push(CheckRecord {
+                name: name.clone(),
+                status: "fail".to_string(),
+                summary: summary.clone(),
+                seconds: 0,
+            });
+            fail_text.push_str(&format!("\n[{name} (0 s)] {summary}"));
+            failures.push(name);
+            stages.push(StageStatus {
+                stage: *stage,
+                status: "fail".to_string(),
+                seconds: 0,
+                note: None,
+            });
+            all_clean = false;
+            stopped = true;
+            continue;
+        };
+        let r = g.result;
+        all_clean &= g.clean;
+        if first.is_none() {
+            first = Some((r.fix_checks.clone(), r.load_at_start.clone()));
+        }
+        let secs = r
+            .stages
+            .iter()
+            .find(|s| s.stage == *stage)
+            .map_or_else(|| r.checks.iter().map(|c| c.seconds).sum(), |s| s.seconds);
+        let note = r
+            .stages
+            .iter()
+            .find(|s| s.stage == *stage)
+            .and_then(|s| s.note.clone());
+        if !r.passed {
+            fail_text.push_str(&fail_part(&r));
+            stopped = true;
+        }
+        contexts.push(r.context.clone());
+        checks.extend(r.checks);
+        failures.extend(r.failures);
+        leaky.extend(r.leaky);
+        if !r.smokes.is_empty() {
+            smokes = r.smokes;
+        }
+        stages.push(StageStatus {
+            stage: *stage,
+            status: if r.passed { "pass" } else { "fail" }.to_string(),
+            seconds: secs,
+            note,
+        });
+    }
+    let passed = !stopped;
+    // A skip (the plan's message) is the same context in every stage; keep it.
+    let skip = if passed
+        && pass_names(&checks).is_empty()
+        && !contexts.is_empty()
+        && contexts.iter().all(|c| c == &contexts[0])
+        && contexts[0] != "PASS: no checks ran."
+    {
+        contexts[0].strip_prefix("PASS: ").map(str::to_string)
+    } else {
+        None
+    };
+    let context = context_from(&checks, &fail_text, skip.as_deref(), output);
+    let (failures, failure_count) = signature(failures.into_iter(), output.max_failures);
+    let (fix_checks, load_at_start) = first.unwrap_or_default();
+    VerifyResult {
+        markers: if passed {
+            Vec::new()
+        } else {
+            vec!["has_failures".to_string()]
+        },
+        context,
+        passed,
+        checks,
+        smokes,
+        failures,
+        failure_count,
+        leaky: unique_sorted(leaky.into_iter()),
+        fix_checks,
+        tested_sha: if all_clean {
+            sha.to_string()
+        } else {
+            String::new()
+        },
+        load_at_start,
+        stage: "all".to_string(),
+        stages,
+    }
+}
