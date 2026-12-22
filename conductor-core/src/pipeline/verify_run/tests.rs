@@ -654,20 +654,22 @@ fn one_check(sha: &str, stage: Stage, name: &str, pass: bool) -> VerifyResult {
     )
 }
 
-/// `--summary`'s merge as `summarize` composes it from `PRIOR_CONTEXTS`, without the store.
+/// `--summary`'s merge from `PRIOR_CONTEXTS` through the production composition, with no store.
 fn summarize_prior(prior: &str, config_order: &[Stage], sha: &str) -> VerifyResult {
-    let order = store::round_order(prior, config_order).unwrap_or_else(|| config_order.to_vec());
-    let got = order
-        .iter()
-        .map(|st| {
-            let g = store::prior_result(prior, *st).map(|v| Got {
-                result: serde_json::from_value(v.unwrap()).unwrap(),
+    store::merge_round(
+        prior,
+        config_order,
+        sha,
+        &out(),
+        |_, v| {
+            Ok(Got {
+                result: serde_json::from_value(v).unwrap(),
                 clean: true,
-            });
-            (*st, g)
-        })
-        .collect();
-    store::merge(&order, sha, got, &out())
+            })
+        },
+        |_| None,
+    )
+    .unwrap()
 }
 
 #[test]

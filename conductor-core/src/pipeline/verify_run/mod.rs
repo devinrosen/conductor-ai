@@ -452,44 +452,38 @@ fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, Str
 /// #4115): no record, and no earlier round's entry.
 fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> VerifyOutcome {
     let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
-    let round = store::round_order(&prior, &cfg.stages.order);
-    let order = round.clone().unwrap_or_else(|| cfg.stages.order.clone());
-    let store = Store::open(&opts.repo).filter(|_| round.is_none());
+    let store = Store::open(&opts.repo);
     let source =
         schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
             shown: ".conductor/scripts/verify".to_string(),
             layer: "unknown".to_string(),
             path: None,
         });
-    let mut got: Vec<(Stage, Option<Got>)> = Vec::new();
-    for stage in &order {
-        let step = format!("verify-{stage}");
-        let from_prior = match store::prior_result(&prior, *stage) {
-            Some(Ok(v)) => {
-                if let Err(m) = schema::check_result(&v, &source, &step, Some(*stage)) {
-                    return VerifyOutcome::Misfit(m);
-                }
-                match serde_json::from_value::<VerifyResult>(v) {
-                    Ok(r) => {
-                        let clean = !r.tested_sha.is_empty() && r.tested_sha == tested.sha;
-                        Some(Got { result: r, clean })
-                    }
-                    Err(e) => return VerifyOutcome::Misfit(format!("{step}: {e}")),
-                }
-            }
-            Some(Err(e)) => return VerifyOutcome::Misfit(e),
-            None => None,
-        };
-        let g = from_prior.or_else(|| {
-            let rec = store.as_ref()?.read(&tested.sha, *stage)?.ok()?;
+    let merged = store::merge_round(
+        &prior,
+        &cfg.stages.order,
+        &tested.sha,
+        &cfg.output,
+        |stage, v| {
+            let step = format!("verify-{stage}");
+            schema::check_result(&v, &source, &step, Some(stage))?;
+            let r =
+                serde_json::from_value::<VerifyResult>(v).map_err(|e| format!("{step}: {e}"))?;
+            let clean = !r.tested_sha.is_empty() && r.tested_sha == tested.sha;
+            Ok(Got { result: r, clean })
+        },
+        |stage| {
+            let rec = store.as_ref()?.read(&tested.sha, stage)?.ok()?;
             Some(Got {
                 clean: rec.clean,
                 result: rec.result,
             })
-        });
-        got.push((*stage, g));
-    }
-    let mut result = store::merge(&order, &tested.sha, got, &cfg.output);
+        },
+    );
+    let mut result = match merged {
+        Ok(r) => r,
+        Err(m) => return VerifyOutcome::Misfit(m),
+    };
     if result.tested_sha != tested.now(&opts.repo) {
         result.tested_sha = String::new();
     }

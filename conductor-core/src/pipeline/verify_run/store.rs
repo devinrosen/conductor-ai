@@ -188,6 +188,39 @@ pub fn prior_result(prior_contexts: &str, stage: Stage) -> Option<Result<Value, 
     }
 }
 
+/// `--summary`'s composition (#4115): the stages in the order they ran this round (or the
+/// configured order outside a round), each from its `verify-<stage>` entry of `prior_contexts`
+/// (`parse` turns the entry's JSON into a [`Got`], or an error), else, outside a round only,
+/// from `fallback` (the store). Then [`merge`].
+pub fn merge_round(
+    prior_contexts: &str,
+    config_order: &[Stage],
+    sha: &str,
+    output: &OutputSettings,
+    mut parse: impl FnMut(Stage, Value) -> Result<Got, String>,
+    mut fallback: impl FnMut(Stage) -> Option<Got>,
+) -> Result<VerifyResult, String> {
+    let round = round_order(prior_contexts, config_order);
+    let order = round.clone().unwrap_or_else(|| config_order.to_vec());
+    let mut got: Vec<(Stage, Option<Got>)> = Vec::new();
+    for stage in &order {
+        let from_prior = match prior_result(prior_contexts, *stage) {
+            Some(Ok(v)) => Some(parse(*stage, v)?),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        let g = from_prior.or_else(|| {
+            if round.is_none() {
+                fallback(*stage)
+            } else {
+                None
+            }
+        });
+        got.push((*stage, g));
+    }
+    Ok(merge(&order, sha, got, output))
+}
+
 /// A stage's result for the merge, with whether it may count as tested.
 pub struct Got {
     pub result: VerifyResult,
