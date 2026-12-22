@@ -35,8 +35,8 @@ use super::item::{
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    check_fingerprint, has_prepare, send_back_to_prepare, RowFacts, RunkonItem, TicketNames,
-    KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_PREPARE_AGAIN, KIND_SIGN_OFF,
+    check_fingerprint, has_prepare, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED,
+    KIND_NOT_READY, KIND_PREPARE_AGAIN, KIND_SIGN_OFF,
 };
 use crate::config::Config;
 use crate::db;
