@@ -75,6 +75,8 @@ pub mod script_select;
 pub mod store;
 pub mod tripwire;
 
+use crate::queue::runkon::item::{pool_size, COMPUTE_POOL, DEFAULT_COMPUTE_PLACES};
+use runkon_pool::PoolKey;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -118,6 +120,25 @@ pub enum VerifyOutcome {
     Cancelled,
     /// `--summary` read a stage result that doesn't fit the schema (exit 1).
     Misfit(String),
+}
+
+/// The `compute` pool's size from `config.toml` `[queue.pools]`, else
+/// [`DEFAULT_COMPUTE_PLACES`]; the live size `conductor queue pool set` keeps in the database
+/// isn't read (verify doesn't open the real database for this). The second value says why the
+/// default was used when the config can't be loaded.
+fn compute_places() -> (u32, Option<String>) {
+    match crate::config::load_config() {
+        Ok(cfg) => (
+            pool_size(&cfg.queue, &PoolKey::new(COMPUTE_POOL)),
+            None,
+        ),
+        Err(e) => (
+            DEFAULT_COMPUTE_PLACES,
+            Some(format!(
+                "config unreadable: {e}, assuming {DEFAULT_COMPUTE_PLACES} compute places"
+            )),
+        ),
+    }
 }
 
 /// The 1-minute load average when verify starts (#4166), found as verify.sh found it: the
@@ -1571,16 +1592,16 @@ impl Run<'_> {
             .iter()
             .find(|(k, _)| k == "RUN_JOBS")
             .map(|(_, v)| v.to_string_lossy().into_owned());
-        let jobs = script_select::run_jobs(
-            existing.as_deref(),
-            script_select::cpus(),
-            script_select::compute_places(),
-        );
+        let (places, places_note) = compute_places();
+        let jobs = script_select::run_jobs(existing.as_deref(), script_select::cpus(), places);
         if existing.as_deref().is_none_or(str::is_empty) {
             env.retain(|(k, _)| k != "RUN_JOBS");
             env.push(("RUN_JOBS".into(), jobs.clone().into()));
         }
-        let suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
+        let mut suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
+        if let Some(note) = places_note.filter(|_| existing.as_deref().is_none_or(str::is_empty)) {
+            suffix.push_str(&format!(" ({note})"));
+        }
         let log = self.log("script-tests");
         let mut spec =
             Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())

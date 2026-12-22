@@ -27,14 +27,10 @@
 //! or when every test file is affected anyway.
 //!
 //! [`run_jobs`] gives run.sh a fair share of the cores: the CPU count divided by the `compute`
-//! pool's size from `config.toml` (at least 2), unless `RUN_JOBS` is already set.
+//! pool's size, which the caller passes in (at least 2), unless `RUN_JOBS` is already set.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-use runkon_pool::PoolKey;
-
-use crate::queue::runkon::item::{pool_size, COMPUTE_POOL, DEFAULT_COMPUTE_PLACES};
 
 /// This module's own source: a change to it changes the selection, so it runs every file.
 pub const SCAN_SOURCE: &str = "conductor-core/src/pipeline/verify_run/script_select.rs";
@@ -107,7 +103,10 @@ pub fn select(repo: &Path, changed: &[String], unknown_diff: bool) -> Selection 
         Ok(t) => t,
         Err(e) => return all(format!("can't read {TESTS_DIR}: {e}")),
     };
-    let scripts = read_scripts(&repo.join(SCRIPTS_DIR));
+    let scripts = match read_scripts(&repo.join(SCRIPTS_DIR)) {
+        Ok(s) => s,
+        Err(e) => return all(format!("can't read {SCRIPTS_DIR}: {e}")),
+    };
 
     let mut selected = BTreeSet::new();
     let mut why = Vec::new();
@@ -150,23 +149,28 @@ fn read_tests(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// The files of `dir` (the scripts): basename → text. Empty when it can't be read; a repo on
-/// the pipeline base may have no scripts of its own.
-fn read_scripts(dir: &Path) -> BTreeMap<String, String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return BTreeMap::new();
+/// The files of `dir` (the scripts): basename → text. A missing `dir` is empty (a repo on the
+/// pipeline base may have no scripts of its own); any other read error is returned, so the
+/// caller runs the whole suite instead of scanning an incomplete set.
+fn read_scripts(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
     };
-    entries
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| {
-            let text = std::fs::read(e.path()).ok()?;
-            Some((
-                e.file_name().to_string_lossy().into_owned(),
-                String::from_utf8_lossy(&text).into_owned(),
-            ))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.path().is_file() {
+            continue;
+        }
+        let text = std::fs::read(entry.path())?;
+        out.insert(
+            entry.file_name().to_string_lossy().into_owned(),
+            String::from_utf8_lossy(&text).into_owned(),
+        );
+    }
+    Ok(out)
 }
 
 /// The existing test files one changed path maps to.
@@ -289,15 +293,6 @@ pub fn run_jobs(existing: Option<&str>, cpus: usize, compute: u32) -> String {
     }
     let share = cpus / (compute.max(1) as usize);
     share.max(2).to_string()
-}
-
-/// The `compute` pool's size from `config.toml` `[queue.pools]`, else
-/// [`DEFAULT_COMPUTE_PLACES`]. The live size `conductor queue pool set` keeps in the database
-/// isn't read: verify doesn't open the real database for this.
-pub fn compute_places() -> u32 {
-    crate::config::load_config()
-        .map(|cfg| pool_size(&cfg.queue, &PoolKey::new(COMPUTE_POOL)))
-        .unwrap_or(DEFAULT_COMPUTE_PLACES)
 }
 
 /// The CPU count, 1 when it can't be read.
@@ -527,5 +522,25 @@ mod tests {
         assert_eq!(run_jobs(None, 12, 0), "12");
         assert_eq!(run_jobs(Some(""), 12, 2), "6");
         assert_eq!(run_jobs(Some("3"), 12, 2), "3");
+    }
+
+    #[test]
+    fn missing_scripts_dir_is_empty_but_unreadable_one_runs_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none");
+        assert!(read_scripts(&missing).unwrap().is_empty());
+        // A path that is a file, not a directory, can't be listed: an error, not "no scripts".
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(read_scripts(&file).is_err());
+
+        let t = tree();
+        std::fs::remove_dir_all(t.path().join(SCRIPTS_DIR)).unwrap();
+        std::fs::write(t.path().join(SCRIPTS_DIR), "not a dir").unwrap();
+        let s = select(t.path(), &[".conductor/tests/test-a.sh".to_string()], false);
+        assert!(
+            matches!(&s, Selection::All { reason } if reason.contains("can't read")),
+            "{s:?}"
+        );
     }
 }
