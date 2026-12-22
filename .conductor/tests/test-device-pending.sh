@@ -36,7 +36,8 @@ SHA=0123456789abcdef0123456789abcdef01234567
 
 case_begin "device-pending: a deferred result is pending and names the commit it last passed at"
 new_case
-pending "STUB_RESULT=$(result '["device_pending"]' "[{\"stage\":\"device\",\"status\":\"deferred\",\"seconds\":0,\"passed_on\":\"$SHA\"}]")"
+deferred_stages='[{"stage":"device","status":"deferred","seconds":0,"passed_on":"'$SHA'"}]'
+pending "STUB_RESULT=$(result '["device_pending"]' "$deferred_stages")"
 assert_exit 0
 assert_marker device_pending
 assert_context_contains "last passed at 0123456789ab"

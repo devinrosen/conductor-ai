@@ -836,7 +836,7 @@ fn a_misfit_names_the_first_field_that_doesnt_fit() {
         (
             "/stages/0/status",
             json!("skipped"),
-            "stages[0].status must be one of pass, fail, not_run",
+            "stages[0].status must be one of pass, fail, not_run, deferred",
         ),
     ];
     for (ptr, val, want) in cases {

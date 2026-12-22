@@ -537,7 +537,7 @@ fn iterate_pr_defers_in_its_rounds_and_runs_the_stage_when_a_cycle_pushes_nothin
     assert!(smokes < unless && unless < child && child < end);
     // iterate-pr reviews the fix in its next cycle, so the child doesn't (and calling review-pr
     // from it nests past the depth cap).
-    assert!(!real(".conductor/workflows/verify-at-approval.wf").contains("review-pr"));
+    assert!(!real(".conductor/workflows/verify-at-approval.wf").contains("call workflow review-pr"));
 }
 
 #[test]

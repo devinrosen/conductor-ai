@@ -244,6 +244,8 @@ pub(crate) struct ConductorChildWorkflowRunner {
     pools: Option<Arc<dyn runkon_pool::PoolStore>>,
     /// The run tree was started outside the queue ([`ParentRun::outside`]).
     outside: bool,
+    /// The agent binary of the parent run, handed to every child (tests only: the stub agent).
+    agent_bin: Option<std::path::PathBuf>,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -265,7 +267,14 @@ impl ConductorChildWorkflowRunner {
             follower: None,
             pools: None,
             outside: false,
+            agent_bin: None,
         }
+    }
+
+    /// Run `agent_bin` as the agent in every child, as in the parent (tests only).
+    pub(crate) fn with_agent_bin(mut self, agent_bin: Option<std::path::PathBuf>) -> Self {
+        self.agent_bin = agent_bin;
+        self
     }
 
     /// The parent run's pool store, and whether its run tree was started outside the queue.
@@ -384,7 +393,7 @@ impl ConductorChildWorkflowRunner {
             // A child uses its root's pool, so neither is read.
             started_by: crate::queue::assignments::Runs::Outside,
             github_repo: None,
-            agent_bin: None,
+            agent_bin: self.agent_bin.clone(),
         }
     }
 
