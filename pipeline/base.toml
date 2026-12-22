@@ -54,12 +54,10 @@ exclude = [
   "workflows/hook-before-push.wf",
   "workflows/hook-before-push-review.wf",
   "workflows/hook-reviewers.wf",
-  # Hardcode conductor-ai's migrations directory; run only from hook-reviewers.
-  "scripts/detect-db-migrations.sh",
   # Detect conductor-ai's workflow docs (docs/workflow/**) for its Doc Accuracy reviewer.
   "scripts/detect-engine-doc-changes.sh",
   "agents/review-doc-accuracy.md",
-  # Test those two detect scripts.
+  # Test that detect script.
   "tests/test-detect-conductor-scripts.sh",
   # Runs cargo audit (Rust only).
   "scripts/cargo-audit.sh",

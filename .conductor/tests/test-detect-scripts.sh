@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # detect-file-types.sh, detect-workflow-changes.sh and lib-diff-range.sh against a scratch repo
-# with a fake origin/main. The conductor-ai-only detect scripts (detect-db-migrations.sh,
-# detect-engine-doc-changes.sh) are tested in test-detect-conductor-scripts.sh, which the
-# pipeline base leaves out.
+# with a fake origin/main. The conductor-ai-only detect script (detect-engine-doc-changes.sh) is
+# tested in test-detect-conductor-scripts.sh, which the pipeline base leaves out.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
