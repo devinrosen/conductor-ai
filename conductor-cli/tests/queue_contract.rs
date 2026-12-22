@@ -546,9 +546,10 @@ fn jq_program(script: &str, variable: &str) -> String {
         })
 }
 
-fn jq(program: &str, input: &Path) -> String {
+fn jq(program: &str, input: &Path, args: &[&str]) -> String {
     let out = Command::new("jq")
         .args(["-r", program])
+        .args(args)
         .arg(input)
         .output()
         .unwrap_or_else(|e| panic!("this test needs jq on PATH: {e}"));
@@ -560,8 +561,9 @@ fn jq(program: &str, input: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// `check-release-ready.sh` refuses a release while the queue is busy. Its own jq programs, on
-/// the real `queue status --json`, have to find the items under way.
+/// `check-release-ready.sh` refuses a release while the queue holds an item of the same repo
+/// on the release branch that isn't merged, closed or cancelled. Its own jq program, on the
+/// real `queue status --json`, has to find those items and only those.
 #[test]
 fn check_release_ready_reads_the_queue_status() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -569,21 +571,32 @@ fn check_release_ready_reads_the_queue_status() {
         .unwrap()
         .join(".conductor/scripts/check-release-ready.sh");
     let script = std::fs::read_to_string(script).unwrap();
-    let busy = jq_program(&script, "BUSY");
-    let in_flight = jq_program(&script, "IN_FLIGHT");
+    let same = jq_program(&script, "SAME");
 
     let home = Home::new();
     let status = home.queue_json(&["status", "--json"], 0);
     let file = home.dir.path().join("status.json");
-    let run = |program: &str, json: &Value| {
+    let run = |json: &Value, repo: &str, base: &str| {
         std::fs::write(&file, json.to_string()).unwrap();
-        jq(program, &file)
+        jq(&same, &file, &["--arg", "repo", repo, "--arg", "base", base])
     };
 
-    let expected = queue::list_items(&home.conn)
-        .unwrap()
+    let items = queue::list_items(&home.conn).unwrap();
+    // The repo and base of the fixture's merging items: it has a running item too.
+    let merging = items
         .iter()
-        .filter(|i| matches!(i.state, QueueState::Running | QueueState::Merging))
+        .find(|i| matches!(i.state, QueueState::Merging))
+        .expect("the fixture has a merging item");
+    let (repo, base) = (merging.repo_slug.clone(), merging.base_branch.clone());
+    let expected = items
+        .iter()
+        .filter(|i| i.repo_slug == repo && i.base_branch == base)
+        .filter(|i| {
+            !matches!(
+                i.state,
+                QueueState::Merged | QueueState::Closed | QueueState::Cancelled
+            )
+        })
         .map(|i| format!("{} ({})", i.label(), i.state))
         .collect::<Vec<_>>()
         .join(", ");
@@ -591,17 +604,20 @@ fn check_release_ready_reads_the_queue_status() {
         expected.contains("(running)") && expected.contains("(merging)"),
         "{expected}"
     );
-    assert_eq!(run(&busy, &status), expected);
-    assert_eq!(run(&in_flight, &status), "true");
+    assert_eq!(run(&status, &repo, &base), expected);
+    // Another repo's items, or another base's, don't stop the release.
+    assert_eq!(run(&status, "nonexistent", &base), "");
+    assert_eq!(run(&status, &repo, "release/0.0.0-nonexistent"), "");
 
-    // The programs do read these fields: without one, the answer is another.
-    for field in ["state", "repo", "ticket"] {
+    // The program does read these fields: without one, the answer is another.
+    for field in ["state", "repo", "ticket", "base_branch"] {
         let mut renamed = status.clone();
         for item in renamed["items"].as_array_mut().unwrap() {
             let item = item.as_object_mut().unwrap();
             let value = item.remove(field).unwrap();
             item.insert(format!("{field}_renamed"), value);
         }
-        assert_ne!(run(&busy, &renamed), expected, "{field}");
+        // Without base_branch, every item counts as on the release branch.
+        assert_ne!(run(&renamed, &repo, &base), expected, "{field}");
     }
 }

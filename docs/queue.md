@@ -251,8 +251,8 @@ going; the queue stops starting new work.
   `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
   held with `queue hold --after`, and the queue isn't paused or its pause lets merges finish).
   A `gated` item doesn't count: it waits for a person. A script waits for
-  `in_flight` to be false to know a paused queue has drained; the release's
-  `check-release-ready` does.
+  `in_flight` to be false to know a paused queue has drained; `scripts/release/finish.sh` does
+  before installing a release.
 - **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing
   in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
   conductor queue resume`.

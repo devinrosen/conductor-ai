@@ -7,12 +7,14 @@
 # release branch. The checks, in order:
 #   1. BASE_BRANCH is release/<version>; VERSION, when given, equals that suffix. A version is
 #      X.Y or X.Y.Z (digits).
-#   2. The milestone queue runs no item (`running` or `merging`), and has nothing else in flight
-#      (`in_flight`, from a conductor with the queue pause: a ticket check running, or an
-#      approved item about to merge): the
-#      run would compete with it for the one agent-run slot. `conductor queue pause
-#      --let-merges-finish` holds the queue while what is in flight drains. An unreadable queue
-#      status is a warning only.
+#   2. The milestone queue has no item of this repo (REPO_SLUG) on the release branch in any
+#      state but merged, closed or cancelled: one not merged yet would be left out of the
+#      release, and one in flight would race the release commit. Items of other repos and other
+#      bases don't stop it; the run takes places for its agent steps like any run started outside
+#      the queue (docs/queue.md, "Agent steps only") and waits for one rather than refusing. An
+#      item without a base_branch (an older status) counts as on the release branch, and an empty
+#      REPO_SLUG (an older caller) matches every repo, so either only refuses more, never less.
+#      An unreadable queue status refuses.
 #   3. The milestone (`[release] milestone`, `{version}` replaced; skipped when "") exists and
 #      has no open issues; up to 10 are listed.
 #   4. No open PR has the release branch as its base.
@@ -25,6 +27,7 @@
 # The settings come from `[release]` on the release branch (lib-release-config.sh).
 #
 # Env: BASE_BRANCH, VERSION (the workflow's version input, "" for the branch's), DRY_RUN,
+#      REPO_SLUG (the conductor repo slug the queue names items by, {{repo_name}}),
 #      CI_WAIT_TIMEOUT (seconds, default 600), POLL_INTERVAL (seconds, default 30).
 # Emits: release_version, release_branch, release_default_branch, release_repo,
 #   release_start_sha (the origin tip the tests run on), release_milestone (resolved, "" when
@@ -51,6 +54,7 @@ clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}";
 BASE_BRANCH=$(clean BASE_BRANCH)
 VERSION=$(clean VERSION)
 DRY_RUN=$(clean DRY_RUN)
+REPO_SLUG=$(clean REPO_SLUG)
 number_or_default() { # NAME DEFAULT
   local v; v=$(clean "$1")
   [ -n "${v}" ] || v="$2"
@@ -78,19 +82,17 @@ RELEASE="${BASE_BRANCH}"
 
 # 2. The milestone queue.
 if QUEUE=$(conductor queue status --json 2>&1); then
-  if BUSY=$(jq -r '[ (.items // [])[] | select(.state == "running" or .state == "merging")
-                     | "\(.repo)#\(.ticket) (\(.state))" ] | join(", ")' <<< "${QUEUE}" 2>&1); then
-    # `in_flight` is absent before the queue pause (#4040): read as false, so older conductors
-    # still pass on the list above alone.
-    IN_FLIGHT=$(jq -r '(.in_flight // false) | tostring' <<< "${QUEUE}" 2>/dev/null) || IN_FLIGHT=false
-    HOLD="wait for it to finish, or hold the queue with conductor queue pause --let-merges-finish and rerun once nothing is running or merging"
-    if [ -n "${BUSY}" ]; then
-      reason "the milestone queue is running ${BUSY}; ${HOLD}"
-    elif [ "${IN_FLIGHT}" = "true" ]; then
-      reason "the milestone queue has a ticket check running or an approved item about to merge; ${HOLD}"
+  if SAME=$(jq -r '[ (.items // [])[]
+                     | select((.state // "") as $s | ["merged", "closed", "cancelled"] | index($s) | not)
+                     | select(.base_branch == null or .base_branch == $base)
+                     | select($repo == "" or .repo == $repo)
+                     | "\(.repo)#\(.ticket) (\(.state))" ] | join(", ")' \
+                --arg repo "${REPO_SLUG}" --arg base "${RELEASE}" <<< "${QUEUE}" 2>&1); then
+    if [ -n "${SAME}" ]; then
+      reason "the milestone queue still has ${SAME} on ${RELEASE}${REPO_SLUG:+ of ${REPO_SLUG}}; let them merge (or remove them with conductor queue remove) and rerun"
     fi
   else
-    reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${BUSY})"
+    reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${SAME})"
   fi
 else
   reason "could not read the milestone queue (conductor queue status --json: ${QUEUE:-no output}); fix that, or stop the queue and rerun"
