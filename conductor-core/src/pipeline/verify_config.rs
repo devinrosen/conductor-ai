@@ -1445,7 +1445,8 @@ impl Builder<'_> {
                         format!("[path_tests] \"{path}\" `{krate}` must not hold an empty filter"),
                     ));
                 }
-                self.path_test_lines.push((path.clone(), krate.clone(), off));
+                self.path_test_lines
+                    .push((path.clone(), krate.clone(), off));
                 filters.push((krate, filter));
             }
             self.cfg.path_tests.push(PathTests { key: path, filters });

@@ -398,7 +398,8 @@ fn path_tests_a_rust_file_in_the_crate_runs_its_whole_suite_and_clippy() {
 #[test]
 fn path_tests_a_path_crates_match_runs_the_whole_suite() {
     let mut c = pt_cfg();
-    c.path_tests.push(pt("docs/api", &[("conductor-web", "test(api)")]));
+    c.path_tests
+        .push(pt("docs/api", &[("conductor-web", "test(api)")]));
     let p = plan(&["docs/api/x.md"], &c);
     assert_eq!(p.crates, paths(&["conductor-web"]));
     assert!(p.filters.is_empty());

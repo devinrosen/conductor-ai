@@ -761,7 +761,10 @@ fn path_tests_a_key_also_in_path_crates_is_an_error() {
     );
     // A nested path is not the same key.
     let c = ok("[path_crates]\n\".conductor/\" = [\"alpha\"]\n[path_tests]\n\".conductor/scripts/\" = { alpha = \"test(a)\" }");
-    assert_eq!(c.path_tests, vec![pt(".conductor/scripts", &[("alpha", "test(a)")])]);
+    assert_eq!(
+        c.path_tests,
+        vec![pt(".conductor/scripts", &[("alpha", "test(a)")])]
+    );
 }
 
 #[test]
