@@ -729,6 +729,7 @@ fn resolve_repo_root(
 /// Print a repo's `.conductor/verify.toml` (#3705): `--file` as given, else
 /// `<repo>/.conductor/verify.toml`, else `.conductor/verify.toml` under the current
 /// directory. Needs no database and no config. Exit 0, or 1 with the config error on stderr.
+/// A setting that parses but can't do all it says is a `WARNING:` line on stderr (#4115).
 pub fn handle_verify_config(
     repo: Option<&Path>,
     file: Option<&Path>,
@@ -746,6 +747,9 @@ pub fn handle_verify_config(
             return Ok(1);
         }
     };
+    for w in config.warnings(&path.to_string_lossy()) {
+        eprintln!("WARNING: {w}");
+    }
     match format {
         VerifyConfigFormat::Sh => print!("{}", config.to_shell()),
         VerifyConfigFormat::Json => println!("{}", serde_json::to_string_pretty(&config)?),

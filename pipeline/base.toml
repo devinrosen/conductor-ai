@@ -33,6 +33,7 @@ version = "0.38.0"
 # Set to "0.37.3" since the 0.37.3 release: the base scripts that post to GitHub call conductor github check-text through lib-check-text.sh (#4176; an older conductor posts unchecked, with a warning).
 # Set to "0.38.0" since the 0.38.0 release: verify.sh calls conductor pipeline verify (#4114)
 # Set to "0.38.0" since the 0.38.0 release: verify-and-merge's gate moved into the prepare-merge child, which an older conductor's queue neither classifies as a merge sign-off nor lets give its merge place up (#4216).
+# Raise it to "0.39.0" with the 0.39.0 release: verify.wf runs the stages, and its summary (conductor pipeline verify --summary) reads only the current round's stage results, in the order they ran (#4115; an older conductor can count an earlier round's stage result).
 min_conductor = "0.38.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

@@ -29,9 +29,11 @@
 # with no result: one stderr line asks for conductor 0.38.0. A failed check exits 0, and so does
 # a missing or broken binary, as one failing `verify runner` check.
 #
-# Call sites: ticket-to-pr.wf, iterate-pr.wf and quick-fix-pr.wf call this as `script verify`
-# with FEATURE_BASE_BRANCH = {{feature_base_branch}}, as does the quick-fix-pr.wft template. A
-# change to the path or env must be made in every one.
+# Call sites: verify.wf runs it once per stage (verify-build, verify-lint, verify-test and
+# verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
+# (#4115); merge-prepared.wf runs it as `script verify` without either, which runs every stage;
+# the quick-fix-pr.wft template runs it as `script verify` too. Each passes FEATURE_BASE_BRANCH
+# = {{feature_base_branch}}. A change to the path or env must be made in every one.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
