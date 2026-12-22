@@ -16,6 +16,11 @@
 //! `[[test_when]]` entries (#3785) are matched here too, with [`path_glob_matches`], and
 //! listed in the plan as [`TestWhenPlan`]s, so verify.sh runs the matched ones and records
 //! the others as skipped. A match keeps the plan from skipping.
+//!
+//! `[path_tests]` (#4204): a crate selected only because a changed path falls under a
+//! `[path_tests]` key runs only that key's nextest filter, without clippy ([`CrateFilter`]).
+//! Any other reason to select the crate (one of its own files, `Cargo.toml`/`Cargo.lock`, a
+//! `[path_crates]` match, an unknown diff) runs its whole suite and clippy.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -110,6 +115,15 @@ pub struct TestWhenPlan {
     pub timeout: Option<u64>,
 }
 
+/// A crate that runs only the tests a `[path_tests]` filter selects (#4204): `cargo nextest
+/// run -p <krate> -E <filter>`, and no clippy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrateFilter {
+    pub krate: String,
+    /// The nextest filter expression; several matched keys' filters joined as `(a) | (b)`.
+    pub filter: String,
+}
+
 /// What verify runs for a change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyPlan {
@@ -121,8 +135,12 @@ pub struct VerifyPlan {
     pub command_mode: bool,
     /// Cargo mode and not skipped: `cargo build` (and fmt) run.
     pub build: bool,
-    /// The crates to test and lint, in `all_crates` order.
+    /// The crates to test, in `all_crates` order; each is linted too unless it is in
+    /// `filters`.
     pub crates: Vec<String>,
+    /// The crates of `crates` that run only a `[path_tests]` filter and no clippy (#4204), in
+    /// `all_crates` order.
+    pub filters: Vec<CrateFilter>,
     /// Every checked crate.
     pub all_crates: Vec<String>,
     /// `conductor workflow validate --all` runs.
@@ -144,6 +162,25 @@ pub struct VerifyPlan {
     pub warnings: Vec<String>,
     /// The `[[test_when]]` entries in config order, matched or not (#3785).
     pub test_when: Vec<TestWhenPlan>,
+}
+
+impl VerifyPlan {
+    /// The `[path_tests]` filter `krate` runs with, `None` for a whole-suite run.
+    pub fn filter_for(&self, krate: &str) -> Option<&str> {
+        self.filters
+            .iter()
+            .find(|f| f.krate == krate)
+            .map(|f| f.filter.as_str())
+    }
+
+    /// The crates clippy runs on: `crates` without the filtered ones.
+    pub fn clippy_crates(&self) -> Vec<String> {
+        self.crates
+            .iter()
+            .filter(|c| self.filter_for(c).is_none())
+            .cloned()
+            .collect()
+    }
 }
 
 /// The smoke targets alone (`verify-plan --smokes-only`, for smoke-workflows.sh).
@@ -238,6 +275,16 @@ pub fn path_crates_of<'a>(path: &str, cfg: &'a VerifyConfig) -> Vec<&'a str> {
         .iter()
         .filter(|l| path == l.key || under(path, &l.key))
         .flat_map(|l| l.values.iter().map(String::as_str))
+        .collect()
+}
+
+/// The `(crate, filter)` pairs `[path_tests]` maps `path` to (#4204), with the same prefix
+/// match as [`path_crates_of`].
+pub fn path_tests_of<'a>(path: &str, cfg: &'a VerifyConfig) -> Vec<(&'a str, &'a str)> {
+    cfg.path_tests
+        .iter()
+        .filter(|t| path == t.key || under(path, &t.key))
+        .flat_map(|t| t.filters.iter().map(|(c, f)| (c.as_str(), f.as_str())))
         .collect()
 }
 
@@ -347,6 +394,7 @@ pub fn decide(
         command_mode,
         build: !command_mode,
         crates: Vec::new(),
+        filters: Vec::new(),
         all_crates: all_crates.clone(),
         validate: false,
         smoke: false,
@@ -397,12 +445,29 @@ pub fn decide(
         .iter()
         .flat_map(|p| path_crates_of(p, cfg))
         .collect();
+    // [path_tests] (#4204): crate -> its filters, each once, in the order first matched.
+    let mut test_hits: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (krate, filter) in changed.iter().flat_map(|p| path_tests_of(p, cfg)) {
+        match test_hits.iter_mut().find(|(c, _)| *c == krate) {
+            Some((_, filters)) => {
+                if !filters.contains(&filter) {
+                    filters.push(filter);
+                }
+            }
+            None => test_hits.push((krate, vec![filter])),
+        }
+    }
     let rust: Vec<&str> = changed
         .iter()
         .map(String::as_str)
         .filter(|p| is_rust_file(p))
         .collect();
-    if rust.is_empty() && !plan.validate && hits.is_empty() && !test_when_matched {
+    if rust.is_empty()
+        && !plan.validate
+        && hits.is_empty()
+        && test_hits.is_empty()
+        && !test_when_matched
+    {
         plan.skip = Some(SKIP_CARGO.to_string());
         plan.build = false;
         plan.changed = changed;
@@ -413,18 +478,40 @@ pub fn decide(
         .any(|p| matches!(*p, "Cargo.toml" | "Cargo.lock"))
     {
         plan.crates = all_crates;
-    } else if !rust.is_empty() || !hits.is_empty() {
-        let mut selected: HashSet<&str> = hits.iter().copied().collect();
-        selected.extend(rust.iter().filter_map(|p| crate_of(p, crates)));
-        plan.crates = all_crates
-            .into_iter()
-            .filter(|c| selected.contains(c.as_str()))
-            .collect();
+    } else if !rust.is_empty() || !hits.is_empty() || !test_hits.is_empty() {
+        // A crate selected by its own files or [path_crates] runs whole; one selected only by
+        // [path_tests] runs filtered.
+        let mut full: HashSet<&str> = hits.iter().copied().collect();
+        full.extend(rust.iter().filter_map(|p| crate_of(p, crates)));
+        for c in &all_crates {
+            if full.contains(c.as_str()) {
+                plan.crates.push(c.clone());
+            } else if let Some((_, filters)) = test_hits.iter().find(|(k, _)| *k == c.as_str()) {
+                plan.crates.push(c.clone());
+                plan.filters.push(CrateFilter {
+                    krate: c.clone(),
+                    filter: join_filters(filters),
+                });
+            }
+        }
     }
     // Otherwise pipeline files or a matched [[test_when]] only: build, validate when a
     // pipeline file changed, no per-crate checks.
     plan.changed = changed;
     plan
+}
+
+/// One nextest filter expression from several: a single one as written, more as
+/// `(a) | (b)`.
+fn join_filters(filters: &[&str]) -> String {
+    match filters {
+        [one] => (*one).to_string(),
+        _ => filters
+            .iter()
+            .map(|f| format!("({f})"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
 }
 
 /// The workflows to smoke for `changed` and the templates skipped by name, as
@@ -555,7 +642,7 @@ pub const CROSS_STAGE_CHECKS: &[&str] = &["verify config", "conductor database s
 /// |----------|----------------------------------------------------------------|--------------|
 /// | `lint`   | `cargo fmt`, `cargo clippy -p <crate>`                         | `lint: …` |
 /// | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
-/// | `test`   | `cargo nextest -p <crate>`, `flaky tests`, script tests, smokes, `[[test_when]]` | `test: …`, script tests, smokes, `[[test_when]]` |
+/// | `test`   | `cargo nextest -p <crate>` (with `-E <filter>` for a `[path_tests]` crate), `flaky tests`, script tests, smokes, `[[test_when]]` | `test: …`, script tests, smokes, `[[test_when]]` |
 /// | `device` | `[[test_when]]` with `stage = "device"`                        | `device: …`, those `[[test_when]]` |
 pub fn stage_of(check: &str, plan: &VerifyPlan) -> Option<Stage> {
     if let Some(t) = plan.test_when.iter().find(|t| t.name == check) {
@@ -812,8 +899,9 @@ fn tail_lines(s: &str, n: usize) -> String {
 /// The crates verify checks, as `vc_resolve_crates` resolved them: the workspace members
 /// from `metadata`, filtered and ordered by `crates` when configured. Returns the crates and
 /// any warnings. An error when a configured crate is not a member, when `metadata` fails
-/// and no `crates` list is configured (verify fails closed), or when a `[path_crates]`
-/// crate is not a checked crate (verify_config checks that itself when `crates` is set).
+/// and no `crates` list is configured (verify fails closed), or when a `[path_crates]` or
+/// `[path_tests]` crate is not a checked crate (verify_config checks that itself when
+/// `crates` is set).
 /// With `crates` set and a failing `metadata`, each crate's dir is its name, with a warning.
 /// Command mode has no crates and runs nothing.
 pub fn resolve_crates(
@@ -865,6 +953,18 @@ pub fn resolve_crates(
                         "{}: [path_crates] \"{}\" lists `{c}`, which is not a checked crate (checked: {})",
                         cfg.config_file,
                         l.key,
+                        names.join(" ")
+                    ));
+                }
+            }
+        }
+        for t in &cfg.path_tests {
+            for (c, _) in &t.filters {
+                if !names.contains(&c.as_str()) {
+                    return Err(format!(
+                        "{}: [path_tests] \"{}\" lists `{c}`, which is not a checked crate (checked: {})",
+                        cfg.config_file,
+                        t.key,
                         names.join(" ")
                     ));
                 }
