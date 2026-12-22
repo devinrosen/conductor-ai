@@ -211,6 +211,53 @@ assert_jq '[.stages[] | .status] == ["fail", "not_run", "not_run", "not_run"]'
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
 assert_eq "pass" "$(check_status)" "check status (--stage test)"
 
+# Only the affected fixture files (#4275): run.sh gets the test files a change can affect and a
+# RUN_JOBS share. The fake run.sh records its arguments and RUN_JOBS.
+RECORDING='printf "%s\n" "$@" > "$CARGO_STUB_DIR/run_args"; echo "${RUN_JOBS:-unset}" > "$CARGO_STUB_DIR/run_jobs"; echo "PASS  a"; echo; echo "passed: 1, failed: 0"; exit 0'
+script_summary() {
+  flow_output | jq -r '[.checks[] | select(.name == "pipeline script tests") | .summary][0] // ""'
+}
+# new_selection_repo: new_repo with two test files on main, one of which runs foo.sh.
+new_selection_repo() {
+  new_repo "$RECORDING"
+  rm -f "$STUB_DIR/run_args" "$STUB_DIR/run_jobs"
+  git -C "$repo" checkout -q main
+  commit_file "$repo" .conductor/scripts/foo.sh "echo foo" base
+  commit_file "$repo" .conductor/tests/test-foo.sh "run_script foo.sh" base
+  commit_file "$repo" .conductor/tests/test-bar.sh "true" base
+  git -C "$repo" checkout -q -B feature
+}
+
+case_begin "a script change runs only the test files that reference it, with a RUN_JOBS share"
+new_selection_repo
+commit_file "$repo" .conductor/scripts/foo.sh "echo changed" change
+run_script verify.sh FEATURE_BASE_BRANCH=main RUN_JOBS=
+assert_exit 0
+assert_eq "pass" "$(check_status)" "check status"
+assert_eq "test-foo.sh" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
+got_jobs=$(cat "$STUB_DIR/run_jobs")
+[[ "$got_jobs" =~ ^[0-9]+$ ]] && [ "$got_jobs" -ge 2 ] || fail "RUN_JOBS should be a share of at least 2, got '$got_jobs'"
+summary=$(script_summary)
+[[ "$summary" == "passed: 1, failed: 0; "* ]] || fail "summary should start with run.sh's line: $summary"
+[[ "$summary" == *"; 1 of 2 files: .conductor/scripts/foo.sh → test-foo.sh; RUN_JOBS=$got_jobs" ]] \
+  || fail "summary should name the selection and RUN_JOBS=$got_jobs: $summary"
+
+case_begin "a RUN_JOBS already set is kept"
+new_selection_repo
+commit_file "$repo" .conductor/scripts/foo.sh "echo changed" change
+run_script verify.sh FEATURE_BASE_BRANCH=main RUN_JOBS=5
+assert_eq "5" "$(cat "$STUB_DIR/run_jobs")" "RUN_JOBS"
+[[ "$(script_summary)" == *"RUN_JOBS=5"* ]] || fail "summary should name RUN_JOBS=5: $(script_summary)"
+
+case_begin "a script no test names runs every test file"
+new_selection_repo
+commit_file "$repo" .conductor/scripts/other.sh "echo other" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_eq "pass" "$(check_status)" "check status"
+assert_eq "" "$(cat "$STUB_DIR/run_args")" "run.sh arguments"
+[[ "$(script_summary)" == *"all: .conductor/scripts/other.sh maps to no test file"* ]] \
+  || fail "summary should say all: $(script_summary)"
+
 # precheck-tests is gone from the callers (#4115): the build stage finds a pending insta
 # snapshot, and verify.wf sends it to fix-verify.
 case_begin "build stage: a pending insta snapshot fails it, naming the snapshot"

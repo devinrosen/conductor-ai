@@ -27,6 +27,11 @@
 //! (<filter>)'` and `--no-tests=fail` (a filter matching no test is stale config, not a pass),
 //! its check's summary ends `(filtered: -E '<filter>')`, and it gets no clippy check.
 //!
+//! `pipeline script tests` (#4275) runs only the `.conductor/tests` files the change can
+//! affect, chosen by [`script_select`], or every file when it can't tell. It sets `RUN_JOBS` to
+//! a fair share of the cores unless it is already set. Its summary adds the selection and the
+//! job count after run.sh's own line.
+//!
 //! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
 //! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
 //! passes at once. The schema tripwire ([`tripwire`]) reads the real database before and after
@@ -66,6 +71,7 @@ pub mod memo;
 pub mod readers;
 pub mod result;
 pub mod schema;
+pub mod script_select;
 pub mod store;
 pub mod tripwire;
 
@@ -1557,14 +1563,33 @@ impl Run<'_> {
             rec.skip(NAME, "not run: no .conductor/tests/run.sh");
             return;
         }
+        // Only the test files the change can affect (#4275), on a fair share of the cores.
+        let selection =
+            script_select::select(&self.opts.repo, &self.plan.changed, self.plan.unknown_diff);
+        let mut env = self.env.clone();
+        let existing = env
+            .iter()
+            .find(|(k, _)| k == "RUN_JOBS")
+            .map(|(_, v)| v.to_string_lossy().into_owned());
+        let jobs = script_select::run_jobs(
+            existing.as_deref(),
+            script_select::cpus(),
+            script_select::compute_places(),
+        );
+        if existing.as_deref().is_none_or(str::is_empty) {
+            env.retain(|(k, _)| k != "RUN_JOBS");
+            env.push(("RUN_JOBS".into(), jobs.clone().into()));
+        }
+        let suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
         let log = self.log("script-tests");
-        let spec = Spec::bash_file(
+        let mut spec = Spec::bash_file(
             ".conductor/tests/run.sh",
             &self.opts.repo,
-            self.env.clone(),
+            env,
             log.clone(),
         )
         .with_timeout(self.timeout(None));
+        spec.args.extend(selection.args().iter().cloned());
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1573,20 +1598,17 @@ impl Run<'_> {
         let secs = t0.elapsed().as_secs();
         let summary = readers::script_summary(&log);
         if ended.success() {
-            rec.pass(
-                NAME,
-                if summary.is_empty() {
-                    "passed"
-                } else {
-                    &summary
-                },
-                secs,
-            );
-        } else {
             let s = if summary.is_empty() {
-                format!("run.sh {}", ended.describe())
+                "passed".to_string()
             } else {
                 summary
+            };
+            rec.pass(NAME, &format!("{s}; {suffix}"), secs);
+        } else {
+            let s = if summary.is_empty() {
+                format!("run.sh {}; {suffix}", ended.describe())
+            } else {
+                format!("{summary}; {suffix}")
             };
             rec.fail(
                 NAME,

@@ -2141,6 +2141,31 @@ Verify's checks are grouped into four stages (#4114), and `conductor pipeline ve
 | `test` | `cargo nextest -p <crate>` (one call per crate), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
 | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` entries |
 
+**Only the affected fixture files (#4275).** `pipeline script tests` passes `run.sh` the
+`.conductor/tests/test-*.sh` files the change can affect, found by a static scan of the test files
+(and of `.conductor/scripts/` for `source` lines) each time it runs, with no hand-kept list. A
+downstream repo gets the same selection over its own `.conductor/tests`. Each changed path under
+`.conductor/` or `pipeline/` maps to test files; other paths are ignored:
+
+- a test file selects itself;
+- a fixture under `.conductor/tests/fixtures/` selects the tests that name it or a directory
+  above it (`fixtures/release`);
+- a script selects the tests that reference it, with or without its ending, through `$SCRIPTS/`,
+  `run_script`, `lib_path` or `.conductor/scripts/`, and, through one level of `source`, the
+  tests that reference a script that sources it (a comment line is not a `source`);
+- any other file (a workflow, agent, prompt, schema, `pipeline/base.toml`, …) selects the tests
+  that name its file name or its path.
+
+It runs every file instead when the diff is unknown, when `.conductor/tests/lib.sh`,
+`.conductor/tests/run.sh` or the scan itself (`verify_run/script_select.rs`) changed, or when a
+changed path under `.conductor/` or `pipeline/` maps to no test file: a change that maps to
+nothing can't skip tests. The check's summary follows run.sh's own line with the selection, `N
+of M files: <changed> → <test files>` or `all: <reason>`, and the job count. Unless `RUN_JOBS`
+is already set, verify sets it to the CPU count divided by the `compute` pool's size from
+`config.toml` `[queue.pools]` (2 when unset; at least 2 jobs), so two suites on 12 cores run 6
+jobs each. A size set live with `conductor queue pool set` isn't read. CI's `Pipeline Scripts`
+job, the release suite (`release-test-suite.sh`) and a hand `run.sh` still run every file.
+
 `test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (one `cargo
 test --workspace --test <bin> …` of the test binaries with tracked insta snapshots, then a look
 for `*.snap.new`) are the checks precheck-tests.sh ran before verify until 0.39.0. `pending snapshots` runs when the change
