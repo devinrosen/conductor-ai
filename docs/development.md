@@ -99,12 +99,17 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 |---|---|
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Test** | `cargo nextest run` for the changed crates and the crates that depend on them, with the [test time limit](#test-time-limit) |
+| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact; with no crate selected it uploads nothing and the halves skip |
+| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit) |
+| **Test** | the required check: passes only when Detect Changes and Test Build succeeded and the two halves succeeded or were skipped |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
 | **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
+| **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+
+**Pipeline Base** runs that nested case, about 10 minutes, on its own runner, and the release workflow's suite step (`release-test-suite.sh`) runs it too. It runs when the `pipeline_base` filter matches: `.conductor/**`, `pipeline/**`, `scripts/release/package-base.sh`, `.github/actions/**` or `ci.yml`. `.conductor/**` is wider than Pipeline Scripts' filter because the base also ships workflows, agents, prompts and schemas. Local `run.sh` and verify skip the nested case; run it with `PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh`.
 
 Rulesets:
 
