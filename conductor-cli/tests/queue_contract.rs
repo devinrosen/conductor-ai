@@ -578,7 +578,11 @@ fn check_release_ready_reads_the_queue_status() {
     let file = home.dir.path().join("status.json");
     let run = |json: &Value, repo: &str, base: &str| {
         std::fs::write(&file, json.to_string()).unwrap();
-        jq(&same, &file, &["--arg", "repo", repo, "--arg", "base", base])
+        jq(
+            &same,
+            &file,
+            &["--arg", "repo", repo, "--arg", "base", base],
+        )
     };
 
     let items = queue::list_items(&home.conn).unwrap();
