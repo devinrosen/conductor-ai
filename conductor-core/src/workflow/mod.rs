@@ -71,7 +71,10 @@ pub use coordinator::{
     resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
 };
-pub use diagram::{draw as draw_diagram, draw_for_config as draw_diagram_for_config, DiagramFormat, DiagramOptions, DiagramSource};
+pub use diagram::{
+    draw as draw_diagram, draw_for_config as draw_diagram_for_config, DiagramFormat,
+    DiagramOptions, DiagramSource,
+};
 pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
     TimelineStep, WorkflowHistory,
