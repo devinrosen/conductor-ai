@@ -83,6 +83,7 @@ pub mod assignments;
 pub mod base_check;
 pub mod check;
 mod commands;
+pub mod display;
 pub mod follow_up;
 pub(crate) mod gate_answer;
 pub mod hold;
@@ -117,6 +118,7 @@ pub use commands::{
     add_items, add_items_at, add_items_checked, approve_item, clear, move_items_to, remove_item,
     remove_items, ClearReport,
 };
+pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
 pub use gate_answer::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
@@ -461,7 +463,7 @@ impl QueueItem {
     }
 
     /// The run a `running`, `gated`, `preparing` or `merging` item is on, which the runner
-    /// watches. `None` for any other state.
+    /// watches. `None` for any other state. It is the `active_run_id` of the queue API (#4264).
     pub fn own_run_id(&self) -> Option<&str> {
         match self.state {
             QueueState::Merging => self.merge_run_id.as_deref(),
@@ -470,6 +472,26 @@ impl QueueItem {
             QueueState::Gated => self.gated_run_id(),
             _ => None,
         }
+    }
+
+    /// The runs the item records, oldest first: its ticket run, then its `prepare-merge` run and
+    /// its merge run, each when it has one. A retry that starts over replaces the ticket run, so
+    /// the one it replaced isn't listed.
+    pub fn run_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in [
+            &self.workflow_run_id,
+            &self.prepare_run_id,
+            &self.merge_run_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
@@ -1267,12 +1289,30 @@ pub struct QueueStatusItem {
     /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. An
     /// `approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the
     /// merge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without
-    /// `merge-prepared` goes from `approved` straight to `merging`. Clients should show a state
-    /// they don't know as running. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,
+    /// `merge-prepared` goes from `approved` straight to `merging`. A client shows a state it
+    /// doesn't know through `stage` and `display`. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,
     /// waits at a gate. Once the gate is answered (approved, or rejected with another round) the
     /// runner makes it `running` at its next poll, also when the run then waits for a free slot
     /// (`waiting_for_slot` is set).
     pub state: QueueState,
+    /// Where the item is, in a closed set that every `state` maps into (#4264): `queued`,
+    /// `checking`, `running`, `needs_you`, `approved`, `merging`, `done`, `failed` or
+    /// `cancelled`. Adding a value is a breaking API change, so a client that knows these can
+    /// place a `state` it doesn't know.
+    pub stage: QueueStage,
+    /// What a client shows for the item, whatever its state: a short `label`, the `detail` that
+    /// `conductor queue status` prints under WAITS ON (`null` where it prints `-`), a `tone` and
+    /// an `icon` token. A client maps the tone and icon to its own colors and symbols, with a
+    /// fallback for a token it doesn't know.
+    pub display: QueueDisplay,
+    /// The item's live run, whichever phase it is in: the ticket run while `running` or `gated`
+    /// (its `prepare-merge` run for a gate during prepare), the `prepare-merge` run while
+    /// `preparing` and the merge run while `merging`; `null` when no run is live. A client
+    /// matches a run to its item through this and `run_ids`, without knowing the phase fields.
+    pub active_run_id: Option<String>,
+    /// The runs the item records, oldest first: `workflow_run_id`, then `prepare_run_id` and
+    /// `merge_run_id` when set.
+    pub run_ids: Vec<String>,
     /// Whether the item needs a person now: its run or merge waits at a gate a person has to
     /// answer, it failed, it needs a sign-off, its run found it already fixed and a person
     /// confirms that, or its check found it not ready. False for everything else, including a gate that
@@ -1513,6 +1553,10 @@ impl From<&StatusEntry> for QueueStatusItem {
             next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
+        let stage = display::stage(e);
+        let shown = display::display(e);
+        let active_run_id = e.item.own_run_id().map(str::to_string);
+        let run_ids = e.item.run_ids();
         let QueueItem {
             id,
             repo_id: _,
@@ -1555,6 +1599,10 @@ impl From<&StatusEntry> for QueueStatusItem {
             title: ticket_title,
             url: ticket_url,
             state,
+            stage,
+            display: shown,
+            active_run_id,
+            run_ids,
             needs_person,
             person_request: person_request.clone(),
             wait: wait.clone(),

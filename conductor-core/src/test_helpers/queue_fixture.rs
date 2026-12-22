@@ -614,11 +614,15 @@ pub fn mask_delays(value: &Value) -> Value {
                 if key == "delayed_step" && value.is_object() {
                     value["elapsed_secs"] = 0.into();
                     let text = value["description"].as_str().unwrap_or_default();
-                    let (so_far, why) = text
-                        .split_once(" min, ")
+                    let masked = mask_minutes_so_far(text)
                         .unwrap_or_else(|| panic!("no time so far in {text:?}"));
-                    let (step, _) = so_far.rsplit_once(' ').unwrap_or_default();
-                    value["description"] = format!("{step} <n> min, {why}").into();
+                    value["description"] = masked.into();
+                }
+                // `display.detail` repeats a delayed step's line (#4264), with the same time so far.
+                if key == "display" && value.is_object() {
+                    if let Some(masked) = value["detail"].as_str().and_then(mask_minutes_so_far) {
+                        value["detail"] = masked.into();
+                    }
                 }
                 masked.insert(key.clone(), value);
             }
@@ -626,6 +630,15 @@ pub fn mask_delays(value: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+/// `"verify 512211.4 min, limit 45 min …"` → `"verify <n> min, limit 45 min …"`: the minutes a
+/// step has run so far depend on the clock. `None` when the text has no such time.
+fn mask_minutes_so_far(text: &str) -> Option<String> {
+    let (so_far, why) = text.split_once(" min, ")?;
+    let (step, minutes) = so_far.rsplit_once(' ')?;
+    minutes.parse::<f64>().ok()?;
+    Some(format!("{step} <n> min, {why}"))
 }
 
 fn some(text: &str) -> Option<String> {
@@ -753,6 +766,24 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
         assert!(place.is_some(), "the pool {pool} is full");
     }
     assert!(store.join(&agent, &run(ANSWERED), 0, now).unwrap());
+}
+
+/// [`APPROVED`] prepares its PR (#4217), and its `prepare-merge` run waits in the agents' line,
+/// as no golden shows (#4264). Returns the item's id and the run's.
+pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, String) {
+    let item = fixture.item(APPROVED).to_string();
+    let run = "01PREPAREWAITER".to_string();
+    insert_test_wf_run(conn, &run, "prepare-merge", "waiting", None);
+    queue::set_state(conn, &item, QueueState::Preparing, None).unwrap();
+    queue::set_prepare_run(conn, &item, Some(&run)).unwrap();
+    let agent = PoolKey::new(AGENT_POOL);
+    let waiter = Holder::run(&run, "rebase");
+    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, Utc::now());
+    assert!(
+        joined.unwrap(),
+        "the prepare run didn't join the agents' line"
+    );
+    (item, run)
 }
 
 /// The fixture's paused variant: a queue pause with a reason and an end, a pool size set live,

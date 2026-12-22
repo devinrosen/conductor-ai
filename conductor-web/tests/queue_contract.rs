@@ -316,6 +316,26 @@ async fn get_pools() {
     // Conductor's `unpooled` (#4189) beside runkon's list, which has the golden.
     let unpooled = pools.as_object_mut().unwrap().remove("unpooled");
     assert!(unpooled.is_some_and(|steps| steps.is_array()), "{pools}");
+    // And conductor's `item_id` on the holders and waiters of a queue item (#4264).
+    let mut item_ids = Vec::new();
+    for pool in pools["pools"].as_array_mut().unwrap() {
+        for side in ["holders", "waiters"] {
+            for entry in pool[side].as_array_mut().unwrap() {
+                let label = entry["label"].clone();
+                if let Some(item) = entry.as_object_mut().unwrap().remove("item_id") {
+                    item_ids.push((label, item));
+                }
+            }
+        }
+    }
+    let fixture = &server.fixture;
+    for label in [fx::RUNNING, fx::ANSWERED, fx::MERGING] {
+        let item = fixture.item(label);
+        assert!(
+            item_ids.iter().any(|(_, id)| id == item),
+            "{label} has no item_id: {item_ids:?}"
+        );
+    }
     goldens.check("pools", "GET /api/pools", &pools);
     goldens.finish();
 }
