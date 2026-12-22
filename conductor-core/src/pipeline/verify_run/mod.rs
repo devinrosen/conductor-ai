@@ -44,9 +44,7 @@ use serde_json::value::RawValue;
 use self::exec::{Capture, Ended, Spec};
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
-use crate::pipeline::verify_config::{
-    load_verify_config, ReaderKind, Stage, VerifyConfig,
-};
+use crate::pipeline::verify_config::{load_verify_config, ReaderKind, Stage, VerifyConfig};
 use crate::pipeline::verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, workflow_index, VerifyPlan,
 };
@@ -86,12 +84,13 @@ pub enum VerifyOutcome {
 pub fn load_avg_1m() -> String {
     fn num(s: &str) -> Option<String> {
         let ok = !s.is_empty()
-            && s.split_once('.').map_or(s.chars().all(|c| c.is_ascii_digit()), |(a, b)| {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.chars().all(|c| c.is_ascii_digit())
-                    && b.chars().all(|c| c.is_ascii_digit())
-            });
+            && s.split_once('.')
+                .map_or(s.chars().all(|c| c.is_ascii_digit()), |(a, b)| {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a.chars().all(|c| c.is_ascii_digit())
+                        && b.chars().all(|c| c.is_ascii_digit())
+                });
         ok.then(|| s.to_string())
     }
     fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
@@ -111,13 +110,19 @@ pub fn load_avg_1m() -> String {
     }
     // sysctl -n vm.loadavg | tr -d '{}' | awk '{ print $1; exit }'
     if let Some(v) = stdout_of("sysctl", &["-n", "vm.loadavg"])
-        .and_then(|o| o.replace(['{', '}'], "").split_whitespace().next().map(str::to_string))
+        .and_then(|o| {
+            o.replace(['{', '}'], "")
+                .split_whitespace()
+                .next()
+                .map(str::to_string)
+        })
         .and_then(|v| num(&v))
     {
         return v;
     }
     // uptime | sed -n -E 's/.*load averages?:[[:space:]]*([0-9]+([.,][0-9]+)?).*/\1/p' | head -n 1 | tr ',' '.'
-    let re = regex_lite::Regex::new(r"^.*load averages?:\s*([0-9]+([.,][0-9]+)?)").expect("a valid regex");
+    let re = regex_lite::Regex::new(r"^.*load averages?:\s*([0-9]+([.,][0-9]+)?)")
+        .expect("a valid regex");
     stdout_of("uptime", &[])
         .and_then(|o| {
             o.lines()
@@ -218,7 +223,10 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
     };
     let store = Store::open(&opts.repo);
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
-        if let Some(Ok(rec)) = store.as_ref().and_then(|s| s.read(&tested.sha, Stage::Build)) {
+        if let Some(Ok(rec)) = store
+            .as_ref()
+            .and_then(|s| s.read(&tested.sha, Stage::Build))
+        {
             let build = rec
                 .result
                 .checks
@@ -291,7 +299,12 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         };
         let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
         if let Some(store) = &store {
-            if let Err(e) = store.write(&tested.sha, stage, &stage_result, !stage_common.tested_sha.is_empty()) {
+            if let Err(e) = store.write(
+                &tested.sha,
+                stage,
+                &stage_result,
+                !stage_common.tested_sha.is_empty(),
+            ) {
                 eprintln!("WARNING: could not keep the {stage} result: {e}");
             }
         }
@@ -305,7 +318,12 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
 
 /// A config or plan error: one failing `verify config` check, nothing else run. A `--stage`
 /// run keeps it as that stage's result.
-fn config_error(opts: &VerifyOptions, tested: &Tested, mut common: Common, message: &str) -> VerifyOutcome {
+fn config_error(
+    opts: &VerifyOptions,
+    tested: &Tested,
+    mut common: Common,
+    message: &str,
+) -> VerifyOutcome {
     let mut rec = Recorder::default();
     rec.fail("verify config", message, 0, message, &[]);
     common.tested_sha = tested.now(&opts.repo);
@@ -320,7 +338,12 @@ fn config_error(opts: &VerifyOptions, tested: &Tested, mut common: Common, messa
             }]
         })
         .unwrap_or_default();
-    let result = rec.result(None, &common, opts.stage.map_or("all", Stage::as_str), stages);
+    let result = rec.result(
+        None,
+        &common,
+        opts.stage.map_or("all", Stage::as_str),
+        stages,
+    );
     if let (Some(stage), false) = (opts.stage, opts.summary) {
         if let Some(store) = Store::open(&opts.repo) {
             let _ = store.write(&tested.sha, stage, &result, !common.tested_sha.is_empty());
@@ -378,11 +401,12 @@ fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, Str
 fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> VerifyOutcome {
     let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
     let store = Store::open(&opts.repo);
-    let source = schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
-        shown: ".conductor/scripts/verify".to_string(),
-        layer: "unknown".to_string(),
-        path: None,
-    });
+    let source =
+        schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
+            shown: ".conductor/scripts/verify".to_string(),
+            layer: "unknown".to_string(),
+            path: None,
+        });
     let mut got: Vec<(Stage, Option<Got>)> = Vec::new();
     for stage in &cfg.stages.order {
         let step = format!("verify-{stage}");
@@ -568,7 +592,11 @@ impl Run<'_> {
         // format the code, usually a parse error.
         let log = self.log("fmt");
         let t0 = Instant::now();
-        let ended = self.cargo(&args(&["fmt", "--all", "--check", "--", "--color", "never"]), &log, &[]);
+        let ended = self.cargo(
+            &args(&["fmt", "--all", "--check", "--", "--color", "never"]),
+            &log,
+            &[],
+        );
         if self.cancelled {
             return;
         }
@@ -647,7 +675,8 @@ impl Run<'_> {
                 &readers::error_sig(&log),
             );
         }
-        let rust_change = self.plan.unknown_diff || self.plan.changed.iter().any(|p| is_precheck_file(p));
+        let rust_change =
+            self.plan.unknown_diff || self.plan.changed.iter().any(|p| is_precheck_file(p));
         if rust_change {
             self.test_targets(rec);
             if self.cancelled {
@@ -695,7 +724,8 @@ impl Run<'_> {
     /// when the repo tracks snapshots (`<crate>/tests/snapshots/<test binary>__<name>.snap`).
     fn snapshots(&mut self, rec: &mut Recorder) {
         const NAME: &str = "pending snapshots";
-        let tracked = git_out(&self.opts.repo, &["ls-files", "*/tests/snapshots/*.snap"]).unwrap_or_default();
+        let tracked =
+            git_out(&self.opts.repo, &["ls-files", "*/tests/snapshots/*.snap"]).unwrap_or_default();
         let mut targets: Vec<(String, String)> = tracked
             .lines()
             .filter_map(|l| {
@@ -724,7 +754,11 @@ impl Run<'_> {
         for (krate, bin) in targets {
             let log = self.log("snap");
             // A failing snapshot assertion fails the test; only the .snap.new files matter.
-            self.cargo(&args(&["test", "-p", &krate, "--test", &bin]), &log, &[("INSTA_UPDATE", "new")]);
+            self.cargo(
+                &args(&["test", "-p", &krate, "--test", &bin]),
+                &log,
+                &[("INSTA_UPDATE", "new")],
+            );
             if self.cancelled {
                 return;
             }
@@ -753,12 +787,14 @@ impl Run<'_> {
                     .arg(new)
                     .output();
                 let text = match out {
-                    Ok(o) if o.status.code().is_some_and(|c| c <= 1) => String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .skip(2)
-                        .take(40)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    Ok(o) if o.status.code().is_some_and(|c| c <= 1) => {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .skip(2)
+                            .take(40)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
                     _ => format!(
                         "(diff failed; compare {} with {} directly)",
                         rel(new),
@@ -867,7 +903,10 @@ impl Run<'_> {
             }
         } else if self.build_failed {
             for krate in &self.plan.crates {
-                rec.skip(&format!("cargo nextest -p {krate}"), "not run: cargo build failed");
+                rec.skip(
+                    &format!("cargo nextest -p {krate}"),
+                    "not run: cargo build failed",
+                );
             }
         } else {
             let passed = self.nextest(rec);
@@ -895,7 +934,14 @@ impl Run<'_> {
         let mut passed = Vec::new();
         for krate in self.plan.crates.clone() {
             let log = self.log("nextest");
-            let mut a = args(&["nextest", "run", "-p", &krate, "--no-fail-fast", "--no-tests=pass"]);
+            let mut a = args(&[
+                "nextest",
+                "run",
+                "-p",
+                &krate,
+                "--no-fail-fast",
+                "--no-tests=pass",
+            ]);
             a.extend(self.cfg.features_args(&krate));
             let t0 = Instant::now();
             let ended = self.cargo(&a, &log, &[]);
@@ -908,10 +954,15 @@ impl Run<'_> {
             let leaks = readers::leaky_tests(&log);
             if !leaks.is_empty() {
                 summary = readers::name_leaky(&summary, &leaks);
-                rec.leaky.extend(leaks.iter().map(|t| format!("{name}: {t}")));
+                rec.leaky
+                    .extend(leaks.iter().map(|t| format!("{name}: {t}")));
             }
             if ended.success() {
-                let s = if summary.is_empty() { "passed" } else { summary.as_str() };
+                let s = if summary.is_empty() {
+                    "passed"
+                } else {
+                    summary.as_str()
+                };
                 rec.pass(&name, s, secs);
                 passed.push(krate);
                 continue;
@@ -925,7 +976,11 @@ impl Run<'_> {
                     detail.push('\n');
                     detail.push_str(&readers::join_trim(&panics));
                 }
-                let s = if summary.is_empty() { "tests failed".to_string() } else { summary };
+                let s = if summary.is_empty() {
+                    "tests failed".to_string()
+                } else {
+                    summary
+                };
                 rec.fail(&name, &s, secs, &detail, &all);
             } else {
                 // No test failed, so it didn't compile or nextest couldn't run.
@@ -958,7 +1013,10 @@ impl Run<'_> {
                     "WARNING: no merge base with {}; changed tests can't be selected for the flaky rerun",
                     self.opts.base
                 );
-                rec.skip(NAME, "not run: no merge base with the base branch; changed tests can't be selected");
+                rec.skip(
+                    NAME,
+                    "not run: no merge base with the base branch; changed tests can't be selected",
+                );
             }
             return;
         };
@@ -966,7 +1024,8 @@ impl Run<'_> {
         let mut total = 0usize;
         let mut diff_failed: Vec<String> = Vec::new();
         for krate in passed {
-            let (names, failed) = flaky::changed_tests(&self.opts.repo, krate, &merge_base, &self.plan.changed);
+            let (names, failed) =
+                flaky::changed_tests(&self.opts.repo, krate, &merge_base, &self.plan.changed);
             diff_failed.extend(failed);
             if names.is_empty() {
                 continue;
@@ -985,7 +1044,10 @@ impl Run<'_> {
             return;
         }
         if total > max_tests as usize {
-            rec.skip(NAME, &format!("not run: {total} tests changed (limit {max_tests})"));
+            rec.skip(
+                NAME,
+                &format!("not run: {total} tests changed (limit {max_tests})"),
+            );
             return;
         }
         if total == 0 {
@@ -1005,7 +1067,15 @@ impl Run<'_> {
             }
             for (krate, expr) in &targets {
                 let log = self.log("rerun");
-                let mut a = args(&["nextest", "run", "-p", krate, "--no-fail-fast", "--retries", "0"]);
+                let mut a = args(&[
+                    "nextest",
+                    "run",
+                    "-p",
+                    krate,
+                    "--no-fail-fast",
+                    "--retries",
+                    "0",
+                ]);
                 a.extend(self.cfg.features_args(krate));
                 a.extend(args(&["-E", expr]));
                 let ended = self.cargo(&a, &log, &[]);
@@ -1048,7 +1118,11 @@ impl Run<'_> {
             } else {
                 String::new()
             };
-            rec.pass(NAME, &format!("{total} changed tests passed {done} reruns{cap}"), secs);
+            rec.pass(
+                NAME,
+                &format!("{total} changed tests passed {done} reruns{cap}"),
+                secs,
+            );
         } else {
             let n = fail_names.iter().filter(|l| !l.is_empty()).count();
             rec.fail(
@@ -1093,8 +1167,17 @@ impl Run<'_> {
             }
         };
         let plan_file = self.logs.join("plan.json");
-        if let Err(e) = std::fs::write(&plan_file, serde_json::to_string(self.plan).unwrap_or_default() + "\n") {
-            rec.fail(NAME, "could not write the smoke plan", 0, &e.to_string(), &[]);
+        if let Err(e) = std::fs::write(
+            &plan_file,
+            serde_json::to_string(self.plan).unwrap_or_default() + "\n",
+        ) {
+            rec.fail(
+                NAME,
+                "could not write the smoke plan",
+                0,
+                &e.to_string(),
+                &[],
+            );
             return;
         }
         let out = self.log("smokes-out");
@@ -1102,7 +1185,11 @@ impl Run<'_> {
         let mut env = self.env.clone();
         // The layer variables go back for this one call: a repo's override needs them to find
         // lib-path.sh and the base's libraries.
-        for k in ["CONDUCTOR_PIPELINE_REPO", "CONDUCTOR_PIPELINE_BASE", "SMOKE_PLAN"] {
+        for k in [
+            "CONDUCTOR_PIPELINE_REPO",
+            "CONDUCTOR_PIPELINE_BASE",
+            "SMOKE_PLAN",
+        ] {
             env.retain(|(ek, _)| ek != k);
         }
         for k in ["CONDUCTOR_PIPELINE_REPO", "CONDUCTOR_PIPELINE_BASE"] {
@@ -1127,7 +1214,9 @@ impl Run<'_> {
             return;
         }
         let secs = t0.elapsed().as_secs();
-        let stdout = std::fs::read(&out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let stdout = std::fs::read(&out)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let Some(smokes) = smokes_of(&stdout) else {
             rec.fail(
                 NAME,
@@ -1142,7 +1231,12 @@ impl Run<'_> {
             .iter()
             .map(|r| serde_json::from_str(r.get()).unwrap_or(serde_json::Value::Null))
             .collect();
-        let count = |s: &str| entries.iter().filter(|e| e.get("status").and_then(|v| v.as_str()) == Some(s)).count();
+        let count = |s: &str| {
+            entries
+                .iter()
+                .filter(|e| e.get("status").and_then(|v| v.as_str()) == Some(s))
+                .count()
+        };
         let counts = format!(
             "{} passed, {} skipped, {} failed",
             count("pass"),
@@ -1194,8 +1288,13 @@ impl Run<'_> {
             return;
         }
         let log = self.log("script-tests");
-        let spec = Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, self.env.clone(), log.clone())
-            .with_timeout(self.timeout(None));
+        let spec = Spec::bash_file(
+            ".conductor/tests/run.sh",
+            &self.opts.repo,
+            self.env.clone(),
+            log.clone(),
+        )
+        .with_timeout(self.timeout(None));
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1204,7 +1303,15 @@ impl Run<'_> {
         let secs = t0.elapsed().as_secs();
         let summary = readers::script_summary(&log);
         if ended.success() {
-            rec.pass(NAME, if summary.is_empty() { "passed" } else { &summary }, secs);
+            rec.pass(
+                NAME,
+                if summary.is_empty() {
+                    "passed"
+                } else {
+                    &summary
+                },
+                secs,
+            );
         } else {
             let s = if summary.is_empty() {
                 format!("run.sh {}", ended.describe())
@@ -1247,7 +1354,10 @@ impl Run<'_> {
     /// Record the unmatched `[[test_when]]` entries of `stage` as skipped.
     fn test_when_skips(&self, stage: Stage, rec: &mut Recorder) {
         for t in self.plan.test_when.iter().filter(|t| t.stage == stage) {
-            rec.skip(&t.name, &format!("skipped: no change under {}", t.paths.join(", ")));
+            rec.skip(
+                &t.name,
+                &format!("skipped: no change under {}", t.paths.join(", ")),
+            );
         }
     }
 
@@ -1264,7 +1374,10 @@ impl Run<'_> {
             .collect();
         for t in entries {
             if !t.matched {
-                rec.skip(&t.name, &format!("skipped: no change under {}", t.paths.join(", ")));
+                rec.skip(
+                    &t.name,
+                    &format!("skipped: no change under {}", t.paths.join(", ")),
+                );
                 continue;
             }
             if self.build_failed {
@@ -1317,12 +1430,19 @@ impl Run<'_> {
                     } else {
                         reading.tests.join(", ")
                     };
-                    let mut detail = format!("Command: {}\nFailing tests: {tests}\n{}", t.run, reading.errors);
+                    let mut detail = format!(
+                        "Command: {}\nFailing tests: {tests}\n{}",
+                        t.run, reading.errors
+                    );
                     if let Some(n) = &reading.note {
                         detail.push('\n');
                         detail.push_str(n);
                     }
-                    let items = if reader == ReaderKind::ExitCode { Vec::new() } else { reading.items };
+                    let items = if reader == ReaderKind::ExitCode {
+                        Vec::new()
+                    } else {
+                        reading.items
+                    };
                     rec.fail(&t.name, &summary, secs, &detail, &items);
                 }
             }
@@ -1364,7 +1484,11 @@ impl Run<'_> {
             detail.push('\n');
             detail.push_str(n);
         }
-        let items = if reader == ReaderKind::ExitCode { Vec::new() } else { reading.items };
+        let items = if reader == ReaderKind::ExitCode {
+            Vec::new()
+        } else {
+            reading.items
+        };
         rec.fail(name, &ended.describe(), secs, &detail, &items);
         false
     }
@@ -1416,10 +1540,16 @@ fn smokes_of(stdout: &str) -> Option<Vec<Box<RawValue>>> {
 /// with `lib_path` before calling the runner), `$VERIFY_SMOKE_LOOKUP_ERROR` when that lookup
 /// failed, else the layers ([`schema::find_script`]).
 fn smoke_script(repo: &Path) -> Result<PathBuf, String> {
-    if let Some(e) = std::env::var("VERIFY_SMOKE_LOOKUP_ERROR").ok().filter(|e| !e.is_empty()) {
+    if let Some(e) = std::env::var("VERIFY_SMOKE_LOOKUP_ERROR")
+        .ok()
+        .filter(|e| !e.is_empty())
+    {
         return Err(e);
     }
-    if let Some(p) = std::env::var("VERIFY_SMOKE_SCRIPT").ok().filter(|p| !p.is_empty()) {
+    if let Some(p) = std::env::var("VERIFY_SMOKE_SCRIPT")
+        .ok()
+        .filter(|p| !p.is_empty())
+    {
         return Ok(PathBuf::from(p));
     }
     schema::find_script("smoke-workflows", repo)?

@@ -152,7 +152,14 @@ impl Recorder {
     }
 
     /// A failure.
-    pub fn fail(&mut self, name: &str, summary: &str, seconds: u64, detail: &str, items: &[String]) {
+    pub fn fail(
+        &mut self,
+        name: &str,
+        summary: &str,
+        seconds: u64,
+        detail: &str,
+        items: &[String],
+    ) {
         self.record(name, "fail", summary, seconds, detail, items);
     }
 
@@ -198,9 +205,16 @@ impl Recorder {
     }
 
     /// The finished result of these checks.
-    pub fn result(&self, skip: Option<&str>, common: &Common, stage: &str, stages: Vec<StageStatus>) -> VerifyResult {
+    pub fn result(
+        &self,
+        skip: Option<&str>,
+        common: &Common,
+        stage: &str,
+        stages: Vec<StageStatus>,
+    ) -> VerifyResult {
         let passed = !self.failed();
-        let (failures, failure_count) = signature(self.sig.iter().cloned(), common.output.max_failures);
+        let (failures, failure_count) =
+            signature(self.sig.iter().cloned(), common.output.max_failures);
         VerifyResult {
             markers: if passed {
                 Vec::new()

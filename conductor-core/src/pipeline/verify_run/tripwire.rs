@@ -23,9 +23,8 @@ pub fn real_db_path() -> PathBuf {
     if let Some(p) = non_empty("CONDUCTOR_DB_PATH") {
         return PathBuf::from(p);
     }
-    let home = non_empty("CONDUCTOR_HOME").unwrap_or_else(|| {
-        format!("{}/.conductor", std::env::var("HOME").unwrap_or_default())
-    });
+    let home = non_empty("CONDUCTOR_HOME")
+        .unwrap_or_else(|| format!("{}/.conductor", std::env::var("HOME").unwrap_or_default()));
     PathBuf::from(home).join("conductor.db")
 }
 
@@ -68,7 +67,9 @@ pub fn real_schema_versions() -> Result<Reading, String> {
         .map_err(|e| e.to_string())?;
     for t in tables {
         let max: rusqlite::types::Value = conn
-            .query_row(&format!("SELECT MAX(version) FROM \"{t}\""), [], |r| r.get(0))
+            .query_row(&format!("SELECT MAX(version) FROM \"{t}\""), [], |r| {
+                r.get(0)
+            })
             .map_err(|e| format!("{t}: {e}"))?;
         let v = value_text(&max);
         if v.is_empty() {
@@ -117,7 +118,9 @@ pub fn schema_changes(before: &Reading, after: &Reading) -> String {
             let name = if t == "_conductor_meta" {
                 "conductor".to_string()
             } else {
-                t.strip_suffix("_schema_versions").unwrap_or(t).replace('_', "-")
+                t.strip_suffix("_schema_versions")
+                    .unwrap_or(t)
+                    .replace('_', "-")
             };
             Some(format!("{name} schema {from} to {to}"))
         })

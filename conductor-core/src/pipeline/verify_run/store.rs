@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::result::{context_from, pass_names, signature, unique_sorted, CheckRecord, StageStatus, VerifyResult};
+use super::result::{
+    context_from, pass_names, signature, unique_sorted, CheckRecord, StageStatus, VerifyResult,
+};
 use crate::pipeline::verify_config::{OutputSettings, Stage};
 
 /// How many commits' records are kept.
@@ -67,7 +69,13 @@ impl Store {
 
     /// Write `stage`'s record for `sha`, then prune old commits. Errors are warnings: verify's
     /// result doesn't depend on the record.
-    pub fn write(&self, sha: &str, stage: Stage, result: &VerifyResult, clean: bool) -> Result<(), String> {
+    pub fn write(
+        &self,
+        sha: &str,
+        stage: Stage,
+        result: &VerifyResult,
+        clean: bool,
+    ) -> Result<(), String> {
         if sha.is_empty() {
             return Err("no commit to record the result for".to_string());
         }
@@ -131,7 +139,8 @@ pub fn prior_result(prior_contexts: &str, stage: Stage) -> Option<Result<Value, 
     let out = entry.get("structured_output")?;
     match out {
         Value::String(s) => Some(
-            serde_json::from_str(s).map_err(|e| format!("{step}'s structured output is not JSON: {e}")),
+            serde_json::from_str(s)
+                .map_err(|e| format!("{step}'s structured output is not JSON: {e}")),
         ),
         Value::Object(_) => Some(Ok(out.clone())),
         _ => None,
@@ -281,7 +290,11 @@ pub fn merge(
         failure_count,
         leaky: unique_sorted(leaky.into_iter()),
         fix_checks,
-        tested_sha: if all_clean { sha.to_string() } else { String::new() },
+        tested_sha: if all_clean {
+            sha.to_string()
+        } else {
+            String::new()
+        },
         load_at_start,
         stage: "all".to_string(),
         stages,

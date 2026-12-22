@@ -18,7 +18,10 @@ fn s(items: &[&str]) -> Vec<String> {
 #[test]
 fn strip_ansi_drops_colour_and_hyperlinks() {
     assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
-    assert_eq!(strip_ansi("\u{1b}[1;32m    Finished\u{1b}[0m dev"), "    Finished dev");
+    assert_eq!(
+        strip_ansi("\u{1b}[1;32m    Finished\u{1b}[0m dev"),
+        "    Finished dev"
+    );
     assert_eq!(
         strip_ansi("\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\ end"),
         "link end"
@@ -122,7 +125,11 @@ fn failing_for_detail_puts_the_reasons_first() {
     ]);
     assert_eq!(
         failing_for_detail(&all),
-        s(&["core tests::b (timed out)", "core tests::a", "core tests::f"])
+        s(&[
+            "core tests::b (timed out)",
+            "core tests::a",
+            "core tests::f"
+        ])
     );
     let many: Vec<String> = (0..30).map(|i| format!("t{i:02}")).collect();
     assert_eq!(failing_for_detail(&many).len(), 20);

@@ -104,7 +104,10 @@ fn field(path: impl Into<String>, message: impl Into<String>) -> Misfit {
 fn one_of(path: String, v: &Value, allowed: &[&str]) -> Result<(), Misfit> {
     match v.as_str() {
         Some(s) if allowed.contains(&s) => Ok(()),
-        _ => Err(field(path, format!("must be one of {}", allowed.join(", ")))),
+        _ => Err(field(
+            path,
+            format!("must be one of {}", allowed.join(", ")),
+        )),
     }
 }
 
@@ -129,7 +132,8 @@ fn array<'a>(path: &str, v: &'a Value) -> Result<&'a Vec<Value>, Misfit> {
 }
 
 fn object<'a>(path: &str, v: &'a Value) -> Result<&'a serde_json::Map<String, Value>, Misfit> {
-    v.as_object().ok_or_else(|| field(path, "must be an object"))
+    v.as_object()
+        .ok_or_else(|| field(path, "must be an object"))
 }
 
 /// `obj`'s required `key` at `path.key`.
@@ -181,7 +185,11 @@ pub fn validate(v: &Value) -> Result<(), Misfit> {
                     let cp = format!("{p}[{i}]");
                     let o = object(&cp, c)?;
                     string(format!("{cp}.name"), required(&cp, o, "name")?)?;
-                    one_of(format!("{cp}.status"), required(&cp, o, "status")?, CHECK_STATUSES)?;
+                    one_of(
+                        format!("{cp}.status"),
+                        required(&cp, o, "status")?,
+                        CHECK_STATUSES,
+                    )?;
                     string(format!("{cp}.summary"), required(&cp, o, "summary")?)?;
                     count(format!("{cp}.seconds"), required(&cp, o, "seconds")?)?;
                 }
@@ -191,8 +199,16 @@ pub fn validate(v: &Value) -> Result<(), Misfit> {
                 for (i, s) in array(&p, val)?.iter().enumerate() {
                     let sp = format!("{p}[{i}]");
                     let o = object(&sp, s)?;
-                    one_of(format!("{sp}.stage"), required(&sp, o, "stage")?, &STAGE_NAMES[..4])?;
-                    one_of(format!("{sp}.status"), required(&sp, o, "status")?, STAGE_STATUSES)?;
+                    one_of(
+                        format!("{sp}.stage"),
+                        required(&sp, o, "stage")?,
+                        &STAGE_NAMES[..4],
+                    )?;
+                    one_of(
+                        format!("{sp}.status"),
+                        required(&sp, o, "status")?,
+                        STAGE_STATUSES,
+                    )?;
                     count(format!("{sp}.seconds"), required(&sp, o, "seconds")?)?;
                 }
             }
@@ -259,8 +275,7 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
                 .collect();
             matches.sort();
             if matches.len() > 1 {
-                let list: Vec<String> =
-                    matches.iter().map(|p| p.display().to_string()).collect();
+                let list: Vec<String> = matches.iter().map(|p| p.display().to_string()).collect();
                 return Err(format!(
                     "{name} matches more than one file in {}: {}; keep one",
                     dir.display(),
@@ -296,7 +311,12 @@ pub fn shown_path(path: &Path, repo: &Path) -> String {
 }
 
 /// The message for a result that doesn't fit, naming the script, its layer and the field.
-pub fn misfit_message(source: &ScriptSource, misfit: &Misfit, step: &str, want: Option<Stage>) -> String {
+pub fn misfit_message(
+    source: &ScriptSource,
+    misfit: &Misfit,
+    step: &str,
+    want: Option<Stage>,
+) -> String {
     match misfit {
         Misfit::NoStage => stage_error(source, None, step, want),
         m => format!(
@@ -308,7 +328,12 @@ pub fn misfit_message(source: &ScriptSource, misfit: &Misfit, step: &str, want: 
 
 /// The message for a result without the stage `want`: `got` is its `stage`, `None` when it
 /// has none.
-pub fn stage_error(source: &ScriptSource, got: Option<&str>, step: &str, want: Option<Stage>) -> String {
+pub fn stage_error(
+    source: &ScriptSource,
+    got: Option<&str>,
+    step: &str,
+    want: Option<Stage>,
+) -> String {
     let asked = match want {
         Some(w) => format!("but {step} asked for \"{w}\""),
         None => "but every result must name its stage".to_string(),
@@ -335,7 +360,12 @@ pub fn stage_error(source: &ScriptSource, got: Option<&str>, step: &str, want: O
 
 /// Check `v` against the schema and, when `want` is set, its `stage`; the error is the message
 /// to print.
-pub fn check_result(v: &Value, source: &ScriptSource, step: &str, want: Option<Stage>) -> Result<(), String> {
+pub fn check_result(
+    v: &Value,
+    source: &ScriptSource,
+    step: &str,
+    want: Option<Stage>,
+) -> Result<(), String> {
     validate(v).map_err(|m| misfit_message(source, &m, step, want))?;
     if let Some(w) = want {
         let got = v.get("stage").and_then(Value::as_str);

@@ -117,7 +117,9 @@ impl Default for ReviewSettings {
 
 /// A stage of verify (#4114): the checks that run together and keep one result. Each of
 /// verify's checks belongs to exactly one (`verify_plan::stage_of`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
     /// fmt and clippy, or the `lint` commands.
@@ -1084,10 +1086,9 @@ impl Builder<'_> {
                             ));
                         };
                         if order.contains(&st) {
-                            return Err(self.src.err_at(
-                                *off,
-                                format!("[stages] order lists `{s}` twice"),
-                            ));
+                            return Err(self
+                                .src
+                                .err_at(*off, format!("[stages] order lists `{s}` twice")));
                         }
                         order.push(st);
                     }
@@ -1113,14 +1114,13 @@ impl Builder<'_> {
             let name = key.into_inner();
             match name.as_str() {
                 "enabled" => self.cfg.flaky.enabled = self.boolean(&name, value, at)?,
-                "reruns" => {
-                    self.cfg.flaky.reruns = self.int_in(&name, value, at, 1, 100)? as u32
-                }
+                "reruns" => self.cfg.flaky.reruns = self.int_in(&name, value, at, 1, 100)? as u32,
                 "max_tests" => {
                     self.cfg.flaky.max_tests = self.int_in(&name, value, at, 0, 100_000)? as u32
                 }
                 "budget_secs" => {
-                    self.cfg.flaky.budget_secs = self.int_in(&name, value, at, 0, MAX_SECONDS)? as u64
+                    self.cfg.flaky.budget_secs =
+                        self.int_in(&name, value, at, 0, MAX_SECONDS)? as u64
                 }
                 _ => return Err(self.unknown_key(at, &name, "flaky")),
             }

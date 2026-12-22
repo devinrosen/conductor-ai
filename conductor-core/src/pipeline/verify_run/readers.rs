@@ -37,14 +37,20 @@ macro_rules! re {
 // error_sig / first_errors: `^error(\[E[0-9]+\])?:`
 re!(re_error, r"^error(\[E[0-9]+\])?:");
 // error_sig: the summary lines it leaves out.
-re!(re_error_summary, r"^error: (could not compile|aborting due to)");
+re!(
+    re_error_summary,
+    r"^error: (could not compile|aborting due to)"
+);
 // error_sig: `hdr != "" && /^[[:space:]]*-->/ { sub(/^[[:space:]]*--> */, "") ... }`
 re!(re_arrow, r"^\s*-->");
 re!(re_arrow_strip, r"^\s*--> *");
 // leaky_tests: `grep -E '^\s*LEAK(-FAIL)? \['`
 re!(re_leak, r"^\s*LEAK(-FAIL)? \[");
 // leaky_tests: `sed -E 's/^[[:space:]]*[A-Z-]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//'`
-re!(re_leak_strip, r"^\s*[A-Z-]+ \[[^\]]*\]\s*(\([0-9]+/[0-9]+\)\s*)?");
+re!(
+    re_leak_strip,
+    r"^\s*[A-Z-]+ \[[^\]]*\]\s*(\([0-9]+/[0-9]+\)\s*)?"
+);
 // verify.sh: `grep -E '^\s*Summary \[' | tail -n 1 | sed -E 's/^[[:space:]]*Summary \[[^]]*\][[:space:]]*//'`
 re!(re_summary, r"^\s*Summary \[");
 re!(re_summary_strip, r"^\s*Summary \[[^\]]*\]\s*");
@@ -269,12 +275,7 @@ pub fn name_leaky(summary: &str, names: &[String]) -> String {
     if names.is_empty() {
         return summary.to_string();
     }
-    let mut list = names
-        .iter()
-        .take(5)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut list = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
     if names.len() > 5 {
         list.push_str(&format!(", +{} more", names.len() - 5));
     }

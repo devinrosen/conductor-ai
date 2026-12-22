@@ -89,8 +89,8 @@ pub use verify_config::{
     VerifyConfigError, VERIFY_CONFIG_PATH,
 };
 pub use verify_plan::{
-    changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, workflow_index,
-    stage_of, CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
+    changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, stage_of,
+    workflow_index, CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
 };
 pub use verify_run::{run_verify, VerifyOptions, VerifyOutcome};
 

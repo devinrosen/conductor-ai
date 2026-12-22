@@ -962,7 +962,8 @@ pub fn handle_verify_result(
         eprintln!("`pipeline verify-result record` needs --stage: the stage the result is for");
         return Ok(2);
     }
-    let step = step.unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
+    let step = step
+        .unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
     let source = schema::find_script("verify", &root).unwrap_or_else(|_| schema::ScriptSource {
         shown: ".conductor/scripts/verify".to_string(),
         layer: "unknown".to_string(),

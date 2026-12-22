@@ -44,7 +44,9 @@ pub fn changed_tests(
                 Ok(o) if o.status.success() => hunk_ranges(&String::from_utf8_lossy(&o.stdout)),
                 _ => {
                     // Not "no tests changed": the caller records a skipped check.
-                    eprintln!("WARNING: git diff failed for {f}; its changed tests can't be selected");
+                    eprintln!(
+                        "WARNING: git diff failed for {f}; its changed tests can't be selected"
+                    );
                     diff_failed.push(f.clone());
                     continue;
                 }
@@ -97,13 +99,14 @@ pub fn tests_in(text: &str, ranges: &[(u64, u64)]) -> Vec<String> {
     let mut inbody = false;
     let mut pending = false;
     let mut start: u64 = 0;
-    let flush = |name: &mut String, inbody: &mut bool, start: u64, endl: u64, out: &mut Vec<String>| {
-        if !name.is_empty() && ranges.iter().any(|(lo, hi)| *lo <= endl && *hi >= start) {
-            out.push(name.clone());
-        }
-        name.clear();
-        *inbody = false;
-    };
+    let flush =
+        |name: &mut String, inbody: &mut bool, start: u64, endl: u64, out: &mut Vec<String>| {
+            if !name.is_empty() && ranges.iter().any(|(lo, hi)| *lo <= endl && *hi >= start) {
+                out.push(name.clone());
+            }
+            name.clear();
+            *inbody = false;
+        };
     let mut nr: u64 = 0;
     for line in text.lines() {
         nr += 1;
@@ -147,7 +150,11 @@ pub fn filter_expr(names: &[String]) -> String {
 /// The rerun's settings: `[flaky]`, with `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS` and
 /// `VERIFY_RERUN_BUDGET` winning when set to a whole number.
 pub fn settings(cfg: &crate::pipeline::verify_config::FlakySettings) -> (u32, u32, u64) {
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let env = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
     (
         env("VERIFY_RERUNS").map_or(cfg.reruns, |v| v as u32),
         env("VERIFY_RERUN_MAX_TESTS").map_or(cfg.max_tests, |v| v as u32),

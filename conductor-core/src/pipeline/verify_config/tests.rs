@@ -1636,9 +1636,17 @@ fn stages_order_must_name_each_stage_once() {
         Some(2),
         "must be an array of strings",
     );
-    rejects("[stages]\ntimeout = 0\n", Some(2), "`timeout` must be a whole number from 1 to 86400");
+    rejects(
+        "[stages]\ntimeout = 0\n",
+        Some(2),
+        "`timeout` must be a whole number from 1 to 86400",
+    );
     rejects("[stages]\ntimeout = \"60\"\n", Some(2), "(unquoted)");
-    rejects("[stages]\nfoo = 1\n", Some(2), "unknown key `foo` in [stages]");
+    rejects(
+        "[stages]\nfoo = 1\n",
+        Some(2),
+        "unknown key `foo` in [stages]",
+    );
 }
 
 #[test]
@@ -1653,10 +1661,26 @@ fn flaky_settings_parse_and_check_their_ranges() {
             budget_secs: 30,
         }
     );
-    rejects("[flaky]\nreruns = 0\n", Some(2), "`reruns` must be a whole number from 1 to 100");
-    rejects("[flaky]\nenabled = \"yes\"\n", Some(2), "`enabled` must be true or false");
-    rejects("[flaky]\nmax_tests = -1\n", Some(2), "`max_tests` must be a whole number");
-    rejects("[flaky]\nbudget = 1\n", Some(2), "unknown key `budget` in [flaky]");
+    rejects(
+        "[flaky]\nreruns = 0\n",
+        Some(2),
+        "`reruns` must be a whole number from 1 to 100",
+    );
+    rejects(
+        "[flaky]\nenabled = \"yes\"\n",
+        Some(2),
+        "`enabled` must be true or false",
+    );
+    rejects(
+        "[flaky]\nmax_tests = -1\n",
+        Some(2),
+        "`max_tests` must be a whole number",
+    );
+    rejects(
+        "[flaky]\nbudget = 1\n",
+        Some(2),
+        "unknown key `budget` in [flaky]",
+    );
 }
 
 #[test]
@@ -1664,8 +1688,16 @@ fn output_settings_parse_and_check_their_ranges() {
     let c = ok("[output]\ncontext_chars = 2000\nmax_failures = 10\n");
     assert_eq!(c.output.context_chars, 2000);
     assert_eq!(c.output.max_failures, 10);
-    rejects("[output]\ncontext_chars = 0\n", Some(2), "`context_chars` must be a whole number from 1");
-    rejects("[output]\nlines = 3\n", Some(2), "unknown key `lines` in [output]");
+    rejects(
+        "[output]\ncontext_chars = 0\n",
+        Some(2),
+        "`context_chars` must be a whole number from 1",
+    );
+    rejects(
+        "[output]\nlines = 3\n",
+        Some(2),
+        "unknown key `lines` in [output]",
+    );
 }
 
 #[test]
@@ -1827,7 +1859,8 @@ fn fix_checks_cargo_mode_without_a_file() {
 
 #[test]
 fn fix_checks_is_empty_when_run_checks_is_false() {
-    let c = ok("[commands]\nbuild = \"make\"\nlint = [\"swiftlint\"]\n\n[fix]\nrun_checks = false\n");
+    let c =
+        ok("[commands]\nbuild = \"make\"\nlint = [\"swiftlint\"]\n\n[fix]\nrun_checks = false\n");
     assert_eq!(c.fix_checks_markdown(), "");
     assert_eq!(ok("[fix]\nrun_checks = false\n").fix_checks_markdown(), "");
 }
