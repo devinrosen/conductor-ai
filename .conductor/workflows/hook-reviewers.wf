@@ -22,15 +22,18 @@ workflow hook-reviewers {
     only_reviewers default = ""
   }
 
-  // DB Migrations: fires on conductor-core/src/db/migrations/**. An incremental
-  // review (scope + since) decides from the commits since the last review (#3252).
-  script detect-db-migrations {
-    run = ".conductor/scripts/detect-db-migrations"
+  // DB Migrations is declared in .conductor/pipeline.toml's [[review.reviewers]] (#4069),
+  // on conductor-core/src/db/migrations/**. This step decides it from the changed files (the
+  // commits since the last review in an incremental one), or from only_reviewers in a
+  // disputed-only re-review, which it honours itself.
+  script detect-declared-reviewers {
+    run = ".conductor/scripts/detect-declared-reviewers"
     env = {
-      BASE_BRANCH = "{{base_branch}}"
-      SCOPE       = "{{scope}}"
-      SINCE       = "{{since}}"
-      SCOPE_PATHS = "{{scope_paths}}"
+      BASE_BRANCH    = "{{base_branch}}"
+      SCOPE          = "{{scope}}"
+      SINCE          = "{{since}}"
+      SCOPE_PATHS    = "{{scope_paths}}"
+      ONLY_REVIEWERS = "{{only_reviewers}}"
     }
   }
 
@@ -46,15 +49,15 @@ workflow hook-reviewers {
     }
   }
 
-  // Which of the two run (#3720): without only_reviewers, each on its detect marker as
-  // before; with it, only the selected ones. Not named select-reviewers: the aggregator reads
-  // the last select-reviewers entry (review-pr's) for the carried reviewers.
+  // Whether Doc Accuracy runs (#3720): without only_reviewers, on its detect marker; with it,
+  // only when selected. Not named select-reviewers: the aggregator reads the last
+  // select-reviewers entry (review-pr's) for the carried reviewers.
   script select-hook-reviewers {
     run = ".conductor/scripts/select-reviewers"
     env = {
       ONLY_REVIEWERS = "{{only_reviewers}}"
       PRIOR_CONTEXTS = "{{prior_contexts}}"
-      REVIEWERS      = "review-db-migrations:detect-db-migrations.has_db_migrations review-doc-accuracy:detect-engine-doc-changes.has_engine_doc_changes"
+      REVIEWERS      = "review-doc-accuracy:detect-engine-doc-changes.has_engine_doc_changes"
     }
   }
 
@@ -64,7 +67,7 @@ workflow hook-reviewers {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings"]
     fail_fast = false
-    call review-db-migrations { retries = 1  if = "select-hook-reviewers.run_review_db_migrations" }
+    call review-db-migrations { retries = 1  if = "detect-declared-reviewers.run_review_db_migrations" }
     call review-doc-accuracy  { retries = 1  if = "select-hook-reviewers.run_review_doc_accuracy" }
   }
 }
