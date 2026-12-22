@@ -38,6 +38,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
 use super::follow_up::{CheckOutcome, FollowUps, PendingCheck};
@@ -123,16 +124,71 @@ pub(super) fn queue_checks_in_lane(
 /// when `origin` has no such branch.
 pub fn remote_head(dir: &Path, base: &str) -> Result<Option<String>> {
     let reference = format!("refs/heads/{base}");
-    let out = crate::git::check_output(crate::git::git_in(dir).args([
-        "ls-remote",
-        "origin",
-        reference.as_str(),
-    ]))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cmd = crate::git::git_in(dir);
+    cmd.args(["ls-remote", "origin", reference.as_str()]);
+    // A stalled origin must not stall the runner that reads it: a transfer slower than 1 byte/s
+    // for the whole timeout aborts, and the read gives up after the timeout whatever the transport.
+    cmd.env("GIT_HTTP_LOW_SPEED_LIMIT", "1");
+    cmd.env(
+        "GIT_HTTP_LOW_SPEED_TIME",
+        REMOTE_HEAD_TIMEOUT.as_secs().to_string(),
+    );
+    let stdout = run_with_timeout(cmd, REMOTE_HEAD_TIMEOUT).map_err(|e| {
+        ConductorError::Git(crate::error::SubprocessFailure::from_message(
+            "git ls-remote",
+            format!("origin {reference}: {e}"),
+        ))
+    })?;
+    let text = String::from_utf8_lossy(&stdout);
     Ok(text.lines().find_map(|line| {
         let (sha, name) = line.split_once('\t')?;
         (name.trim() == reference).then(|| sha.trim().to_string())
     }))
+}
+
+/// How long [`remote_head`] waits for `origin`.
+const REMOTE_HEAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `cmd`, returning its stdout, or an error when it fails or outlives `timeout` (it is killed).
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
+    } else {
+        Err(String::from_utf8_lossy(&stderr).trim().to_string())
+    }
 }
 
 /// The reason an item parks with whose check failed with `reason`.
@@ -688,6 +744,26 @@ mod tests {
             Some(git(&r.origin, &["rev-parse", "refs/heads/main"]))
         );
         assert_eq!(remote_head(&r.work, "no-such-branch").unwrap(), None);
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_timeout_is_killed() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_within_its_timeout_returns_its_stdout() {
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg("hi");
+        assert_eq!(
+            run_with_timeout(cmd, Duration::from_secs(10)).unwrap(),
+            b"hi\n"
+        );
     }
 
     #[test]

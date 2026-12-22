@@ -36,7 +36,9 @@ use runkon_queue::{
 };
 use rusqlite::Connection;
 
-use super::host::{host_error, ConductorQueueHost, Snapshot, MAX_PREPARE_AGAIN};
+use super::host::{
+    host_error, sent_back_too_often, too_many_send_backs, ConductorQueueHost, Snapshot,
+};
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
     add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, send_back_after_base_check,
@@ -1102,11 +1104,8 @@ impl StoreHost<'_> {
                 .host
                 .park_failed(&item.id, None, &reason, |p| p.runs.merge = None);
         }
-        if item.payload.prepared_again >= MAX_PREPARE_AGAIN {
-            let reason = format!(
-                "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so a person looks \
-                 at it before it is prepared again"
-            );
+        if sent_back_too_often(item.payload.prepared_again) {
+            let reason = too_many_send_backs(&reason);
             return self.host.park_failed(&item.id, None, &reason, |p| {
                 p.runs.merge = None;
                 p.prepared_again = 0;

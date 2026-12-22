@@ -49,6 +49,20 @@ impl Fixture {
         self.fake().remote_head_reads.len()
     }
 
+    fn refuse_merge_usage(&self) {
+        self.fake().refuse.insert(
+            MERGE_WORKFLOW.into(),
+            Some(self.now.get() + Duration::hours(1)),
+        );
+    }
+
+    /// Usage admits the merge workflow again, and the runner starts what waited for it.
+    fn lift_usage_refusal(&self) {
+        self.fake().refuse.clear();
+        self.host.clear_usage_holds();
+        self.settle();
+    }
+
     fn base_to_prepare(&self, n: usize) -> bool {
         self.raw(n).payload.base_to_prepare
     }
@@ -197,10 +211,7 @@ fn an_approved_item_not_yet_preparing_still_parks_on_a_failed_check() {
     f.to_preparing(1);
     f.finish_prepare(1);
     // Its prepare-merge can't start: usage refuses it.
-    f.fake().refuse.insert(
-        MERGE_WORKFLOW.into(),
-        Some(f.now.get() + Duration::hours(1)),
-    );
+    f.refuse_merge_usage();
     f.finish_approved(2);
     f.settle();
     assert_eq!(f.state(2), QueueState::Approved);
@@ -226,10 +237,7 @@ fn a_pr_sent_back_by_a_check_is_not_failed_by_another_merge_before_it_is_prepare
     f.edit(2, |p| p.hold = None);
 
     // Item 1's new prepare-merge waits for usage, so it is `approved` when item 2 merges.
-    f.fake().refuse.insert(
-        MERGE_WORKFLOW.into(),
-        Some(f.now.get() + Duration::hours(1)),
-    );
+    f.refuse_merge_usage();
     f.set_base_check(Some(CheckOutcome::Failed(README_CONFLICT.into())));
     f.remote_main("a");
     f.remote_main("b");
@@ -247,9 +255,7 @@ fn a_pr_sent_back_by_a_check_is_not_failed_by_another_merge_before_it_is_prepare
     assert_eq!(f.park_notices(1), 0);
 
     // Its prepare-merge runs, and it merges.
-    f.fake().refuse.clear();
-    f.host.clear_usage_holds();
-    f.settle();
+    f.lift_usage_refusal();
     assert_eq!(f.state(1), QueueState::Preparing);
     f.set_base_check(Some(CheckOutcome::Passed { note: None }));
     f.finish_prepare(1);
@@ -275,10 +281,7 @@ fn a_retried_pr_is_not_failed_by_another_merge_before_it_is_prepared() {
     assert_eq!(f.state(2), QueueState::Prepared);
 
     // Item 1's merge fails, and item 2 takes the lane.
-    f.fake().refuse.insert(
-        MERGE_WORKFLOW.into(),
-        Some(f.now.get() + Duration::hours(1)),
-    );
+    f.refuse_merge_usage();
     let merge = f.merge_run_of(1);
     f.fail_step(&merge, "merge", "the PR has conflicts", 0);
     f.set_base_check(None);
@@ -304,9 +307,7 @@ fn a_retried_pr_is_not_failed_by_another_merge_before_it_is_prepared() {
     assert_eq!(f.state(1), QueueState::Approved);
     assert_eq!(f.park_notices(1), notices);
 
-    f.fake().refuse.clear();
-    f.host.clear_usage_holds();
-    f.settle();
+    f.lift_usage_refusal();
     assert_eq!(f.state(1), QueueState::Preparing);
     f.set_base_check(Some(CheckOutcome::Passed { note: None }));
     f.finish_prepare(1);
