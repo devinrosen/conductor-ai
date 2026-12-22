@@ -32,8 +32,10 @@
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 #
 # verify.toml is not on the list: only its [review] table decides which reviewers run, so
-# lib-review-notice.sh counts it as a change only when verify_review_table_change finds that
-# table differs (#4082). A verify-only edit ([path_tests], [features], ...) needs no sign-off.
+# review_pipeline_files_in_range counts it as a change only when verify_review_table_change finds
+# that table differs (#4082). A verify-only edit ([path_tests], [features], ...) needs no
+# sign-off. Every caller that has a range of commits (the self-review notice, and
+# check-pr-ready.sh's sign-off checks) uses that function, so they agree on the same change.
 #
 # Stated exceptions, which stay off on purpose: the prompts no review step uses
 # (developer-context, writing-tickets, roundtable-context); check-pr-ready.sh and the
@@ -110,5 +112,20 @@ PY
     changed | unchanged | "unchecked: "*) printf '%s\n' "${out}" ;;
     *) echo "unchecked: the comparison failed ($(printf '%s' "${out}" | tail -1 | head -c 200))" ;;
   esac
+  return 0
+}
+
+# review_pipeline_files_in_range OLD_REV NEW_REV — read file names on stdin (the files changed
+# between the two commits), print the review-pipeline ones. Adds .conductor/verify.toml when it
+# is among the names and its [review] table changed, or couldn't be compared (fails closed).
+# review_pipeline_files alone never matches verify.toml (#4082).
+review_pipeline_files_in_range() {
+  local names result
+  names=$(cat)
+  printf '%s\n' "${names}" | review_pipeline_files
+  if grep -qxF "${REVIEW_VERIFY_TOML}" <<< "${names}"; then
+    result=$(verify_review_table_change "$1" "$2")
+    [ "${result}" = "unchanged" ] || printf '%s\n' "${REVIEW_VERIFY_TOML}"
+  fi
   return 0
 }

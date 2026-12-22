@@ -448,7 +448,7 @@ sign_off_covers_head() {
   for c in ${BASE_MERGES}; do
     hand_changed_files "${c}" \
       || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}), so the sign-off for ${SIGNED_OFF_SHA:0:7} may not cover it; ${again}"
-    files=$(printf '%s\n' "${HAND_CHANGED_FILES}" | review_pipeline_files | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
+    files=$(printf '%s\n' "${HAND_CHANGED_FILES}" | review_pipeline_files_in_range "${c}^1" "${c}" | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
     [ -z "${files}" ] \
       || refuse "the merge of ${BASE_BRANCH} (${c:0:7}) changed review-pipeline files by hand (${files}), which the sign-off for ${SIGNED_OFF_SHA:0:7} doesn't cover; ${again}"
   done
@@ -688,7 +688,7 @@ if [ -n "${STALE_REREVIEW}" ]; then
   RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
     | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
     || fail "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
-  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files | head -5 | paste -sd, - | sed 's/,/, /g')
+  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files_in_range "${REVIEW_COMMIT}" "${PR_HEAD}" | head -5 | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
     if ! is_true "${ASK_SIGN_OFF}"; then
       refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
@@ -778,7 +778,7 @@ if { is_true "${REVIEW_WITHHELD}" || is_true "${ASK_SIGN_OFF}"; } \
   && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
   PR_FILES=$(git diff -z --no-renames --name-only "origin/${BASE_BRANCH}...HEAD" | tr '\n\0' '?\n') \
     || fail "could not list the files PR #${PR_NUMBER} changes"
-  PR_PIPELINE_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files | jq -Rnc '[inputs | select(. != "")]') \
+  PR_PIPELINE_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files_in_range "$(git merge-base "origin/${BASE_BRANCH}" HEAD 2>/dev/null)" HEAD | jq -Rnc '[inputs | select(. != "")]') \
     || fail "could not list the review-pipeline files PR #${PR_NUMBER} changes"
   [ "${PR_PIPELINE_FILES}" = "[]" ] || REVIEW_WITHHELD=true
   [ -n "${PIPELINE_UNCHECKED}" ] || WITHHELD_FILES="${PR_PIPELINE_FILES}"
