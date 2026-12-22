@@ -10,7 +10,10 @@
 //!   another run is `GateAnswer::OtherRun`, one for a missing step or a step that isn't a gate
 //!   is `GateAnswer::NoGate`, and a refused answer is `GateAnswer::NotWaiting`.
 //! - `list_runs` and `set_step_progress` are the SQLite store's, on conductor's tables, which
-//!   migration 108 brought to runkon's flow schema 7.
+//!   migrations 108 and 109 brought to runkon's flow schema 8.
+//! - Each agent step attempt's tokens and cost go to `workflow_step_usage` through the SQLite
+//!   store (`record_step_usage`), which `step_usage`, `run_usage` and `list_runs` read. Conductor's
+//!   own cost figures still come from `agent_runs` and the run's figures.
 //! - A run that waits for a pool place gets an open `slot` wait, so its working time leaves the
 //!   wait out. It ends when the run goes on, or when it is resumed (`mark_run_resuming`).
 //! - A run the engine ends gets its cost and working time.
@@ -26,7 +29,9 @@ use runkon_flow::traits::persistence::{
     StepProgressUpdate, StepStore, StepUpdate,
 };
 use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
-use runkon_flow::types::{RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
+use runkon_flow::types::{
+    RunSummary, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::persistence_sqlite::SqliteWorkflowPersistence;
@@ -308,6 +313,26 @@ impl StepStore for ConductorPersistence {
 
     fn set_step_progress(&self, step_id: &str, update: StepProgressUpdate) -> Result<()> {
         self.inner.set_step_progress(step_id, update)
+    }
+
+    fn record_step_usage(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        usage: &StepUsage,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.inner
+            .record_step_usage(run_id, step_id, attempt, usage, now)
+    }
+
+    fn step_usage(&self, run_id: &str) -> Result<Vec<StepUsageRow>> {
+        self.inner.step_usage(run_id)
+    }
+
+    fn run_usage(&self, run_id: &str, include_children: bool) -> Result<Option<UsageTotals>> {
+        self.inner.run_usage(run_id, include_children)
     }
 }
 
@@ -772,6 +797,146 @@ mod tests {
         let mut shown = every.clone();
         assert!(shown.remove(DISMISSED_OF_0_36));
         assert_eq!(listed(&RunFilter::new()), shown);
+    }
+
+    /// An agent action that reports a model, tokens and a cost, as `ClaudeAgentExecutor` does.
+    struct UsageExecutor;
+
+    impl runkon_flow::traits::action_executor::ActionExecutor for UsageExecutor {
+        fn name(&self) -> &str {
+            "review"
+        }
+
+        fn execute(
+            &self,
+            _ctx: &dyn runkon_flow::traits::run_context::RunContext,
+            _info: &runkon_flow::traits::action_executor::StepInfo,
+            _params: &runkon_flow::traits::action_executor::ActionParams,
+        ) -> runkon_flow::engine_error::Result<runkon_flow::traits::action_executor::ActionOutput>
+        {
+            use runkon_flow::constants::metadata_keys;
+            let metadata = [
+                (metadata_keys::MODEL, "claude-test"),
+                (metadata_keys::COST_USD, "0.75"),
+                (metadata_keys::INPUT_TOKENS, "100"),
+                (metadata_keys::OUTPUT_TOKENS, "20"),
+                (metadata_keys::CACHE_READ_INPUT_TOKENS, "300"),
+                (metadata_keys::CACHE_CREATION_INPUT_TOKENS, "40"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+            Ok(runkon_flow::traits::action_executor::ActionOutput {
+                metadata,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The engine records an agent step's tokens and cost in `workflow_step_usage` through
+    /// `ConductorPersistence`, and `list_runs` and `run_usage` read them back (#4282).
+    #[test]
+    fn an_agent_steps_usage_is_recorded_and_read_back() {
+        use runkon_flow::traits::action_executor::{ActionExecutor, ActionRegistry};
+        use runkon_flow::traits::persistence::WorkflowPersistence;
+        use runkon_flow::traits::FLOW_SCHEMA_VERSION;
+
+        let db = setup_db();
+        let parent = crate::agent::AgentManager::new(&db)
+            .create_run(Some("w1"), "workflow", None)
+            .unwrap();
+        let persistence = Arc::new(ConductorPersistence::new(Arc::new(Mutex::new(db))));
+        assert_eq!(
+            persistence.schema_version().unwrap().stored,
+            Some(FLOW_SCHEMA_VERSION),
+            "migration 109 records the flow schema"
+        );
+
+        let def = runkon_flow::dsl::parse_workflow_str(
+            "workflow usage {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n \
+             call review\n}\n",
+            "<test>",
+        )
+        .unwrap();
+        let engine = runkon_flow::FlowEngineBuilder::new()
+            .action(Box::new(UsageExecutor))
+            .build()
+            .unwrap();
+        let run = persistence
+            .create_run(
+                NewRun {
+                    workflow_name: "usage".to_string(),
+                    parent_run_id: parent.id,
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        let mut state = runkon_flow::test_helpers::make_test_execution_state(
+            Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,
+            run.id.clone(),
+        );
+        state.workflow_name = "usage".to_string();
+        let executor: Box<dyn ActionExecutor> = Box::new(UsageExecutor);
+        state.action_registry = Arc::new(ActionRegistry::from_executors(
+            HashMap::from([(executor.name().to_string(), executor)]),
+            None,
+        ));
+        engine.run(&def, &mut state).expect("the run completes");
+
+        let steps = persistence.get_steps(&run.id).unwrap();
+        let step = steps
+            .iter()
+            .find(|s| s.step_name == "review")
+            .expect("the review step");
+        let rows = persistence.step_usage(&run.id).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(
+            (row.run_id.as_str(), row.step_id.as_str(), row.attempt),
+            (run.id.as_str(), step.id.as_str(), 0)
+        );
+        assert_eq!(
+            row.usage,
+            StepUsage {
+                model: Some("claude-test".to_string()),
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cache_read_tokens: Some(300),
+                cache_write_tokens: Some(40),
+                cost_usd: Some(0.75),
+            }
+        );
+
+        let expected = UsageTotals {
+            cost_usd: Some(0.75),
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cache_read_tokens: Some(300),
+            cache_write_tokens: Some(40),
+        };
+        let listed = persistence.list_runs(&RunFilter::new(), None, 10).unwrap();
+        let summary = listed
+            .iter()
+            .find(|r| r.id == run.id)
+            .expect("the run is listed");
+        assert_eq!(
+            UsageTotals {
+                cost_usd: summary.cost_usd,
+                input_tokens: summary.input_tokens,
+                output_tokens: summary.output_tokens,
+                cache_read_tokens: summary.cache_read_tokens,
+                cache_write_tokens: summary.cache_write_tokens,
+            },
+            expected
+        );
+        assert_eq!(
+            persistence.run_usage(&run.id, false).unwrap(),
+            Some(expected)
+        );
     }
 }
 
