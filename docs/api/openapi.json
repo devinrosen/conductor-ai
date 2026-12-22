@@ -2284,7 +2284,7 @@
             ]
           },
           "first": {
-            "description": "Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,\napproved and merging items keep their places. `false` counts as absent.",
+            "description": "Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,\napproved, preparing, prepared and merging items keep their places. `false` counts as\nabsent.",
             "type": "boolean"
           },
           "last": {
@@ -2435,6 +2435,8 @@
           "running",
           "gated",
           "approved",
+          "preparing",
+          "prepared",
           "merging",
           "merged",
           "closed",
@@ -2739,7 +2741,7 @@
             "type": "string"
           },
           "merge_run_id": {
-            "description": "The `verify-and-merge` run for the item's PR.",
+            "description": "The run that merges the item's PR: `merge-prepared`, or `verify-and-merge` in a repo\nwithout it.",
             "type": [
               "string",
               "null"
@@ -2794,6 +2796,13 @@
               "null"
             ]
           },
+          "prepare_run_id": {
+            "description": "The `prepare-merge` run that readied the item's PR to merge, off the merge lane (#4217);\n`null` in a repo without `merge-prepared`, and until the item is `preparing`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "repo": {
             "description": "The repo's slug.",
             "type": "string"
@@ -2823,7 +2832,7 @@
               },
               {
                 "$ref": "#/components/schemas/WorkflowRunStatus",
-                "description": "The status of the item's own run (#3951): its `verify-and-merge` run (`merge_run_id`)\nwhile `merging`, else `workflow_run_id`'s, for a `running`, `merging` or `gated` item;\n`null` for any other state. Read from the run each time. Only the queue runner changes\n`state`, so the two can disagree until it runs again: a terminal `run_status`\n(`completed`, `failed`, `cancelled`, `stopped`) on a `running`, `merging` or `gated`\nitem, or `running` on a `gated` item whose gate was answered, means the runner hasn't\nrecorded what the run did yet."
+                "description": "The status of the item's own run (#3951): its merge run (`merge_run_id`) while\n`merging`, its `prepare-merge` run (`prepare_run_id`) while `preparing`, else\n`workflow_run_id`'s, for a `running` item and for a `gated` one (whose gate may be in its\n`prepare-merge` run); `null` for any other state. Read from the run each time. Only the queue runner changes\n`state`, so the two can disagree until it runs again: a terminal `run_status`\n(`completed`, `failed`, `cancelled`, `stopped`) on a `running`, `merging` or `gated`\nitem, or `running` on a `gated` item whose gate was answered, means the runner hasn't\nrecorded what the run did yet."
               }
             ]
           },
@@ -2839,7 +2848,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. An\n`approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the\nmerge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without\n`merge-prepared` goes from `approved` straight to `merging`. Clients should show a state\nthey don't know as running. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -5832,7 +5841,7 @@
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, a ticket check is running, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. A client shows an item `state` it doesn't know as running. The `queue_changed` event on `/api/events` says when to fetch it again"
           },
           "500": {
             "content": {
@@ -5956,7 +5965,7 @@
     },
     "/api/queue/{item_id}/move": {
       "post": {
-        "description": "`first` means ahead of every item not yet started, not ahead of the whole queue.\n\nOnly requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
+        "description": "`first` means ahead of every item not yet started, not ahead of the whole queue.\n\nOnly requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated, preparing or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
         "operationId": "move_queue_item",
         "parameters": [
           {

@@ -300,7 +300,7 @@ pub struct WaitingForMerge {
     pub repo_slug: String,
     pub source_id: String,
     pub base_branch: String,
-    /// `approved` or `merging`.
+    /// `approved`, `preparing`, `prepared` or `merging`.
     pub state: QueueState,
     pub pr_number: Option<i64>,
     /// The gate the waiting `merging` item was answered at; `None` for a `ready` item.
@@ -322,7 +322,8 @@ impl From<&QueueItem> for WaitingForMerge {
 }
 
 /// The item whose PR has to merge before `item` may start: another one with the same repo and
-/// base branch that is `merging`, else the first `approved` one in queue order (#3806). A
+/// base branch that is `merging`, else the first `approved`, `preparing` or `prepared` one in
+/// queue order (#3806, #4217). One `gated` during prepare waits for a person and holds nothing. A
 /// worktree cut before that merge would lack its changes. Where the two are in the queue
 /// doesn't matter. A merge that waits for a person (`at_gate`, given its item's ID) holds
 /// nothing: that can take days (#3855). Nor does an `approved` item whose merge is held (`queue hold`, #3933): it
@@ -334,9 +335,9 @@ pub(super) fn merge_ahead_where<'a>(
     item: &QueueItem,
     at_gate: impl Fn(&str) -> bool,
 ) -> Option<&'a QueueItem> {
-    let in_state = |state: QueueState| {
+    let in_state = |states: &[QueueState]| {
         items.iter().find(|i| {
-            i.state == state
+            states.contains(&i.state)
                 && i.id != item.id
                 && i.repo_id == item.repo_id
                 && i.base_branch == item.base_branch
@@ -344,7 +345,13 @@ pub(super) fn merge_ahead_where<'a>(
                 && i.may_finish()
         })
     };
-    in_state(QueueState::Merging).or_else(|| in_state(QueueState::Approved))
+    in_state(&[QueueState::Merging]).or_else(|| {
+        in_state(&[
+            QueueState::Approved,
+            QueueState::Preparing,
+            QueueState::Prepared,
+        ])
+    })
 }
 
 /// The merge a `ready` `item` waits for before it starts: [`merge_ahead_where`], unless its
@@ -641,8 +648,7 @@ pub(super) fn try_waiting_gate(
     item: &QueueItem,
 ) -> Result<Option<WaitGateSummary>> {
     let run_id = match item.state {
-        QueueState::Merging => item.merge_run_id.as_deref(),
-        QueueState::Gated => item.workflow_run_id.as_deref(),
+        QueueState::Merging | QueueState::Gated | QueueState::Preparing => item.own_run_id(),
         _ => None,
     };
     let Some(run_id) = run_id else {
@@ -768,14 +774,11 @@ pub(super) fn item_facts(
     })
 }
 
-/// The run a `running`, `merging` or `gated` item is on: its merge run while `merging`, else its
-/// ticket run. The same run the runner watches. `None` for any other state.
+/// The run a `running`, `merging`, `preparing` or `gated` item is on: its merge run while
+/// `merging`, its `prepare-merge` run while `preparing` or gated during prepare, else its ticket
+/// run. The same run the runner watches. `None` for any other state.
 pub(super) fn own_run_id(item: &QueueItem) -> Option<&str> {
-    match item.state {
-        QueueState::Merging => item.merge_run_id.as_deref(),
-        QueueState::Running | QueueState::Gated => item.workflow_run_id.as_deref(),
-        _ => None,
-    }
+    item.own_run_id()
 }
 
 /// The steps past their limit in [`own_run_id`]'s run and the runs below it, the worst first
@@ -817,7 +820,7 @@ fn own_run_status(conn: &Connection, item: &QueueItem) -> Option<WorkflowRunStat
 /// What an item's run did that its stored `state` doesn't show yet, because only the runner
 /// moves the item (#3951). `None` when they agree.
 ///
-/// - A `running`, `merging` or `gated` item whose run has ended: `run <status>; …`.
+/// - A `running`, `preparing`, `merging` or `gated` item whose run has ended: `run <status>; …`.
 /// - A `gated` item whose gate was answered and whose run went on (`running` or `pending`), unless
 ///   the item still `waits`: at an open gate (a child run's, while its parent runs) or with its
 ///   answer held for a free slot (that one shows as `ready` already).
@@ -829,7 +832,7 @@ pub fn run_lag(
     let status = run_status?;
     let live = matches!(
         state,
-        QueueState::Running | QueueState::Merging | QueueState::Gated
+        QueueState::Running | QueueState::Preparing | QueueState::Merging | QueueState::Gated
     );
     if live && status.is_terminal() {
         return Some(format!("run {status}; the runner will update it"));
@@ -861,10 +864,13 @@ pub(super) fn item_run_lag(
     )
 }
 
-/// The usage limit of the run a `running` or `merging` item is on (its ticket run, or its merge
-/// run while merging), as a `Usage` wait. A failed lookup is logged and gives `None`.
+/// The usage limit of the run a `running`, `preparing` or `merging` item is on, as a `Usage`
+/// wait. A failed lookup is logged and gives `None`.
 fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
-    if !matches!(item.state, QueueState::Running | QueueState::Merging) {
+    if !matches!(
+        item.state,
+        QueueState::Running | QueueState::Preparing | QueueState::Merging
+    ) {
         return None;
     }
     let run_id = own_run_id(item)?;

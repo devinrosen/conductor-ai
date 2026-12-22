@@ -128,8 +128,8 @@ moves with it.
 
 --remote-url also repoints a GitHub issue source that named the old remote, and is allowed at
 any time. --slug, --local-path and --workspace are refused while a workflow run (pending,
-running or waiting) or a queue item (running, gated, approved or merging) of the repo is
-active. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are
+running or waiting) or a queue item (running, gated, approved, preparing, prepared or merging)
+of the repo is active. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are
 listed for you to rename; the workspace directory keeps its path unless --workspace is given.
 
 Example:

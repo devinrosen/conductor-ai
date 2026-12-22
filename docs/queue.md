@@ -83,8 +83,9 @@ already fixed is `closed`: finished, with no PR merged.
     start of each poll, so one can appear, or go, a poll late. A stopped runner's reasons aren't
     shown.
   - **`run_status`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has a
-    `run_status`: the status of a `running`, `merging` or `gated` item's own run (its
-    `verify-and-merge` run while `merging`), read from the run each time; `null` for any other
+    `run_status`: the status of a `running`, `preparing`, `merging` or `gated` item's own run
+    (its `prepare-merge` run, `prepare_run_id`, while `preparing` or gated during prepare; its
+    merge run, `merge_run_id`, while `merging`), read from the run each time; `null` for any other
     state. Only the runner changes an item's state, so while it is stopped (or until its next
     poll) an item can stay `running` or `merging` after its run ended (#3951). Then
     `run_status` is terminal (`completed`, `failed`, `cancelled` or `stopped`) and WAITS ON
@@ -116,8 +117,8 @@ already fixed is `closed`: finished, with no PR merged.
   - **Color.** On a terminal the color follows `needs_person` first: red when the item needs a
     person to fix or sign off (`failed`, `sign-off`), yellow at a gate a person has to answer
     (`gated`, and `merging` while its run waits at one) and for an `already-fixed` item to confirm. Otherwise it follows the shown state:
-    the default color for `ready` and
-    `approved`, cyan in progress (`running`, `merging`, and `gated` at a gate conductor decides
+    the default color for `ready`, `approved` and
+    `prepared`, cyan in progress (`running`, `preparing`, `merging`, and `gated` at a gate conductor decides
     itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
     `closed`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
@@ -607,13 +608,14 @@ host that answers their questions about tickets.
 | moving an item on when its run ends | what the end of a run means: approved, already fixed, failed, needs a sign-off |
 | `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks |
 
-An item goes through up to three **phases**, each with a workflow run of its own:
+An item goes through up to four **phases**, each with a workflow run of its own:
 
 | Phase | Run | Pool | Size |
 |---|---|---|---|
 | `check` (only an item that is checked) | `qualify-ticket-comment` | `check` | 1 |
 | `run` | the item's workflow, `ticket-to-pr` by default | `agent` | `[queue] max_concurrent` |
-| `merge` | `verify-and-merge` | `merge:<repo>/<base>`, one per repo and base branch | 1 |
+| `prepare` (only in a repo with `merge-prepared`) | `prepare-merge` | `agent`, a place per agent step | `[queue] max_concurrent` |
+| `merge` | `merge-prepared`, or `verify-and-merge` in a repo without it | `merge:<repo>/<base>`, one per repo and base branch | 1 |
 
 The pools are the built-in ones: [an assignment](#which-workflows-use-which-pool) can give each
 workflow another.
@@ -626,8 +628,11 @@ and test suites take a place in [`compute`](#the-compute-pool), which has 2 by d
 |---|---|---|
 | `compute` | the base's CPU-heavy script steps of a queued run | `[queue.pools] compute`, 2 by default |
 
-The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `merging` and so
-on) are conductor's reading of the phase. The code is in `conductor-core/src/queue/runkon/`:
+The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `preparing`,
+`prepared`, `merging` and so on) are conductor's reading of the phase. They are stored in runkon's
+item as JSON text, so the `prepare` phase and its states needed no database migration (#4217). A
+binary older than 0.40.0 can't read an item in the `prepare` phase: upgrade all installed binaries
+together. The code is in `conductor-core/src/queue/runkon/`:
 `host.rs` answers runkon's questions, `passes.rs` does what it has no question for, `mapping.rs`
 translates an item, and `run_loop.rs` is the runner's process.
 
@@ -872,17 +877,22 @@ There is no new admission check: the run was admitted when it started.
 
 ## Merging
 
-An `approved` item is merged by `verify-and-merge` ([docs](workflow/verify-and-merge.md)), so
-nobody merges PRs by hand and the dependents that waited on the merge get going.
+An `approved` item's PR is prepared by `prepare-merge` and then merged by `merge-prepared`
+([docs](workflow/verify-and-merge.md)), so nobody merges PRs by hand and the dependents that
+waited on the merge get going. Only the merge takes the merge lane: see
+[Preparing off the merge lane](#preparing-off-the-merge-lane). A repo whose pipeline base has no
+`merge-prepared` (before 0.38.0) merges with `verify-and-merge` in one run, which holds the lane
+throughout; the rules below are the same for it, with `approved` in place of `prepared`.
 
-- **One at a time per repo and base.** The runner starts the first `approved` item in queue order of
+- **One at a time per repo and base.** The runner starts the first `prepared` item in queue order of
   each repo and base whose merge isn't held (`queue hold`), and the next one once it ended, so each
   merge sees the base the previous one left. Merges into different repos or bases run side by side.
   Merges are outside `max_concurrent`: one neither counts toward it nor waits for a free slot. A merge
   that waits for a person lets others pass: see
   [A merge that waits at a gate](#a-merge-that-waits-at-a-gate).
 - **Ready items for the same base wait.** A `ready` item doesn't start while another item with
-  the same repo and base is `approved` or `merging`, wherever the two are in the queue: its
+  the same repo and base is `approved`, `preparing`, `prepared` or `merging`, wherever the two
+  are in the queue (one gated during prepare holds nothing while it waits for a person): its
   worktree would be cut from a base that lacks that PR (#3806). It stays `ready`, and
   `queue status` names the merge it waits for. Items for another repo or base still start. The
   hold ends when the merge finishes or fails (or needs a sign-off), and returns when a retry or
@@ -892,10 +902,46 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   waits like any start. Items already running are left alone. A repo with
   `start_during_merges = true` has no such hold: see
   [Starting while a merge is pending](#starting-while-a-merge-is-pending).
-- **Admission.** The merge launch goes through the same usage admission check as a start (the
-  workflow runs agents), with the same limits. It is checked even while a refused ticket run
-  holds starts: a merge is much smaller and often still fits (#3875). A refused merge holds
-  merges and ticket runs until the window resets, and the item stays `approved`.
+- **Admission.** The `prepare-merge` launch (or a one-run `verify-and-merge`) goes through the
+  same usage admission check as a start (the workflow runs agents), with the same limits. It is
+  checked even while a refused ticket run holds starts: a merge is much smaller and often still
+  fits (#3875). A refused one holds merges and ticket runs until the window resets, and the item
+  stays `approved`. `merge-prepared` runs no agents and starts with no usage check.
+
+### Preparing off the merge lane
+
+Since #4217 the queue runs the two halves of the merge as separate runs:
+
+| State | What it means |
+|---|---|
+| `approved` | the ticket run ended with an approved review; it waits to start `prepare-merge` |
+| `preparing` | a `prepare-merge` run gets the PR ready to merge (`prepare_run_id`) |
+| `gated` | a person gate in `prepare-merge`; it holds no merge lane while it waits |
+| `prepared` | no run is live; the PR waits for its turn in the merge lane |
+| `merging` | a `merge-prepared` run (`merge_run_id`) holds `merge:<repo>/<base>` |
+| `merged` | the PR merged |
+
+- **Prepare starts at once.** Every approved item starts `prepare-merge` without waiting for the
+  lane. It takes an `agent` place only for each agent step, and its heavy script steps a
+  [`compute`](#the-compute-pool) place, so approved items prepare side by side, up to
+  `max_concurrent` agents at a time. `GET /api/pools` lists a preparing run under `agent` and
+  `compute` only.
+- **The lane.** In queue order, the first `prepared` item on a repo and base takes
+  `merge:<repo>/<base>` and runs `merge-prepared`, which brings the base in, verifies only if it
+  moved and merges. Answered `merging` items keep their priority
+  ([A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).
+- **Prepare again.** A `merge-prepared` run that completes with the `prepare_again` marker of its
+  `prepared-outcome` step (the base moved and something failed, or the PR isn't prepared) sends
+  the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed and no
+  person is asked. After three such runs in a row the item parks as failed for a person. A real
+  failure of either run parks the item, and `queue retry` prepares it again.
+- **Holds.** An item a `[[queue.hold_merge]]` rule matches doesn't prepare either. One with
+  `queue hold --after` still prepares; only its merge waits. A `merging` item can't be held.
+- **Older items and repos.** An item queued before 0.40.0 that is `approved` moves into the
+  `prepare` phase at the runner's next poll. A repo whose pipeline base has no `merge-prepared`
+  skips `prepare` and goes from `approved` to `merging` with `verify-and-merge`.
+- **Unknown states.** A client that meets a `state` it doesn't know (one added after it was
+  written) shows it as running, as the iPhone app does.
 
 ### Starting while a merge is pending
 

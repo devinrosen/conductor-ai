@@ -396,8 +396,8 @@ pub enum QueueCommands {
     /// Move one or several tickets, as a block in the order given, before or after another in the
     /// queue, first (ahead of every ticket not yet started) or last. Give exactly one of
     /// --before, --after, --first and --last. Order matters only for items not yet started:
-    /// moving a running, gated or merging item changes nothing until it is retried, and the
-    /// runner's ready check still runs before any start
+    /// moving a running, gated, preparing or merging item changes nothing until it is retried,
+    /// and the runner's ready check still runs before any start
     #[command(group = clap::ArgGroup::new("place")
         .required(true)
         .multiple(false)
@@ -413,7 +413,7 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
         /// Place them ahead of every ticket not yet started (pending or ready); running, gated,
-        /// approved and merging items keep their places
+        /// approved, preparing, prepared and merging items keep their places
         #[arg(long)]
         first: bool,
         /// Place them behind every item
@@ -422,7 +422,7 @@ pub enum QueueCommands {
     },
     /// Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a
     /// COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before
-    /// 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR.
+    /// 0.31.0). The queue runner then reruns it with the sign-off and merges the PR.
     /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`.
     /// On an item shown as `not-ready` (its check found the ticket not ready), it starts the item
     /// anyway, without checking it again
@@ -431,7 +431,8 @@ pub enum QueueCommands {
         ticket: String,
     },
     /// Retry a failed item: a failed ticket run starts over with a new run, or with --from-step
-    /// resumes from that step; an item that failed in verify-and-merge runs it again. An item
+    /// resumes from that step; an item that failed in its merge (prepare-merge, merge-prepared or
+    /// verify-and-merge) prepares and merges again. An item
     /// whose run found it already fixed is closed with --close-as-fixed, or started over. The
     /// items waiting behind it return to pending and become ready once it merges (at once when
     /// it is closed as fixed). `queue status` shows the recommended command for each item.
@@ -442,7 +443,7 @@ pub enum QueueCommands {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
         /// Resume the failed run from this step instead of starting a new run (not for an
-        /// item that failed in verify-and-merge)
+        /// item that failed in its merge)
         #[arg(long, value_name = "STEP", conflicts_with_all = ["close_as_fixed", "start_over"])]
         from_step: Option<String>,
         /// For an item whose run found it already fixed: close its GitHub issue as completed,
@@ -476,11 +477,12 @@ pub enum QueueCommands {
         clear: bool,
     },
     /// Hold an item's merge until another queued ticket merges (or is closed as fixed). The
-    /// item keeps its state and its ticket run goes on; only its verify-and-merge waits, and the
-    /// approved items behind it may merge first. If the other ticket fails, needs a person or
-    /// leaves the queue, the hold ends and the item is parked as a failed merge with the reason
-    /// once it is approved (`queue retry` then runs the merge again). For a pending, ready,
-    /// running, gated or approved item; to have a failed item wait, use `queue retry --after`.
+    /// item keeps its state, its ticket run goes on and its PR is still prepared; only its merge
+    /// waits, and the prepared items behind it may merge first. If the other ticket fails, needs
+    /// a person or leaves the queue, the hold ends and the item is parked as a failed merge with
+    /// the reason once it is approved or prepared (`queue retry` then runs the merge again). For
+    /// a pending, ready, running, gated, approved, preparing or prepared item; to have a failed
+    /// item wait, use `queue retry --after`.
     /// Running it again replaces the hold
     Hold {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
@@ -498,8 +500,9 @@ pub enum QueueCommands {
         clear: bool,
     },
     /// Start the queue runner: one detached process per machine that starts ready items
-    /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
-    /// one at a time per repo and base with verify-and-merge and moves each item along. It also
+    /// (up to `[queue] max_concurrent` at a time), watches their runs, prepares approved PRs
+    /// side by side with prepare-merge, merges prepared PRs one at a time per repo and base with
+    /// merge-prepared (verify-and-merge in a repo without it) and moves each item along. It also
     /// resumes workflow runs whose process died, queued or not. Reports the runner already
     /// running, cancels its pending stop and clears a usage hold, so the next launch is checked
     /// again
@@ -1127,7 +1130,7 @@ pub enum RepoCommands {
             .required(true)
             .multiple(true)
             .args(["new_slug", "remote_url", "local_path", "workspace"]),
-        after_help = "Each flag works on its own. Conductor moves no folders: move the checkout and workspace\nfirst, then pass their new paths. The new --local-path must be the same repo (its top level,\nwith an origin naming the same owner/repo). Worktree paths are rewritten and\n`git worktree repair` relinks them; a worktree whose folder isn't at its new path is reported.\nWhen only --workspace is given and the main checkout sits inside the old workspace, its path\nmoves with it.\n\n--remote-url also repoints a GitHub issue source that named the old remote, and is allowed at\nany time. --slug, --local-path and --workspace are refused while a workflow run (pending,\nrunning or waiting) or a queue item (running, gated, approved or merging) of the repo is\nactive. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are\nlisted for you to rename; the workspace directory keeps its path unless --workspace is given.\n\nExample:\n  conductor repo update old-name \\\n    --remote-url https://github.com/acme/new-name \\\n    --slug new-name \\\n    --local-path ~/src/new-name \\\n    --workspace ~/.conductor/workspaces/new-name"
+        after_help = "Each flag works on its own. Conductor moves no folders: move the checkout and workspace\nfirst, then pass their new paths. The new --local-path must be the same repo (its top level,\nwith an origin naming the same owner/repo). Worktree paths are rewritten and\n`git worktree repair` relinks them; a worktree whose folder isn't at its new path is reported.\nWhen only --workspace is given and the main checkout sits inside the old workspace, its path\nmoves with it.\n\n--remote-url also repoints a GitHub issue source that named the old remote, and is allowed at\nany time. --slug, --local-path and --workspace are refused while a workflow run (pending,\nrunning or waiting) or a queue item (running, gated, approved, preparing, prepared or merging)\nof the repo is active. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are\nlisted for you to rename; the workspace directory keeps its path unless --workspace is given.\n\nExample:\n  conductor repo update old-name \\\n    --remote-url https://github.com/acme/new-name \\\n    --slug new-name \\\n    --local-path ~/src/new-name \\\n    --workspace ~/.conductor/workspaces/new-name"
     )]
     Update {
         /// Slug of the repo to change

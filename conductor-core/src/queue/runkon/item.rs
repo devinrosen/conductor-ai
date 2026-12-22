@@ -9,7 +9,7 @@ use crate::config::QueueConfig;
 use crate::error::Result;
 use crate::queue::assignments::NO_POOL;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
-use crate::queue::runner::MERGE_WORKFLOW;
+use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
 use crate::queue::{AlreadyFixed, ItemHold, SignOff, DEFAULT_WORKFLOW};
 use crate::repo::slug_by_id;
 
@@ -17,7 +17,12 @@ use crate::repo::slug_by_id;
 pub const CHECK_PHASE: &str = "check";
 /// The phase of the ticket run.
 pub const RUN_PHASE: &str = "run";
-/// The phase that merges the PR.
+/// The phase that gets the approved PR ready to merge with `prepare-merge`, off the merge lane
+/// (#4217). An item stored before it, and one in a repo without `merge-prepared`, has no such
+/// phase in its plan and merges with `verify-and-merge`.
+pub const PREPARE_PHASE: &str = "prepare";
+/// The phase that merges the PR: `merge-prepared`, or `verify-and-merge` for an item whose plan
+/// has no [`PREPARE_PHASE`].
 pub const MERGE_PHASE: &str = "merge";
 
 /// The pool of the ready checks.
@@ -58,6 +63,8 @@ pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
 pub enum RunKind {
     Check,
     Ticket,
+    /// A `prepare-merge` run (#4217).
+    Prepare,
     Merge,
 }
 
@@ -80,7 +87,9 @@ pub fn pool_of(kind: RunKind) -> RunPool {
             name: CHECK_POOL,
             per_agent_step: true,
         },
-        RunKind::Ticket => RunPool {
+        // `prepare-merge` takes an agent place only for each agent step, as a ticket run does,
+        // and none of the merge lane (#4217).
+        RunKind::Ticket | RunKind::Prepare => RunPool {
             name: AGENT_POOL,
             per_agent_step: true,
         },
@@ -109,6 +118,7 @@ pub(crate) fn unassigned_pool(
 pub fn run_kind(phase: &PhaseName) -> RunKind {
     match phase.as_str() {
         CHECK_PHASE => RunKind::Check,
+        PREPARE_PHASE => RunKind::Prepare,
         MERGE_PHASE => RunKind::Merge,
         _ => RunKind::Ticket,
     }
@@ -129,6 +139,8 @@ pub struct PhaseRuns {
     pub check: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<String>,
 }
@@ -219,6 +231,14 @@ pub struct ConductorItem {
     /// that, so a reader that may not wait for it goes by this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unblocked: bool,
+    /// How many times in a row a `merge-prepared` run sent the PR back to `prepare-merge`
+    /// (#4217). A new ticket run starts it over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prepared_again: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl ConductorItem {
@@ -247,6 +267,7 @@ impl ConductorItem {
             hold_ended: None,
             resume_from_step: None,
             unblocked: false,
+            prepared_again: 0,
         }
     }
 }
@@ -274,9 +295,15 @@ pub fn phases() -> Phases {
             .remembered()
             .preparatory(),
         phase(RUN_PHASE, DEFAULT_WORKFLOW),
-        // It has its place for the whole run, except while a person is asked something: other
-        // merges pass it then (#3855).
-        phase(MERGE_PHASE, MERGE_WORKFLOW)
+        // Optional: an item stored before it has a plan without it, and so does one whose repo
+        // has no `merge-prepared` (#4217). Finishing: it is approved work, as the merge is.
+        phase(PREPARE_PHASE, PREPARE_WORKFLOW)
+            .optional()
+            .finishing(),
+        // It has its place for the whole run. A `verify-and-merge` run gives it up while a
+        // person is asked something: other merges pass it then (#3855). A `merge-prepared` run
+        // asks no person.
+        phase(MERGE_PHASE, MERGE_PREPARED_WORKFLOW)
             .finishing()
             .yielding_at_gates(),
     ])
