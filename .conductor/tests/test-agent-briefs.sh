@@ -5,6 +5,8 @@
 # A stray untracked file makes the queue's merge refuse. The briefs are found by their
 # `can_commit: true` frontmatter, so a new editing brief can't miss the rules.
 # Every brief that posts to GitHub must name `conductor github check-text` (#4176).
+# The ready check holds both kinds of timing and load criterion, and verify-acceptance caps the
+# load it adds and stops what it started (#4230).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -44,11 +46,42 @@ elif [ ! -f "$ASSESS" ]; then
   fail "no assess-ticket-readiness brief at $ASSESS"
 else
   for section in "Numbers and limits" "Provable criteria" "By-hand checks" "Investigations" \
-    "Reversals" "Blockers"; do
+    "Timing and load" "Reversals" "Blockers"; do
     grep -F "*$section*" "$ASSESS" >/dev/null || fail "assess-ticket-readiness.md does not cite *$section*"
     grep -x -F "## $section" "$GUIDE" >/dev/null || fail "writing-tickets.md has no '## $section' heading"
   done
 fi
+
+# A criterion that needs an idle machine, or states load as extra processes, ran verify-acceptance
+# into a load average of 585 on 12 cores and a merge nobody could prove (#4230). The ready check
+# must hold both kinds, and the guide's checklist must name them.
+case_begin "the ready check holds both kinds of timing and load criterion"
+grep -F 'requires an idle machine' "$ASSESS" >/dev/null \
+  || fail "assess-ticket-readiness.md does not hold a time criterion that requires an idle machine"
+grep -F "no line on what's enough on a busy machine" "$ASSESS" >/dev/null \
+  || fail "assess-ticket-readiness.md does not name the missing busy-machine fallback"
+grep -F 'number of extra processes' "$ASSESS" >/dev/null \
+  || fail "assess-ticket-readiness.md does not hold a load criterion stated as a number of extra processes"
+grep -F '**Timing and load:**' "$GUIDE" >/dev/null \
+  || fail "writing-tickets.md has no **Timing and load:** checklist entry"
+
+# verify-acceptance's load rule (#4230). The section is extracted so the needs_person check
+# can't match the status list in step 5.
+VERIFY_ACCEPTANCE="$AGENTS/verify-acceptance.md"
+case_begin "verify-acceptance caps the load it adds and stops what it started"
+load=$(awk '$0 == "## Load on the machine" { on = 1; next } on && /^## / { exit } on { print }' \
+  "$VERIFY_ACCEPTANCE")
+if [ -z "$load" ]; then
+  fail "verify-acceptance.md has no '## Load on the machine' section"
+else
+  for phrase in 'vm.loadavg' '/proc/loadavg' 'hw.ncpu' 'nproc' '2× the core count' \
+    'one process at a time' 'Stop every process you started' 'needs_person'; do
+    grep -F -- "$phrase" <<< "$load" >/dev/null \
+      || fail "verify-acceptance.md's load section does not say '$phrase'"
+  done
+fi
+grep -F 'see *Load on the machine*' "$VERIFY_ACCEPTANCE" >/dev/null \
+  || fail "verify-acceptance.md's statuses and rules do not point at *Load on the machine*"
 
 # Every brief that posts to GitHub (an issue, a comment, a PR or a review) must tell the agent to
 # run `conductor github check-text` first (#4176), so text naming a private registered repo isn't

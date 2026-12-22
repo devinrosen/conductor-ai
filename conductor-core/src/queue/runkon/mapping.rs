@@ -163,24 +163,30 @@ fn check_record(check: &ItemCheck, item: &RunkonItem) -> Option<CheckRecord> {
             .fingerprint
             .clone()
             .filter(|f| check_fingerprint(&item.phase) != Some(f.as_str())),
-        // The view has no place for it: [`keep_edited_during_check`] carries it over.
+        // The view has no place for it: [`keep_edited_during_check`] carries it over, with
+        // `settling_until`.
         edited_during_check: false,
+        settling_until: None,
     };
     (record != CheckRecord::default()).then_some(record)
 }
 
 /// Carry `before`'s [`CheckRecord::edited_during_check`] over to `after`, the same item mapped
-/// again from its view, while it is still held for its check. A retry or an approve that moved it
-/// on drops it.
+/// again from its view, while it is still held for its check, together with its
+/// [`CheckRecord::settling_until`]. A retry or an approve that moved it on drops both.
 pub(in crate::queue) fn keep_edited_during_check(before: &RunkonItem, after: &mut RunkonItem) {
-    let marked = before
+    let Some(marked) = before
         .payload
         .check
         .as_ref()
-        .is_some_and(|c| c.edited_during_check);
-    if marked && check_state_in_phase(after) == Some(CheckState::Held) {
+        .filter(|c| c.edited_during_check)
+    else {
+        return;
+    };
+    if check_state_in_phase(after) == Some(CheckState::Held) {
         let mut record = after.payload.check.take().unwrap_or_default();
         record.edited_during_check = true;
+        record.settling_until = marked.settling_until.clone();
         after.payload.check = Some(record);
     }
 }
@@ -195,6 +201,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
             | ParkKind::AlreadyFixed
             | ParkKind::NotReady),
         ) => parked(item, kind, facts.retry.as_ref()),
+        // Never stored: a settling item is stored as not ready, with its mark (#4220).
+        Some(ParkKind::Settling) => parked(item, ParkKind::NotReady, facts.retry.as_ref()),
         Some(ParkKind::Held) => Ok(Place::at(waiting(MERGE_PHASE))),
         // A dependency park held back a `pending` or `ready` item.
         Some(ParkKind::Waiting) => not_started(item),
@@ -853,9 +861,14 @@ fn item_check(
     run_id: Option<String>,
     answer: Option<&StoredVerdict>,
 ) -> Option<ItemCheck> {
-    let record = item.payload.check.clone().unwrap_or_default();
+    let mut record = item.payload.check.clone().unwrap_or_default();
+    let state = check_state(item)?;
+    // Only an item held for nothing but an edit during its check is settling (#4220).
+    if !(record.edited_during_check && state == CheckState::Held) {
+        record.settling_until = None;
+    }
     Some(ItemCheck {
-        state: check_state(item)?,
+        state,
         note: record.note,
         run_id,
         fingerprint: check_fingerprint(&item.phase)
@@ -864,6 +877,7 @@ fn item_check(
         verdict: answer.map(|a| a.verdict),
         questions: answer.and_then(|a| a.questions.clone()),
         checked_at: answer.map(|a| a.checked_at.clone()),
+        settling_until: record.settling_until,
     })
 }
 

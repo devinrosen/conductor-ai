@@ -1437,6 +1437,30 @@ async fn contract_needs_you_is_empty_with_nothing_to_answer() {
     assert_eq!((status, body), (200, json!({"requests": []})));
 }
 
+/// A ticket found ready but edited during its check settles until the runner checks it again
+/// (#4220): it needs no person, so it has no request and isn't in `GET /api/needs-you`.
+#[tokio::test]
+async fn a_settling_item_needs_no_person() {
+    let until = "2099-01-01T00:00:00+00:00";
+    let server = TestServer::spawn(|conn| {
+        seed_repo_and_worktree(conn);
+        let held = queue_tickets(conn, &["3"]);
+        conductor_core::test_helpers::queue_fixture::mark_settling(conn, &held[0], until);
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let item = &body["items"][0];
+    assert_eq!(item["state"], "parked", "{item}");
+    assert_eq!(item["check"]["state"], "held", "{item}");
+    assert_eq!(item["check"]["settling_until"], until, "{item}");
+    assert_eq!(item["needs_person"], false, "{item}");
+    assert!(item["person_request"].is_null(), "{item}");
+
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!((status, body), (200, json!({"requests": []})));
+}
+
 /// `GET /api/needs-you` lists the person requests `collect_waits()` gives, oldest first: a gate
 /// on a hand-started run, a failed queue item, a ticket held as not ready and an agent
 /// question. The item waiting behind the failed one waits on a resource and isn't listed.
