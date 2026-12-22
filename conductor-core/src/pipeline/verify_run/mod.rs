@@ -843,74 +843,85 @@ impl Run<'_> {
         self.validate(rec);
     }
 
-    /// `cargo build` with `extra` (the `--bin` of the configured `cargo run`, or nothing for
-    /// the whole workspace), recorded as `cargo build`; skipped after a failed compile gate.
-    fn cargo_build(&mut self, rec: &mut Recorder, extra: &[String]) {
+    /// One compile gate: skipped after an earlier failed gate, else runs `cargo <a>` to a log,
+    /// records `name` as passed (`ok_summary`) or failed (`fail_msg`, with `detail` of the log)
+    /// and sets `build_failed` on a failure, so every gate skips what needs a build the same way.
+    #[allow(clippy::too_many_arguments)]
+    fn compile_check(
+        &mut self,
+        rec: &mut Recorder,
+        name: &'static str,
+        log_name: &str,
+        a: &[String],
+        ok_summary: &str,
+        fail_msg: &str,
+        detail: &dyn Fn(&Path) -> String,
+    ) {
         if self.build_failed.is_some() {
-            rec.skip(CARGO_BUILD, self.not_run());
+            rec.skip(name, self.not_run());
             return;
         }
-        let log = self.log("build");
-        let mut a = args(&["build"]);
-        a.extend(extra.iter().cloned());
+        let log = self.log(log_name);
         let t0 = Instant::now();
-        let ended = self.cargo(&a, &log, &[]);
+        let ended = self.cargo(a, &log, &[]);
         if self.cancelled {
             return;
         }
         let secs = t0.elapsed().as_secs();
         if ended.success() {
-            let summary = if extra.is_empty() {
-                "ok".to_string()
-            } else {
-                format!("ok ({})", extra.join(" "))
-            };
-            rec.pass(CARGO_BUILD, &summary, secs);
+            rec.pass(name, ok_summary, secs);
         } else {
-            self.build_failed = Some(CARGO_BUILD);
+            self.build_failed = Some(name);
             rec.fail(
-                CARGO_BUILD,
-                &timed_out_or(&ended, "build failed"),
+                name,
+                &timed_out_or(&ended, fail_msg),
                 secs,
-                &readers::first_errors(&log),
+                &detail(&log),
                 &readers::error_sig(&log),
             );
         }
+    }
+
+    /// `cargo build` with `extra` (the `--bin` of the configured `cargo run`, or nothing for
+    /// the whole workspace), recorded as `cargo build`; skipped after a failed compile gate.
+    fn cargo_build(&mut self, rec: &mut Recorder, extra: &[String]) {
+        let mut a = args(&["build"]);
+        a.extend(extra.iter().cloned());
+        let summary = if extra.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("ok ({})", extra.join(" "))
+        };
+        self.compile_check(
+            rec,
+            CARGO_BUILD,
+            "build",
+            &a,
+            &summary,
+            "build failed",
+            &readers::first_errors,
+        );
     }
 
     /// precheck-tests.sh's first check (#3238): every test target in the workspace compiles,
     /// with the workspace features the test calls use. Since #4205 it is the compile gate:
     /// a failure skips the checks that need a build.
     fn test_targets(&mut self, rec: &mut Recorder) {
-        const NAME: &str = TEST_TARGETS;
-        if self.build_failed.is_some() {
-            rec.skip(NAME, self.not_run());
-            return;
-        }
-        let log = self.log("no-run");
-        let mut a = args(&["test", "--workspace", "--no-run"]);
-        a.extend(self.cfg.workspace_features_args());
-        let t0 = Instant::now();
-        let ended = self.cargo(&a, &log, &[]);
-        if self.cancelled {
-            return;
-        }
-        let secs = t0.elapsed().as_secs();
-        if ended.success() {
-            rec.pass(NAME, "ok", secs);
-        } else {
-            self.build_failed = Some(TEST_TARGETS);
-            rec.fail(
-                NAME,
-                &timed_out_or(&ended, "test targets don't compile (cargo test --workspace --no-run)"),
-                secs,
-                &format!(
+        let a = workspace_cargo(&["test"], &["--no-run"], self.cfg.workspace_features_args());
+        self.compile_check(
+            rec,
+            TEST_TARGETS,
+            "no-run",
+            &a,
+            "ok",
+            "test targets don't compile (cargo test --workspace --no-run)",
+            &|log| {
+                format!(
                     "Fix every error, including test code in other modules and crates that builds the types you changed:\n{}",
-                    readers::compile_errors(&log)
-                ),
-                &readers::error_sig(&log),
-            );
-        }
+                    readers::compile_errors(log)
+                )
+            },
+        );
     }
 
     /// precheck-tests.sh's second check (#3238): no insta snapshot is pending. Recorded only
@@ -948,8 +959,7 @@ impl Run<'_> {
         // it reuses the test targets just built (#4205). A failing snapshot assertion fails the
         // test; only the .snap.new files matter.
         let log = self.log("snap");
-        let mut a = args(&["test", "--workspace"]);
-        a.extend(self.cfg.workspace_features_args());
+        let mut a = workspace_cargo(&["test"], &[], self.cfg.workspace_features_args());
         let mut bins: Vec<String> = targets.into_iter().map(|(_, bin)| bin).collect();
         bins.sort();
         bins.dedup();
@@ -1134,6 +1144,7 @@ impl Run<'_> {
                 &krate,
                 filter.as_deref(),
                 self.cfg.workspace_features_args(),
+                false,
             );
             let t0 = Instant::now();
             let ended = self.cargo(&a, &log, &[]);
@@ -1290,16 +1301,12 @@ impl Run<'_> {
             for (krate, expr) in &targets {
                 let log = self.log("rerun");
                 // The same workspace resolution as the main run, so nothing rebuilds (#4205).
-                let mut a = args(&[
-                    "nextest",
-                    "run",
-                    "--workspace",
-                    "--no-fail-fast",
-                    "--retries",
-                    "0",
-                ]);
-                a.extend(self.cfg.workspace_features_args());
-                a.extend(args(&["-E", &package_filter(krate, Some(expr.as_str()))]));
+                let a = nextest_args(
+                    krate,
+                    Some(expr.as_str()),
+                    self.cfg.workspace_features_args(),
+                    true,
+                );
                 let ended = self.cargo(&a, &log, &[]);
                 if self.cancelled {
                     return;
@@ -1721,15 +1728,33 @@ fn args(a: &[&str]) -> Vec<String> {
 /// resolution `test targets compile` built with, so nothing rebuilds) and selects the crate
 /// with `-E 'package(<krate>)'`, AND-ed with the filter. The expression is one argument: no
 /// shell quoting.
-fn nextest_args(krate: &str, filter: Option<&str>, features: Vec<String>) -> Vec<String> {
-    let no_tests = if filter.is_some() {
-        "--no-tests=fail"
+fn nextest_args(
+    krate: &str,
+    filter: Option<&str>,
+    features: Vec<String>,
+    rerun: bool,
+) -> Vec<String> {
+    let flags: &[&str] = if rerun {
+        // The flaky rerun: no retries, and the empty-selection check is read from the log.
+        &["--no-fail-fast", "--retries", "0"]
+    } else if filter.is_some() {
+        &["--no-fail-fast", "--no-tests=fail"]
     } else {
-        "--no-tests=pass"
+        &["--no-fail-fast", "--no-tests=pass"]
     };
-    let mut a = args(&["nextest", "run", "--workspace", "--no-fail-fast", no_tests]);
-    a.extend(features);
+    let mut a = workspace_cargo(&["nextest", "run"], flags, features);
     a.extend(args(&["-E", &package_filter(krate, filter)]));
+    a
+}
+
+/// The one workspace recipe every cargo call that must share a build uses (#4205): `verb`,
+/// `--workspace`, `flags`, then the workspace feature arguments. Resolving the workspace the
+/// same way in every call is what keeps nothing from rebuilding between them.
+fn workspace_cargo(verb: &[&str], flags: &[&str], features: Vec<String>) -> Vec<String> {
+    let mut a = args(verb);
+    a.push("--workspace".to_string());
+    a.extend(args(flags));
+    a.extend(features);
     a
 }
 

@@ -159,10 +159,15 @@ echo "nextest summaries (last run of each):"
 cat "${work}/nextest-before.txt" "${work}/nextest-after.txt" | sed 's/^/- /'
 
 if [ "${MEASURE_EXPERIMENTS:-0}" = 1 ]; then
-  feats=$(cd "${wt}" && "${after}" pipeline verify-config --format json 2>/dev/null \
-    | jq -r '[.features[]? as $l | $l.values[] | "\($l.key)/\(.)"] | unique | join(",")')
+  feats=$(cd "${wt}" && "${after}" pipeline verify-config --format json \
+    | jq -r '[.features[]? as $l | $l.values[] | "\($l.key)/\(.)"] | unique | join(",")') \
+    || echo "measure-verify-cargo: reading the workspace features failed; the experiments run without them" >&2
   fa=()
-  [ -n "${feats}" ] && fa=(--features "${feats}")
+  if [ -n "${feats}" ]; then
+    fa=(--features "${feats}")
+  else
+    echo "measure-verify-cargo: no workspace features found; the experiments aren't comparable to verify's runs" >&2
+  fi
   xlog="${work}/experiments.log"
   # timed CMD... — prints whole seconds.
   timed() {
@@ -175,14 +180,14 @@ if [ "${MEASURE_EXPERIMENTS:-0}" = 1 ]; then
   echo "Experiments (after's build warm in the target dir):"
   echo "// measure-verify-cargo" >> "${wt}/${file}"
   wait_quiet
-  t_build=$(timed cargo test --workspace --no-run "${fa[@]}")
-  t_core=$(timed cargo nextest run --workspace --no-fail-fast "${fa[@]}" -E 'package(conductor-core)')
-  t_cli=$(timed cargo nextest run --workspace --no-fail-fast "${fa[@]}" -E 'package(conductor-cli)')
-  t_both=$(timed cargo nextest run --workspace --no-fail-fast "${fa[@]}" -E 'package(conductor-core) | package(conductor-cli)')
+  t_build=$(timed cargo test --workspace --no-run ${fa[@]+"${fa[@]}"})
+  t_core=$(timed cargo nextest run --workspace --no-fail-fast ${fa[@]+"${fa[@]}"} -E 'package(conductor-core)')
+  t_cli=$(timed cargo nextest run --workspace --no-fail-fast ${fa[@]+"${fa[@]}"} -E 'package(conductor-cli)')
+  t_both=$(timed cargo nextest run --workspace --no-fail-fast ${fa[@]+"${fa[@]}"} -E 'package(conductor-core) | package(conductor-cli)')
   echo "- proposal 3: per-crate nextest calls $((t_core + t_cli)) s (core ${t_core} s, cli ${t_cli} s), one call ${t_both} s ($(pct "$((t_core + t_cli))" "${t_both}")); test-target build first ${t_build} s"
   echo "// measure-verify-cargo" >> "${wt}/${file}"
   wait_quiet
-  t_build=$(timed cargo test --workspace --no-run "${fa[@]}")
+  t_build=$(timed cargo test --workspace --no-run ${fa[@]+"${fa[@]}"})
   t_clippy=$(timed cargo clippy -p conductor-core --all-targets -- -D warnings)
   echo "- proposal 2: clippy -p conductor-core after the test-target build (${t_build} s): ${t_clippy} s"
 fi

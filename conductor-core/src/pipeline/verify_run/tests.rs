@@ -1020,7 +1020,7 @@ fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
     let feats = vec!["--features".to_string(), "core/x".to_string()];
     // #4205: --workspace with the workspace features, the crate chosen by -E package(<crate>).
     assert_eq!(
-        super::nextest_args("core", None, feats.clone()),
+        super::nextest_args("core", None, feats.clone(), false),
         vec![
             "nextest",
             "run",
@@ -1034,7 +1034,7 @@ fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
         ]
     );
     assert_eq!(
-        super::nextest_args("core", Some("test(a) | binary(b)"), feats),
+        super::nextest_args("core", Some("test(a) | binary(b)"), feats.clone(), false),
         vec![
             "nextest",
             "run",
@@ -1048,7 +1048,7 @@ fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
         ]
     );
     assert_eq!(
-        super::nextest_args("core", None, Vec::new()),
+        super::nextest_args("core", None, Vec::new(), false),
         vec![
             "nextest",
             "run",
@@ -1058,6 +1058,34 @@ fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
             "-E",
             "package(core)"
         ]
+    );
+}
+
+#[test]
+fn nextest_rerun_args_use_the_workspace_recipe_with_no_retries() {
+    let feats = vec!["--features".to_string(), "core/x".to_string()];
+    assert_eq!(
+        super::nextest_args("core", Some("test(a)"), feats.clone(), true),
+        vec![
+            "nextest",
+            "run",
+            "--workspace",
+            "--no-fail-fast",
+            "--retries",
+            "0",
+            "--features",
+            "core/x",
+            "-E",
+            "package(core) & (test(a))"
+        ]
+    );
+    assert_eq!(
+        super::workspace_cargo(&["test"], &["--no-run"], feats),
+        vec!["test", "--workspace", "--no-run", "--features", "core/x"]
+    );
+    assert_eq!(
+        super::workspace_cargo(&["test"], &[], Vec::new()),
+        vec!["test", "--workspace"]
     );
 }
 
