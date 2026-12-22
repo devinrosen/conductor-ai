@@ -15,7 +15,7 @@ use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
-use conductor_web::{pool_assignments, pools};
+use conductor_web::{pool_assignments, pools, tailscale};
 use runkon_http::LiveUpdates;
 
 /// A plain function, not `#[tokio::main]`: the environment may only change before the
@@ -100,8 +100,15 @@ async fn serve(options: Options) -> Result<()> {
     bind_check.log(host);
 
     let conductor = Conductor::open()?;
-    let web_hosts = conductor.config.web.hosts.clone();
+    let web_hosts =
+        tailscale::accepted_hosts(&conductor.config.web, &tailscale::tailscale_program()).await;
     let pool_config = pools::http_config(host, port, &web_hosts).map_err(|e| anyhow::anyhow!(e))?;
+    tracing::info!(
+        "Accepted host names: {}",
+        pools::host_names(host, &web_hosts)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let _process_guard = conductor_core::process_registry::register_or_warn(
         conductor_core::process_registry::ProcessKind::Web,
     );

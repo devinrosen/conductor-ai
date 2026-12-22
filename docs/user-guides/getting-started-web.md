@@ -148,7 +148,7 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 - **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes (`error`).
 - **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
-- **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. Behind a proxy, [list the proxy's name](#allow-the-tailscale-name-for-the-pool-routes).
+- **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. This machine's Tailscale names are accepted automatically; behind another proxy, [list the proxy's name](#host-names-for-the-pool-routes).
 
 ## Upgrading to 0.30.0
 
@@ -200,16 +200,31 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 > alias tailscale="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 > ```
 
-### Allow the Tailscale name for the pool routes
+### Host names for the pool routes
 
-`tailscale serve` passes your Tailscale hostname on, and the [pool routes](#the-pools) (`/api/pools`) answer only under names they know: `localhost`, `127.0.0.1`, `[::1]` and the address in `CONDUCTOR_HOST`. Add the hostname to `~/.conductor/config.toml`, without `https://`, and restart conductor-web:
+<a id="allow-the-tailscale-name-for-the-pool-routes"></a>
+
+The [pool routes](#the-pools) (`/api/pools` and `/api/pool-assignments`) answer only under names they know: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[web] hosts`. Under another name they answer 403 with the code `foreign_host`, and a `message` that names the host to add. The other routes don't check the name.
+
+**Tailscale names are added for you.** When conductor-web starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, conductor-web starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart conductor-web.
+
+**The start log lists every accepted name** in one line, `Accepted host names: …`. Check a 403 against it.
+
+**Other names go in `[web] hosts`.** For a proxy that passes on a name of its own, such as Caddy, or a custom name, add it to `~/.conductor/config.toml`, without `https://`, and restart conductor-web:
 
 ```toml
 [web]
-hosts = ["mac.example.ts.net"]
+hosts = ["proxy.example.com"]
 ```
 
-Without it these routes answer 403 with the code `foreign_host`, and a `message` that names the host to add. The other routes don't check the name. An entry that can't be a host name stops conductor-web at its start. The same goes for any other proxy that passes its own name on, such as Caddy. With `CONDUCTOR_HOST=0.0.0.0`, list the names and addresses your devices use.
+An entry that can't be a host name stops conductor-web at its start. With `CONDUCTOR_HOST=0.0.0.0`, list any other names and addresses your devices use.
+
+**To turn the Tailscale lookup off,** set `tailscale_hosts = false` and restart conductor-web:
+
+```toml
+[web]
+tailscale_hosts = false
+```
 
 To stop serving:
 

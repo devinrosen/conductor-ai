@@ -434,17 +434,33 @@ pub struct Config {
 ///
 /// ```toml
 /// [web]
-/// hosts = ["mac.example.ts.net"]
+/// hosts = ["proxy.example.com"]
+/// tailscale_hosts = false
 /// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebConfig {
-    /// More host names under which the pool routes (`/api/pools`) answer, such as the name that
-    /// `tailscale serve` gives this machine. Always allowed: `localhost`, `127.0.0.1`, `[::1]`
-    /// and the address the server is bound to. A name or address as in a URL, without a scheme;
-    /// with a port, only that port. Under another name the routes answer 403, which keeps a web
-    /// page that points its own domain at this machine out.
+    /// More host names under which the pool routes (`/api/pools`) answer, such as a proxy's or a
+    /// custom name. Always allowed: `localhost`, `127.0.0.1`, `[::1]`, the address the server is
+    /// bound to and, unless `tailscale_hosts` is off, this machine's Tailscale name and tailnet
+    /// IPs. A name or address as in a URL, without a scheme; with a port, only that port. Under
+    /// another name the routes answer 403, which keeps a web page that points its own domain at
+    /// this machine out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
+    /// Whether the server, when it starts, adds this machine's Tailscale MagicDNS name and
+    /// tailnet IPs (from `tailscale status --json`) to the host names the pool routes answer
+    /// under. Default `true`. Without a working `tailscale` nothing is added.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub tailscale_hosts: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            tailscale_hosts: true,
+        }
+    }
 }
 
 /// `[repos.<slug>]` in `~/.conductor/config.toml`: settings the user makes for one
@@ -1005,6 +1021,10 @@ fn default_stale_workflow_minutes() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn default_auto_resume_limit() -> u32 {
@@ -2254,6 +2274,15 @@ mod tests {
         // Browser push is gone; its section may still be there.
         let config = load_text("[web.push]\nvapid_subject = \"mailto:me\"\n").unwrap();
         assert!(config.web.hosts.is_empty());
+    }
+
+    #[test]
+    fn web_tailscale_hosts_is_on_by_default_and_can_be_turned_off() {
+        assert!(load_text("").unwrap().web.tailscale_hosts);
+        assert!(Config::default().web.tailscale_hosts);
+        assert!(WebConfig::default().tailscale_hosts);
+        let config = load_text("[web]\ntailscale_hosts = false\n").unwrap();
+        assert!(!config.web.tailscale_hosts);
     }
 
     #[test]

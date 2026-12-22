@@ -270,6 +270,40 @@ async fn another_host_name_needs_web_hosts() {
     assert_eq!(db.agent_places(), 3);
 }
 
+/// With `tailscale status --json` naming this machine, the pool routes answer under that name
+/// without a `[web] hosts` entry, and still refuse another one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_tailscale_name_needs_no_web_hosts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("tailscale");
+    let status = format!(
+        r#"{{"Self": {{"DNSName": "{TAILSCALE_HOST}.", "TailscaleIPs": ["100.64.0.1"]}}}}"#
+    );
+    std::fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{status}\nEOF\n")).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let web = conductor_core::config::WebConfig::default();
+    let hosts = conductor_web::tailscale::accepted_hosts(&web, &stub).await;
+    assert_eq!(hosts, [TAILSCALE_HOST, "100.64.0.1"]);
+
+    let db = Db::new();
+    let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let addr = db.serve(&hosts, None).await;
+    let get = |host: &'static str| {
+        let request = reqwest::Client::new().get(format!("http://{addr}/api/pools"));
+        request.header("host", host).send()
+    };
+    let response = get(TAILSCALE_HOST).await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let response = get("evil.example").await.unwrap();
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "foreign_host");
+}
+
 #[tokio::test]
 async fn only_the_pool_paths_are_runkons() {
     let db = Db::new();

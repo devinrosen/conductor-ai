@@ -11,6 +11,7 @@ pub mod pool_assignments;
 pub mod pools;
 pub mod routes;
 pub mod state;
+pub mod tailscale;
 
 #[cfg(test)]
 pub mod test_helpers;
