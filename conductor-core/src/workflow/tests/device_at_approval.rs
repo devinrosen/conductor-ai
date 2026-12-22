@@ -546,10 +546,7 @@ fn quick_fix_pr_defers_its_review_fix_verify_and_reviews_a_device_fix_itself() {
     // The pre-PR verify runs all four stages.
     assert!(src.contains("call workflow verify script fmt-fix {"));
     assert!(src.contains(DEFERRED_VERIFY));
-    let child = pos(
-        &src,
-        "call workflow verify-at-approval-review {",
-    );
+    let child = pos(&src, "call workflow verify-at-approval-review {");
     assert!(child < pos(&src, "call workflow hook-after-iterate"));
     assert!(child > pos(&src, DEFERRED_VERIFY));
 }
