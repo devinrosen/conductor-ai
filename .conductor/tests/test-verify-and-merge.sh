@@ -1373,6 +1373,34 @@ run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 0
 assert_marker needs_rereview
 
+case_begin "sign-off rule: a commit that changes verify.toml's [review] table needs a person (#4082)"
+new_commit_case
+commit_file "$repo" .conductor/verify.toml $'[review]\ncode_extensions = ["rs"]\n' "review table" && git push -q origin feature
+fix=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$fix\""
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+assert_stderr_contains ".conductor/verify.toml"
+
+case_begin "sign-off rule: a commit that changes only verify.toml's [path_tests] keeps the sign-off (#4082)"
+new_commit_case
+commit_file "$repo" .conductor/verify.toml $'[path_tests]\n"docs/" = { cli = "binary(cli_tests)" }\n' "path tests" && git push -q origin feature
+fix=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$fix\""
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+
+case_begin "sign-off rule: a verify.toml that doesn't parse counts as changed (#4082)"
+new_commit_case
+commit_file "$repo" .conductor/verify.toml $'[review\n' "broken" && git push -q origin feature
+fix=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$fix\""
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains ".conductor/verify.toml"
+
 case_begin "sign-off rule: a new non-pipeline commit keeps the sign-off, and the recheck passes on a withheld review"
 new_commit_case
 echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
