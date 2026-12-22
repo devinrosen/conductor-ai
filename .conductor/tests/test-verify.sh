@@ -302,6 +302,28 @@ else
   assert_context_contains "install conductor 0.38.0 or later"
 fi
 
+case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
+new_repo "$PASSING"
+BROKEN_CONDUCTOR=$(scratch_dir)
+cat > "$BROKEN_CONDUCTOR/conductor" <<'SHIM'
+#!/usr/bin/env bash
+echo "error: database schema is newer than this binary" >&2
+exit 1
+SHIM
+chmod +x "$BROKEN_CONDUCTOR/conductor"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$BROKEN_CONDUCTOR/conductor"
+assert_exit 0
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("database schema is newer")'
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("older than 0.38.0") | not'
+
+case_begin "a missing conductor binary is named in the verify runner check"
+new_repo "$PASSING"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="/nonexistent/no-such-conductor"
+assert_exit 0
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("/nonexistent/no-such-conductor") and contains("was not found")'
+
 # --- the real database (#3469) -------------------------------------------------
 
 case_begin "static validate runs in the caller's home and leaves an older-schema database unchanged"

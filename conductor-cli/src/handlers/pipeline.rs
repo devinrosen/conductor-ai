@@ -955,71 +955,31 @@ pub fn handle_verify_result(
     step: Option<String>,
     repo: Option<&Path>,
 ) -> Result<i32> {
-    use pipeline::verify_run::{result, schema, store};
     let root = verify_root(repo);
     let want: Option<pipeline::Stage> = stage.map(Into::into);
-    if action == VerifyResultAction::Record && want.is_none() {
+    let record = action == VerifyResultAction::Record;
+    if record && want.is_none() {
         eprintln!("`pipeline verify-result record` needs --stage: the stage the result is for");
         return Ok(2);
     }
-    let step = step
-        .unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
-    let source = schema::find_script("verify", &root).unwrap_or_else(|_| schema::ScriptSource {
-        shown: ".conductor/scripts/verify".to_string(),
-        layer: "unknown".to_string(),
-        path: None,
-    });
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
         .context("could not read the verify result from stdin")?;
-    let json = result::flow_output_json(&input);
-    let value: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!(
-                "verify result from {} is not JSON (or a FLOW_OUTPUT block holding JSON): {e}",
-                source.describe()
-            );
-            return Ok(1);
-        }
-    };
-    if let Err(m) = schema::check_result(&value, &source, &step, want) {
-        eprintln!("{m}");
-        return Ok(1);
-    }
-    if let (VerifyResultAction::Record, Some(stage)) = (action, want) {
-        let r: result::VerifyResult = match serde_json::from_value(value) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("verify result from {}: {e}", source.describe());
-                return Ok(1);
+    match pipeline::verify_run::record_result(&root, &input, want, step.as_deref(), record) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("WARNING: {w}");
             }
-        };
-        let head = git_head_of(&root);
-        let clean = !r.tested_sha.is_empty() && r.tested_sha == head;
-        match store::Store::open(&root) {
-            Some(st) => {
-                if let Err(e) = st.write(&head, stage, &r, clean) {
-                    eprintln!("WARNING: could not keep the {stage} result: {e}");
-                }
+            if record {
+                print!("{input}");
             }
-            None => eprintln!("WARNING: not in a git repo; the {stage} result is not kept"),
+            Ok(0)
         }
-        print!("{input}");
+        Err(m) => {
+            eprintln!("{m}");
+            Ok(1)
+        }
     }
-    Ok(0)
-}
-
-/// HEAD of the repo at `root`, "" when git can't tell.
-fn git_head_of(root: &Path) -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
 }
 
 /// The prior_contexts text: `--input` (a file, or `-` for stdin), else $PRIOR_CONTEXTS

@@ -132,7 +132,9 @@ pub fn load_avg_1m() -> String {
         .unwrap_or_default()
 }
 
-fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
+/// Run git in `repo` and return its trimmed stdout, `None` when it fails: the one helper
+/// for every git call of the runner, its store and the CLI.
+pub fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(repo)
@@ -144,8 +146,53 @@ fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// HEAD, "" outside git.
-fn head_sha(repo: &Path) -> String {
+pub fn head_sha(repo: &Path) -> String {
     git_out(repo, &["rev-parse", "HEAD"]).unwrap_or_default()
+}
+
+/// Check a verify result (`input`: JSON or text holding a FLOW_OUTPUT block) against the
+/// schema of `verify` as `root` resolves it and, when `want` is set, its `stage`; with
+/// `record` also keep it as `want`'s result for HEAD. `Err` is the message to print (the
+/// result doesn't fit); `Ok` holds the warnings (the result couldn't be kept).
+pub fn record_result(
+    root: &Path,
+    input: &str,
+    want: Option<Stage>,
+    step: Option<&str>,
+    record: bool,
+) -> Result<Vec<String>, String> {
+    let step = step
+        .map(str::to_string)
+        .unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
+    let source = schema::find_script("verify", root).unwrap_or_else(|_| schema::ScriptSource {
+        shown: ".conductor/scripts/verify".to_string(),
+        layer: "unknown".to_string(),
+        path: None,
+    });
+    let value: serde_json::Value =
+        serde_json::from_str(result::flow_output_json(input)).map_err(|e| {
+            format!(
+                "verify result from {} is not JSON (or a FLOW_OUTPUT block holding JSON): {e}",
+                source.describe()
+            )
+        })?;
+    schema::check_result(&value, &source, &step, want)?;
+    let mut warnings = Vec::new();
+    if let (true, Some(stage)) = (record, want) {
+        let r: VerifyResult = serde_json::from_value(value)
+            .map_err(|e| format!("verify result from {}: {e}", source.describe()))?;
+        let head = head_sha(root);
+        let clean = !r.tested_sha.is_empty() && r.tested_sha == head;
+        match Store::open(root) {
+            Some(st) => {
+                if let Err(e) = st.write(&head, stage, &r, clean) {
+                    warnings.push(format!("could not keep the {stage} result: {e}"));
+                }
+            }
+            None => warnings.push(format!("not in a git repo; the {stage} result is not kept")),
+        }
+    }
+    Ok(warnings)
 }
 
 /// The commit under test (#4022): HEAD at the start, and whether the tracked files were clean
@@ -346,7 +393,10 @@ fn config_error(
     );
     if let (Some(stage), false) = (opts.stage, opts.summary) {
         if let Some(store) = Store::open(&opts.repo) {
-            let _ = store.write(&tested.sha, stage, &result, !common.tested_sha.is_empty());
+            if let Err(e) = store.write(&tested.sha, stage, &result, !common.tested_sha.is_empty())
+            {
+                eprintln!("WARNING: could not keep the {stage} result: {e}");
+            }
         }
     }
     VerifyOutcome::Result(Box::new(result))
@@ -536,7 +586,14 @@ impl Run<'_> {
     fn exec(&mut self, spec: &Spec) -> Ended {
         let ended = exec::run(spec).unwrap_or_else(|e| {
             let (Capture::Merged(p) | Capture::Split { err: p, .. }) = &spec.capture;
-            let _ = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program));
+            if let Err(we) = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program))
+            {
+                eprintln!(
+                    "WARNING: `{}` could not run ({e}), and the reason could not be kept in {}: {we}",
+                    spec.program,
+                    p.display()
+                );
+            }
             Ended::NotStarted
         });
         if ended == Ended::Cancelled || exec::cancelled() {

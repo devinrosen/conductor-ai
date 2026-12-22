@@ -857,3 +857,17 @@ fn schema_changes_name_each_store_that_moved() {
         "{summary}"
     );
 }
+
+#[test]
+fn record_result_refuses_input_that_is_not_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::record_result(dir.path(), "not json", None, None, false).unwrap_err();
+    assert!(err.contains("is not JSON"), "{err}");
+}
+
+#[test]
+fn record_result_refuses_json_that_misses_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::record_result(dir.path(), "{}", None, Some("verify"), false).unwrap_err();
+    assert!(err.contains("verify"), "{err}");
+}

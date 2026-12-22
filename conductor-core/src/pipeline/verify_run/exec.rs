@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 
 /// The most bytes of one stream kept in its spool file.
 pub const SPOOL_CAP: u64 = 64 * 1024 * 1024;
+/// The start of the last line of a spool file whose copy failed.
+pub const OUTPUT_ERROR_MARKER: &str = "[verify: output incomplete:";
+
 /// The last line of a spool file whose stream went over [`SPOOL_CAP`].
 pub const TRUNCATED_MARKER: &str = "[output truncated after 64 MiB]";
 /// How long a command has after SIGTERM before SIGKILL.
@@ -185,22 +188,34 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// Copy `from` into `to` up to [`SPOOL_CAP`] bytes, dropping the rest, and end the file with
-/// [`TRUNCATED_MARKER`] when anything was dropped. Returns when `from` reaches EOF.
+/// [`TRUNCATED_MARKER`] when anything was dropped. A read or write error ends the copy and is
+/// recorded as a marker line (and on stderr when even that can't be written), so the readers
+/// don't take partial output for the whole. Returns when `from` reaches EOF.
 fn drain(mut from: File, mut to: File) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut kept: u64 = 0;
     let mut dropped = false;
+    let mut failed: Option<String> = None;
     loop {
         let n = match from.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => {
+                failed = Some(format!("could not read the command's output: {e}"));
+                break;
+            }
         };
         let room = SPOOL_CAP.saturating_sub(kept) as usize;
         let take = n.min(room);
-        if take > 0 && to.write_all(&buf[..take]).is_ok() {
-            kept += take as u64;
+        if take > 0 {
+            match to.write_all(&buf[..take]) {
+                Ok(()) => kept += take as u64,
+                Err(e) => {
+                    failed = Some(format!("could not write the command's output: {e}"));
+                    break;
+                }
+            }
         }
         if take < n {
             dropped = true;
@@ -208,6 +223,12 @@ fn drain(mut from: File, mut to: File) {
     }
     if dropped {
         let _ = write!(to, "\n{TRUNCATED_MARKER}\n");
+    }
+    if let Some(why) = failed {
+        let line = format!("\n{OUTPUT_ERROR_MARKER} {why}]\n");
+        if to.write_all(line.as_bytes()).is_err() {
+            eprintln!("WARNING: verify: {why}");
+        }
     }
     let _ = to.flush();
 }
@@ -305,10 +326,14 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
             for (h, _) in drains {
                 let _ = h.join();
             }
-            let _ = std::fs::write(
-                &first_log,
-                format!("could not start `{}`: {e}\n", spec.program),
-            );
+            let reason = format!("could not start `{}`: {e}\n", spec.program);
+            if let Err(we) = std::fs::write(&first_log, &reason) {
+                eprintln!(
+                    "WARNING: {} (the reason could not be kept in {}: {we})",
+                    reason.trim_end(),
+                    first_log.display()
+                );
+            }
             return Ok(Ended::NotStarted);
         }
     };
@@ -324,7 +349,11 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
                 break Ended::Exited { code };
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(e) => {
+                eprintln!(
+                    "WARNING: verify: could not wait for `{}`: {e}",
+                    spec.program
+                );
                 let _ = child.wait();
                 break Ended::Exited { code: 1 };
             }
@@ -353,4 +382,34 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
         }
     }
     Ok(ended)
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_error_is_marked_in_the_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("out.log");
+        // Reading a directory fails (EISDIR) on unix after a successful open.
+        let from = File::open(dir.path()).unwrap();
+        drain(from, File::create(&spool).unwrap());
+        let text = std::fs::read_to_string(&spool).unwrap();
+        assert!(text.contains(OUTPUT_ERROR_MARKER), "{text}");
+        assert!(
+            text.contains("could not read the command's output"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_clean_copy_has_no_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in");
+        let spool = dir.path().join("out.log");
+        std::fs::write(&src, "hello\n").unwrap();
+        drain(File::open(&src).unwrap(), File::create(&spool).unwrap());
+        assert_eq!(std::fs::read_to_string(&spool).unwrap(), "hello\n");
+    }
 }

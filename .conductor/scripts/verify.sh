@@ -54,12 +54,44 @@ cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
 [ "${#cmd[@]}" -gt 0 ] || cmd=(conductor)
 
-# has_verify CMD... — succeeds when CMD has `pipeline verify`.
-has_verify() {
-  "$@" pipeline verify --help > /dev/null 2>&1
+# runner_fail MSG — the result when the command can't run verify: one failing `verify runner`
+# check carrying MSG, exit 0 as for any failed check.
+runner_fail() {
+  echo "<<<FLOW_OUTPUT>>>"
+  jq -cn --arg msg "$1" --arg stage "${VERIFY_STAGE:-all}" \
+    '{markers: ["has_failures"], context: ("FAIL:\n[verify runner (0 s)] " + $msg),
+      passed: false, checks: [{name: "verify runner", status: "fail", summary: $msg, seconds: 0}],
+      smokes: [], failures: ["verify runner"], failure_count: 1, leaky: [], fix_checks: "",
+      tested_sha: "", load_at_start: "", stage: $stage, stages: []}'
+  echo "<<<END_FLOW_OUTPUT>>>"
 }
 
-if ! has_verify "${cmd[@]}"; then
+# has_verify CMD... — 0 when CMD has `pipeline verify`; 1 when its clap says the subcommand is
+# unknown (conductor older than 0.38.0); 2 for any other failure (a missing binary, a schema
+# refusal, a crash), with the captured output in PROBE_ERR.
+PROBE_ERR=""
+has_verify() {
+  if ! command -v "$1" > /dev/null 2>&1; then
+    PROBE_ERR="\`$1\` was not found; install conductor (./install-cli.sh) or point VERIFY_CONFIG_CONDUCTOR at one"
+    return 2
+  fi
+  local out rc=0
+  out=$("$@" pipeline verify --help 2>&1) || rc=$?
+  [ "${rc}" -ne 0 ] || return 0
+  case "${out}" in
+    *"unrecognized subcommand"*) return 1 ;;
+  esac
+  PROBE_ERR="\`$*\` failed probing for \`pipeline verify\` (exit ${rc}): ${out:0:500}"
+  return 2
+}
+
+has_verify "${cmd[@]}"
+probe=$?
+if [ "${probe}" -eq 2 ]; then
+  echo "verify: ${PROBE_ERR}" >&2
+  runner_fail "${PROBE_ERR}"
+  exit 0
+elif [ "${probe}" -eq 1 ]; then
   found=""
   if [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
     for cand in ${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}; do
@@ -75,14 +107,7 @@ if ! has_verify "${cmd[@]}"; then
     echo "WARNING: \`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0); running ${legacy}" >&2
     exec bash "${legacy}" "$@"
   else
-    msg="\`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0), which runs verify's checks; install conductor 0.38.0 or later (./install-cli.sh), or point VERIFY_CONFIG_CONDUCTOR at one"
-    echo "<<<FLOW_OUTPUT>>>"
-    jq -cn --arg msg "${msg}" --arg stage "${VERIFY_STAGE:-all}" \
-      '{markers: ["has_failures"], context: ("FAIL:\n[verify runner (0 s)] " + $msg),
-        passed: false, checks: [{name: "verify runner", status: "fail", summary: $msg, seconds: 0}],
-        smokes: [], failures: ["verify runner"], failure_count: 1, leaky: [], fix_checks: "",
-        tested_sha: "", load_at_start: "", stage: $stage, stages: []}'
-    echo "<<<END_FLOW_OUTPUT>>>"
+    runner_fail "\`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0), which runs verify's checks; install conductor 0.38.0 or later (./install-cli.sh), or point VERIFY_CONFIG_CONDUCTOR at one"
     exit 0
   fi
 fi

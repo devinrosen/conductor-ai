@@ -44,15 +44,7 @@ impl Store {
     /// The store of the repo or worktree at `repo` (`git rev-parse --absolute-git-dir`), `None`
     /// outside git.
     pub fn open(repo: &Path) -> Option<Store> {
-        let out = std::process::Command::new("git")
-            .args(["rev-parse", "--absolute-git-dir"])
-            .current_dir(repo)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let dir = super::git_out(repo, &["rev-parse", "--absolute-git-dir"])?;
         (!dir.is_empty()).then(|| Store {
             root: PathBuf::from(dir).join(DIR),
         })
