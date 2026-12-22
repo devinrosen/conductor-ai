@@ -1,0 +1,19 @@
+{
+  "checks": [
+    {
+      "name": "test: sh none.sh",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    }
+  ],
+  "context": "PASS: test: sh none.sh.",
+  "failure_count": 0,
+  "failures": [],
+  "fix_checks": "- Failing test: `sh none.sh`, narrowed to that one test (skip it when the runner can't select one)",
+  "leaky": [],
+  "markers": [],
+  "passed": true,
+  "smokes": [],
+  "tested_sha": "SHA"
+}

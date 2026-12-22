@@ -1,0 +1,47 @@
+{
+  "checks": [
+    {
+      "name": "cargo build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "cargo clippy -p app",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "no warnings"
+    },
+    {
+      "name": "cargo fmt",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "cargo nextest -p app",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "2 tests run: 2 passed, 0 skipped"
+    },
+    {
+      "name": "flaky tests",
+      "seconds": 0,
+      "status": "fail",
+      "summary": "1 of 1 changed tests failed rerun 2 of 5"
+    }
+  ],
+  "context": "FAIL:\n[flaky tests] 1 of 1 changed tests failed rerun 2 of 5\nFlaky tests (passed the first run, failed a rerun):\napp tests::new_test\nthread 'tests::new_test' panicked at app/src/lib.rs:12:9:\nassertion `left == right` failed\n\nPASS: cargo build, cargo clippy -p app, cargo fmt, cargo nextest -p app.",
+  "failure_count": 1,
+  "failures": [
+    "flaky tests: app tests::new_test"
+  ],
+  "fix_checks": "- Compile error: `cargo build`\n- Clippy error: `cargo clippy -p <crate> --all-targets -- -D warnings`, for the crate the error is in\n- Failing test: `cargo nextest run -p <crate> <features> <test name>`, with `<features>` the crate's line below (none when it has no line)\n  - app: `--features test-helpers`",
+  "leaky": [],
+  "markers": [
+    "has_failures"
+  ],
+  "passed": false,
+  "smokes": [],
+  "tested_sha": "SHA"
+}

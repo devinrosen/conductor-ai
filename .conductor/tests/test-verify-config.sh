@@ -709,4 +709,28 @@ probe_env = { CARGO_TARGET_DIR = "target" }' 'vc_load; echo "rc=$?"; echo "$VC_E
 assert_eq 'rc=1
 .conductor/verify.toml:2: unknown key `probe_env` in [acceptance]' "$STDOUT" "unknown key"
 
+# --- the stage runner's keys (#4114): the shell variables stay as they were ----------------
+
+case_begin "vc_load: the stage runner's keys leave the shell variables unchanged"
+lc '[commands]
+build = "make"
+test = ["make test", { run = "make slow", reader = "exit-code", timeout = 60 }]
+lint = ["make lint"]
+device = ["make ui"]
+
+[stages]
+order = ["lint", "build", "test", "device"]
+
+[[test_when]]
+paths = ["ios/**"]
+run = "make ui-smoke"
+stage = "device"' 'vc_load; echo "rc=$? mode=$VC_COMMAND_MODE build=[$VC_CMD_BUILD] lint=[$VC_CMD_LINT]"'
+assert_eq "rc=0 mode=1 build=[make] lint=[make lint]" "$STDOUT" "new keys"
+
+case_begin "vc_load: an unknown stage is a config error naming the line"
+lc '[stages]
+order = ["lint", "build", "tests", "device"]' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq 'rc=1
+.conductor/verify.toml:2: unknown stage `tests` in [stages] order; the stages are lint, build, test and device' "$STDOUT" "unknown stage"
+
 finish
