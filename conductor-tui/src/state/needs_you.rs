@@ -151,6 +151,10 @@ pub fn resource_summary(waits: &[ResourceWait], now: DateTime<Utc>) -> Option<St
             "retrying",
             count(|w| matches!(w, ResourceWait::TransientRetry { .. })),
         ),
+        (
+            "base conflict",
+            count(|w| matches!(w, ResourceWait::BaseConflict { .. })),
+        ),
     ];
     let mut parts: Vec<String> = counted
         .iter()

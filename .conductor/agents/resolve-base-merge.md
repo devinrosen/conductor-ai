@@ -13,7 +13,8 @@ The base branch is `{{base_branch}}`.
 
 Rules:
 - **Merge, never rebase.** Don't amend, squash or force-push, and don't run `git pull` or `git fetch`. The result must be exactly one new commit, a merge of `origin/{{base_branch}}` into the current head.
-- **Change only the files that conflict.** If the two sides no longer fit together somewhere else (a renamed function, a changed signature), change another file only where the code wouldn't build otherwise, and say so in your context.
+- **Change only the files that conflict.** If the two sides no longer fit together somewhere else (a renamed function, a changed signature), change another file only where the code wouldn't build otherwise, and say so in your context. The renumbering under *Migration versions* is the other exception.
+- **Migration versions.** When both sides add a migration with the same version, the base keeps its version: the migration already on `origin/{{base_branch}}` stays as it is. This branch's migration is renumbered to the next free version, the first one above every version on either side. Renumber it everywhere it is named, conflicting or not: the version constant, the migration's file or function name and the version it records, tests that assert the version or the version history, docs that list the versions, and changelog fragments. This holds for any versioned schema, not only conductor's own: numbered migration files, a schema-version constant such as runkon's `QUEUE_SCHEMA_VERSION`, or a `user_version` a store sets. Keep both migrations, and name the old and new version in your context.
 - **Don't push.** The next step checks the commit and pushes it. The result is then reviewed and verified again.
 
 Steps:
