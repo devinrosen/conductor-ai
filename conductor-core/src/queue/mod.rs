@@ -1,11 +1,13 @@
 //! The machine-wide milestone queue (#3494, part 1 of #3146).
 //!
 //! The queue is kept by runkon-queue, in its own tables of conductor's database (#3915). An item
-//! there is a ticket to take through three phases: a check that it is ready, its ticket run, and
-//! the merge of its PR. Which run works on an item, who may start next, the pools with their
-//! places, the pause and the runner's lease are runkon's. This module says what each of them
-//! means for a ticket, and shows the items as conductor's [`QueueItem`]s, whose shape hasn't
-//! changed.
+//! there is a ticket to take through four phases: a check that it is ready, its ticket run, the
+//! preparation of its PR off the merge lane (`prepare-merge`, #4217) and the merge of its PR
+//! (`merge-prepared`, the only run that holds the merge lane). A repo whose pipeline base has no
+//! `merge-prepared` skips the preparation and merges with `verify-and-merge` as before. Which run
+//! works on an item, who may start next, the pools with their places, the pause and the runner's
+//! lease are runkon's. This module says what each of them means for a ticket, and shows the items
+//! as conductor's [`QueueItem`]s.
 //!
 //! - [`commands`]: add, remove, clear, move and approve. [`store`] reads and writes the items.
 //! - [`readiness`]: whether a ticket's blockers are done, for the commands and the runner alike.
@@ -164,7 +166,14 @@ pub enum QueueState {
     Ready,
     Running,
     Gated,
+    /// The ticket run is done and its PR approved: it waits for `prepare-merge` to start, or (in
+    /// a repo whose pipeline base has no `merge-prepared`) for its `verify-and-merge`.
     Approved,
+    /// A `prepare-merge` run gets the approved PR ready to merge (#4217), off the merge lane. A
+    /// person gate during it shows as `gated`.
+    Preparing,
+    /// Prepared: no run is live, and the PR waits for its turn in the merge lane.
+    Prepared,
     Merging,
     Merged,
     /// Closed as already fixed (#3891): finished, with no PR merged. Counts as done for the
@@ -176,12 +185,14 @@ pub enum QueueState {
 }
 
 impl QueueState {
-    pub const ALL: [QueueState; 11] = [
+    pub const ALL: [QueueState; 13] = [
         QueueState::Pending,
         QueueState::Ready,
         QueueState::Running,
         QueueState::Gated,
         QueueState::Approved,
+        QueueState::Preparing,
+        QueueState::Prepared,
         QueueState::Merging,
         QueueState::Merged,
         QueueState::Closed,
@@ -197,6 +208,8 @@ impl QueueState {
             QueueState::Running => "running",
             QueueState::Gated => "gated",
             QueueState::Approved => "approved",
+            QueueState::Preparing => "preparing",
+            QueueState::Prepared => "prepared",
             QueueState::Merging => "merging",
             QueueState::Merged => "merged",
             QueueState::Closed => "closed",
@@ -211,7 +224,28 @@ impl QueueState {
     pub fn is_active(self) -> bool {
         matches!(
             self,
-            QueueState::Running | QueueState::Gated | QueueState::Approved | QueueState::Merging
+            QueueState::Running
+                | QueueState::Gated
+                | QueueState::Approved
+                | QueueState::Preparing
+                | QueueState::Prepared
+                | QueueState::Merging
+        )
+    }
+
+    /// Waiting for its turn at the merge lane: `approved` or `prepared` (#4217).
+    pub fn awaits_merge(self) -> bool {
+        matches!(self, QueueState::Approved | QueueState::Prepared)
+    }
+
+    /// Past its ticket run and not merged yet: `approved`, `preparing`, `prepared` or `merging`.
+    pub fn is_finishing(self) -> bool {
+        matches!(
+            self,
+            QueueState::Approved
+                | QueueState::Preparing
+                | QueueState::Prepared
+                | QueueState::Merging
         )
     }
 
@@ -366,8 +400,12 @@ pub struct QueueItem {
     pub parked_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    /// The `verify-and-merge` run for the item's PR (the merge lane, #3496).
+    /// The run that merges the item's PR in the merge lane (#3496): its `merge-prepared` run, or
+    /// its `verify-and-merge` run in a repo whose pipeline base has no `merge-prepared`.
     pub merge_run_id: Option<String>,
+    /// The `prepare-merge` run that got the item's PR ready to merge, off the merge lane
+    /// (#4217). Kept while the item is `prepared` and `merging`.
+    pub prepare_run_id: Option<String>,
     pub sign_off: Option<SignOff>,
     /// The lane that parked the item; `None` unless it is parked (or a legacy `failed` row).
     pub parked_from: Option<ParkedFrom>,
@@ -412,6 +450,26 @@ impl QueueItem {
     /// `<repo-slug>#<source-id>`, the form `resolve_item` accepts.
     pub fn label(&self) -> String {
         format!("{}#{}", self.repo_slug, self.ticket_source_id)
+    }
+
+    /// The run a `gated` item waits in: its `prepare-merge` run once it has one (a gate during
+    /// prepare, #4217), else its ticket run.
+    pub fn gated_run_id(&self) -> Option<&str> {
+        self.prepare_run_id
+            .as_deref()
+            .or(self.workflow_run_id.as_deref())
+    }
+
+    /// The run a `running`, `gated`, `preparing` or `merging` item is on, which the runner
+    /// watches. `None` for any other state.
+    pub fn own_run_id(&self) -> Option<&str> {
+        match self.state {
+            QueueState::Merging => self.merge_run_id.as_deref(),
+            QueueState::Preparing => self.prepare_run_id.as_deref(),
+            QueueState::Running => self.workflow_run_id.as_deref(),
+            QueueState::Gated => self.gated_run_id(),
+            _ => None,
+        }
     }
 
     /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
@@ -708,6 +766,27 @@ fn merge_def(
     item: &QueueItem,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
     item_workflow_def(conn, config, item, runner::MERGE_WORKFLOW)
+}
+
+/// Whether the queue prepares `item`'s PR with `prepare-merge` and merges it with
+/// `merge-prepared` (#4217): `merge-prepared` loads from the item's layers. A pipeline base
+/// before the split (#4216) has none, and its items merge with `verify-and-merge` as before. A
+/// `merge-prepared` that is there but broken counts: its launch reports it.
+pub(crate) fn uses_split(conn: &Connection, config: &Config, item: &QueueItem) -> Result<bool> {
+    let repo = find_repo(conn, config, &item.repo_slug)?;
+    let worktree_path = match item_worktree(conn, config, item)? {
+        Some(wt) => wt.path,
+        None => repo.local_path.clone(),
+    };
+    match crate::workflow::load_def_for_validation(
+        &worktree_path,
+        &repo.local_path,
+        runner::MERGE_PREPARED_WORKFLOW,
+    ) {
+        Ok(_) => Ok(true),
+        Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => Ok(false),
+        Err(_) => Ok(true),
+    }
 }
 
 /// The definition of workflow `name` as the queue runs it for `item`: its worktree's, or the
@@ -1185,7 +1264,11 @@ pub struct QueueStatusItem {
     /// already fixed (`already_fixed` is set), whose check found it not ready (`check.state` is
     /// `held`) or whose PR is held for a person to merge (`parked_from` is `merge` and
     /// `parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
-    /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,
+    /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. An
+    /// `approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the
+    /// merge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without
+    /// `merge-prepared` goes from `approved` straight to `merging`. Clients should show a state
+    /// they don't know as running. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,
     /// waits at a gate. Once the gate is answered (approved, or rejected with another round) the
     /// runner makes it `running` at its next poll, also when the run then waits for a free slot
     /// (`waiting_for_slot` is set).
@@ -1213,11 +1296,16 @@ pub struct QueueStatusItem {
     pub worktree_id: Option<String>,
     pub pr_number: Option<i64>,
     pub parked_reason: Option<String>,
-    /// The `verify-and-merge` run for the item's PR.
+    /// The run that merges the item's PR: `merge-prepared`, or `verify-and-merge` in a repo
+    /// without it.
     pub merge_run_id: Option<String>,
-    /// The status of the item's own run (#3951): its `verify-and-merge` run (`merge_run_id`)
-    /// while `merging`, else `workflow_run_id`'s, for a `running`, `merging` or `gated` item;
-    /// `null` for any other state. Read from the run each time. Only the queue runner changes
+    /// The `prepare-merge` run that readied the item's PR to merge, off the merge lane (#4217);
+    /// `null` in a repo without `merge-prepared`, and until the item is `preparing`.
+    pub prepare_run_id: Option<String>,
+    /// The status of the item's own run (#3951): its merge run (`merge_run_id`) while
+    /// `merging`, its `prepare-merge` run (`prepare_run_id`) while `preparing`, else
+    /// `workflow_run_id`'s, for a `running` item and for a `gated` one (whose gate may be in its
+    /// `prepare-merge` run); `null` for any other state. Read from the run each time. Only the queue runner changes
     /// `state`, so the two can disagree until it runs again: a terminal `run_status`
     /// (`completed`, `failed`, `cancelled`, `stopped`) on a `running`, `merging` or `gated`
     /// item, or `running` on a `gated` item whose gate was answered, means the runner hasn't
@@ -1444,6 +1532,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             created_at,
             updated_at,
             merge_run_id,
+            prepare_run_id,
             sign_off,
             parked_from,
             parked_on,
@@ -1476,6 +1565,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             pr_number,
             parked_reason,
             merge_run_id,
+            prepare_run_id,
             run_status: run_status.clone(),
             delayed_step: delayed_step.as_ref().map(QueueStatusDelay::from),
             sign_off,

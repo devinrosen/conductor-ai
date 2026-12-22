@@ -14,8 +14,13 @@
 //! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
 //! 7. The base checks after a merge go on (#3934).
 //! 8. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
+//! 9. Each approved item goes to the phase its repo merges with (#4217): `prepare` where the
+//!    pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An item
+//!    stored before the `prepare` phase is moved into it. A PR that `merge-prepared` sent back
+//!    goes back to `prepare`, should the host not have moved it as it parked.
 //!
-//! After it: base checks are queued for the merges it recorded, what the poll found of each item's
+//! After it: the approved items are put in their phase again (9), as the poll moves items on,
+//! then base checks are queued for the merges it recorded, what the poll found of each item's
 //! blockers is stored for the readers that may not ask GitHub, and the two notices about the whole
 //! queue go out. The runner's notes for `queue status` are written last.
 
@@ -30,8 +35,10 @@ use runkon_queue::{
 use rusqlite::Connection;
 
 use super::host::{host_error, ConductorQueueHost, Snapshot};
-use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, RUN_PHASE};
-use super::mapping::RunkonItem;
+use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
+use super::mapping::{
+    add_prepare, drop_prepare, has_prepare, is_sent_back, send_back_to_prepare, RunkonItem,
+};
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
@@ -164,8 +171,25 @@ fn runs_of(view: &QueueItem) -> PhaseRuns {
     PhaseRuns {
         check: view.check.as_ref().and_then(|c| c.run_id.clone()),
         run: view.workflow_run_id.clone(),
+        prepare: view.prepare_run_id.clone(),
         merge: view.merge_run_id.clone(),
     }
+}
+
+/// Whether `item` waits in phase `name` with no run, nothing to resume and no `retry --after`.
+fn waits_in(item: &RunkonItem, name: &str) -> bool {
+    item.after.is_none()
+        && !item.is_parked()
+        && matches!(
+            &item.phase,
+            PhaseState::InPhase {
+                name: phase,
+                step: PhaseStep::Waiting,
+                run_id: None,
+                resume: None,
+                ..
+            } if phase.as_str() == name
+        )
 }
 
 /// What one [`QueueDriver::poll`] did.
@@ -237,7 +261,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 8] = [
+        let before: [(&str, Pass); 9] = [
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -261,6 +285,10 @@ impl QueueDriver {
                 "taking runs that are gone out of line",
                 Self::drop_dead_waiters,
             ),
+            (
+                "putting the approved items in their phase",
+                Self::align_plans,
+            ),
         ];
         for (what, pass) in before {
             if let Err(e) = pass(self, &conn, now, &mut report) {
@@ -270,7 +298,11 @@ impl QueueDriver {
 
         report.poll = self.runner.poll_once(now)?;
 
-        let after: [(&str, Pass); 4] = [
+        let after: [(&str, Pass); 5] = [
+            (
+                "putting the approved items in their phase",
+                Self::align_plans,
+            ),
             ("queueing base checks", Self::queue_base_checks),
             ("storing which items are ready", Self::store_unblocked),
             (
@@ -503,9 +535,10 @@ impl QueueDriver {
                 .items
                 .iter()
                 .any(|other| other.id == after.item && other.is_done());
+            // `prepare-merge` and `verify-and-merge` bring the base in themselves.
             let merging = item
                 .next_phase()
-                .is_some_and(|phase| phase.as_str() == MERGE_PHASE);
+                .is_some_and(|phase| matches!(phase.as_str(), MERGE_PHASE | PREPARE_PHASE));
             if !done || merging || self.base_merged.contains(&(item.id, after.item)) {
                 continue;
             }
@@ -746,6 +779,70 @@ impl QueueDriver {
         Ok(())
     }
 
+    /// Put each approved item in the phase its repo merges with (#4217). The host holds an item in
+    /// the wrong one ([`ConductorQueueHost::may_start`]) until this moves it:
+    ///
+    /// - one waiting to prepare in a repo without `merge-prepared` waits to merge instead, with
+    ///   `verify-and-merge`, as before the split;
+    /// - one waiting to merge with no `prepare` phase in its plan (stored before it) in a repo
+    ///   with `merge-prepared` waits to prepare;
+    /// - one parked by a `merge-prepared` run that sent it back waits to prepare again.
+    fn align_plans(
+        &mut self,
+        conn: &Connection,
+        _now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            let change: fn(&mut RunkonItem) -> bool = if is_sent_back(item) {
+                send_back_to_prepare
+            } else if waits_in(item, PREPARE_PHASE) {
+                match host.has_split(conn, item) {
+                    Ok(false) => |item| {
+                        let ok = waits_in(item, PREPARE_PHASE);
+                        if ok {
+                            drop_prepare(item);
+                        }
+                        ok
+                    },
+                    Ok(true) => continue,
+                    Err(e) => {
+                        report.note(format!("reading {}'s merge workflows: {e}", view.label()));
+                        continue;
+                    }
+                }
+            } else if waits_in(item, MERGE_PHASE) && !has_prepare(item) {
+                match host.has_split(conn, item) {
+                    Ok(true) => |item| {
+                        let ok = waits_in(item, MERGE_PHASE) && !has_prepare(item);
+                        if ok {
+                            add_prepare(item);
+                            item.phase = PhaseState::in_phase(PREPARE_PHASE, PhaseStep::Waiting);
+                        }
+                        ok
+                    },
+                    Ok(false) => continue,
+                    Err(e) => {
+                        report.note(format!("reading {}'s merge workflows: {e}", view.label()));
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            };
+            let moved = host.update(&item.id, |item| {
+                change(item);
+                Ok(Vec::new())
+            });
+            if let Err(e) = moved {
+                report.note(format!("moving {} to its merge phase: {e}", view.label()));
+            }
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------------
     // After the poll
     // -----------------------------------------------------------------------------------
@@ -860,6 +957,12 @@ struct StoreHost<'a> {
     errors: Vec<String>,
 }
 
+/// Approved, or prepared off the merge lane (#4217): it merges at its turn, so a merge into its
+/// base is brought into it first.
+fn waits_for_merge(view: &QueueItem) -> bool {
+    view.state.awaits_merge()
+}
+
 impl StoreHost<'_> {
     fn item(&self, id: &str) -> HostResult<Option<(RunkonItem, QueueItem)>> {
         let Some(item) = self.host.get(&id.parse()?)? else {
@@ -869,13 +972,13 @@ impl StoreHost<'_> {
         Ok(Some((item, view)))
     }
 
-    /// Still approved, with a worktree, no live merge run and no rule that holds it for a person
-    /// to merge.
+    /// Still approved or prepared, with a worktree, no live merge run and no rule that holds it
+    /// for a person to merge.
     fn needs_check(&self, id: &str) -> HostResult<bool> {
         let Some((_, view)) = self.item(id)? else {
             return Ok(false);
         };
-        if view.state != QueueState::Approved || view.worktree_id.is_none() {
+        if !waits_for_merge(&view) || view.worktree_id.is_none() {
             return Ok(false);
         }
         if let Some(run_id) = view.merge_run_id.as_deref() {
@@ -895,7 +998,7 @@ impl StoreHost<'_> {
             return Ok(());
         };
         // Something else moved it while the check ran: where it is now decides.
-        if view.state != QueueState::Approved {
+        if !waits_for_merge(&view) {
             return Ok(());
         }
         let reason = park_reason(&view.base_branch, reason);

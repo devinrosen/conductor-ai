@@ -2444,7 +2444,9 @@ fn in_flight_says_whether_anything_is_still_under_way() {
     assert!(in_flight(&idle));
     assert!(in_flight(&pause(true)));
     assert!(!in_flight(&pause(false)));
-    // Not one whose merge is held after an item the pause keeps from starting.
+    // Not a prepared one whose merge is held after an item the pause keeps from starting (a
+    // merge hold holds only the merge: an approved item still prepares, #4217).
+    set_state(&f.conn, &first.id, QueueState::Prepared, None).unwrap();
     edit_item(&f.conn, &first.id, |item| {
         item.hold = Some(ItemHold {
             item_id: "other".into(),
@@ -2531,6 +2533,7 @@ fn status_json_has_exactly_these_keys() {
             "person_request",
             "position",
             "pr_number",
+            "prepare_run_id",
             "repo",
             "resume_from_step",
             "retry",
@@ -2627,7 +2630,14 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
     assert_eq!(labels(&report.removed), removed);
     assert_eq!(
         labels(&report.in_flight),
-        ["running", "gated", "approved", "merging"]
+        [
+            "running",
+            "gated",
+            "approved",
+            "preparing",
+            "prepared",
+            "merging"
+        ]
     );
     let left: Vec<QueueState> = list_items(&f.conn)
         .unwrap()
@@ -2640,6 +2650,8 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
             QueueState::Running,
             QueueState::Gated,
             QueueState::Approved,
+            QueueState::Preparing,
+            QueueState::Prepared,
             QueueState::Merging,
             QueueState::Merged,
             QueueState::Closed,

@@ -4,7 +4,7 @@
     "from_step": null,
     "issue_closed": false,
     "item_id": "<item alpha#15>",
-    "message": "Retrying alpha#15: verify-and-merge runs again. The queue runner picks it up at its next poll.",
+    "message": "Retrying alpha#15: prepare-merge runs again. The queue runner picks it up at its next poll.",
     "runner_running": true,
     "status": "retrying",
     "unparked": []

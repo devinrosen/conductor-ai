@@ -13,8 +13,9 @@ use runkon_queue::{
 };
 
 use super::runkon::item::{
-    plan, ticket_blockers, ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
+    plan, ticket_blockers, ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
 };
+use super::runkon::mapping::{add_prepare, has_prepare};
 use super::runner::{read_notes, runner_info, write_notes};
 use super::store::Stores;
 use super::{
@@ -59,10 +60,14 @@ pub fn insert_item(conn: &Connection, repo_id: &str, label: &str) -> String {
 }
 
 /// Queue a `pending` item `id` for the existing ticket `ticket_id` of `repo_id` onto `base`, at
-/// the end of the queue.
+/// the end of the queue. Its plan has no `prepare` phase: once approved it merges with
+/// `verify-and-merge` in one run, as in a repo without `merge-prepared` (#4217). Putting it in
+/// `preparing` or `prepared` ([`edit_item`]), or [`use_prepare_phase`], gives it the phase.
 pub fn insert_ticket_item(conn: &Connection, id: &str, repo_id: &str, ticket_id: &str, base: &str) {
     let payload = ConductorItem::new(repo_id, ticket_id, base, DEFAULT_WORKFLOW);
-    let item = NewItem::new(payload, plan(None))
+    let mut phases = plan(None);
+    phases.retain(|p| p.as_str() != PREPARE_PHASE);
+    let item = NewItem::new(payload, phases)
         .with_id(id.parse().unwrap())
         .depending_on(vec![ticket_blockers(ticket_id)])
         .with_max_attempts(MAX_ATTEMPTS)
@@ -106,19 +111,59 @@ pub fn edit_item_at(
         change(item);
         Ok(item.clone())
     })?;
+    // An item put where only the `prepare` phase leads gets that phase in its plan (#4217).
+    let prepares = matches!(edited.state, QueueState::Preparing | QueueState::Prepared)
+        || edited.prepare_run_id.is_some();
     // The mapping starts the phase of an item with no run again. A test may want it as it is in
     // the moment before its run is recorded.
     let phase = match edited.state {
-        QueueState::Running | QueueState::Gated if edited.workflow_run_id.is_none() => RUN_PHASE,
-        QueueState::Merging if edited.merge_run_id.is_none() => MERGE_PHASE,
-        _ => return Ok(()),
+        QueueState::Running | QueueState::Gated
+            if edited.workflow_run_id.is_none() && edited.prepare_run_id.is_none() =>
+        {
+            Some(RUN_PHASE)
+        }
+        QueueState::Preparing if edited.prepare_run_id.is_none() => Some(PREPARE_PHASE),
+        QueueState::Merging if edited.merge_run_id.is_none() => Some(MERGE_PHASE),
+        _ => None,
     };
+    if !prepares && phase.is_none() {
+        return Ok(());
+    }
     let step = match edited.state {
         QueueState::Gated => PhaseStep::Gated { gate: None },
         _ => PhaseStep::Running,
     };
     stores.update(item_id, now, |item| {
-        item.phase = PhaseState::in_phase(phase, step.clone());
+        if prepares {
+            add_prepare(item);
+        }
+        if let Some(phase) = phase {
+            item.phase = PhaseState::in_phase(phase, step.clone());
+        }
+        Ok(())
+    })
+}
+
+/// Give the item `item_id` the `prepare` phase (#4217), as an item queued in a repo with
+/// `merge-prepared` has: once approved it prepares with `prepare-merge`, then merges with
+/// `merge-prepared`. An `approved` item waits to prepare.
+pub fn use_prepare_phase(conn: &Connection, item_id: &str) -> Result<()> {
+    Stores::on(conn)?.update(item_id, Utc::now(), |item| {
+        if has_prepare(item) {
+            return Ok(());
+        }
+        add_prepare(item);
+        if let PhaseState::InPhase {
+            name,
+            step: PhaseStep::Waiting,
+            run_id: None,
+            ..
+        } = &mut item.phase
+        {
+            if name.as_str() == MERGE_PHASE {
+                *name = PREPARE_PHASE.into();
+            }
+        }
         Ok(())
     })
 }
@@ -188,6 +233,13 @@ pub fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<()> {
 pub fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
     edit_item(conn, item_id, |item| {
         item.merge_run_id = run_id.map(str::to_string);
+    })
+}
+
+/// Record the `prepare-merge` run an item's preparation started (`None` clears it).
+pub fn set_prepare_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
+    edit_item(conn, item_id, |item| {
+        item.prepare_run_id = run_id.map(str::to_string);
     })
 }
 

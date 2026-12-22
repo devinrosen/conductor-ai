@@ -28,7 +28,7 @@ pub(crate) const BASE_SYNC_STEP: &str = "sync-base";
 /// The workflow that brings in the latest base before the merge (#4216). `verify-and-merge` 2.0.0
 /// calls it after `prepare-merge`, whose gate comes first, so the wrapper's own definition holds
 /// the call and not the [`BASE_SYNC_STEP`] step.
-pub(crate) const MERGE_PREPARED_WORKFLOW: &str = "merge-prepared";
+pub(crate) use super::runner::MERGE_PREPARED_WORKFLOW;
 
 /// A queue run that stopped until a place in its pool is free.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,18 +133,13 @@ pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<W
     }))
 }
 
-/// The place that the run of a `running`, `gated` or `merging` `item` waits for. A merge that waits for its
-/// own place waits for another merge instead ([`held_merge`]).
+/// The place that the run of a `running`, `gated`, `preparing` or `merging` `item` waits for. A
+/// merge that waits for its own place waits for another merge instead ([`held_merge`]).
 pub(crate) fn item_slot_wait(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Option<WaitingForSlot>> {
-    let run_id = match item.state {
-        QueueState::Running | QueueState::Gated => item.workflow_run_id.as_deref(),
-        QueueState::Merging => item.merge_run_id.as_deref(),
-        _ => None,
-    };
-    let Some(run_id) = run_id else {
+    let Some(run_id) = item.own_run_id() else {
         return Ok(None);
     };
     let wait = slot_wait(conn, run_id)?;
