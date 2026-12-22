@@ -22,8 +22,15 @@
 # --match-head-commit means a push after verification is never merged. Just before the
 # merge it reads the head's required checks again (lib-pr-checks.sh) and refuses when one is
 # failing, cancelled or still running, so checks that registered late are never merged
-# untested (#3642). An empty list merges with a warning: the repo may have no required checks or no CI, and
-# check-pr-ready has already waited for them to register. The branch is
+# untested (#3642). The contexts the base branch's rules require count too: one not registered
+# on the head yet is pending (add_unregistered_required, #4269). An empty list merges with a
+# warning: the repo may have no required checks or no CI, and
+# check-pr-ready has already waited for them to register.
+# ON_REFUSED (refuse or report, default refuse; #4269): with report (merge-prepared), required
+# checks still pending at that read, or a merge GitHub refuses because "the base branch policy
+# prohibits the merge", don't refuse: it emits the marker merge_refused and exits 0 with nothing
+# merged, so that merge-prepared can wait for the checks and retry the merge once. A failing
+# check still refuses, and any other merge failure still fails. The branch is
 # not deleted (it is checked out by this worktree), and neither is the worktree: the
 # run is executing in it, so the cleanup command is printed instead (only while the
 # worktree is still there).
@@ -64,9 +71,24 @@ esac
 if [ "${REVIEW_WITHHELD}" = "true" ] && ! [[ "${SIGNED_OFF_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
   refuse "the review was withheld because the PR changes the review pipeline, and no sign-off at the gate is recorded; run verify-and-merge again to be asked"
 fi
-for v in BASE_BRANCH LINKED_ISSUES DRY_RUN; do
+for v in BASE_BRANCH LINKED_ISSUES DRY_RUN ON_REFUSED; do
   case "${!v:-}" in *"{{"*) eval "${v}=''" ;; esac
 done
+ON_REFUSED="${ON_REFUSED:-refuse}"
+case "${ON_REFUSED}" in
+  refuse|report) ;;
+  *) fail "ON_REFUSED must be refuse or report, got '${ON_REFUSED}'; nothing was merged" ;;
+esac
+# merge_refused REASON — with ON_REFUSED=report, the merge didn't happen but may once the checks
+# finish: emit merge_refused and exit 0. Otherwise returns, and the caller refuses or fails.
+merge_refused() {
+  [ "${ON_REFUSED}" = "report" ] || return 0
+  echo "Not merged yet: $1" >&2
+  jq -n --arg c "not merged yet: $1; waiting for the required checks and retrying the merge once" \
+    '{markers: ["merge_refused"], context: $c}' \
+    | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+  exit 0
+}
 ISSUES="${LINKED_ISSUES:-}"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
@@ -93,7 +115,7 @@ fi
 # refreshes it before this step when review or hand fixes changed the code (#3471).
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/squash_body.XXXXXX")
 PR_FILE=$(mktemp "${TMPDIR:-/tmp}/squash_pr.XXXXXX")
-trap 'rm -f "${BODY_FILE}" "${PR_FILE}"' EXIT
+trap 'rm -f "${BODY_FILE}" "${BODY_FILE}.merge_err" "${PR_FILE}"' EXIT
 printf '%s\n' "${PR}" > "${PR_FILE}"
 if ! pipeline_conductor pipeline commit-message --pr-json "${PR_FILE}" \
      --pr-number "${PR_NUMBER}" --issues="${ISSUES}" --format json; then
@@ -133,10 +155,14 @@ fi
 if [ -z "${ALREADY_MERGED}" ]; then
   # The head's required checks must be green (skipped counts as passed).
   read_required_checks "${PR_NUMBER}" "${OWNER_REPO}" || fail "${CHECKS_ERROR}"
+  add_unregistered_required "$(echo "${PR}" | jq -r '.baseRefName // ""')" "${OWNER_REPO}"
   FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
   [ -z "${FAILING}" ] || refuse "required check failing on ${HEAD_SHA:0:7}: ${FAILING}"
   PENDING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ")')
-  [ -z "${PENDING}" ] || refuse "required checks not green on ${HEAD_SHA:0:7}: ${PENDING}; resume after CI passes"
+  if [ -n "${PENDING}" ]; then
+    merge_refused "required checks not green on ${HEAD_SHA:0:7}: ${PENDING}"
+    refuse "required checks not green on ${HEAD_SHA:0:7}: ${PENDING}; resume after CI passes"
+  fi
   if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
     echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; merging." >&2
   fi
@@ -148,9 +174,19 @@ if [ -z "${ALREADY_MERGED}" ]; then
     refuse "the squash commit message names a private registered repo (${CHECK_TEXT_MATCHES}); reword the PR title or description (docs/private-names.md) and resume"
   fi
   rm -f "${BODY_FILE}.check"
+  MERGE_ERR="${BODY_FILE}.merge_err"
+  MERGE_RC=0
   gh_retry gh pr merge "${PR_NUMBER}" --repo "${OWNER_REPO}" --squash --match-head-commit "${HEAD_SHA}" \
-    --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null \
-    || fail "gh pr merge failed for PR #${PR_NUMBER}"
+    --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null 2>"${MERGE_ERR}" || MERGE_RC=$?
+  MERGE_ERR_TEXT=$(cat "${MERGE_ERR}" 2>/dev/null || true)
+  rm -f "${MERGE_ERR}"
+  [ -z "${MERGE_ERR_TEXT}" ] || printf '%s\n' "${MERGE_ERR_TEXT}" >&2
+  if [ "${MERGE_RC}" -ne 0 ]; then
+    if grep -qi 'base branch policy prohibits the merge' <<< "${MERGE_ERR_TEXT}"; then
+      merge_refused "GitHub refused the merge of ${HEAD_SHA:0:7}: the base branch policy prohibits the merge"
+    fi
+    fail "gh pr merge failed for PR #${PR_NUMBER}"
+  fi
 fi
 
 MERGED=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json state,mergeCommit) || fail "could not re-read PR #${PR_NUMBER}"

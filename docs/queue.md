@@ -932,7 +932,8 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
   moved and merges. Answered `merging` items keep their priority
   ([A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).
 - **Prepare again.** A `merge-prepared` run that completes with the `prepare_again` marker of its
-  `prepared-outcome` step (the base moved and something failed, or the PR isn't prepared) sends
+  `prepared-outcome` step (the base moved and something failed, a required check failed or didn't
+  finish after a refused merge, or the PR isn't prepared) sends
   the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed and no
   person is asked. After three such runs in a row the item parks as failed for a person. A real
   failure of either run parks the item, and `queue retry` prepares it again.

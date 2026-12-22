@@ -28,9 +28,18 @@ source "$(dirname "$0")/lib.sh"
 #                 (both printed one per line when the call passes --jq, as `--jq '.[]'` does)
 #   comment       written: the body of `gh pr comment` (comment_fail makes it fail)
 #   edited        written: the body file of `gh pr edit` (edit_fail makes it fail)
-#   merge         written: the arguments of `gh pr merge`; merge.body is its body file
+#   merge         written: the arguments of a `gh pr merge` that succeeded; merge.body is its body file
+#   merge.attempts  written: one line per `gh pr merge`
+#   merge_refuse  makes the next `gh pr merge` fail with "the base branch policy prohibits the merge",
+#                 once: it is removed, so the merge after it succeeds (#4269)
+#   rules.contexts  the contexts the base branch's rulesets require, one per line, for
+#                 `gh api repos/R/rules/branches/B` (default none); rules_fail makes it fail with a 403;
+#                 rules.calls written: one line per call (#4269)
+#   protection.json  the classic protection's required_status_checks (default: a 404, not
+#                 protected); protection_fail makes it fail with a 403
 #   closed        written: one line per `gh issue close`
-#   norepo        written: one line per call (but `repo view`) that came without --repo
+#   norepo        written: one line per call (but `repo view`, and a `gh api` whose path names
+#                 the repo) that came without --repo
 #   views         written: the number of each `gh issue view`
 #   rm_on_merge   holds a directory that `gh pr merge` removes (a worktree cleaned up under the run)
 #   issues/N      FAIL makes `gh issue view N` fail
@@ -57,6 +66,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 set -- ${args[@]+"${args[@]}"}
+# A `gh api repos/OWNER/NAME/...` path names the repo itself (one with gh's {owner} placeholder doesn't).
+case "$1 $2" in "api repos/{owner}/"*) ;; "api repos/"*) has_repo=1 ;; esac
 if [ -z "$has_repo" ] && [ "$1 $2" != "repo view" ]; then
   echo "$*" >> "$d/norepo"
   if [ ! -d "$PWD" ]; then
@@ -99,6 +110,19 @@ case "$1 $2" in
     [ -f "$d/$f.err" ] && cat "$d/$f.err" >&2
     exit "$(cat "$d/$f.rc" 2>/dev/null || echo 0)" ;;
   "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
+  "api repos/"*)
+    case "$2" in
+      */protection/required_status_checks)
+        [ -f "$d/protection_fail" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
+        [ -f "$d/protection.json" ] || { echo '{"message":"Branch not protected"}'; echo "gh: Branch not protected (HTTP 404)" >&2; exit 1; }
+        jq -r '(.contexts // [])[], ((.checks // [])[] | .context)' "$d/protection.json"
+        exit 0 ;;
+      */rules/branches/*)
+        echo "$2" >> "$d/rules.calls"
+        [ -f "$d/rules_fail" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
+        [ -f "$d/rules.contexts" ] && cat "$d/rules.contexts"
+        exit 0 ;;
+    esac ;;
   "api --paginate")
     case "$*" in
       *issues/*/comments*|*pulls/*/comments*)
@@ -121,6 +145,12 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/comment"; shift; done
     exit 0 ;;
   "pr merge")
+    echo "$*" >> "$d/merge.attempts"
+    if [ -f "$d/merge_refuse" ]; then
+      rm -f "$d/merge_refuse"
+      echo "X Pull request o/r#7 is not mergeable: the base branch policy prohibits the merge." >&2
+      exit 1
+    fi
     echo "$*" > "$d/merge"
     [ -f "$d/rm_on_merge" ] && rm -rf "$(cat "$d/rm_on_merge")"
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/merge.body"; shift; done
@@ -5284,8 +5314,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.2.0 since #4211 (1.1.0 was #4117, the device stage before the gate).
-for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.0.0; do
+# prepare-merge is 1.2.0 since #4211 (1.1.0 was #4117, the device stage before the gate), and
+# merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
+for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.1.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5400,7 +5431,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.0.0; do
+for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.1.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -5429,6 +5460,130 @@ run_wait ON_FAIL=sometimes
 assert_exit 1
 assert_stderr_contains "ON_FAIL must be refuse or report"
 assert_no_stop_marker
+
+# --- the base branch's required contexts from its rules (#4269) ---
+
+CLIPPY_FORMAT='[{"name":"Clippy","bucket":"pass"},{"name":"Format","bucket":"pass"}]'
+
+case_begin "wait: a required context that hasn't registered (Test) is pending, then green once it passes (#4269)"
+new_case
+printf 'Clippy\nTest\nFormat\n' > "$stub/rules.contexts"
+seq 0 "$CLIPPY_FORMAT"
+seq 1 "$CLIPPY_FORMAT"
+seq 2 '[{"name":"Clippy","bucket":"pass"},{"name":"Format","bucket":"pass"},{"name":"Test","bucket":"pass"}]'
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_eq "3" "$(cat "$stub/checks.n")" "polls"
+assert_eq "repos/{owner}/{repo}/rules/branches/release/0.22.2" "$(cat "$stub/rules.calls")" "rules reads (once)"
+case "$STDERR" in *"Warning: could not read the required checks"*) fail "warned with readable rules: $STDERR" ;; esac
+
+case_begin "wait: a required context that never registers times out as still running, never green (#4269)"
+new_case
+printf 'Clippy\nTest\nFormat\n' > "$stub/rules.contexts"
+seq 0 "$CLIPPY_FORMAT"
+run_wait ON_FAIL=report WAIT_TIMEOUT=2
+assert_exit 0
+assert_marker checks_failed
+assert_no_marker checks_green
+assert_jq '.failed_checks == "Test"'
+assert_context_contains "still running"
+assert_context_contains "not registered yet: Test"
+rm -f "$stub/checks.n"
+run_wait WAIT_TIMEOUT=2
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required checks still running on ${head:0:7}"
+assert_stderr_contains "Test"
+assert_stdout_not_contains "checks_green"
+
+case_begin "wait: rules that can't be read fall back to gh's required checks, with one warning (#4269)"
+new_case
+printf 'Clippy\nTest\nFormat\n' > "$stub/rules.contexts"
+touch "$stub/rules_fail"
+seq 0 '[{"name":"Clippy","bucket":"pending"},{"name":"Format","bucket":"pass"}]' 8
+seq 1 "$CLIPPY_FORMAT"
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+assert_eq "1" "$(grep -c "Warning: could not read the required checks in release/0.22.2's branch rules" <<< "$STDERR")" "warnings"
+assert_eq "1" "$(wc -l < "$stub/rules.calls" | tr -d ' ')" "rules reads"
+
+case_begin "wait: classic protection's required checks count; one it can't read is a note (#4269)"
+new_case
+echo '{"contexts":["Test"],"checks":[{"context":"Format","app_id":1}]}' > "$stub/protection.json"
+seq 0 '[{"name":"Clippy","bucket":"pass"}]'
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"}]'
+seq 2 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"},{"name":"Format","bucket":"pass"}]'
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_eq "3" "$(cat "$stub/checks.n")" "polls"
+new_case
+printf 'Clippy\nTest\n' > "$stub/rules.contexts"
+touch "$stub/protection_fail"
+seq 0 '[{"name":"Clippy","bucket":"pass"}]'
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"}]'
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+assert_stderr_contains "could not read release/0.22.2's classic branch protection"
+case "$STDERR" in *"Warning: could not read the required checks"*) fail "a protection 403 fell back: $STDERR" ;; esac
+
+case_begin "squash-merge: a required context not registered on the head is not green; ON_REFUSED=report says merge_refused (#4269)"
+new_case
+printf 'Clippy\nTest\nFormat\n' > "$stub/rules.contexts"
+run_merge
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required checks not green on ${head:0:7}: Format; resume after CI passes"
+assert_eq "no" "$([ -f "$stub/merge.attempts" ] && echo yes || echo no)" "merge attempted"
+run_merge ON_REFUSED=report
+assert_exit 0
+assert_marker merge_refused
+assert_no_marker merged
+assert_context_contains "Format"
+assert_eq "no" "$([ -f "$stub/merge.attempts" ] && echo yes || echo no)" "merge attempted"
+assert_eq "repos/o/r/rules/branches/release/0.22.2" "$(sort -u "$stub/rules.calls")" "rules path"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+# A failing check still refuses in report mode.
+echo '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+run_merge ON_REFUSED=report
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required check failing on ${head:0:7}: Clippy"
+
+case_begin "squash-merge: GitHub refusing for the base branch policy is merge_refused with ON_REFUSED=report, an error otherwise (#4269)"
+new_case
+touch "$stub/merge_refuse"
+run_merge ON_REFUSED=report
+assert_exit 0
+assert_marker merge_refused
+assert_no_marker merged
+assert_stderr_contains "the base branch policy prohibits the merge"
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merged"
+assert_eq "1" "$(wc -l < "$stub/merge.attempts" | tr -d ' ')" "merge attempts"
+assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues closed"
+touch "$stub/merge_refuse"
+run_merge
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "gh pr merge failed for PR #7"
+assert_stderr_contains "the base branch policy prohibits the merge"
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merged"
+for v in sometimes yes; do
+  run_merge ON_REFUSED="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "ON_REFUSED must be refuse or report"
+done
+assert_eq "2" "$(wc -l < "$stub/merge.attempts" | tr -d ' ')" "merge attempts"
+run_merge ON_REFUSED="{{on_refused}}"
+assert_exit 0
+assert_marker merged
 
 # assert_prepare_again REASON — sync-base, read-prepared or prepared-outcome said prepare again.
 assert_prepare_again() {
@@ -5675,6 +5830,81 @@ run_script prepared-outcome.sh PRIOR_CONTEXTS='{{prior_contexts}}'
 assert_exit 1
 assert_no_stop_marker
 
+case_begin "prepared-outcome: a failed or unfinished check after a refused merge is checks_failed (#4269)"
+REFUSED=$(step_ctx squash-merge '["merge_refused"]')
+run_outcome "$READ_OK" "$(step_ctx sync-base '[]')" "$(step_ctx prepared-outcome '[]')" "$REFUSED" \
+  "$(step_ctx wait-for-refused-checks '["checks_failed"]' '{"failed_checks":"Test"}')"
+assert_prepare_again checks_failed
+assert_jq '.checks == "Test" and .base_moved == "false"'
+run_outcome "$READ_OK" "$(step_ctx sync-base '[]')" "$REFUSED" "$(step_ctx wait-for-refused-checks '["checks_failed"]')"
+assert_prepare_again checks_failed
+assert_jq '.checks == "required checks"'
+# After a failure on the merged head the reason stays failed_after_base, with both checks.
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" \
+  "$(step_ctx wait-for-merged-checks '["checks_failed"]' '{"failed_checks":"Clippy"}')" "$REFUSED" \
+  "$(step_ctx wait-for-refused-checks '["checks_failed"]' '{"failed_checks":"Test, Clippy"}')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "Clippy, Test"'
+# A green wait merges.
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" "$(step_ctx wait-for-merged-checks '["checks_green"]')" \
+  "$REFUSED" "$(step_ctx wait-for-refused-checks '["checks_green"]')"
+assert_exit 0
+assert_no_markers
+assert_jq '.prepare_again == "false" and .base_moved == "true"'
+
+# as_ctx STEP — the last script's FLOW_OUTPUT as a prior_contexts entry for STEP.
+as_ctx() { flow_output | jq -c --arg s "$1" '{step: $s, markers: (.markers // []), context: (.context // ""), structured_output: tojson}'; }
+
+case_begin "merge-prepared: a merge refused while a check is pending waits, decides again and merges (#4269)"
+for how in unregistered github; do
+  new_case
+  printf 'Clippy\nTest\n' > "$stub/rules.contexts"
+  if [ "$how" = unregistered ]; then
+    # squash-merge's own read finds Test missing.
+    seq 0 '[{"name":"Clippy","bucket":"pass"}]'
+    seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+    seq 2 "$ALL_PASS"
+  else
+    # GitHub refuses the merge.
+    seq 0 "$ALL_PASS"
+    touch "$stub/merge_refuse"
+  fi
+  run_merge ON_REFUSED=report
+  assert_exit 0
+  assert_marker merge_refused
+  assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "$how: merged at the first try"
+  refused=$(as_ctx squash-merge)
+  run_wait REQUIRED_CHECKS="Clippy" ON_FAIL=report
+  assert_exit 0
+  assert_marker checks_green
+  waited=$(as_ctx wait-for-refused-checks)
+  run_outcome "$READ_OK" "$(step_ctx sync-base '[]')" "$(step_ctx prepared-outcome '[]')" "$refused" "$waited"
+  assert_exit 0
+  assert_no_markers
+  assert_jq '.prepare_again == "false"'
+  run_merge
+  assert_exit 0
+  assert_marker merged
+  assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "$how: merged at the retry"
+done
+
+case_begin "merge-prepared: a merge refused and then a failing check goes back to prepare, checks_failed (#4269)"
+new_case
+printf 'Clippy\nTest\n' > "$stub/rules.contexts"
+seq 0 '[{"name":"Clippy","bucket":"pass"}]'
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
+run_merge ON_REFUSED=report
+assert_marker merge_refused
+refused=$(as_ctx squash-merge)
+run_wait ON_FAIL=report
+assert_exit 0
+assert_marker checks_failed
+waited=$(as_ctx wait-for-refused-checks)
+run_outcome "$READ_OK" "$(step_ctx sync-base '[]')" "$(step_ctx prepared-outcome '[]')" "$refused" "$waited"
+assert_prepare_again checks_failed
+assert_jq '.checks == "Test"'
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merged"
+
 run_post() { # [ENV=VAL...]
   run_script post-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
     PR_NUMBER=7 HEAD_SHA="$head" PREPARED_HEAD="$head" BASE_BRANCH="$BASE" BASE_MOVED=false WORKFLOW_RUN_ID=01RUN "$@"
@@ -5702,7 +5932,7 @@ assert_exit 0
 assert_commented no
 
 case_begin "stop-prepare-again: a stop for each reason, never a sign-off request (#4216)"
-for r in conflict failed_after_base head_moved not_prepared other; do
+for r in conflict failed_after_base checks_failed head_moved not_prepared other; do
   run_script stop-prepare-again.sh REASON="$r" FILES="shared.txt" CHECKS="Test" PR_NUMBER=7 BASE_BRANCH="$BASE"
   assert_exit 1
   assert_stop_marker
@@ -5713,6 +5943,8 @@ run_script stop-prepare-again.sh REASON=conflict FILES="a.txt, b.txt" PR_NUMBER=
 assert_stderr_contains "$BASE moved and conflicts with the branch in: a.txt, b.txt"
 run_script stop-prepare-again.sh REASON=failed_after_base CHECKS="cargo test" PR_NUMBER=7 BASE_BRANCH="$BASE"
 assert_stderr_contains "$BASE moved and the merged head fails: cargo test"
+run_script stop-prepare-again.sh REASON=checks_failed CHECKS="Test" PR_NUMBER=7 BASE_BRANCH="$BASE"
+assert_stderr_contains "a required check failed or didn't finish before the merge: Test"
 
 # wf_body FILE — the workflow of a .wf or .wft file without its comments (and a template's
 # front matter), so a hint or a comment that names a step or a gate doesn't count.
@@ -5723,7 +5955,7 @@ steps_of() { printf '%s\n' "$1" | grep -oE '(call workflow|call|script) [a-z-]+'
 case_begin "merge-prepared: an unchanged base merges without verify; a moved one runs verify, never verify-acceptance (#4216)"
 for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conductor-core/templates/merge-prepared.wft"; do
   [ -f "$wf" ] || continue
-  assert_eq "read-prepared sync-base merged-base-suites verify wait-for-merged-checks prepared-outcome post-prepared squash-merge" \
+  assert_eq "read-prepared sync-base merged-base-suites verify wait-for-merged-checks prepared-outcome post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" \
     "$(steps_of "$(wf_body "$wf")")" "$wf: the steps"
   # verify runs only when sync-base merged a moved base.
   assert_eq "1" "$(grep -cE '^ +script verify \{' "$wf")" "$wf: verify steps"
@@ -5736,7 +5968,21 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
     case "$sync" in *"$want"*) ;; *) fail "$wf: sync-base lacks $want" ;; esac
   done
   merge=$(awk '/^  unless prepared-outcome\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  assert_eq "post-prepared squash-merge" "$(steps_of "$merge")" "$wf: the steps skipped for prepare_again"
+  assert_eq "post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" "$(steps_of "$merge")" "$wf: the steps skipped for prepare_again"
+  # A merge refused while checks are pending: wait, decide again, retry once (#4269).
+  squash=$(awk '/script squash-merge \{/ { p = 1 } p && /env *=/ { sub(/^ +/, ""); print; exit }' "$wf")
+  retry=$(awk '/script retry-squash-merge \{/ { p = 1 } p && /env *=/ { sub(/^ +/, ""); print; exit }' "$wf")
+  case "$squash" in *'ON_REFUSED = "report"'*) ;; *) fail "$wf: squash-merge lacks ON_REFUSED = \"report\"" ;; esac
+  case "$retry" in *ON_REFUSED*) fail "$wf: retry-squash-merge passes ON_REFUSED" ;; esac
+  assert_eq "${squash/ ON_REFUSED = \"report\"/}" "$retry" "$wf: retry-squash-merge's env"
+  refused=$(awk '/^    if squash-merge\.merge_refused \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  assert_eq "wait-for-refused-checks prepared-outcome retry-squash-merge" "$(steps_of "$refused")" "$wf: the steps after a refused merge"
+  retried=$(awk '/^      if wait-for-refused-checks\.checks_green \{/ { p = 1 } p { print } p && /^      \}/ { exit }' "$wf")
+  assert_eq "retry-squash-merge" "$(steps_of "$retried")" "$wf: the steps after a green wait"
+  rwait=$(awk '/script wait-for-refused-checks \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$rwait" in *'ON_FAIL = "report"'*) ;; *) fail "$wf: wait-for-refused-checks lacks ON_FAIL = \"report\"" ;; esac
+  grep -qE '^ +run += "\.conductor/scripts/wait-for-pr-checks"' <<< "$(awk '/script wait-for-refused-checks \{/ { p = 1 } p { print } p && /\}$/ { exit }' "$wf")" \
+    || fail "$wf: wait-for-refused-checks doesn't run wait-for-pr-checks"
   if grep -qE 'verify-acceptance|call workflow|^ +gate |^ +call ' <<< "$(wf_body "$wf")"; then fail "$wf calls a workflow, an agent or a gate"; fi
 done
 
