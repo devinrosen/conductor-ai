@@ -222,7 +222,7 @@ workflow my-wf {
             workflow_step_attempts: std::collections::HashMap::new(),
             step_agent_events: vec![],
             step_agent_run: None,
-            all_run_steps: std::collections::HashMap::new(),
+            all_run_steps: Some(std::collections::HashMap::new()),
             fan_out_items: std::collections::HashMap::new(),
         },
     )));
@@ -3625,4 +3625,135 @@ fn take_over_complete_success_clears_modal_and_reports_summary() {
     app.handle_take_over_complete(Ok(outcome));
     assert!(matches!(app.state.modal, Modal::None));
     assert_eq!(app.state.status_message.as_deref(), Some(summary.as_str()));
+}
+
+// ── workflow poll requests ────────────────────────────────────────────
+
+/// Install a workflow poll channel and mark the current scope as already sent.
+fn install_poll_channel(
+    app: &mut App,
+) -> std::sync::mpsc::Receiver<crate::background::PollRequest> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.workflow_poll_tx = Some(tx);
+    app.last_poll_scope = Some(app.workflow_poll_scope());
+    rx
+}
+
+#[test]
+fn tick_sends_no_workflow_poll() {
+    let mut app = make_app();
+    let rx = install_poll_channel(&mut app);
+    for _ in 0..50 {
+        app.update(Action::Tick);
+    }
+    assert_eq!(rx.try_iter().count(), 0);
+}
+
+#[test]
+fn first_action_sends_an_immediate_poll() {
+    let mut app = make_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.workflow_poll_tx = Some(tx);
+    app.update(Action::None);
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].immediate);
+}
+
+#[test]
+fn workflow_column_toggle_sends_one_immediate_poll() {
+    let mut app = make_app();
+    app.state.view = View::Dashboard;
+    app.state.workflow_column_visible = true;
+    let rx = install_poll_channel(&mut app);
+
+    app.update(Action::ToggleWorkflowColumn);
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].immediate);
+    assert!(!reqs[0].scope.runs_list_visible);
+
+    // Toggling it back shows the runs list again and polls again.
+    app.update(Action::ToggleWorkflowColumn);
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].scope.runs_list_visible);
+}
+
+#[test]
+fn view_change_sends_one_immediate_poll() {
+    let mut app = make_app();
+    app.state.view = View::Dashboard;
+    app.state.workflow_column_visible = true;
+    let rx = install_poll_channel(&mut app);
+
+    app.update(Action::OpenSettings);
+    assert_eq!(app.state.view, View::Settings);
+    let reqs: Vec<_> = rx.try_iter().collect();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].immediate);
+    assert!(!reqs[0].scope.runs_list_visible);
+}
+
+#[test]
+fn action_that_changes_no_scope_sends_no_poll() {
+    let mut app = make_app();
+    let rx = install_poll_channel(&mut app);
+    app.update(Action::None);
+    app.update(Action::FocusContentColumn);
+    assert_eq!(rx.try_iter().count(), 0);
+}
+
+#[test]
+fn refresh_sends_no_poll() {
+    let mut app = make_app();
+    let rx = install_poll_channel(&mut app);
+    app.update(Action::WorkflowDataRefreshed(Box::new(
+        crate::action::WorkflowDataPayload {
+            workflow_runs: vec![],
+            workflow_steps: vec![],
+            workflow_step_attempts: std::collections::HashMap::new(),
+            step_agent_events: vec![],
+            step_agent_run: None,
+            all_run_steps: None,
+            fan_out_items: std::collections::HashMap::new(),
+        },
+    )));
+    assert_eq!(rx.try_iter().count(), 0);
+}
+
+#[test]
+fn dashboard_with_workflow_column_hidden_hides_runs_list() {
+    let mut app = make_app();
+    app.state.view = View::Dashboard;
+    app.state.workflow_column_visible = false;
+    assert!(!app.workflow_poll_scope().runs_list_visible);
+
+    app.state.workflow_column_visible = true;
+    assert!(app.workflow_poll_scope().runs_list_visible);
+
+    app.state.workflow_column_visible = false;
+    app.state.view = View::WorkflowRunDetail;
+    assert!(app.workflow_poll_scope().runs_list_visible);
+}
+
+#[test]
+fn refresh_without_run_steps_keeps_cache() {
+    let mut app = make_app();
+    app.state
+        .data
+        .workflow_run_steps
+        .insert("run-1".into(), vec![]);
+    app.update(Action::WorkflowDataRefreshed(Box::new(
+        crate::action::WorkflowDataPayload {
+            workflow_runs: vec![],
+            workflow_steps: vec![],
+            workflow_step_attempts: std::collections::HashMap::new(),
+            step_agent_events: vec![],
+            step_agent_run: None,
+            all_run_steps: None,
+            fan_out_items: std::collections::HashMap::new(),
+        },
+    )));
+    assert!(app.state.data.workflow_run_steps.contains_key("run-1"));
 }
