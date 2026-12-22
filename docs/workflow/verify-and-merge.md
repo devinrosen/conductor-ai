@@ -343,6 +343,9 @@ When the branch conflicts with its base as the run starts, `check-pr-ready` does
 - **Unchanged:** `auto_rereview=false` keeps the `merge conflicts` and `branch conflicts` refusals, and so does a dry run.
 - **Cost:** one agent run (Sonnet) and one review, of the resolution and the PR files the base changed by default (a full review with `full`), plus an `iterate-pr` round when that review blocks. GitHub runs no PR checks while a branch conflicts, so `check-pr-ready` may first spend its short wait for checks to register; the push of the merge starts them.
 
+- **The queue leaves such a conflict to this path (#4143).** When the milestone queue's base check finds that merging a new base into an `approved` item conflicts, it marks the item with the files (a `base_conflict` wait in `queue status`) and leaves it in its place, with no person, instead of failing it ([docs/queue.md](../queue.md#bringing-the-new-base-into-the-next-prs)). At the item's turn this run finds the conflict here and resolves it. When the run fails for a person (a refusal above), the queue parks the item with the run's reason followed by `; before its turn, merging origin/<base> conflicted in <files>`.
+- **Migration versions.** When both sides add a migration with the same version, the `resolve-base-merge` agent keeps the base's version and renumbers this branch's migration to the next free version, everywhere it is named: the version constant, the migration's name and the version it records, tests of the version or its history, docs that list the versions and changelog fragments. The rule holds for any versioned schema; `test-agent-briefs.sh` fails if it leaves the brief.
+
 A workflow dry run skips script steps, so `base_conflicts` is never set; the block is covered by the fixture tests and static validation.
 
 ## After commits since the last review

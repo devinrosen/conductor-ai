@@ -205,6 +205,67 @@ fn a_conflict_sends_a_prepared_item_back_to_prepare_and_it_merges_with_no_person
     assert_eq!(f.notices(PARKED), 0);
 }
 
+/// [`README_CONFLICT`] as the check reports a conflict (#4143).
+fn readme_conflict() -> CheckOutcome {
+    CheckOutcome::Conflicted {
+        files: vec![".conductor/tests/README.md".into()],
+        reason: README_CONFLICT.into(),
+    }
+}
+
+#[test]
+fn a_conflict_reported_as_such_still_sends_a_prepared_item_back_to_prepare() {
+    let f = Fixture::split(2, 2);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    assert_eq!(f.state(1), QueueState::Merging);
+    f.to_prepared(2);
+
+    f.set_base_check(Some(readme_conflict()));
+    f.set_run_status(&f.merge_run_of(1), "completed");
+    let mut sent_back = Vec::new();
+    for _ in 0..10 {
+        sent_back.extend(f.poll().sent_back);
+    }
+    assert_eq!(sent_back, ["alpha#2"]);
+    let item = f.item(2);
+    assert_eq!(item.state, QueueState::Preparing, "{item:?}");
+    assert_eq!(item.parked_reason, None);
+    assert_eq!(f.raw(2).base_conflict, None, "sent back, not marked");
+    assert!(f.base_to_prepare(2));
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn an_approved_item_not_yet_preparing_is_marked_on_a_conflict_and_its_prepare_resolves_it() {
+    let f = Fixture::split(2, 2);
+    f.to_preparing(1);
+    f.finish_prepare(1);
+    // Its prepare-merge can't start: usage refuses it.
+    f.refuse_merge_usage();
+    f.finish_approved(2);
+    f.settle();
+    assert_eq!(f.state(2), QueueState::Approved);
+
+    f.set_base_check(Some(readme_conflict()));
+    f.finish_merge(1);
+    let item = f.item(2);
+    assert_eq!(item.state, QueueState::Approved, "{item:?}");
+    assert_eq!(item.parked_reason, None);
+    assert_eq!(
+        f.raw(2).base_conflict.map(|mark| mark.files),
+        Some(vec![".conductor/tests/README.md".to_string()])
+    );
+    assert_eq!(f.park_notices(2), 0);
+
+    // Its prepare-merge starts at its turn and resolves it; the mark goes when that run ends.
+    f.lift_usage_refusal();
+    assert_eq!(f.state(2), QueueState::Preparing);
+    f.finish_prepare(2);
+    assert_eq!(f.raw(2).base_conflict, None);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
 #[test]
 fn an_approved_item_not_yet_preparing_still_parks_on_a_failed_check() {
     let f = Fixture::split(2, 2);
