@@ -40,9 +40,6 @@ min_conductor = "0.38.0"
 # can't linger. The packaged base must pass its own fixture tests (test-pipeline-base.sh
 # runs them), so a kept test must not exercise an excluded script.
 exclude = [
-  # The shell verify of 0.37, which conductor-ai's verify.sh runs while the installed conductor
-  # predates `pipeline verify` (#4114); the base raises min_conductor to 0.38.0 instead.
-  "scripts/verify-legacy.sh",
   # conductor-ai's schema diagram, built from its SQLite migrations.
   "scripts/schema-diagram.sh",
   "tests/test-schema-diagram.sh",
