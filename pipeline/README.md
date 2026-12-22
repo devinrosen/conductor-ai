@@ -2457,7 +2457,7 @@ stopped it.
 
 | Step | What it does |
 |---|---|
-| `check-release-ready` | Refuses, with every reason it finds: a base branch that isn't `release/<version>`, a version input that doesn't match it, the milestone queue running or merging an item (the run would compete for the agent-run slot), a milestone that is missing or has open issues, a PR open against the release branch, a release branch that lacks the default branch, a failing check on the branch's head (running ones are waited for up to 10 minutes), uncommitted changes, or a worktree that diverged from the branch. Fast-forwards a worktree that is behind. Notes, but allows, a branch with no checks. Raises `release_pr_open` when a run already opened the release PR. |
+| `check-release-ready` | Refuses, with every reason it finds: a base branch that isn't `release/<version>`, a version input that doesn't match it, a milestone queue item of this repo on the release branch that isn't merged, closed or cancelled (other repos' and other bases' items don't stop it), a milestone that is missing or has open issues, a PR open against the release branch, a release branch that lacks the default branch, a failing check on the branch's head (running ones are waited for up to 10 minutes), uncommitted changes, or a worktree that diverged from the branch. Fast-forwards a worktree that is behind. Notes, but allows, a branch with no checks. Raises `release_pr_open` when a run already opened the release PR. |
 | `hook-release-check` | The repo's extra checks (optional). |
 | `hook-release-test` | The repo's tests (optional). A failure stops the run before anything is pushed. |
 | `hook-release-version` | The version commit, in the worktree (optional). |
