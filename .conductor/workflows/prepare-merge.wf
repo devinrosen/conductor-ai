@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.1.0
+// Generated from template: prepare-merge v1.2.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -86,12 +86,14 @@ workflow prepare-merge {
     }
   }
 
-  // The base conflicts with the branch (#3869): an agent resolves it, the merge is pushed and the
-  // whole PR is reviewed again, all in resolve-base-conflict so that no step name repeats here.
-  // The recheck needs an All Clear review on the new head: SIGNED_OFF is "false" and there is no
-  // WORKFLOW_RUN_ID, so neither a sign-off nor accepted findings cover the agent's resolution.
-  // AUTO_REREVIEW is off and DEFER_BASE on: one round, and a base that moves again is left to
-  // merge-prepared.
+  // The base conflicts with the branch (#3869): an agent resolves it, the merge is pushed and
+  // reviewed again, all in resolve-base-conflict so that no step name repeats here. The review
+  // covers what changed since the last review in the PR's files (rereview_scope "resolution",
+  // the default of [review] rereview_after_conflict) or the whole PR ("full"), and a blocking
+  // finding gets one iterate-pr round, below (#4211). The recheck needs an All Clear review on the new
+  // head: SIGNED_OFF is "false" and there is no WORKFLOW_RUN_ID, so neither a sign-off nor
+  // accepted findings cover the agent's resolution. AUTO_REREVIEW is off and DEFER_BASE on: one
+  // round, and a base that moves again is left to merge-prepared.
   if check-pr-ready.base_conflicts {
     call workflow resolve-base-conflict {
       inputs {
@@ -99,6 +101,24 @@ workflow prepare-merge {
         pr_number      = "{{pr_number}}"
         base_branch    = "{{base_branch}}"
         conflict_files = "{{conflict_files}}"
+        rereview_scope = "{{rereview_scope}}"
+        rereview_since = "{{rereview_since}}"
+      }
+    }
+
+    // One fix round for a blocking finding of that review (#4211): iterate-pr reuses the review
+    // just posted (HEAD is its commit), fixes the findings and reviews the fix. It is called
+    // here and not in resolve-base-conflict, which would put iterate-pr's push-after-lint-fix
+    // and hook-before-push past the depth limit of 5. check-pr-ready.base_merged and
+    // base_conflicts exclude each other, so this call and the one above never both run.
+    // resolve-base-conflict's own marker, from its last step: review-pr's review-aggregator
+    // is two levels down, which a caller can't read (#4211).
+    if resolve-base-conflict.rereview_blocking {
+      // A fix round, not a restart: don't run the repo's hook-at-start (#3879).
+      call workflow iterate-pr {
+        inputs {
+          skip_start_hook = "true"
+        }
       }
     }
 

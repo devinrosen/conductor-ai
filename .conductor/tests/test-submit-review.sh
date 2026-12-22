@@ -767,6 +767,28 @@ run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since"
 assert_exit 0
 case "$(last_body)" in *"**Scope:** 2 commits since the last review (\`${since:0:7}\`, 2 files)"*) ;; *) fail "no incremental scope line: $(last_body)" ;; esac
 
+case_begin "a review limited to some files counts only those, reads as a resolution and records the paths (#4211)"
+new_case
+since=$(git rev-parse HEAD)
+commit_file "$repo" src/b.txt one "b"
+commit_file "$repo" src/c.txt two "c"
+run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since" 'SCOPE_PATHS=["src/b.txt"]'
+assert_exit 0
+case "$(last_body)" in *"**Scope:** the base merge and its resolution since \`${since:0:7}\` (1 PR file)"*) ;; *) fail "no resolution scope line: $(last_body)" ;; esac
+assert_eq '["src/b.txt"]' "$(payload_of "$(last_body)" | jq -c '.paths')" "payload paths"
+
+case_begin "no SCOPE_PATHS, or a full scope: the payload's paths are []"
+new_case
+since=$(git rev-parse HEAD)
+commit_file "$repo" src/b.txt one "b"
+run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since" 'SCOPE_PATHS={{scope_paths}}'
+assert_exit 0
+assert_eq '[]' "$(payload_of "$(last_body)" | jq -c '.paths')" "placeholder"
+new_case
+run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=full 'SCOPE_PATHS=["src/b.txt"]'
+assert_exit 0
+assert_eq '[]' "$(payload_of "$(last_body)" | jq -c '.paths')" "full scope"
+
 case_begin "off-diff findings on the PR's own lines are notes, duplicates dropped, the rest still filed"
 new_case
 commit_file "$repo" src/b.txt "added line" "b"

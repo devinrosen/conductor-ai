@@ -57,6 +57,36 @@ case_begin "incremental with an empty SINCE falls back to the full diff"
 run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental SINCE=
 assert_exit 0; assert_marker has_code_changes
 
+# SCOPE_PATHS limits an incremental diff to the listed files (#4211).
+ORIGIN=$(git rev-parse refs/remotes/origin/main)
+
+case_begin "incremental with SCOPE_PATHS sees only the listed files"
+for s in $ALL; do
+  run_script "$s" BASE_BRANCH=main SCOPE=incremental "SINCE=$ORIGIN" 'SCOPE_PATHS=["docs/x.md"]'
+  assert_exit 0; assert_no_markers; assert_context_contains "in 1 PR file(s)"
+done
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$ORIGIN" 'SCOPE_PATHS=["docs/x.md","src/lib.rs"]'
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "src/lib.rs"
+
+case_begin "SCOPE_PATHS empty, [], a placeholder or unreadable: no limit"
+for p in '' '[]' '{{scope_paths}}' 'not json'; do
+  run_script detect-workflow-changes.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$ORIGIN" "SCOPE_PATHS=$p"
+  assert_exit 0; assert_marker has_workflow_changes
+done
+
+case_begin "SCOPE_PATHS doesn't limit a full diff"
+run_script detect-workflow-changes.sh BASE_BRANCH=main SCOPE=full 'SCOPE_PATHS=["docs/x.md"]'
+assert_exit 0; assert_marker has_workflow_changes
+assert_context_contains "the PR diff against origin/main"
+
+case_begin "changed_files_to puts its options before the SCOPE_PATHS pathspec"
+# shellcheck disable=SC2016  # the inner script expands its own variables
+out=$(BASE_BRANCH=main SCOPE=incremental SINCE="$ORIGIN" SCOPE_PATHS='["docs/x.md"]' bash -c '
+  set -euo pipefail; source "$1"; resolve_diff_range
+  changed_files_to "$2" --no-renames; tr "\0" "\n" < "$2"' _ "$SCRIPTS/lib-diff-range.sh" "$(scratch_dir)/out")
+assert_eq "docs/x.md" "$out" "changed files"
+
 # detect-workflow-changes.sh and the templates directory from .conductor/verify.toml (#3569)
 cfg_repo() { # CONFIG — a repo with origin/main, that config (none for NONE) and a changed tpl/x.wft
   local r

@@ -14,10 +14,13 @@
 #   body's first line and accepts only the two All Clear forms below (#3835), so the heading
 #   must stay the first line and keep these exact forms.
 #
-# review_scope_line SCOPE SINCE COMMITS FILES
+# review_scope_line SCOPE SINCE COMMITS FILES [LIMITED]
 #   The "**Scope:**" line: the full PR or the commits since the last review, with the commit
 #   and file counts when known (COMMITS / FILES empty or not a number: left out). Prints
-#   nothing for an unknown SCOPE (empty or an unsubstituted placeholder).
+#   nothing for an unknown SCOPE (empty or an unsubstituted placeholder). A non-empty LIMITED
+#   on an incremental scope is the re-review after a base conflict, limited to the PR's files
+#   (#4211): the line reads "the base merge and its resolution since `sha` (N files)", without
+#   the commit count, which would count the base's commits.
 #
 # review_skipped_reviewers REVIEWED_BY HAS_CODE HAS_SECURITY HAS_WORKFLOW DETECT_CONTEXT
 #   Compares the base reviewer roster with who reported (REVIEWED_BY, the aggregator's
@@ -92,7 +95,7 @@ _count_noun() {
 }
 
 review_scope_line() {
-  local scope="$1" since="$2" commits="$3" files="$4" parts=""
+  local scope="$1" since="$2" commits="$3" files="$4" limited="${5:-}" parts=""
   [[ "${since}" == *"{{"* ]] && since=""
   [[ "${commits}" =~ ^[0-9]+$ ]] || commits=""
   [[ "${files}" =~ ^[0-9]+$ ]] || files=""
@@ -105,6 +108,17 @@ review_scope_line() {
       fi
       ;;
     incremental)
+      if [ -n "${limited}" ]; then
+        if [ -n "${files}" ]; then
+          parts="${files} PR $(_count_noun "${files}" file | cut -d' ' -f2)"
+        fi
+        if [ -n "${since}" ]; then
+          echo "**Scope:** the base merge and its resolution since \`${since:0:7}\`${parts:+ (${parts})}"
+        else
+          echo "**Scope:** the base merge and its resolution${parts:+ (${parts})}"
+        fi
+        return 0
+      fi
       [ -n "${since}" ] && parts="\`${since:0:7}\`"
       if [ -n "${files}" ]; then
         parts="${parts:+${parts}, }$(_count_noun "${files}" file)"

@@ -151,6 +151,11 @@ pub struct ReviewConfig {
     /// blocking and only critical findings stop the review from approving. A TOML bool only.
     #[serde(default = "default_true")]
     pub warnings_block: bool,
+    /// `[review] rereview_after_conflict`: what the review after an agent resolved a base
+    /// conflict covers in `verify-and-merge` (#4211). `resolution`, the default, reviews only
+    /// what changed since the last review in the PR's files; `full` reviews the whole PR.
+    #[serde(default)]
+    pub rereview_after_conflict: RereviewAfterConflict,
     /// `[[review.reviewers]]`: the paths that trigger each reviewer called from the repo's
     /// `hook-reviewers` workflow (#3899).
     #[serde(default)]
@@ -164,6 +169,7 @@ impl Default for ReviewConfig {
         Self {
             delivery: ReviewDelivery::default(),
             warnings_block: true,
+            rereview_after_conflict: RereviewAfterConflict::default(),
             reviewers: Vec::new(),
         }
     }
@@ -182,6 +188,18 @@ pub enum ReviewDelivery {
     #[default]
     Review,
     Comment,
+}
+
+/// `[review] rereview_after_conflict`: the scope of the re-review after a base conflict was
+/// resolved (#4211), read by `check-pr-ready.sh` through `lib-review-delivery.sh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RereviewAfterConflict {
+    /// The resolution and the PR's files the base changed, since the last review.
+    #[default]
+    Resolution,
+    /// The whole PR.
+    Full,
 }
 
 /// The parsed content of a `pipeline.toml`.
@@ -638,6 +656,45 @@ mod tests {
         assert_eq!(read_pin(dir.path()).unwrap(), None);
         let review = read_pipeline_toml(dir.path()).unwrap().unwrap().review;
         assert_eq!(review.map(|r| r.warnings_block), Some(false));
+    }
+
+    fn rereview_after_conflict_of(text: &str) -> Option<RereviewAfterConflict> {
+        parse_pipeline_toml(text, "t")
+            .unwrap()
+            .review
+            .map(|r| r.rereview_after_conflict)
+    }
+
+    #[test]
+    fn review_rereview_after_conflict_parses_and_defaults_to_resolution() {
+        assert_eq!(
+            rereview_after_conflict_of(
+                "base = \"0.40.0\"\n[review]\nrereview_after_conflict = \"full\"\n"
+            ),
+            Some(RereviewAfterConflict::Full)
+        );
+        assert_eq!(
+            rereview_after_conflict_of(
+                "base = \"0.40.0\"\n[review]\nrereview_after_conflict = \"resolution\"\n"
+            ),
+            Some(RereviewAfterConflict::Resolution)
+        );
+        assert_eq!(
+            rereview_after_conflict_of("base = \"0.40.0\"\n[review]\ndelivery = \"comment\"\n"),
+            Some(RereviewAfterConflict::Resolution)
+        );
+        assert_eq!(
+            ReviewConfig::default().rereview_after_conflict,
+            RereviewAfterConflict::Resolution
+        );
+    }
+
+    #[test]
+    fn bad_review_rereview_after_conflict_is_refused_and_named() {
+        let msg = err_of("base = \"0.40.0\"\n[review]\nrereview_after_conflict = \"partial\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("rereview_after_conflict"), "{msg}");
+        assert!(msg.contains("partial"), "{msg}");
     }
 
     fn isolate_of(text: &str) -> Option<bool> {

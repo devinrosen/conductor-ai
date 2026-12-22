@@ -27,8 +27,17 @@ Get the diff for this PR using the appropriate command for the review scope:
   `git diff "<that SHA>" HEAD`. If it is empty or still shows an unfilled placeholder, run
   `git diff HEAD~1`.
 
+- **Paths:** if the scope is **incremental** and the paths below are a non-empty JSON
+  array, the review is limited to those files: run
+  `git diff "<last-reviewed commit>" HEAD -- <each path>`, quoting each path. This is
+  the re-review after the base branch was merged in and a conflict resolved: the files
+  listed are the PR's own files that changed since the last review. The base's other
+  changes are not in scope; don't review or flag them. Empty, `[]`, or an unfilled
+  placeholder means no limit.
+
 **Review scope: {{scope}}**
 **Last-reviewed commit: {{since}}**
+**Paths: {{scope_paths}}**
 
 If the diff exceeds ~50KB, focus on files most relevant to your review area.
 

@@ -1,6 +1,6 @@
 workflow resolve-base-conflict {
   meta {
-    description = "verify-and-merge: resolve a base conflict found at the start, push the merge and review the whole PR"
+    description = "verify-and-merge: resolve a base conflict found at the start, push the merge and review what changed since the last review"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
@@ -12,6 +12,12 @@ workflow resolve-base-conflict {
     pr_number      required
     base_branch    required
     conflict_files required
+    // check-pr-ready.sh's rereview_scope and rereview_since with base_conflicts (#4211):
+    // "resolution" ([review] rereview_after_conflict, the default) reviews only what changed
+    // since the last conductor review (rereview_since) in the PR's files; "full" reviews the
+    // whole PR. The defaults keep the full review for a caller that passes neither.
+    rereview_scope default = "full"
+    rereview_since default = ""
   }
 
   call resolve-base-merge {
@@ -26,10 +32,22 @@ workflow resolve-base-conflict {
     env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" CONFLICT_FILES = "{{conflict_files}}" RESTORE_ON_REFUSE = "true" }
   }
 
-  // "full": an agent's resolution and everything the base brought in are reviewed with the PR.
+  // "resolution" (#4211): the agent's resolution and the PR's files the base changed, since
+  // the last review, so code nobody changed isn't reopened; review-pr falls back to the full
+  // review when it can't tell. "full": the resolution and everything the base brought in are
+  // reviewed with the PR.
   call workflow review-pr {
     inputs {
-      scope = "full"
+      scope = "{{rereview_scope}}"
+      since = "{{rereview_since}}"
     }
+  }
+
+  // The last step, so its marker is this workflow's own (#4211): rereview_blocking when the
+  // review has a blocking finding. A caller can't read review-pr's review-aggregator through
+  // this workflow, only this workflow's markers; prepare-merge's fix round reads this one.
+  script rereview-outcome {
+    run = ".conductor/scripts/rereview-outcome"
+    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
   }
 }

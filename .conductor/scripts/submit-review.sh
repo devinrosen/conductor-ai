@@ -11,6 +11,10 @@
 # self-review notice, with #3596's pin-change section, appended to the body; "true" withholds the
 # approval. When the flag isn't "true" or "false", lib-review-notice.sh computes both here).
 # SCOPE / SINCE (the scope review-pr ran with; "full" and "" when unset).
+# SCOPE_PATHS (review-scope.sh's scope_paths, #4211: a JSON array of files an incremental review
+# was limited to, the re-review after a base conflict; empty, [], unreadable or a placeholder: no
+# limit). The scope line counts only those files and reads "the base merge and its resolution",
+# the detectors re-run within them, and the payload records them as `paths`.
 # PRIOR_CONTEXTS (review-pr's prior_contexts: fetch-previous-round's entry gives the previous
 # round's blocking findings and head for "Since the last review"; unset or a placeholder: no
 # such section).
@@ -43,7 +47,7 @@
 # carried in the review data, and, unless FILE_OFF_DIFF is "false", each is filed as a follow-up
 # issue labelled conductor-review-warning, with the same (file:line) dedup as off-diff findings.
 # Hook: a repo's review-body-sections.sh (found through lib_path; the base ships none) runs
-# with PR_NUMBER, BASE_BRANCH, SCOPE, SINCE, REVIEWED_SHA, OVERALL_APPROVED, DELIVERY and
+# with PR_NUMBER, BASE_BRANCH, SCOPE, SINCE, SCOPE_PATHS, REVIEWED_SHA, OVERALL_APPROVED, DELIVERY and
 # REVIEW_DATA_FILE (the final aggregate JSON). Its stdout goes in the body before the
 # findings; a failing hook is only a warning.
 #
@@ -121,6 +125,15 @@ REVIEW_SCOPE_VAL="${SCOPE:-full}"
 REVIEW_SINCE_VAL="${SINCE:-}"
 [[ "${REVIEW_SCOPE_VAL}" == *"{{"* ]] && REVIEW_SCOPE_VAL="full"
 [[ "${REVIEW_SINCE_VAL}" == *"{{"* ]] && REVIEW_SINCE_VAL=""
+# The files an incremental review was limited to (#4211): a JSON array, "[]" for no limit.
+REVIEW_PATHS_VAL="[]"
+if [ "${REVIEW_SCOPE_VAL}" = "incremental" ] && [ -n "${SCOPE_PATHS:-}" ] && [[ "${SCOPE_PATHS}" != *"{{"* ]]; then
+  if printf '%s' "${SCOPE_PATHS}" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
+    REVIEW_PATHS_VAL=$(printf '%s' "${SCOPE_PATHS}" | jq -c '[.[] | select(. != "")]')
+  else
+    echo "Warning: SCOPE_PATHS is not a JSON array of paths; treating the review as unlimited." >&2
+  fi
+fi
 
 # When this step started, for finding the review it posts (step 7, #3331).
 # GitHub's submitted_at is server time and the local clock can drift, so the
@@ -259,7 +272,8 @@ run_detector() {
     return 1
   fi
   script=$(lib_path "$1") || return 1
-  if ! out=$(BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" SINCE="${REVIEW_SINCE_VAL}" lib_run "${script}"); then
+  if ! out=$(BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" SINCE="${REVIEW_SINCE_VAL}" \
+      SCOPE_PATHS="${REVIEW_PATHS_VAL}" lib_run "${script}"); then
     echo "submit-review: $1 exited non-zero" >&2
     return 1
   fi
@@ -496,10 +510,19 @@ ${CARRIED_LINE}"
 fi
 
 # What this review covered (#3665, ios-app#581): the whole PR, or the commits since the
-# last review, with the commit and file counts.
+# last review, with the commit and file counts. A review limited to some files (#4211) counts
+# only those, so the base's own files don't swell the count.
 if [ "${SHOW_COVERAGE}" = "true" ]; then
   SCOPE_COMMITS=""
   SCOPE_FILES=""
+  SCOPE_PATHSPEC=()
+  SCOPE_LIMITED=""
+  if [ "${REVIEW_PATHS_VAL}" != "[]" ]; then
+    SCOPE_LIMITED="paths"
+    while IFS= read -r -d '' scope_path; do
+      SCOPE_PATHSPEC+=(":(literal)${scope_path}")
+    done < <(printf '%s' "${REVIEW_PATHS_VAL}" | jq -j '.[] | . + "\u0000"')
+  fi
   if [ "${REVIEW_SCOPE_VAL}" = "incremental" ]; then
     if [[ "${REVIEW_SINCE_VAL}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
       # A failed git call leaves the count empty (left out of the Scope line), never "0".
@@ -507,7 +530,7 @@ if [ "${SHOW_COVERAGE}" = "true" ]; then
         echo "Warning: could not count the commits since ${REVIEW_SINCE_VAL}" >&2
         SCOPE_COMMITS=""
       fi
-      if ! scope_names=$(git diff --name-only "${REVIEW_SINCE_VAL}" HEAD); then
+      if ! scope_names=$(git diff --name-only "${REVIEW_SINCE_VAL}" HEAD ${SCOPE_PATHSPEC[@]+-- "${SCOPE_PATHSPEC[@]}"}); then
         echo "Warning: could not count the files since ${REVIEW_SINCE_VAL}" >&2
         SCOPE_FILES=""
       else
@@ -517,7 +540,7 @@ if [ "${SHOW_COVERAGE}" = "true" ]; then
   elif [ -n "${BASE_BRANCH}" ]; then
     SCOPE_FILES="${DIFF_FILE_COUNT}"
   fi
-  SCOPE_LINE=$(review_scope_line "${REVIEW_SCOPE_VAL}" "${REVIEW_SINCE_VAL}" "${SCOPE_COMMITS}" "${SCOPE_FILES}")
+  SCOPE_LINE=$(review_scope_line "${REVIEW_SCOPE_VAL}" "${REVIEW_SINCE_VAL}" "${SCOPE_COMMITS}" "${SCOPE_FILES}" "${SCOPE_LIMITED}")
   if [ -n "${SCOPE_LINE}" ]; then
     REVIEW_BODY="${REVIEW_BODY}
 ${SCOPE_LINE}"
@@ -640,7 +663,7 @@ if HOOK_SCRIPT=$(lib_path review-body-sections 2>&1); then # lib_path-optional
   echo "${PRIOR_OUTPUT}" > "${REVIEW_DATA_FILE}"
   echo "Running the repo's review body sections hook: ${HOOK_SCRIPT}"
   if HOOK_OUT=$(PR_NUMBER="${PR_NUMBER}" BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" \
-      SINCE="${REVIEW_SINCE_VAL}" REVIEWED_SHA="${REVIEWED_SHA}" OVERALL_APPROVED="${OVERALL_APPROVED}" \
+      SINCE="${REVIEW_SINCE_VAL}" SCOPE_PATHS="${REVIEW_PATHS_VAL}" REVIEWED_SHA="${REVIEWED_SHA}" OVERALL_APPROVED="${OVERALL_APPROVED}" \
       DELIVERY="${DELIVERY}" REVIEW_DATA_FILE="${REVIEW_DATA_FILE}" lib_run "${HOOK_SCRIPT}"); then
     if [ "${#HOOK_OUT}" -gt "${HOOK_MAX_CHARS}" ]; then
       echo "Warning: review-body-sections.sh printed ${#HOOK_OUT} characters; keeping the first ${HOOK_MAX_CHARS}." >&2
@@ -815,9 +838,9 @@ fi
 # post-adjustment findings so it matches what this review says. base64 keeps a
 # "-->" inside a message from closing the comment. Never fails the step.
 if REVIEW_PAYLOAD=$(echo "${PRIOR_OUTPUT}" | jq -r \
-  --arg scope "${REVIEW_SCOPE_VAL}" --arg since "${REVIEW_SINCE_VAL}" \
+  --arg scope "${REVIEW_SCOPE_VAL}" --arg since "${REVIEW_SINCE_VAL}" --argjson paths "${REVIEW_PATHS_VAL}" \
   --argjson approved "${OVERALL_APPROVED}" --argjson incomplete "${REVIEW_INCOMPLETE}" '
-  {v: 1, scope: $scope, since: $since, overall_approved: $approved, incomplete: $incomplete,
+  {v: 1, scope: $scope, since: $since, paths: $paths, overall_approved: $approved, incomplete: $incomplete,
    reviewed_by: (.reviewed_by // ""), summary: (.summary // ""),
    blocking_findings: (.blocking_findings // []),
    answered_findings: (.answered_findings // []),

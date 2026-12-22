@@ -27,6 +27,12 @@
 #   Keys submit-review.sh reads: skipped_reviewers, since_last_review, coverage.
 #   aggregate-reviews.sh reads warnings_block (#3722).
 #
+# review_rereview_after_conflict
+#   Prints "resolution" or "full": what the re-review after an agent resolved a base conflict
+#   covers (#4211). REVIEW_REREVIEW_AFTER_CONFLICT in the environment wins; else `[review]
+#   rereview_after_conflict` from the same files as review_delivery; else "resolution". Any
+#   other value: a message on stderr naming the key and exit 1.
+#
 # conductor_reviews OWNER/REPO PR
 #   Prints a JSON array of the PR's conductor reviews in the REST review shape, whatever the
 #   delivery, so a reader's jq doesn't change:
@@ -153,6 +159,33 @@ review_delivery() {
     review|comment) printf '%s\n' "${value}" ;;
     *)
       echo "review delivery: ${origin}: [review] delivery must be \"review\" or \"comment\", got \"${value}\"" >&2
+      return 1 ;;
+  esac
+}
+
+review_rereview_after_conflict() {
+  local value="" origin="REVIEW_REREVIEW_AFTER_CONFLICT" file="" found=""
+  if [ -n "${REVIEW_REREVIEW_AFTER_CONFLICT:-}" ]; then
+    value="${REVIEW_REREVIEW_AFTER_CONFLICT}"
+  else
+    file=$(_review_settings_file)
+    if [ -n "${file}" ]; then
+      origin="${file}"
+      found=$(_review_toml_value "${file}" rereview_after_conflict) || {
+        echo "review settings: could not read ${file}" >&2
+        return 1
+      }
+    fi
+    if [ -n "${found}" ]; then
+      value="${found#=}"
+    else
+      value="resolution"
+    fi
+  fi
+  case "${value}" in
+    resolution|full) printf '%s\n' "${value}" ;;
+    *)
+      echo "review settings: ${origin}: [review] rereview_after_conflict must be \"resolution\" or \"full\", got \"${value}\"" >&2
       return 1 ;;
   esac
 }
