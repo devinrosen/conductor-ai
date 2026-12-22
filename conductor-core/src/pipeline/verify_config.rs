@@ -927,6 +927,9 @@ impl Builder<'_> {
             let name = key.into_inner();
             match name.as_str() {
                 "build" => {
+                    if matches!(value, Raw::Array(_)) {
+                        return Err(self.src.err_at(at, "`build` must be a string"));
+                    }
                     let (run, option) = self.command_entry(&name, value, at)?;
                     c.build = run;
                     c.options.retain(|o| o.kind != "build");

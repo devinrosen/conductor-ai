@@ -284,16 +284,23 @@ SHIM
 chmod +x "$OLD_CONDUCTOR/conductor"
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR/conductor"
 assert_exit 0
-assert_no_markers
 # #4114: a conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the
-# shell verify, which is the one that calls verify-plan.
-assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
-assert_stderr_contains "has no \`pipeline verify-plan\`"
-assert_stderr_contains "checking everything"
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "pass" "$(check_status)" "script tests status"
-assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
+# shell verify, which is the one that calls verify-plan. The pipeline base leaves it out: there
+# the result is one failing `verify runner` check.
+if [ -f "$SCRIPTS/verify-legacy.sh" ]; then
+  assert_no_markers
+  assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
+  assert_stderr_contains "has no \`pipeline verify-plan\`"
+  assert_stderr_contains "checking everything"
+  assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
+  assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+  assert_eq "pass" "$(check_status)" "script tests status"
+  assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
+else
+  assert_marker has_failures
+  assert_jq '[.checks[] | select(.name == "verify runner")][0].status == "fail"'
+  assert_context_contains "install conductor 0.38.0 or later"
+fi
 
 # --- the real database (#3469) -------------------------------------------------
 
@@ -306,7 +313,11 @@ before=$(cksum < "$home/conductor.db")
 run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_HOME="$home" CONDUCTOR_DB_PATH="$home/conductor.db"
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "$home" "$(cut -d'|' -f1 < "$STUB_DIR/validate_env")" "CONDUCTOR_HOME for validate"
-assert_eq "$home/conductor.db" "$(cut -d'|' -f2 < "$STUB_DIR/validate_env")" "CONDUCTOR_DB_PATH for validate"
+# Every conductor binary drops a CONDUCTOR_DB_PATH that is just CONDUCTOR_HOME's own database
+# (drop_redundant_db_path_env), so validate gets either the path or nothing: the same database.
+db_seen=$(cut -d'|' -f2 < "$STUB_DIR/validate_env")
+[ "$db_seen" = "$home/conductor.db" ] || [ "$db_seen" = unset ] \
+  || fail "CONDUCTOR_DB_PATH for validate: expected [$home/conductor.db] or unset, got [$db_seen]"
 assert_eq "89" "$(sqlite3 -readonly "$home/conductor.db" "SELECT value FROM _conductor_meta WHERE key = 'schema_version'")" "schema_version"
 assert_eq "$before" "$(cksum < "$home/conductor.db")" "database file checksum"
 assert_jq '[.checks[] | select(.name == "conductor database schema")] | length == 0'

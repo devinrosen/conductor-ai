@@ -71,7 +71,7 @@ if ! has_verify "${cmd[@]}"; then
   fi
   if [ -n "${found}" ]; then
     cmd=("${found}")
-  elif legacy=$(lib_path verify-legacy.sh 2> /dev/null); then
+  elif legacy=$(lib_path verify-legacy.sh 2> /dev/null); then # lib_path-optional: the base leaves it out
     echo "WARNING: \`${cmd[*]}\` has no \`pipeline verify\` (conductor older than 0.38.0); running ${legacy}" >&2
     exec bash "${legacy}" "$@"
   else
