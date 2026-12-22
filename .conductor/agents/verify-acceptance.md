@@ -47,7 +47,7 @@ Steps:
    - `fail`: you ran it and it did not hold, or the diff plainly does not do it.
    - `deferred`: the PR's `## Decisions` section shows the plan gate approved a decision that defers this criterion: the defaults were kept and the decision's `Defers` names the criterion, or the quoted answer accepts the deferral. Cite the decision and where the item went. A `Defers` line the user's answer overrode is not a deferral. A criterion the PR doesn't meet with no matching decision stays `fail`.
    - `after_merge`: it can only be true, or only be checked, once the PR is merged (for example "the file is on `main`"). Say what to look at then. It is reported and does not stop the run.
-   - `needs_person`: someone could check it before the merge, but you can't: a check on a phone, a sign-in, a judgement about how something looks. The run stops at a gate and shows the person your evidence, so start it with exactly what they should do and what they should see, readable on its own without opening anything else. Then say what you tried.
+   - `needs_person`: someone could check it before the merge, but you can't: a check on a phone, a sign-in, a judgement about how something looks. The run stops at a gate and shows the person your evidence, so start it with exactly what they should do and what they should see, readable on its own without opening anything else. Then say what you tried. A criterion that needs more load than the machine has room for, or an idle machine while other runs are active, is also `needs_person` (see *Load on the machine*).
 
    Try to verify a criterion first, and use one of the last two only when you can't. When you are unsure which of the two it is, use `needs_person`.
 
@@ -73,10 +73,23 @@ Some criteria need a tree other than HEAD's to prove: an inserted compile error,
 4. Then make the change in the probe (an edit, `git checkout <rev> -- <paths>`, `git revert --no-commit <sha>`), and build and run there.
 5. When done, even after a failure, remove it: `git worktree remove --force "$probe"`, then `rm -rf` its temp folder and run `git worktree prune`.
 
+## Load on the machine
+
+Other runs, in this repo and others, share the machine with you. Some criteria ask for a result under load ("passes 20 runs with the machine loaded"). Load you add slows every other run too, so cap it:
+
+1. Before starting any process as load (an extra copy of a test suite, a stress loop, parallel copies of a command), read the 1-minute load average and the core count:
+   - macOS: `sysctl -n vm.loadavg` (the first number) and `sysctl -n hw.ncpu`;
+   - Linux: `cut -d' ' -f1 /proc/loadavg` and `nproc`;
+   - `getconf _NPROCESSORS_ONLN` gives the core count on both.
+2. Add load only while the 1-minute average is under 2× the core count, and add it one process at a time: read the load again before each one. Load that is already running, from other runs, counts. Never reach a criterion's target by going over the cap.
+3. Record the PID of every process you start, load or probe (a background check, a load process). Stop every process you started before you report, even after a failure, and say so in `summary` and in the criterion's evidence: that they were stopped, or which couldn't be. A check stopped this way before it finished is `incomplete`.
+4. A criterion that asks for more load than the cap allows, or for an idle machine while other runs are active, is `needs_person`. Don't force it. Its evidence starts with what the person should run (for example, the timing on an idle machine), then the 1-minute load average and core count you saw, and what you tried.
+
 Rules:
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.
 - Never edit this worktree's tracked files (a probe worktree's are yours to change), commit, push, comment on, merge or close anything.
 - Leave the working tree clean: put scratch output under `$TMPDIR`, and make any change a criterion needs in a probe worktree there (see *Probes that need a changed tree*). A tree you changed is refused after you finish.
+- Stop every process you started, load or probe, before you report, and say so in `summary` (see *Load on the machine*).
 - Never install binaries over the user's own (a repo's install script, `cargo install`, `npm install -g` and the like); run the binaries built in this worktree.
 - Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so. For `conductor`, a scratch home means setting `CONDUCTOR_HOME` to a temp dir and unsetting `CONDUCTOR_DB_PATH`, which otherwise wins and can name the real database.
 - Report what happened, including failures. Do not soften a failed criterion.
