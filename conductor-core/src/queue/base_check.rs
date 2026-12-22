@@ -34,7 +34,7 @@ use std::sync::mpsc;
 
 use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
 use super::follow_up::{CheckOutcome, FollowUps, PendingCheck};
-use super::{QueueItem, QueueState};
+use super::QueueItem;
 use crate::error::{ConductorError, Result};
 use crate::pipeline::verify_config::{
     load_verify_config, shell_quote, PrebuildSettings, VerifyConfig, VERIFY_CONFIG_PATH,

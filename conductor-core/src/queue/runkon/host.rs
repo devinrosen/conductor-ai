@@ -1639,7 +1639,7 @@ impl ConductorQueueHost {
 
     /// For rules that broke or changed since `may_start`: a hold found here puts the start off,
     /// and the next `may_start` holds it. Rules that can't be read park the item.
-    fn check_person_hold(&self, conn: &Connection, view: &QueueItem) -> Result<(), QueueError> {
+    fn check_person_hold(&self, conn: &Connection, view: &QueueItem) -> HostResult<()> {
         let held = merge_hold(conn, &self.config, view)
             .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
         match held {
