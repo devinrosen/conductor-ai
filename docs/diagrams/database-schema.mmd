@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (107 migrations)
+%% Entity-relationship diagram for conductor.db (108 migrations)
 erDiagram
 
     _conductor_meta {
@@ -137,6 +137,12 @@ erDiagram
         text created_at
         bool allow_agent_issue_creation
         text runtime_overrides
+    }
+
+    runkon_flow_schema_versions {
+        int version PK
+        text description
+        text applied_at
     }
 
     step_delay_reports {
@@ -304,6 +310,20 @@ erDiagram
         text figures_ended_at
         text place_pool
         text started_by
+    }
+
+    workflow_step_usage {
+        text id PK
+        text run_id FK
+        text step_id
+        int attempt
+        text model
+        int input_tokens
+        int output_tokens
+        int cache_read_tokens
+        int cache_write_tokens
+        real cost_usd
+        text recorded_at
     }
 
     worktrees {

@@ -992,7 +992,7 @@ const KEPT_OF_0_36: [&str; 9] = [
     "workflow_run_steps",
 ];
 
-/// Opening it migrates conductor's tables (108) and runkon's queue and pool tables, and changes no
+/// Opening it migrates conductor's tables (to 109) and runkon's queue and pool tables, and changes no
 /// row: the queue, the pools, the ticket checks and the runs read as 0.36.0 showed them.
 #[test]
 fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {

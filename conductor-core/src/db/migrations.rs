@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 108;
+pub const LATEST_SCHEMA_VERSION: u32 = 109;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -332,7 +332,29 @@ pub fn run(conn: &Connection) -> Result<()> {
 fn run_own(conn: &Connection) -> Result<()> {
     run_to_106(conn)?;
     drop_old_queue_tables(conn)?;
-    add_runkon_flow_schema_7(conn)
+    add_runkon_flow_schema_7(conn)?;
+    add_runkon_flow_schema_8(conn)
+}
+
+/// Migration 109: what runkon-flow's schema version 8 adds to the workflow tables (#4282), the
+/// `workflow_step_usage` table where the engine records each agent step attempt's tokens and
+/// cost, and its index. It also records flow schema 8 in runkon-flow's own
+/// `runkon_flow_schema_versions`, so the store reads the tables as current. One transaction that
+/// checks the version again, as 108. Every statement is `IF NOT EXISTS` or `OR IGNORE`, so a
+/// half-applied run finishes. Only a partial schema (in a test) lacks `workflow_runs`.
+fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
+    if read_schema_version(conn)? >= 109 {
+        return Ok(());
+    }
+    let tx = crate::db::immediate(conn)?;
+    if read_schema_version(&tx)? < 109 {
+        if table_exists(&tx, "workflow_runs")? {
+            tx.execute_batch(include_str!("migrations/109_runkon_flow_schema_8.sql"))?;
+        }
+        bump_version(&tx, 109)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Migration 108: what runkon-flow's schema versions 4 to 7 add to the workflow tables (#4100).
@@ -5371,5 +5393,93 @@ mod tests {
             rows_of(&conn, "workflow_run_steps", &old_columns),
             steps_before
         );
+    }
+
+    /// The columns of runkon-flow's version 8 `workflow_step_usage`, in order.
+    const STEP_USAGE_COLUMNS: [&str; 11] = [
+        "id",
+        "run_id",
+        "step_id",
+        "attempt",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "cost_usd",
+        "recorded_at",
+    ];
+
+    #[test]
+    fn test_migration_109_adds_workflow_step_usage_to_a_database_of_0_40_1() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 109) };
+        let assert_schema = |conn: &Connection| {
+            let columns: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('workflow_step_usage') ORDER BY cid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(columns, STEP_USAGE_COLUMNS);
+            assert!(index_exists(conn, "idx_workflow_step_usage_run"));
+            let foreign_keys: Vec<(String, String, String, String)> = conn
+                .prepare(
+                    "SELECT \"table\", \"from\", \"to\", on_delete \
+                     FROM pragma_foreign_key_list('workflow_step_usage')",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                foreign_keys,
+                [(
+                    "workflow_runs".to_string(),
+                    "run_id".to_string(),
+                    "id".to_string(),
+                    "CASCADE".to_string()
+                )]
+            );
+            assert_eq!(
+                count(conn, "SELECT MAX(version) FROM runkon_flow_schema_versions"),
+                runkon_flow::traits::FLOW_SCHEMA_VERSION
+            );
+            assert_eq!(read_schema_version(conn).unwrap(), 109);
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = crate::test_helpers::database_of_0_40_1(&path);
+        assert_eq!(read_schema_version(&conn).unwrap(), 108);
+        assert!(!table_exists(&conn, "workflow_step_usage").unwrap());
+        assert!(!table_exists(&conn, "runkon_flow_schema_versions").unwrap());
+        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        let steps_before = rows_of(&conn, "workflow_run_steps", "*");
+        assert_eq!((runs_before.len(), steps_before.len()), (1, 1));
+
+        run(&conn).expect("109 must migrate a database of 0.40.1");
+        assert_schema(&conn);
+        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(rows_of(&conn, "workflow_run_steps", "*"), steps_before);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 0);
+
+        // Again on a complete schema, and with a usage row: nothing changes.
+        conn.execute(
+            "INSERT INTO workflow_step_usage (id, run_id, step_id, attempt, cost_usd, recorded_at) \
+             SELECT 'u1', workflow_run_id, id, 0, 0.5, 'now' FROM workflow_run_steps",
+            [],
+        )
+        .unwrap();
+        set_version(&conn, 108);
+        run(&conn).expect("109 must tolerate what is there");
+        assert_schema(&conn);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM runkon_flow_schema_versions"),
+            1
+        );
+        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 1);
     }
 }
