@@ -5576,7 +5576,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   done
   merge=$(awk '/^  unless prepared-outcome\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
   assert_eq "post-prepared squash-merge" "$(steps_of "$merge")" "$wf: the steps skipped for prepare_again"
-  if wf_body "$wf" | grep -qE 'verify-acceptance|call workflow|^ +gate |^ +call '; then fail "$wf calls a workflow, an agent or a gate"; fi
+  if grep -qE 'verify-acceptance|call workflow|^ +gate |^ +call ' <<< "$(wf_body "$wf")"; then fail "$wf calls a workflow, an agent or a gate"; fi
 done
 
 case_begin "verify-and-merge: calls prepare-merge with every input, then merge-prepared, and stops to prepare again (#4216)"
@@ -5625,7 +5625,7 @@ for kind in wf wft; do
   if grep -qE '^ *gate ' "$dir/verify-and-merge.$kind"; then fail "verify-and-merge.$kind has a gate of its own"; fi
   # shellcheck disable=SC2086
   for f in $(gates_in $(closure_files "$dir/verify-and-merge.$kind")); do
-    printf '%s\n' "$prepare" | grep -qxF "$f" || fail "$f has a gate outside prepare-merge.$kind's calls"
+    grep -qxF "$f" <<< "$prepare" || fail "$f has a gate outside prepare-merge.$kind's calls"
   done
 done
 
