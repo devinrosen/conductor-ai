@@ -654,7 +654,7 @@ host that answers their questions about tickets.
 | the pools: who has a place, who waits, in which order | which pool a run uses and how big it is |
 | starting a phase's run once, counting failed starts, resuming a suspended or dead run | whether an item may start (blockers, usage, the base), its worktree and its inputs |
 | moving an item on when its run ends | what the end of a run means: approved, already fixed, failed, needs a sign-off |
-| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks |
+| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks, the retries of a merge that failed on a transient GitHub error |
 
 An item goes through up to four **phases**, each with a workflow run of its own:
 
@@ -718,7 +718,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    GitHub, so it runs at most once a minute.
 2. **Dependents.** Re-derives which queued items depend on one that failed, needs a sign-off or is
    already fixed, and makes them wait behind it (see [Failures and retry](#failures-and-retry)).
-3. **Waits that are over.** Brings the new base into the worktree of an item whose
+3. **Waits that are over.** Runs the merge again of an item that failed on a transient GitHub
+   error once its retry time came ([A transient GitHub error](#a-transient-github-error)), brings
+   the new base into the worktree of an item whose
    `queue retry --after` is due, releases or ends the merge holds
    ([Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)),
    ends the being-fixed marks that ran out, with a notification each, and holds the PRs a person
@@ -1295,7 +1297,9 @@ items keep starting.
 **Notification.** A failure, a sign-off or an already-fixed item fires `queue.item_parked` ([notification
 hooks](notification-hooks.md)) with the repo, ticket, PR number and URL, the reason, the
 failing `run_id` and `failed_step`, `sign_off_needed`, and the `dependents` that now wait on it.
-Dependents get none of their own, so one failure doesn't page five times. It is deduped on the
+Dependents get none of their own, so one failure doesn't page five times. A merge the runner retries
+itself after a transient GitHub error fires none until its last failure parks it for a person
+([A transient GitHub error](#a-transient-github-error)). It is deduped on the
 item, the run and the time it stopped, so a restarted runner doesn't announce it twice. An item that
 shows as `sign-off` fires the same event with `sign_off_needed` true; a sign-off asked at the merge's
 gate fires `gate.waiting` instead (see [Sign-off](#sign-off)). An already-fixed item fires it with
@@ -1348,6 +1352,54 @@ localhost only, like a gate answer. Without a body it does what `queue retry` do
 ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
 retry: the runner, which has to be running on the Mac, starts it. `close_as_fixed` is the
 exception: it closes the issue and the item at once.
+
+### A transient GitHub error
+
+A brief GitHub outage shouldn't stop a milestone until someone notices (#4265). Two layers ride
+one out.
+
+**In the scripts.** The pipeline's `gh` calls go through `gh_retry` (`lib-gh-retry.sh`), which tries
+a failed call again when its error looks transient. A GitHub server error (an HTTP 5xx, "No server
+is currently available", bad gateway, service unavailable) is tried again after 2, 5, 10, 20, 30, 30
+and 30 seconds, about 2 minutes in all (`GH_RETRY_5XX_DELAYS`). Any other transient error (a
+timeout, an HTTP 429, a rate limit, a network error) keeps 2, 5 and 10 seconds (`GH_RETRY_DELAYS`).
+When it gives up on a transient error, it writes one line to stderr after the error:
+
+```
+gh-retry: gave up on a transient error after <n> tries (<s>s): <first line of the error>
+```
+
+The script's own error, and so the parked reason, stays as it was. A script that keeps `gh`'s
+stderr in a file passes this line on to its own stderr.
+
+**In the runner.** When a run of the merge lane (`verify-and-merge`, `prepare-merge` or
+`merge-prepared`) fails and its failed step's stderr log (the one `conductor_get_step_log` returns)
+has that line, the runner retries the merge itself, as `queue retry --action merge_again` would:
+
+- after **3 minutes** the first time, and **6 minutes** the second;
+- at most **twice** since a person last retried or approved the item. The next such failure parks
+  it for a person, and so does any failure without the line, at once, as before.
+
+While it waits, the item is parked with its reason, but asks no person:
+
+| `queue status` | |
+|---|---|
+| STATE | `retrying` |
+| `wait` | `{"resource": {"kind": "transient_retry", "at": "<the next try, RFC 3339>"}}` |
+| `needs_person` | false, with no `person_request`, and no `queue.item_parked` notification |
+| `display` | `Retrying soon`, stage `approved`, tone `info`, icon `clock` |
+| WAITS ON | `a transient GitHub error: the merge runs again at <HH:MM>` |
+
+Its dependents wait behind it, and `queue wait` and `queue.empty` count it as left to run.
+`queue retry` runs the merge at once instead, and starts the count over. The runner's own retry
+waits for a [pause](#pause-and-resume) that holds merges, as any merge does.
+
+When a failure after an automatic retry parks the item for a person, its reason is the original one
+followed by ` (retried automatically 2 times after a transient GitHub error)` (`1 time` when the
+second try failed for another reason).
+
+The count and the time are kept in the runkon item's payload (`transient_retries`,
+`transient_retry_at`), so they needed no migration.
 
 ### Retry after another item, and being fixed
 

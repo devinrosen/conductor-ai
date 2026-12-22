@@ -141,6 +141,9 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         unblocked: item.state == QueueState::Ready,
         prepared_again: 0,
         base_to_prepare: false,
+        // How many retries the runner made isn't in the view; a command keeps the count.
+        transient_retries: 0,
+        transient_retry_at: item.transient_retry_at.clone(),
     };
     let mut mapped = RunkonItem {
         id,
@@ -216,6 +219,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
         ) => parked(item, kind, facts.retry.as_ref()),
         // Never stored: a settling item is stored as not ready, with its mark (#4220).
         Some(ParkKind::Settling) => parked(item, ParkKind::NotReady, facts.retry.as_ref()),
+        // Never stored either: a retrying item is stored as failed, with its time (#4265).
+        Some(ParkKind::TransientRetry) => parked(item, ParkKind::Failed, facts.retry.as_ref()),
         // It doesn't prepare either: a person merges the PR (#3920).
         Some(ParkKind::Held) => Ok(Place::at(waiting(PREPARE_PHASE))),
         // A dependency park held back a `pending` or `ready` item.
@@ -735,6 +740,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         ),
         hold: payload.hold.clone(),
         hold_ended: payload.hold_ended.clone(),
+        transient_retry_at: payload.transient_retry_at.clone(),
     })
 }
 

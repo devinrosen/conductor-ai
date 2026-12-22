@@ -2763,6 +2763,17 @@ echo "HTTP 401: bad credentials" > "$stub/checks.err"
 run_wait
 assert_exit 1
 assert_stderr_contains "could not read required checks"
+case "$STDERR" in *"gh-retry: gave up on a transient error"*) fail "marker on a non-transient error: $STDERR" ;; esac
+
+case_begin "wait: a GitHub 503 that outlasts the retries puts gh_retry's gave-up line on stderr (#4265)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo 'HTTP 503: No server is currently available to service your request' > "$stub/checks.err"
+run_wait
+assert_exit 1
+assert_stderr_contains "could not read required checks"
+assert_stderr_contains "gh-retry: gave up on a transient error after 2 tries (0s): HTTP 503: No server is currently available"
 
 case_begin "wait: dry run exits 0 without calling gh"
 new_case

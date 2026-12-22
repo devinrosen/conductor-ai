@@ -184,6 +184,7 @@ impl Db {
             check: None,
             hold: None,
             hold_ended: None,
+            transient_retry_at: None,
         };
         change(&mut row);
         row
@@ -244,6 +245,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         check,
         hold,
         hold_ended,
+        transient_retry_at,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -271,6 +273,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("resume_from_step", format!("{resume_from_step:?}")),
         ("already_fixed", format!("{already_fixed:?}")),
         ("hold_ended", format!("{hold_ended:?}")),
+        ("transient_retry_at", format!("{transient_retry_at:?}")),
     ]);
     if let Some(AlreadyFixed {
         run_id,
