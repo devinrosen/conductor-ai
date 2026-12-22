@@ -287,7 +287,7 @@ assert_exit 0
 # #4114: a conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the
 # shell verify, which is the one that calls verify-plan. The pipeline base leaves it out: there
 # the result is one failing `verify runner` check.
-if [ -f "$SCRIPTS/verify-legacy.sh" ]; then
+if [ -f "$SCRIPTS/verify-legacy.sh" ]; then # base-exclude-ok: guarded, the base lacks it
   assert_no_markers
   assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
   assert_stderr_contains "has no \`pipeline verify-plan\`"

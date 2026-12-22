@@ -37,8 +37,10 @@ min_conductor = "0.38.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
-# can't linger. The packaged base must pass its own fixture tests (test-pipeline-base.sh
-# runs them), so a kept test must not exercise an excluded script.
+# can't linger. The packaged base must pass its own fixture tests, so a kept test must not
+# exercise an excluded script. test-pipeline-base.sh always checks statically that no kept test
+# names an excluded path through $SCRIPTS/, $TESTS_DIR/, $REPO_ROOT/.conductor/ or lib_path; the
+# full nested run of the base's tests is in the Pipeline Base CI job (PIPELINE_BASE_FULL=1).
 exclude = [
   # The shell verify of 0.37, which conductor-ai's verify.sh runs while the installed conductor
   # predates `pipeline verify` (#4114); the base raises min_conductor to 0.38.0 instead.

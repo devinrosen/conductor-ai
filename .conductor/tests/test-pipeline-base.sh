@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # scripts/release/package-base.sh against a fixture repo, then the real repo's base:
-# package HEAD, extract it, and run the extracted base's own fixture tests (the base must
-# pass its tests standalone). Excluded from the base itself (pipeline/base.toml).
+# package HEAD, extract it, and check it statically (every workflow reference resolves, no kept
+# test exercises an excluded path). These cases always run and take seconds.
+# The nested case, which runs the extracted base's own fixture tests (the base must pass its
+# tests standalone), runs only when PIPELINE_BASE_FULL is exactly 1: the Pipeline Base CI job
+# and the release suite step set it. Otherwise it prints a SKIP line. Excluded from the base
+# itself (pipeline/base.toml).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -194,7 +198,8 @@ assert_exit 2
 run_package 1.2.3
 assert_exit 2
 
-case_begin "the real base passes its own fixture tests standalone"
+# The later cases read $ex, the extracted real base, so packaging always runs.
+case_begin "packages the real base"
 cd "$REPO_ROOT" || die "cd failed"
 real_version=$(git show HEAD:pipeline/base.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
 out=$(scratch_dir)
@@ -204,15 +209,30 @@ ex=$(scratch_dir)
 tar -xzf "$out/conductor-pipeline-base-$real_version.tar.gz" -C "$ex"
 if [ ! -x "$ex/.conductor/tests/run.sh" ]; then
   fail "the base has no runnable tests/run.sh"
-else
-  base_out=$(bash "$ex/.conductor/tests/run.sh" 2>&1)
-  base_rc=$?
-  if [ "$base_rc" -ne 0 ]; then
-    fail "the extracted base's tests failed (exit $base_rc): $(printf '%s\n' "$base_out" | grep -E '^(FAIL|  )' | head -20)"
-  fi
 fi
 if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep 'schema-diagram\|test-release-' >/dev/null; then
   fail "an excluded file is in the base"
+fi
+case_end
+
+# The whole fixture suite again, nested: about 10 minutes in CI. It runs only with
+# PIPELINE_BASE_FULL=1 (the Pipeline Base CI job, the release suite step); the static check of
+# kept tests' references below covers the common failure on every run.
+if [ "${PIPELINE_BASE_FULL:-}" = "1" ]; then
+  case_begin "the real base passes its own fixture tests standalone"
+  if [ ! -x "$ex/.conductor/tests/run.sh" ]; then
+    fail "the base has no runnable tests/run.sh"
+  else
+    # Unset for the nested run: the base leaves this file out today, and must never recurse.
+    base_out=$(env -u PIPELINE_BASE_FULL bash "$ex/.conductor/tests/run.sh" 2>&1)
+    base_rc=$?
+    if [ "$base_rc" -ne 0 ]; then
+      fail "the extracted base's tests failed (exit $base_rc): $(printf '%s\n' "$base_out" | grep -E '^(FAIL|  )' | head -20)"
+    fi
+  fi
+  case_end
+else
+  echo "SKIP  the real base passes its own fixture tests standalone (set PIPELINE_BASE_FULL=1 to run it; the Pipeline Base CI job does)"
 fi
 
 # The developer briefs carry no repo specifics: a repo's toolchain, commit-subject convention and
@@ -320,6 +340,109 @@ for wf in ticket-to-pr iterate-pr quick-fix-pr review-pr; do
 done
 dangling=$(check_base_refs "$ex")
 if [ -n "$dangling" ]; then fail "dangling references in the base: $dangling"; fi
+
+# base_excludes — the quoted strings inside HEAD:pipeline/base.toml's exclude = [ ... ] array,
+# one per line (package-base.sh's parse). Run from the repo root.
+base_excludes() {
+  git show HEAD:pipeline/base.toml | awk '
+    /^exclude[[:space:]]*=[[:space:]]*\[/ { in_arr = 1; next }
+    in_arr && /^\]/ { in_arr = 0 }
+    in_arr { sub(/^[[:space:]]*#.*/, ""); if (match($0, /"[^"]*"/)) print substr($0, RSTART + 1, RLENGTH - 2) }
+  '
+}
+
+# check_base_test_refs DIR EXCLUDES — static check that no test kept in the base at DIR exercises
+# a path the base leaves out. EXCLUDES holds the exclude entries, one per line. It scans every
+# file under DIR/.conductor/tests but the *.md prose for the path-shaped references a test runs or
+# reads a real file with: $SCRIPTS/<p> (scripts/<p>), $TESTS_DIR/<p> (tests/<p>),
+# $REPO_ROOT/.conductor/<p> (<p>), each also in ${VAR} form, and lib_path <name> (scripts/<name>).
+# A reference matches an entry equal to it or a directory above it, and a script entry named
+# without its ending (#4127). A name used as data matches nothing. Comment lines and lines
+# marked base-exclude-ok (a reference guarded by an existence check) are skipped. Prints
+# `<file under tests/>:<line>: <ref> -> <entry>` per match.
+check_base_test_refs() {
+  local root="$1/.conductor" excludes="$2" f rel hit n text ref p entry stem
+  while IFS= read -r f; do
+    rel=${f#"$root/tests/"}
+    while IFS= read -r hit; do
+      n=${hit%%:*}
+      text=${hit#*:}
+      case "$text" in *base-exclude-ok*) continue ;; esac
+      case "${text#"${text%%[![:space:]]*}"}" in "#"*) continue ;; esac
+      while IFS= read -r ref; do
+        [ -n "$ref" ] || continue
+        case "$ref" in
+          lib_path*) p="scripts/${ref#lib_path }" ;;
+          *REPO_ROOT*) p=${ref#*/.conductor/} ;;
+          *SCRIPTS*) p="scripts/${ref#*/}" ;;
+          *TESTS_DIR*) p="tests/${ref#*/}" ;;
+          *) continue ;;
+        esac
+        while case "$p" in */ | *.) true ;; *) false ;; esac; do p=${p%?}; done
+        while IFS= read -r entry; do
+          [ -n "$entry" ] || continue
+          stem=$entry
+          case "$(basename "$entry")" in *.*) stem=${entry%.*} ;; esac
+          case "$p" in
+            "$entry" | "$entry"/* | "$stem") echo "$rel:$n: $ref -> $entry" ;;
+          esac
+        done <<< "$excludes"
+      done <<< "$(printf '%s\n' "$text" | grep -oE '\$\{?(SCRIPTS|TESTS_DIR)\}?/[A-Za-z0-9._/-]+|\$\{?REPO_ROOT\}?/\.conductor/[A-Za-z0-9._/-]+|lib_path [A-Za-z0-9._-]+')"
+    done <<< "$(grep -nIE '\$\{?(SCRIPTS|TESTS_DIR)\}?/|\$\{?REPO_ROOT\}?/\.conductor/|lib_path [A-Za-z0-9._-]' "$f")"
+  done <<< "$(find "$root/tests" -type f ! -name '*.md' | LC_ALL=C sort)"
+}
+
+# A test kept in the base that runs or reads an excluded script, workflow or fixture breaks every
+# downstream repo's fixture tests. The nested standalone run above catches that too, but only
+# with PIPELINE_BASE_FULL=1; this check runs every time.
+case_begin "no test kept in the real base exercises a file the base excludes"
+real_excludes=$(cd "$REPO_ROOT" && base_excludes)
+if [ -z "$real_excludes" ]; then fail "read no exclude entries from pipeline/base.toml"; fi
+bad=$(check_base_test_refs "$ex" "$real_excludes")
+if [ -n "$bad" ]; then fail "kept tests exercise excluded paths (mark a guarded one base-exclude-ok): $bad"; fi
+
+new_test_refs_fixture() {
+  trefs=$(scratch_dir)
+  mkdir -p "$trefs/.conductor/tests"
+}
+
+case_begin "check_base_test_refs reports a kept test that runs an excluded script"
+new_test_refs_fixture
+printf '#!/usr/bin/env bash
+bash "$SCRIPTS/gone.sh" arg
+' > "$trefs/.conductor/tests/test-x.sh"
+got=$(check_base_test_refs "$trefs" "scripts/gone.sh")
+case "$got" in *"test-x.sh:2: \$SCRIPTS/gone.sh -> scripts/gone.sh"*) ;; *) fail "excluded script not reported: $got" ;; esac
+
+case_begin "check_base_test_refs reports each reference form"
+new_test_refs_fixture
+cat > "$trefs/.conductor/tests/test-y.sh" <<'EOF2'
+cat "${SCRIPTS}/gone.sh"
+cp -R "$TESTS_DIR/fixtures/gone/x" .
+conductor workflow validate --path "$REPO_ROOT/.conductor/workflows/gone.wf"
+source "${REPO_ROOT}/.conductor/scripts/gone.sh"
+lib_run "$(lib_path gone)"
+EOF2
+got=$(check_base_test_refs "$trefs" "scripts/gone.sh
+tests/fixtures/gone
+workflows/gone.wf")
+for want in 'test-y.sh:1: ${SCRIPTS}/gone.sh -> scripts/gone.sh'   'test-y.sh:2: $TESTS_DIR/fixtures/gone/x -> tests/fixtures/gone'   'test-y.sh:3: $REPO_ROOT/.conductor/workflows/gone.wf -> workflows/gone.wf'   'test-y.sh:4: ${REPO_ROOT}/.conductor/scripts/gone.sh -> scripts/gone.sh'   'test-y.sh:5: lib_path gone -> scripts/gone.sh'; do
+  case "$got" in *"$want"*) ;; *) fail "missing report $want in: $got" ;; esac
+done
+
+case_begin "check_base_test_refs ignores names as data, comments, marked lines, kept paths and prose"
+new_test_refs_fixture
+cat > "$trefs/.conductor/tests/test-z.sh" <<'EOF2'
+assert_eq "gone" "$step" "step name"
+mkdir -p "$repo/.conductor/scripts" && : > "$repo/.conductor/scripts/gone.sh"
+  # bash "$SCRIPTS/gone.sh" is excluded from the base
+if [ -f "$SCRIPTS/gone.sh" ]; then # base-exclude-ok: guarded, the base lacks it
+  bash "$SCRIPTS/kept.sh" "$SCRIPTS/gone-not.sh"
+fi
+EOF2
+printf 'Run `bash "$SCRIPTS/gone.sh"` by hand.
+' > "$trefs/.conductor/tests/README.md"
+assert_eq "" "$(check_base_test_refs "$trefs" "scripts/gone.sh")" "reported references"
 
 new_refs_fixture() {
   refs=$(scratch_dir)
