@@ -809,6 +809,51 @@ pub(super) fn merge_inputs(
     inputs
 }
 
+/// The input of `prepare-merge` and `verify-and-merge` that has the run fix the PR from a
+/// rejected person gate's note before its checks (#4251).
+pub(super) const PERSON_NOTE_INPUT: &str = "person_note";
+
+/// The input that carries that gate's prompt: the criterion and what was tried.
+pub(super) const NOTE_PROMPT_INPUT: &str = "note_prompt";
+
+/// Add the inputs of a `queue retry --fix-from-note` (#4251) to `inputs` of `item`'s `workflow`
+/// run: the note and the prompt of the gate that was rejected, read from the run the retry
+/// recorded. Nothing for an item without that retry.
+///
+/// An error, which parks the item again, when the workflow has no [`PERSON_NOTE_INPUT`] (a
+/// pipeline base before it) or the gate's note can't be found: a plain merge again would stop at
+/// the same gate.
+pub(super) fn note_fix_inputs(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    workflow: &str,
+    inputs: &mut HashMap<String, String>,
+) -> Result<()> {
+    let Some(fix) = &item.fix_from_note else {
+        return Ok(());
+    };
+    let def = super::item_workflow_def(conn, config, item, workflow)?;
+    if !def.inputs.iter().any(|i| i.name == PERSON_NOTE_INPUT) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{workflow} has no {PERSON_NOTE_INPUT} input, so it can't fix the PR from the \
+             gate's note; update the pipeline base, or fix the PR by hand and retry with \
+             merge_again"
+        )));
+    }
+    let gate = super::retry::gate_note_in(conn, &fix.run_id)?.ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "the note of the rejected {} gate in run {} is gone, so there is nothing to fix \
+             from; retry with merge_again",
+            super::retry::NOTE_GATE,
+            fix.run_id
+        ))
+    })?;
+    inputs.insert(PERSON_NOTE_INPUT.to_string(), gate.note);
+    inputs.insert(NOTE_PROMPT_INPUT.to_string(), gate.prompt);
+    Ok(())
+}
+
 /// The inputs of `item`'s ticket run besides its ticket: [`MERGE_BASE_INPUT`] when its repo has
 /// `start_during_merges` on and the run's workflow declares that input (#4188). A workflow
 /// without it (an older pipeline base) starts as before.
