@@ -189,6 +189,16 @@ pub fn database_of_0_36(path: &Path) -> Connection {
     conn
 }
 
+/// Make the new file at `path` a database of conductor 0.40.1 and return the connection that made
+/// it. Nothing has migrated it yet. It has one registered repo and one completed workflow run with
+/// one script step.
+pub fn database_of_0_40_1(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(include_str!("db/migrations/fixtures/v0_40_1.sql"))
+        .unwrap();
+    conn
+}
+
 /// Insert a single repo row. `id`, `slug`, and `local_path` are the only values
 /// that differ across call sites; other fields use test defaults.
 pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &str) {
