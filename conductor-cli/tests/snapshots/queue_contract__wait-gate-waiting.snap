@@ -109,7 +109,7 @@
       "parked_from": "merge",
       "parked_reason": "not merged: a check failed",
       "pr_number": 115,
-      "prepare_run_id": null,
+      "prepare_run_id": "<prepare run alpha#15>",
       "repo": "alpha",
       "retry": {
         "options": [
@@ -141,7 +141,7 @@
       "parked_from": "merge",
       "parked_reason": "not merged: the review was a comment",
       "pr_number": 116,
-      "prepare_run_id": null,
+      "prepare_run_id": "<prepare run alpha#16>",
       "repo": "alpha",
       "retry": null,
       "run_id": "<merge run alpha#16>",

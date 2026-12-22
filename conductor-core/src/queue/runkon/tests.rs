@@ -742,7 +742,8 @@ fn a_run_going_without_a_recorded_run_starts_its_phase_again() {
         (
             in_state("3", QueueState::Merging),
             MERGE_PHASE,
-            QueueState::Approved,
+            // A plan with the prepare phase (#4217): a merge starting again waits as prepared.
+            QueueState::Prepared,
         ),
         (checking, CHECK_PHASE, QueueState::Pending),
     ];

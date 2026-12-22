@@ -1,7 +1,7 @@
 {
   "body": {
     "code": "queue_retry_unavailable",
-    "error": "alpha#14 didn't fail in verify-and-merge, so there is no merge to run again"
+    "error": "alpha#14 didn't fail in its merge, so there is no merge to run again"
   },
   "status": 409
 }

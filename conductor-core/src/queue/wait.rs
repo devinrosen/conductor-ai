@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn a_paused_queue_does_not_wait_for_a_held_merge() {
         let f = Fixture::new();
-        f.set(QueueState::Approved, &["alpha#1"]);
+        f.set(QueueState::Prepared, &["alpha#1"]);
         edit_item(&f.conn, &f.id("alpha#1"), |item| {
             item.hold = Some(ItemHold {
                 item_id: "other".into(),
