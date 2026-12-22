@@ -347,7 +347,7 @@ fn mcp_queue_add_remove_and_clear() {
     assert_every_field_seen(
         "the queue items of conductor_queue_add and conductor_queue_clear",
         &[&new_items, &clear["removed"], &clear["in_flight"]],
-        &["[].check.settling_until"],
+        &["[].check.settling_until", "[].transient_retry_at"],
     );
 }
 
