@@ -425,10 +425,15 @@ impl QueueItem {
 }
 
 /// Whether the runner still has something to do for `item` at `now`: its state is left to run
-/// ([`QueueState::is_left_to_run`]), or it is being fixed (#3877). `queue.empty` and `queue
-/// wait`'s `nothing_to_run` wait for both, so a fix under way doesn't end them.
+/// ([`QueueState::is_left_to_run`]), it is being fixed (#3877), or it is settling before the
+/// runner checks it again (#4220). `queue.empty` and `queue wait`'s `nothing_to_run` wait for
+/// all three, so a fix under way or a re-check that is due doesn't end them.
 pub fn item_left_to_run(item: &QueueItem, now: chrono::DateTime<Utc>) -> bool {
-    item.state.is_left_to_run() || park_kind_at(item, now) == Some(ParkKind::BeingFixed)
+    item.state.is_left_to_run()
+        || matches!(
+            park_kind_at(item, now),
+            Some(ParkKind::BeingFixed | ParkKind::Settling)
+        )
 }
 
 /// A ticket that `add_items` did not queue, and why.

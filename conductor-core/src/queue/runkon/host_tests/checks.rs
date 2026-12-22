@@ -472,6 +472,92 @@ fn a_second_check_that_finds_an_edited_ticket_not_ready_is_announced() {
     assert_eq!(f.notices(NOT_READY), 1);
 }
 
+/// One found ready but edited during its check settles (#4220): it shows when its re-check is
+/// due, needs no person and doesn't end `queue wait`. A further edit moves the time. The wait
+/// ends, as parked, only once that re-check holds the ticket as not ready.
+#[test]
+fn an_item_settling_after_an_edit_during_its_check_doesnt_end_the_queue_wait() {
+    use crate::queue::wait::{
+        wait_for_queue, QueueWaitCause, QueueWaitEvent, QueueWaitOptions, QueueWaitOutcome,
+    };
+    let settling_until = |f: &Fixture| {
+        let until = f.item(1).check.and_then(|c| c.settling_until);
+        until.map(|t| {
+            DateTime::parse_from_rfc3339(&t)
+                .unwrap()
+                .with_timezone(&Utc)
+        })
+    };
+    let wait = |f: &Fixture, exit_on: &[QueueWaitEvent]| {
+        let opts = QueueWaitOptions {
+            timeout: Some(std::time::Duration::from_millis(50)),
+            poll_interval: std::time::Duration::from_millis(10),
+            exit_on: exit_on.to_vec(),
+            ..QueueWaitOptions::default()
+        };
+        wait_for_queue(&f.conn, &f.config, &opts, &mut |_| {}).unwrap()
+    };
+    // Every event but a gone runner, which the fixture's runner record doesn't settle.
+    let events = [
+        QueueWaitEvent::Gate,
+        QueueWaitEvent::Parked,
+        QueueWaitEvent::Stalled,
+        QueueWaitEvent::Slow,
+        QueueWaitEvent::Done,
+    ];
+
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    let before = f.now.get();
+    f.passes_check();
+    let after = f.now.get();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(park_kind(&item), Some(ParkKind::Settling));
+    assert_eq!(item.shown_state(), "settling");
+    assert!(!crate::queue::needs_person(&item, None));
+    let due = settling_until(&f).expect("settling_until is set");
+    let wait_for = Duration::seconds(90);
+    assert!(
+        due >= before + wait_for && due <= after + wait_for,
+        "{due} not 90s after {before}..{after}"
+    );
+    assert_eq!(wait(&f, &events[..]).outcome, QueueWaitOutcome::Timeout);
+
+    // Another edit while it settles starts the time over.
+    f.advance(30);
+    f.edit_and_sync(1, "fp-1-edited-again");
+    f.settle();
+    let moved = settling_until(&f).expect("still settling");
+    assert!(moved >= due + Duration::seconds(30), "{moved} after {due}");
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(wait(&f, &events[..]).outcome, QueueWaitOutcome::Timeout);
+
+    // Once it settled the runner checks it again, and the mark is gone.
+    f.advance(90);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 2);
+    assert_eq!(settling_until(&f), None);
+    assert!(!f
+        .raw(1)
+        .payload
+        .check
+        .as_ref()
+        .is_some_and(|c| c.edited_during_check));
+
+    // That re-check holds it as not ready: now the wait ends.
+    f.fails_check("Which API?");
+    let item = f.item(1);
+    assert_eq!(park_kind(&item), Some(ParkKind::NotReady));
+    assert!(crate::queue::needs_person(&item, None));
+    let waited = wait(&f, &QueueWaitEvent::ALL[..]);
+    assert_eq!(waited.outcome, QueueWaitOutcome::Parked);
+    assert_eq!(waited.outcome.exit_code(), 5);
+    let causes: Vec<_> = waited.items.iter().map(|i| i.cause).collect();
+    assert_eq!(causes, [QueueWaitCause::NotReady]);
+}
+
 /// The ready-but-edited mark isn't in the view: mapping a held item again keeps it, and an item
 /// that moved on drops it.
 #[test]

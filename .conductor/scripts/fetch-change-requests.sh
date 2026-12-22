@@ -12,7 +12,8 @@
 #   - not triage's own [Pushback on / [Clarify on comments, which are posted as
 #     the developer identity and may be the OWNER account;
 #   - not conductor's own posts (marked `<!-- conductor-…`, such as the
-#     verification report or a gate answer), which may be posted as that account;
+#     verification report, the coverage report or a gate answer), which may be
+#     posted as that account;
 #   - not already triaged earlier in this run (comment_id of a change-request
 #     entry in an earlier triage-reviews output in PRIOR_CONTEXTS).
 # Triage decides which candidates actually ask for a change.

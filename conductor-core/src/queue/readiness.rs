@@ -879,9 +879,13 @@ fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWa
 
 /// Whether `item` is parked because its ready check held it as not ready, with no `after`: it
 /// gets its blockers listed as `waiting_on`, so a person can see what it will wait for once
-/// started, but its state stays parked (#3979).
+/// started, but its state stays parked (#3979). So is one settling before its re-check (#4220).
 fn is_held(item: &QueueItem) -> bool {
-    item.after.is_none() && super::park_kind(item) == Some(super::ParkKind::NotReady)
+    item.after.is_none()
+        && matches!(
+            super::park_kind(item),
+            Some(super::ParkKind::NotReady | super::ParkKind::Settling)
+        )
 }
 
 /// Evaluate every item and return them in queue order. For an item that is `pending` or

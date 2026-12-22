@@ -1994,6 +1994,19 @@ every smoke, after the `[smoke_inputs]` rows; a key those rows set for the workf
 value. A config or crate error exits 1 with the message; a failed diff exits 0 with
 `unknown_diff`. `VERIFY_CRATES` still replaces the crate list (the plan then reads no diff).
 
+#### Load verify-acceptance adds
+
+Other runs share the machine, so `verify-acceptance` caps the load it adds for a criterion that
+asks for a result under load (#4230). Before starting any process as load, it reads the 1-minute
+load average and the core count, and adds load only while the average is under 2× the core
+count, one process at a time, counting what other runs already put there. It stops every process
+it started, load or probe, before it reports, and says so in its result. A criterion that needs
+more load than that, or an idle machine while other runs are active, is `needs_person`, with the
+load it saw and what a person should run, so the run stops at the person gate instead of
+failing. There is no new status and no setting. The ticket guide's *Timing and load* section
+says how to write such criteria, and the ready check holds a ticket that doesn't. A repo that
+overrides `verify-acceptance.md` or `assess-ticket-readiness.md` should add the rule to its copy.
+
 #### Verify's stages: `[stages]`, `[flaky]` and `[output]`
 
 Verify's checks are grouped into four stages (#4114), and `conductor pipeline verify --stage
@@ -2306,11 +2319,13 @@ it. A repo that overrides `assess-ticket-readiness.md` should add the criterion 
 files a ticket. No workflow loads it. When the assessment holds a ticket for a reason the guide
 covers, each question ends with a citation of its section and the guide's GitHub URL on `main`:
 criteria 3 and 6 (an unsettled number, limit or choice) cite *Numbers and limits*, criterion 10
-*Provable criteria*, criterion 11 *Reversals* and criterion 5 (a dependency only in the text, a
-missing or stale "blocked by" link) *Blockers*. Two gaps get a one-line note citing the guide and
-never hold the ticket: a by-hand criterion with no line on what counts as done when nobody can
-run it (*By-hand checks*), and an investigation with no answer for when the failure doesn't
-reproduce (*Investigations*). No verdict changes. A repo that overrides
+*Provable criteria*, criterion 10's timing and load hold (#4230: a time criterion that requires
+an idle machine with no line on what's enough on a busy one, or load stated as a number of extra
+processes to start) *Timing and load*, criterion 11 *Reversals* and criterion 5 (a dependency
+only in the text, a missing or stale "blocked by" link) *Blockers*. Two gaps get a one-line note
+citing the guide and never hold the ticket: a by-hand criterion with no line on what counts as
+done when nobody can run it (*By-hand checks*), and an investigation with no answer for when the
+failure doesn't reproduce (*Investigations*). No verdict changes. A repo that overrides
 `assess-ticket-readiness.md` should add the **Ticket guide** section and the citations to its copy.
 
 **Rules of the repo's own** (#4011). After the eleven criteria, the assessor applies the rules in the
