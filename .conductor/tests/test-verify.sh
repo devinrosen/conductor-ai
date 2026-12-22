@@ -272,35 +272,21 @@ assert_eq "pass" "$(check_status)" "script tests status"
 assert_jq '[.checks[] | select(.name == "workflow smokes")][0] | .status == "skipped" and .summary == "not run: could not list the changed files"'
 assert_jq '[.checks[] | select(.name == "flaky tests")][0].summary | contains("no merge base")'
 
-case_begin "a conductor without verify-plan checks everything instead of failing"
+case_begin "a conductor without pipeline verify fails, naming 0.38.0"
 new_repo "$PASSING"
 commit_file "$repo" README.md "hi" change
 OLD_CONDUCTOR=$(scratch_dir)
 cat > "$OLD_CONDUCTOR/conductor" <<SHIM
 #!/usr/bin/env bash
-case "\$2" in verify | verify-plan) echo "error: unrecognized subcommand '\$2'" >&2; exit 2 ;; esac
+case "\$2" in verify) echo "error: unrecognized subcommand '\$2'" >&2; exit 2 ;; esac
 exec "${VERIFY_CONFIG_CONDUCTOR:?run.sh sets it}" "\$@"
 SHIM
 chmod +x "$OLD_CONDUCTOR/conductor"
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR/conductor"
-assert_exit 0
-# #4114: a conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the
-# shell verify, which is the one that calls verify-plan. The pipeline base leaves it out: there
-# the result is one failing `verify runner` check.
-if [ -f "$SCRIPTS/verify-legacy.sh" ]; then
-  assert_no_markers
-  assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
-  assert_stderr_contains "has no \`pipeline verify-plan\`"
-  assert_stderr_contains "checking everything"
-  assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
-  assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-  assert_eq "pass" "$(check_status)" "script tests status"
-  assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
-else
-  assert_marker has_failures
-  assert_jq '[.checks[] | select(.name == "verify runner")][0].status == "fail"'
-  assert_context_contains "install conductor 0.38.0 or later"
-fi
+assert_exit_nonzero
+assert_stderr_contains "older than 0.38.0"
+assert_stderr_contains "install conductor 0.38.0 or later"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
 case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
 new_repo "$PASSING"
