@@ -360,7 +360,7 @@
       "retry": null,
       "run_status": "waiting",
       "sign_off": null,
-      "state": "gated",
+      "state": "running",
       "ticket": "7",
       "ticket_id": "<ticket alpha#7>",
       "title": "alpha ticket 7",

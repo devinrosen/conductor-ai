@@ -354,7 +354,12 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
         s.gate(label, &run, answered);
         let worktree = s.worktree(&alpha, n);
         s.item(&alpha, n, main, |item| {
-            item.state = QueueState::Gated;
+            // An answered gate leaves the item `running` at the runner's next poll.
+            item.state = if answered {
+                QueueState::Running
+            } else {
+                QueueState::Gated
+            };
             item.workflow_run_id = some(&run);
             item.worktree_id = some(&worktree);
         });
