@@ -13,10 +13,9 @@ use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, PoolOps};
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
-use conductor_web::auth::with_auth;
+use conductor_web::checks::with_checks;
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
-use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
 use conductor_web::{pool_assignments, pools};
 use http_body_util::BodyExt;
@@ -74,10 +73,10 @@ impl Db {
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, port, &hosts).unwrap();
-        let routes = pools::router(self.pools(), &self.state.db_path, config, token)
-            .merge(pool_assignments::router(bind, port, &hosts, token));
-        let app = with_auth(app_router().merge(routes), token.map(str::to_string));
-        with_origin_check(app, localhost_origins(port)).with_state(self.state.clone())
+        let routes = pools::router(self.pools(), &self.state.db_path, config.clone(), token)
+            .merge(pool_assignments::router(token));
+        let app = app_router().merge(routes);
+        with_checks(app, &config, token.map(str::to_string), port).with_state(self.state.clone())
     }
 
     /// Serve the app on a loopback socket. Returns its address.
@@ -259,10 +258,12 @@ async fn another_host_name_needs_web_hosts() {
     }
     assert_eq!(db.agent_places(), 1);
 
-    // Conductor's other routes don't look at the name.
+    // Conductor's other routes check the name too (#4051).
     let queue = reqwest::Client::new().get(format!("http://{addr}/api/queue"));
     let queue = queue.header("host", TAILSCALE_HOST).send().await.unwrap();
-    assert_eq!(queue.status(), 200);
+    assert_eq!(queue.status(), 403);
+    let queue: Value = queue.json().await.unwrap();
+    assert_eq!(queue["code"], "foreign_host", "{queue}");
 
     let addr = db.serve(&[TAILSCALE_HOST], None).await;
     let (status, body) = set_agent(addr, &host).await;
@@ -572,8 +573,7 @@ async fn a_foreign_page_or_host_name_can_not_assign_a_pool() {
 #[tokio::test]
 async fn the_assignments_need_the_token() {
     let db = Db::new();
-    let app = pool_assignments::router([127, 0, 0, 1].into(), 3000, &[], Some(TOKEN))
-        .with_state(db.state.clone());
+    let app = pool_assignments::router(Some(TOKEN)).with_state(db.state.clone());
     for (auth, expected) in [
         (None, 401),
         (Some("Bearer wrong"), 401),

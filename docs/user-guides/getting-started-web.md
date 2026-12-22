@@ -148,7 +148,7 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 - **`GET /api/pool-assignments`** lists [which workflows use which pool](../queue.md#which-workflows-use-which-pool). `PUT` sets an assignment live, with the body `{"workflow": "review-pr", "pool": "agent"}` and maybe `repo`, `runs`, `capacity` and `for`. `DELETE /api/pool-assignments?workflow=review-pr` removes one, with `repo` and `runs` as further parameters. Both are accepted only from localhost, and answer with what changed and a `message` to show. The errors of this path are those of conductor's other routes (`error`).
 - **`/api/events` sends `pools_changed`** within a few seconds of a change by any process, of a pool or an assignment, and when a step in no pool starts or ends. Like `queue_changed` it has no details: fetch `/api/pools` and `/api/pool-assignments` again.
 - **Servers with these routes** have an `api` of 2 or more in `GET /health`.
-- **The host name counts.** These routes answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. This machine's Tailscale names are accepted automatically; behind another proxy, [list the proxy's name](#host-names-for-the-pool-routes).
+- **The host name counts.** These routes, like every other, answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. This machine's Tailscale names are accepted automatically; behind another proxy, [list the proxy's name](#host-names).
 
 ## Upgrading to 0.30.0
 
@@ -200,11 +200,12 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 > alias tailscale="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 > ```
 
-### Host names for the pool routes
+### Host names
 
+<a id="host-names-for-the-pool-routes"></a>
 <a id="allow-the-tailscale-name-for-the-pool-routes"></a>
 
-The [pool routes](#the-pools) (`/api/pools` and `/api/pool-assignments`) answer only under names they know: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[web] hosts`. Under another name they answer 403 with the code `foreign_host`, and a `message` that names the host to add. The other routes don't check the name.
+Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[web] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
 **Tailscale names are added for you.** When conductor-web starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, conductor-web starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart conductor-web.
 
