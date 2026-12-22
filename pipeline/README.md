@@ -851,9 +851,17 @@ hand.
 
 ### The self-review notice in an overriding `submit-review.sh`
 
-A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including
-`pipeline.toml` and a repo's `hook-reviewers.wf`; a listed script counts under any one ending,
-so a repo's `submit-review.py` counts like `submit-review.sh`, #4127) was reviewed by its own changes, so its review carries a warning, plus the
+A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list: every file that can change
+which reviewers run, what they are told or the verdict, including `pipeline.toml`, the scripts that
+pick the reviewers and the diff they read (`select-reviewers`, `review-scope`, the `detect-*`
+scripts and `lib-verify-config.sh`), the scripts that fill their prompts (`fetch-previous-round`,
+`fetch-plan-decisions`), the shared review prompts (`review-diff-scope.md`, `off-diff-findings.md`,
+`repo-context.md`) and a repo's `hook-before-review.wf` and `hook-reviewers.wf`; the header of
+`lib-review-pipeline.sh` gives the full list, the files that stay off it and why, and
+`tests/test-review-pipeline-files.sh` fails when review-pr starts using a file that is on neither,
+#4082; a listed script counts under any one ending,
+so a repo's `submit-review.py` counts like `submit-review.sh`, #4127; a `verify.toml` change counts
+only when its `[review]` table changed, [below](#repo-configuration-conductorverifytoml)) was reviewed by its own changes, so its review carries a warning, plus the
 pin-change section on a pin bump ([below](#moving-to-a-new-base-version)), and must not
 approve. review-pr's `pipeline-notice` step (`review-notice.sh`, with the logic in
 `lib-review-notice.sh`) computes both early in the run and passes them to `submit-review` as
@@ -996,7 +1004,8 @@ A change to a repo's `review-body-sections.sh` (or the same hook in another lang
 counts as a review-pipeline change (`lib-review-pipeline.sh`), like a change to
 `submit-review.sh`. A change that needs a person's approval this way also does at merge
 (`check-pr-ready.sh`), whatever the script's ending. So does a change to a repo's
-`hook-reviewers.wf` ([Hooks](#hooks)), which adds reviewers and sets when they run.
+`hook-reviewers.wf` ([Hooks](#hooks)), which adds reviewers and sets when they run, and to its
+`hook-before-review.wf`, whose `review-*` steps join the verdict (#4082).
 
 ## Hooks
 
@@ -1028,6 +1037,9 @@ doesn't declare it still runs, and its reviewers then see the incremental diff w
 those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
 the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
 an optional hook call, so a repo with only `pipeline.toml` can run them all.
+A change to a repo's `hook-before-review.wf` or `hook-reviewers.wf` is a review-pipeline change: the review of
+that PR is posted as a comment, not an approval, and a person signs off
+([self-review notice](#the-self-review-notice-in-an-overriding-submit-reviewsh), #4082).
 
 **`hook-after-pr-opened` vs `hook-after-pr`.** `hook-after-pr-opened` runs as soon as the PR
 exists, before any review, in `ticket-to-pr` and `quick-fix-pr` (post the PR link to a tracker,
@@ -1982,6 +1994,15 @@ skipping them when the code changed earlier in the PR. Only `detect-file-types.s
 `detect-workflow-changes.sh` keeps following the review's scope. Without the table nothing
 changes.
 
+Because `[review]` decides which reviewers run, a PR that changes it is a review-pipeline change
+(#4082): its review carries the [self-review notice](#the-self-review-notice-in-an-overriding-submit-reviewsh)
+and withholds the approval, so a person signs off. Only the `[review]` table counts: the notice
+reads `verify.toml` at the merge base and at HEAD with `git show` and compares the parsed tables
+with python3's `tomllib`, so an edit to the rest of the file (`[path_tests]`, `[features]`,
+`[stages]`, `templates`, ...) needs no sign-off. A file missing on one side counts as an empty
+table. When the comparison can't run (no python3 3.11 or later, a file that doesn't parse), the
+file counts as changed and the notice gives the reason.
+
 `include_conductor = true` (a bare TOML bool) drops the `.conductor/` skip, so a change to
 `.conductor/scripts/x.py` or a `.wf` file is classified like any other file: by the lists in the
 default mode, by the deny lists in deny-list mode. Without it, only `*.sh` files under
@@ -2315,7 +2336,8 @@ layout), `### Architecture`, `### Security`, `### Test coverage`,
 `### Duplication and abstraction`, `### Performance` and `### Error handling`. Each reviewer
 applies the All reviewers section and its own. Override this one file instead of the briefs, so
 later fixes to the briefs reach the repo. The file goes to every reviewer, so keep it to checks,
-not instructions for people.
+not instructions for people. A change to it changes what the reviewers are told, so it is a
+review-pipeline change: its PR's review withholds the approval and a person signs off (#4082).
 
 ### Repository context for developers
 
@@ -2357,7 +2379,7 @@ developer agents. A repo overrides either without touching the other. The `(revi
 5. **Any failed validate or smoke stops here.** Nothing is committed or pushed, the failure is printed with the worktree path, and the command exits 1. Fix the worktree and run the command again.
 6. Otherwise it commits `.conductor/` only (`chore(pipeline): move to pipeline base X.Y.Z`, with `(#N)` for a `--ticket` that is a GitHub issue of the repo), pushes and opens the PR. The body has `## Summary`, `## Deleted`, `## Deleted: unchanged copies of <old>` (with a note to restore one that something outside conductor runs), `## Referenced outside conductor` (the `.github/` hits), `## Overrides kept` (the marked ones first, each with the base's diff in a collapsed block; when the body would pass GitHub's size limit after the release notes became links, the diffs are left out with a pointer to `pipeline drift --since <old>`), `## Checks`, `## Smokes` (with the run IDs), `## Base release notes` (one block per version skipped, with `#N` pointed at conductor-ai, closing keywords and `@mentions` defused so the PR neither closes nor notifies anyone; text meant only for the release PR is dropped: a `<!-- release-pr-only -->` section, the `> **Merge with` blockquote, the `🤖 Generated with` line and the session link) and a `Closes #N` line for the ticket. A release note that can't be fetched becomes a link, not a failure.
 
-**Review of a bump PR.** A PR that changes `.conductor/pipeline.toml` changes the reviewers that review it, so review-pr posts a COMMENT, not an approval, and a person signs off. The review's self-review notice (review-pr's `pipeline-notice` step, `lib-review-notice.sh`) adds a "Pipeline base pin changed: X → Y" section (`lib-pin-change.sh`): the two versions, a link to each conductor-ai release in between, and the base's review files (review agents, review schemas, `review-pr.wf` and the review scripts) that were added, removed or modified between the two versions. It fetches both with `conductor pipeline fetch` and compares the cached trees, so it works with any installed conductor from 0.24.0. When a fetch or the release list fails, the section says so and the approval is still withheld. A repo with its own `submit-review.sh` gets the notice too when the override appends `REVIEW_NOTICE` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)).
+**Review of a bump PR.** A PR that changes `.conductor/pipeline.toml` changes the reviewers that review it, so review-pr posts a COMMENT, not an approval, and a person signs off. The review's self-review notice (review-pr's `pipeline-notice` step, `lib-review-notice.sh`) adds a "Pipeline base pin changed: X → Y" section (`lib-pin-change.sh`): the two versions, a link to each conductor-ai release in between, and the base's review files (review agents, review schemas, the shared review prompts, `review-pr.wf` and the review scripts) that were added, removed or modified between the two versions. It fetches both with `conductor pipeline fetch` and compares the cached trees, so it works with any installed conductor from 0.24.0. When a fetch or the release list fails, the section says so and the approval is still withheld. A repo with its own `submit-review.sh` gets the notice too when the override appends `REVIEW_NOTICE` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)).
 
 `--dry-run` prints what would be deleted and kept (both lists and the `.github/` warning), against the repo's main checkout, without a worktree, the checks or a PR. The first move to a base from a fork of the base's files still needs the manual steps under [Migrating a repo](#migrating-a-repo) (verify.toml, developer context, hooks); the bump covers the pin, the identical copies and the checks.
 
