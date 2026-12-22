@@ -65,6 +65,44 @@ gate before the merge; otherwise it stops. Either way, a person has to step in.
 
 The ready check doesn't hold a ticket for a missing answer, but it notes it.
 
+## Timing and load
+
+The queue keeps the machine busy: other runs, in this repo and others, share its cores. A
+criterion that assumes an idle machine, or that piles on load without counting what's already
+running, can't be met or does damage.
+
+**A criterion that measures time** is one of two things:
+
+- a by-hand check on a quiet machine, marked as in *By-hand checks*, with the line for what's
+  enough when nobody can run it; or
+- a check that says what's enough on a busy machine, for example "record the 1-minute load
+  average next to each time, and compare like with like".
+
+"Measured with no other run going" alone can't be met while the queue runs.
+
+**A criterion that needs load** states the load relative to the machine, counting what's already
+running, for example "keep the 1-minute load average near 2× the core count". It never states a
+number of extra processes to start: on a machine that is already busy, those come on top of
+everything else. The verifier adds load only while the 1-minute average is under 2× the core
+count, one process at a time, and leaves a criterion that needs more to a person.
+
+- Before: "passes 20 runs in a row with the machine loaded, for example while 4 concurrent
+  `run.sh` runs are going". The verifier started extra suites on a machine that was already
+  busy; the load average reached 585 on 12 cores, every other run on the machine slowed down,
+  and the step held the merge lane for over 40 minutes.
+- After: "passes 20 runs in a row with the 1-minute load average near 2× the core count,
+  counting what's already running".
+- Before, from a downstream iOS repo: "the times before and after, measured with no other run
+  on the Mac". The queue never left the Mac idle, so the verifier couldn't prove it and the
+  merge failed.
+- After: "the times before and after, each with the 1-minute load average recorded next to it,
+  compared at similar load; if the difference is within the noise, a person times both on an
+  idle Mac before the merge".
+
+The ready check holds a ticket whose time criterion requires an idle machine with no line on
+what's enough on a busy one and isn't marked as a by-hand check, or whose load criterion is a
+number of extra processes.
+
 ## Reversals
 
 A ticket that removes, forbids or narrows something the code does today names that behavior,
@@ -102,6 +140,9 @@ ticket; it can't relax one of these.
 - **Provable criteria:** the pipeline can do and show each criterion.
 - **By-hand checks:** each is marked, with what counts as done when nobody can run it.
 - **Investigations:** each says what counts as done when the failure doesn't reproduce.
+- **Timing and load:** each time criterion says what's enough on a busy machine or is a by-hand
+  check on a quiet one; each load criterion is relative to the cores, counting what's running,
+  never a number of extra processes.
 - **Reversals:** each names the behavior, its issue or PR, and why.
 - **Blockers:** each is a "blocked by" link, and stale links are gone.
 - **Repository rules:** the repo's `.conductor/ready-check.md` rules are met.
