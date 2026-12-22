@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.37.3"
+version = "0.38.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -31,9 +31,9 @@ version = "0.37.3"
 # Set to "0.36.0" since the 0.36.0 release: lib-branch-home.sh calls conductor pipeline schema-versions (#4110)
 # Set to "0.37.1" since the 0.37.1 release: base workflows name their scripts without the ending and base scripts run siblings with lib_run "$(lib_path <name>)" (#4127), which need runkon-flow 0.22's script lookup (0.37.0), and 0.37.1's validate check of the ending-less detect-declared-reviewers step and the override matching in conductor pipeline drift and bump.
 # Set to "0.37.3" since the 0.37.3 release: the base scripts that post to GitHub call conductor github check-text through lib-check-text.sh (#4176; an older conductor posts unchecked, with a warning).
-# Raise it to "0.38.0" with the 0.38.0 release: verify.sh calls conductor pipeline verify (#4114)
-# Raise it to "0.38.0" with the 0.38.0 release: verify-and-merge's gate moved into the prepare-merge child, which an older conductor's queue neither classifies as a merge sign-off nor lets give its merge place up (#4216).
-min_conductor = "0.37.3"
+# Set to "0.38.0" since the 0.38.0 release: verify.sh calls conductor pipeline verify (#4114)
+# Set to "0.38.0" since the 0.38.0 release: verify-and-merge's gate moved into the prepare-merge child, which an older conductor's queue neither classifies as a merge sign-off nor lets give its merge place up (#4216).
+min_conductor = "0.38.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
