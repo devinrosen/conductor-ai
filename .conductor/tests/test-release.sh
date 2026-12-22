@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The `release` workflow's scripts (#3842), against a stub gh and conductor and a scratch origin:
-# lib-release-config.sh, check-release-ready.sh, push-release.sh, fetch-release-changes.sh,
-# open-release-pr.sh, release-gate-prompt.sh, record-release-rejection.sh, check-release-head.sh,
-# merge-release.sh, confirm-release-merged.sh and release-done.sh. Then the fixtures under
+# lib-release-config.sh, check-release-ready.sh, record-release-tested.sh, push-release.sh,
+# fetch-release-changes.sh, open-release-pr.sh, release-gate-prompt.sh, record-release-rejection.sh,
+# check-release-head.sh, merge-release.sh, confirm-release-merged.sh and release-done.sh. Then the fixtures under
 # fixtures/release/ show that two downstream iOS repos' release processes fit
 # the hooks and the [release] settings, and the workflow's order puts the head check before a
 # replaceable merge.
@@ -435,6 +435,73 @@ run_script push-release.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" DRY_R
 assert_exit 1
 assert_stderr_contains "a version hook must commit what it changes"
 assert_stderr_contains '`README.md`'
+
+# ---------------------------------------------------------------- record-release-tested.sh
+
+# tested — record-release-tested.sh for release/1.2.3, START_SHA=$START.
+tested() { run_script record-release-tested.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" DRY_RUN=false; }
+
+case_begin "record-release-tested: the worktree on the tip records it"
+new_release release/1.2.3
+START=$(git rev-parse HEAD)
+tested
+assert_exit 0
+assert_jq ".release_tested_sha == \"$START\""
+assert_context_contains "Tests ran on release/1.2.3 at ${START:0:7}"
+
+case_begin "record-release-tested: a version commit on top (a repeated run) records the origin tip"
+new_release release/1.2.3
+START=$(git rev-parse HEAD)
+commit_file "$WT" version.txt "1.2.3" "release: 1.2.3"
+tested
+assert_exit 0
+assert_jq ".release_tested_sha == \"$START\""
+
+case_begin "record-release-tested: a push during the tests refuses"
+new_release release/1.2.3
+START=$(git rev-parse HEAD)
+push_to_origin release/1.2.3 sneak.txt "fix: sneaked in"
+MOVED=$(git -C "$ORIGIN" rev-parse release/1.2.3)
+tested
+assert_exit 1
+assert_stderr_contains "FLOW_STOP: release not pushed"
+assert_stderr_contains "origin/release/1.2.3 is at ${MOVED:0:7}"
+
+# fixed_and_resumed — a run started at START whose tests failed; a fix merged into the release
+# branch and the worktree fast-forwarded to it (FIXED); the resumed tests passed and
+# record-release-tested ran (TESTED); then the version commit.
+fixed_and_resumed() {
+  new_release release/1.2.3
+  START=$(git rev-parse HEAD)
+  push_to_origin release/1.2.3 fix.txt "fix: the failing test (#13)"
+  git fetch -q origin release/1.2.3 || die "fetch failed"
+  git merge -q --ff-only origin/release/1.2.3 || die "fast-forward failed"
+  FIXED=$(git rev-parse HEAD)
+  tested
+  TESTED=$(flow_output | jq -r '.release_tested_sha')
+  commit_file "$WT" version.txt "1.2.3" "release: 1.2.3"
+}
+
+case_begin "push-release: a resume after a fix merged pushes, leased on the post-fix tip"
+fixed_and_resumed
+assert_eq "$FIXED" "$TESTED" "the recorded tested tip"
+run_script push-release.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" TESTED_SHA="$TESTED" DRY_RUN=true
+assert_exit 0
+assert_stderr_contains "--force-with-lease=release/1.2.3:$FIXED"
+assert_eq "$FIXED" "$(git -C "$ORIGIN" rev-parse release/1.2.3)" "origin untouched by the dry run"
+run_script push-release.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" TESTED_SHA="$TESTED" DRY_RUN=false
+assert_exit 0
+assert_eq "$(git rev-parse HEAD)" "$(git -C "$ORIGIN" rev-parse release/1.2.3)" "origin release tip"
+
+case_begin "push-release: a push after the tests ran still refuses, naming the moved tip"
+fixed_and_resumed
+push_to_origin release/1.2.3 sneak.txt "fix: sneaked in after the tests"
+MOVED=$(git -C "$ORIGIN" rev-parse release/1.2.3)
+run_script push-release.sh RELEASE_BRANCH=release/1.2.3 START_SHA="$START" TESTED_SHA="$TESTED" DRY_RUN=false
+assert_exit 1
+assert_stderr_contains "moved from the tested ${FIXED:0:7} to ${MOVED:0:7}"
+assert_stderr_contains "a resume can't test the new tip"
+assert_eq "$MOVED" "$(git -C "$ORIGIN" rev-parse release/1.2.3)" "origin untouched"
 
 # ---------------------------------------------------------------- fetch-release-changes.sh
 
@@ -890,6 +957,8 @@ wf="$WORKFLOWS/release.wf"
 order=$(grep -E '^[[:space:]]*(script|call|gate|unless|if) ' "$wf" | sed -E 's/^[[:space:]]+//; s/[[:space:]]*\{.*$//')
 pos() { printf '%s\n' "$order" | awk -v w="$1" '$0 == w { print NR; exit }'; }
 for pair in "script check-release-ready:call workflow hook-release-test" \
+            "call workflow hook-release-test:script record-release-tested" \
+            "script record-release-tested:call workflow hook-release-version" \
             "call workflow hook-release-test:call workflow hook-release-version" \
             "call workflow hook-release-version:script push-release" \
             "script push-release:script open-release-pr" \
@@ -905,6 +974,8 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
 done
 awk '/script wait-for-release-checks/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
   | grep 'WAIT_ALL_CHECKS = "true"' >/dev/null || fail "wait-for-release-checks must wait for every check (#4105)"
+awk '/script push-release/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
+  | grep 'TESTED_SHA = "{{release_tested_sha}}"' >/dev/null || fail "push-release must lease on the tip the tests ran on (#4258)"
 grep -E 'on_reject *= *continue' "$wf" >/dev/null || fail "the gate must continue on reject, to post the note"
 grep -E 'call workflow release-merge' "$WORKFLOWS/release.wf" >/dev/null || fail "release-merge isn't a child workflow"
 grep -E '^[[:space:]]*optional' "$WORKFLOWS/release-merge.wf" >/dev/null && fail "release-merge must not be optional"
