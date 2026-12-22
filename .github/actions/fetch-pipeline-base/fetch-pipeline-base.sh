@@ -76,7 +76,10 @@ EOF_NAMES
 # Capture the listing first: a `grep -q` reader that exits early can SIGPIPE tar,
 # and under pipefail that would skip this refusal.
 listing=$(tar -tzvf "$work/$asset") || die "$asset is not a readable archive"
-if printf '%s\n' "$listing" | grep -Eq '^[lh]'; then
+if grep -Eq '^[lh]' <<EOF_LISTING
+$listing
+EOF_LISTING
+then
   die "$asset contains a symlink or hard link entry"
 fi
 
