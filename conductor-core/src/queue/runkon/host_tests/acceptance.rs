@@ -675,6 +675,10 @@ impl QueueLauncher for Engines {
         let passed = CheckOutcome::Passed { note: None };
         Ok(Box::new(FakeBaseCheck(Arc::new(Mutex::new(Some(passed))))))
     }
+    /// No `origin` to read: a base only changes through the queue's merges here.
+    fn remote_head(&self, _: &Repo, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------------------

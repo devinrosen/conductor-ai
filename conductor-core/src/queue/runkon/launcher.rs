@@ -2,13 +2,14 @@
 //! and the runs themselves. Tests fake it; `conductor-cli` has the real one.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 pub use runkon_queue::{PhaseLaunch, ResumeReason, RunResume, RunStart};
 use rusqlite::Connection;
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::queue::base_check::ThreadCheck;
+use crate::queue::base_check::{self, ThreadCheck};
 use crate::queue::follow_up::PendingCheck;
 use crate::queue::{after, runner, QueueItem};
 use crate::repo::Repo;
@@ -112,5 +113,12 @@ pub trait QueueLauncher: Send + Sync {
         worktree: &Worktree,
     ) -> Result<Box<dyn PendingCheck>> {
         Ok(Box::new(ThreadCheck::spawn(item, worktree)?))
+    }
+
+    /// The head of `base` on `repo`'s `origin`, by one `git ls-remote` from its checkout, so that
+    /// a base change made outside the queue is noticed (#4218). `None` when `origin` has no such
+    /// branch.
+    fn remote_head(&self, repo: &Repo, base: &str) -> Result<Option<String>> {
+        base_check::remote_head(Path::new(&repo.local_path), base)
     }
 }

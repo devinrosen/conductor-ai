@@ -675,7 +675,8 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    ([Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)),
    ends the being-fixed marks that ran out, with a notification each, and holds the PRs a person
    merges ([Merges held for a person](#merges-held-for-a-person)).
-4. **Base checks.** Acts on the one in flight and starts the next
+4. **Base checks.** About once a minute reads the head of each base with `prepared` items from
+   `origin`, and queues checks when it moved. Acts on the check in flight and starts the next
    ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
 5. **runkon's poll.** Renews the runner's lease and the places of the items in flight, resumes the
    runs whose engine died ([After a restart](#after-a-restart)), gives each free place to the next
@@ -935,6 +936,9 @@ Since #4217 the queue runs the two halves of the merge as separate runs:
   the item back to `approved`, and it starts a new `prepare-merge` run: nothing failed and no
   person is asked. After three such runs in a row the item parks as failed for a person. A real
   failure of either run parks the item, and `queue retry` prepares it again.
+- **Kept current.** A `prepared` item gets each later change of its base merged in, built and
+  pushed, and a conflict or failed build sends it back to prepare, also with no person
+  ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
 - **Holds.** An item a `[[queue.hold_merge]]` rule matches doesn't prepare either. One with
   `queue hold --after` still prepares; only its merge waits. A `merging` item can't be held.
 - **Older items and repos.** An item queued before 0.40.0 that is `approved` moves into the
@@ -978,12 +982,18 @@ Two PRs on the same base can each pass on their own and break together: one remo
 other's tests call. GitHub's mergeability check compiles nothing. So after a merge into a base,
 the runner checks the other PRs on that base before their turn (#3934).
 
-- **When.** After every merge into a base that the queue sees: its own `verify-and-merge`
-  completing, and an item's PR merged outside the queue (noticed at most once a minute). A merge
-  of a PR that isn't queued isn't seen.
-- **Which items.** Every other `approved` item on the same repo and base, in queue order. Not an
-  item held for a person to merge (`[[queue.hold_merge]]`), one with a live `verify-and-merge`
-  run, or one with no worktree; and not a gated, failed or waiting item.
+- **When.** After every merge into a base that the queue sees: its own `verify-and-merge` or
+  `merge-prepared` completing, and an item's PR merged outside the queue (noticed at most once a
+  minute). Also when the base changes outside the queue, by a direct push or a PR merged by hand
+  that isn't queued (#4218): about once a minute the runner runs one `git ls-remote origin <base>`
+  from the repo's registered checkout for each repo and base that has `prepared` items (one call
+  per base, not per PR), and a head that moved since the last call queues the same checks. The
+  first call for a base only records its head. A call that fails is reported as the runner's error
+  and checks nothing.
+- **Which items.** Every other `approved` or `prepared` item on the same repo and base, in queue
+  order. Not an item held for a person to merge (`[[queue.hold_merge]]`), one with a live merge
+  run, or one with no worktree; not a gated, failed or waiting item; and not one whose base its own
+  `prepare-merge` run brings in (see below).
 - **What.** In the item's worktree: fetch `origin/<base>` and the PR branch, merge the base in
   (`git merge --no-edit`), run the build, and push the merge to the PR's branch. Nothing is done
   when the branch already has the base. The check skips an item whose worktree has uncommitted
@@ -1001,11 +1011,24 @@ the runner checks the other PRs on that base before their turn (#3934).
   fraction of a test run. `verify-and-merge` still runs everything at the item's turn. The log
   is `queue-base-check.log` in the worktree's git directory. There is no time limit: a cold
   `target/` takes a while, and only that base's merges wait meanwhile.
-- **A conflict or a failed build** resets the merge (nothing is pushed) and fails the item from
-  the merge, with the conflicting files or the first compiler errors, before its turn:
-  `after a merge into <base>: merging origin/<base> conflicts in a.rs`. Its dependents wait, and
-  `queue retry` runs its `verify-and-merge`, which resolves a conflict and tries one fix.
-- **Passed:** the PR is current and the item keeps its place. At its turn `check-pr-ready.sh`
+- **A conflict or a failed build** resets the merge (nothing is pushed).
+  - A `prepared` item goes back to `approved` and then `preparing`, with a new `prepare-merge`
+    run, which resolves the conflict or fixes the build. No person is asked and nothing is
+    parked; the runner logs `<label> goes back to prepare: after a merge into <base>: …`. The
+    send-backs count with those of `merge-prepared`: after 3 in a row (`MAX_PREPARE_AGAIN`) the
+    next failed check fails the item from the merge for a person, with `it was sent back 3 times
+    in a row` in its reason. A new ticket run starts the count over.
+  - Any other item (`approved`, not yet preparing) fails from the merge, with the conflicting
+    files or the first compiler errors, before its turn:
+    `after a merge into <base>: merging origin/<base> conflicts in a.rs`. Its dependents wait,
+    and `queue retry` runs its `prepare-merge` (or `verify-and-merge`), which resolves a conflict
+    and tries one fix.
+  - **No retry loop.** An item sent back to prepare, by a check or by `merge-prepared`, or
+    retried from a park in the merge lane into `prepare`, isn't checked or failed by any base
+    check until its `prepare-merge` run completes: the conflict is that run's to resolve, also when
+    another PR on the base merges first. Once it is `prepared` again, the checks cover it again.
+- **Passed:** the PR is current and the item keeps its place; a `prepared` item stays
+  `prepared`. At its turn `check-pr-ready.sh`
   sees a head that differs from the review only by a base merge, and `verify-and-merge`
   re-reviews it as for any base merge. A sign-off given before the pushed merge still covers it.
 - **Limits.** One check at a time, on a thread of the runner. No agent call, no usage
@@ -1017,9 +1040,12 @@ the runner checks the other PRs on that base before their turn (#3934).
   The runner reports it as its error (`queue status`), and `verify-and-merge` brings the base in
   at the item's turn. A dirty worktree, or a head that differs from the PR's, is skipped
   quietly. If an unpushed merge can't be reset, the item fails from the merge.
-- **In memory.** The pending checks live in the runner. A restart drops them (the item's
-  `verify-and-merge` still brings the base in). `queue stop` waits for the check in flight, so
-  no unpushed merge is left in a worktree.
+- **In memory.** The pending checks, and the head of each base last read from `origin`, live in
+  the runner. A restart drops them (the item's `verify-and-merge` or `merge-prepared` still
+  brings the base in), and the first `ls-remote` after it only records the heads. A base with no
+  `prepared` item left is forgotten, and so is the head of a base the queue merged into: its
+  checks fetch the new base already. `queue stop` waits for the check in flight, so no unpushed
+  merge is left in a worktree.
 
 ### Merges held for a person
 

@@ -14,6 +14,7 @@ mod failures;
 mod holds;
 mod merges;
 mod notices;
+mod prepared_base;
 mod prepares;
 mod retries;
 mod scenarios;
@@ -39,7 +40,7 @@ use super::item::{AGENT_POOL, MAX_ATTEMPTS};
 use super::mapping::RunkonItem;
 use super::*;
 use crate::config::{Config, HookConfig};
-use crate::error::{ConductorError, Result};
+use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::queue::check;
 use crate::queue::follow_up::{CheckOutcome, PendingCheck};
 use crate::queue::runner::{runner_info, MERGE_WORKFLOW};
@@ -106,6 +107,11 @@ struct Fake {
     base_merges: Vec<String>,
     base_merge_fails: Option<String>,
     base_checks: Vec<String>,
+    /// The head of each base on `origin`, by base; a base missing here has no branch there.
+    remote_heads: HashMap<String, String>,
+    /// Each read of a base's head on `origin`, by base.
+    remote_head_reads: Vec<String>,
+    remote_head_fails: bool,
 }
 
 /// What happens while a worktree is made.
@@ -412,6 +418,17 @@ impl QueueLauncher for FakeLauncher {
     fn start_base_check(&self, item: &QueueItem, _: &Worktree) -> Result<Box<dyn PendingCheck>> {
         self.fake().base_checks.push(item.id.clone());
         Ok(Box::new(FakeBaseCheck(self.base_check.clone())))
+    }
+    fn remote_head(&self, _: &Repo, base: &str) -> Result<Option<String>> {
+        let mut fake = self.fake();
+        fake.remote_head_reads.push(base.into());
+        if fake.remote_head_fails {
+            return Err(ConductorError::Git(SubprocessFailure::from_message(
+                "git",
+                format!("ls-remote origin refs/heads/{base}: offline"),
+            )));
+        }
+        Ok(fake.remote_heads.get(base).cloned())
     }
 }
 
