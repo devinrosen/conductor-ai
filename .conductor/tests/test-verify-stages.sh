@@ -64,6 +64,8 @@ exit 1"
   require_flow_output || continue
   full=$(flow_output | jq -S "$NORM")
   assert_jq '.stage == "all"'
+  # Forget the passes (#4116) so each stage runs again rather than skipping on them.
+  rm -rf "$(git rev-parse --absolute-git-dir)/conductor-verify"
   for st in build lint test device; do
     verify VERIFY_STAGE="$st"
     assert_jq ".stage == \"$st\" and (.stages | length) == 1 and .stages[0].stage == \"$st\""

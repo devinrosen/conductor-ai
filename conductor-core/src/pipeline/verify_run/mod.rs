@@ -26,6 +26,15 @@
 //! limit, bounded output) and are read by [`readers`]. The result ([`result`]) keeps
 //! verify.sh's fields and formats and adds `stage` and `stages`.
 //!
+//! Skipping (#4116): a stage whose covered files haven't changed since it passed is not run
+//! again ([`memo`]). Only a pass on a clean, unmoved tree with no untracked covered file is
+//! remembered, with the commit it ran on, a hash of what decides the checks (conductor's
+//! version, `verify.toml`, the pipeline's scripts, the base and its pin) and the stage's slice
+//! of the plan. A skipped stage reports the remembered checks again with 0 seconds,
+//! `stages[].passed_on` set to that commit and a note; its `tested_sha` follows the same rule
+//! as a stage that ran. Failures, dirty runs and results an override kept are never used; a
+//! skip keeps the memo it stood on.
+//!
 //! Across stages: a failed build skips the checks that need it. In a run without `--stage`
 //! they are in later stages, which don't run; `--stage test` (or `device`) on its own after a
 //! failed `build` record for the same commit records them as skipped,
@@ -33,6 +42,7 @@
 
 pub mod exec;
 pub mod flaky;
+pub mod memo;
 pub mod readers;
 pub mod result;
 pub mod schema;
@@ -189,7 +199,7 @@ pub fn record_result(
         let clean = !r.tested_sha.is_empty() && r.tested_sha == head;
         match Store::open(root) {
             Some(st) => {
-                if let Err(e) = st.write(&head, stage, &r, clean) {
+                if let Err(e) = st.write(&head, stage, &r, clean, None) {
                     warnings.push(format!("could not keep the {stage} result: {e}"));
                 }
             }
@@ -297,6 +307,10 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         None => cfg.stages.order.clone(),
     };
     let skip = plan.skip.as_deref();
+    // What decides the checks, once per run; no skipping or remembering when the plan skips.
+    let deciders = skip
+        .is_none()
+        .then(|| memo::deciders(&memo::DeciderInputs::from_env(&opts.repo, &opts.config)));
     let mut all = Recorder::default();
     let mut statuses: Vec<StageStatus> = Vec::new();
     let mut stopped = false;
@@ -307,14 +321,32 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
                 status: "not_run".to_string(),
                 seconds: 0,
                 note: None,
+                passed_on: None,
             });
             continue;
         }
         let t0 = Instant::now();
         let mut rec = Recorder::default();
+        let key = memo::stage_plan_key(&plan, stage);
+        let found = match (&deciders, &store) {
+            (Some(d), Some(st)) if !run.build_failed => {
+                memo::find_skip(st, stage, d, &key, &cfg, &opts.repo)
+            }
+            _ => None,
+        };
+        let mut passed_on: Option<String> = None;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
+        } else if let Some(found) = found {
+            // Its covered files haven't changed since it passed: nothing runs, no tripwire.
+            rec = memo::replay(&found);
+            if stage == Stage::Build {
+                run.validate_status = rec
+                    .status_of("conductor workflow validate")
+                    .map(str::to_string);
+            }
+            passed_on = Some(found.passed_on);
         } else {
             let before = match tripwire::real_schema_versions() {
                 Ok(r) => Some(r),
@@ -342,7 +374,11 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
             stage,
             status: if rec.failed() { "fail" } else { "pass" }.to_string(),
             seconds: t0.elapsed().as_secs(),
-            note: rec.checks.is_empty().then(|| "nothing to run".to_string()),
+            note: match &passed_on {
+                Some(p) => Some(memo::skip_note(p)),
+                None => rec.checks.is_empty().then(|| "nothing to run".to_string()),
+            },
+            passed_on: passed_on.clone(),
         };
         let stage_common = Common {
             tested_sha: tested.now(&opts.repo),
@@ -350,11 +386,26 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         };
         let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
         if let Some(store) = &store {
+            // Remember a pass that ran on a clean, unmoved tree with no untracked covered
+            // file. A skip keeps the memo it stood on: it names the commit the checks ran on.
+            let remember = deciders.as_ref().filter(|_| {
+                stage_result.passed
+                    && (passed_on.is_some()
+                        || (!stage_common.tested_sha.is_empty()
+                            && memo::untracked(&opts.repo)
+                                .is_some_and(|u| !u.iter().any(|p| memo::covers(stage, p, &cfg)))))
+            });
+            let stage_memo = remember.map(|d| memo::Memo {
+                passed_on: passed_on.clone().unwrap_or_else(|| tested.sha.clone()),
+                deciders: d.clone(),
+                plan_key: key.clone(),
+            });
             if let Err(e) = store.write(
                 &tested.sha,
                 stage,
                 &stage_result,
                 !stage_common.tested_sha.is_empty(),
+                stage_memo.as_ref(),
             ) {
                 eprintln!("WARNING: could not keep the {stage} result: {e}");
             }
@@ -386,6 +437,7 @@ fn config_error(
                 status: "fail".to_string(),
                 seconds: 0,
                 note: None,
+                passed_on: None,
             }]
         })
         .unwrap_or_default();
@@ -397,8 +449,13 @@ fn config_error(
     );
     if let (Some(stage), false) = (opts.stage, opts.summary) {
         if let Some(store) = Store::open(&opts.repo) {
-            if let Err(e) = store.write(&tested.sha, stage, &result, !common.tested_sha.is_empty())
-            {
+            if let Err(e) = store.write(
+                &tested.sha,
+                stage,
+                &result,
+                !common.tested_sha.is_empty(),
+                None,
+            ) {
                 eprintln!("WARNING: could not keep the {stage} result: {e}");
             }
         }

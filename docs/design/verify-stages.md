@@ -1,6 +1,6 @@
 # Verify in stages
 
-Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19. Parts 1 to 3 landed: part 3 (#4115, 0.39.0) runs the stages in `verify.wf`, build first, as below.
+Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19. Parts 1 to 4 landed: part 3 (#4115, 0.39.0) runs the stages in `verify.wf`, build first, as below, and part 4 (#4116, 0.39.0) skips a stage whose covered files haven't changed since it passed (decision 1).
 
 Today `verify` runs every check of a repo in one script step, and one agent fixes whatever failed. Then everything runs again. This design runs the checks in stages, cheapest first. A stage that fails is fixed before a dearer one starts. A stage that passes calls no agent.
 
