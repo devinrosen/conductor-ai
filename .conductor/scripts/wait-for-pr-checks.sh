@@ -9,7 +9,13 @@
 # default 300), WAIT_ALL_CHECKS (true or false, default false; below), DRY_RUN.
 #
 # A name that hasn't appeared yet counts as pending: right after a push only some checks
-# are registered, so "nothing pending" alone would pass too early.
+# are registered, so "nothing pending" alone would pass too early. Besides REQUIRED_CHECKS, the
+# names are the contexts the PR's base branch requires in its rules (rulesets and classic
+# protection, add_unregistered_required in lib-pr-checks.sh, #4269): gh pr checks --required
+# lists only the required checks that exist, so one that registers late (a job that needs
+# others) would otherwise read green before it exists. One that never registers keeps the wait
+# pending until WAIT_TIMEOUT, which ends as still running, never green. When the rules can't be
+# read it warns once and waits only for the required checks gh reports.
 #
 # When no check is reported and none is named, and the PR's base branch says `[ci] pr_checks =
 # false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
@@ -172,6 +178,7 @@ while :; do
     ${TIMED_OUT} && refuse "${LAST} after ${ELAPSED}s"
   else
     read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
+    add_unregistered_required "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"
     FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
     [ -z "${FAILING}" ] || checks_failed "${FAILING}" "required check failing on ${SHORT}: ${FAILING}"
     # Pending: reported not passing, or named before the merge and not passing yet.
@@ -190,8 +197,11 @@ while :; do
     # Settled: the required checks are green, or none are reported and none is to be waited for.
     SETTLED=""
     SETTLED_WARNING=""
+    LAST_NOTE=""
     if [ -n "${WAITING}" ]; then
       LAST="${WAITING}"
+      UNREGISTERED=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.unregistered == true) | .name] | join(", ")')
+      [ -z "${UNREGISTERED}" ] || LAST_NOTE=" (not registered yet: ${UNREGISTERED})"
     elif [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ]; then
       SETTLED="required checks green on ${SHORT}"
     # Nothing reported and nothing named: the repo may have no required checks or no CI, or
@@ -244,7 +254,7 @@ while :; do
         fi
       fi
     fi
-    ${TIMED_OUT} && checks_failed "${LAST}" "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}"
+    ${TIMED_OUT} && checks_failed "${LAST}" "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}${LAST_NOTE}"
   fi
   sleep "${POLL_INTERVAL}"
 done

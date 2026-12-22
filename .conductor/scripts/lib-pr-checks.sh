@@ -29,6 +29,24 @@
 #   the only place read, never the worktree or the environment, so a PR can't change the setting
 #   for its own merge. Anything else returns 1 (wait): no file, no key or true silently, a
 #   failed fetch or any other value with a note on stderr.
+#
+# read_rule_required_contexts BASE [REPO]
+#   The status check contexts the base branch's rules require (#4269): the required_status_checks
+#   rules of its active rulesets (gh api repos/R/rules/branches/BASE), plus classic branch
+#   protection's required checks. Sets RULE_CONTEXTS to the unique names, one per line, and
+#   returns 0. REPO defaults to gh's {owner}/{repo} (the cwd repo). A failed ruleset read
+#   returns 1 with the reason in RULE_CONTEXTS_ERROR. Classic protection answers 404 when the
+#   branch isn't protected (none); any other failure there (often a 403: reading it needs admin
+#   rights the merger may lack) prints a note and keeps the ruleset result.
+#
+# add_unregistered_required BASE [REPO]
+#   Call after read_required_checks. gh pr checks --required lists only the required checks
+#   that exist on the head, so a check that registers late (a job that needs other jobs) is
+#   missing, and the rest can read green before it exists (#4269). This appends
+#   {name, bucket: "pending", unregistered: true} to CHECKS for each context the rules require
+#   that isn't there. A context is matched by name only, whatever app reports it. The rules are
+#   read once per process. When they can't be read, it warns once and leaves CHECKS as it is,
+#   so the caller waits only for the required checks gh reports. An empty BASE does nothing.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
 
 # _read_pr_checks PR_NUMBER REPO LABEL GH_ARGS...
@@ -101,4 +119,56 @@ pr_runs_no_ci() {
       echo "Note: [ci] pr_checks in .conductor/pipeline.toml on origin/${base} must be true or false, got ${value#=}; waiting for checks as usual." >&2
       return 1 ;;
   esac
+}
+
+read_rule_required_contexts() {
+  local base="$1" repo="${2:-}" err_file rc=0 rules protection
+  RULE_CONTEXTS=""
+  RULE_CONTEXTS_ERROR=""
+  [ -n "${repo}" ] || repo='{owner}/{repo}'
+  err_file=$(mktemp "${TMPDIR:-/tmp}/rule_contexts_err.XXXXXX")
+  rules=$(gh_retry gh api "repos/${repo}/rules/branches/${base}" --paginate \
+    --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context' \
+    2>"${err_file}") || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    RULE_CONTEXTS_ERROR="gh exit ${rc}: $(head -c 300 "${err_file}" | tr '\r\n' '  ')"
+    rm -f "${err_file}"
+    return 1
+  fi
+  rc=0
+  protection=$(gh_retry gh api "repos/${repo}/branches/${base}/protection/required_status_checks" \
+    --jq '(.contexts // [])[], ((.checks // [])[] | .context)' 2>"${err_file}") || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    protection=""
+    if ! grep -qiE 'HTTP 404|not protected|not found' "${err_file}"; then
+      echo "Note: could not read ${base}'s classic branch protection (gh exit ${rc}: $(head -c 200 "${err_file}" | tr '\r\n' '  ')); using its rulesets only." >&2
+    fi
+  fi
+  rm -f "${err_file}"
+  RULE_CONTEXTS=$(printf '%s\n%s\n' "${rules}" "${protection}" | tr -d '\r' | awk 'NF && !seen[$0]++')
+  return 0
+}
+
+# Cached per process by add_unregistered_required: unset until read, then "ok" or "failed".
+_RULES_READ=""
+_RULES_READ_BASE=""
+add_unregistered_required() {
+  local base="$1" repo="${2:-}"
+  [ -n "${base}" ] || return 0
+  if [ -z "${_RULES_READ}" ] || [ "${_RULES_READ_BASE}" != "${base}" ]; then
+    _RULES_READ_BASE="${base}"
+    if read_rule_required_contexts "${base}" "${repo}"; then
+      _RULES_READ=ok
+    else
+      _RULES_READ=failed
+      echo "Warning: could not read the required checks in ${base}'s branch rules (${RULE_CONTEXTS_ERROR}); waiting only for the required checks gh reports." >&2
+    fi
+  fi
+  [ "${_RULES_READ}" = ok ] && [ -n "${RULE_CONTEXTS}" ] || return 0
+  CHECKS=$(printf '%s' "${CHECKS}" | jq -c --arg ctx "${RULE_CONTEXTS}" '
+    . as $checks
+    | ($ctx | split("\n") | map(select(. != ""))) as $required
+    | $checks + [ $required[] | select(. as $n | all($checks[]; .name != $n))
+                  | {name: ., bucket: "pending", unregistered: true} ]')
+  return 0
 }
