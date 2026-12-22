@@ -1,8 +1,8 @@
 //! The one mapping from a waiting gate to what it waits on.
 //!
 //! The mapping reads the workflow name, the gate type, the gate step's name and the step
-//! before it, and for `verify-and-merge` the `merge-gate` step's structured output. It never
-//! reads the prompt text.
+//! before it, and for `verify-and-merge` and `prepare-merge` the `merge-gate` step's structured
+//! output. It never reads the prompt text.
 
 use rusqlite::Connection;
 
@@ -22,8 +22,11 @@ const ITERATE_PR: &str = "iterate-pr";
 const QUICK_FIX_PR: &str = "quick-fix-pr";
 /// `.conductor/workflows/release.wf`.
 const RELEASE: &str = "release";
-/// `.conductor/workflows/verify-and-merge.wf`: its gate follows `merge-gate`.
+/// `.conductor/workflows/verify-and-merge.wf`: its gate follows `merge-gate` (before 2.0.0).
 const VERIFY_AND_MERGE: &str = "verify-and-merge";
+/// `.conductor/workflows/prepare-merge.wf`: verify-and-merge's first part since 2.0.0 (#4216),
+/// so the merge's gate waits in a run of it, after `merge-gate`.
+const PREPARE_MERGE: &str = "prepare-merge";
 /// The script step before ticket workflows' plan gate (`.conductor/scripts/show-plan-decisions.sh`).
 const SHOW_PLAN_DECISIONS_STEP: &str = "show-plan-decisions";
 /// The script step before verify-and-merge's gate (`.conductor/scripts/merge-gate.sh`), which
@@ -75,12 +78,12 @@ pub fn classify_gate(f: &GateFacts) -> GateWait {
             person(PersonRequestKind::ReviewPushback)
         }
         (RELEASE, _) => person(PersonRequestKind::Release),
-        (VERIFY_AND_MERGE, _) => person(merge_kind(f)),
+        (VERIFY_AND_MERGE | PREPARE_MERGE, _) => person(merge_kind(f)),
         _ => person(PersonRequestKind::Gate),
     }
 }
 
-/// verify-and-merge's gate, from merge-gate's output. Unclear facts give `Gate`.
+/// verify-and-merge's gate (in prepare-merge since 2.0.0), from merge-gate's output. Unclear facts give `Gate`.
 fn merge_kind(f: &GateFacts) -> PersonRequestKind {
     if f.preceding_step != Some(MERGE_GATE_STEP) {
         return PersonRequestKind::Gate;
@@ -247,6 +250,32 @@ mod tests {
         assert_eq!(
             classify_gate(&merge(Some(false), Some(0))),
             person(PersonRequestKind::MergeConfirm)
+        );
+    }
+
+    /// verify-and-merge 2.0.0 runs its gate in a prepare-merge child run (#4216).
+    #[test]
+    fn prepare_merge_gates_are_merge_gates() {
+        let in_prepare = |asked_sign_off, shown_criteria| GateFacts {
+            workflow_name: PREPARE_MERGE,
+            ..merge(asked_sign_off, shown_criteria)
+        };
+        assert_eq!(
+            classify_gate(&in_prepare(Some(true), Some(1))),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 1 })
+        );
+        assert_eq!(
+            classify_gate(&in_prepare(Some(false), Some(2))),
+            person(PersonRequestKind::MergeCheck { criteria_count: 2 })
+        );
+        assert_eq!(
+            classify_gate(&in_prepare(Some(false), Some(0))),
+            person(PersonRequestKind::MergeConfirm)
+        );
+        assert_eq!(
+            classify_gate(&facts(PREPARE_MERGE, "human_review")),
+            person(PersonRequestKind::Gate),
+            "no merge-gate before it"
         );
     }
 
