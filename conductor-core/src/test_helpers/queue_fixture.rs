@@ -92,8 +92,11 @@ const AHEAD_HOURS: i64 = 4;
 
 /// The fields of a queue status that are null in every golden, for
 /// [`assert_every_field_seen`](super::golden::assert_every_field_seen). Nobody can set them:
-/// `queue fixing` doesn't record who set the mark. [`UNSET_IN_DELAY`] is the rest.
+/// `queue fixing` doesn't record who set the mark, and the seeded queue has no item settling
+/// (#4220; [`mark_settling`] seeds one for the tests of that hold). [`UNSET_IN_DELAY`] is the
+/// rest.
 pub const UNSET_IN_STATUS: &[&str] = &[
+    "items[].check.settling_until",
     "items[].person_request.claim.by.name",
     "items[].wait.person.claim.by.name",
     UNSET_IN_DELAY[0],

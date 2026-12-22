@@ -1443,6 +1443,7 @@ async fn contract_needs_you_is_empty_with_nothing_to_answer() {
 async fn a_settling_item_needs_no_person() {
     let until = "2099-01-01T00:00:00+00:00";
     let server = TestServer::spawn(|conn| {
+        seed_repo_and_worktree(conn);
         let held = queue_tickets(conn, &["3"]);
         conductor_core::test_helpers::queue_fixture::mark_settling(conn, &held[0], until);
     })
