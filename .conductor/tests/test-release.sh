@@ -164,7 +164,7 @@ push_to_origin() {
 
 ready() { # [ENV=VAL...] — later values win
   run_script check-release-ready.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" BASE_BRANCH=release/1.2.3 VERSION= \
-    DRY_RUN=false CI_WAIT_TIMEOUT=0 POLL_INTERVAL=0 "$@"
+    DRY_RUN=false CI_WAIT_TIMEOUT=0 POLL_INTERVAL=0 REPO_SLUG=app "$@"
 }
 
 # ---------------------------------------------------------------- lib-release-config.sh
@@ -286,22 +286,46 @@ ready
 assert_exit 0
 assert_context_contains "no checks reported on release/1.2.3"
 
-case_begin "check-release-ready: a busy milestone queue refuses; an unreadable one refuses"
+case_begin "check-release-ready: other repos' and other bases' queue work passes; this repo's on the release branch refuses"
 new_release release/1.2.3
+queue_item() { # REPO TICKET BASE STATE
+  printf '{"repo": "%s", "ticket": "%s", "base_branch": "%s", "state": "%s"}' "$1" "$2" "$3" "$4"
+}
+queue_with() { # ITEM... — in_flight true, so only the items can decide
+  local items; items=$(IFS=,; echo "$*")
+  echo "{\"in_flight\": true, \"runner\": {\"pause\": null}, \"items\": [${items}]}" > "$STUB/queue.json"
+}
+queue_with "$(queue_item web 3 release/1.2.3 running)" "$(queue_item api 4 main merging)" \
+  "$(queue_item api 5 release/1.2.3 approved)"
+ready
+assert_exit 0
+queue_with "$(queue_item app 7 main running)" "$(queue_item app 6 release/1.2.2 merging)"
+ready
+assert_exit 0
+for state in running merging approved pending; do
+  queue_with "$(queue_item web 3 release/1.2.3 running)" "$(queue_item app 9 release/1.2.3 "$state")"
+  ready
+  assert_exit 1
+  assert_stderr_contains "the milestone queue still has app#9 (${state}) on release/1.2.3 of app"
+  assert_stderr_contains "conductor queue remove"
+  case "$STDERR" in *"web#3"*) fail "another repo's item is named: $STDERR" ;; esac
+done
+for state in merged closed cancelled; do
+  queue_with "$(queue_item app 9 release/1.2.3 "$state")"
+  ready
+  assert_exit 0
+done
+# An item without a base_branch (an older status) counts as on the release branch.
 echo '{"items": [{"repo": "app", "ticket": "9", "state": "running"}, {"repo": "app", "ticket": "8", "state": "parked"}]}' > "$STUB/queue.json"
 ready
 assert_exit 1
-assert_stderr_contains "the milestone queue is running app#9 (running)"
-assert_stderr_contains "hold the queue with conductor queue pause --let-merges-finish"
-echo '{"in_flight": true, "items": [{"repo": "app", "ticket": "9", "state": "approved"}]}' > "$STUB/queue.json"
-ready
+assert_stderr_contains "the milestone queue still has app#9 (running), app#8 (parked) on release/1.2.3 of app"
+# No REPO_SLUG (an older caller): any repo's item on the release branch refuses.
+queue_with "$(queue_item web 3 release/1.2.3 running)" "$(queue_item api 4 main merging)"
+ready REPO_SLUG=
 assert_exit 1
-assert_stderr_contains "the milestone queue has a ticket check running or an approved item about to merge"
-assert_stderr_contains "conductor queue pause --let-merges-finish"
-echo '{"in_flight": false, "runner": {"pause": {"reason": "release"}}, "items": [{"repo": "app", "ticket": "9", "state": "approved"}]}' > "$STUB/queue.json"
-ready
-assert_exit 0
-rm "$STUB/queue.json"
+assert_stderr_contains "the milestone queue still has web#3 (running) on release/1.2.3;"
+case "$STDERR" in *"api#4"*) fail "another base's item is named: $STDERR" ;; esac
 touch "$STUB/queue_fail"
 ready
 assert_exit 1
@@ -328,10 +352,10 @@ case_begin "check-release-ready: every reason is reported at once"
 new_release release/1.2.3
 echo '[{"number": 5, "title": "Open"}]' > "$STUB/open_issues.json"
 echo '[{"number": 40, "title": "Late"}]' > "$STUB/against.json"
-echo '{"items": [{"repo": "app", "ticket": "9", "state": "merging"}]}' > "$STUB/queue.json"
+echo '{"items": [{"repo": "app", "ticket": "9", "base_branch": "release/1.2.3", "state": "merging"}]}' > "$STUB/queue.json"
 ready
 assert_exit 1
-assert_stderr_contains "milestone queue is running app#9 (merging)"
+assert_stderr_contains "the milestone queue still has app#9 (merging) on release/1.2.3 of app"
 assert_stderr_contains "milestone 1.2.3 has 1 open issue(s)"
 assert_stderr_contains "PRs are open against release/1.2.3: #40 Late"
 
