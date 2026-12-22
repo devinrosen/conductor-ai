@@ -1603,8 +1603,8 @@ repeat = 3                      # default 1
   are picked out of the output when it has a known format (xcodebuild/XCTest, Swift Testing,
   `cargo test`, nextest, pytest, jest/vitest), and a nextest test that timed out or that a signal
   ended carries the reason, as in `(timed out)` or `(SIGKILL)`; otherwise the line says they weren't recognised,
-  and the error lines still show the failure. A failed build (`build`, or `cargo build`)
-  skips it. In command mode a PR that changes only `.conductor/` or Markdown runs no `build`,
+  and the error lines still show the failure. A failed build (`build`, `cargo build`, or
+  `test targets compile`) skips it. In command mode a PR that changes only `.conductor/` or Markdown runs no `build`,
   so a suite that needs a build does it itself (`xcodebuild test` builds).
 - **When it doesn't match,** the entry is recorded as skipped with
   `skipped: no change under <paths>`, and the PR body's `## Verification` section lists it, so a
@@ -1898,8 +1898,8 @@ a `[path_tests."<path>"]` sub-table, of crate name to a non-empty filter string:
 ".conductor/" = { core = "test(/^workflow::tests::replaceable_verify::/)", cli = "binary(cli_tests) & test(=reads_the_base)" }
 ```
 
-A crate selected **only** through `[path_tests]` matches runs `cargo nextest run -p <crate> -E
-'<filter>'` (with its `[features]`) and no clippy, since none of its code changed; when several
+A crate selected **only** through `[path_tests]` matches runs `cargo nextest run --workspace -E
+'package(<crate>) & (<filter>)'` (with the workspace features, below) and no clippy, since none of its code changed; when several
 matched keys name the same crate their filters are joined as `(a) | (b)`. Anything else that
 selects the crate runs its whole suite and clippy as before: a changed file inside it,
 `Cargo.toml` or `Cargo.lock`, a `[path_crates]` match, an unknown diff or `VERIFY_CRATES`. So a
@@ -2031,7 +2031,7 @@ with `--base` (default `$FEATURE_BASE_BRANCH`, else `main`) plus the untracked f
 |---|---|
 | `skip` | the message when nothing needs checking (verify passes with it), else `null` |
 | `unknown_diff` | git could not list the changed files: every crate, validate, the script tests and the commands run, and the smokes are recorded as not run |
-| `command_mode`, `build` | `[commands]` is configured; cargo mode and not skipped (`cargo build` and fmt run) |
+| `command_mode`, `build` | `[commands]` is configured; cargo mode and not skipped (the build stage and fmt run) |
 | `crates`, `all_crates` | the crates to test and lint, and every checked crate |
 | `validate` | `workflow validate --all` runs |
 | `smoke`, `smokes`, `smoke_skips` | a workflow or template changed; the workflows to smoke with their reason (`changed`, `calls X, which …`), and templates with no workflow |
@@ -2066,15 +2066,38 @@ Verify's checks are grouped into four stages (#4114), and `conductor pipeline ve
 
 | Stage | Cargo mode | Command mode |
 |---|---|---|
-| `build` | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
+| `build` | `test targets compile`, `pending snapshots`, `cargo build` (see below), `conductor workflow validate` | `build`, validate |
 | `lint` | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
-| `test` | `cargo nextest -p <crate>`, `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
+| `test` | `cargo nextest -p <crate>` (one call per crate), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
 | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` entries |
 
-`test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (each test
-binary with tracked insta snapshots, then a look for `*.snap.new`) are the checks
-precheck-tests.sh ran before verify until 0.39.0, run when the change touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot;
-`pending snapshots` only in a repo that tracks snapshots. The schema tripwire (`conductor
+`test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (one `cargo
+test --workspace --test <bin> …` of the test binaries with tracked insta snapshots, then a look
+for `*.snap.new`) are the checks precheck-tests.sh ran before verify until 0.39.0. `pending snapshots` runs when the change
+touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot, and only in a repo that tracks
+snapshots.
+
+**Compiling once (#4205).** `test targets compile` is the compile check of any run that tests
+crates (or changes Rust): it runs then, and its failure records the first errors and skips the
+checks it makes pointless with `not run: test targets don't compile`, in later stages too
+(`--stage test` on its own reads the failed build record). The snapshot run, nextest and the
+flaky reruns use the same `--workspace` resolution and features, so they reuse its build instead
+of compiling the crates again: nextest runs `cargo nextest run --workspace -E
+'package(<crate>)'`, one call per crate, still recorded as `cargo nextest -p <crate>` on its own
+line. Every call gets `--features` with each `[features]` entry written `<crate>/<feature>`, so a
+feature named for one crate is also on while the other crates' tests build (cargo's feature
+unification). `cargo build` runs only for what the tests don't build:
+
+- `cargo build --bin <X>` (with the command's `-p`, `--release` or `--profile`) before validate
+  and the smokes, when the configured `conductor` is `cargo run … --bin <X> …`, so they run a
+  binary built from the worktree and a compile error skips them with `not run: cargo build
+  failed`. An installed `conductor` needs no build.
+- The whole workspace, as before, when nothing else compiled the code: a `[[test_when]]`-only
+  change, or validate with an installed `conductor` and no crate to test.
+
+So a Rust change without validate runs no `cargo build`. Nothing then builds the crates without
+their dev-dependency features (such as `test-helpers`): code that uses a test-only item outside
+`cfg(test)` is caught by the bin build, CI or the install, not by verify's build stage. The schema tripwire (`conductor
 database schema`) reads the real database before and after each stage, and a `verify config`
 error belongs to no stage.
 

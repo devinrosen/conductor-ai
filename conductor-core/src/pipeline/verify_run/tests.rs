@@ -1017,35 +1017,112 @@ fn record_result_refuses_json_that_misses_the_schema() {
 
 #[test]
 fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
-    let feats = vec!["--features".to_string(), "x".to_string()];
+    let feats = vec!["--features".to_string(), "core/x".to_string()];
+    // #4205: --workspace with the workspace features, the crate chosen by -E package(<crate>).
     assert_eq!(
-        super::nextest_args("core", None, feats.clone()),
+        super::nextest_args("core", None, feats.clone(), false),
         vec![
             "nextest",
             "run",
-            "-p",
-            "core",
+            "--workspace",
             "--no-fail-fast",
             "--no-tests=pass",
             "--features",
-            "x"
+            "core/x",
+            "-E",
+            "package(core)"
         ]
     );
     assert_eq!(
-        super::nextest_args("core", Some("test(a) | binary(b)"), feats),
+        super::nextest_args("core", Some("test(a) | binary(b)"), feats.clone(), false),
         vec![
             "nextest",
             "run",
-            "-p",
-            "core",
+            "--workspace",
             "--no-fail-fast",
             "--no-tests=fail",
             "--features",
-            "x",
+            "core/x",
             "-E",
-            "test(a) | binary(b)"
+            "package(core) & (test(a) | binary(b))"
         ]
     );
+    assert_eq!(
+        super::nextest_args("core", None, Vec::new(), false),
+        vec![
+            "nextest",
+            "run",
+            "--workspace",
+            "--no-fail-fast",
+            "--no-tests=pass",
+            "-E",
+            "package(core)"
+        ]
+    );
+}
+
+#[test]
+fn nextest_rerun_args_use_the_workspace_recipe_with_no_retries() {
+    let feats = vec!["--features".to_string(), "core/x".to_string()];
+    assert_eq!(
+        super::nextest_args("core", Some("test(a)"), feats.clone(), true),
+        vec![
+            "nextest",
+            "run",
+            "--workspace",
+            "--no-fail-fast",
+            "--retries",
+            "0",
+            "--features",
+            "core/x",
+            "-E",
+            "package(core) & (test(a))"
+        ]
+    );
+    assert_eq!(
+        super::workspace_cargo(&["test"], &["--no-run"], feats),
+        vec!["test", "--workspace", "--no-run", "--features", "core/x"]
+    );
+    assert_eq!(
+        super::workspace_cargo(&["test"], &[], Vec::new()),
+        vec!["test", "--workspace"]
+    );
+}
+
+// --- compiling fewer times (#4205) ----------------------------------------------------------
+
+#[test]
+fn package_filter_ands_the_filter_with_the_crate() {
+    assert_eq!(super::package_filter("a-b", None), "package(a-b)");
+    assert_eq!(
+        super::package_filter("a", Some("test(x) | test(y)")),
+        "package(a) & (test(x) | test(y))"
+    );
+}
+
+#[test]
+fn cargo_run_bin_args_build_the_bin_a_cargo_run_conductor_runs() {
+    let bin = |c: &str| {
+        let words: Vec<&str> = c.split_whitespace().collect();
+        super::cargo_run_bin_args(&s(&words))
+    };
+    assert_eq!(
+        bin("cargo run -q --bin conductor --"),
+        Some(s(&["--bin", "conductor"]))
+    );
+    assert_eq!(
+        bin("cargo run -p foo --bin bar --"),
+        Some(s(&["-p", "foo", "--bin", "bar"]))
+    );
+    assert_eq!(
+        bin("cargo run --release --bin=bar -- --bin ignored"),
+        Some(s(&["--release", "--bin=bar"]))
+    );
+    // An installed conductor, or cargo run without one binary: nothing to build.
+    assert_eq!(bin("conductor"), None);
+    assert_eq!(bin("cargo run --"), None);
+    assert_eq!(bin("cargo build --bin conductor"), None);
+    assert_eq!(bin("cargo run --bin"), None);
 }
 
 #[test]

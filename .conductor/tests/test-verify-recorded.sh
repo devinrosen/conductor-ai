@@ -19,7 +19,7 @@ for c in $REC_CASES; do
   run_script verify.sh FEATURE_BASE_BRANCH=main
   if require_flow_output; then
     got=$(flow_output | jq -S -f "$REC_FIXTURES/normalize.jq")
-    want=$(jq -S . "$REC_FIXTURES/$c.json")
+    want=$(jq -S -f "$REC_FIXTURES/normalize.jq" "$REC_FIXTURES/$c.json")
     if [ "$got" != "$want" ]; then
       fail "result differs from $c.json:"
       diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | sed 's/^/        /'
