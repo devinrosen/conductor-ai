@@ -33,8 +33,10 @@ framework, before a route's own code runs: a malformed path, query string or JSO
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its \
 `code`, show its `message`, and find what it is about in `ids`. They and \
-`/api/pool-assignments` answer only under this machine's names and those in `[web] hosts` of \
-conductor's config: another `Host` gets a 403, from the pool routes with the code `foreign_host`. \
+`/api/pool-assignments` answer only under this machine's names (including, unless \
+`[web] tailscale_hosts = false`, its Tailscale name and tailnet IPs, read when the server starts) \
+and those in `[web] hosts` of conductor's config: another `Host` gets a 403, from the pool routes \
+with the code `foreign_host`. \
 A write by a page of another origin gets a 403 with an `ErrorResponse` \
 from every route.";
 
