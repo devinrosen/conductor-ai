@@ -1540,8 +1540,11 @@ assert_exit 0
 assert_jq '.markers == ["base_conflicts"]'
 assert_jq ".merged_from == \"$head\""
 assert_jq ".head_sha == \"$head\" and .conflict_files == \"$START_FILES\" and .base_branch == \"release/0.22.2\""
-assert_jq '.pr_number == "7" and .base_deferred == "false" and .rereview_since == ""'
+assert_jq '.pr_number == "7" and .base_deferred == "false"'
+# The re-review after the resolution covers what changed since the review on the head (#4211).
+assert_jq ".rereview_since == \"$head\" and .rereview_scope == \"resolution\""
 assert_context_contains "shared.txt"
+assert_context_contains "one iterate-pr round on a blocking finding"
 assert_nothing_merged
 assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
 
@@ -1619,7 +1622,39 @@ echo "[$(review 1 MEMBER COMMENTED "$reviewed" "$(review_body true)")]" > "$stub
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_jq ".markers == [\"base_conflicts\"] and .head_sha == \"$head\""
+# The review since the stale review's commit covers the follow-up fix too (#4211).
+assert_jq ".rereview_since == \"$reviewed\" and .rereview_scope == \"resolution\""
 assert_nothing_merged
+
+case_begin "a conflict at the start: [review] rereview_after_conflict sets rereview_scope (#4211)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true REVIEW_REREVIEW_AFTER_CONFLICT=full
+assert_exit 0
+assert_jq ".markers == [\"base_conflicts\"] and .rereview_scope == \"full\" and .rereview_since == \"$head\""
+assert_context_contains "then a full review"
+cfg=$(scratch_dir)
+printf '%s\n' '[review]' 'rereview_after_conflict = "full"' > "$cfg/pipeline.toml"
+run_ready AUTO_REREVIEW=true CONDUCTOR_PIPELINE_REPO="$cfg"
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"] and .rereview_scope == "full"'
+printf '%s\n' '[review]' 'rereview_after_conflict = "resolution"' > "$cfg/pipeline.toml"
+run_ready AUTO_REREVIEW=true CONDUCTOR_PIPELINE_REPO="$cfg"
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"] and .rereview_scope == "resolution"'
+
+case_begin "a conflict at the start: an unknown rereview_after_conflict fails, naming the key (#4211)"
+start_conflict_case
+cfg=$(scratch_dir)
+printf '%s\n' '[review]' 'rereview_after_conflict = "partial"' > "$cfg/pipeline.toml"
+run_ready AUTO_REREVIEW=true CONDUCTOR_PIPELINE_REPO="$cfg"
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains '[review] rereview_after_conflict must be "resolution" or "full", got "partial"'
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+run_ready AUTO_REREVIEW=true REVIEW_REREVIEW_AFTER_CONFLICT=whole
+assert_exit 1
+assert_stderr_contains "rereview_after_conflict"
 
 case_begin "a conflict at the start, then the recheck: the full review on the resolved head must be All Clear (#3869)"
 start_conflict_case
@@ -1648,6 +1683,33 @@ assert_exit 0
 assert_marker pr_ready
 assert_jq ".head_sha == \"$resolved\" and .base_deferred == \"true\""
 assert_eq "$resolved" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "a conflict at the start, a blocking re-review and its fix round: an All Clear on the fix passes the recheck (#4211)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true
+assert_jq '.markers == ["base_conflicts"]'
+resolve_start
+# The re-review of the resolution blocks; iterate-pr's fix round pushes a fix and reviews it.
+echo "[$(blocked_review "$resolved" "[$BF1]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is not All Clear"
+commit_file "$repo" src/a.rs "fixed" "fix: the finding"
+fixed=$(git rev-parse HEAD)
+git push -q origin feature
+set_pr ".headRefOid = \"$fixed\""
+echo "[$(blocked_review "$resolved" "[$BF1]" "" 2 2026-01-03T00:00:00Z),$(review 3 MEMBER CHANGES_REQUESTED "$fixed" "$(review_body_blocking "[$BF2]")" 2026-01-04T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is not All Clear"
+refusal_names_no_message
+echo "[$(blocked_review "$resolved" "[$BF1]" "" 2 2026-01-03T00:00:00Z),$(review 3 MEMBER COMMENTED "$fixed" "$(review_body true)" 2026-01-04T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$fixed\" and .conflict_files == \"\""
 
 case_begin "a conflict at the start with a withheld review: the sign-off doesn't cover the resolution (#3869)"
 start_conflict_case
@@ -5117,6 +5179,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
     || fail "$wf: the block doesn't call resolve-base-conflict"
   grep -q 'conflict_files *= *"{{conflict_files}}"' <<< "$block" \
     || fail "$wf: the block doesn't pass conflict_files"
+  grep -q 'rereview_scope *= *"{{rereview_scope}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass rereview_scope (#4211)"
+  grep -q 'rereview_since *= *"{{rereview_since}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass rereview_since (#4211)"
   grep -q 'script wait-for-start-conflict-checks' <<< "$block" \
     || fail "$wf: the block doesn't wait for the checks"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
@@ -5139,7 +5205,26 @@ child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
 grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"
 grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
 grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
-grep -q 'scope = "full"' "$child" || fail "resolve-base-conflict.wf doesn't review the whole PR"
+
+case_begin "resolve-base-conflict: reviews what changed since the last review, then one iterate-pr round on a blocking finding (#4211)"
+grep -qE '^    rereview_scope default = "full"$' "$child" || fail "resolve-base-conflict.wf: no rereview_scope input defaulting to full"
+grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conflict.wf: no rereview_since input"
+review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
+grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
+grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
+  fix=$(awk '/^    if resolve-base-conflict\.rereview_blocking \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  [ -n "$fix" ] || fail "$wf has no if resolve-base-conflict.rereview_blocking block"
+  grep -q 'call workflow iterate-pr' <<< "$fix" || fail "$wf: the fix round doesn't call iterate-pr"
+  grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
+done
+# The fix round is in prepare-merge, not here: iterate-pr under resolve-base-conflict is past the depth limit of 5.
+! grep -q 'call workflow iterate-pr' "$child" || fail "resolve-base-conflict.wf calls iterate-pr: past the workflow depth limit"
+order=$(grep -oE '^  (call workflow [a-z-]+|call [a-z-]+|script [a-z-]+|if [a-z_.-]+)' "$child" | awk '{ print $NF }' | paste -sd ' ' -)
+# rereview-outcome last, so its rereview_blocking marker is the workflow's own.
+assert_eq "resolve-base-merge push-base-merge review-pr rereview-outcome" "$order" "resolve-base-conflict.wf's steps"
 
 case_begin "prepare-merge: one fix after a failed verification, in its own block (#3876)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
@@ -5171,8 +5256,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.1.0 since #4117 (the device stage before the gate).
-for tv in verify-and-merge:2.0.0 prepare-merge:1.1.0 merge-prepared:1.0.0; do
+# prepare-merge is 1.2.0 since #4211 (1.1.0 was #4117, the device stage before the gate).
+for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.0.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5287,7 +5372,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.0.0 prepare-merge:1.1.0 merge-prepared:1.0.0; do
+for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.0.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

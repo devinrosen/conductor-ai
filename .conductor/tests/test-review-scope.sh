@@ -2,7 +2,8 @@
 # review-scope.sh in review-pr mode (SCOPE set, #3627): explicit scopes pass through without gh,
 # auto chooses from the last conductor review without reusing it, and an unknown scope fails.
 # Without SCOPE it keeps the iterate-pr contract (no scope/since fields). review-pr mode also
-# emits review_head, the commit the reviewers read (#3860).
+# emits review_head, the commit the reviewers read (#3860). SCOPE=resolution, the re-review
+# after a base conflict, limits an incremental review to the PR's files that changed (#4211).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -178,5 +179,148 @@ new_case
 run_scope SCOPE='{{scope}}' SINCE='{{since}}'
 assert_exit 0
 assert_jq 'has("review_head") | not'
+
+# --- SCOPE=resolution (#4211) ---
+# conflict_case [base|hand] — a repo where base files A, B and C exist on main; the PR changes A
+# and B, and its review is on that commit ($R); main then changes A (a conflict) and C; the merge
+# of origin/main resolves A. "base" resolves A by taking the base's side; "hand" also edits D,
+# a file neither side touched, in the merge.
+conflict_case() {
+  repo=$(scratch_repo)
+  printf 'a\n' > "$repo/A"; printf 'b\n' > "$repo/B"; printf 'c\n' > "$repo/C"; printf 'd\n' > "$repo/D"
+  git -C "$repo" add -A && git -C "$repo" commit -q -m init
+  cd "$repo" || die "cd failed"
+  git checkout -q -b pr
+  printf 'a pr\n' > A; printf 'b pr\n' > B
+  git commit -q -am "pr change"
+  R=$(git rev-parse HEAD)
+  git checkout -q main
+  printf 'a base\n' > A; printf 'c base\n' > C
+  git commit -q -am "base change"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q pr
+  git merge -q --no-edit origin/main >/dev/null 2>&1 && die "expected a conflict in A"
+  if [ "${1:-}" = base ]; then
+    printf 'a base\n' > A
+  else
+    printf 'a pr\na base\n' > A
+  fi
+  [ "${1:-}" != hand ] || printf 'd by hand\n' > D
+  git add -A && git commit -q --no-edit
+  head=$(git rev-parse HEAD)
+  stub=$(scratch_dir)
+  write_stub "$stub"
+  echo "[]" > "$stub/reviews.json"
+}
+
+case_begin "SCOPE=resolution reviews the resolved file, not the unchanged PR file or the base-only file"
+conflict_case
+run_scope SCOPE=resolution "SINCE=$R" BASE_BRANCH=main
+assert_exit 0
+assert_jq ".scope == \"incremental\" and .review_scope == \"incremental\" and .since == \"$R\""
+assert_jq '(.scope_paths | fromjson) == ["A"]'
+assert_jq ".review_head == \"$head\""
+assert_context_contains "1 PR file(s): A"
+assert_no_gh_calls
+
+case_begin "lib-diff-range with that scope_paths lists only the resolved file"
+# shellcheck disable=SC2016  # the inner script expands its own variables
+out=$(BASE_BRANCH=main SCOPE=incremental SINCE="$R" SCOPE_PATHS='["A"]' bash -c '
+  set -euo pipefail; source "$1"; resolve_diff_range
+  changed_files_to "$2"; tr "\0" "\n" < "$2"' _ "$SCRIPTS/lib-diff-range.sh" "$(scratch_dir)/out")
+assert_eq "A" "$out" "changed files"
+
+case_begin "SCOPE=resolution keeps a PR file whose conflict took the base's side"
+conflict_case base
+run_scope SCOPE=resolution "SINCE=$R" BASE_BRANCH=main
+assert_exit 0
+assert_jq '.scope == "incremental" and (.scope_paths | fromjson) == ["A"]'
+
+case_begin "SCOPE=resolution lists a file the merge changed by hand"
+conflict_case hand
+run_scope SCOPE=resolution "SINCE=$R" BASE_BRANCH=main
+assert_exit 0
+assert_jq '.scope == "incremental" and (.scope_paths | fromjson) == ["A", "D"]'
+
+case_begin "SCOPE=resolution without SINCE reviews the full PR"
+conflict_case
+run_scope SCOPE=resolution SINCE= BASE_BRANCH=main
+assert_exit 0
+assert_jq '.scope == "full" and .since == "" and .scope_paths == "[]"'
+assert_context_contains "not a commit in HEAD's history"
+assert_no_gh_calls
+
+case_begin "SCOPE=resolution with a SINCE that isn't an ancestor of HEAD reviews the full PR"
+conflict_case
+git checkout -q -b side main~1
+commit_file "$repo" side.txt side side
+SIDE=$(git rev-parse HEAD)
+git checkout -q pr
+run_scope SCOPE=resolution "SINCE=$SIDE" BASE_BRANCH=main
+assert_exit 0
+assert_jq '.scope == "full" and .since == "" and .scope_paths == "[]"'
+
+case_begin "SCOPE=resolution without a base branch reviews the full PR"
+conflict_case
+run_scope SCOPE=resolution "SINCE=$R" 'BASE_BRANCH={{base_branch}}'
+assert_exit 0
+assert_jq '.scope == "full" and .scope_paths == "[]"'
+assert_context_contains "without a base branch"
+
+case_begin "SCOPE=resolution with no PR file changed since SINCE reviews the full PR"
+conflict_case
+run_scope SCOPE=resolution "SINCE=$head" BASE_BRANCH=main
+assert_exit 0
+assert_jq '.scope == "full" and .scope_paths == "[]"'
+assert_context_contains "no PR file changed"
+
+case_begin "SCOPE=resolution with a missing base ref reviews the full PR"
+conflict_case
+run_scope SCOPE=resolution "SINCE=$R" BASE_BRANCH=nope
+assert_exit 0
+assert_jq '.scope == "full" and .scope_paths == "[]"'
+assert_context_contains "could not be listed"
+
+case_begin "SCOPE=incremental passes PATHS through as scope_paths"
+new_case
+run_scope SCOPE=incremental "SINCE=$base" 'PATHS=["README.md"]'
+assert_exit 0
+assert_jq ".scope == \"incremental\" and .since == \"$base\""
+assert_jq '(.scope_paths | fromjson) == ["README.md"]'
+
+case_begin "every other review-pr-mode branch emits scope_paths []"
+for args in "SCOPE=full SINCE=" "SCOPE=incremental SINCE=BASE" "SCOPE=auto SINCE=" "SCOPE=incremental SINCE=BASE PATHS=[]" "SCOPE=incremental SINCE=BASE PATHS={{paths}}"; do
+  new_case
+  reviewed_on "$base"
+  # shellcheck disable=SC2086
+  run_scope ${args//BASE/$base}
+  assert_exit 0
+  assert_jq '.scope_paths == "[]"'
+  assert_jq 'has("review_paths") | not'
+done
+
+case_begin "caller mode reusing a resolution review emits its paths as review_paths"
+new_case
+payload=$(jq -nc --arg since "$base" '{v: 1, overall_approved: false, blocking_findings: [{file: "README.md"}], summary: "s", scope: "incremental", since: $since, paths: ["README.md"]}')
+echo "[$(review "$head" | jq -c --arg p "$(b64 "$payload")" '.body = "review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 \($p) -->"')]" > "$stub/reviews.json"
+run_scope
+assert_exit 0
+assert_marker reuse_review
+assert_jq ".review_scope == \"incremental\" and .review_since == \"$base\""
+assert_jq '(.review_paths | fromjson) == ["README.md"]'
+assert_jq 'has("scope_paths") | not'
+
+case_begin "caller mode emits review_paths [] from every other branch"
+new_case
+reviewed_on "$base"
+run_scope
+assert_exit 0
+assert_jq '.review_paths == "[]"'
+new_case
+reviewed_on "$head"
+run_scope
+assert_exit 0
+assert_marker reuse_review
+assert_jq '.review_paths == "[]"'
 
 finish

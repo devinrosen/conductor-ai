@@ -12,6 +12,8 @@
 # Env:
 #   BASE_BRANCH, SCOPE, SINCE  the reviewed range (lib-diff-range.sh): the commits since the last
 #                              review in an incremental review, else the whole PR.
+#   SCOPE_PATHS                optional: the files an incremental review is limited to, a JSON
+#                              array (lib-diff-range.sh, #4211). Empty or unfilled: no limit.
 #   ONLY_REVIEWERS             hook-reviewers' only_reviewers input: the reviewer steps selected in
 #                              a disputed-only re-review (#3720), comma- or space-separated.
 #                              Empty, or an unfilled {{…}}: decide from the changed files.

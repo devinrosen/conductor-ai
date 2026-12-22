@@ -728,6 +728,52 @@ stderr and keeps warnings blocking, and `pipeline drift` and `workflow validate`
 setting needs base 0.27.4 or later and the binary from the same release: older binaries refuse the
 unknown `[review]` key.
 
+### Re-review after a conflict
+
+When `verify-and-merge` (its first part, `prepare-merge`) finds that the PR conflicts with its
+base, an agent resolves the conflict, the merge is pushed and the PR is reviewed again
+(`resolve-base-conflict.wf`). A repo picks what that review covers (#4211):
+
+```toml
+# .conductor/pipeline.toml
+[review]
+rereview_after_conflict = "full"   # "resolution" (the default): only what changed since the last review
+```
+
+- **`resolution`** (the default) reviews the commits since the last conductor review (or, without
+  one in the head's history, the PR head before the merge), limited to the PR's files: the files
+  the PR changes now, the files it changed at that review (so a change the resolution dropped by
+  taking the base's side is still reviewed) and any file a merge since then changed by hand
+  (different from every parent). Only the ones that changed since that review are kept. So the
+  review sees the resolved conflicts and the PR files the base also changed; a PR file the base
+  didn't touch shows no change and isn't reopened, and files only the base changed are left out.
+  When the files can't be listed (no usable commit, no base ref, a git error) or none is left, it
+  falls back to the full review. review-pr's `resolve-scope` step (`review-scope.sh`, scope
+  `resolution`) works this out and passes the list on as `scope_paths`: the detect steps, the
+  reviewer prompt (`review-diff-scope.md`), `submit-review.sh` (its **Scope:** line reads "the
+  base merge and its resolution since `abc1234` (N PR files)", and its review data records the
+  `paths`) and `hook-reviewers` honour it.
+- **`full`** reviews the whole PR, the resolution and everything the base brought in, as before
+  0.40.0. The re-review after a sign-off reply (#4141) is always full.
+
+**One fix round.** When that review has a blocking finding, `prepare-merge` calls
+`iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the
+workflow depth limit of 5) (`skip_start_hook = "true"`). It reuses the review just posted, fixes the
+findings and reviews the fix; its re-reviews keep the file limit through `review-scope.sh`'s
+`review_paths`. The run then waits for the checks and rechecks: an All Clear review on the new
+head goes on to merge, and anything else (iterate-pr's round cap, a finding accepted at its review
+stop, a failure) stops the run as before, since neither a sign-off nor accepted findings cover an
+agent's resolution.
+
+The scripts take `REVIEW_REREVIEW_AFTER_CONFLICT` from the environment first, then the worktree's
+`pipeline.toml`, then the repo's. Any other value fails `check-pr-ready` with an error naming
+`[review] rereview_after_conflict`, and `pipeline drift` and `workflow validate` refuse it. The
+setting needs base 0.40.0 or later and the binary from the same release: older binaries refuse the
+unknown `[review]` key. A repo that overrides `review-scope.sh` must take the new `resolution`
+scope (and emit `scope_paths`), or set `rereview_after_conflict = "full"`: an override that doesn't
+know the scope fails the review step. An override that leaves `scope_paths` out reviews the
+incremental diff without a limit, which includes the base's changes.
+
 ### Removed and flipped tests
 
 A PR can delete a test, or rewrite it to assert the opposite, while every reviewer checks it
@@ -969,13 +1015,15 @@ validate` lists an unfilled hook as info.
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
 | `hook-at-start` | `ticket-to-pr`, once, after `qualify-ticket` and before `plan`; the start of a hand-run `iterate-pr`, before the review loop (not in an `iterate-pr` that `ticket-to-pr` or `verify-and-merge` calls). Called with `on_fail = continue` | the [caller values](#caller-values), plus `ticket_id`, `ticket_source_type`, `ticket_source_id`, `base_branch`, `caller` (`ticket-to-pr` or `iterate-pr`) and the run's inputs (`qualify` and `auto_merge`; `force_review`, `plan_decisions` and `max_review_rounds`) |
-| `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
-| `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions`, `only_reviewers` |
+| `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since`, `scope_paths` |
+| `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `scope_paths`, `previous_round`, `user_decisions`, `only_reviewers` |
 | `hook-release-check`, `hook-release-test`, `hook-release-version`, `hook-release-after-merge` | `release`: see [Release workflow](#release-workflow) | the release values |
 
 To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
-is passed and the host variables, so `hook-reviewers` declares all six inputs (and `hook-before-review` its three) with
-`default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
+is passed and the host variables, so `hook-reviewers` declares all seven inputs (and `hook-before-review` its four) with
+`default = ""`. `scope_paths` (0.40.0, a JSON array of the files an incremental review is limited to, see
+[Re-review after a conflict](#re-review-after-a-conflict)) goes to the detect scripts as `SCOPE_PATHS`; a hook that
+doesn't declare it still runs, and its reviewers then see the incremental diff without the limit. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
 those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
 the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside

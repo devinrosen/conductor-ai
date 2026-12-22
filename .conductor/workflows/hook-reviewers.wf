@@ -8,13 +8,15 @@ workflow hook-reviewers {
   }
 
   // The inputs review-pr passes to hook-reviewers. A child doesn't see the parent's
-  // variables, so a hook declares all six; previous_round and user_decisions feed the
-  // shared review-diff-scope prompt, and only_reviewers is review-pr's selection in a
+  // variables, so a hook declares all seven; previous_round, user_decisions and scope_paths
+  // feed the shared review-diff-scope prompt, scope_paths (a JSON array, "" or [] for no limit,
+  // #4211) also the detect steps, and only_reviewers is review-pr's selection in a
   // disputed-only re-review (#3720), "" otherwise.
   inputs {
     base_branch default = ""
     scope default = "full"
     since default = ""
+    scope_paths default = ""
     previous_round default = ""
     user_decisions default = ""
     only_reviewers default = ""
@@ -28,6 +30,7 @@ workflow hook-reviewers {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
       SINCE       = "{{since}}"
+      SCOPE_PATHS = "{{scope_paths}}"
     }
   }
 
@@ -39,6 +42,7 @@ workflow hook-reviewers {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
       SINCE       = "{{since}}"
+      SCOPE_PATHS = "{{scope_paths}}"
     }
   }
 

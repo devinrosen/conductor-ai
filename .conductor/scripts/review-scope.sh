@@ -18,19 +18,35 @@
 #   `review_head`, the local HEAD the reviewers diff ("" when it can't be read), which
 #   review-pr passes to submit-review as REVIEW_HEAD: the commit the review is recorded
 #   against, and the one submit-review compares with the PR head at submit time (#3860).
+#   `resolution` is the re-review after an agent resolved a base conflict (#4211): with a
+#   SINCE that is an ancestor of HEAD (the last conductor review's commit, or the PR head
+#   before the merge) and BASE_BRANCH, it resolves to `incremental` since SINCE, limited to
+#   `scope_paths`: the PR's files now, the PR's files at SINCE (a change the resolution
+#   dropped by taking the base's side) and the files a merge since SINCE made differ from
+#   every parent (hand edits beyond the conflict), kept only where they changed since
+#   SINCE. A PR file the base didn't touch shows no change, so it isn't reviewed again, and
+#   the base's own files are outside the list. Without a usable SINCE or BASE_BRANCH, when
+#   a git call fails, or when the list is empty, it resolves to `full` with a note.
+#   PATHS (review-pr's paths input) is a JSON array that an explicit `incremental` passes
+#   through as scope_paths, so a re-review of a reused resolution review keeps its limit.
+#   Every review-pr-mode branch emits `scope_paths`, `[]` when there is no limit.
 #
 # Emits `review_scope` ("full" or "incremental") and `review_since` (a commit
 # SHA, or "") as FLOW_OUTPUT fields, exposed to later steps as
 # {{review_scope}} / {{review_since}}, and `reuse_review_id` ({{reuse_review_id}},
 # empty unless reusing; every branch emits it because output variables persist
-# across loop iterations). In review-pr mode every branch also emits `scope` and
-# `since` with the same values, and `reuse_review_id` is always empty.
+# across loop iterations), and `review_paths` ({{review_paths}}, a JSON array: the
+# reused review's `paths`, `[]` otherwise), which the caller passes to review-pr's
+# paths input. In review-pr mode every branch also emits `scope`, `since` and
+# `scope_paths` with the same values, and `reuse_review_id` is always empty.
 #
 # A repo that overrides this script should keep both modes: honour SCOPE/SINCE and emit
 # `scope`/`since` when SCOPE is set, or review-pr's reviewers see the literal `auto`
 # (the detect scripts and submit-review then treat the review as full). It should emit
 # `review_head` too: without it, submit-review reads the reviewed commit at submit time
-# and warns.
+# and warns. It must also take SCOPE=resolution, or the re-review after a base conflict
+# fails the step; a repo that can't sets `[review] rereview_after_conflict = "full"`
+# (#4211). Without `scope_paths`, every consumer treats the review as unlimited.
 #
 # - incremental, since <sha>: the most recent conductor review on this PR was
 #   submitted on <sha>, and <sha> is still an ancestor of HEAD. The next review
@@ -63,10 +79,16 @@ source "$(lib_path lib-review-delivery.sh)"
 # review-pr mode: SCOPE is review-pr's scope input. An unfilled placeholder counts as unset.
 REVIEW_PR_MODE=false
 REQUESTED_SINCE=""
+REQUESTED_PATHS="[]"
 if [ -n "${SCOPE:-}" ] && [[ "${SCOPE}" != *"{{"* ]]; then
   REVIEW_PR_MODE=true
   if [ -n "${SINCE:-}" ] && [[ "${SINCE}" != *"{{"* ]]; then
     REQUESTED_SINCE="${SINCE}"
+  fi
+  # PATHS: a JSON array of strings, else no limit.
+  if [ -n "${PATHS:-}" ] && [[ "${PATHS}" != *"{{"* ]] \
+    && printf '%s' "${PATHS}" | jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null 2>&1; then
+    REQUESTED_PATHS=$(printf '%s' "${PATHS}" | jq -c '[.[] | select(. != "")]')
   fi
 fi
 
@@ -79,13 +101,40 @@ if [ "${REVIEW_PR_MODE}" = "true" ]; then
 fi
 
 emit() {
-  # $1 = scope, $2 = since, $3 = context, $4 = reused review id (optional)
+  # $1 = scope, $2 = since, $3 = context, $4 = reused review id (optional),
+  # $5 = the paths that limit the review, a JSON array (optional, default [])
+  # The paths travel as a JSON string, like check-pr-ready's withheld_files: output fields
+  # become string variables.
   jq -cn --arg scope "$1" --arg since "$2" --arg context "$3" --arg reuse "${4:-}" \
-    --arg mode "${REVIEW_PR_MODE}" --arg head "${REVIEW_HEAD}" \
+    --arg paths "${5:-[]}" --arg mode "${REVIEW_PR_MODE}" --arg head "${REVIEW_HEAD}" \
     '{markers: (if $reuse != "" then ["reuse_review"] else [] end), context: $context,
       review_scope: $scope, review_since: $since, reuse_review_id: $reuse}
-     + (if $mode == "true" then {scope: $scope, since: $since, review_head: $head} else {} end)' \
+     + (if $mode == "true" then {scope: $scope, since: $since, review_head: $head, scope_paths: $paths}
+        else {review_paths: $paths} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+}
+
+# nul_list_json — NUL-separated names on stdin -> a JSON array of them.
+nul_list_json() {
+  jq -Rsc 'split("\u0000") | map(select(. != ""))'
+}
+
+# resolution_paths SINCE BASE — the JSON array scope `resolution` limits the review to (see
+# the header): the candidates, kept where they changed in SINCE..HEAD. Fails when a git
+# call fails.
+resolution_paths() {
+  local since="$1" base="$2" now at merged="[]" merges changed merge files
+  now=$(git diff --name-only -z --no-renames "origin/${base}...HEAD" | nul_list_json) || return 1
+  at=$(git diff --name-only -z --no-renames "origin/${base}...${since}" | nul_list_json) || return 1
+  merges=$(git rev-list --merges "${since}..HEAD") || return 1
+  for merge in ${merges}; do
+    files=$(git diff-tree -r --cc --name-only --no-commit-id -z "${merge}" | nul_list_json) || return 1
+    merged=$(jq -cn --argjson a "${merged}" --argjson b "${files}" '$a + $b')
+  done
+  changed=$(git diff --name-only -z --no-renames "${since}" HEAD | nul_list_json) || return 1
+  jq -cn --argjson now "${now}" --argjson at "${at}" --argjson merged "${merged}" \
+    --argjson changed "${changed}" \
+    '($now + $at + $merged | unique) as $cand | [$changed[] | select(. as $f | $cand | index([$f]))] | unique'
 }
 
 if [ "${REVIEW_PR_MODE}" = "true" ]; then
@@ -96,14 +145,43 @@ if [ "${REVIEW_PR_MODE}" = "true" ]; then
       ;;
     incremental)
       if [[ "${REQUESTED_SINCE}" =~ ^[0-9a-f]{7,40}$ ]]; then
+        if [ "${REQUESTED_PATHS}" != "[]" ]; then
+          emit incremental "${REQUESTED_SINCE}" "Scope incremental requested; reviewing the commits since ${REQUESTED_SINCE:0:8} in $(printf '%s' "${REQUESTED_PATHS}" | jq 'length') file(s)." "" "${REQUESTED_PATHS}"
+          exit 0
+        fi
         emit incremental "${REQUESTED_SINCE}" "Scope incremental requested; reviewing the commits since ${REQUESTED_SINCE:0:8}."
         exit 0
       fi
       # No usable commit: choose from the last review, as auto does.
       ;;
+    resolution)
+      # The re-review after a base conflict was resolved (#4211). Any doubt reviews the
+      # whole PR: that is the safe direction.
+      BASE="${BASE_BRANCH:-}"
+      [[ "${BASE}" != *"{{"* ]] || BASE=""
+      if ! [[ "${REQUESTED_SINCE}" =~ ^[0-9a-f]{7,40}$ ]] \
+        || ! git merge-base --is-ancestor "${REQUESTED_SINCE}" HEAD 2>/dev/null; then
+        emit full "" "Scope resolution requested, but '${REQUESTED_SINCE}' is not a commit in HEAD's history; reviewing the full PR."
+        exit 0
+      fi
+      if [ -z "${BASE}" ]; then
+        emit full "" "Scope resolution requested without a base branch; reviewing the full PR."
+        exit 0
+      fi
+      if ! RES_PATHS=$(resolution_paths "${REQUESTED_SINCE}" "${BASE}") || [ -z "${RES_PATHS}" ]; then
+        emit full "" "Scope resolution requested, but the files changed since ${REQUESTED_SINCE:0:8} could not be listed; reviewing the full PR."
+        exit 0
+      fi
+      if [ "${RES_PATHS}" = "[]" ]; then
+        emit full "" "Scope resolution requested, but no PR file changed since ${REQUESTED_SINCE:0:8}; reviewing the full PR."
+        exit 0
+      fi
+      emit incremental "${REQUESTED_SINCE}" "Scope resolution: reviewing the base merge and its resolution since ${REQUESTED_SINCE:0:8} in $(printf '%s' "${RES_PATHS}" | jq 'length') PR file(s): $(printf '%s' "${RES_PATHS}" | jq -r 'join(", ")')." "" "${RES_PATHS}"
+      exit 0
+      ;;
     auto) ;;
     *)
-      echo "review-scope.sh: unknown review scope '${SCOPE}' (expected auto, full or incremental)" >&2
+      echo "review-scope.sh: unknown review scope '${SCOPE}' (expected auto, full, incremental or resolution)" >&2
       exit 1
       ;;
   esac
@@ -163,12 +241,15 @@ if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${SINCE}")" ]; then
   fi
   R_SCOPE=$(echo "${PAYLOAD}" | jq -r '.scope // "full"')
   R_SINCE=$(echo "${PAYLOAD}" | jq -r '.since // ""')
+  # The reused review's path limit (a resolution review, #4211), [] without one.
+  R_PATHS=$(echo "${PAYLOAD}" | jq -c 'if (.paths | type) == "array" then [.paths[] | strings | select(. != "")] else [] end' 2>/dev/null || echo "[]")
   if [ "${R_SCOPE}" != "incremental" ] || [ -z "${R_SINCE}" ] \
     || ! git merge-base --is-ancestor "${R_SINCE}" HEAD 2>/dev/null; then
     R_SCOPE="full"
     R_SINCE=""
+    R_PATHS="[]"
   fi
-  emit "${R_SCOPE}" "${R_SINCE}" "HEAD is the commit the last conductor review covered (${SINCE:0:8}); reusing review ${REVIEW_ID} instead of re-reviewing (#3307)." "${REVIEW_ID}"
+  emit "${R_SCOPE}" "${R_SINCE}" "HEAD is the commit the last conductor review covered (${SINCE:0:8}); reusing review ${REVIEW_ID} instead of re-reviewing (#3307)." "${REVIEW_ID}" "${R_PATHS}"
   exit 0
 fi
 

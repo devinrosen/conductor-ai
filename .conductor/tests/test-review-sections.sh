@@ -25,6 +25,12 @@ assert_eq "**Scope:** the commits since the last review (\`abcdef1\`)" \
 assert_eq "**Scope:** the commits since the last review" \
   "$(review_scope_line incremental '{{since}}' 3 "")" "a placeholder since"
 assert_eq "" "$(review_scope_line '' '' 1 1)" "unknown scope"
+assert_eq "**Scope:** the base merge and its resolution since \`abcdef1\` (2 PR files)" \
+  "$(review_scope_line incremental abcdef1234567 9 2 paths)" "limited to the PR's files (#4211)"
+assert_eq "**Scope:** the base merge and its resolution since \`abcdef1\` (1 PR file)" \
+  "$(review_scope_line incremental abcdef1234567 9 1 paths)" "limited, singular"
+assert_eq "**Scope:** the base merge and its resolution" \
+  "$(review_scope_line incremental '{{since}}' "" "" paths)" "limited, no since or count"
 
 case_begin "review_skipped_reviewers: a docs-only diff is partial, with the detector's context"
 review_skipped_reviewers "Architecture, DRY Abstraction" false false false "No code or CI files"
