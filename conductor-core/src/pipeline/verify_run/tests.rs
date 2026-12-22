@@ -1330,6 +1330,15 @@ impl Scratch {
     }
 
     fn run(&self, stage: Stage) -> VerifyResult {
+        self.run_with(stage, false)
+    }
+
+    /// `--stage device --defer` (#4117).
+    fn defer(&self) -> VerifyResult {
+        self.run_with(Stage::Device, true)
+    }
+
+    fn run_with(&self, stage: Stage, defer: bool) -> VerifyResult {
         let opts = VerifyOptions {
             repo: self.repo.clone(),
             config: self.repo.join(".conductor/verify.toml"),
@@ -1337,6 +1346,7 @@ impl Scratch {
             base: "main".to_string(),
             stage: Some(stage),
             summary: false,
+            defer,
         };
         match run_verify(&opts) {
             VerifyOutcome::Result(r) => *r,
@@ -1558,4 +1568,148 @@ fn a_different_plan_key_or_deciders_finds_no_pass() {
     )
     .unwrap();
     assert!(memo::find_skip(&st2, Stage::Device, &deciders, &plan_key, &cfg, &sc.repo).is_none());
+}
+
+fn stage_status(r: &VerifyResult) -> &str {
+    r.stages.first().map_or("", |s| s.status.as_str())
+}
+
+#[test]
+fn defer_leaves_a_changed_device_stage_for_the_end_of_the_review() {
+    let sc = Scratch::new();
+    // ios/a.swift changed and the stage never passed: deferred, nothing runs or is kept.
+    let r = sc.defer();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 0);
+    assert_eq!(stage_status(&r), "deferred");
+    assert_eq!(r.markers, s(&["device_pending"]));
+    assert_eq!(passed_on(&r), None);
+    assert_eq!(
+        r.stages[0].note.as_deref(),
+        Some("deferred: left for the end of the review; not passed yet on this branch")
+    );
+    assert!(r.checks.iter().all(|c| c.status == "skipped"), "{:?}", r.checks);
+    assert!(r.context.starts_with("PASS: verify-device deferred"), "{}", r.context);
+    let st = Store::open(&sc.repo).unwrap();
+    assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(schema::check_result(&v, &source(), "verify-device", Some(Stage::Device)), Ok(()));
+
+    // The approval-time run (no defer) runs it and remembers the pass.
+    let a = sc.head();
+    let r = sc.run(Stage::Device);
+    assert!(r.passed);
+    assert_eq!(sc.ran("device"), 1);
+
+    // A review fix inside its paths: deferred again, naming the commit it last passed on.
+    sc.write("ios/a.swift", "let a = 5\n");
+    sc.commit("ios review fix");
+    let r = sc.defer();
+    assert_eq!(sc.ran("device"), 1, "deferred, not run");
+    assert_eq!(stage_status(&r), "deferred");
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    assert_eq!(
+        r.stages[0].note.as_deref(),
+        Some(format!("deferred: left for the end of the review; last passed at {}", &a[..12]).as_str())
+    );
+    assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
+    assert_eq!(memo::last_pass(&st, Stage::Device), Some(a.clone()));
+    // A second deferral doesn't hide the change from the next real run.
+    sc.defer();
+    sc.run(Stage::Device);
+    assert_eq!(sc.ran("device"), 2);
+}
+
+#[test]
+fn defer_skips_as_before_when_review_fixes_touch_no_covered_file() {
+    let sc = Scratch::new();
+    let a = sc.head();
+    sc.run(Stage::Device);
+    sc.write("src/x.c", "int x = 1;\n");
+    sc.commit("src review fix");
+    let r = sc.defer();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 1);
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    // A skip is kept as without --defer.
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+}
+
+#[test]
+fn defer_in_a_repo_without_device_checks_has_nothing_to_run() {
+    let sc = Scratch::new();
+    sc.write(
+        ".conductor/verify.toml",
+        &format!(
+            "[commands]\nlint = [\"echo lint >> {log}\"]\ntest = [\"echo test >> {log}\"]\n",
+            log = sc.log.display()
+        ),
+    );
+    sc.commit("no device checks");
+    let r = sc.defer();
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(stage_status(&r), "pass");
+    assert_eq!(r.stages[0].note.as_deref(), Some("nothing to run"));
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+}
+
+#[test]
+fn defer_with_an_unmatched_device_entry_runs_nothing_and_defers_nothing() {
+    let sc = Scratch::new();
+    // Back out the ios change: the branch changes only src/x.c, so ios/ is unmatched.
+    sc.write("ios/a.swift", "let a = 1\n");
+    sc.write("src/x.c", "int x = 3;\n");
+    sc.commit("src only");
+    let r = sc.defer();
+    assert_eq!(stage_status(&r), "pass");
+    assert!(r.markers.is_empty(), "{:?}", r.markers);
+    assert_eq!(sc.ran("device"), 0);
+}
+
+#[test]
+fn the_merge_keeps_a_deferred_stage_as_a_pass() {
+    let sha = "abc123";
+    let note = memo::defer_note(Some("0123456789abcdef"));
+    let got: Vec<(Stage, Option<Got>)> = DEFAULT_ORDER
+        .iter()
+        .map(|st| {
+            let mut r = Recorder::default();
+            let mut status = status(*st, "pass", 0);
+            if *st == Stage::Device {
+                r.skip("device: ./sim.sh", &note);
+                status.status = "deferred".to_string();
+                status.note = Some(note.clone());
+                status.passed_on = Some("0123456789abcdef".to_string());
+            } else {
+                r.pass(&format!("{st} check"), "ok", 0);
+            }
+            let res = r.result(None, &common(sha), st.as_str(), vec![status]);
+            (
+                *st,
+                Some(Got {
+                    result: res,
+                    clean: true,
+                }),
+            )
+        })
+        .collect();
+    let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
+    assert!(merged.passed, "{}", merged.context);
+    let device = merged
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::Device)
+        .unwrap();
+    assert_eq!(device.status, "deferred");
+    assert_eq!(device.passed_on.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(device.note.as_deref(), Some(note.as_str()));
+    assert!(
+        merged.context.ends_with(&format!("\nDEFERRED: verify-device {note}.")),
+        "{}",
+        merged.context
+    );
+    let v = serde_json::to_value(&merged).unwrap();
+    assert_eq!(schema::check_result(&v, &source(), "verify", None), Ok(()));
 }

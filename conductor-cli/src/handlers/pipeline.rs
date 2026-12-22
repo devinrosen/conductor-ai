@@ -63,10 +63,18 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
         PipelineCommands::Verify {
             stage,
             summary,
+            defer,
             base,
             repo,
             config,
-        } => handle_verify(stage, summary, base, repo.as_deref(), config.as_deref()),
+        } => handle_verify(
+            stage,
+            summary,
+            defer,
+            base,
+            repo.as_deref(),
+            config.as_deref(),
+        ),
         PipelineCommands::VerifyResult {
             action,
             stage,
@@ -904,14 +912,23 @@ fn verify_root(repo: Option<&Path>) -> PathBuf {
 /// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
 /// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
 /// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
-/// schema, 143 when a signal cancelled the run.
+/// schema, 2 for `--defer` without `--stage device`, 143 when a signal cancelled the run.
 pub fn handle_verify(
     stage: Option<VerifyStageArg>,
     summary: bool,
+    defer: bool,
     base: Option<String>,
     repo: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<i32> {
+    let stage: Option<pipeline::Stage> = stage.map(Into::into);
+    if defer && stage != Some(pipeline::Stage::Device) {
+        eprintln!(
+            "`pipeline verify --defer` needs --stage device: only the device stage is left for \
+             the end of a review"
+        );
+        return Ok(2);
+    }
     pipeline::verify_run::exec::install_cancel_handlers();
     let root = verify_root(repo);
     let (config, config_display) = match (config, env_non_empty("VERIFY_CONFIG")) {
@@ -931,8 +948,9 @@ pub fn handle_verify(
         config,
         config_display,
         base,
-        stage: stage.map(Into::into),
+        stage,
         summary,
+        defer,
     };
     match pipeline::run_verify(&opts) {
         pipeline::VerifyOutcome::Result(r) => {
@@ -1448,6 +1466,22 @@ pub fn render_drift_text(r: &DriftReport) -> String {
 mod tests {
     use super::*;
     use conductor_core::pipeline::{BaseSource, Override};
+
+    #[test]
+    fn verify_defer_is_refused_without_the_device_stage() {
+        for stage in [
+            None,
+            Some(VerifyStageArg::Lint),
+            Some(VerifyStageArg::Build),
+            Some(VerifyStageArg::Test),
+        ] {
+            assert_eq!(
+                handle_verify(stage, false, true, None, None, None).unwrap(),
+                2,
+                "--defer with {stage:?}"
+            );
+        }
+    }
 
     fn bump_report() -> pipeline::BumpReport {
         pipeline::BumpReport {

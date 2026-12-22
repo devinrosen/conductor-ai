@@ -285,6 +285,16 @@ pub fn find_skip(
     None
 }
 
+/// The commit of the newest remembered pass of `stage`, whatever decided it (#4117): the
+/// commit a deferred stage last passed on. `None` when no record holds a memo.
+pub fn last_pass(store: &Store, stage: Stage) -> Option<String> {
+    store
+        .records(stage)
+        .into_iter()
+        .find_map(|(_, rec)| if rec.result.passed { rec.memo } else { None })
+        .map(|m| m.passed_on)
+}
+
 /// The first 12 characters of `sha`.
 pub fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
@@ -296,6 +306,18 @@ pub fn skip_note(passed_on: &str) -> String {
         "skipped: files unchanged since it passed at {}",
         short(passed_on)
     )
+}
+
+/// The note of a deferred device stage (#4117), naming the commit it last passed on.
+pub fn defer_note(passed_on: Option<&str>) -> String {
+    match passed_on {
+        Some(p) => format!(
+            "deferred: left for the end of the review; last passed at {}",
+            short(p)
+        ),
+        None => "deferred: left for the end of the review; not passed yet on this branch"
+            .to_string(),
+    }
 }
 
 /// The remembered checks of `skip`, reported again: each with 0 seconds and its summary

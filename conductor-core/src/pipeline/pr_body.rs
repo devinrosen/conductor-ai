@@ -22,7 +22,10 @@
 //!   differs ("Commits followed it"), and two HTML comments carry the record for scripts:
 //!   `<!-- conductor:verified-sha <sha> -->` and `<!-- conductor:verified-passed [names] -->`
 //!   (the JSON names of the passing checks, with `>` and `--` escaped so the comment can't end
-//!   early). Without `tested_sha` the section is what it was before #4022.
+//!   early). Without `tested_sha` the section is what it was before #4022. A stage skipped
+//!   because its files hadn't changed (#4116) gets a line naming the commit it passed at, and
+//!   a device stage left for the end of the review (`deferred`, #4117) one naming the commit it
+//!   last passed at.
 //! - `## Smokes`: verify's dry-run smokes (#3453), FAIL never dropped, with a closing line when
 //!   they ran against a copy of the database (#3469).
 //! - `## Risks and open questions`.
@@ -497,7 +500,9 @@ impl<'a> Ctx<'a> {
             for check in skipped {
                 skip_lines.push(check_line(check)?);
             }
-            // The stages skipped because their files hadn't changed since they passed (#4116).
+            // The stages skipped because their files hadn't changed since they passed (#4116),
+            // and a device stage left for the end of the review with the commit it last passed
+            // on (#4117).
             let stage_lines: Vec<String> = match alt(index(&o, "stages")?) {
                 None => Vec::new(),
                 Some(st) => iterate(st)?
@@ -508,7 +513,20 @@ impl<'a> Ctx<'a> {
                             .get("passed_on")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|p| !p.is_empty())?;
+                            .filter(|p| !p.is_empty());
+                        if s.get("status").and_then(Value::as_str) == Some("deferred") {
+                            return Some(match on {
+                                Some(on) => format!(
+                                    "`verify-{stage}` was left for the end of the review: it \
+                                     last passed at `{on}`."
+                                ),
+                                None => format!(
+                                    "`verify-{stage}` was left for the end of the review: it \
+                                     hasn't passed on this branch yet."
+                                ),
+                            });
+                        }
+                        let on = on?;
                         Some(format!(
                             "`verify-{stage}` was skipped: its files haven't changed since it \
                              passed at `{on}`."

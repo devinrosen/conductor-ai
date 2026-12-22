@@ -234,6 +234,53 @@ fn verification_names_a_stage_skipped_because_its_files_still_hold() {
 }
 
 #[test]
+fn verification_names_the_commit_a_deferred_device_stage_last_passed_at() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"},
+            {"name": "device: ./sim.sh", "status": "skipped", "summary": "deferred: left for the end of the review; last passed at 0123456789ab"}
+        ], "stages": [
+            {"stage": "build", "status": "pass", "seconds": 3},
+            {"stage": "device", "status": "deferred", "seconds": 0,
+             "note": "deferred: left for the end of the review; last passed at 0123456789ab",
+             "passed_on": "0123456789abcdef0123456789abcdef01234567"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - build: ok\n\
+         `verify-device` was left for the end of the review: it last passed at \
+         `0123456789abcdef0123456789abcdef01234567`."
+    );
+}
+
+#[test]
+fn verification_says_a_deferred_device_stage_has_not_passed_yet() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"}
+        ], "stages": [
+            {"stage": "build", "status": "pass", "seconds": 3},
+            {"stage": "device", "status": "deferred", "seconds": 0,
+             "note": "deferred: left for the end of the review; not passed yet on this branch"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - build: ok\n\
+         `verify-device` was left for the end of the review: it hasn't passed on this branch yet."
+    );
+}
+
+#[test]
 fn verification_with_only_test_when_skips_prints_the_context_then_the_skips() {
     let v = entry(
         "verify",
