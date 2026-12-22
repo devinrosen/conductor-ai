@@ -535,9 +535,8 @@ impl Run<'_> {
     /// Run `spec`; a cancel marks the run cancelled.
     fn exec(&mut self, spec: &Spec) -> Ended {
         let ended = exec::run(spec).unwrap_or_else(|e| {
-            if let Capture::Merged(p) | Capture::Split { err: p, .. } = &spec.capture {
-                let _ = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program));
-            }
+            let (Capture::Merged(p) | Capture::Split { err: p, .. }) = &spec.capture;
+            let _ = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program));
             Ended::NotStarted
         });
         if ended == Ended::Cancelled || exec::cancelled() {

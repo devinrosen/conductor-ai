@@ -118,7 +118,7 @@ impl Store {
                 (t, e.path())
             })
             .collect();
-        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
         for (_, d) in dirs.into_iter().skip(KEEP.saturating_sub(1)) {
             let _ = std::fs::remove_dir_all(d);
         }

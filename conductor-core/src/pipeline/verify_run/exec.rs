@@ -278,14 +278,13 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
         drains.push((h, rx));
         Ok(())
     };
-    let first_log: PathBuf;
-    match &spec.capture {
+    let first_log: PathBuf = match &spec.capture {
         Capture::Merged(log) => {
             let (r, w) = pipe()?;
             let w2 = w.try_clone()?;
             cmd.stdout(Stdio::from(w)).stderr(Stdio::from(w2));
             spawn_drain(r, log)?;
-            first_log = log.clone();
+            log.clone()
         }
         Capture::Split { out, err } => {
             let (r1, w1) = pipe()?;
@@ -293,9 +292,9 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
             cmd.stdout(Stdio::from(w1)).stderr(Stdio::from(w2));
             spawn_drain(r1, out)?;
             spawn_drain(r2, err)?;
-            first_log = err.clone();
+            err.clone()
         }
-    }
+    };
 
     let spawned = cmd.spawn();
     // The parent's copies of the write ends live in `cmd`: drop them so the drains see EOF.
