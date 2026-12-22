@@ -3630,7 +3630,9 @@ fn take_over_complete_success_clears_modal_and_reports_summary() {
 // ── workflow poll requests ────────────────────────────────────────────
 
 /// Install a workflow poll channel and mark the current scope as already sent.
-fn install_poll_channel(app: &mut App) -> std::sync::mpsc::Receiver<crate::background::PollRequest> {
+fn install_poll_channel(
+    app: &mut App,
+) -> std::sync::mpsc::Receiver<crate::background::PollRequest> {
     let (tx, rx) = std::sync::mpsc::channel();
     app.workflow_poll_tx = Some(tx);
     app.last_poll_scope = Some(app.workflow_poll_scope());
@@ -3738,7 +3740,10 @@ fn dashboard_with_workflow_column_hidden_hides_runs_list() {
 #[test]
 fn refresh_without_run_steps_keeps_cache() {
     let mut app = make_app();
-    app.state.data.workflow_run_steps.insert("run-1".into(), vec![]);
+    app.state
+        .data
+        .workflow_run_steps
+        .insert("run-1".into(), vec![]);
     app.update(Action::WorkflowDataRefreshed(Box::new(
         crate::action::WorkflowDataPayload {
             workflow_runs: vec![],

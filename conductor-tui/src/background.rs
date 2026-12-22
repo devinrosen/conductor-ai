@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -973,10 +973,7 @@ pub fn spawn_workflow_poller(
         let conn = match open_database(&db_path) {
             Ok(conn) => conn,
             Err(e) => {
-                tracing::warn!(
-                    "workflow poller could not open {}: {e}",
-                    db_path.display()
-                );
+                tracing::warn!("workflow poller could not open {}: {e}", db_path.display());
                 return;
             }
         };
@@ -1081,8 +1078,7 @@ fn load_all_run_steps(
     // 1. Direct-call steps on non-leaf parents are available for interleaving
     // 2. Step detail panel works for non-leaf parents
     let all_run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-    let mut all_run_steps = match conductor_core::workflow::get_steps_for_runs(conn, &all_run_ids)
-    {
+    let mut all_run_steps = match conductor_core::workflow::get_steps_for_runs(conn, &all_run_ids) {
         Ok(steps) => steps,
         Err(e) => {
             tracing::warn!("get_steps_for_runs failed for runs {:?}: {e}", all_run_ids);

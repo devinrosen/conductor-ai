@@ -97,7 +97,9 @@ impl App {
         // for a connection that reports no path.
         let workflow_db_path =
             conductor_core::db::connection_db_path(&self.conn).unwrap_or_else(|| {
-                tracing::warn!("TUI connection has no file path; the workflow poller uses the default");
+                tracing::warn!(
+                    "TUI connection has no file path; the workflow poller uses the default"
+                );
                 conductor_core::config::db_path()
             });
         self.workflow_poll_tx = Some(background::spawn_workflow_poller(
@@ -185,8 +187,7 @@ impl App {
         // The tick no longer polls: the poller thread times its own polls. Any other
         // action (a key press, a view change) that changes the poll scope polls at once.
         // A refresh is left out so a poll never triggers the next one directly.
-        let check_poll_scope =
-            !matches!(action, Action::Tick | Action::WorkflowDataRefreshed(_));
+        let check_poll_scope = !matches!(action, Action::Tick | Action::WorkflowDataRefreshed(_));
         let dirty = self.handle_action(action);
         self.state.track_status_message_change(had_message);
         if check_poll_scope {
