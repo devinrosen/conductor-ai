@@ -5,7 +5,7 @@
 # and verified again in the same run: the PR goes back to prepare-merge, which a new run of
 # verify-and-merge does.
 #
-# Env vars: REASON (conflict, failed_after_base, head_moved or not_prepared), FILES (the
+# Env vars: REASON (conflict, failed_after_base, checks_failed, head_moved or not_prepared), FILES (the
 # conflicting files), CHECKS (the failing checks), PR_NUMBER, BASE_BRANCH. An unfilled `{{...}}`
 # reads as empty.
 #
@@ -25,6 +25,7 @@ PR_NAME="PR #${PR:-?}"
 case "${REASON}" in
   conflict) WHY="${BASE} moved and conflicts with the branch${FILES:+ in: ${FILES}}" ;;
   failed_after_base) WHY="${BASE} moved and the merged head fails${CHECKS:+: ${CHECKS}}" ;;
+  checks_failed) WHY="a required check failed or didn't finish before the merge${CHECKS:+: ${CHECKS}}" ;;
   head_moved) WHY="${PR_NAME} has commits that weren't prepared, or was rebased" ;;
   not_prepared) WHY="${PR_NAME} has no record of being prepared for merge" ;;
   *) WHY="${PR_NAME} has to be prepared again${REASON:+ (${REASON})}" ;;

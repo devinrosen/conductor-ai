@@ -34,6 +34,8 @@ WORKFLOWS="$REPO_ROOT/.conductor/workflows"
 #   checks.json      `pr checks --required` (default [])
 #   all_checks.json  `pr checks` without --required (default [])
 #   comments.json    `api …/issues/N/comments` (default [])
+#   rules.contexts   `api repos/R/rules/branches/B`: the contexts its rulesets require, one per
+#                    line (default none); classic protection answers 404, not protected (#4269)
 #   comment          written: the body of `pr comment`
 #   issues/N         the title of issue N
 # Any other call fails loudly, so a test can't reach the network.
@@ -77,6 +79,11 @@ case "$1 $2" in
       *) echo "gh stub: unexpected api call: $*" >&2; exit 1 ;;
     esac
     exit 0 ;;
+  "api repos/"*)
+    case "$2" in
+      */protection/required_status_checks) echo "gh: Branch not protected (HTTP 404)" >&2; exit 1 ;;
+      */rules/branches/*) [ ! -f "$d/rules.contexts" ] || cat "$d/rules.contexts"; exit 0 ;;
+    esac ;;
   "issue list") or open_issues.json '[]'; exit 0 ;;
   "issue view") cat "$d/issues/$3" 2>/dev/null || echo "Issue $3"; exit 0 ;;
   "pr list")
