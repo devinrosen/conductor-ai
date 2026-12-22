@@ -7,6 +7,8 @@
 //!
 //! `GET /api/pools` gets conductor's `unpooled` beside runkon's `pools` (#4189): the running steps
 //! in no pool, so that a view by pool accounts for every running ticket. A failure to read them fails the request.
+//! Each holder and waiter whose run (or the root of its run's tree) belongs to a queue item gets
+//! that item's `item_id` (#4264), so a pool card needs no matching of its own.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
 use conductor_core::db::open_database_read_only;
-use conductor_core::queue::pools::{PoolOps, Topic};
+use conductor_core::queue::pools::{add_item_ids, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_now, UnpooledStep};
 use runkon_http::{
     Action, Actor, Authorizer, ConfigError, Denied, ErrorBody, HttpConfig, LiveUpdates,
@@ -164,7 +166,8 @@ fn list_failed(what: &str, e: impl std::fmt::Display) -> Response {
         .unwrap_or_default()
 }
 
-/// runkon's pool list `list`, with `unpooled` beside its `pools`. Every failure is logged and
+/// runkon's pool list `list`, with `unpooled` beside its `pools` and `item_id` on the holders and
+/// waiters of a queue item. Every failure is logged and
 /// answered with a 500: a list that lacks the steps, or has an empty `unpooled` for steps that
 /// couldn't be read, would claim to account for every running ticket.
 async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
@@ -173,14 +176,15 @@ async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
         Ok(bytes) => bytes,
         Err(e) => return list_failed("reading runkon's list failed", e),
     };
-    let mut value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(value) if value.is_object() => value,
         _ => return Response::from_parts(parts, Body::from(bytes)),
     };
-    let unpooled = match tokio::task::spawn_blocking(move || read_unpooled(&db)).await {
-        Ok(Ok(steps)) => steps,
-        Ok(Err(e)) => return list_failed("reading the unpooled steps failed", e),
-        Err(e) => return list_failed("reading the unpooled steps didn't finish", e),
+    let read = tokio::task::spawn_blocking(move || read_from_db(&db, value)).await;
+    let (mut value, unpooled) = match read {
+        Ok(Ok(read)) => read,
+        Ok(Err(e)) => return list_failed("reading the unpooled steps and queue items failed", e),
+        Err(e) => return list_failed("reading the unpooled steps and queue items didn't finish", e),
     };
     match serde_json::to_value(unpooled) {
         Ok(unpooled) => {
@@ -199,15 +203,20 @@ async fn with_unpooled(list: Response, db: Arc<PathBuf>) -> Response {
     }
 }
 
-/// The running steps in no pool, on a read-only connection of its own. An error says why they
-/// are unknown.
-fn read_unpooled(db: &Path) -> Result<Vec<UnpooledStep>, String> {
+/// The running steps in no pool, and `list` with the queue items of its holders and waiters,
+/// on a read-only connection of its own. An error says why they are unknown.
+fn read_from_db(
+    db: &Path,
+    mut list: serde_json::Value,
+) -> Result<(serde_json::Value, Vec<UnpooledStep>), String> {
     let conn = match open_database_read_only(db) {
         Ok(Some(conn)) => conn,
-        Ok(None) => return Ok(Vec::new()),
+        Ok(None) => return Ok((list, Vec::new())),
         Err(e) => return Err(format!("opening the database failed: {e}")),
     };
-    unpooled_steps_now(&conn).map_err(|e| e.to_string())
+    let unpooled = unpooled_steps_now(&conn).map_err(|e| e.to_string())?;
+    add_item_ids(&conn, &mut list).map_err(|e| format!("finding the queue items: {e}"))?;
+    Ok((list, unpooled))
 }
 
 /// The host the request names.

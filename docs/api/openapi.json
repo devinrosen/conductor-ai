@@ -1059,6 +1059,32 @@
         ],
         "type": "string"
       },
+      "DisplayIcon": {
+        "description": "An icon token, which each client maps to its own symbol. A client shows its default symbol\nfor a token it doesn't know.",
+        "enum": [
+          "clock",
+          "check",
+          "run",
+          "merge",
+          "pool",
+          "gauge",
+          "link",
+          "alert",
+          "cross"
+        ],
+        "type": "string"
+      },
+      "DisplayTone": {
+        "description": "How an item should look: a client picks its own colors for these.",
+        "enum": [
+          "neutral",
+          "info",
+          "success",
+          "attention",
+          "danger"
+        ],
+        "type": "string"
+      },
       "Eligible": {
         "description": "Who may act on a request: only a person, only an agent, or either. Generic: it names no\nconductor type. Nothing claims an `Agent` or `Either` request yet (#3941).",
         "enum": [
@@ -1489,6 +1515,10 @@
           "holder": {
             "$ref": "#/components/schemas/Holder",
             "description": "The run or queue item, with its step or phase."
+          },
+          "item_id": {
+            "description": "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a queue item holder's own item, or the item whose run (or the root of that run's tree) holds or waits for the place, such as its `prepare-merge` run. Absent when it belongs to no queue item (#4264).",
+            "type": "string"
           },
           "label": {
             "description": "The host's name for it, else its kind and id.",
@@ -2265,6 +2295,34 @@
         ],
         "type": "object"
       },
+      "QueueDisplay": {
+        "description": "What a client shows for an item, whatever its state: English text for now.",
+        "properties": {
+          "detail": {
+            "description": "What it waits on, the same text as the `WAITS ON` column of `conductor queue status`;\n`null` where that column shows `-`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "icon": {
+            "$ref": "#/components/schemas/DisplayIcon"
+          },
+          "label": {
+            "description": "Short text for the item's state, such as `Preparing to merge` or `Ready to merge`.",
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/DisplayTone"
+          }
+        },
+        "required": [
+          "label",
+          "tone",
+          "icon"
+        ],
+        "type": "object"
+      },
       "QueueMoveRequest": {
         "additionalProperties": false,
         "description": "Where to move the item: give exactly one of `before`, `after`, `first` and `last`.",
@@ -2426,6 +2484,21 @@
           "message"
         ],
         "type": "object"
+      },
+      "QueueStage": {
+        "description": "Where an item is, in a small set that every [`QueueState`] (and every way an item is parked)\nmaps into. The set is closed: adding a value is a breaking API change. A new queue state maps\nto one of these, so a client that knows only these can still place it.",
+        "enum": [
+          "queued",
+          "checking",
+          "running",
+          "needs_you",
+          "approved",
+          "merging",
+          "done",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
       },
       "QueueState": {
         "description": "Where a queue item is in its life. `pending` and `ready` are decided by [`readiness`];\nthe rest belong to the runner.",
@@ -2687,6 +2760,13 @@
       "QueueStatusItem": {
         "description": "One item of [`QueueStatus`].",
         "properties": {
+          "active_run_id": {
+            "description": "The item's live run, whichever phase it is in: the ticket run while `running` or `gated`\n(its `prepare-merge` run for a gate during prepare), the `prepare-merge` run while\n`preparing` and the merge run while `merging`; `null` when no run is live. A client\nmatches a run to its item through this and `run_ids`, without knowing the phase fields.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "already_fixed": {
             "oneOf": [
               {
@@ -2736,6 +2816,10 @@
                 "description": "The step of the item's run, or of a run below it, that takes longer than usual in its repo\n(#4003); the worst one when there are several, `null` when there is none. `state` and\n`needs_person` don't change for it."
               }
             ]
+          },
+          "display": {
+            "$ref": "#/components/schemas/QueueDisplay",
+            "description": "What a client shows for the item, whatever its state: a short `label`, the `detail` that\n`conductor queue status` prints under WAITS ON (`null` where it prints `-`), a `tone` and\nan `icon` token. A client maps the tone and icon to its own colors and symbols, with a\nfallback for a token it doesn't know."
           },
           "id": {
             "type": "string"
@@ -2825,6 +2909,13 @@
               }
             ]
           },
+          "run_ids": {
+            "description": "The runs the item records, oldest first: `workflow_run_id`, then `prepare_run_id` and\n`merge_run_id` when set.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "run_status": {
             "oneOf": [
               {
@@ -2846,9 +2937,13 @@
               }
             ]
           },
+          "stage": {
+            "$ref": "#/components/schemas/QueueStage",
+            "description": "Where the item is, in a closed set that every `state` maps into (#4264): `queued`,\n`checking`, `running`, `needs_you`, `approved`, `merging`, `done`, `failed` or\n`cancelled`. Adding a value is a breaking API change, so a client that knows these can\nplace a `state` it doesn't know."
+          },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. An\n`approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the\nmerge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without\n`merge-prepared` goes from `approved` straight to `merging`. Clients should show a state\nthey don't know as running. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set), whose check found it not ready (`check.state` is\n`held`) or whose PR is held for a person to merge (`parked_from` is `merge` and\n`parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. An\n`approved` item waits to prepare its PR to merge; `preparing` runs `prepare-merge` off the\nmerge lane; `prepared` waits for its turn on the lane, then `merging`. A repo without\n`merge-prepared` goes from `approved` straight to `merging`. A client shows a state it\ndoesn't know through `stage` and `display`. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,\nwaits at a gate. Once the gate is answered (approved, or rejected with another round) the\nrunner makes it `running` at its next poll, also when the run then waits for a free slot\n(`waiting_for_slot` is set)."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -2953,6 +3048,9 @@
           "title",
           "url",
           "state",
+          "stage",
+          "display",
+          "run_ids",
           "needs_person",
           "base_branch",
           "workflow",
@@ -5841,7 +5939,7 @@
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. A client shows an item `state` it doesn't know as running. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. Each item has a `stage` from a closed set and a `display` (`label`, `detail`, `tone`, `icon`): a client shows an item whose `state` it doesn't know by those, and matches a run to its item through `active_run_id` and `run_ids`. The `queue_changed` event on `/api/events` says when to fetch it again"
           },
           "500": {
             "content": {

@@ -11,11 +11,10 @@ use conductor_core::queue::outside::{self, ServeEnd};
 use conductor_core::queue::runkon::{run_loop, LoopEnd};
 use conductor_core::queue::runner;
 use conductor_core::queue::{
-    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
-    RunnerStatus, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, NeedsPerson, ParkKind, QueueState, RunnerStatus,
+    StatusEntry,
 };
 use conductor_core::usage::ClaudeProber;
-use conductor_core::waits::{ResourceWait, Wait};
 
 use crate::color::{self, Painter};
 use crate::commands::{PoolCommands, QueueCommands};
@@ -541,20 +540,6 @@ fn hidden_line(hidden: usize) -> String {
     }
 }
 
-/// What `i` waits on while the runner holds its next start for `reason`, with what that start is
-/// when it isn't a plain one.
-fn held_start(i: &queue::QueueItem, reason: &str) -> String {
-    if queue::check::is_due(i) {
-        return format!("its check that the ticket is ready: {reason}");
-    }
-    match i.resume_from_step.as_deref() {
-        Some(step) if !matches!(i.state, QueueState::Approved | QueueState::Prepared) => {
-            format!("{reason}, then resume from step {step}")
-        }
-        _ => reason.to_string(),
-    }
-}
-
 /// How many lines of a held ticket's questions `queue status` shows under its row.
 const QUESTION_LINES: usize = 4;
 
@@ -591,135 +576,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .pr_number
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
-        // What the run did that the stored state doesn't show yet goes first (#3951).
-        let waits = if let Some(lag) = e.run_lag() {
-            lag
-        } else if let Some(g) = &e.waiting_gate {
-            format!(
-                "a person, at gate {} ({})",
-                g.step_name,
-                g.approve_command()
-            )
-        } else if let Some(s) = &e.waiting_for_slot {
-            s.describe()
-        } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
-            // An item the pause holds (#4040): ready, pending, or approved while merges wait.
-            "the queue pause (`conductor queue resume`)".to_string()
-        } else if let Some(Wait::Resource(ResourceWait::StartHeld { reason })) = &e.wait {
-            held_start(i, reason)
-        } else if let Some(m) = &e.waiting_for_merge {
-            // A ready item waits for one in its own repo, a merge for one in any repo.
-            let repo = if m.repo_slug == i.repo_slug {
-                ""
-            } else {
-                m.repo_slug.as_str()
-            };
-            let answered = m
-                .answered_step
-                .as_deref()
-                .map(|step| format!("answered at gate {step}; "))
-                .unwrap_or_default();
-            let resume = i
-                .resume_from_step
-                .as_deref()
-                .map(|step| format!(", then resume from step {step}"))
-                .unwrap_or_default();
-            format!(
-                "{answered}waiting for {repo}#{} to merge{resume}",
-                m.source_id
-            )
-        } else if let Some(a) = &e.waiting_after {
-            let gone = if a.state.is_none() {
-                " (it left the queue)"
-            } else {
-                ""
-            };
-            if a.hold {
-                format!("merge held until {} merges{gone}", a.label())
-            } else {
-                format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
-            }
-        } else if let Some(b) = i.being_fixed_now() {
-            format!("being fixed: {} (until {})", b.note, b.until_local())
-        } else if let Some(until) = i
-            .check
-            .as_ref()
-            .filter(|_| e.shown_state() == ParkKind::Settling.as_str())
-            .and_then(|c| c.settling_until_local())
-        {
-            // Held only until its edits settle (#4220): the runner checks it again, not a person.
-            format!("changed during its check: checked again at {until}")
-        } else if e.shown_state() == ParkKind::NotReady.as_str() {
-            let label = i.label();
-            format!(
-                "{}; answer on the ticket, or `conductor queue approve {label}` to start it anyway",
-                i.parked_reason.as_deref().unwrap_or("not ready")
-            )
-        } else if let Some(check) = i.check.as_ref().filter(|_| queue::check::awaits_check(i)) {
-            match (check.state, check.run_id.as_deref()) {
-                (CheckState::Checking, Some(run)) => format!(
-                    "checking that the ticket is ready (run {})",
-                    run.chars().take(8).collect::<String>()
-                ),
-                (CheckState::Checking, None) => "checking that the ticket is ready".to_string(),
-                _ => "its check that the ticket is ready".to_string(),
-            }
-        } else if let Some(d) = &e.delayed_step {
-            format!("{}: {}", d.level.as_str(), d.describe())
-        } else if e.waiting_on.is_empty() {
-            match (
-                i.state,
-                i.parked_reason.as_deref(),
-                i.resume_from_step.as_deref(),
-            ) {
-                (QueueState::Parked | QueueState::Failed, reason, _) => {
-                    let reason = reason.unwrap_or("no reason given");
-                    match &e.retry {
-                        Some(plan) => format!("{reason}; retry: {}", plan.command(&i.label())),
-                        None => reason.to_string(),
-                    }
-                }
-                (QueueState::Closed, _, _) => match &i.already_fixed {
-                    Some(found) => format!(
-                        "closed as already fixed (evidence: {})",
-                        found.evidence_link(&i.ticket_url)
-                    ),
-                    None => "closed as already fixed".to_string(),
-                },
-                // A retry with --from-step: the runner resumes the run when it has a slot.
-                (QueueState::Ready | QueueState::Running, _, Some(step)) => {
-                    format!("resume from step {step}")
-                }
-                // A check that failed: the item goes on unchecked (#3872).
-                _ => match i.check.as_ref() {
-                    Some(c) if c.state == CheckState::Failed => {
-                        c.note.clone().unwrap_or_else(|| "not checked".to_string())
-                    }
-                    _ => "-".to_string(),
-                },
-            }
-        } else {
-            e.waiting_on
-                .iter()
-                .map(|w| {
-                    let note = if w.is_not_merged() {
-                        String::new()
-                    } else {
-                        format!(" [{}]", w.reason)
-                    };
-                    let origin = match w.origin.as_str() {
-                        conductor_core::queue::readiness::ORIGIN_GITHUB_BODY => " (body)",
-                        conductor_core::queue::readiness::ORIGIN_GITHUB_RELATION => " (gh)",
-                        _ => "",
-                    };
-                    format!(
-                        "{}#{}{origin} ({}){note}",
-                        w.repo_slug, w.source_id, w.base_branch
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        // The same text as the item's `display.detail` in the JSON (#4264).
+        let waits = queue::display::waits_on(e).unwrap_or_else(|| "-".into());
         let (label, style) = state_label(e);
         out.push_str(&format!(
             "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
@@ -761,6 +619,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::queue::CheckState;
+    use conductor_core::waits::{ResourceWait, Wait};
     use conductor_core::queue::pools::LivePoolSize;
     use conductor_core::queue::{
         BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
@@ -1367,6 +1227,38 @@ mod tests {
         let mut waiting = entry(QueueState::Parked, None);
         waiting.item.parked_from = Some(ParkedFrom::Dependency);
         settle(waiting)
+    }
+
+    /// `display.label` and `display.detail` agree with the row `queue status` prints (#4264):
+    /// the detail is its WAITS ON text, and the label goes with its STATE word.
+    #[test]
+    fn display_matches_the_status_row() {
+        let mut sign_off = entry(QueueState::Parked, Some(SignOff::Needed));
+        sign_off.item.parked_from = Some(ParkedFrom::Merge);
+        let sign_off = settle(sign_off);
+        for (e, word, label) in [
+            (run_ended(), "running", "Running"),
+            (at_a_gate(QueueState::Gated), "gated", "Waiting at a gate"),
+            (answered_waiting_for_a_slot(), "ready", "Ready to start"),
+            (parked_behind_another(), "waiting", "Waiting on another item"),
+            (being_fixed(), "waiting", "Being fixed"),
+            (waiting_after(), "pending", "Queued"),
+            (sign_off, "sign-off", "Needs sign-off"),
+            (
+                waiting_for_pool(QueueState::Merging, "db", "migrate"),
+                "merging",
+                "Merging",
+            ),
+            (entry(QueueState::Merged, None), "merged", "Merged"),
+        ] {
+            let text = render_status_text(std::slice::from_ref(&e), true, Painter::new(false));
+            let row = text.lines().nth(1).unwrap();
+            let shown = queue::display::display(&e);
+            let detail = shown.detail.unwrap_or_else(|| "-".into());
+            assert!(row.ends_with(&format!(" {detail}")), "{row} / {detail}");
+            assert_eq!(row.split_whitespace().nth(3), Some(word), "{row}");
+            assert_eq!(shown.label, label, "{row}");
+        }
     }
 
     #[test]

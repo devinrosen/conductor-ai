@@ -755,6 +755,21 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
     assert!(store.join(&agent, &run(ANSWERED), 0, now).unwrap());
 }
 
+/// [`APPROVED`] prepares its PR (#4217), and its `prepare-merge` run waits in the agents' line,
+/// as no golden shows (#4264). Returns the item's id and the run's.
+pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, String) {
+    let item = fixture.item(APPROVED).to_string();
+    let run = "01PREPAREWAITER".to_string();
+    insert_test_wf_run(conn, &run, "prepare-merge", "waiting", None);
+    queue::set_state(conn, &item, QueueState::Preparing, None).unwrap();
+    queue::set_prepare_run(conn, &item, Some(&run)).unwrap();
+    let agent = PoolKey::new(AGENT_POOL);
+    let waiter = Holder::run(&run, "rebase");
+    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, Utc::now());
+    assert!(joined.unwrap(), "the prepare run didn't join the agents' line");
+    (item, run)
+}
+
 /// The fixture's paused variant: a queue pause with a reason and an end, a pool size set live,
 /// a runner asked to stop, and a process that serves the runs started outside the queue.
 pub fn pause(conn: &Connection) {
