@@ -187,7 +187,13 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::result::Result<
     if status.success() {
         Ok(stdout)
     } else {
-        Err(String::from_utf8_lossy(&stderr).trim().to_string())
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stderr = stderr.trim();
+        Err(if stderr.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr}")
+        })
     }
 }
 
@@ -764,6 +770,23 @@ mod tests {
             run_with_timeout(cmd, Duration::from_secs(10)).unwrap(),
             b"hi\n"
         );
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_exit_status_even_with_no_stderr() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 3"]);
+        let err = run_with_timeout(cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("exit"), "{err}");
+        assert!(err.contains('3'), "{err}");
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_stderr_after_the_status() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo boom >&2; exit 1"]);
+        let err = run_with_timeout(cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(err.ends_with(": boom"), "{err}");
     }
 
     #[test]
