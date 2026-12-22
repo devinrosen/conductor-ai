@@ -589,7 +589,9 @@ verify-device = "simulator"
   `verify-build`, `verify-lint`, `verify-test` and `verify-device`, and its `verify` step only adds
   their results up. Give a simulator pool to `verify-device`, and name the checks that need it in
   `.conductor/verify.toml`: `[commands] device`, or `stage = "device"` on a `[[test_when]]` entry.
-  Lint, the build and the other tests then hold no simulator. A pool on `verify` is held only while
+  Lint, the build and the other tests then hold no simulator. `device-pending` (#4117), which asks
+  whether the device stage is still to run after review rounds deferred it, runs no device check
+  and needs no pool. A pool on `verify` is held only while
   the stages' results are added up in `verify.wf`; `merge-prepared`'s `verify`, which runs every
   stage in one step, still holds it there. `conductor workflow validate` warns when `[resources]`
   names `verify` and not `verify-device` while the `verify` workflow that applies has a
@@ -961,7 +963,7 @@ validate` lists an unfilled hook as info.
 
 | Hook | Where it runs | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `verify` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170) | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `verify` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170); and `verify-at-approval` before it pushes a device fix (#4117), with the values its caller's `hook-context-device` step (iterate-pr, quick-fix-pr) computed, or none in prepare-merge | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
@@ -1331,7 +1333,8 @@ HEAD, and the call passes the same fixed set of values as inputs:
   values, must stay the one before `hook-after-iterate`. `hook-at-start` also receives the ticket
   values and the run's inputs ([Hooks](#hooks)). Before `iterate-pr`'s call of
   `push-after-lint-fix`, which passes the values on to `hook-before-push`, it is named
-  `hook-context-lint-fix` for the same reason (#4170).
+  `hook-context-lint-fix` for the same reason (#4170), and before `iterate-pr`'s and
+  `quick-fix-pr`'s call of `verify-at-approval-review` it is named `hook-context-device` (#4117).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
@@ -2140,20 +2143,24 @@ pipeline layers and parses nothing. A repo that replaces `verify` (any [script
 ending](#layered-resolution), so it may be Python or anything else) must keep this contract.
 
 - **Inputs.** `VERIFY_STAGE` (`lint`, `build`, `test` or `device`: run that stage only) or
-  `VERIFY_SUMMARY=1` (merge the stages' results); `FEATURE_BASE_BRANCH`; `PRIOR_CONTEXTS` (the
-  engine's, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`, `VERIFY_RERUNS`,
-  `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as before. The
-  command takes `--stage`, `--summary`, `--base`, `--repo` and `--config` for the same.
+  `VERIFY_SUMMARY=1` (merge the stages' results); `VERIFY_DEFER` (`true` or `1`, with
+  `VERIFY_STAGE=device`: leave the stage for the end of the review, below); `FEATURE_BASE_BRANCH`;
+  `PRIOR_CONTEXTS` (the engine's, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`,
+  `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as
+  before. The command takes `--stage`, `--summary`, `--defer`, `--base`, `--repo` and `--config`
+  for the same.
 - **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
   The one exception is a runner too old to have `pipeline verify` (conductor older than
   0.38.0): no result, and a non-zero exit.
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,
-  `tested_sha`, `load_at_start` and `stages` (`{stage, status: pass|fail|not_run, seconds}`,
-  with an optional `note` and `passed_on`) are optional, and extra fields are allowed.
+  `tested_sha`, `load_at_start` and `stages` (`{stage, status: pass|fail|not_run|deferred,
+  seconds}`, with an optional `note` and `passed_on`) are optional, and extra fields are allowed.
   `stages[].passed_on` is set on a stage that was skipped because its files hadn't changed since
-  it passed, and names the commit its checks ran on (below).
+  it passed, and names the commit its checks ran on (below); on a `deferred` stage it names the
+  commit the stage last passed on. `markers` holds `has_failures` when a check failed and
+  `device_pending` when the device stage was deferred.
 - **`stage`** is the stage the result is for, or `all` for a run of every stage and a summary.
   A result for a stage step must name that stage: an override that doesn't know about stages
   would run every check in each stage's step.
@@ -2181,6 +2188,32 @@ when none of the files it covers has changed since it passed:
   body's `## Verification` section names each skipped stage and its commit.
 - The passes live with the stage records in `<git dir>/conductor-verify`; deleting that
   folder forgets every pass.
+
+**Leaving the device stage for the end of the review** (conductor 0.39.0+, #4117, decision 9
+of the [design](../docs/design/verify-stages.md)). After a round of review fixes, iterate-pr and
+quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device` step runs
+`verify.sh` with `VERIFY_DEFER=true` (`--defer`):
+
+- When a file the device stage covers changed since it last passed, nothing runs. The stage is
+  `deferred`, which counts as a pass, with `passed_on` set to the commit of its newest remembered
+  pass (none when it hasn't passed on the branch), its checks listed as skipped and the marker
+  `device_pending`. No record and no memo is kept, so nothing later counts it as a pass. The
+  summary keeps the `deferred` status and the PR body's `## Verification` says which commit the
+  stage last passed on.
+- A stage with nothing to run (a repo without device checks) or one whose files haven't changed
+  runs as without `--defer`: it is never deferred.
+- `device-pending.sh` asks the same question (it runs the verify script with `VERIFY_STAGE=device`
+  and `VERIFY_DEFER=true`) and emits `device_pending`. `verify-at-approval.wf` runs it when the
+  review approves, in iterate-pr at the end of a cycle that pushed nothing, and
+  `verify-at-approval-review.wf` in quick-fix-pr after its review and in prepare-merge, and runs the whole `verify` when it is pending: the stages whose files haven't
+  changed skip themselves, a device failure is fixed through verify's loop, and a fix is pushed and
+  reviewed. prepare-merge runs it before the acceptance verification, so no PR merges without a
+  device pass for its covered files, also after a commit a person pushed by hand.
+- An override that ignores `VERIFY_DEFER` runs the device stage every round, as before, and so
+  does the base `verify.sh` with a conductor older than 0.39.0, which has no `--defer` (it warns).
+  `device-pending.sh` then reads a `has_failures` result as pending too, so a failure still goes
+  through the fix loop. An override that supports it passes `--defer` on, or reports `deferred`
+  and `device_pending` itself.
 
 To change the result rather than replace the checks, wrap the command and keep the changed
 result with `conductor pipeline verify-result record`, which checks it against the schema,
@@ -2466,7 +2499,9 @@ below. A child sees only the inputs it is passed and the host variables
 
 | Workflow | Called by | Inputs |
 |---|---|---|
-| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes) | none |
+| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117) |
+| `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
+| `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |
 | `lint-fix` | `iterate-pr`, after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
@@ -2510,7 +2545,12 @@ below. A child sees only the inputs it is passed and the host variables
   even when nothing in the worktree changed. Under `verify-and-merge`, push the fix and start a
   new run instead. A run of `verify` itself has no such call: use
   `--from-step verify-build`, its first step. A repo with its own `verify.wf` gets only the
-  steps that file has.
+  steps that file has. It may ignore `defer_device`: its device checks then run after every
+  round of review fixes, as before #4117.
+- **`verify-at-approval`.** Callers read the result of its step named `push`: iterate-pr's
+  `while push.pushed_new_commits` loops again after a device fix it pushed, so the next cycle
+  reviews it. A replacement must keep that name for its push, and fail when the device stage
+  fails and can't be fixed.
 - **`lint-fix`.** The base calls it only in `iterate-pr`, after a rebase that pulled commits.
   A repo that replaced only `lint-fix` no longer has it run before or after `verify`: put the
   lint commands in `verify.toml` (`[commands] lint`), which `verify-lint` runs. It fails after

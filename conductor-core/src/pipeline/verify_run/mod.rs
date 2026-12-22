@@ -45,6 +45,15 @@
 //! as a stage that ran. Failures, dirty runs and results an override kept are never used; a
 //! skip keeps the memo it stood on.
 //!
+//! Deferring (#4117, decision 9): with `defer` (`--defer`, only with `--stage device`) a device
+//! stage that would run checks, because a file it covers changed since it last passed, runs
+//! nothing. It is reported as `deferred`, a pass, with `passed_on` set to the commit of the
+//! newest remembered device pass ([`memo::last_pass`]; none when there is none), its checks
+//! recorded as skipped and the marker `device_pending`. It writes no record and no memo: a
+//! deferral is not a pass, and a later `--summary` outside verify.wf's loop must not count it.
+//! A device stage with nothing to run, or one [`memo::find_skip`] skips, behaves as without
+//! `defer`.
+//!
 //! Across stages: a failed build (`cargo build`, `build` or `test targets compile`) skips the
 //! checks that need it. In a run without `--stage` they are in later stages, which don't run;
 //! `--stage test` (or `device`) on its own after a failed `build` record for the same commit
@@ -89,6 +98,9 @@ pub struct VerifyOptions {
     pub stage: Option<Stage>,
     /// Merge the stages' kept results instead of running anything.
     pub summary: bool,
+    /// Leave the device stage for the end of the review when it would run (#4117): only with
+    /// `stage` = device; the CLI refuses it otherwise.
+    pub defer: bool,
 }
 
 /// How the command ends.
@@ -327,6 +339,8 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
     let mut all = Recorder::default();
     let mut statuses: Vec<StageStatus> = Vec::new();
     let mut stopped = false;
+    // The deferred device stage's note, when it was deferred (#4117).
+    let mut defer_note: Option<String> = None;
     for stage in stages {
         if stopped {
             statuses.push(StageStatus {
@@ -348,6 +362,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
             _ => None,
         };
         let mut passed_on: Option<String> = None;
+        let mut deferred = false;
         if skip.is_some() {
             // Nothing matched (a match clears the plan's skip), but the skips are reported.
             run.test_when_skips(stage, &mut rec);
@@ -360,6 +375,14 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
                     .map(str::to_string);
             }
             passed_on = Some(found.passed_on);
+        } else if opts.defer && stage == Stage::Device && run.device_has_work() {
+            // A covered file changed since it last passed: left for the end of the review
+            // (#4117). Nothing runs, no tripwire, nothing is kept.
+            passed_on = store
+                .as_ref()
+                .and_then(|st| memo::last_pass(st, Stage::Device));
+            run.defer_device(&mut rec, &memo::defer_note(passed_on.as_deref()));
+            deferred = true;
         } else {
             let before = match tripwire::real_schema_versions() {
                 Ok(r) => Some(r),
@@ -385,9 +408,17 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         }
         let status = StageStatus {
             stage,
-            status: if rec.failed() { "fail" } else { "pass" }.to_string(),
+            status: if deferred {
+                "deferred"
+            } else if rec.failed() {
+                "fail"
+            } else {
+                "pass"
+            }
+            .to_string(),
             seconds: t0.elapsed().as_secs(),
             note: match &passed_on {
+                _ if deferred => Some(memo::defer_note(passed_on.as_deref())),
                 Some(p) => Some(memo::skip_note(p)),
                 None => rec.checks.is_empty().then(|| "nothing to run".to_string()),
             },
@@ -398,7 +429,9 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
             ..common.clone()
         };
         let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
-        if let Some(store) = &store {
+        if deferred {
+            defer_note = status.note.clone();
+        } else if let Some(store) = &store {
             // Remember a pass that ran on a clean, unmoved tree with no untracked covered
             // file. A skip keeps the memo it stood on: it names the commit the checks ran on.
             let remember = deciders.as_ref().filter(|_| {
@@ -428,8 +461,16 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         all.extend(rec);
     }
     common.tested_sha = tested.now(&opts.repo);
-    VerifyOutcome::Result(Box::new(all.result(skip, &common, stage_name, statuses)))
+    let mut result = all.result(skip, &common, stage_name, statuses);
+    if let Some(note) = defer_note {
+        result.context = format!("PASS: verify-device {note}.");
+        result.markers.push(DEVICE_PENDING.to_string());
+    }
+    VerifyOutcome::Result(Box::new(result))
 }
+
+/// The marker of a deferred device stage (#4117): it has to run before the PR merges.
+pub const DEVICE_PENDING: &str = "device_pending";
 
 /// A config or plan error: one failing `verify config` check, nothing else run. A `--stage`
 /// run keeps it as that stage's result.
@@ -1578,15 +1619,54 @@ impl Run<'_> {
         self.test_when(Stage::Device, rec);
     }
 
+    /// The device stage would run a check (#4117): a `device` command the plan runs, or a
+    /// matched `stage = "device"` `[[test_when]]` entry, and the build didn't fail.
+    fn device_has_work(&self) -> bool {
+        if self.build_failed.is_some() {
+            return false;
+        }
+        let commands = self.plan.commands
+            && self
+                .cfg
+                .commands
+                .as_ref()
+                .is_some_and(|c| c.device.iter().any(|d| !d.is_empty()));
+        commands
+            || self
+                .plan
+                .test_when
+                .iter()
+                .any(|t| t.stage == Stage::Device && t.matched)
+    }
+
+    /// The device stage's checks recorded as skipped with `note`, an unmatched
+    /// `[[test_when]]` entry with its usual reason: the stage is deferred (#4117).
+    fn defer_device(&self, rec: &mut Recorder, note: &str) {
+        if let (Some(c), true) = (&self.cfg.commands, self.plan.commands) {
+            for (name, _, _) in cmd_checks("device", &c.device) {
+                rec.skip(&name, note);
+            }
+        }
+        for t in self
+            .plan
+            .test_when
+            .iter()
+            .filter(|t| t.stage == Stage::Device)
+        {
+            if t.matched {
+                rec.skip(&t.name, note);
+            } else {
+                rec.skip(&t.name, &t.unmatched_note());
+            }
+        }
+    }
+
     // --- shared -------------------------------------------------------------------------
 
     /// Record the unmatched `[[test_when]]` entries of `stage` as skipped.
     fn test_when_skips(&self, stage: Stage, rec: &mut Recorder) {
         for t in self.plan.test_when.iter().filter(|t| t.stage == stage) {
-            rec.skip(
-                &t.name,
-                &format!("skipped: no change under {}", t.paths.join(", ")),
-            );
+            rec.skip(&t.name, &t.unmatched_note());
         }
     }
 
@@ -1603,10 +1683,7 @@ impl Run<'_> {
             .collect();
         for t in entries {
             if !t.matched {
-                rec.skip(
-                    &t.name,
-                    &format!("skipped: no change under {}", t.paths.join(", ")),
-                );
+                rec.skip(&t.name, &t.unmatched_note());
                 continue;
             }
             if self.build_failed.is_some() {

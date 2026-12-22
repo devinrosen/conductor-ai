@@ -1,0 +1,600 @@
+//! The device stage once at the end of a review (#4117, decision 9 of the verify-in-stages
+//! design), run for real: the **real** `verify.wf`, `verify-at-approval.wf`, `device-pending.sh`,
+//! `lib-path.sh`, `verify-next.sh` and `fail-verify.sh` over a fixture base, with a stub
+//! `verify.sh`, stub push scripts, a stub `review-pr` workflow and a stub agent for the fixes.
+//!
+//! The stub verify.sh keeps the device stage's state in a directory. While `device-covered`
+//! exists a file the stage covers changed since it last passed: the stage then defers with
+//! `VERIFY_DEFER` (logging `device-deferred` and emitting `device_pending`), and otherwise runs
+//! (logging `device`, failing while `fail-device-<n>` exists, `n` being the agent runs so far)
+//! and a pass removes the file. Without it the stage is skipped (`device-skipped`). With
+//! `no-device` the repo has no device checks (`device-none`). The other stages log their name.
+//! `fixes` counts the agent's fixes and `pushed` the fixes the stub push has pushed.
+//!
+//! The structural tests read the real callers: iterate-pr and quick-fix-pr defer the device stage
+//! after review fixes and run verify-at-approval at the end, ticket-to-pr's pre-PR verify doesn't
+//! defer, and prepare-merge checks the stage before the acceptance verification.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use super::replaceable_verify::{env, real, wf, Env, OK_SCRIPT};
+use super::*;
+use crate::pipeline::base_cache_root;
+use crate::pipeline::resolve::install_fixture_base;
+
+/// The stub verify.sh for the state directory `s`.
+fn stub_verify(s: &Path) -> String {
+    let s = s.display();
+    format!(
+        r#"#!/usr/bin/env bash
+set -u
+S='{s}'
+fixes=$(cat "$S/fixes" 2>/dev/null || echo 0)
+out() {{ echo '<<<FLOW_OUTPUT>>>'; printf '%s\n' "$1"; echo '<<<END_FLOW_OUTPUT>>>'; }}
+result() {{ # STAGE PASSED STATUS MARKERS NOTE
+  jq -cn --arg st "$1" --argjson ok "$2" --arg status "$3" --argjson m "$4" --arg note "$5" \
+    '{{markers: $m, context: (if $ok then "PASS" else "FAIL:\n[" + $st + "] broken" end),
+      passed: $ok, failures: (if $ok then [] else [$st + ": broken"] end),
+      failure_count: (if $ok then 0 else 1 end), checks: [], smokes: [], leaky: [],
+      fix_checks: "", tested_sha: "", stage: $st,
+      stages: [{{stage: $st, status: $status, seconds: 0}} + (if $note == "" then {{}} else {{note: $note}} end)]}}'
+}}
+if [ "${{VERIFY_SUMMARY:-}}" = 1 ]; then
+  echo summary >> "$S/log"
+  out "$(printf '%s' "${{PRIOR_CONTEXTS:-[]}}" | jq -c '
+    def so: (.structured_output | if type == "string" then (try fromjson catch null) else . end);
+    ([to_entries[] | select(.value.step == "verify") | .key] | last) as $i
+    | (if $i == null then . else .[($i + 1):] end)
+    | [.[] | select((.step // "") | startswith("verify-")) | so
+       | select(type == "object" and has("stage"))] as $ran
+    | ([$ran[] | select(.passed == false)] | first) as $bad
+    | {{markers: (if $bad then ["has_failures"] else [] end),
+       context: (if $bad then ("FAIL:\n[" + $bad.stage + "] " + ($bad.failures | join(", ")))
+                 else "PASS: every stage." end),
+       passed: ($bad == null and ($ran | length) == 4),
+       failures: ($bad.failures // []), failure_count: (($bad.failures // []) | length),
+       checks: [], smokes: [], leaky: [], fix_checks: "- Lint: `stub lint`",
+       tested_sha: "", stage: "all",
+       stages: [["build", "lint", "test", "device"][] as $s
+         | ([$ran[] | select(.stage == $s)] | first) as $r
+         | {{stage: $s, status: (if $r == null then "not_run" elif $r.passed then ($r.stages[0].status // "pass") else "fail" end)}}]}}')"
+  exit 0
+fi
+st="${{VERIFY_STAGE:?}}"
+if [ "$st" != device ]; then
+  echo "$st" >> "$S/log"
+  out "$(result "$st" true pass '[]' '')"
+  exit 0
+fi
+if [ -e "$S/no-device" ]; then
+  echo device-none >> "$S/log"
+  out "$(result device true pass '[]' 'nothing to run')"
+elif [ ! -e "$S/device-covered" ]; then
+  echo device-skipped >> "$S/log"
+  out "$(result device true pass '[]' 'skipped: files unchanged since it passed at 0123456789ab')"
+elif [ "${{VERIFY_DEFER:-}}" = true ] || [ "${{VERIFY_DEFER:-}}" = 1 ]; then
+  echo device-deferred >> "$S/log"
+  out "$(result device true deferred '["device_pending"]' 'deferred: left for the end of the review; last passed at 0123456789ab')"
+elif [ -e "$S/fail-device-$fixes" ]; then
+  echo device >> "$S/log"
+  out "$(result device false fail '["has_failures"]' '')"
+else
+  echo device >> "$S/log"
+  rm -f "$S/device-covered"
+  out "$(result device true pass '[]' '')"
+fi
+"#
+    )
+}
+
+/// A stub script that logs `name` and passes.
+fn logging(s: &Path, name: &str) -> String {
+    OK_SCRIPT.replacen(
+        "\n",
+        &format!("\necho {name} >> '{}/log'\n", s.display()),
+        1,
+    )
+}
+
+/// The stub push (both the caller's and verify-at-approval's): pushes, logging `push` and
+/// emitting pushed_new_commits, when the agent made a fix it hasn't pushed; else logs
+/// `push-nothing`.
+fn stub_push(s: &Path) -> String {
+    let s = s.display();
+    format!(
+        r#"#!/usr/bin/env bash
+S='{s}'
+fixes=$(cat "$S/fixes" 2>/dev/null || echo 0)
+pushed=$(cat "$S/pushed" 2>/dev/null || echo 0)
+echo '<<<FLOW_OUTPUT>>>'
+if [ "$fixes" -gt "$pushed" ]; then
+  echo "$fixes" > "$S/pushed"
+  echo push >> "$S/log"
+  echo '{{"markers": ["pushed_new_commits"], "context": "pushed"}}'
+else
+  echo push-nothing >> "$S/log"
+  echo '{{"markers": [], "context": "nothing to push"}}'
+fi
+echo '<<<END_FLOW_OUTPUT>>>'
+"#
+    )
+}
+
+/// The stub unpushed-commits: has_unpushed_commits when a fix isn't pushed yet.
+fn stub_unpushed(s: &Path) -> String {
+    let s = s.display();
+    format!(
+        r#"#!/usr/bin/env bash
+S='{s}'
+fixes=$(cat "$S/fixes" 2>/dev/null || echo 0)
+pushed=$(cat "$S/pushed" 2>/dev/null || echo 0)
+echo '<<<FLOW_OUTPUT>>>'
+if [ "$fixes" -gt "$pushed" ]; then
+  echo '{{"markers": ["has_unpushed_commits"], "context": "a fix to push"}}'
+else
+  echo '{{"markers": [], "context": "nothing to push"}}'
+fi
+echo '<<<END_FLOW_OUTPUT>>>'
+"#
+    )
+}
+
+/// The stub review-pr workflow: logs `review <scope>`.
+const STUB_REVIEW_PR: &str = r#"workflow review-pr {
+  meta { trigger = "manual" targets = ["worktree"] }
+  inputs {
+    scope default = "auto"
+    since default = ""
+  }
+  script log-review {
+    run = ".conductor/scripts/log-review"
+    env = { SCOPE = "{{scope}}" }
+  }
+}
+"#;
+
+fn stub_log_review(s: &Path) -> String {
+    format!(
+        "#!/bin/sh\necho \"review $SCOPE\" >> '{}/log'\necho '<<<FLOW_OUTPUT>>>'\n\
+         echo '{{\"markers\": [], \"context\": \"reviewed\"}}'\necho '<<<END_FLOW_OUTPUT>>>'\n",
+        s.display()
+    )
+}
+
+/// The stub agent: counts the fix, logs `agent` and ends its turn as the Claude runtime's
+/// stream-json does.
+fn write_stub_agent(path: &Path, s: &Path) {
+    let s = s.display();
+    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"stub"}"#;
+    let result = r#"{"type":"result","result":"<<<FLOW_OUTPUT>>>\n{\"markers\":[],\"context\":\"fixed\"}\n<<<END_FLOW_OUTPUT>>>","session_id":"s1"}"#;
+    let body = format!(
+        "#!/bin/sh\n\
+         n=$(cat '{s}/fixes' 2>/dev/null || echo 0)\n\
+         echo $((n + 1)) > '{s}/fixes'\n\
+         echo agent >> '{s}/log'\n\
+         printf '%s\\n' '{init}'\n\
+         printf '%s\\n' '{result}'\n"
+    );
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct Device {
+    e: Env,
+    state: tempfile::TempDir,
+    agent: PathBuf,
+}
+
+fn device(version: &str) -> Device {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path();
+    let verify_wf = real(".conductor/workflows/verify.wf");
+    // Minus the push's `as = "developer"`: the test config has no bots to resolve it against
+    // (as in pipeline_markers.rs), and it doesn't affect the flow.
+    let at_approval_wf: String = real(".conductor/workflows/verify-at-approval.wf")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("as "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let at_approval_review_wf: String = real(".conductor/workflows/verify-at-approval-review.wf")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("as "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let device_pending = real(".conductor/scripts/device-pending.sh");
+    let lib_path = real(".conductor/scripts/lib-path.sh");
+    let verify_next = real(".conductor/scripts/verify-next.sh");
+    let fail_verify = real(".conductor/scripts/fail-verify.sh");
+    let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
+    let verify = stub_verify(s);
+    let fmt = logging(s, "fmt");
+    let smokes = logging(s, "update-pr-smokes");
+    let push = stub_push(s);
+    let unpushed = stub_unpushed(s);
+    let log_review = stub_log_review(s);
+    let agent_md = "---\nrole: actor\n---\n\nStub: the test's agent_bin answers.\n";
+    install_fixture_base(
+        &base_cache_root(),
+        version,
+        &[
+            ("workflows/verify.wf", verify_wf.as_str()),
+            ("workflows/verify-at-approval.wf", at_approval_wf.as_str()),
+            (
+                "workflows/verify-at-approval-review.wf",
+                at_approval_review_wf.as_str(),
+            ),
+            ("workflows/review-pr.wf", STUB_REVIEW_PR),
+            ("prompts/developer-context.md", developer_context.as_str()),
+            ("scripts/verify.sh", verify.as_str()),
+            ("scripts/device-pending.sh", device_pending.as_str()),
+            ("scripts/lib-path.sh", lib_path.as_str()),
+            ("scripts/verify-next.sh", verify_next.as_str()),
+            ("scripts/fail-verify.sh", fail_verify.as_str()),
+            ("scripts/fmt-fix.sh", fmt.as_str()),
+            ("scripts/update-pr-smokes.sh", smokes.as_str()),
+            ("scripts/push.sh", push.as_str()),
+            ("scripts/unpushed-commits.sh", unpushed.as_str()),
+            ("scripts/log-review.sh", log_review.as_str()),
+            ("agents/lint-fix-impl.md", agent_md),
+            ("agents/fix-verify.md", agent_md),
+        ],
+    );
+    let agent = s.join("agent.sh");
+    write_stub_agent(&agent, s);
+    let d = Device {
+        e: env(version),
+        state,
+        agent,
+    };
+    let ws = d.ws();
+    let conn = crate::db::open_database(&d.e.db_path).unwrap();
+    conn.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [&ws])
+        .unwrap();
+    conn.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [&ws])
+        .unwrap();
+    d
+}
+
+impl Device {
+    fn ws(&self) -> String {
+        self.e.ws.path().to_str().unwrap().to_string()
+    }
+
+    fn touch(&self, name: &str) {
+        std::fs::write(self.state.path().join(name), "").unwrap();
+    }
+
+    /// A commit changes a file the device stage covers.
+    fn cover(&self) {
+        self.touch("device-covered");
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.state.path().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// How many lines of the log are `line`.
+    fn count(&self, line: &str) -> usize {
+        self.log().iter().filter(|l| *l == line).count()
+    }
+
+    fn run_def(&self, def: runkon_flow::dsl::WorkflowDef, inputs: &[(&str, &str)]) {
+        let ws = self.ws();
+        let params = WorkflowExecStandalone {
+            worktree_id: Some("w1".to_string()),
+            repo_id: Some("r1".to_string()),
+            db_path: Some(self.e.db_path.clone()),
+            agent_bin: Some(self.agent.clone()),
+            inputs: inputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..WorkflowExecStandalone::new(
+                Config::default(),
+                def,
+                ws.clone(),
+                ws,
+                WorkflowExecConfig::default(),
+            )
+        };
+        let _ = crate::workflow::execute_workflow_standalone(&params);
+    }
+
+    /// Run the base's workflow `name` with `inputs`; its newest run.
+    fn run(&self, name: &str, inputs: &[(&str, &str)]) -> ConductorWorkflowRun {
+        let ws = self.ws();
+        let def = crate::workflow::load_def_by_name(&ws, &ws, name).expect("workflow loads");
+        self.run_def(def, inputs);
+        self.runs_of(name).pop().expect("a run")
+    }
+
+    /// Every run of `workflow`, oldest first.
+    fn runs_of(&self, workflow: &str) -> Vec<ConductorWorkflowRun> {
+        let conn = crate::db::open_database(&self.e.db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM workflow_runs WHERE workflow_name = ?1 ORDER BY id")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([workflow], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        ids.iter()
+            .map(|id| {
+                crate::workflow::get_workflow_run(&conn, id)
+                    .unwrap()
+                    .expect("run row")
+            })
+            .collect()
+    }
+
+    /// The names of the completed steps of run `run_id`, in order.
+    fn completed(&self, run_id: &str) -> Vec<String> {
+        let conn = crate::db::open_database(&self.e.db_path).unwrap();
+        crate::workflow::get_workflow_steps(&conn, run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.status == WorkflowStepStatus::Completed)
+            .map(|s| s.step_name.clone())
+            .collect()
+    }
+
+    fn failed_step_errors(&self, run_id: &str) -> String {
+        let conn = crate::db::open_database(&self.e.db_path).unwrap();
+        crate::workflow::get_workflow_steps(&conn, run_id)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.status == WorkflowStepStatus::Failed)
+            .map(|s| format!("{}: {}", s.step_name, s.result_text.unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[track_caller]
+fn assert_completed(d: &Device, run: &ConductorWorkflowRun) {
+    assert_eq!(
+        run.status,
+        WorkflowRunStatus::Completed,
+        "{:?}\n{}\nlog: {:?}",
+        run.error,
+        d.failed_step_errors(&run.id),
+        d.log()
+    );
+}
+
+const DEFER: [(&str, &str); 1] = [("defer_device", "true")];
+
+// --- real runs ------------------------------------------------------------------------------
+
+#[test]
+fn with_two_rounds_of_review_fixes_the_device_stage_runs_before_the_pr_and_once_at_approval() {
+    let d = device("7.6.1");
+    d.cover();
+    // Before the PR: all four stages.
+    assert_completed(&d, &d.run("verify", &[]));
+    // Two rounds of review fixes that touch covered files: deferred, and still a pass.
+    for _ in 0..2 {
+        d.cover();
+        let run = d.run("verify", &DEFER);
+        assert_completed(&d, &run);
+    }
+    assert_eq!(d.count("device-deferred"), 2);
+    assert_eq!(d.count("device"), 1);
+    // The approval: once.
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.count("device"), 2, "{:?}", d.log());
+    let steps = d.completed(&run.id);
+    assert!(steps.contains(&"device-pending".to_string()), "{steps:?}");
+    assert!(steps.contains(&"workflow:verify".to_string()), "{steps:?}");
+    assert!(
+        !steps.contains(&"push".to_string()),
+        "nothing to push: {steps:?}"
+    );
+    // Nothing more is pending.
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.count("device"), 2);
+}
+
+#[test]
+fn review_fixes_that_touch_no_covered_file_never_run_it_again() {
+    let d = device("7.6.2");
+    d.cover();
+    assert_completed(&d, &d.run("verify", &[]));
+    assert_completed(&d, &d.run("verify", &DEFER));
+    assert_eq!(d.count("device-skipped"), 1);
+    assert_eq!(d.count("device-deferred"), 0);
+    let runs = d.runs_of("verify").len();
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.runs_of("verify").len(), runs, "no verify at approval");
+    assert_eq!(d.count("device"), 1);
+    assert_eq!(d.completed(&run.id), ["device-pending"]);
+}
+
+#[test]
+fn a_device_fix_pushed_at_approval_goes_round_the_callers_loop_again() {
+    let d = device("7.6.3");
+    d.cover();
+    d.touch("fail-device-0");
+    // iterate-pr's shape: an end-of-cycle push, then verify-at-approval when it pushed nothing,
+    // in a loop while push.pushed_new_commits.
+    let caller = wf(
+        "caller",
+        r#" do {
+    max_iterations = 4
+    on_max_iter    = fail
+    script push { run = ".conductor/scripts/push" }
+    unless push.pushed_new_commits {
+      call workflow verify-at-approval
+    }
+  } while push.pushed_new_commits"#,
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(&caller, "<test>").unwrap();
+    d.run_def(def, &[]);
+    let run = d.runs_of("caller").pop().unwrap();
+    assert_completed(&d, &run);
+    // Cycle 1: the device stage fails, is fixed and passes, and the fix is pushed by the child's
+    // push step; cycle 2 pushes nothing and finds nothing pending.
+    assert_eq!(d.runs_of("verify-at-approval").len(), 2, "{:?}", d.log());
+    assert_eq!(
+        d.log(),
+        [
+            "push-nothing",
+            "device-deferred",
+            "build",
+            "lint",
+            "test",
+            "device",
+            "summary",
+            "agent",
+            "fmt",
+            "build",
+            "lint",
+            "test",
+            "device",
+            "summary",
+            "push",
+            "update-pr-smokes",
+            "push-nothing",
+            "device-skipped",
+        ]
+    );
+}
+
+#[test]
+fn a_device_fix_at_approval_is_reviewed_when_review_is_on() {
+    let d = device("7.6.4");
+    d.cover();
+    d.touch("fail-device-0");
+    let run = d.run("verify-at-approval-review", &[]);
+    assert_completed(&d, &run);
+    let log = d.log();
+    let push = log.iter().position(|l| l == "push").expect("pushed");
+    let review = log
+        .iter()
+        .position(|l| l == "review incremental")
+        .expect("reviewed incrementally");
+    assert!(push < review, "{log:?}");
+    assert_eq!(d.count("device"), 2);
+}
+
+#[test]
+fn a_repo_without_device_checks_never_defers_and_runs_nothing_at_approval() {
+    let d = device("7.6.5");
+    d.touch("no-device");
+    assert_completed(&d, &d.run("verify", &[]));
+    assert_completed(&d, &d.run("verify", &DEFER));
+    let run = d.run("verify-at-approval", &[]);
+    assert_completed(&d, &run);
+    assert_eq!(d.completed(&run.id), ["device-pending"]);
+    assert_eq!(d.runs_of("verify").len(), 2);
+    assert_eq!(d.count("device-none"), 3, "{:?}", d.log());
+    assert_eq!(d.count("device-deferred"), 0);
+}
+
+// --- the callers ----------------------------------------------------------------------------
+
+/// `src` with every run of whitespace made one space.
+fn squash(src: &str) -> String {
+    src.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const DEFERRED_VERIFY: &str = r#"call workflow verify { inputs { defer_device = "true" } }"#;
+
+#[track_caller]
+fn pos(hay: &str, needle: &str) -> usize {
+    hay.find(needle)
+        .unwrap_or_else(|| panic!("`{needle}` not found"))
+}
+
+#[test]
+fn iterate_pr_defers_in_its_rounds_and_runs_the_stage_when_a_cycle_pushes_nothing() {
+    let src = squash(&real(".conductor/workflows/iterate-pr.wf"));
+    assert_eq!(
+        src.matches("call workflow verify").count(),
+        src.matches("call workflow verify-").count() + 1,
+        "one call of verify.wf"
+    );
+    assert!(
+        src.contains(DEFERRED_VERIFY),
+        "the review-round verify defers"
+    );
+    let smokes = pos(&src, "script update-pr-smokes {");
+    let unless = pos(
+        &src,
+        "unless push.pushed_new_commits { script hook-context-device {",
+    );
+    let child = pos(&src, "call workflow verify-at-approval {");
+    let end = pos(&src, "} while push.pushed_new_commits");
+    assert!(smokes < unless && unless < child && child < end);
+    // iterate-pr reviews the fix in its next cycle, so the child doesn't (and calling review-pr
+    // from it nests past the depth cap).
+    assert!(!real(".conductor/workflows/verify-at-approval.wf").contains("call workflow review-pr"));
+}
+
+#[test]
+fn quick_fix_pr_defers_its_review_fix_verify_and_reviews_a_device_fix_itself() {
+    let src = squash(&real(".conductor/workflows/quick-fix-pr.wf"));
+    // The pre-PR verify runs all four stages.
+    assert!(src.contains("call workflow verify script fmt-fix {"));
+    assert!(src.contains(DEFERRED_VERIFY));
+    let child = pos(&src, "call workflow verify-at-approval-review {");
+    assert!(child < pos(&src, "call workflow hook-after-iterate"));
+    assert!(child > pos(&src, DEFERRED_VERIFY));
+}
+
+#[test]
+fn ticket_to_pr_runs_every_stage_before_the_pr() {
+    let src = real(".conductor/workflows/ticket-to-pr.wf");
+    assert!(src.contains("call workflow verify"));
+    assert!(
+        !src.contains("defer_device"),
+        "ticket-to-pr's verify defers nothing"
+    );
+}
+
+#[test]
+fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
+    for file in [
+        ".conductor/workflows/prepare-merge.wf",
+        "conductor-core/templates/prepare-merge.wft",
+    ] {
+        let src = squash(&real(file));
+        let pending = pos(&src, "script device-pending {");
+        let child = pos(
+            &src,
+            "if device-pending.device_pending { call workflow verify-at-approval-review script wait-for-device-checks {",
+        );
+        let recheck = pos(&src, "script recheck-after-device {");
+        let suites = pos(&src, "script merged-suites {");
+        let acceptance = pos(&src, "call verify-acceptance {");
+        assert!(
+            pending < child && child < recheck && recheck < suites && suites < acceptance,
+            "{file}"
+        );
+        let recheck_env = &src[recheck..suites];
+        assert!(recheck_env.contains(r#"AUTO_REREVIEW = "false""#), "{file}");
+        assert!(recheck_env.contains(r#"DEFER_BASE = "true""#), "{file}");
+    }
+}
+
+#[test]
+fn verify_at_approval_pushes_from_a_step_named_push_and_verify_passes_the_defer_on() {
+    let src = squash(&real(".conductor/workflows/verify-at-approval.wf"));
+    assert!(src.contains("script push { run = \".conductor/scripts/push\""));
+    let verify = squash(&real(".conductor/workflows/verify.wf"));
+    assert!(verify.contains(r#"VERIFY_STAGE = "device" VERIFY_DEFER = "{{defer_device}}""#));
+    assert_eq!(
+        verify.matches("VERIFY_DEFER =").count(),
+        1,
+        "only verify-device defers"
+    );
+}

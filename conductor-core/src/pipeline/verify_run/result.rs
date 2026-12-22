@@ -36,14 +36,17 @@ pub struct CheckRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageStatus {
     pub stage: Stage,
-    /// `pass`, `fail` or `not_run`.
+    /// `pass`, `fail`, `not_run`, or `deferred` for a device stage left for the end of a
+    /// review (#4117), which counts as a pass.
     pub status: String,
     pub seconds: u64,
     /// `nothing to run` for a stage without checks; `skipped: files unchanged since it passed
-    /// at <short sha>` for a stage skipped because its files still hold (#4116).
+    /// at <short sha>` for a stage skipped because its files still hold (#4116); `deferred:
+    /// left for the end of the review; …` for a deferred stage (#4117).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The commit a skipped stage's checks passed on (#4116); `None` for a stage that ran.
+    /// The commit a skipped stage's checks passed on (#4116), or the commit a deferred stage
+    /// last passed on (#4117); `None` for a stage that ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed_on: Option<String>,
 }

@@ -1,6 +1,6 @@
 # Verify in stages
 
-Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19. Parts 1 to 4 landed: part 3 (#4115, 0.39.0) runs the stages in `verify.wf`, build first, as below, and part 4 (#4116, 0.39.0) skips a stage whose covered files haven't changed since it passed (decision 1).
+Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19. Parts 1 to 5 landed: part 3 (#4115, 0.39.0) runs the stages in `verify.wf`, build first, as below, part 4 (#4116, 0.39.0) skips a stage whose covered files haven't changed since it passed (decision 1), and part 5 (#4117, 0.39.0) runs the device stage once at the end of a review (decision 9).
 
 Today `verify` runs every check of a repo in one script step, and one agent fixes whatever failed. Then everything runs again. This design runs the checks in stages, cheapest first. A stage that fails is fixed before a dearer one starts. A stage that passes calls no agent.
 
@@ -139,6 +139,15 @@ Today every review round runs the whole verify. Since 2026-12-05:
 
 The PR is approved and merged only after `verify-device` passed on its last commit, or on one with the same covered files. A push in between says in the PR body which commit the device stage last passed on.
 
+Where each piece runs (#4117):
+
+- **The runner.** `conductor pipeline verify --stage device --defer` (verify.sh's `VERIFY_DEFER`) runs nothing when a file the stage covers changed since it last passed. It reports the stage `deferred`, a pass, with the commit it last passed on and the `device_pending` marker, and keeps no record, so nothing later counts it as a pass. With nothing to run, or no covered change, it behaves as without the flag. One mode answers both "defer this round" and "is it still pending", so the two can't disagree.
+- **Review rounds.** `verify.wf` has a `defer_device` input, passed to `verify-device` as `VERIFY_DEFER`. `iterate-pr` and `quick-fix-pr` set it for the verify after review fixes; the verify before the PR leaves it out. The summary keeps `deferred`, and the PR body's `## Verification` names the commit the stage last passed on. Deferring in the runner, not with a branch in `verify.wf`, keeps the summary's device result and the rule that each condition reads a step of the same round.
+- **The approval.** `verify-at-approval.wf` runs `device-pending.sh`, and when the stage is pending, the whole `verify.wf`: after a device fix the loop starts again at build (decision 1), and the unchanged stages skip themselves. A fix is pushed from a step named `push`. In `iterate-pr`, which calls it at the end of a cycle that pushed nothing, that push makes the loop go round again, and the next cycle reviews the fix incrementally. `quick-fix-pr` has no loop, so the child reviews the fix itself.
+- **Before the merge.** `prepare-merge` runs `device-pending` before the acceptance verification and, when the stage is pending, `verify-at-approval` with its review, then waits for the checks and rechecks readiness with no second round, so a blocking finding on a fix refuses. That covers a commit a person pushed by hand. `merge-prepared` already runs the stage again only when the base merge changed files it covers (decision 1).
+- **`verify-and-merge` runs the stage rather than refusing the PR.** Refusing would stop the PR for a person over work the pipeline can do itself. `prepare-merge` runs before the gate and off the merge lane, and `verify-device` holds the repo's simulator pool, so the run costs the queue no merge time.
+- **A repo without device checks** never defers and never has the stage pending; it gets one `device-pending` step that only plans.
+
 Turned down: **a hook after verify.** A hook's failure would need its own fix loop, and the fix would have to go back through lint, build and tests, which the stages already do. Also turned down: **the device stage only at the end.** It saves more, but reviewers would read code that doesn't work, 11 times out of 30 in app B.
 
 ## Still open
@@ -172,7 +181,7 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 2. [#4114](https://github.com/devinrosen/conductor-ai/issues/4114): **`conductor pipeline verify --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
 3. [#4115](https://github.com/devinrosen/conductor-ai/issues/4115): **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
 4. [#4116](https://github.com/devinrosen/conductor-ai/issues/4116): **Skip stages whose files haven't changed.**
-5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` (decision 9).
+5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` and `quick-fix-pr`, and before the merge in `prepare-merge` (decision 9).
 6. **Downstream repos** name their device checks, and move `[resources]` to `verify-device`.
 
 ## Compiling fewer times (#4205)

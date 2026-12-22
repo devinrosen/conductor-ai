@@ -1,0 +1,104 @@
+// Verify at approval (#4117, decision 9 of docs/design/verify-stages.md): run the device stage
+// (verify-device) once the review approves, when review rounds left it pending.
+//
+// iterate-pr and quick-fix-pr pass defer_device to the verify after a round of review fixes, so
+// verify-device doesn't run the simulator tests after every round. This workflow runs it once at
+// the end: iterate-pr at the end of a cycle that pushed nothing, quick-fix-pr after its review,
+// and prepare-merge before the acceptance verification, which also catches a commit a person
+// pushed by hand.
+//
+// device-pending plans only (it holds no pool): it asks `conductor pipeline verify --stage device
+// --defer` whether a file the stage covers changed since it last passed. A repo without device
+// checks, or one whose covered files haven't changed, has nothing pending and nothing more runs.
+// When it is pending the whole verify runs, not the device stage alone: after a device fix the
+// loop starts again at build (decision 1), and build, lint and test skip themselves when their
+// files haven't changed since they passed (#4116). A device failure is fixed by verify's own loop
+// and fails the run when it can't be fixed, as any verify failure does.
+//
+// A fix is pushed (after the optional hook-before-push), and the step that pushes it is named
+// `push` on purpose, the inverse of push-after-lint-fix's push-lint-fix: a child's step results
+// reach its parent, so iterate-pr's `while push.pushed_new_commits` loops again after a device
+// fix, and that cycle's review-scope gives the new commit an incremental review. When nothing was
+// pushed, the parent's latest push is its own end-of-cycle push, which pushed nothing, and the
+// loop ends. The fix is not reviewed here: iterate-pr's next cycle does it. Callers with no such
+// loop (quick-fix-pr, prepare-merge) call verify-at-approval-review.wf, which reviews the fix
+// itself; it is a separate workflow because calling review-pr from this one would nest past the
+// depth cap of 5 under iterate-pr (iterate-feature -> ticket-to-pr -> iterate-pr -> here ->
+// review-pr -> its reviewers).
+workflow verify-at-approval {
+  meta {
+    title       = "Verify at Approval"
+    description = "Run the device stage once at the end of a review when review rounds left it pending: verify, fix, push the fix"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // The hook's caller values (pipeline/README.md, Hooks), computed by the caller's own
+    // hook-context step, because a child starts with no prior contexts.
+    hook_pr_number       default = ""
+    hook_pr_url          default = ""
+    hook_head_sha        default = ""
+    hook_verify_result   default = ""
+    hook_verify_failures default = ""
+    hook_verify_runs     default = ""
+    hook_review_verdict  default = ""
+    hook_review_rounds   default = ""
+    hook_review_blocking default = ""
+    hook_review_summary  default = ""
+    hook_pr_created      default = ""
+  }
+
+  script device-pending {
+    run = ".conductor/scripts/device-pending"
+    env = {
+      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+      DRY_RUN             = "{{dry_run}}"
+    }
+  }
+
+  if device-pending.device_pending {
+    // Every stage, none deferred.
+    call workflow verify
+
+    script unpushed-commits {
+      run = ".conductor/scripts/unpushed-commits"
+    }
+
+    if unpushed-commits.has_unpushed_commits {
+      // Extension point: the same hook-before-push that runs before the caller's own pushes.
+      call workflow hook-before-push {
+        optional = true
+        inputs {
+          pr_number       = "{{hook_pr_number}}"
+          pr_url          = "{{hook_pr_url}}"
+          head_sha        = "{{hook_head_sha}}"
+          verify_result   = "{{hook_verify_result}}"
+          verify_failures = "{{hook_verify_failures}}"
+          verify_runs     = "{{hook_verify_runs}}"
+          review_verdict  = "{{hook_review_verdict}}"
+          review_rounds   = "{{hook_review_rounds}}"
+          review_blocking = "{{hook_review_blocking}}"
+          review_summary  = "{{hook_review_summary}}"
+          pr_created      = "{{hook_pr_created}}"
+        }
+      }
+
+      // Named push on purpose: see the top of this file.
+      script push {
+        run = ".conductor/scripts/push"
+        as  = "developer"
+      }
+
+      // The PR body's ## Verification now names the device pass on the new head (#4022).
+      script update-pr-smokes {
+        run = ".conductor/scripts/update-pr-smokes"
+        env = {
+          PR_NUMBER      = "{{pr_number}}"
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+        }
+      }
+    }
+  }
+}

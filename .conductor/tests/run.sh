@@ -80,9 +80,9 @@ for v in $(compgen -e | grep -E '^(CONDUCTOR|FLOW)_[A-Za-z0-9_]*$' || true); do
   unset "$v"
 done
 unset BASE_BRANCH SCOPE SINCE PRIOR_CONTEXTS PRIOR_OUTPUT FMT_FIX_ALLOW_FAILURE
-# verify.wf runs verify.sh per stage with these set (#4115); inside verify's test stage they
-# would make every verify.sh case run one stage only.
-unset VERIFY_STAGE VERIFY_SUMMARY
+# verify.wf runs verify.sh per stage with these set (#4115, VERIFY_DEFER #4117); inside verify's
+# test stage they would make every verify.sh case run one stage only.
+unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
 if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi

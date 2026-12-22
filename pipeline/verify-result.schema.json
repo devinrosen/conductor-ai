@@ -7,7 +7,7 @@
   "required": ["markers", "context", "passed", "checks", "failures", "failure_count", "stage"],
   "properties": {
     "markers": {
-      "description": "[\"has_failures\"] when a check failed, else [].",
+      "description": "[\"has_failures\"] when a check failed; [\"device_pending\"] when `--defer` left the device stage for the end of the review (#4117); else [].",
       "type": "array",
       "items": { "type": "string" }
     },
@@ -71,14 +71,14 @@
       "enum": ["lint", "build", "test", "device", "all"]
     },
     "stages": {
-      "description": "Each stage's outcome.",
+      "description": "Each stage's outcome. `deferred` (a pass) is a device stage left for the end of the review (#4117); its `passed_on` is the commit it last passed on.",
       "type": "array",
       "items": {
         "type": "object",
         "required": ["stage", "status", "seconds"],
         "properties": {
           "stage": { "enum": ["lint", "build", "test", "device"] },
-          "status": { "enum": ["pass", "fail", "not_run"] },
+          "status": { "enum": ["pass", "fail", "not_run", "deferred"] },
           "seconds": { "type": "integer", "minimum": 0 },
           "note": { "type": "string" },
           "passed_on": { "type": "string" }

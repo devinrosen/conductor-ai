@@ -27,6 +27,15 @@
 // used up (fail-verify stops the run). The formatter runs after each fix, and the next round
 // starts again at build. max_iterations is only a backstop: 1 + 3 + 2 rounds, and one spare.
 //
+// The device stage after review fixes (#4117, decision 9): iterate-pr and quick-fix-pr pass
+// defer_device = "true" for the verify after a round of review fixes. verify-device then runs
+// with VERIFY_DEFER, so when a file it covers changed since it last passed it runs nothing and
+// reports the stage `deferred`, a pass, with the commit it last passed on; the summary keeps
+// that and the PR body names the commit. verify-at-approval.wf runs it once the review
+// approves. The pre-PR verify and every other caller leave the input out: all four stages run.
+// A repo's own verify.wf may ignore the input; the device stage then runs every round, as
+// before.
+//
 // Every condition reads a step that ran earlier in the same round on every path that
 // reaches it, so none reads a stage this round skipped. The summary reads only the stage
 // results after the previous round's `verify`.
@@ -44,6 +53,11 @@ workflow verify {
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
+  }
+
+  inputs {
+    // "true" leaves verify-device for the end of the review (#4117): see above.
+    defer_device boolean
   }
 
   do {
@@ -81,6 +95,7 @@ workflow verify {
             run = ".conductor/scripts/verify"
             env = {
               VERIFY_STAGE        = "device"
+              VERIFY_DEFER        = "{{defer_device}}"
               FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
             }
           }

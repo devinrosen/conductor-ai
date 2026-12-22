@@ -2077,8 +2077,14 @@ pub enum PipelineCommands {
     /// Reads verify.toml and git; never opens the conductor database except read-only, for the
     /// schema tripwire around each stage.
     ///
+    /// `--defer` (with `--stage device`) leaves the device stage for the end of a review: when a
+    /// file it covers changed since it last passed, nothing runs and the stage is reported as
+    /// `deferred`, a pass, with the `device_pending` marker. iterate-pr and quick-fix-pr defer it
+    /// after review fixes; it runs once when the review approves (#4117).
+    ///
     /// Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads
-    /// a stage result that doesn't fit pipeline/verify-result.schema.json; 143 when cancelled.
+    /// a stage result that doesn't fit pipeline/verify-result.schema.json; 2 for `--defer`
+    /// without `--stage device`; 143 when cancelled.
     Verify {
         /// Run only this stage's checks
         #[arg(long, value_enum)]
@@ -2086,6 +2092,11 @@ pub enum PipelineCommands {
         /// Merge the stages' kept results for HEAD instead of running anything
         #[arg(long, conflicts_with = "stage")]
         summary: bool,
+        /// With `--stage device` only: when a file the stage covers changed since it last
+        /// passed, don't run it; report it as `deferred` (a pass) with the commit it last
+        /// passed on and the `device_pending` marker, and keep no record (#4117)
+        #[arg(long)]
+        defer: bool,
         /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
         #[arg(long, value_name = "REF")]
         base: Option<String>,
