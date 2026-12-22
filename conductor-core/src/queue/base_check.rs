@@ -3,11 +3,17 @@
 //!
 //! When the queue sees a merge into a base (its own merge run completing, or an item's PR merged
 //! outside the queue), every other `approved` or `prepared` item on that repo and base gets a
-//! base check before its turn ([`queue_checks_of`]). The check ([`check_base`]) merges the new
-//! `origin/<base>` into the item's PR branch, runs the build `verify.toml` chooses
-//! ([`build_plan`]) and pushes a clean result. A conflict or a failed build resets the merge and
-//! parks the item from the merge lane with the conflicting files or the compiler errors, so its
-//! merge run never starts. A `prepared` item parked so is prepared again when it is retried.
+//! base check before its turn ([`queue_checks_of`]). So does a new head of `origin/<base>` that
+//! the runner reads about once a minute for each base with `prepared` items, one
+//! [`remote_head`] per base (#4218): a direct push or a PR merged by hand. The check
+//! ([`check_base`]) merges the new `origin/<base>` into the item's PR branch, runs the build
+//! `verify.toml` chooses ([`build_plan`]) and pushes a clean result; a `prepared` item stays
+//! `prepared`. A conflict or a failed build resets the merge. A `prepared` item then goes back to
+//! `preparing`, where a new `prepare-merge` run resolves the conflict or fixes the build with no
+//! person, unless it was sent back too often in a row. Any other item parks from the merge lane
+//! with the conflicting files or the compiler errors, so its merge run never starts. An item sent
+//! back, or retried from a park in the merge lane, isn't checked again until its `prepare-merge`
+//! run completes: the conflict is that run's to resolve.
 //!
 //! The checks make no agent calls and take no usage admission and no pool place. They run one at
 //! a time on a thread ([`ThreadCheck`]), only while no merge is going on that base, and the base's
@@ -24,13 +30,15 @@
 //! In a repo with `merge-prepared`, an item's `prepare-merge` waits while a check is pending on
 //! its base, because both work in the item's worktree.
 //!
-//! The checks live in the runner's memory: a restart drops the pending ones, and `verify-and-merge` still brings the base in at
-//! the item's turn.
+//! The checks and the heads read of `origin` live in the runner's memory: a restart drops the
+//! pending checks, and `verify-and-merge` or `merge-prepared` still brings the base in at the
+//! item's turn.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
 use super::follow_up::{CheckOutcome, FollowUps, PendingCheck};
@@ -53,39 +61,140 @@ const TAIL_LINES: usize = 30;
 /// The lane an item merges in: its repo and base. A merge into a base checks the other items of
 /// the same lane.
 pub(crate) fn lane_key(item: &QueueItem) -> String {
-    format!("{}\0{}", item.repo_id, item.base_branch)
+    lane_of(&item.repo_id, &item.base_branch)
 }
 
-/// Queue a base check in `follow_ups` for each of `items` that is `approved` on the base `merged`
-/// just merged into.
+/// The lane of repo `repo_id` and base `base`.
+pub(crate) fn lane_of(repo_id: &str, base: &str) -> String {
+    format!("{repo_id}\0{base}")
+}
+
+/// Queue a base check in `follow_ups` for each of `items` that is `approved` or `prepared` on the
+/// base `merged` just merged into.
 pub(super) fn queue_checks_of(
     follow_ups: &mut FollowUps,
     items: Vec<QueueItem>,
     merged: &QueueItem,
 ) {
+    queue_checks_in_lane(
+        follow_ups,
+        items,
+        &merged.repo_id,
+        &merged.base_branch,
+        Some(&merged.id),
+        &format!("{} merged into {}", merged.label(), merged.base_branch),
+    );
+}
+
+/// Queue a base check in `follow_ups` for each of `items` that is `approved` or `prepared` on
+/// repo `repo_id` and base `base`, in queue order, but `except`. `cause` says for the log why the
+/// base is new: a merge, or a new head of `origin/<base>` (#4218).
+pub(super) fn queue_checks_in_lane(
+    follow_ups: &mut FollowUps,
+    items: Vec<QueueItem>,
+    repo_id: &str,
+    base: &str,
+    except: Option<&str>,
+    cause: &str,
+) {
     let later: Vec<QueueItem> = items
         .into_iter()
         .filter(|i| {
-            i.id != merged.id
+            Some(i.id.as_str()) != except
                 && i.state.awaits_merge()
-                && i.repo_id == merged.repo_id
-                && i.base_branch == merged.base_branch
+                && i.repo_id == repo_id
+                && i.base_branch == base
         })
         .collect();
     if later.is_empty() {
         return;
     }
     tracing::info!(
-        "queue runner: {} merged into {}: bringing it into {} before their turn",
-        merged.label(),
-        merged.base_branch,
+        "queue runner: {cause}: bringing it into {} before their turn",
         later
             .iter()
             .map(QueueItem::label)
             .collect::<Vec<_>>()
             .join(", ")
     );
-    follow_ups.on_finished(&lane_key(merged), later.into_iter().map(|i| i.id));
+    follow_ups.on_finished(&lane_of(repo_id, base), later.into_iter().map(|i| i.id));
+}
+
+/// The head of `base` on the `origin` of the checkout `dir`, by `git ls-remote` (#4218). `None`
+/// when `origin` has no such branch.
+pub fn remote_head(dir: &Path, base: &str) -> Result<Option<String>> {
+    let reference = format!("refs/heads/{base}");
+    let mut cmd = crate::git::git_in(dir);
+    cmd.args(["ls-remote", "origin", reference.as_str()]);
+    // A stalled origin must not stall the runner that reads it: a transfer slower than 1 byte/s
+    // for the whole timeout aborts, and the read gives up after the timeout whatever the transport.
+    cmd.env("GIT_HTTP_LOW_SPEED_LIMIT", "1");
+    cmd.env(
+        "GIT_HTTP_LOW_SPEED_TIME",
+        REMOTE_HEAD_TIMEOUT.as_secs().to_string(),
+    );
+    let stdout = run_with_timeout(cmd, REMOTE_HEAD_TIMEOUT).map_err(|e| {
+        ConductorError::Git(crate::error::SubprocessFailure::from_message(
+            "git ls-remote",
+            format!("origin {reference}: {e}"),
+        ))
+    })?;
+    let text = String::from_utf8_lossy(&stdout);
+    Ok(text.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name.trim() == reference).then(|| sha.trim().to_string())
+    }))
+}
+
+/// How long [`remote_head`] waits for `origin`.
+const REMOTE_HEAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Run `cmd`, returning its stdout, or an error when it fails or outlives `timeout` (it is killed).
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let mut err = child.stderr.take().expect("stderr is piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let stderr = stderr.trim();
+        Err(if stderr.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr}")
+        })
+    }
 }
 
 /// The reason an item parks with whose check failed with `reason`.
@@ -604,6 +713,80 @@ mod tests {
         assert_eq!(r.head(), before);
         assert_eq!(r.origin_feat(), before);
         assert_eq!(git(&r.work, &["status", "--porcelain"]), "");
+    }
+
+    /// Two PRs that each add a row to the same table, as #4206 and the PR merged before it did.
+    #[test]
+    fn two_rows_added_to_the_same_readme_table_fail_naming_the_file() {
+        const README: &str = ".conductor/tests/README.md";
+        let table = "| Case | Covers |\n|---|---|\n| base | the base |\n";
+        let r = Repos::new();
+        r.advance_base(README, table);
+        git(&r.work, &["fetch", "-q", "origin"]);
+        git(&r.work, &["merge", "-q", "--no-edit", "origin/main"]);
+        git(&r.work, &["push", "-q", "origin", "feat"]);
+        r.commit_feat(README, &format!("{table}| feat | the PR's case |\n"));
+        r.advance_base(README, &format!("{table}| other | another PR's case |\n"));
+        let before = r.head();
+        let reason = failure(r.check());
+        assert!(reason.contains("conflicts in"), "{reason}");
+        assert!(reason.contains(README), "{reason}");
+        assert_eq!(r.head(), before);
+        assert_eq!(r.origin_feat(), before);
+        assert_eq!(git(&r.work, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn remote_head_reads_the_base_on_origin() {
+        let r = Repos::new();
+        let main = git(&r.origin, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(remote_head(&r.work, "main").unwrap(), Some(main.clone()));
+        r.advance_base("b.txt", "b\n");
+        let moved = remote_head(&r.work, "main").unwrap();
+        assert!(moved.is_some());
+        assert_ne!(moved, Some(main));
+        assert_eq!(
+            moved,
+            Some(git(&r.origin, &["rev-parse", "refs/heads/main"]))
+        );
+        assert_eq!(remote_head(&r.work, "no-such-branch").unwrap(), None);
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_timeout_is_killed() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let err = run_with_timeout(cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_within_its_timeout_returns_its_stdout() {
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg("hi");
+        assert_eq!(
+            run_with_timeout(cmd, Duration::from_secs(10)).unwrap(),
+            b"hi\n"
+        );
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_exit_status_even_with_no_stderr() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 3"]);
+        let err = run_with_timeout(cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("exit"), "{err}");
+        assert!(err.contains('3'), "{err}");
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_stderr_after_the_status() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo boom >&2; exit 1"]);
+        let err = run_with_timeout(cmd, Duration::from_secs(10)).unwrap_err();
+        assert!(err.ends_with(": boom"), "{err}");
     }
 
     #[test]

@@ -72,6 +72,19 @@ const EDIT_TRIES: usize = 3;
 /// the item parks as failed for a person (#4217): each preparation runs agents.
 pub(super) const MAX_PREPARE_AGAIN: u32 = 3;
 
+/// Has an item that was already sent back `times` times used up its send-backs (#4218)?
+pub(super) fn sent_back_too_often(times: u32) -> bool {
+    times >= MAX_PREPARE_AGAIN
+}
+
+/// The failure of an item that was sent back [`MAX_PREPARE_AGAIN`] times in a row.
+pub(super) fn too_many_send_backs(reason: &str) -> String {
+    format!(
+        "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so a person looks at it \
+         before it is prepared again"
+    )
+}
+
 /// The workflow `item`'s `merge` phase runs: `merge-prepared` after its `prepare` phase, or the
 /// one-run `verify-and-merge` for an item without one (#4217).
 pub(super) fn merge_workflow(item: &RunkonItem) -> &'static str {
@@ -1439,6 +1452,10 @@ impl ConductorQueueHost {
             match merge_end(conn, run_id, &view.label(), workflow, class) {
                 MergeEnd::GoesOn => RunVerdict::Wait,
                 MergeEnd::Merged | MergeEnd::PrepareAgain(_) if workflow == PREPARE_WORKFLOW => {
+                    // Its run brought the base in: base checks cover it again (#4218).
+                    if item.payload.base_to_prepare {
+                        self.edit(&item.id, |p| p.base_to_prepare = false)?;
+                    }
                     RunVerdict::advance()
                 }
                 MergeEnd::Merged => {
@@ -1451,16 +1468,13 @@ impl ConductorQueueHost {
                 // Parked only for a moment: the host moves it back to prepare as it hears of the
                 // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
                 MergeEnd::PrepareAgain(reason) => {
-                    let times = item.payload.prepared_again.saturating_add(1);
-                    if times > MAX_PREPARE_AGAIN {
+                    if sent_back_too_often(item.payload.prepared_again) {
                         self.edit(&item.id, |p| p.prepared_again = 0)?;
                         return Ok(RunVerdict::Fail {
-                            error: format!(
-                            "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so \
-                             a person looks at it before it is prepared again"
-                        ),
+                            error: too_many_send_backs(&reason),
                         });
                     }
+                    let times = item.payload.prepared_again.saturating_add(1);
                     tracing::info!("queue: {}: {reason}", view.label());
                     self.edit(&item.id, |p| p.prepared_again = times)?;
                     RunVerdict::Park {
@@ -2005,6 +2019,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 p.runs.prepare = None;
                 p.runs.merge = None;
                 p.prepared_again = 0;
+                p.base_to_prepare = false;
                 p.already_fixed = None;
                 p.sign_off = None;
                 p.resume_from_step = None;

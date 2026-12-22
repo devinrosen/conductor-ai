@@ -235,6 +235,11 @@ pub struct ConductorItem {
     /// (#4217). A new ticket run starts it over.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub prepared_again: u32,
+    /// The PR's conflict with its base is its own `prepare-merge` run's to resolve (#4218): a base
+    /// check or `merge-prepared` sent it back to prepare, or a person retried it from a park in
+    /// the merge lane. No base check runs on it, or parks it, until that run completes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_to_prepare: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -268,6 +273,7 @@ impl ConductorItem {
             resume_from_step: None,
             unblocked: false,
             prepared_again: 0,
+            base_to_prepare: false,
         }
     }
 }
