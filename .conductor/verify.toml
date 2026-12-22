@@ -25,6 +25,11 @@ generate-diagrams = ["repo=conductor-ai"]
 "pipeline/"   = ["conductor-core", "conductor-cli"]
 ".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
 
+# Warm probes (#4194, #4197): verify-acceptance copies the worktree's cargo target/ into a probe
+# worktree before building there, so a probe doesn't compile the workspace from cold.
+[acceptance]
+probe_copy = ["target"]
+
 # The private-name check (#4195): fails when a tracked file's contents or path holds one of the
 # owner's private repo names or ticket keys. It reads the list from $CONDUCTOR_PRIVATE_NAMES or
 # ~/.conductor/private-names.txt and skips without one, so it only runs on the owner's machine.
