@@ -1,16 +1,14 @@
 //! Which workflows use which pool (#4086): `GET`, `PUT` and `DELETE /api/pool-assignments`.
 //!
-//! The same callers may use them as the pool routes ([`crate::pools`]), which are runkon's: its
-//! checks can't be put in front of a route of conductor's, so [`Guard`] makes them from the same
-//! lists.
+//! The same callers may use them as the pool routes ([`crate::pools`]). The host and origin
+//! checks are runkon-http's, in front of every route ([`crate::checks`]); [`check`] adds the pool
+//! routes' own rule, [`may_call`]: the token, and a change only from this machine.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Query, Request, State};
-use axum::http::uri::Authority;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -25,20 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{unauthorized, BearerToken};
 use crate::error::{ApiError, ErrorResponse};
-use crate::origin::{is_refused, localhost_origins};
-use crate::pools::{
-    foreign_host_message, host_names, host_of, may_call, CallRefusal, NOT_LOCAL_MESSAGE,
-};
+use crate::pools::{may_call, CallRefusal, NOT_LOCAL_MESSAGE};
 use crate::state::AppState;
 
-/// The routes, for a server bound to `bind` and `port` that also answers for `hosts`
-/// (`[web] hosts`) and needs `token` when there is one.
-pub fn router(bind: IpAddr, port: u16, hosts: &[String], token: Option<&str>) -> Router<AppState> {
+/// The routes, which need `token` when there is one.
+pub fn router(token: Option<&str>) -> Router<AppState> {
     let guard = Arc::new(Guard {
-        hosts: host_names(bind, hosts)
-            .filter_map(|host| HostName::parse(&host))
-            .collect(),
-        origins: localhost_origins(port),
         token: token.map(BearerToken::new),
     });
     routes().route_layer(middleware::from_fn_with_state(guard, check))
@@ -57,76 +47,13 @@ fn routes() -> Router<AppState> {
 
 /// What [`check`] lets through.
 struct Guard {
-    hosts: Vec<HostName>,
-    origins: Vec<HeaderValue>,
     token: Option<BearerToken>,
 }
 
-/// A host in lower case, with the port if one is named.
-#[derive(Debug, PartialEq, Eq)]
-struct HostName {
-    name: String,
-    port: Option<u16>,
-}
-
-impl HostName {
-    fn parse(text: &str) -> Option<Self> {
-        if text.contains('@') {
-            return None;
-        }
-        let authority: Authority = text.parse().ok()?;
-        let name = authority.host();
-        let port = match text.strip_prefix(name)? {
-            "" => None,
-            rest => {
-                let port = rest.strip_prefix(':')?;
-                // `parse` alone also takes a `+`.
-                let digits = port.bytes().all(|byte| byte.is_ascii_digit());
-                Some(port.parse().ok().filter(|_| digits)?)
-            }
-        };
-        (!name.is_empty()).then(|| Self {
-            name: name.to_ascii_lowercase(),
-            port,
-        })
-    }
-}
-
-impl Guard {
-    /// Whether the server answers under the host the request names. HTTP/1 names it in `Host`,
-    /// and HTTP/2 in the URI: each that is there must be allowed, and there must be one.
-    fn allows_host(&self, uri: &Uri, headers: &HeaderMap) -> bool {
-        let mut named = headers.get_all(header::HOST).iter();
-        let header = named.next();
-        if named.next().is_some() {
-            return false;
-        }
-        let authority = uri.authority();
-        let in_list = |host: &str| {
-            HostName::parse(host).is_some_and(|host| {
-                self.hosts.iter().any(|allowed| {
-                    allowed.name == host.name
-                        && (allowed.port.is_none() || allowed.port == host.port)
-                })
-            })
-        };
-        (header.is_some() || authority.is_some())
-            && header.is_none_or(|host| host.to_str().is_ok_and(in_list))
-            && authority.is_none_or(|host| in_list(host.as_str()))
-    }
-}
-
-/// Middleware: refuse a request under a foreign host name, a change by a foreign page, a request
-/// without the token and a change from another machine, in this order.
+/// Middleware: refuse a request without the token and a change from another machine, in this
+/// order.
 async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    if !guard.allows_host(request.uri(), headers) {
-        let host = host_of(request.uri(), headers).unwrap_or_default();
-        return forbidden(foreign_host_message(&host));
-    }
-    if is_refused(request.method(), headers, &guard.origins) {
-        return forbidden("a pool change by a page of another origin is refused".to_string());
-    }
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
     match may_call(headers, request.extensions(), reads, guard.token.as_ref()) {
         Ok(()) => {}
@@ -300,76 +227,4 @@ pub async fn unassign(
         assignments::unassign(conn, &config.queue, &query.workflow, repo, query.runs, now)
     })
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn guard(bind: &str, hosts: &[&str]) -> Guard {
-        let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
-        Guard {
-            hosts: host_names(bind.parse().unwrap(), &hosts)
-                .filter_map(|host| HostName::parse(&host))
-                .collect(),
-            origins: localhost_origins(3000),
-            token: None,
-        }
-    }
-
-    fn allows(guard: &Guard, uri: &str, hosts: &[&'static str]) -> bool {
-        let mut headers = HeaderMap::new();
-        for host in hosts {
-            headers.append(header::HOST, HeaderValue::from_static(host));
-        }
-        guard.allows_host(&uri.parse().unwrap(), &headers)
-    }
-
-    /// The cases of runkon's own check, which stands in front of `/api/pools`.
-    #[test]
-    fn only_listed_hosts_are_allowed() {
-        let guard = guard("127.0.0.1", &["mac.example.ts.net", "only.example:8443"]);
-        for host in [
-            "localhost",
-            "LOCALHOST:3000",
-            "127.0.0.1:1",
-            "[::1]:3000",
-            "Mac.Example.TS.net",
-            "mac.example.ts.net:443",
-            "only.example:8443",
-        ] {
-            assert!(allows(&guard, "/x", &[host]), "{host}");
-        }
-        for host in [
-            "",
-            "evil.example",
-            "localhost.evil.example",
-            "only.example",
-            "only.example:1",
-            "localhost:",
-            "localhost:+80",
-            "me@localhost",
-            "localhost/x",
-        ] {
-            assert!(!allows(&guard, "/x", &[host]), "{host}");
-        }
-    }
-
-    #[test]
-    fn every_host_a_request_names_must_be_allowed() {
-        let guard = guard("127.0.0.1", &[]);
-        assert!(!allows(&guard, "/x", &[]), "none is named");
-        assert!(!allows(&guard, "/x", &["localhost", "localhost"]));
-        assert!(allows(&guard, "http://localhost/x", &[]));
-        assert!(!allows(&guard, "http://evil.example/x", &["localhost"]));
-        assert!(!allows(&guard, "http://localhost/x", &["evil.example"]));
-    }
-
-    #[test]
-    fn a_single_bind_address_is_a_host_and_a_wildcard_is_none() {
-        assert!(allows(&guard("10.0.0.5", &[]), "/x", &["10.0.0.5:3000"]));
-        assert!(allows(&guard("fd00::5", &[]), "/x", &["[fd00::5]:3000"]));
-        assert!(!allows(&guard("0.0.0.0", &[]), "/x", &["10.0.0.5:3000"]));
-        assert!(!allows(&guard("0.0.0.0", &[]), "/x", &["0.0.0.0"]));
-    }
 }
