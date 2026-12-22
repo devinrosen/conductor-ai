@@ -92,7 +92,7 @@ with_diagrams() {
     printf '%s\n' "${body}"
     return 0
   fi
-  if printf '%s\n' "${body}" | grep -q '^## Risks and open questions$'; then
+  if grep -q '^## Risks and open questions$' <<< "${body}"; then
     local section_file
     section_file=$(mktemp "${TMPDIR:-/tmp}/pr-body-diagrams.XXXXXX") || {
       printf '%s\n' "${body}"
