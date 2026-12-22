@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# detect-db-migrations.sh and detect-engine-doc-changes.sh: the detect scripts that only
-# conductor-ai's hook-reviewers workflow runs. Excluded from the pipeline base
-# (pipeline/base.toml), with the scripts.
+# detect-engine-doc-changes.sh: the detect script that only conductor-ai's hook-reviewers
+# workflow runs. Excluded from the pipeline base (pipeline/base.toml), with the script.
+# conductor-ai's DB Migrations reviewer is declared in [[review.reviewers]] (#4069), and
+# test-detect-declared-reviewers.sh covers that path.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -14,33 +15,14 @@ commit_file "$repo" conductor-core/src/db/migrations/001_x.sql "select 1;" "A1"
 commit_file "$repo" src/lib.rs "fn x() {}" "A2"
 A=$(git rev-parse HEAD)
 commit_file "$repo" docs/x.md "docs" "B"
-# A commit that is not an ancestor of HEAD.
-git checkout -q -b side main
-commit_file "$repo" side.txt side "side"
-SIDE=$(git rev-parse HEAD)
-git checkout -q feature
 
-ALL="detect-db-migrations.sh detect-engine-doc-changes.sh"
-
-case_begin "detect-db-migrations: full scope sets the marker"
-run_script detect-db-migrations.sh BASE_BRANCH=main
-assert_exit 0; assert_marker has_db_migrations; assert_context_contains "the PR diff against origin/main"
-
-case_begin "detect-db-migrations: SCOPE=full ignores SINCE"
-run_script detect-db-migrations.sh BASE_BRANCH=main SCOPE=full "SINCE=$A"
-assert_exit 0; assert_marker has_db_migrations
+ALL="detect-engine-doc-changes.sh"
 
 case_begin "incremental since A sees only the docs commit: no markers"
 for s in $ALL; do
   run_script "$s" BASE_BRANCH=main SCOPE=incremental "SINCE=$A"
   assert_exit 0; assert_no_markers; assert_context_contains "commits since ${A:0:8}"
 done
-
-case_begin "detect-db-migrations: incremental since a non-ancestor falls back to the full diff"
-run_script detect-db-migrations.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SIDE"
-assert_exit 0; assert_marker has_db_migrations
-assert_context_contains "the PR diff against origin/main"
-assert_stderr_contains "not an ancestor"
 
 case_begin "unset BASE_BRANCH fails"
 for s in $ALL; do
