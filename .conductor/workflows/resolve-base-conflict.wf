@@ -1,6 +1,6 @@
 workflow resolve-base-conflict {
   meta {
-    description = "verify-and-merge: resolve a base conflict found at the start, push the merge and review the whole PR"
+    description = "verify-and-merge: resolve a base conflict found at the start, push the merge, review what changed since the last review and fix a blocking finding once"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
@@ -12,6 +12,12 @@ workflow resolve-base-conflict {
     pr_number      required
     base_branch    required
     conflict_files required
+    // check-pr-ready.sh's rereview_scope and rereview_since with base_conflicts (#4211):
+    // "resolution" ([review] rereview_after_conflict, the default) reviews only what changed
+    // since the last conductor review (rereview_since) in the PR's files; "full" reviews the
+    // whole PR. The defaults keep the full review for a caller that passes neither.
+    rereview_scope default = "full"
+    rereview_since default = ""
   }
 
   call resolve-base-merge {
@@ -26,10 +32,27 @@ workflow resolve-base-conflict {
     env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" CONFLICT_FILES = "{{conflict_files}}" RESTORE_ON_REFUSE = "true" }
   }
 
-  // "full": an agent's resolution and everything the base brought in are reviewed with the PR.
+  // "resolution" (#4211): the agent's resolution and the PR's files the base changed, since
+  // the last review, so code nobody changed isn't reopened; review-pr falls back to the full
+  // review when it can't tell. "full": the resolution and everything the base brought in are
+  // reviewed with the PR.
   call workflow review-pr {
     inputs {
-      scope = "full"
+      scope = "{{rereview_scope}}"
+      since = "{{rereview_since}}"
+    }
+  }
+
+  // One fix round for a blocking finding of that review (#4211): iterate-pr reuses the review
+  // just posted (HEAD is its commit), fixes the findings and reviews the fix. The caller's
+  // recheck then needs an All Clear review on the new head; anything else still refuses.
+  // review-aggregator is review-pr's own step; none of that name runs earlier here.
+  if review-aggregator.has_blocking_findings {
+    // A fix round, not a restart: don't run the repo's hook-at-start (#3879).
+    call workflow iterate-pr {
+      inputs {
+        skip_start_hook = "true"
+      }
     }
   }
 }

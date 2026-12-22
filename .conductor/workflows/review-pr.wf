@@ -11,9 +11,14 @@ workflow review-pr {
     // "auto" (the default, so a review started by hand) reviews the commits since the last
     // conductor review, or the whole PR when there is none, after a rebase or force-push,
     // or when HEAD hasn't moved. "full" reviews the whole PR; "incremental" reviews the
-    // commits since `since`. The resolve-scope step resolves it (#3627).
+    // commits since `since`. "resolution" is the re-review after a base conflict (#4211):
+    // the commits since `since` in the PR's files only (plus files a merge changed by hand),
+    // or the whole PR when that can't be worked out. The resolve-scope step resolves it (#3627).
     scope default = "auto"
     since default = ""
+    // A JSON array of files that limits an incremental review ("" or [] for none): iterate-pr
+    // and quick-fix-pr pass a reused review's limit, so its re-review keeps it (#4211).
+    paths default = ""
     // "false" lists off-diff findings in the review body without filing issues (#3090).
     file_off_diff default = "true"
     // The decisions the user made at ticket-to-pr's plan gate (push-and-pr's
@@ -35,9 +40,11 @@ workflow review-pr {
     run     = ".conductor/scripts/resolve-pr-base"
     retries = 1
   }
-  // Resolve the scope input (auto, full or incremental + since) to full or incremental.
-  // The script exports `scope` and `since`, which overwrite the inputs, so every later
-  // step, hook and the shared review-diff-scope prompt see the resolved value (#3627).
+  // Resolve the scope input (auto, full, incremental or resolution + since) to full or
+  // incremental. The script exports `scope` and `since`, which overwrite the inputs, so every
+  // later step, hook and the shared review-diff-scope prompt see the resolved value (#3627),
+  // and `scope_paths`, the JSON array of files an incremental review is limited to ([] for
+  // none), which the detect steps, the prompt and submit-review honour (#4211).
   // It also exports `review_head`, the commit the reviewers read, which submit-review
   // records as reviewed and compares with the PR head at submit time (#3860).
   // An unknown scope fails here. Never name this step review-*: aggregate-reviews.sh
@@ -45,9 +52,11 @@ workflow review-pr {
   script resolve-scope {
     run = ".conductor/scripts/review-scope"
     env = {
-      PR_NUMBER = "{{pr_number}}"
-      SCOPE     = "{{scope}}"
-      SINCE     = "{{since}}"
+      PR_NUMBER   = "{{pr_number}}"
+      SCOPE       = "{{scope}}"
+      SINCE       = "{{since}}"
+      PATHS       = "{{paths}}"
+      BASE_BRANCH = "{{base_branch}}"
     }
   }
   // The previous conductor review's findings, exported as {{previous_round}}
@@ -91,13 +100,14 @@ workflow review-pr {
   }
   // The detect steps decide which conditional reviewers run. An incremental
   // review (scope + since) decides from the commits since the last review,
-  // not the whole PR (#3252).
+  // not the whole PR (#3252), within scope_paths when it has any (#4211).
   script detect-file-types {
     run = ".conductor/scripts/detect-file-types"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
       SINCE       = "{{since}}"
+      SCOPE_PATHS = "{{scope_paths}}"
     }
   }
   script detect-workflow-changes {
@@ -106,6 +116,7 @@ workflow review-pr {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
       SINCE       = "{{since}}"
+      SCOPE_PATHS = "{{scope_paths}}"
     }
   }
   // The tests the PR removes, renames, moves or flips (#3986), always over the whole PR diff:
@@ -164,6 +175,7 @@ workflow review-pr {
       base_branch = "{{base_branch}}"
       scope       = "{{scope}}"
       since       = "{{since}}"
+      scope_paths = "{{scope_paths}}"
     }
   }
 
@@ -221,6 +233,7 @@ workflow review-pr {
         base_branch    = "{{base_branch}}"
         scope          = "{{scope}}"
         since          = "{{since}}"
+        scope_paths    = "{{scope_paths}}"
         previous_round = "{{previous_round}}"
         user_decisions = "{{user_decisions}}"
         only_reviewers = "{{selected_reviewers}}"
@@ -275,6 +288,7 @@ workflow review-pr {
       BASE_BRANCH            = "{{base_branch}}"
       SCOPE                  = "{{scope}}"
       SINCE                  = "{{since}}"
+      SCOPE_PATHS            = "{{scope_paths}}"
       DRY_RUN                = "{{dry_run}}"
       FILE_OFF_DIFF          = "{{file_off_diff}}"
       TICKET_SOURCE_ID       = "{{ticket_source_id}}"

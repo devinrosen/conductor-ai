@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.1.0
+// Generated from template: prepare-merge v1.2.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -86,12 +86,14 @@ workflow prepare-merge {
     }
   }
 
-  // The base conflicts with the branch (#3869): an agent resolves it, the merge is pushed and the
-  // whole PR is reviewed again, all in resolve-base-conflict so that no step name repeats here.
-  // The recheck needs an All Clear review on the new head: SIGNED_OFF is "false" and there is no
-  // WORKFLOW_RUN_ID, so neither a sign-off nor accepted findings cover the agent's resolution.
-  // AUTO_REREVIEW is off and DEFER_BASE on: one round, and a base that moves again is left to
-  // merge-prepared.
+  // The base conflicts with the branch (#3869): an agent resolves it, the merge is pushed and
+  // reviewed again, all in resolve-base-conflict so that no step name repeats here. The review
+  // covers what changed since the last review in the PR's files (rereview_scope "resolution",
+  // the default of [review] rereview_after_conflict) or the whole PR ("full"), and a blocking
+  // finding gets one iterate-pr round (#4211). The recheck needs an All Clear review on the new
+  // head: SIGNED_OFF is "false" and there is no WORKFLOW_RUN_ID, so neither a sign-off nor
+  // accepted findings cover the agent's resolution. AUTO_REREVIEW is off and DEFER_BASE on: one
+  // round, and a base that moves again is left to merge-prepared.
   if check-pr-ready.base_conflicts {
     call workflow resolve-base-conflict {
       inputs {
@@ -99,6 +101,8 @@ workflow prepare-merge {
         pr_number      = "{{pr_number}}"
         base_branch    = "{{base_branch}}"
         conflict_files = "{{conflict_files}}"
+        rereview_scope = "{{rereview_scope}}"
+        rereview_since = "{{rereview_since}}"
       }
     }
 

@@ -81,17 +81,27 @@
 # that turns out clean takes the base_merged path, and one where the branch already contains the
 # base refuses as before. A real conflict aborts the trial merge, so nothing is committed or
 # pushed, and emits base_conflicts with head_sha (the PR head) and conflict_files (the unmerged
-# paths, at most 20, comma-separated). The workflow then has the resolve-base-merge agent
-# resolve it, pushes the merge, reviews the whole PR, waits for the checks and rechecks with
+# paths, at most 20, comma-separated), rereview_scope and rereview_since (#4211). The workflow
+# then has the resolve-base-merge agent resolve it, pushes the merge and reviews it with
+# review-pr's scope set to rereview_scope: "resolution" (`[review] rereview_after_conflict` in
+# .conductor/pipeline.toml, the default; an unknown value fails, naming the key) reviews only
+# the commits since rereview_since in the PR's files, so a PR file the base didn't touch isn't
+# reopened; "full" reviews the whole PR, and so does a sign-off reply's re-review (#4141), which
+# needs Test Coverage to judge the whole PR. rereview_since is the latest conductor review's
+# commit when it is an ancestor of the PR head, else the PR head. That is the latest review, not
+# only the last approved one: after a review with blocking findings and the PR's own fix
+# commits, diffing from it covers those fixes too and fetch-previous-round carries its
+# findings over, where the PR head would leave the fixes unreviewed. A blocking finding of that
+# review gets one iterate-pr round. Then the workflow waits for the checks and rechecks with
 # AUTO_REREVIEW=false, SIGNED_OFF=false, DEFER_BASE=true, POST_CONFLICT=true and no WORKFLOW_RUN_ID:
-# the full review must be All Clear, a sign_off or accepted findings don't cover the agent's
-# resolution, and a base that moves again is left to sync-base, so there is only one automatic
-# round. A review there that isn't All Clear refuses with that rule and points to iterate-pr, not
+# the review on the new head must be All Clear, a sign_off or accepted findings don't cover the
+# agent's resolution, and a base that moves again is left to sync-base, so there is only one
+# automatic round. A review there that isn't All Clear refuses with that rule and points to iterate-pr, not
 # at a missing run ID (#4210). POST_CONFLICT (true or false, default false) is that mode named
 # outright; any other call that leaves the run ID out still gets the missing-run-ID reason.
-# base_conflicts takes priority over a stale review, needs_rereview and checks_pending (the full
-# review and the wait after the push cover them); every earlier refusal still comes first. Accepted findings
-# refuse a conflict and point to iterate-pr: a full review would raise them again.
+# base_conflicts takes priority over a stale review, needs_rereview and checks_pending (the
+# review since rereview_since and the wait after the push cover them); every earlier refusal still comes first. Accepted findings
+# refuse a conflict and point to iterate-pr: the re-review would raise them again.
 #
 # A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
 # neither do new commits that touch review-pipeline files, because merge-gate.sh asks a person
@@ -130,9 +140,10 @@
 # ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
 # ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
-# check for them), rereview_since (empty unless needs_rereview, and empty for a sign-off finding a
-# person answered), rereview_scope (review-pr's scope input: "full" for a sign-off finding a
-# person answered, otherwise "incremental"), linked_issues (space-separated same-repo issue numbers from
+# check for them), rereview_since (empty unless needs_rereview or base_conflicts, and empty for a
+# sign-off finding a person answered), rereview_scope (review-pr's scope input: "full" for a
+# sign-off finding a person answered, with base_conflicts "resolution" or "full" as above,
+# otherwise "incremental"), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
 # merged_from (#3980): the head before the branch's first merge of the base, read from its
@@ -730,7 +741,7 @@ fi
 # 6. Conflicts. With AUTO_REREVIEW the local merge in step 7 decides (#3869, header).
 GH_CONFLICT=""
 GH_CONFLICT_MSG="PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
-# Whether an agent may resolve a conflict, decided once for step 6 and step 7. A full review of
+# Whether an agent may resolve a conflict, decided once for step 6 and step 7. The review of
 # an agent's resolution would raise the accepted findings again, so they rule it out.
 AGENT_RESOLVES=""
 CONFLICT_SUFFIX=""
@@ -796,7 +807,23 @@ else
       if [ -n "${AGENT_RESOLVES}" ]; then
         # Nothing was committed or pushed: the workflow resolves it on PR_HEAD (#3869).
         MERGED_FROM="${PR_HEAD}" # unless an earlier merge is in the history
-        emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then a full review" "" "${CONFLICT_FILES}"
+        # What the review after the resolution covers (#4211, header): the setting, or the
+        # whole PR for a sign-off reply; since the last review's commit, else the head.
+        if [ -n "${REPLY_REREVIEW}" ]; then
+          CONFLICT_SCOPE=full
+        elif ! CONFLICT_SCOPE=$(review_rereview_after_conflict 2>&1); then
+          fail "${CONFLICT_SCOPE}"
+        fi
+        CONFLICT_SINCE="${PR_HEAD}"
+        if [ -n "${REVIEW_COMMIT}" ] && git merge-base --is-ancestor "${REVIEW_COMMIT}" "${PR_HEAD}" 2>/dev/null; then
+          CONFLICT_SINCE="${REVIEW_COMMIT}"
+        fi
+        if [ "${CONFLICT_SCOPE}" = "full" ]; then
+          CONFLICT_REVIEW="a full review"
+        else
+          CONFLICT_REVIEW="a review of the resolution and the PR's files changed since ${CONFLICT_SINCE:0:7}"
+        fi
+        emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then ${CONFLICT_REVIEW}, and one iterate-pr round on a blocking finding" "${CONFLICT_SINCE}" "${CONFLICT_FILES}" "${CONFLICT_SCOPE}"
         exit 0
       fi
       refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix${CONFLICT_SUFFIX}"

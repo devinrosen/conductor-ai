@@ -5,7 +5,8 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 source "$SCRIPTS/lib-review-delivery.sh"
 
-unset REVIEW_DELIVERY CONDUCTOR_PIPELINE_REPO REVIEW_SKIPPED_REVIEWERS REVIEW_SINCE_LAST_REVIEW REVIEW_COVERAGE
+unset REVIEW_DELIVERY CONDUCTOR_PIPELINE_REPO REVIEW_SKIPPED_REVIEWERS REVIEW_SINCE_LAST_REVIEW REVIEW_COVERAGE \
+  REVIEW_REREVIEW_AFTER_CONFLICT
 
 # The stub gh: `api graphql` prints $GH_STUB_DIR/nodes.json's nodes one per line (what the
 # library's --jq selects); `api --paginate .../reviews` prints reviews.json one per line.
@@ -71,6 +72,39 @@ case "$err" in *".conductor/pipeline.toml"*'"comments"'*) ;; *) fail "message do
 printf '%s\n' '[review]' 'delivery = ""' > "$d/.conductor/pipeline.toml"
 assert_eq "ERR" "$(delivery_in "$d")" "empty value"
 assert_eq "ERR" "$(REVIEW_DELIVERY=formal delivery_in "$d")" "bad env value"
+
+# rereview_in DIR — review_rereview_after_conflict's output with DIR as the cwd ("ERR" when it
+# fails) (#4211).
+rereview_in() {
+  (cd "$1" && review_rereview_after_conflict 2>/dev/null) || echo ERR
+}
+
+case_begin "rereview_after_conflict: the default is resolution"
+d=$(scratch_dir)
+assert_eq "resolution" "$(rereview_in "$d")" "no file"
+mkdir -p "$d/.conductor"
+printf '%s\n' 'base = "0.40.0"' '[review]' 'delivery = "comment"' > "$d/.conductor/pipeline.toml"
+assert_eq "resolution" "$(rereview_in "$d")" "[review] without the key"
+
+case_begin "rereview_after_conflict: the file's value, the repo fallback and the env"
+d=$(scratch_dir)
+mkdir -p "$d/.conductor"
+printf '%s\n' '[review]' 'rereview_after_conflict = "full"   # the whole PR' > "$d/.conductor/pipeline.toml"
+assert_eq "full" "$(rereview_in "$d")" "worktree file"
+assert_eq "resolution" "$(REVIEW_REREVIEW_AFTER_CONFLICT=resolution rereview_in "$d")" "env wins"
+d=$(scratch_dir)
+repo=$(scratch_dir)
+printf '%s\n' '[review]' "rereview_after_conflict = 'full'" > "$repo/pipeline.toml"
+assert_eq "full" "$(CONDUCTOR_PIPELINE_REPO="$repo" rereview_in "$d")" "repo fallback"
+
+case_begin "rereview_after_conflict: a bad value fails and names the key and the value"
+d=$(scratch_dir)
+mkdir -p "$d/.conductor"
+printf '%s\n' '[review]' 'rereview_after_conflict = "partial"' > "$d/.conductor/pipeline.toml"
+assert_eq "ERR" "$(rereview_in "$d")" "bad value"
+err=$( (cd "$d" && review_rereview_after_conflict) 2>&1 >/dev/null)
+case "$err" in *"[review] rereview_after_conflict"*'"partial"'*) ;; *) fail "message doesn't name the key and value: $err" ;; esac
+assert_eq "ERR" "$(REVIEW_REREVIEW_AFTER_CONFLICT=whole rereview_in "$d")" "bad env value"
 
 # node ID DBID MINIMIZED AT LOGIN TYPENAME ASSOC BODY — a GraphQL issue comment node.
 node() {

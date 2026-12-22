@@ -165,11 +165,14 @@ workflow iterate-pr {
       }
     }
 
+    // paths is review-scope's review_paths: a reused re-review after a base conflict keeps
+    // its file limit, so a later round doesn't pull in the base's files (#4211).
     unless review-scope.reuse_review {
       call workflow review-pr {
         inputs {
           scope = "{{review_scope}}"
           since = "{{review_since}}"
+          paths = "{{review_paths}}"
           plan_decisions = "{{plan_decisions}}"
         }
       }
@@ -355,6 +358,7 @@ workflow iterate-pr {
             inputs {
               scope = "{{review_scope}}"
               since = "{{review_since}}"
+              paths = "{{review_paths}}"
               plan_decisions = "{{plan_decisions}}"
               only_reviewers = "{{only_reviewers}}"
             }
