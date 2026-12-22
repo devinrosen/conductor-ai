@@ -260,6 +260,16 @@ fn remap(
     }
     // The view doesn't show how often `merge-prepared` sent it back; a command keeps the count.
     mapped.payload.prepared_again = item.payload.prepared_again;
+    // A person's command that took it out of its park (a retry or an approve) starts the
+    // runner's own retries after a transient GitHub error over, and drops a retry still waiting:
+    // the person's runs now (#4265). Any other command keeps both.
+    if item.park.is_some() && mapped.park.is_none() {
+        mapped.payload.transient_retries = 0;
+        mapped.payload.transient_retry_at = None;
+    } else {
+        mapped.payload.transient_retries = item.payload.transient_retries;
+        mapped.payload.transient_retry_at = item.payload.transient_retry_at.clone();
+    }
     // Nor whose the conflict with its base is (#4218). A retry from a park in the merge lane
     // into `prepare` makes it the new `prepare-merge` run's, so no base check parks it again
     // before that run completes.

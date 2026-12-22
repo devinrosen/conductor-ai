@@ -10,6 +10,7 @@ conductor workflow run verify-and-merge <repo> <worktree> --input wait_for_check
 conductor workflow run verify-and-merge <repo> <worktree> --input sign_off=true   # accept a COMMENT review (a withheld approval) without a gate
 conductor workflow run verify-and-merge <repo> <worktree> --input ask_sign_off=true   # ask about a COMMENT review at the gate, as the queue does
 conductor workflow run verify-and-merge <repo> <worktree> --input auto_fix=false   # stop after a failed verification without a fix attempt, as before
+conductor workflow run verify-and-merge <repo> <worktree> --input person_note="<note>" --input note_prompt="<gate prompt>"   # first fix the PR from a rejected gate's note
 ```
 
 The [milestone queue](../queue.md) runs it for each approved item, one at a time per repo and base, only in a repo whose pipeline base has no `merge-prepared`. Since conductor 0.40.0 (#4217) the queue runs the two parts as separate runs instead: `prepare-merge` off the merge lane (state `preparing`), then `merge-prepared` in the lane (state `merging`); see [Preparing off the merge lane](../queue.md#preparing-off-the-merge-lane). It passes `ask_sign_off=true` when the workflow has that input, and `sign_off=true` after `conductor queue approve`, to `prepare-merge` or to the one-run `verify-and-merge`.
@@ -26,7 +27,7 @@ Since template 2.0.0 (#4216) verify-and-merge is a wrapper around two workflows,
    - **The base moved and merges without conflict:** it pushes the merge and runs the `[[test_when]]` suites the incoming base touches (`merged-base-suites`), `verify` (verify.sh, which runs the checks and the suites the PR's own diff matches) and the CI wait (`wait-for-merged-checks`) on the merged head, but not `verify-acceptance`. Then it posts and merges.
    - **Otherwise it doesn't merge,** and ends without failing, with a `prepare_again` output from `prepared-outcome`: `prepare_again` (`"true"`), `reason`, `files` (the conflicting files) and `checks` (the failing suites and checks). The reasons are `conflict` (the base conflicts, or a merge of the base on the branch holds changes made by hand; nothing new is pushed), `failed_after_base` (a suite, `verify` or a required check fails on the merged head, whatever caused it), `checks_failed` (after a refused merge, a required check fails or doesn't finish, below), `head_moved` (the PR has commits that weren't prepared, or was rebased or force-pushed) and `not_prepared` (the PR has no readable record).
    - **The merge is refused while required checks are still pending (#4269):** `squash-merge`'s own read finds one not green, or GitHub refuses the merge because "the base branch policy prohibits the merge". It merges nothing and emits `merge_refused`. `merge-prepared` then waits for the checks again (`wait-for-refused-checks`), runs `prepared-outcome` a second time and, when they pass, retries the merge once (`retry-squash-merge`). A check that fails or doesn't finish before the timeout ends with `prepare_again`, `checks_failed`.
-3. **`verify-and-merge`** calls `prepare-merge` with its six inputs, then `merge-prepared`. When that ends with `prepare_again`, it stops with the reason (`stop-prepare-again`): `not merged: <base> moved and conflicts with the branch in: …; run verify-and-merge again to prepare it again`. The milestone queue runs the two parts as separate runs and starts a new `prepare-merge` on `prepare_again` itself.
+3. **`verify-and-merge`** calls `prepare-merge` with its eight inputs, then `merge-prepared`. When that ends with `prepare_again`, it stops with the reason (`stop-prepare-again`): `not merged: <base> moved and conflicts with the branch in: …; run verify-and-merge again to prepare it again`. The milestone queue runs the two parts as separate runs and starts a new `prepare-merge` on `prepare_again` itself.
 
 **A behaviour change:** before 2.0.0, a base that conflicted after the gate was resolved by an agent, reviewed and verified again in the same run, and a suite failure after the gate stopped the run. Both now stop with "prepare again", and a new run prepares the PR again, with its fix and, when needed, a person.
 
@@ -42,6 +43,10 @@ The steps up to `record-prepared` are `prepare-merge`'s, the rest `merge-prepare
 | `review-pr` | Only on `needs_rereview`: an incremental review (`scope=incremental`, `since=<last reviewed commit>`) of the commits since the last review, and whether each blocking finding of that review is fixed; or, for [a sign-off finding a person answered](#a-sign-off-finding-a-person-answered), a review of the whole PR (`scope=full`). No triage or fixing. |
 | `wait-for-rereview-checks` | Only on `needs_rereview`: `wait-for-pr-checks.sh` again, on the new head. |
 | `recheck-after-rereview` | Only on `needs_rereview`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it needs an All Clear review on the new head. |
+| `note-fix` | `acceptance-fix.sh` with `STAGE=note`: emits `fix_from_note` when the `person_note` input is set (see [Fixing from a person's note](#fixing-from-a-persons-note)). It only reads the input. |
+| `fix-failed-verification` (note) | Only on `note-fix.fix_from_note`: the same workflow as after a failed verification, with `first_verification` = `note_prompt` and `person_note`. |
+| `wait-for-note-fix-checks` | Only on `note-fix.fix_from_note`: `wait-for-pr-checks.sh` on the fixed head. |
+| `recheck-after-note-fix` | Only on `note-fix.fix_from_note`: `check-pr-ready` again, with `AUTO_REREVIEW=false`, `WAIT_FOR_CHECKS=false` and `DEFER_BASE=true`, so the review of the fix must be All Clear. Its `head_sha` is the new head for the steps after it. |
 | `resolve-base-conflict` | Only on `check-pr-ready.base_conflicts` (see "A conflict at the start"): a workflow that runs the `resolve-base-merge` agent, `push-base-merge` and `review-pr` of what changed since the last review in the PR's files (or of the whole PR with `[review] rereview_after_conflict = "full"`). `prepare-merge` then runs one `iterate-pr` round when that review has a blocking finding. |
 | `wait-for-start-conflict-checks` | Only on `check-pr-ready.base_conflicts`: `wait-for-pr-checks.sh` on the resolved head. |
 | `recheck-after-start-conflicts` | Only on `check-pr-ready.base_conflicts`: `check-pr-ready` again, with `AUTO_REREVIEW=false`, `WAIT_FOR_CHECKS=false`, `SIGNED_OFF=false`, `DEFER_BASE=true`, `POST_CONFLICT=true` and no `WORKFLOW_RUN_ID`, so the review must be All Clear on the resolved head (or on the head the fix round pushed). A review that isn't refuses with that rule: after a conflict an agent resolved, the review on the resolved head must be All Clear; earlier acceptances don't count. Run `iterate-pr` to fix or answer the findings. |
@@ -152,6 +157,22 @@ Limits:
 - **Cost:** one agent run (Sonnet), `verify`, an incremental review and a second `verify-acceptance`, which costs about as much as a new run's. It saves the wait for a person and a new start.
 
 With `auto_fix=false`, `post-verification` refuses a failed verification as before. A copy of the workflow without the input behaves the same, because an unfilled `AUTO_FIX` counts as off. A workflow dry run skips script steps, so `post-verification` neither refuses nor sets `try_fix`; the block is covered by the fixture tests and static validation, and the two child workflows' smokes are skipped for their required inputs.
+
+### Fixing from a person's note
+
+When a person rejects the `human_review` gate with a note saying what to change, the next run can make that change itself (`prepare-merge` 1.3.0, `verify-and-merge` 2.1.0, #4251). The milestone queue starts it for `conductor queue retry <ticket> --fix-from-note` ([the queue's side](../queue.md#fixing-from-a-gates-note)). The inputs:
+
+- `person_note`: the person's note. Empty (the default), blank or the unfilled placeholder means no fix.
+- `note_prompt`: the gate's prompt, the criterion and what was tried. The queue reads both from the rejected gate step of the earlier run.
+
+`verify-and-merge` passes both to `prepare-merge`. There, after the conflict block and before the device stage, `note-fix` emits `fix_from_note` for a note, and the run calls `fix-failed-verification` with `first_verification` = `note_prompt` and `person_note`:
+
+- **The agent.** `fix-acceptance` gets the gate's prompt and the note, and the note is the instruction that wins: it makes the change the note asks for, and only that. All the other rules stay: one attempt, a small fix, nothing under `.conductor/` or `.github/`, no weakened test.
+- **A decline stops the run.** With `PERSON_NOTE`, `check-acceptance-fix` refuses every decline with `the fixing agent made no fix for the person's note at human_review (<reason>): <summary>`, including `unclear`: the person already answered at the gate, so there is no `accept_unverified` route. It puts the checkout back on the PR head and pushes nothing. In the queue the item is failed again with that reason.
+- **The push and the link.** `push-acceptance-fix` pushes and posts a comment with the marker `<!-- conductor-note-fix -->`: `Fix for the note on <link to the gate's comment>: <short sha>`, the head line, the note quoted, then the fixes, the changed tests and the commits. The gate's comment is the trusted `record-gate-answer` comment whose marker has `decision=rejected` and the note's checksum, else the newest rejected one; without one the line says `Fix for the note at the gate (#<pr>)`. A resume doesn't post it twice.
+- **Then a normal run.** The incremental `review-pr` reviews the new commits, `wait-for-note-fix-checks` waits for CI and `recheck-after-note-fix` needs an All Clear review on the new head. The rest of the run is as usual on that head: the device stage, `verify-acceptance` of every criterion (with one fix after a failure), and the gate again when a criterion still needs a person.
+
+A dry run passes no note, so `note-fix` emits nothing and the block is skipped; the fixture tests cover it.
 
 ### A criterion the fix can't prove
 

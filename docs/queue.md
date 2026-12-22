@@ -654,7 +654,7 @@ host that answers their questions about tickets.
 | the pools: who has a place, who waits, in which order | which pool a run uses and how big it is |
 | starting a phase's run once, counting failed starts, resuming a suspended or dead run | whether an item may start (blockers, usage, the base), its worktree and its inputs |
 | moving an item on when its run ends | what the end of a run means: approved, already fixed, failed, needs a sign-off |
-| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks |
+| `queue retry --after` | the base merge before it, merges made outside the queue, `queue hold`, being-fixed marks, the rules of `hold_merge`, the base checks, the retries of a merge that failed on a transient GitHub error |
 
 An item goes through up to four **phases**, each with a workflow run of its own:
 
@@ -718,7 +718,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    GitHub, so it runs at most once a minute.
 2. **Dependents.** Re-derives which queued items depend on one that failed, needs a sign-off or is
    already fixed, and makes them wait behind it (see [Failures and retry](#failures-and-retry)).
-3. **Waits that are over.** Brings the new base into the worktree of an item whose
+3. **Waits that are over.** Runs the merge again of an item that failed on a transient GitHub
+   error once its retry time came ([A transient GitHub error](#a-transient-github-error)), brings
+   the new base into the worktree of an item whose
    `queue retry --after` is due, releases or ends the merge holds
    ([Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)),
    ends the being-fixed marks that ran out, with a notification each, and holds the PRs a person
@@ -1295,7 +1297,9 @@ items keep starting.
 **Notification.** A failure, a sign-off or an already-fixed item fires `queue.item_parked` ([notification
 hooks](notification-hooks.md)) with the repo, ticket, PR number and URL, the reason, the
 failing `run_id` and `failed_step`, `sign_off_needed`, and the `dependents` that now wait on it.
-Dependents get none of their own, so one failure doesn't page five times. It is deduped on the
+Dependents get none of their own, so one failure doesn't page five times. A merge the runner retries
+itself after a transient GitHub error fires none until its last failure parks it for a person
+([A transient GitHub error](#a-transient-github-error)). It is deduped on the
 item, the run and the time it stopped, so a restarted runner doesn't announce it twice. An item that
 shows as `sign-off` fires the same event with `sign_off_needed` true; a sign-off asked at the merge's
 gate fires `gate.waiting` instead (see [Sign-off](#sign-off)). An already-fixed item fires it with
@@ -1316,13 +1320,17 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   can't be started fails the item again with the reason, after the same 3 attempts.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
+- An item whose merge stopped at the `human_review` gate a person rejected with a note is fixed
+  from the note with `--fix-from-note` (see [Fixing from a gate's note](#fixing-from-a-gates-note)).
+  Without it, it runs the merge again as above.
 - An already-fixed item is closed with `--close-as-fixed` (see [Already fixed](#already-fixed)).
   Without it, or with `--start-over`, it starts over.
 - An item that only waits is refused (retry the item it waits on, which the message names), and
   so is one waiting for a sign-off (`queue approve`) and one that didn't fail. A refusal changes
   nothing, and of two retries at once only the first takes effect.
 - A retry of an item marked as being fixed ends the mark. `--after <ticket>` makes any of these
-  retries but `--close-as-fixed` wait for another item to merge first (next section).
+  retries but `--close-as-fixed` and `--fix-from-note` wait for another item to merge first
+  (next section).
 
 The retried item's dependents go back to `pending` and become `ready` once it merges.
 
@@ -1332,7 +1340,8 @@ have an `action`, a `from_step` and a `description` for a person, the recommende
 
 | The item | `options` |
 |---|---|
-| failed in the merge (`merge`) | `merge_again`: run the merge checks again |
+| failed in the merge (`merge`) at the `human_review` gate a person rejected with a note | `fix_from_note`, then `merge_again` |
+| failed in the merge (`merge`), otherwise | `merge_again`: run the merge checks again |
 | failed in its run, which can be resumed | `resume` from the step it stopped at, then `start_over` |
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
 | already fixed | `close_as_fixed`, then `start_over` |
@@ -1342,12 +1351,93 @@ have an `action`, a `from_step` and a `description` for a person, the recommende
 afresh, so one at `workflow:iterate-pr` repeats the review rounds, but keeps the plan and the
 implementation.
 
+#### Fixing from a gate's note
+
+When a person rejects the `human_review` gate of `prepare-merge` (or `verify-and-merge`) with a
+note saying what to change, `merge_again` would only stop at the same gate on the same head. So
+the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue retry <ticket>
+--fix-from-note`, `conductor_queue_retry` with `action` `fix_from_note` and `POST
+/api/queue/{item_id}/retry` with `{"action":"fix_from_note"}` do it:
+
+- The item goes back to `approved`, as for `merge_again`, and the runner starts `prepare-merge`
+  again (`verify-and-merge` in a repo without the split) with two more inputs: `person_note`, the
+  person's note, and `note_prompt`, the gate's prompt (the criterion and what was tried). The
+  runner reads both from the rejected gate step of the item's last merge run, when it launches the
+  run, so the note isn't stored anywhere else. The run after that one is a plain one again.
+- Before its checks, `prepare-merge` makes one fix round for the note with
+  `fix-failed-verification`: its agent gets the gate's prompt and the note as the instruction that
+  wins, and the fix is built, tested, pushed and reviewed. The push posts a PR comment, `Fix for
+  the note on <link to the gate's comment>: <short sha>`, with the note quoted. Then the run is a
+  normal merge on the new head: every criterion is verified again, and the gate asks the person
+  again if a criterion still needs them ([details](workflow/verify-and-merge.md#fixing-from-a-persons-note)).
+- When the agent declines (the note asks for a design decision, or for something outside the
+  PR), the run stops with its reason and pushes nothing. The item is failed again with that
+  reason, and `merge_again` is offered as before.
+- **No note means no action.** A rejection without a note, or with only whitespace, doesn't offer
+  `fix_from_note`, and asking for it is refused with "the rejection has no note to fix from". So
+  is asking for it on an item that didn't fail in its merge.
+- `--after` doesn't go with it: retry it with `--fix-from-note` once the other item merged.
+- A repo whose pipeline base is older than the `person_note` input (`prepare-merge` 1.3.0,
+  `verify-and-merge` 2.1.0) can't take it: the launch fails the item again with
+  `<workflow> has no person_note input`. Fix the PR by hand and retry with `merge_again`.
+
+A bare `conductor queue retry` of such an item still runs the merge again: it never starts an
+agent round nobody asked for.
+
 **From the app.** `POST /api/queue/{item_id}/retry` in `conductor-web` does the same retry, from
 localhost only, like a gate answer. Without a body it does what `queue retry` does. With an option's
 `action` and `from_step` it does that, or refuses when it no longer applies
 ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
 retry: the runner, which has to be running on the Mac, starts it. `close_as_fixed` is the
 exception: it closes the issue and the item at once.
+
+### A transient GitHub error
+
+A brief GitHub outage shouldn't stop a milestone until someone notices (#4265). Two layers ride
+one out.
+
+**In the scripts.** The pipeline's `gh` calls go through `gh_retry` (`lib-gh-retry.sh`), which tries
+a failed call again when its error looks transient. A GitHub server error (an HTTP 5xx, "No server
+is currently available", bad gateway, service unavailable) is tried again after 2, 5, 10, 20, 30, 30
+and 30 seconds, about 2 minutes in all (`GH_RETRY_5XX_DELAYS`). Any other transient error (a
+timeout, an HTTP 429, a rate limit, a network error) keeps 2, 5 and 10 seconds (`GH_RETRY_DELAYS`).
+When it gives up on a transient error, it writes one line to stderr after the error:
+
+```
+gh-retry: gave up on a transient error after <n> tries (<s>s): <first line of the error>
+```
+
+The script's own error, and so the parked reason, stays as it was. A script that keeps `gh`'s
+stderr in a file passes this line on to its own stderr.
+
+**In the runner.** When a run of the merge lane (`verify-and-merge`, `prepare-merge` or
+`merge-prepared`) fails and its failed step's stderr log (the one `conductor_get_step_log` returns)
+has that line, the runner retries the merge itself, as `queue retry --action merge_again` would:
+
+- after **3 minutes** the first time, and **6 minutes** the second;
+- at most **twice** since a person last retried or approved the item. The next such failure parks
+  it for a person, and so does any failure without the line, at once, as before.
+
+While it waits, the item is parked with its reason, but asks no person:
+
+| `queue status` | |
+|---|---|
+| STATE | `retrying` |
+| `wait` | `{"resource": {"kind": "transient_retry", "at": "<the next try, RFC 3339>"}}` |
+| `needs_person` | false, with no `person_request`, and no `queue.item_parked` notification |
+| `display` | `Retrying soon`, stage `approved`, tone `info`, icon `clock` |
+| WAITS ON | `a transient GitHub error: the merge runs again at <HH:MM>` |
+
+Its dependents wait behind it, and `queue wait` and `queue.empty` count it as left to run.
+`queue retry` runs the merge at once instead, and starts the count over. The runner's own retry
+waits for a [pause](#pause-and-resume) that holds merges, as any merge does.
+
+When a failure after an automatic retry parks the item for a person, its reason is the original one
+followed by ` (retried automatically 2 times after a transient GitHub error)` (`1 time` when the
+second try failed for another reason).
+
+The count and the time are kept in the runkon item's payload (`transient_retries`,
+`transient_retry_at`), so they needed no migration.
 
 ### Retry after another item, and being fixed
 

@@ -103,7 +103,14 @@ pub fn script_stderr_block(step: &WorkflowRunStep, hint: &str, indent: &str) -> 
     Some(out)
 }
 
-fn stderr_tail(log: &str) -> Option<Vec<String>> {
+/// The start of the line `.conductor/scripts/lib-gh-retry.sh` writes to stderr when it gives up
+/// on a gh error that looks transient (a GitHub 5xx, a timeout, a rate limit). The queue
+/// runner retries a merge whose failed step logged it (#4265). Keep it in step with
+/// `GH_RETRY_GAVE_UP_MARKER` in that script.
+pub const GH_RETRY_GAVE_UP_MARKER: &str = "gh-retry: gave up on a transient error";
+
+/// Every non-empty line of a script step log's stderr section, oldest first.
+fn stderr_lines(log: &str) -> Vec<&str> {
     let mut in_stderr = false;
     let mut lines: Vec<&str> = Vec::new();
     for line in log.lines() {
@@ -114,6 +121,32 @@ fn stderr_tail(log: &str) -> Option<Vec<String>> {
             _ => {}
         }
     }
+    lines
+}
+
+/// True when a line of `text` starts with [`GH_RETRY_GAVE_UP_MARKER`].
+fn has_gave_up_line<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    lines.any(|l| l.trim_start().starts_with(GH_RETRY_GAVE_UP_MARKER))
+}
+
+/// True when a failed step's stderr has gh_retry's gave-up line: the whole stderr section of
+/// the step's log (`output_file`), or, for a step without a readable log, its `result_text`.
+/// A line only in the log's stdout section doesn't count. False when nothing is readable.
+pub fn step_gave_up_on_transient(step: &WorkflowRunStep) -> bool {
+    if let Some(contents) = step
+        .output_file
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+    {
+        return has_gave_up_line(stderr_lines(&contents).into_iter());
+    }
+    step.result_text
+        .as_deref()
+        .is_some_and(|t| has_gave_up_line(t.lines()))
+}
+
+fn stderr_tail(log: &str) -> Option<Vec<String>> {
+    let lines = stderr_lines(log);
     if lines.is_empty() {
         return None;
     }
@@ -354,6 +387,59 @@ mod tests {
         step.role = "actor".into();
         assert!(script_stderr_excerpt(&step).is_none());
         std::fs::remove_file(path.unwrap()).ok();
+    }
+
+    // --- step_gave_up_on_transient ---
+
+    fn gave_up_line() -> String {
+        format!("{GH_RETRY_GAVE_UP_MARKER} after 8 tries (127s): HTTP 503: No server is currently available")
+    }
+
+    #[test]
+    fn gave_up_found_in_the_stderr_section() {
+        let log = format!(
+            "{STDERR_HEADER}\nHTTP 503: x\n{}\nverify-and-merge: could not read the comments\n{STDOUT_HEADER}\nnoise\n",
+            gave_up_line()
+        );
+        let (step, path) = script_step(Some(&log));
+        assert!(step_gave_up_on_transient(&step));
+        std::fs::remove_file(path.unwrap()).ok();
+    }
+
+    #[test]
+    fn gave_up_not_found_without_the_line() {
+        let log = format!("{STDERR_HEADER}\nHTTP 404: Not Found\nverify-and-merge: no PR\n");
+        let (step, path) = script_step(Some(&log));
+        assert!(!step_gave_up_on_transient(&step));
+        std::fs::remove_file(path.unwrap()).ok();
+    }
+
+    #[test]
+    fn gave_up_in_stdout_only_does_not_count() {
+        let log = format!(
+            "{STDERR_HEADER}\nverify-and-merge: failed\n{STDOUT_HEADER}\n{}\n",
+            gave_up_line()
+        );
+        let (mut step, path) = script_step(Some(&log));
+        // A log was read, so the result text isn't consulted.
+        step.result_text = Some(gave_up_line());
+        assert!(!step_gave_up_on_transient(&step));
+        std::fs::remove_file(path.unwrap()).ok();
+    }
+
+    #[test]
+    fn gave_up_without_a_log_falls_back_to_the_result_text() {
+        let (mut step, _) = script_step(None);
+        assert!(!step_gave_up_on_transient(&step));
+        step.result_text = Some(format!(
+            "Script 'read-prepared' exited with code 1\n{}",
+            gave_up_line()
+        ));
+        assert!(step_gave_up_on_transient(&step));
+        step.output_file = Some("/nonexistent/conductor-test.log".into());
+        assert!(step_gave_up_on_transient(&step));
+        step.result_text = Some("verify-and-merge: could not read".into());
+        assert!(!step_gave_up_on_transient(&step));
     }
 
     #[test]

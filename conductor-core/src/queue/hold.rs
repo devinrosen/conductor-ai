@@ -209,8 +209,15 @@ pub(super) fn target_status(target: Option<&QueueItem>, now: DateTime<Utc>) -> T
         Some(ParkKind::AlreadyFixed) => TargetStatus::NeedsPerson(PersonNeed::AlreadyFixed),
         Some(ParkKind::NotReady) => TargetStatus::NeedsPerson(PersonNeed::NotReady),
         // Being fixed, waiting behind another item, held for a person to merge, settling before
-        // its re-check (#4220), or unfinished.
-        Some(ParkKind::BeingFixed | ParkKind::Waiting | ParkKind::Held | ParkKind::Settling)
+        // its re-check (#4220), waiting for the runner's retry of its merge (#4265), or
+        // unfinished.
+        Some(
+            ParkKind::BeingFixed
+            | ParkKind::Waiting
+            | ParkKind::Held
+            | ParkKind::Settling
+            | ParkKind::TransientRetry,
+        )
         | None => TargetStatus::Waiting,
     }
 }

@@ -113,8 +113,11 @@ pub fn person_request(
             None,
         ),
         // A person merges its PR (#3920), which needs nothing from the queue: no request. A
-        // settling item (#4220) waits for the runner's re-check, not for a person.
-        ParkKind::Waiting | ParkKind::Held | ParkKind::Settling => return None,
+        // settling item (#4220) waits for the runner's re-check, and a retrying one (#4265) for
+        // the runner's retry of its merge, not for a person.
+        ParkKind::Waiting | ParkKind::Held | ParkKind::Settling | ParkKind::TransientRetry => {
+            return None
+        }
     };
     Some(PersonRequest::new(
         kind,

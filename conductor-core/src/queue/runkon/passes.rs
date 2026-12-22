@@ -7,21 +7,23 @@
 //! 1. An item parked at merge whose PR a person merged is done (#3880), and a held one whose PR
 //!    was closed is a failed merge (#3920).
 //! 2. The items behind a parked one say so, or stop saying it.
-//! 3. A `retry --after` whose other item is done gets the new base in its worktree (#3877).
+//! 3. A merge that failed on a transient GitHub error runs again once its retry time came
+//!    (#4265), as `queue retry --action merge_again` would.
+//! 4. A `retry --after` whose other item is done gets the new base in its worktree (#3877).
 //!    runkon releases the retry itself.
-//! 4. A `queue hold` is released or ended (#3933).
-//! 5. A being-fixed mark that ran out is announced again (#3877).
-//! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
-//! 7. The base checks after a merge go on (#3934). Before them, about once a minute, the head
+//! 5. A `queue hold` is released or ended (#3933).
+//! 6. A being-fixed mark that ran out is announced again (#3877).
+//! 7. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
+//! 8. The base checks after a merge go on (#3934). Before them, about once a minute, the head
 //!    of each base that has `prepared` items is read from `origin`, and a new one queues the
 //!    same checks (#4218): a direct push or a hand merge changes the base too.
-//! 8. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
-//! 9. Each approved item goes to the phase its repo merges with (#4217): `prepare` where the
-//!    pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An item
-//!    stored before the `prepare` phase is moved into it. A PR that `merge-prepared` sent back
-//!    goes back to `prepare`, should the host not have moved it as it parked.
+//! 9. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
+//! 10. Each approved item goes to the phase its repo merges with (#4217): `prepare` where the
+//!     pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An
+//!     item stored before the `prepare` phase is moved into it. A PR that `merge-prepared` sent
+//!     back goes back to `prepare`, should the host not have moved it as it parked.
 //!
-//! After it: the approved items are put in their phase again (9), as the poll moves items on,
+//! After it: the approved items are put in their phase again (10), as the poll moves items on,
 //! then base checks are queued for the merges it recorded, what the poll found of each item's
 //! blockers is stored for the readers that may not ask GitHub, and the two notices about the whole
 //! queue go out. The runner's notes for `queue status` are written last.
@@ -57,6 +59,7 @@ use crate::queue::runner::{
     closed_unmerged, empty_summary, merge_hold, outside_end, read_notes, unreadable_merge_holds,
     write_notes, Outside, RunnerNotes, READINESS_EVERY,
 };
+use crate::queue::transient_retry;
 use crate::queue::{
     item_left_to_run, item_worktree, park_kind_at, IssueCloser, ItemHold, ParkKind, ParkedFrom,
     QueueItem, QueueState,
@@ -274,7 +277,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 10] = [
+        let before: [(&str, Pass); 11] = [
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -282,6 +285,10 @@ impl QueueDriver {
             (
                 "updating the items that wait behind another",
                 Self::reconcile,
+            ),
+            (
+                "retrying the merges a GitHub error failed",
+                Self::retry_transient_failures,
             ),
             (
                 "preparing the retries that wait for another item",
@@ -644,6 +651,95 @@ impl QueueDriver {
                 p.hold_ended = ended.clone();
             }
         })
+    }
+
+    /// Run again the merge of each item that failed on a transient GitHub error, once its retry
+    /// time came (#4265): the `merge_again` a person would run, without asking one. An item a
+    /// person retried or removed meanwhile only loses the time. A retry runkon refuses leaves
+    /// the item parked for a person, and announces it.
+    ///
+    /// A paused queue holds the merge the retry queues, as it holds any other.
+    fn retry_transient_failures(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        _report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        for (item, view) in snapshot.pairs() {
+            let Some(at) = item.payload.transient_retry_at.as_deref() else {
+                continue;
+            };
+            // An unreadable time is due: the item mustn't wait for ever.
+            if crate::usage::parse_time(at).is_some_and(|t| t > now) {
+                continue;
+            }
+            // What the update did: `Some(Ok)` retried it, `Some(Err)` was refused by runkon.
+            let outcome: std::cell::RefCell<Option<std::result::Result<(), String>>> =
+                std::cell::RefCell::new(None);
+            let updated = host.update(&item.id, |item| {
+                *outcome.borrow_mut() = None;
+                if item.payload.transient_retry_at.is_none() {
+                    return Ok(Vec::new());
+                }
+                if !item.is_parked() {
+                    item.payload.transient_retry_at = None;
+                    return Ok(Vec::new());
+                }
+                let before = item.clone();
+                match item.retry(RetryOption::RunPhaseAgain, now) {
+                    Ok(events) => {
+                        item.payload.transient_retry_at = None;
+                        *outcome.borrow_mut() = Some(Ok(()));
+                        Ok(events)
+                    }
+                    Err(e) => {
+                        *item = before;
+                        item.payload.transient_retry_at = None;
+                        *outcome.borrow_mut() = Some(Err(e.to_string()));
+                        Ok(Vec::new())
+                    }
+                }
+            })?;
+            let label = view.label();
+            let e = match outcome.into_inner() {
+                None => continue,
+                Some(Ok(())) => {
+                    tracing::info!(
+                        "queue: {label}: running its merge again after a transient GitHub error"
+                    );
+                    continue;
+                }
+                Some(Err(e)) => e,
+            };
+            tracing::warn!(
+                "queue: {label}: the retry after a transient GitHub error was refused: {e}"
+            );
+            let Some(updated) = updated.filter(|i| i.is_parked()) else {
+                continue;
+            };
+            let behind: Vec<String> = snapshot
+                .views
+                .iter()
+                .filter(|v| v.parked_on.as_deref() == Some(view.id.as_str()))
+                .map(QueueItem::label)
+                .collect();
+            let shown = host.view(conn, &updated)?;
+            let reason = transient_retry::with_retry_note(
+                shown.parked_reason.as_deref().unwrap_or_default(),
+                updated.payload.transient_retries.saturating_sub(1),
+            );
+            host.announce_park(
+                conn,
+                &shown,
+                &reason,
+                updated.park.as_ref().and_then(|p| p.reason.run_id()),
+                None,
+                &behind,
+            );
+        }
+        Ok(())
     }
 
     fn expire_fixing_marks(

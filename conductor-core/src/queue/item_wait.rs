@@ -148,6 +148,13 @@ pub(crate) fn resource_wait(
     if park_kind_at(item, now) == Some(ParkKind::Held) {
         return Some(ResourceWait::merge_of(item.label(), item.pr_number));
     }
+    // Its merge failed on a transient GitHub error (#4265): it waits for the runner to run the
+    // merge again at its time.
+    if park_kind_at(item, now) == Some(ParkKind::TransientRetry) {
+        if let Some(at) = &item.transient_retry_at {
+            return Some(ResourceWait::TransientRetry { at: at.clone() });
+        }
+    }
     if item.state == QueueState::Pending && !entry.waiting_on.is_empty() {
         // Its first blocker is held for a person to merge (#3920): it waits on that PR's merge.
         let first = &entry.waiting_on[0];
@@ -328,6 +335,8 @@ mod tests {
             check: None,
             hold: None,
             hold_ended: None,
+            transient_retry_at: None,
+            fix_from_note: None,
         }
     }
 
@@ -667,6 +676,44 @@ mod tests {
                 tickets: vec!["beta#5".into()]
             })
         );
+    }
+
+    #[test]
+    fn a_merge_the_runner_retries_waits_for_its_time_and_needs_no_person() {
+        let at = "2026-12-16T12:03:00+00:00";
+        let retrying = QueueItem {
+            parked_reason: Some("verify-and-merge: could not read the comments of PR #7".into()),
+            transient_retry_at: Some(at.into()),
+            ..parked("r", "1", ParkedFrom::Merge)
+        };
+        assert_eq!(
+            park_kind_at(&retrying, now()),
+            Some(ParkKind::TransientRetry)
+        );
+        assert_eq!(retrying.shown_state(), "retrying");
+        assert_eq!(
+            request(&retrying),
+            None,
+            "the runner retries it, not a person"
+        );
+        assert!(
+            crate::queue::parking::is_root(&retrying),
+            "its dependents wait"
+        );
+        assert!(crate::queue::item_left_to_run(&retrying, now()));
+        let wait = resource(&[entry(retrying.clone())], &running(), "r");
+        assert_eq!(wait, Some(ResourceWait::TransientRetry { at: at.into() }));
+        assert_eq!(
+            serde_json::to_value(Wait::Resource(wait.unwrap())).unwrap()["resource"],
+            serde_json::json!({"kind": "transient_retry", "at": at})
+        );
+        // Without the time it is a failure a person retries.
+        let failed = QueueItem {
+            transient_retry_at: None,
+            ..retrying
+        };
+        assert_eq!(park_kind_at(&failed, now()), Some(ParkKind::Failed));
+        assert_eq!(kind(&failed), Some(PersonRequestKind::Failed));
     }
 
     #[test]

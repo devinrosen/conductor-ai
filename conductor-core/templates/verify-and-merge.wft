@@ -1,13 +1,14 @@
 ---
 name: verify-and-merge
 description: Check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence as a PR comment, then squash-merge it
-version: "2.0.0"
+version: "2.1.0"
 target_types:
   - worktree
 hints:
-  - "Two parts since 2.0.0 (#4216): verify-and-merge calls the prepare-merge workflow (the prepare-merge template) with all six inputs, then the merge-prepared workflow (the merge-prepared template), and stops with stop-prepare-again.sh in `if prepared-outcome.prepare_again`. Install the two child templates and copy stop-prepare-again.sh from conductor-ai with this one; the hints of each step are in the template that now holds it. Its inputs and outputs are as in 1.x"
+  - "Two parts since 2.0.0 (#4216): verify-and-merge calls the prepare-merge workflow (the prepare-merge template) with all its inputs, then the merge-prepared workflow (the merge-prepared template), and stops with stop-prepare-again.sh in `if prepared-outcome.prepare_again`. Install the two child templates and copy stop-prepare-again.sh from conductor-ai with this one; the hints of each step are in the template that now holds it. Its inputs and outputs are as in 1.x"
   - "Changed from 1.x: a base that conflicts after the gate, a hand-edited base merge, or a failure of the suites, verify or the checks after the base moved is no longer resolved, reviewed and verified again in the same run. merge-prepared ends with prepare_again, and this workflow stops with the reason (conflict, failed_after_base, head_moved or not_prepared); a new run prepares the PR again. The stop reason never says \"a person must approve\""
   - "The queue passes sign_off and ask_sign_off by name and reads the gate of the prepare-merge child run as the merge's gate, and lets other merges pass while it waits because this workflow calls merge-prepared (conductor 0.38.0 or later). Keep the input names, the call names and the step name prepared-outcome"
+  - "Fixing from a person's note (2.1.0, #4251): the inputs person_note and note_prompt go through to prepare-merge 1.3.0 or later, which first makes one fix for the note of the human_review gate a person rejected in an earlier run. The milestone queue passes them for `conductor queue retry --fix-from-note` when this workflow declares person_note"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
 ---
 workflow verify-and-merge {
@@ -33,6 +34,10 @@ workflow verify-and-merge {
     ask_sign_off default = "false"
     // "false" restores the stop after a failed verification, with no fix attempt (#3876).
     auto_fix default = "true"
+    // The note and the prompt of the human_review gate a person rejected in an earlier run
+    // (#4251), passed to prepare-merge, which first makes one fix for the note.
+    person_note default = ""
+    note_prompt default = ""
   }
 
   // Two parts since 2.0.0 (#4216). prepare-merge does everything that doesn't need the latest
@@ -49,6 +54,8 @@ workflow verify-and-merge {
       sign_off        = "{{sign_off}}"
       ask_sign_off    = "{{ask_sign_off}}"
       auto_fix        = "{{auto_fix}}"
+      person_note     = "{{person_note}}"
+      note_prompt     = "{{note_prompt}}"
     }
   }
 

@@ -1126,7 +1126,11 @@ fn all_tools() -> Vec<Tool> {
              queued, the item itself, one that can't merge before it (a cycle), one that needs a \
              person now (retry or mark it first) and with `close_as_fixed`. An item its check held \
              as not ready (`check.state` `held`) is checked again (`check_again`, the only action \
-             it takes; `after` and `from_step` are refused). Same as `conductor queue retry`.",
+             it takes; `after` and `from_step` are refused). An item whose merge stopped at the \
+             `human_review` gate a person rejected with a note (`retry` offers `fix_from_note` \
+             first) is fixed from that note with `action` `fix_from_note`: the merge runs again \
+             and first has an agent make the change the note asks for; refused when the \
+             rejection has no note, and with `after`. Same as `conductor queue retry`.",
             schema_typed(&[
                 (
                     "ticket",
@@ -1144,8 +1148,8 @@ fn all_tools() -> Vec<Tool> {
                     "action",
                     "string",
                     "What to do, from the item's `retry.options`: `close_as_fixed`, `start_over`, \
-                     `resume` (with `from_step`, or the recommended step), `merge_again` or \
-                     `check_again`. \
+                     `resume` (with `from_step`, or the recommended step), `merge_again`, \
+                     `fix_from_note` or `check_again`. \
                      Without it: run the merge checks again for an item the merge lane parked, \
                      resume with `from_step` when given, else start over",
                     false,

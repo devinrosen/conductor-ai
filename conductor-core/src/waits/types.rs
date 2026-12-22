@@ -321,6 +321,9 @@ pub enum ResourceWait {
     },
     /// The queue's runner holds the work's start for now. `reason` says why, in one line.
     StartHeld { reason: String },
+    /// A merge failed on a transient GitHub error, and the queue's runner runs it again itself
+    /// at `at` (RFC 3339, #4265).
+    TransientRetry { at: String },
 }
 
 impl ResourceWait {
@@ -415,6 +418,9 @@ impl ResourceWait {
                 line
             }
             Self::StartHeld { reason } => format!("Not started yet: {reason}"),
+            Self::TransientRetry { at } => {
+                format!("Merging again at {at}, after a transient GitHub error")
+            }
         }
     }
 }
@@ -657,6 +663,12 @@ mod tests {
                     reason: "alpha#3 is checked first".into(),
                 },
                 json!({"kind": "start_held", "reason": "alpha#3 is checked first"}),
+            ),
+            (
+                ResourceWait::TransientRetry {
+                    at: "2026-12-22T14:32:00+00:00".into(),
+                },
+                json!({"kind": "transient_retry", "at": "2026-12-22T14:32:00+00:00"}),
             ),
         ];
         for (wait, want) in cases {
@@ -939,6 +951,9 @@ mod tests {
                 until: Some("2026-12-17T18:00:00Z".into()),
             },
             ResourceWait::start_held("the admission check:\n  over the limit"),
+            ResourceWait::TransientRetry {
+                at: "2026-12-22T14:32:00Z".into(),
+            },
         ]
     }
 

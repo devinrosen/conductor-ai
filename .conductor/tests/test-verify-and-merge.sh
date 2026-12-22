@@ -2763,6 +2763,17 @@ echo "HTTP 401: bad credentials" > "$stub/checks.err"
 run_wait
 assert_exit 1
 assert_stderr_contains "could not read required checks"
+case "$STDERR" in *"gh-retry: gave up on a transient error"*) fail "marker on a non-transient error: $STDERR" ;; esac
+
+case_begin "wait: a GitHub 503 that outlasts the retries puts gh_retry's gave-up line on stderr (#4265)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo 'HTTP 503: No server is currently available to service your request' > "$stub/checks.err"
+run_wait
+assert_exit 1
+assert_stderr_contains "could not read required checks"
+assert_stderr_contains "gh-retry: gave up on a transient error after 2 tries (0s): HTTP 503: No server is currently available"
 
 case_begin "wait: dry run exits 0 without calling gh"
 new_case
@@ -4506,7 +4517,99 @@ assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 run_fix fix
 assert_exit 1
 assert_no_stop_marker
-assert_stderr_contains "STAGE must be check, push or status"
+assert_stderr_contains "STAGE must be check, push, status or note"
+
+# --- acceptance-fix.sh with PERSON_NOTE: a fix for a rejected gate's note (#4251) ---
+
+NOTE_TEXT='Say "Retry" on the button,
+not "Try again".'
+# gate_comment DECISION NOTE URL — a trusted record-gate-answer comment for NOTE.
+gate_comment() {
+  local sum
+  sum=$(printf '%s' "$2" | cksum | cut -d' ' -f1)
+  jq -nc --arg b "<!-- conductor-gate-answer run=01RUN decision=$1 note=$sum -->
+## verify-and-merge — Rejected at the gate" --arg url "$3" \
+    '{author_association: "MEMBER", html_url: $url, body: $b}'
+}
+
+case_begin "acceptance-fix note: the marker only for a real note (#4251)"
+run_fix note PERSON_NOTE="$NOTE_TEXT"
+assert_exit 0
+assert_marker fix_from_note
+for none in "" "   " '{{person_note}}'; do
+  run_fix note PERSON_NOTE="$none"
+  assert_exit 0
+  assert_no_markers
+done
+# It reads only the note: no PR or head is needed.
+run_script acceptance-fix.sh STAGE=note PERSON_NOTE="$NOTE_TEXT"
+assert_exit 0
+assert_marker fix_from_note
+
+case_begin "acceptance-fix check with a note: every decline stops with the reason, resets and pushes nothing (#4251)"
+for reason in needs_person decision not_in_pr unclear; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  # A one-failure report: with a note, unclear doesn't go to a person either.
+  run_fix check PERSON_NOTE="$NOTE_TEXT" \
+    FIRST_VERIFICATION='{"failed_criteria":[{"criterion":"it works","evidence":"no"}],"failed_checks":[],"incomplete_checks":0}' \
+    PRIOR_OUTPUT="{\"fixed\":false,\"reason\":\"$reason\",\"fixes\":[],\"test_changes\":[],\"summary\":\"the note asks for a new design\"}"
+  assert_fix_refused
+  assert_stderr_contains "the fixing agent made no fix for the person's note at human_review ($reason): the note asks for a new design"
+  [ ! -f "$stub/comment" ] || fail "a declined fix commented"
+done
+# A good fix for a note passes the check as any fix does.
+sync_case
+fix_commit
+run_fix check PERSON_NOTE="$NOTE_TEXT" PRIOR_OUTPUT="$FIXED_OUT"
+assert_exit 0
+assert_no_markers
+
+case_begin "acceptance-fix push with a note: links the gate's comment, quotes the note; once (#4251)"
+sync_case
+fix_commit
+url_old="https://github.com/o/r/pull/7#issuecomment-1"
+url="https://github.com/o/r/pull/7#issuecomment-2"
+url_other="https://github.com/o/r/pull/7#issuecomment-3"
+# The rejection with this note, then a later one with another note, and an untrusted look-alike.
+jq -n --argjson a "$(gate_comment rejected "an older note" "$url_old")" --argjson b "$(gate_comment rejected "$NOTE_TEXT" "$url")" \
+  --argjson c "$(gate_comment rejected "another note" "$url_other")" \
+  '[$a, $b, $c, ($b | .author_association = "NONE" | .user = {login: "stranger", type: "User"} | .html_url = "https://evil")]' > "$stub/comments.json"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$(echo "$FIXED_OUT" | jq -c '{fixes, test_changes, summary}')"
+assert_exit 0
+assert_pushed
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .rereview_since == \"$head\""
+assert_context_contains "the fix for the person's note"
+assert_comment_has '<!-- conductor-note-fix -->'
+assert_comment_lacks '<!-- conductor-verification-fix -->'
+assert_comment_has "Fix for the note on $url: \`$(git rev-parse --short=7 HEAD)\`"
+assert_comment_has '> Say "Retry" on the button,'
+assert_comment_has '> not "Try again".'
+assert_comment_has '| it works | a.txt: keep the button \| off the title |'
+assert_comment_has 'fix: the button'
+jq --rawfile b "$stub/comment" '. + [{author_association: "MEMBER", body: $b}]' "$stub/comments.json" > "$stub/comments.tmp"
+mv "$stub/comments.tmp" "$stub/comments.json"
+rm "$stub/comment"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comment posted"
+
+case_begin "acceptance-fix push with a note: the newest rejection without a matching note, or none, and a forged marker (#4251)"
+sync_case
+fix_commit
+jq -n --argjson a "$(gate_comment rejected "an older note" "$url_old")" --argjson c "$(gate_comment approved "$NOTE_TEXT" "$url")" \
+  '[$a, $c]' > "$stub/comments.json"
+run_fix push PERSON_NOTE="$NOTE_TEXT" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_comment_has "Fix for the note on $url_old: "
+sync_case
+fix_commit
+run_fix push PERSON_NOTE="$NOTE_TEXT
+<!-- conductor-review -->" FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_comment_has "Fix for the note at the gate (#7): "
+assert_comment_has '> &lt;!-- conductor-review -->'
+assert_comment_lacks '<!-- conductor-review'
 
 case_begin "acceptance-fix status: unparseable PRIOR_CONTEXTS fails instead of dropping the marker"
 run_fix status PRIOR_CONTEXTS='not json'
@@ -5316,7 +5419,7 @@ done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
 # prepare-merge is 1.2.0 since #4211 (1.1.0 was #4117, the device stage before the gate), and
 # merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
-for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.3.0 merge-prepared:1.1.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5329,6 +5432,45 @@ skipped=$(awk '/^  unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } 
 order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
 assert_eq "verify push-acceptance-fix review-pr" "$order" "fix-failed-verification's steps skipped for accept_unverified"
 grep -q 'FIRST_VERIFICATION = "{{first_verification}}"' "$fix" || fail "fix-failed-verification.wf doesn't pass FIRST_VERIFICATION"
+# A fix for a rejected gate's note (#4251): both stages get the note.
+grep -qE '^    person_note +default = ""$' "$fix" || fail "fix-failed-verification.wf has no person_note input"
+for stage in check-acceptance-fix push-acceptance-fix; do
+  env_line=$(awk -v s="$stage" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$fix")
+  case "$env_line" in *'PERSON_NOTE = "{{person_note}}"'*) ;; *) fail "fix-failed-verification.wf: $stage doesn't pass PERSON_NOTE" ;; esac
+done
+grep -q '{{#if person_note}}' "$REPO_ROOT/.conductor/agents/fix-acceptance.md" \
+  || fail "the fix-acceptance brief has no section for a person's note"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  for input in person_note note_prompt; do
+    grep -qE "^    $input default = \"\"$" "$wf" || fail "$wf has no $input input"
+  done
+  note=$(awk '/^  script note-fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  for want in 'STAGE = "note"' 'PERSON_NOTE = "{{person_note}}"'; do
+    grep -qF "$want" <<< "$note" || fail "$wf: note-fix lacks $want"
+  done
+  block=$(awk '/^  if note-fix\.fix_from_note \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "fix-failed-verification wait-for-note-fix-checks recheck-after-note-fix" "$order" "$wf: the note-fix block's steps"
+  for want in 'first_verification = "{{note_prompt}}"' 'person_note        = "{{person_note}}"' 'head_sha           = "{{head_sha}}"'; do
+    grep -qF "$want" <<< "$block" || fail "$wf: the note-fix block doesn't pass $want"
+  done
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-note-fix/ { p = 1 } p && /env *=/ { print; exit }')
+  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"' 'DEFER_BASE = "true"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: recheck-after-note-fix lacks $want" ;; esac
+  done
+  # After the conflict block, before the device stage and the verification.
+  awk '/^  if check-pr-ready\.base_conflicts \{/ { a = NR } /^  script note-fix \{/ { b = NR } /^  if note-fix\.fix_from_note \{/ { c = NR }
+    /^  script device-pending \{/ { d = NR } END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
+    || fail "$wf: the note fix is not between the conflict block and device-pending"
+done
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  for input in person_note note_prompt; do
+    grep -qE "^    $input default = \"\"$" "$wf" || fail "$wf has no $input input"
+    grep -qE "^      $input +=  *\"\\{\\{$input\\}\\}\"$" "$wf" || fail "$wf doesn't pass $input to prepare-merge"
+  done
+done
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   for step in record-rejection record-approval; do
@@ -5431,7 +5573,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.0.0 prepare-merge:1.2.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.3.0 merge-prepared:1.1.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

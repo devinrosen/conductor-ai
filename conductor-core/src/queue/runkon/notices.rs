@@ -2,7 +2,7 @@
 //!
 //! | runkon's event | conductor's notification |
 //! |---|---|
-//! | `queue.item_parked` | `queue.item_parked`, but not for a ticket that isn't ready, nor for a PR that `merge-prepared` sends back to prepare (#4217) |
+//! | `queue.item_parked` | `queue.item_parked`, but not for a ticket that isn't ready, nor for a PR that `merge-prepared` sends back to prepare (#4217), nor for a merge the runner retries itself after a transient GitHub error (#4265) |
 //! | `pool.*`, `run.*` | the same name, only to hooks that ask for it by name or prefix |
 //! | any other | none |
 //!
@@ -75,6 +75,11 @@ impl ConductorQueueHost {
         let Some(item) = self.get(id)? else {
             return Ok(());
         };
+        // The runner retries its merge itself after a transient GitHub error, so nobody is asked
+        // (#4265). The park after the last retry has no time set, and is announced.
+        if item.payload.transient_retry_at.is_some() {
+            return Ok(());
+        }
         let view = self.view(&conn, &item)?;
         let after = after_label(&conn, &item).map_err(host_error)?;
         self.announce_park(

@@ -65,6 +65,10 @@ pub enum ParkKind {
     /// merges it, not the queue. It needs no action and isn't a root: it leaves the queue when the
     /// PR merges, and its dependents wait on that merge.
     Held,
+    /// Its merge failed on a transient GitHub error, and the runner runs it again itself at its
+    /// `transient_retry_at` (#4265). It needs no person and holds its dependents, as a settling
+    /// item does.
+    TransientRetry,
 }
 
 /// The reason prefix of a held item (#3920). The hold is stored as a merge-lane park
@@ -83,6 +87,7 @@ impl ParkKind {
             ParkKind::NotReady => "not-ready",
             ParkKind::Settling => "settling",
             ParkKind::Held => "held",
+            ParkKind::TransientRetry => "retrying",
         }
     }
 }
@@ -96,12 +101,16 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
 /// [`park_kind`] at `now`. A failed item whose being-fixed mark (#3877) runs out after `now` is
 /// [`ParkKind::BeingFixed`]; once it has run out the item is failed again, before the runner
 /// clears the mark. A not-ready item with a `check.settling_until` is [`ParkKind::Settling`]
-/// whatever the time: past it, the runner still owes the re-check, not a person.
+/// whatever the time: past it, the runner still owes the re-check, not a person. So is a failed
+/// item with a `transient_retry_at` [`ParkKind::TransientRetry`]: the runner owes its retry.
 pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
     let kind = stored_park_kind(item);
     let marked = item.being_fixed.as_ref().is_some_and(|b| b.counts_at(now));
     if kind == Some(ParkKind::Failed) && marked {
         return Some(ParkKind::BeingFixed);
+    }
+    if kind == Some(ParkKind::Failed) && item.transient_retry_at.is_some() {
+        return Some(ParkKind::TransientRetry);
     }
     if kind == Some(ParkKind::NotReady) && is_settling(item) {
         return Some(ParkKind::Settling);
@@ -165,6 +174,7 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
                 | ParkKind::BeingFixed
                 | ParkKind::NotReady
                 | ParkKind::Settling
+                | ParkKind::TransientRetry
         )
     )
 }

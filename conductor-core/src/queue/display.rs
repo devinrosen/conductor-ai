@@ -198,6 +198,7 @@ fn park_label(kind: ParkKind) -> &'static str {
         ParkKind::NotReady => "Not ready",
         ParkKind::Settling => "Checked again soon",
         ParkKind::Held => "Held for a person to merge",
+        ParkKind::TransientRetry => "Retrying soon",
     }
 }
 
@@ -206,8 +207,9 @@ fn park_stage(kind: ParkKind) -> QueueStage {
     match kind {
         ParkKind::Failed | ParkKind::BeingFixed => QueueStage::Failed,
         ParkKind::Waiting | ParkKind::Settling => QueueStage::Queued,
-        // A person merges its PR, which needs nothing from the queue.
-        ParkKind::Held => QueueStage::Approved,
+        // A person merges its PR, which needs nothing from the queue. A retrying item's merge
+        // runs again by itself (#4265).
+        ParkKind::Held | ParkKind::TransientRetry => QueueStage::Approved,
         // Claimed: a person is on it, so it still waits for one.
         ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::NotReady => QueueStage::NeedsYou,
     }
@@ -265,10 +267,20 @@ pub fn label(e: &StatusEntry) -> &'static str {
     state_default(i.state).1
 }
 
-/// The item's icon: from what it waits on when that is a pool, the usage limit or another
-/// ticket, else from its stage.
+/// The item's tone: from its stage, but a merge the runner retries after a transient GitHub
+/// error (#4265) is under way rather than done, so `info`.
+fn tone(e: &StatusEntry, stage: QueueStage) -> DisplayTone {
+    match &e.wait {
+        Some(Wait::Resource(ResourceWait::TransientRetry { .. })) => DisplayTone::Info,
+        _ => stage.tone(),
+    }
+}
+
+/// The item's icon: from what it waits on when that is a pool, the usage limit, another
+/// ticket or a time, else from its stage.
 fn icon(e: &StatusEntry, stage: QueueStage) -> DisplayIcon {
     match &e.wait {
+        Some(Wait::Resource(ResourceWait::TransientRetry { .. })) => DisplayIcon::Clock,
         Some(Wait::Resource(ResourceWait::Slot { .. })) => DisplayIcon::Pool,
         Some(Wait::Resource(ResourceWait::Usage { .. })) => DisplayIcon::Gauge,
         Some(Wait::Resource(ResourceWait::Blocker { .. } | ResourceWait::Merge { .. })) => {
@@ -284,7 +296,7 @@ pub fn display(e: &StatusEntry) -> QueueDisplay {
     QueueDisplay {
         label: label(e).to_string(),
         detail: waits_on(e),
-        tone: stage.tone(),
+        tone: tone(e, stage),
         icon: icon(e, stage),
     }
 }
@@ -357,6 +369,12 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         }
     } else if let Some(b) = i.being_fixed_now() {
         format!("being fixed: {} (until {})", b.note, b.until_local())
+    } else if let Some(at) = i
+        .transient_retry_local()
+        .filter(|_| e.shown_state() == ParkKind::TransientRetry.as_str())
+    {
+        // The runner merges it again itself (#4265), not a person.
+        format!("a transient GitHub error: the merge runs again at {at}")
     } else if let Some(until) = i
         .check
         .as_ref()
@@ -480,6 +498,8 @@ mod tests {
             check: None,
             hold: None,
             hold_ended: None,
+            transient_retry_at: None,
+            fix_from_note: None,
         }
     }
 

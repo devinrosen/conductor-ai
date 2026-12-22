@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::queue::assignments::NO_POOL;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
-use crate::queue::{AlreadyFixed, ItemHold, SignOff, DEFAULT_WORKFLOW};
+use crate::queue::{AlreadyFixed, FixFromNote, ItemHold, SignOff, DEFAULT_WORKFLOW};
 use crate::repo::slug_by_id;
 
 /// The phase that checks the ticket is ready. Its answers are remembered by ticket.
@@ -240,6 +240,20 @@ pub struct ConductorItem {
     /// the merge lane. No base check runs on it, or parks it, until that run completes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_to_prepare: bool,
+    /// How many times the runner retried the merge itself after a run failed on a transient
+    /// GitHub error (#4265), since a person last approved or retried the item. At
+    /// [`MAX_TRANSIENT_RETRIES`](crate::queue::transient_retry::MAX_TRANSIENT_RETRIES) the next
+    /// such failure parks for a person.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub transient_retries: u32,
+    /// When the runner retries the merge of this failed item itself (RFC 3339, #4265). Set
+    /// while it waits: the item is parked, but no person is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_retry_at: Option<String>,
+    /// A `queue retry --fix-from-note` (#4251): the next `prepare-merge` (or `verify-and-merge`)
+    /// run fixes the PR from the rejected gate's note first. Cleared once that run is launched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_from_note: Option<FixFromNote>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -274,6 +288,9 @@ impl ConductorItem {
             unblocked: false,
             prepared_again: 0,
             base_to_prepare: false,
+            transient_retries: 0,
+            transient_retry_at: None,
+            fix_from_note: None,
         }
     }
 }

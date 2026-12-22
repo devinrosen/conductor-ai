@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.2.0
+// Generated from template: prepare-merge v1.3.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -28,6 +28,11 @@ workflow prepare-merge {
     ask_sign_off default = "false"
     // "false" restores the stop after a failed verification, with no fix attempt (#3876).
     auto_fix default = "true"
+    // The note and the prompt of the human_review gate a person rejected in an earlier run
+    // (#4251): the milestone queue passes them for `conductor queue retry --fix-from-note`. With
+    // a note, the run first makes one fix for it (the note-fix block below).
+    person_note default = ""
+    note_prompt default = ""
   }
 
   script check-pr-ready {
@@ -131,6 +136,45 @@ workflow prepare-merge {
     script recheck-after-start-conflicts {
       run = ".conductor/scripts/check-pr-ready"
       env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "false" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" POST_CONFLICT = "true" }
+    }
+  }
+
+  // A person rejected the human_review gate of an earlier run with a note (#4251): one fix round
+  // for it before the checks. fix-failed-verification has the fix-acceptance agent make the
+  // change the note asks for, with the gate's prompt as first_verification and the note as the
+  // instruction that wins. A declined or unsafe fix stops the run with the agent's reason and
+  // pushes nothing. Otherwise it builds and tests the fix, pushes it, posts a comment that links
+  // the gate's comment and quotes the note, and reviews the new commits. Then the run waits for
+  // the checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the fix refuses,
+  // and DEFER_BASE on; the recheck's head_sha is the new head for the steps below. The rest of
+  // the run is a normal one: every criterion is verified on the new head, and the gate asks a
+  // person again when a criterion still needs one. Without a note, note-fix emits nothing.
+  script note-fix {
+    run = ".conductor/scripts/acceptance-fix"
+    env = { STAGE = "note" PERSON_NOTE = "{{person_note}}" }
+  }
+
+  if note-fix.fix_from_note {
+    call workflow fix-failed-verification {
+      inputs {
+        head_sha           = "{{head_sha}}"
+        pr_number          = "{{pr_number}}"
+        base_branch        = "{{base_branch}}"
+        linked_issues      = "{{linked_issues}}"
+        first_verification = "{{note_prompt}}"
+        person_note        = "{{person_note}}"
+      }
+    }
+
+    script wait-for-note-fix-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-note-fix {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 

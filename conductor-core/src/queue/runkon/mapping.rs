@@ -141,6 +141,10 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         unblocked: item.state == QueueState::Ready,
         prepared_again: 0,
         base_to_prepare: false,
+        // How many retries the runner made isn't in the view; a command keeps the count.
+        transient_retries: 0,
+        transient_retry_at: item.transient_retry_at.clone(),
+        fix_from_note: item.fix_from_note.clone(),
     };
     let mut mapped = RunkonItem {
         id,
@@ -216,6 +220,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
         ) => parked(item, kind, facts.retry.as_ref()),
         // Never stored: a settling item is stored as not ready, with its mark (#4220).
         Some(ParkKind::Settling) => parked(item, ParkKind::NotReady, facts.retry.as_ref()),
+        // Never stored either: a retrying item is stored as failed, with its time (#4265).
+        Some(ParkKind::TransientRetry) => parked(item, ParkKind::Failed, facts.retry.as_ref()),
         // It doesn't prepare either: a person merges the PR (#3920).
         Some(ParkKind::Held) => Ok(Place::at(waiting(PREPARE_PHASE))),
         // A dependency park held back a `pending` or `ready` item.
@@ -378,6 +384,8 @@ fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result
         .iter()
         .map(|o| runkon_option(o.action, o.from_step.as_deref(), run_id.map(String::as_str)))
         .collect();
+    // `fix_from_note` and `merge_again` both run the phase again (#4251).
+    options.dedup();
     // A sign-off has no retry plan: approving it runs the merge again.
     if options.is_empty() {
         options.push(runkon_queue::RetryOption::RunPhaseAgain);
@@ -455,10 +463,17 @@ fn in_prepare(item: &QueueItem) -> bool {
 /// The phase a retry of `item` with `action` runs. A merge again of an item parked during prepare
 /// prepares it again.
 fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
+    if action.continues_merge() {
+        return if in_prepare(item) {
+            PREPARE_PHASE
+        } else {
+            MERGE_PHASE
+        };
+    }
     match action {
-        RetryAction::MergeAgain if in_prepare(item) => PREPARE_PHASE,
-        RetryAction::MergeAgain => MERGE_PHASE,
         RetryAction::CheckAgain => CHECK_PHASE,
+        // Handled above; listed so a new action must choose a phase.
+        RetryAction::MergeAgain | RetryAction::FixFromNote => MERGE_PHASE,
         RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
     }
 }
@@ -735,6 +750,8 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         ),
         hold: payload.hold.clone(),
         hold_ended: payload.hold_ended.clone(),
+        transient_retry_at: payload.transient_retry_at.clone(),
+        fix_from_note: payload.fix_from_note.clone(),
     })
 }
 

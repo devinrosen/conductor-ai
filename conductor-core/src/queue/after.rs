@@ -99,6 +99,7 @@ impl QueueStatusAfter {
             (RetryAction::MergeAgain, _) => "merge again".to_string(),
             (RetryAction::CloseAsFixed, _) => "close as fixed".to_string(),
             (RetryAction::CheckAgain, _) => "check again".to_string(),
+            (RetryAction::FixFromNote, _) => "fix from the note".to_string(),
         }
     }
 }
@@ -182,6 +183,12 @@ pub(super) fn retry_after(
     if action == RetryAction::CloseAsFixed {
         return Err(unavailable(format!(
             "--after doesn't go with closing {label} as fixed: that finishes it now"
+        )));
+    }
+    if action == RetryAction::FixFromNote {
+        return Err(unavailable(format!(
+            "--after doesn't go with fixing {label} from the gate's note: retry it with \
+             --fix-from-note once the other item merges"
         )));
     }
     if action == RetryAction::CheckAgain {
@@ -444,7 +451,8 @@ pub fn mark_fixing(
     let item = resolve_item(conn, spec)?;
     let label = item.label();
     let refused = match park_kind_at(&item, now) {
-        Some(ParkKind::Failed | ParkKind::BeingFixed) => None,
+        // It failed, even if the runner retries its merge itself (#4265).
+        Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => None,
         Some(ParkKind::SignOff) => Some(format!(
             "{label} waits for a sign-off, not a fix; run `conductor queue approve {label}`"
         )),

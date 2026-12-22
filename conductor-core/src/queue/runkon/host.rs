@@ -50,11 +50,12 @@ use crate::queue::check::{
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
 use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
-    finish_workflow, held_until, merge_end, merge_hold, merge_inputs, run_end, run_inputs,
-    start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS,
-    MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
+    finish_workflow, held_until, merge_end, merge_hold, merge_inputs, note_fix_inputs, run_end,
+    run_inputs, start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd,
+    DEFAULT_HOLD_SECS, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
+use crate::queue::transient_retry;
 use crate::queue::{
     merge_def, uses_split, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem,
     QueueState, SignOff, Verdict,
@@ -1258,9 +1259,17 @@ impl ConductorQueueHost {
                 self.state().blockers_input_missing_logged = logged;
                 inputs
             }
-            PREPARE_PHASE => merge_inputs(conn, &self.config, item, PREPARE_WORKFLOW),
+            PREPARE_PHASE => {
+                let mut inputs = merge_inputs(conn, &self.config, item, PREPARE_WORKFLOW);
+                note_fix_inputs(conn, &self.config, item, PREPARE_WORKFLOW, &mut inputs)?;
+                inputs
+            }
             MERGE_PHASE if prepares => HashMap::new(),
-            MERGE_PHASE => merge_inputs(conn, &self.config, item, MERGE_WORKFLOW),
+            MERGE_PHASE => {
+                let mut inputs = merge_inputs(conn, &self.config, item, MERGE_WORKFLOW);
+                note_fix_inputs(conn, &self.config, item, MERGE_WORKFLOW, &mut inputs)?;
+                inputs
+            }
             RUN_PHASE => run_inputs(conn, &self.config, item),
             _ => HashMap::new(),
         };
@@ -1491,10 +1500,48 @@ impl ConductorQueueHost {
                 }
                 MergeEnd::Failed(error) => {
                     self.edit(&item.id, |p| p.sign_off = None)?;
-                    RunVerdict::Fail { error }
+                    self.merge_failed(conn, item, run_id, &view.label(), error)?
                 }
             },
         )
+    }
+
+    /// The verdict on a merge-lane run that failed with `error`. When its failed step gave up on
+    /// a transient GitHub error and the runner may retry it once more, the item parks with a
+    /// time for the retry, which asks no person (#4265): the driver's
+    /// [`retry_transient_failures`](super::passes) runs its merge again then. Otherwise it parks
+    /// for a person, with a note on the retries the runner made.
+    fn merge_failed(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        label: &str,
+        error: String,
+    ) -> HostResult<RunVerdict> {
+        let done = item.payload.transient_retries;
+        if transient_retry::may_retry(done)
+            && crate::workflow::failed_step_gave_up_on_transient(conn, run_id)
+        {
+            let times = done + 1;
+            let at = (self.now() + transient_retry::retry_delay(times)).to_rfc3339();
+            tracing::info!(
+                "queue: {label}: {error}; a transient GitHub error, so the merge runs again at \
+                 {at} (automatic retry {times} of {})",
+                transient_retry::MAX_TRANSIENT_RETRIES
+            );
+            self.edit(&item.id, |p| {
+                p.transient_retries = times;
+                p.transient_retry_at = Some(at.clone());
+            })?;
+            return Ok(RunVerdict::Fail { error });
+        }
+        if item.payload.transient_retry_at.is_some() {
+            self.edit(&item.id, |p| p.transient_retry_at = None)?;
+        }
+        Ok(RunVerdict::Fail {
+            error: transient_retry::with_retry_note(&error, done),
+        })
     }
 
     /// Record the PR the item's branch has, when GitHub can say.
@@ -2024,12 +2071,18 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 p.sign_off = None;
                 p.resume_from_step = None;
                 p.hold_merge = None;
+                p.fix_from_note = None;
             }
+            // The run has the note's inputs now (#4251): a later run is a plain one.
             PREPARE_PHASE => {
                 p.runs.prepare = Some(run_id.clone());
                 p.runs.merge = None;
+                p.fix_from_note = None;
             }
-            _ => p.runs.merge = Some(run_id.clone()),
+            _ => {
+                p.runs.merge = Some(run_id.clone());
+                p.fix_from_note = None;
+            }
         });
         if let Err(e) = recorded {
             tracing::warn!(

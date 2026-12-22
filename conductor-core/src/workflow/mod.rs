@@ -155,7 +155,8 @@ pub(crate) use manager::wait::{
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{
     flow_output_excerpt, is_output_parse_error, script_stderr_block, script_stderr_excerpt,
-    step_has_output_error, step_output_error_excerpt, STDERR_EXCERPT_LINES,
+    step_gave_up_on_transient, step_has_output_error, step_output_error_excerpt,
+    GH_RETRY_GAVE_UP_MARKER, STDERR_EXCERPT_LINES,
 };
 pub use runkon_flow::traits::persistence::{
     FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
@@ -164,8 +165,8 @@ pub use runkon_flow::traits::persistence::{
 pub use runkon_flow::types::FanOutItemRow;
 pub(crate) use smoke::find_failed_step;
 pub use smoke::{
-    failed_step_message, smoke_run_workflow, SmokeOutcome, SmokeResult, SmokeStop, SmokeStopKind,
-    SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
+    failed_step_gave_up_on_transient, failed_step_message, smoke_run_workflow, SmokeOutcome,
+    SmokeResult, SmokeStop, SmokeStopKind, SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
 };
 pub use step_attempts::{
     compute_step_attempts, run_definition_snapshot, step_attempts_for_run,

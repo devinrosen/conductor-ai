@@ -2420,7 +2420,7 @@
               },
               {
                 "$ref": "#/components/schemas/RetryAction",
-                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready. `check_again`, for an item its check held as not ready (`check.state` `held`),\nchecks the ticket again; it is the only action such an item takes, and also what it does\nwithout one."
+                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready. `check_again`, for an item its check held as not ready (`check.state` `held`),\nchecks the ticket again; it is the only action such an item takes, and also what it does\nwithout one. `fix_from_note`, for an item whose merge stopped at the `human_review` gate a\nperson rejected with a note, runs the merge again and first has an agent make the change\nthe note asks for; it is refused when the rejection has no note."
               }
             ]
           },
@@ -3485,6 +3485,25 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "A merge failed on a transient GitHub error, and the queue's runner runs it again itself\nat `at` (RFC 3339, #4265).",
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "transient_retry"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "at",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3525,7 +3544,8 @@
           "resume",
           "start_over",
           "close_as_fixed",
-          "check_again"
+          "check_again",
+          "fix_from_note"
         ],
         "type": "string"
       },

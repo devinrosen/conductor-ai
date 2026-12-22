@@ -18,6 +18,7 @@
             "verdict": null
           },
           "created_at": "<time>",
+          "fix_from_note": null,
           "hold": null,
           "hold_ended": null,
           "id": "<ulid>",
@@ -37,6 +38,7 @@
           "ticket_source_id": "101",
           "ticket_title": "alpha ticket 101",
           "ticket_url": "https://example.test/alpha/issues/101",
+          "transient_retry_at": null,
           "updated_at": "<time>",
           "workflow": "ticket-to-pr",
           "workflow_run_id": null,
@@ -58,6 +60,7 @@
             "verdict": null
           },
           "created_at": "<time>",
+          "fix_from_note": null,
           "hold": null,
           "hold_ended": null,
           "id": "<ulid>",
@@ -77,6 +80,7 @@
           "ticket_source_id": "draft-1",
           "ticket_title": "alpha ticket draft-1",
           "ticket_url": "https://example.test/alpha/issues/draft-1",
+          "transient_retry_at": null,
           "updated_at": "<time>",
           "workflow": "ticket-to-pr",
           "workflow_run_id": null,
