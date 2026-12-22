@@ -55,6 +55,7 @@ use crate::queue::runner::{
     MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
+use crate::queue::transient_retry;
 use crate::queue::{
     merge_def, uses_split, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem,
     QueueState, SignOff, Verdict,
@@ -1491,10 +1492,48 @@ impl ConductorQueueHost {
                 }
                 MergeEnd::Failed(error) => {
                     self.edit(&item.id, |p| p.sign_off = None)?;
-                    RunVerdict::Fail { error }
+                    self.merge_failed(conn, item, run_id, &view.label(), error)?
                 }
             },
         )
+    }
+
+    /// The verdict on a merge-lane run that failed with `error`. When its failed step gave up on
+    /// a transient GitHub error and the runner may retry it once more, the item parks with a
+    /// time for the retry, which asks no person (#4265): the driver's
+    /// [`retry_transient_failures`](super::passes) runs its merge again then. Otherwise it parks
+    /// for a person, with a note on the retries the runner made.
+    fn merge_failed(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        label: &str,
+        error: String,
+    ) -> HostResult<RunVerdict> {
+        let done = item.payload.transient_retries;
+        if transient_retry::may_retry(done)
+            && crate::workflow::failed_step_gave_up_on_transient(conn, run_id)
+        {
+            let times = done + 1;
+            let at = (self.now() + transient_retry::retry_delay(times)).to_rfc3339();
+            tracing::info!(
+                "queue: {label}: {error}; a transient GitHub error, so the merge runs again at \
+                 {at} (automatic retry {times} of {})",
+                transient_retry::MAX_TRANSIENT_RETRIES
+            );
+            self.edit(&item.id, |p| {
+                p.transient_retries = times;
+                p.transient_retry_at = Some(at.clone());
+            })?;
+            return Ok(RunVerdict::Fail { error });
+        }
+        if item.payload.transient_retry_at.is_some() {
+            self.edit(&item.id, |p| p.transient_retry_at = None)?;
+        }
+        Ok(RunVerdict::Fail {
+            error: transient_retry::with_retry_note(&error, done),
+        })
     }
 
     /// Record the PR the item's branch has, when GitHub can say.

@@ -67,6 +67,8 @@ _read_pr_checks() {
     _PR_CHECKS="[]"
     if [ "${rc}" -ne 0 ] && ! grep -qiE '^no (required )?checks reported' "${err_file}"; then
       _PR_CHECKS_ERROR="could not read ${label} for PR #${pr} (gh exit ${rc}): $(head -c 300 "${err_file}" | tr '\n' ' ')"
+      # The queue runner retries a merge whose step log has gh_retry's gave-up line (#4265).
+      gh_retry_relay_marker "${err_file}"
       rm -f "${err_file}"
       return 1
     fi
@@ -132,6 +134,7 @@ read_rule_required_contexts() {
     2>"${err_file}") || rc=$?
   if [ "${rc}" -ne 0 ]; then
     RULE_CONTEXTS_ERROR="gh exit ${rc}: $(head -c 300 "${err_file}" | tr '\r\n' '  ')"
+    gh_retry_relay_marker "${err_file}"
     rm -f "${err_file}"
     return 1
   fi

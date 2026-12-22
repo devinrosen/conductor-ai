@@ -999,6 +999,7 @@ mod tests {
                 check: None,
                 hold: None,
                 hold_ended: None,
+                transient_retry_at: None,
             },
             waiting_on: vec![],
             waiting_gate: None,

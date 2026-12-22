@@ -19,6 +19,7 @@ mod prepares;
 mod retries;
 mod scenarios;
 mod ticket_runs;
+mod transient;
 mod wake;
 
 use std::cell::{Cell, RefCell};
@@ -1265,6 +1266,23 @@ impl Fixture {
     fn fail_step(&self, run_id: &str, step: &str, text: &str, ago_secs: i64) {
         self.end_run(run_id, "failed", "Step failed", ago_secs);
         self.ended_step(run_id, step, "failed", text);
+    }
+
+    /// [`Self::fail_step`], with a script log for the step whose stderr section is `stderr`, as
+    /// runkon writes one and records it in the step's `output_file`.
+    fn fail_step_logging(&self, run_id: &str, step: &str, text: &str, stderr: &str) {
+        self.fail_step(run_id, step, text, 0);
+        let log = self
+            .dir
+            .path()
+            .join(format!("{run_id}-{step}-{}.log", crate::new_id()));
+        std::fs::write(&log, format!("--- stderr ---\n{stderr}\n")).unwrap();
+        self.conn
+            .execute(
+                "UPDATE workflow_run_steps SET output_file = ?2 WHERE id = ?1",
+                rusqlite::params![format!("{run_id}-{step}"), log.to_string_lossy().into_owned()],
+            )
+            .unwrap();
     }
 
     /// End `run_id` as stopped at step `step` for `reason`.

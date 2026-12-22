@@ -240,6 +240,16 @@ pub struct ConductorItem {
     /// the merge lane. No base check runs on it, or parks it, until that run completes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_to_prepare: bool,
+    /// How many times the runner retried the merge itself after a run failed on a transient
+    /// GitHub error (#4265), since a person last approved or retried the item. At
+    /// [`MAX_TRANSIENT_RETRIES`](crate::queue::transient_retry::MAX_TRANSIENT_RETRIES) the next
+    /// such failure parks for a person.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub transient_retries: u32,
+    /// When the runner retries the merge of this failed item itself (RFC 3339, #4265). Set
+    /// while it waits: the item is parked, but no person is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient_retry_at: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -274,6 +284,8 @@ impl ConductorItem {
             unblocked: false,
             prepared_again: 0,
             base_to_prepare: false,
+            transient_retries: 0,
+            transient_retry_at: None,
         }
     }
 }

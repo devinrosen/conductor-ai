@@ -345,8 +345,9 @@ fn lane(item: &QueueItem) -> ParkedFrom {
 /// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
     match park_kind(item) {
-        // A retry of an item being fixed ends the mark (#3877).
-        Some(ParkKind::Failed | ParkKind::BeingFixed) => {}
+        // A retry of an item being fixed ends the mark (#3877). One the runner retries itself
+        // (#4265) runs its merge again at once.
+        Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => {}
         Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
         // A settling item (#4220) is checked again at once, as a not-ready one.
         Some(ParkKind::NotReady | ParkKind::Settling) => {
@@ -609,7 +610,8 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             | ParkKind::AlreadyFixed
             | ParkKind::BeingFixed
             | ParkKind::NotReady
-            | ParkKind::Settling,
+            | ParkKind::Settling
+            | ParkKind::TransientRetry,
         ) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,

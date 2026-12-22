@@ -444,7 +444,8 @@ pub fn mark_fixing(
     let item = resolve_item(conn, spec)?;
     let label = item.label();
     let refused = match park_kind_at(&item, now) {
-        Some(ParkKind::Failed | ParkKind::BeingFixed) => None,
+        // It failed, even if the runner retries its merge itself (#4265).
+        Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => None,
         Some(ParkKind::SignOff) => Some(format!(
             "{label} waits for a sign-off, not a fix; run `conductor queue approve {label}`"
         )),

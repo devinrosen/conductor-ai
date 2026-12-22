@@ -3485,6 +3485,25 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "A merge failed on a transient GitHub error, and the queue's runner runs it again itself\nat `at` (RFC 3339, #4265).",
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "transient_retry"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "at",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
