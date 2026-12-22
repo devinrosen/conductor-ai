@@ -46,8 +46,10 @@ pub struct App {
     config: Config,
     tui_config: TuiConfig,
     bg_tx: Option<BackgroundSender>,
-    /// Guard to prevent multiple concurrent workflow poll threads.
-    workflow_poll_in_flight: Arc<AtomicBool>,
+    /// Requests to the workflow poller thread; `None` until `run()` spawns it.
+    workflow_poll_tx: Option<std::sync::mpsc::Sender<background::PollRequest>>,
+    /// The scope last sent to the workflow poller, so only changes are sent.
+    last_poll_scope: Option<background::WorkflowPollScope>,
     /// Background workflow execution thread handles.
     workflow_threads: Vec<std::thread::JoinHandle<()>>,
     /// Shutdown signal sent to workflow executor threads on TUI exit.
@@ -66,7 +68,8 @@ impl App {
             config,
             tui_config,
             bg_tx: None,
-            workflow_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            workflow_poll_tx: None,
+            last_poll_scope: None,
             workflow_threads: Vec::new(),
             workflow_shutdown: Arc::new(AtomicBool::new(false)),
             selected_worktree_id_shared: Arc::new(Mutex::new(None)),
@@ -90,6 +93,19 @@ impl App {
         );
         let sync_mins = self.config.general.sync_interval_minutes as u64;
         background::spawn_stale_process_poller(bg_tx.clone(), Duration::from_secs(60));
+        // The real TUI connection is file-backed; config::db_path() is only a fallback
+        // for a connection that reports no path.
+        let workflow_db_path =
+            conductor_core::db::connection_db_path(&self.conn).unwrap_or_else(|| {
+                tracing::warn!("TUI connection has no file path; the workflow poller uses the default");
+                conductor_core::config::db_path()
+            });
+        self.workflow_poll_tx = Some(background::spawn_workflow_poller(
+            bg_tx.clone(),
+            workflow_db_path,
+            background::WORKFLOW_POLL_INTERVAL,
+        ));
+        self.request_workflow_poll(true);
         background::spawn_ticket_sync(bg_tx, Duration::from_secs(sync_mins * 60));
 
         let mut dirty = true; // tracks whether state changed since last draw
@@ -166,8 +182,16 @@ impl App {
     /// `status_message_at` whenever the status message presence changes.
     pub(crate) fn update(&mut self, action: Action) -> bool {
         let had_message = self.state.status_message.is_some();
+        // The tick no longer polls: the poller thread times its own polls. Any other
+        // action (a key press, a view change) that changes the poll scope polls at once.
+        // A refresh is left out so a poll never triggers the next one directly.
+        let check_poll_scope =
+            !matches!(action, Action::Tick | Action::WorkflowDataRefreshed(_));
         let dirty = self.handle_action(action);
         self.state.track_status_message_change(had_message);
+        if check_poll_scope {
+            self.request_workflow_poll(false);
+        }
         dirty
     }
 }

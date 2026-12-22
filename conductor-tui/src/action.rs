@@ -33,8 +33,9 @@ pub struct WorkflowDataPayload {
     pub step_agent_events: Vec<AgentRunEvent>,
     /// Agent run metadata for the selected step's child_run_id
     pub step_agent_run: Option<AgentRun>,
-    /// Steps for every leaf run in the current scope (run_id → ordered steps).
-    pub all_run_steps: HashMap<String, Vec<WorkflowRunStep>>,
+    /// Steps for every run in the current scope (run_id → ordered steps). `None` when the
+    /// runs list wasn't on screen, so they weren't loaded: keep the cached map.
+    pub all_run_steps: Option<HashMap<String, Vec<WorkflowRunStep>>>,
     /// Fan-out items for foreach steps (step_run_id → ordered items).
     pub fan_out_items: HashMap<String, Vec<FanOutItemRow>>,
 }

@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
 use conductor_core::tickets::{TicketInput, TicketSyncer};
 use conductor_core::worktree::WorktreeManager;
+use rusqlite::Connection;
 
 use crate::action::{Action, DataRefreshedPayload, WorkflowDataPayload};
 use crate::event::BackgroundSender;
@@ -869,64 +871,217 @@ pub fn spawn_ticket_sync_for_repo(
     });
 }
 
-/// Spawn the workflow data poller. Polls workflow runs/steps for the given
-/// worktree and run IDs every `interval` and sends WorkflowDataRefreshed events.
-#[allow(dead_code)]
+/// How often the workflow poller checks for changes when nothing asks it to poll sooner.
+pub const WORKFLOW_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Everything a workflow poll reads from the main thread's state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowPollScope {
+    pub worktree_id: Option<String>,
+    pub repo_id: Option<String>,
+    pub selected_run_id: Option<String>,
+    pub selected_step_child_run_id: Option<String>,
+    /// Whether the runs list (workflow column or `WorkflowRunDetail`) is on screen.
+    /// The steps of all listed runs load only while it is.
+    pub runs_list_visible: bool,
+}
+
+/// A request from the main thread to the workflow poller.
+#[derive(Debug, Clone)]
+pub struct PollRequest {
+    pub scope: WorkflowPollScope,
+    /// Load even when neither the scope nor the database changed.
+    pub immediate: bool,
+}
+
+/// The workflow poller's state: one long-lived connection and what the last load saw.
+///
+/// A timed poll (`poll(None)`) of an unchanged scope is skipped while
+/// `PRAGMA data_version` is unchanged, i.e. no other connection has committed.
+pub struct WorkflowPoller {
+    conn: Connection,
+    last_scope: Option<WorkflowPollScope>,
+    last_data_version: Option<i64>,
+    /// Number of full loads performed.
+    loads: u64,
+}
+
+impl WorkflowPoller {
+    pub fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            last_scope: None,
+            last_data_version: None,
+            loads: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn loads(&self) -> u64 {
+        self.loads
+    }
+
+    /// `None` is a timed poll of the last scope; `Some(req)` is a request from the main thread.
+    /// Returns the `WorkflowDataRefreshed` action when it loaded, `None` when it skipped.
+    pub fn poll(&mut self, req: Option<PollRequest>) -> Option<Action> {
+        let (scope, immediate) = match req {
+            Some(req) => (req.scope, req.immediate),
+            None => (self.last_scope.clone()?, false),
+        };
+
+        // Read the version before loading, so a commit that lands during the load
+        // still shows up as a change on the next timed poll.
+        let data_version = match self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
+                None
+            }
+        };
+
+        let unchanged = !immediate
+            && self.last_scope.as_ref() == Some(&scope)
+            && data_version.is_some()
+            && data_version == self.last_data_version;
+        if unchanged {
+            return None;
+        }
+
+        let action = poll_workflow_data(&self.conn, &scope);
+        self.loads += 1;
+        self.last_scope = Some(scope);
+        self.last_data_version = data_version;
+        Some(action)
+    }
+}
+
+/// Spawn the workflow poller: one thread that owns one database connection.
+///
+/// It waits for a [`PollRequest`] on the returned channel for up to `interval`.
+/// A request loads at once; a timeout is a timed poll of the last scope, skipped
+/// when nothing changed. The thread exits when the channel or `tx` closes.
 pub fn spawn_workflow_poller(
     tx: BackgroundSender,
+    db_path: PathBuf,
     interval: Duration,
-    worktree_id: Option<String>,
-    repo_id: Option<String>,
-    selected_run_id: Option<String>,
-    selected_step_child_run_id: Option<String>,
-) {
-    thread::spawn(move || loop {
-        thread::sleep(interval);
-        if let Some(action) = poll_workflow_data(
-            worktree_id.as_deref(),
-            repo_id.as_deref(),
-            selected_run_id.as_deref(),
-            selected_step_child_run_id.as_deref(),
-        ) {
-            if !tx.send(action) {
-                break;
+) -> mpsc::Sender<PollRequest> {
+    let (req_tx, req_rx) = mpsc::channel::<PollRequest>();
+    thread::spawn(move || {
+        let conn = match open_database(&db_path) {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!(
+                    "workflow poller could not open {}: {e}",
+                    db_path.display()
+                );
+                return;
+            }
+        };
+        let mut poller = WorkflowPoller::new(conn);
+        loop {
+            let req = match req_rx.recv_timeout(interval) {
+                Ok(mut req) => {
+                    // Coalesce queued requests: keep the latest scope, and load if any was immediate.
+                    while let Ok(next) = req_rx.try_recv() {
+                        let immediate = req.immediate || next.immediate;
+                        req = PollRequest {
+                            scope: next.scope,
+                            immediate,
+                        };
+                    }
+                    Some(req)
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(action) = poller.poll(req) {
+                if !tx.send(action) {
+                    break;
+                }
             }
         }
     });
+    req_tx
 }
 
-fn poll_workflow_data(
-    worktree_id: Option<&str>,
-    repo_id: Option<&str>,
-    selected_run_id: Option<&str>,
-    selected_step_child_run_id: Option<&str>,
-) -> Option<Action> {
-    let db = db_path();
-    let conn = open_database(&db).ok()?;
+fn poll_workflow_data(conn: &Connection, scope: &WorkflowPollScope) -> Action {
+    let selected_run_id = scope.selected_run_id.as_deref();
 
-    let runs = if let Some(wt_id) = worktree_id {
-        conductor_core::workflow::list_workflow_runs(&conn, wt_id).unwrap_or_default()
-    } else if let Some(rid) = repo_id {
-        conductor_core::workflow::list_workflow_runs_for_repo(&conn, rid, 50).unwrap_or_default()
+    let runs = if let Some(wt_id) = scope.worktree_id.as_deref() {
+        conductor_core::workflow::list_workflow_runs(conn, wt_id).unwrap_or_default()
+    } else if let Some(rid) = scope.repo_id.as_deref() {
+        conductor_core::workflow::list_workflow_runs_for_repo(conn, rid, 50).unwrap_or_default()
     } else {
-        conductor_core::workflow::list_all_workflow_runs(&conn, 50).unwrap_or_default()
+        conductor_core::workflow::list_all_workflow_runs(conn, 50).unwrap_or_default()
     };
     let steps = if let Some(run_id) = selected_run_id {
-        conductor_core::workflow::get_workflow_steps(&conn, run_id).unwrap_or_default()
+        conductor_core::workflow::get_workflow_steps(conn, run_id).unwrap_or_default()
     } else {
         Vec::new()
     };
     // Labelled from the full step list; the main thread collapses loop iterations later.
     let step_attempts = match selected_run_id {
-        Some(run_id) => conductor_core::workflow::step_attempts_or_empty(&conn, run_id, &steps),
+        Some(run_id) => conductor_core::workflow::step_attempts_or_empty(conn, run_id, &steps),
         None => Default::default(),
     };
 
+    // The steps of all listed runs feed only the runs list, so load them only while it is drawn.
+    let all_run_steps = scope
+        .runs_list_visible
+        .then(|| load_all_run_steps(conn, &runs));
+
+    // Load fan-out items for all foreach steps in the selected run (single batch query).
+    let foreach_step_ids: Vec<&str> = steps
+        .iter()
+        .filter(|s| s.role == conductor_core::workflow::STEP_ROLE_FOREACH)
+        .map(|s| s.id.as_str())
+        .collect();
+    let fan_out_items =
+        match conductor_core::workflow::get_fan_out_items_for_steps(conn, &foreach_step_ids) {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::warn!("get_fan_out_items_for_steps failed: {e}");
+                std::collections::HashMap::new()
+            }
+        };
+
+    // Load agent events for the selected step's child run
+    let agent_mgr = AgentManager::new(conn);
+    let (step_agent_events, step_agent_run) =
+        if let Some(child_run_id) = scope.selected_step_child_run_id.as_deref() {
+            let events = agent_mgr
+                .list_events_for_run(child_run_id)
+                .unwrap_or_default();
+            let run = agent_mgr.get_run(child_run_id).ok().flatten();
+            (events, run)
+        } else {
+            (Vec::new(), None)
+        };
+
+    Action::WorkflowDataRefreshed(Box::new(WorkflowDataPayload {
+        workflow_runs: runs,
+        workflow_steps: steps,
+        workflow_step_attempts: step_attempts,
+        step_agent_events,
+        step_agent_run,
+        all_run_steps,
+        fan_out_items,
+    }))
+}
+
+/// Steps for every listed run, plus the steps of their parents outside the list.
+fn load_all_run_steps(
+    conn: &Connection,
+    runs: &[conductor_core::workflow::ConductorWorkflowRun],
+) -> std::collections::HashMap<String, Vec<conductor_core::workflow::WorkflowRunStep>> {
     // Batch-fetch steps for ALL runs (not just leaves) so that:
     // 1. Direct-call steps on non-leaf parents are available for interleaving
     // 2. Step detail panel works for non-leaf parents
     let all_run_ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
-    let mut all_run_steps = match conductor_core::workflow::get_steps_for_runs(&conn, &all_run_ids)
+    let mut all_run_steps = match conductor_core::workflow::get_steps_for_runs(conn, &all_run_ids)
     {
         Ok(steps) => steps,
         Err(e) => {
@@ -949,7 +1104,7 @@ fn poll_workflow_data(
         .collect();
     if !ancestor_ids.is_empty() {
         let ancestor_refs: Vec<&str> = ancestor_ids.iter().map(|s| s.as_str()).collect();
-        match conductor_core::workflow::get_steps_for_runs(&conn, &ancestor_refs) {
+        match conductor_core::workflow::get_steps_for_runs(conn, &ancestor_refs) {
             Ok(ancestor_steps) => all_run_steps.extend(ancestor_steps),
             Err(e) => {
                 tracing::warn!(
@@ -959,93 +1114,7 @@ fn poll_workflow_data(
             }
         }
     }
-
-    // Load fan-out items for all foreach steps in the selected run (single batch query).
-    let foreach_step_ids: Vec<&str> = steps
-        .iter()
-        .filter(|s| s.role == conductor_core::workflow::STEP_ROLE_FOREACH)
-        .map(|s| s.id.as_str())
-        .collect();
-    let fan_out_items =
-        match conductor_core::workflow::get_fan_out_items_for_steps(&conn, &foreach_step_ids) {
-            Ok(items) => items,
-            Err(e) => {
-                tracing::warn!("get_fan_out_items_for_steps failed: {e}");
-                std::collections::HashMap::new()
-            }
-        };
-
-    // Load agent events for the selected step's child run
-    let agent_mgr = AgentManager::new(&conn);
-    let (step_agent_events, step_agent_run) = if let Some(child_run_id) = selected_step_child_run_id
-    {
-        let events = agent_mgr
-            .list_events_for_run(child_run_id)
-            .unwrap_or_default();
-        let run = agent_mgr.get_run(child_run_id).ok().flatten();
-        (events, run)
-    } else {
-        (Vec::new(), None)
-    };
-
-    Some(Action::WorkflowDataRefreshed(Box::new(
-        WorkflowDataPayload {
-            workflow_runs: runs,
-            workflow_steps: steps,
-            workflow_step_attempts: step_attempts,
-            step_agent_events,
-            step_agent_run,
-            all_run_steps,
-            fan_out_items,
-        },
-    )))
-}
-
-/// One-shot async workflow data poll. Spawns a thread that loads runs
-/// and steps and sends a `WorkflowDataRefreshed` action back.
-#[allow(dead_code)]
-pub fn spawn_workflow_poll_once(
-    tx: BackgroundSender,
-    worktree_id: Option<String>,
-    repo_id: Option<String>,
-    selected_run_id: Option<String>,
-    selected_step_child_run_id: Option<String>,
-) {
-    thread::spawn(move || {
-        if let Some(action) = poll_workflow_data(
-            worktree_id.as_deref(),
-            repo_id.as_deref(),
-            selected_run_id.as_deref(),
-            selected_step_child_run_id.as_deref(),
-        ) {
-            let _ = tx.send(action);
-        }
-    });
-}
-
-/// Like [`spawn_workflow_poll_once`] but clears an `AtomicBool` guard when done,
-/// so the caller can prevent concurrent polls.
-pub fn spawn_workflow_poll_once_guarded(
-    tx: BackgroundSender,
-    worktree_id: Option<String>,
-    repo_id: Option<String>,
-    selected_run_id: Option<String>,
-    selected_step_child_run_id: Option<String>,
-    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    thread::spawn(move || {
-        let result = poll_workflow_data(
-            worktree_id.as_deref(),
-            repo_id.as_deref(),
-            selected_run_id.as_deref(),
-            selected_step_child_run_id.as_deref(),
-        );
-        // Clear the guard before sending so the next tick can enqueue a new poll.
-        in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Some(action) = result {
-            let _ = tx.send(action);
-        }
-    });
+    all_run_steps
 }
 
 /// Module-level flag: true while a PR fetch thread is running.
@@ -1459,5 +1528,130 @@ mod tests {
 
         // Clean up
         PR_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+
+    // ── workflow poller ───────────────────────────────────────────────
+
+    /// A poller on a temp-file database, a second connection to the same file, and the dir.
+    fn poller_with_other_conn() -> (WorkflowPoller, rusqlite::Connection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let poller_conn = conductor_core::test_helpers::open_test_db_file(&path);
+        let other = open_database(&path).unwrap();
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr1", "wf", "running", None);
+        (WorkflowPoller::new(poller_conn), other, dir)
+    }
+
+    fn visible_scope() -> WorkflowPollScope {
+        WorkflowPollScope {
+            runs_list_visible: true,
+            ..Default::default()
+        }
+    }
+
+    fn immediate(scope: WorkflowPollScope) -> Option<PollRequest> {
+        Some(PollRequest {
+            scope,
+            immediate: true,
+        })
+    }
+
+    fn payload(action: Option<Action>) -> Box<WorkflowDataPayload> {
+        match action {
+            Some(Action::WorkflowDataRefreshed(payload)) => payload,
+            other => panic!("expected WorkflowDataRefreshed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timed_poll_before_any_request_does_nothing() {
+        let (mut poller, _other, _dir) = poller_with_other_conn();
+        assert!(poller.poll(None).is_none());
+        assert_eq!(poller.loads(), 0);
+    }
+
+    #[test]
+    fn timed_poll_same_scope_unchanged_version_skips() {
+        let (mut poller, _other, _dir) = poller_with_other_conn();
+        assert!(poller.poll(immediate(visible_scope())).is_some());
+        assert_eq!(poller.loads(), 1);
+
+        assert!(poller.poll(None).is_none());
+        assert!(poller.poll(None).is_none());
+        assert_eq!(poller.loads(), 1);
+    }
+
+    #[test]
+    fn timed_poll_loads_after_commit_on_other_connection() {
+        let (mut poller, other, _dir) = poller_with_other_conn();
+        poller.poll(immediate(visible_scope())).unwrap();
+        assert_eq!(poller.loads(), 1);
+
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr2", "wf", "running", None);
+        assert!(poller.poll(None).is_some());
+        assert_eq!(poller.loads(), 2);
+        // Nothing has changed since that load.
+        assert!(poller.poll(None).is_none());
+        assert_eq!(poller.loads(), 2);
+    }
+
+    #[test]
+    fn immediate_request_loads_with_nothing_changed() {
+        let (mut poller, _other, _dir) = poller_with_other_conn();
+        poller.poll(immediate(visible_scope())).unwrap();
+        assert!(poller.poll(immediate(visible_scope())).is_some());
+        assert_eq!(poller.loads(), 2);
+    }
+
+    #[test]
+    fn scope_change_loads_with_nothing_changed() {
+        let (mut poller, _other, _dir) = poller_with_other_conn();
+        poller.poll(immediate(visible_scope())).unwrap();
+
+        let changed = WorkflowPollScope {
+            selected_run_id: Some("wr1".into()),
+            ..visible_scope()
+        };
+        let req = Some(PollRequest {
+            scope: changed.clone(),
+            immediate: false,
+        });
+        assert!(poller.poll(req).is_some());
+        assert_eq!(poller.loads(), 2);
+
+        // A timed poll then polls the new scope, and skips it while nothing changes.
+        assert!(poller.poll(None).is_none());
+        assert_eq!(poller.last_scope, Some(changed));
+    }
+
+    #[test]
+    fn runs_list_hidden_loads_no_run_steps() {
+        let (mut poller, _other, _dir) = poller_with_other_conn();
+        let hidden = payload(poller.poll(immediate(WorkflowPollScope::default())));
+        assert!(hidden.all_run_steps.is_none());
+
+        let shown = payload(poller.poll(immediate(visible_scope())));
+        assert!(shown.all_run_steps.is_some());
+    }
+
+    #[test]
+    fn poller_thread_answers_each_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        drop(conductor_core::test_helpers::open_test_db_file(&path));
+        let (bg_tx, bg_rx) = BackgroundSender::channel_for_test();
+        let req_tx = spawn_workflow_poller(bg_tx, path, Duration::from_secs(3600));
+        for _ in 0..2 {
+            req_tx
+                .send(PollRequest {
+                    scope: visible_scope(),
+                    immediate: true,
+                })
+                .unwrap();
+            let action = bg_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("no WorkflowDataRefreshed from the poller thread");
+            assert!(matches!(action, Action::WorkflowDataRefreshed(_)));
+        }
     }
 }

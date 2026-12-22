@@ -184,7 +184,7 @@ impl App {
                     // Re-poll immediately so the workflow column reflects the restored view's
                     // context (repo- or worktree-scoped) instead of showing stale global data
                     // that was loaded while in WorkflowRunDetail.
-                    self.poll_workflow_data_async();
+                    self.request_workflow_poll(true);
                 }
             }
         }
@@ -534,7 +534,7 @@ impl App {
                     self.state.workflow_step_index = old.saturating_sub(1);
                     if self.state.workflow_step_index != old {
                         self.state.step_agent_event_index = 0;
-                        self.poll_workflow_data_async();
+                        self.request_workflow_poll(true);
                     }
                 }
                 WorkflowRunDetailFocus::AgentActivity => {
@@ -695,7 +695,7 @@ impl App {
                     clamp_increment(&mut self.state.workflow_step_index, step_len);
                     if self.state.workflow_step_index != old {
                         self.state.step_agent_event_index = 0;
-                        self.poll_workflow_data_async();
+                        self.request_workflow_poll(true);
                     }
                 }
                 WorkflowRunDetailFocus::AgentActivity => {
