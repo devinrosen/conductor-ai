@@ -1527,7 +1527,7 @@ resolve_start() {
 }
 # run_start_recheck — check-pr-ready as recheck-after-start-conflicts runs it.
 run_start_recheck() {
-  run_ready SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=false DEFER_BASE=true EMPTY_CHECKS_POLLS=0 "$@"
+  run_ready SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=false DEFER_BASE=true EMPTY_CHECKS_POLLS=0 POST_CONFLICT=true "$@"
 }
 assert_last_stderr() { # LINE
   assert_eq "$1" "$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')" "last stderr line"
@@ -1705,6 +1705,10 @@ accepted_case() {
   new_case
   set_review "$(blocked_body "[$F1,$F2]")"
   acceptance "[$F1,$F2]"
+  acceptance_stub
+}
+# acceptance_stub — the stub conductor that answers from $stub/acceptance.json and logs its calls.
+acceptance_stub() {
   cat > "$stub/bin/acceptance-conductor" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
@@ -1761,6 +1765,36 @@ for id in "" "{{workflow_run_id}}"; do
   assert_stderr_contains "not All Clear"
 done
 [ -f "$stub/conductor.calls" ] && fail "conductor was called without a run ID"
+# Outside the post-conflict recheck the reason stays the generic one (#4210).
+assert_stderr_contains "no acceptance can be looked up without a workflow run ID and the reviewed commit"
+
+case_begin "accepted findings: after a conflict an agent resolved, the review must be All Clear (#4210)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true
+assert_jq '.markers == ["base_conflicts"]'
+resolve_start
+echo "[$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(blocked_body "[$F1,$F2]")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+# Even an acceptance of these very findings on the resolved head doesn't count here.
+head=$resolved acceptance "[$F1,$F2]"
+acceptance_stub
+run_start_recheck VERIFY_CONFIG_CONDUCTOR="$stub/bin/acceptance-conductor"
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is not All Clear, and its findings are not accepted: after a conflict an agent resolved"
+assert_stderr_contains "must be All Clear"
+assert_stderr_contains "iterate-pr"
+case "$STDERR" in *"without a workflow run ID"*) fail "the post-conflict refusal names a missing run ID: $STDERR" ;; esac
+[ -f "$stub/conductor.calls" ] && fail "an acceptance was looked up after a conflict an agent resolved"
+
+case_begin "accepted findings: the same flags without POST_CONFLICT still name the missing run ID (#4210)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true
+resolve_start
+echo "[$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(blocked_body "[$F1,$F2]")" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck POST_CONFLICT=false
+assert_exit 1
+assert_stderr_contains "no acceptance can be looked up without a workflow run ID and the reviewed commit"
+case "$STDERR" in *"after a conflict an agent resolved"*) fail "a call without POST_CONFLICT got the post-conflict refusal: $STDERR" ;; esac
 
 case_begin "accepted findings: one that is not posted on the PR doesn't count"
 accepted_case
