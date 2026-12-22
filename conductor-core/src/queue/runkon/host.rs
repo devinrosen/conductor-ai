@@ -1439,6 +1439,10 @@ impl ConductorQueueHost {
             match merge_end(conn, run_id, &view.label(), workflow, class) {
                 MergeEnd::GoesOn => RunVerdict::Wait,
                 MergeEnd::Merged | MergeEnd::PrepareAgain(_) if workflow == PREPARE_WORKFLOW => {
+                    // Its run brought the base in: base checks cover it again (#4218).
+                    if item.payload.base_to_prepare {
+                        self.edit(&item.id, |p| p.base_to_prepare = false)?;
+                    }
                     RunVerdict::advance()
                 }
                 MergeEnd::Merged => {
@@ -2005,6 +2009,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 p.runs.prepare = None;
                 p.runs.merge = None;
                 p.prepared_again = 0;
+                p.base_to_prepare = false;
                 p.already_fixed = None;
                 p.sign_off = None;
                 p.resume_from_step = None;

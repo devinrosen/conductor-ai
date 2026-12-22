@@ -12,7 +12,9 @@
 //! 4. A `queue hold` is released or ended (#3933).
 //! 5. A being-fixed mark that ran out is announced again (#3877).
 //! 6. An approved item that a `[[queue.hold_merge]]` rule matches is held (#3920).
-//! 7. The base checks after a merge go on (#3934).
+//! 7. The base checks after a merge go on (#3934). Before them, about once a minute, the head
+//!    of each base that has `prepared` items is read from `origin`, and a new one queues the
+//!    same checks (#4218): a direct push or a hand merge changes the base too.
 //! 8. Runs that waited for a place in their own process, and are gone, leave the line (#4086).
 //! 9. Each approved item goes to the phase its repo merges with (#4217): `prepare` where the
 //!    pipeline base has `merge-prepared`, else straight to `merge` with `verify-and-merge`. An item
@@ -34,14 +36,17 @@ use runkon_queue::{
 };
 use rusqlite::Connection;
 
-use super::host::{host_error, ConductorQueueHost, Snapshot};
+use super::host::{host_error, ConductorQueueHost, Snapshot, MAX_PREPARE_AGAIN};
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
-    add_prepare, drop_prepare, has_prepare, is_sent_back, send_back_to_prepare, RunkonItem,
+    add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, send_back_after_base_check,
+    send_back_to_prepare, RunkonItem,
 };
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
-use crate::queue::base_check::{lane_key, park_reason, queue_checks_of};
+use crate::queue::base_check::{
+    lane_key, park_reason, queue_checks_in_lane, queue_checks_of,
+};
 use crate::queue::check::{checks_pending, held_key, throttle_due_every};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
 use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
@@ -199,6 +204,8 @@ pub struct DriverReport {
     pub poll: PollReport,
     /// The items whose base check started.
     pub base_checks: Vec<String>,
+    /// The `prepared` items a failed base check sent back to prepare (#4218), by label.
+    pub sent_back: Vec<String>,
     /// What failed in the passes around it. A failure on one item doesn't stop the rest.
     pub errors: Vec<String>,
 }
@@ -230,6 +237,10 @@ pub struct QueueDriver {
     /// When each approved item's merge hold rules were last read: at most once per
     /// [`READINESS_EVERY`], however often the wake signal starts a poll (#4130).
     merge_holds_read: HashMap<ItemId, DateTime<Utc>>,
+    /// When the heads of the bases with `prepared` items were last read from `origin` (#4218).
+    last_remote_watch: Option<DateTime<Utc>>,
+    /// The head of `origin/<base>` last read, per lane ([`lane_key`]) with `prepared` items.
+    remote_bases: HashMap<String, String>,
 }
 
 impl QueueDriver {
@@ -245,6 +256,8 @@ impl QueueDriver {
             was_busy: None,
             notes: RunnerNotes::default(),
             merge_holds_read: HashMap::new(),
+            last_remote_watch: None,
+            remote_bases: HashMap::new(),
         }
     }
 
@@ -261,7 +274,7 @@ impl QueueDriver {
         host.begin_poll(&conn, now)?;
         self.drop_cleared_hold(&conn)?;
 
-        let before: [(&str, Pass); 9] = [
+        let before: [(&str, Pass); 10] = [
             (
                 "looking for merges made outside the queue",
                 Self::adopt_outside_merges,
@@ -280,6 +293,10 @@ impl QueueDriver {
             ),
             ("ending being-fixed marks", Self::expire_fixing_marks),
             ("holding the PRs a person merges", Self::hold_merges),
+            (
+                "looking for base changes made outside the queue",
+                Self::watch_remote_bases,
+            ),
             ("running the base checks", Self::run_base_checks),
             (
                 "taking runs that are gone out of line",
@@ -384,6 +401,7 @@ impl QueueDriver {
             host: &self.host,
             conn: &conn,
             errors: Vec::new(),
+            sent_back: Vec::new(),
         };
         let events = self.follow_ups.poll_in_flight(&mut store);
         for e in store.errors {
@@ -720,6 +738,73 @@ impl QueueDriver {
         Ok(())
     }
 
+    /// Read the head of `origin/<base>` for each repo and base that has `prepared` items, at most
+    /// once every [`READINESS_EVERY`] and once per base, not per item (#4218). A head that moved
+    /// since the last read queues the base checks a merge into it would: a direct push or a PR
+    /// merged by hand. The first read of a base only records its head, and a base with no
+    /// prepared item left is forgotten. A failed read is reported and changes nothing.
+    fn watch_remote_bases(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        report: &mut DriverReport,
+    ) -> HostResult<()> {
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        if self.last_remote_watch.is_some_and(|t| now - t < every) {
+            return Ok(());
+        }
+        let host = self.host.clone();
+        let snapshot = host.snapshot(conn)?;
+        // In queue order, so the lanes are read in the order their items merge.
+        let mut lanes: Vec<(String, String, String)> = Vec::new();
+        for view in snapshot
+            .views
+            .iter()
+            .filter(|v| v.state == QueueState::Prepared)
+        {
+            let lane = lane_key(view);
+            if !lanes.iter().any(|(l, _, _)| *l == lane) {
+                lanes.push((lane, view.repo_id.clone(), view.base_branch.clone()));
+            }
+        }
+        self.remote_bases
+            .retain(|lane, _| lanes.iter().any(|(l, _, _)| l == lane));
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        self.last_remote_watch = Some(now);
+        for (lane, repo_id, base) in lanes {
+            let head = host
+                .repo(conn, &repo_id)
+                .and_then(|repo| host.launcher.remote_head(&repo, &base));
+            let head = match head {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    self.remote_bases.remove(&lane);
+                    continue;
+                }
+                Err(e) => {
+                    report.note(format!("reading the head of origin/{base}: {e}"));
+                    continue;
+                }
+            };
+            let Some(before) = self.remote_bases.insert(lane, head.clone()) else {
+                continue;
+            };
+            if before != head {
+                queue_checks_in_lane(
+                    &mut self.follow_ups,
+                    snapshot.views.clone(),
+                    &repo_id,
+                    &base,
+                    None,
+                    &format!("origin/{base} moved to {head} outside the queue"),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Act on the check in flight and start the next. Then tell the host which merges wait.
     fn run_base_checks(
         &mut self,
@@ -742,11 +827,13 @@ impl QueueDriver {
             host: &host,
             conn,
             errors: Vec::new(),
+            sent_back: Vec::new(),
         };
         let events = self.follow_ups.step(&mut store);
         for e in store.errors {
             report.note(e);
         }
+        report.sent_back.extend(store.sent_back);
         for event in events {
             match event {
                 FollowUpEvent::Started { item } => {
@@ -866,6 +953,9 @@ impl QueueDriver {
         let merged = std::mem::take(&mut self.host.state().merged);
         for item in &merged {
             queue_checks_of(&mut self.follow_ups, snapshot.views.clone(), item);
+            // Its checks fetch the new base: the next read of the head only records it, and
+            // queues no second round (#4218).
+            self.remote_bases.remove(&lane_key(item));
         }
         Ok(())
     }
@@ -955,6 +1045,8 @@ struct StoreHost<'a> {
     host: &'a ConductorQueueHost,
     conn: &'a Connection,
     errors: Vec<String>,
+    /// The labels of the `prepared` items a failed check sent back to prepare.
+    sent_back: Vec<String>,
 }
 
 /// Approved, or prepared off the merge lane (#4217): it merges at its turn, so a merge into its
@@ -973,12 +1065,12 @@ impl StoreHost<'_> {
     }
 
     /// Still approved or prepared, with a worktree, no live merge run and no rule that holds it
-    /// for a person to merge.
+    /// for a person to merge. Not one whose base its own `prepare-merge` run brings in (#4218).
     fn needs_check(&self, id: &str) -> HostResult<bool> {
-        let Some((_, view)) = self.item(id)? else {
+        let Some((item, view)) = self.item(id)? else {
             return Ok(false);
         };
-        if !waits_for_merge(&view) || view.worktree_id.is_none() {
+        if !waits_for_merge(&view) || view.worktree_id.is_none() || item.payload.base_to_prepare {
             return Ok(false);
         }
         if let Some(run_id) = view.merge_run_id.as_deref() {
@@ -993,18 +1085,53 @@ impl StoreHost<'_> {
         ))
     }
 
-    fn park_item(&self, id: &str, reason: &str) -> HostResult<()> {
+    /// The check of `id` failed with `reason`. A `prepared` item goes back to prepare, where a new
+    /// `prepare-merge` run resolves the conflict or fixes the build (#4218), unless it was sent
+    /// back [`MAX_PREPARE_AGAIN`] times in a row. Any other approved item parks from the merge
+    /// lane. Read afresh: an item that moved while the check ran, or whose base its own
+    /// `prepare-merge` run now brings in, is left alone.
+    fn park_item(&mut self, id: &str, reason: &str) -> HostResult<()> {
         let Some((item, view)) = self.item(id)? else {
             return Ok(());
         };
-        // Something else moved it while the check ran: where it is now decides.
-        if !waits_for_merge(&view) {
+        if !waits_for_merge(&view) || item.payload.base_to_prepare {
             return Ok(());
         }
         let reason = park_reason(&view.base_branch, reason);
-        // After an approval the item still names the refused run; this park has none.
-        self.host
-            .park_failed(&item.id, None, &reason, |p| p.runs.merge = None)
+        if !is_prepared(&item) {
+            // After an approval the item still names the refused run; this park has none.
+            return self
+                .host
+                .park_failed(&item.id, None, &reason, |p| p.runs.merge = None);
+        }
+        if item.payload.prepared_again >= MAX_PREPARE_AGAIN {
+            let reason = format!(
+                "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so a person looks \
+                 at it before it is prepared again"
+            );
+            return self.host.park_failed(&item.id, None, &reason, |p| {
+                p.runs.merge = None;
+                p.prepared_again = 0;
+            });
+        }
+        let moved = std::cell::Cell::new(false);
+        self.host.update(&item.id, |item| {
+            moved.set(false);
+            if item.payload.base_to_prepare || !send_back_after_base_check(item) {
+                return Ok(Vec::new());
+            }
+            item.payload.prepared_again = item.payload.prepared_again.saturating_add(1);
+            moved.set(true);
+            Ok(Vec::new())
+        })?;
+        if moved.get() {
+            tracing::info!(
+                "queue: {} goes back to prepare: {reason}",
+                view.label()
+            );
+            self.sent_back.push(view.label());
+        }
+        Ok(())
     }
 }
 
