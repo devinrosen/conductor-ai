@@ -342,7 +342,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         let mut rec = Recorder::default();
         let key = memo::stage_plan_key(&plan, stage);
         let found = match (&deciders, &store) {
-            (Some(d), Some(st)) if !run.build_failed => {
+            (Some(d), Some(st)) if run.build_failed.is_none() => {
                 memo::find_skip(st, stage, d, &key, &cfg, &opts.repo)
             }
             _ => None,
