@@ -115,6 +115,13 @@ pub struct TestWhenPlan {
     pub timeout: Option<u64>,
 }
 
+impl TestWhenPlan {
+    /// The note of an entry the change didn't match: the one wording every skip of it uses.
+    pub fn unmatched_note(&self) -> String {
+        format!("skipped: no change under {}", self.paths.join(", "))
+    }
+}
+
 /// A crate that runs only the tests a `[path_tests]` filter selects (#4204): `cargo nextest
 /// run -p <krate> -E <filter>`, and no clippy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

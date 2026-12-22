@@ -44,12 +44,16 @@ fi
 
 script=$(lib_path verify 2>&1) || pending "the verify script was not found (${script}); running the device stage"
 
-out=$(VERIFY_STAGE=device VERIFY_DEFER=true lib_run "${script}" 2>/dev/null) || true
+errfile=$(mktemp "${TMPDIR:-/tmp}/device-pending.XXXXXX" 2>/dev/null) || errfile=/dev/null
+out=$(VERIFY_STAGE=device VERIFY_DEFER=true lib_run "${script}" 2>"${errfile}") || true
+# verify's stderr: its last line says why a result can't be read. Passed on to this step's stderr.
+err_last=$(grep -v '^[[:space:]]*$' "${errfile}" 2>/dev/null | tail -n 1)
+[ "${errfile}" = /dev/null ] || { cat "${errfile}" >&2; rm -f "${errfile}"; }
 json=$(printf '%s\n' "${out}" | awk '/^<<<END_FLOW_OUTPUT>>>/ { p = 0 } p { print } /^<<<FLOW_OUTPUT>>>/ { p = 1 }')
 [ -n "${json}" ] || json="${out}"
 
 if ! markers=$(jq -er '.markers | if type == "array" then map(strings) | join(" ") else error("no markers") end' <<< "${json}" 2>/dev/null); then
-  pending "verify's device result could not be read; running the device stage"
+  pending "verify's device result could not be read; running the device stage${err_last:+ (verify said: ${err_last})}"
 fi
 
 note=$(jq -r '[.stages[]? | select(.stage == "device") | .note // empty][0] // ""' <<< "${json}" 2>/dev/null) || note=""

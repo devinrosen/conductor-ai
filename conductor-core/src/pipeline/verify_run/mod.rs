@@ -1569,7 +1569,7 @@ impl Run<'_> {
             } else {
                 rec.skip(
                     &t.name,
-                    &format!("skipped: no change under {}", t.paths.join(", ")),
+                    &t.unmatched_note(),
                 );
             }
         }
@@ -1582,7 +1582,7 @@ impl Run<'_> {
         for t in self.plan.test_when.iter().filter(|t| t.stage == stage) {
             rec.skip(
                 &t.name,
-                &format!("skipped: no change under {}", t.paths.join(", ")),
+                &t.unmatched_note(),
             );
         }
     }
@@ -1602,7 +1602,7 @@ impl Run<'_> {
             if !t.matched {
                 rec.skip(
                     &t.name,
-                    &format!("skipped: no change under {}", t.paths.join(", ")),
+                    &t.unmatched_note(),
                 );
                 continue;
             }

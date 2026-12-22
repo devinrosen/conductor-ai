@@ -75,6 +75,19 @@ assert_exit 0
 assert_marker device_pending
 assert_context_contains "could not be read"
 
+case_begin "device-pending: a result that can't be read names the last line verify wrote to stderr"
+new_case
+cat > "$layer/scripts/verify.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "first line" >&2
+echo "no pipeline verify --defer (conductor older than 0.39.0)" >&2
+echo "not json"
+STUB
+pending
+assert_exit 0
+assert_marker device_pending
+assert_context_contains "verify said: no pipeline verify --defer"
+
 case_begin "device-pending: a dry run checks nothing"
 new_case
 pending "STUB_RESULT=$(result '["device_pending"]' '[]')" DRY_RUN=true
