@@ -279,8 +279,8 @@ done
 
 case_begin "a test that writes pipeline-test* to the real temp dir fails the run"
 tmp=$(cd "$(scratch_dir)" && pwd)
-# The run's real temp dir, reached by a hard-coded derivation instead of $TMPDIR.
-repo=$(make_files test-hard.sh 'touch "${TMPDIR%%/pipeline-test-run.*}/pipeline-test-hardcoded"; echo "PASS  hard"')
+# The run's real temp dir, reached by a hard-coded derivation instead of $TMPDIR.  (% not %%: this suite may itself run inside a run dir.)
+repo=$(make_files test-hard.sh 'touch "${TMPDIR%/pipeline-test-run.*}/pipeline-test-hardcoded"; echo "PASS  hard"')
 STDOUT=$(env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
   bash "$RUN_SH" --repo "$repo" 2>&1)
 EXIT=$?
