@@ -51,8 +51,8 @@ openapi = ["dep:utoipa", "runkon-flow/utoipa", "runkon-runtimes/utoipa"]
 conductor-core = { path = ".", features = ["test-helpers"] }
 tracing-test = "0.2"
 runkon-flow = { version = "0.22.0-alpha", features = ["test-utils"] }
-# runkon's store conformance suite (flow_store_conformance!). Not on crates.io, so it follows the
-# other runkon crates: runkon's release/0.23.0-alpha branch while the root Cargo.toml patches
-# them to it, then the tag of the release they come from.
+# runkon's store conformance suite (flow_store_conformance!). Not on crates.io: from the same
+# branch as the root Cargo.toml's `[patch.crates-io]`, until runkon 0.23.0-alpha publishes and it
+# is pinned to that release's tag.
 runkon-test-support = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
 mockito = "0.32"

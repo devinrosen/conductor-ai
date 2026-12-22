@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::http::{header, Method};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::queue::pools::{open_pools, ChangeWatcher};
 use conductor_core::Conductor;
-use tower_http::cors::CorsLayer;
-use tower_http::trace::TraceLayer;
 
 use conductor_core::web_token;
-use conductor_web::auth::{check_bind, with_auth};
+use conductor_web::auth::check_bind;
+use conductor_web::checks::with_checks;
 use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
-use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
 use conductor_web::{pool_assignments, pools, tailscale};
 use runkon_http::LiveUpdates;
@@ -102,7 +99,7 @@ async fn serve(options: Options) -> Result<()> {
     let conductor = Conductor::open()?;
     let web_hosts =
         tailscale::accepted_hosts(&conductor.config.web, &tailscale::tailscale_program()).await;
-    let pool_config = pools::http_config(host, port, &web_hosts).map_err(|e| anyhow::anyhow!(e))?;
+    let http_config = pools::http_config(host, port, &web_hosts).map_err(|e| anyhow::anyhow!(e))?;
     tracing::info!(
         "Accepted host names: {}",
         pools::host_names(host, &web_hosts)
@@ -606,24 +603,21 @@ async fn serve(options: Options) -> Result<()> {
         pool_changes,
         state.events.clone(),
     ));
-    let assignment_routes = pool_assignments::router(host, port, &web_hosts, token.as_deref());
-    let pool_routes = pools::router(pool_ops, &state.db_path, pool_config, token.as_deref())
-        .merge(assignment_routes);
-
-    let origins = localhost_origins(port);
-
-    let cors = CorsLayer::new()
-        .allow_origin(origins.clone())
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+    let assignment_routes = pool_assignments::router(token.as_deref());
+    let pool_routes = pools::router(
+        pool_ops,
+        &state.db_path,
+        http_config.clone(),
+        token.as_deref(),
+    )
+    .merge(assignment_routes);
 
     // CORS stays outermost, so a preflight OPTIONS request is answered without the token. The
-    // cross-origin write check runs inside it and ahead of the token check, so a cross-site
-    // browser write gets a 403 whether or not a token is configured.
-    let app = with_origin_check(with_auth(app_router().merge(pool_routes), token), origins)
-        .layer(TraceLayer::new_for_http())
-        .layer(cors)
-        .with_state(state);
+    // Host and Origin checks run inside it and ahead of the token check, so a foreign host or a
+    // cross-site browser write gets a 403 whether or not a token is configured. The order is
+    // `with_checks`'s.
+    let app =
+        with_checks(app_router().merge(pool_routes), &http_config, token, port).with_state(state);
     let addr = std::net::SocketAddr::from((host, port));
     tracing::info!("Listening on http://{}", addr);
 
