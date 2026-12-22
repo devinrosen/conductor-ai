@@ -1320,13 +1320,17 @@ run, so `queue.empty` doesn't fire while its mark counts (#3877).
   can't be started fails the item again with the reason, after the same 3 attempts.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
+- An item whose merge stopped at the `human_review` gate a person rejected with a note is fixed
+  from the note with `--fix-from-note` (see [Fixing from a gate's note](#fixing-from-a-gates-note)).
+  Without it, it runs the merge again as above.
 - An already-fixed item is closed with `--close-as-fixed` (see [Already fixed](#already-fixed)).
   Without it, or with `--start-over`, it starts over.
 - An item that only waits is refused (retry the item it waits on, which the message names), and
   so is one waiting for a sign-off (`queue approve`) and one that didn't fail. A refusal changes
   nothing, and of two retries at once only the first takes effect.
 - A retry of an item marked as being fixed ends the mark. `--after <ticket>` makes any of these
-  retries but `--close-as-fixed` wait for another item to merge first (next section).
+  retries but `--close-as-fixed` and `--fix-from-note` wait for another item to merge first
+  (next section).
 
 The retried item's dependents go back to `pending` and become `ready` once it merges.
 
@@ -1336,7 +1340,8 @@ have an `action`, a `from_step` and a `description` for a person, the recommende
 
 | The item | `options` |
 |---|---|
-| failed in the merge (`merge`) | `merge_again`: run the merge checks again |
+| failed in the merge (`merge`) at the `human_review` gate a person rejected with a note | `fix_from_note`, then `merge_again` |
+| failed in the merge (`merge`), otherwise | `merge_again`: run the merge checks again |
 | failed in its run, which can be resumed | `resume` from the step it stopped at, then `start_over` |
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
 | already fixed | `close_as_fixed`, then `start_over` |
@@ -1345,6 +1350,39 @@ have an `action`, a `from_step` and a `description` for a person, the recommende
 `--from-step` or `--close-as-fixed` still starts over. A resume at a `workflow:<name>` step starts that child workflow
 afresh, so one at `workflow:iterate-pr` repeats the review rounds, but keeps the plan and the
 implementation.
+
+#### Fixing from a gate's note
+
+When a person rejects the `human_review` gate of `prepare-merge` (or `verify-and-merge`) with a
+note saying what to change, `merge_again` would only stop at the same gate on the same head. So
+the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue retry <ticket>
+--fix-from-note`, `conductor_queue_retry` with `action` `fix_from_note` and `POST
+/api/queue/{item_id}/retry` with `{"action":"fix_from_note"}` do it:
+
+- The item goes back to `approved`, as for `merge_again`, and the runner starts `prepare-merge`
+  again (`verify-and-merge` in a repo without the split) with two more inputs: `person_note`, the
+  person's note, and `note_prompt`, the gate's prompt (the criterion and what was tried). The
+  runner reads both from the rejected gate step of the item's last merge run, when it launches the
+  run, so the note isn't stored anywhere else. The run after that one is a plain one again.
+- Before its checks, `prepare-merge` makes one fix round for the note with
+  `fix-failed-verification`: its agent gets the gate's prompt and the note as the instruction that
+  wins, and the fix is built, tested, pushed and reviewed. The push posts a PR comment, `Fix for
+  the note on <link to the gate's comment>: <short sha>`, with the note quoted. Then the run is a
+  normal merge on the new head: every criterion is verified again, and the gate asks the person
+  again if a criterion still needs them ([details](workflow/verify-and-merge.md#fixing-from-a-persons-note)).
+- When the agent declines (the note asks for a design decision, or for something outside the
+  PR), the run stops with its reason and pushes nothing. The item is failed again with that
+  reason, and `merge_again` is offered as before.
+- **No note means no action.** A rejection without a note, or with only whitespace, doesn't offer
+  `fix_from_note`, and asking for it is refused with "the rejection has no note to fix from". So
+  is asking for it on an item that didn't fail in its merge.
+- `--after` doesn't go with it: retry it with `--fix-from-note` once the other item merged.
+- A repo whose pipeline base is older than the `person_note` input (`prepare-merge` 1.3.0,
+  `verify-and-merge` 2.1.0) can't take it: the launch fails the item again with
+  `<workflow> has no person_note input`. Fix the PR by hand and retry with `merge_again`.
+
+A bare `conductor queue retry` of such an item still runs the merge again: it never starts an
+agent round nobody asked for.
 
 **From the app.** `POST /api/queue/{item_id}/retry` in `conductor-web` does the same retry, from
 localhost only, like a gate answer. Without a body it does what `queue retry` does. With an option's
