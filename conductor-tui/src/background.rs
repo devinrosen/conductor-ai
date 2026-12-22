@@ -1090,15 +1090,17 @@ fn poll_workflow_data(
             (Vec::new(), None)
         };
 
-    Ok(Action::WorkflowDataRefreshed(Box::new(WorkflowDataPayload {
-        workflow_runs: runs,
-        workflow_steps: steps,
-        workflow_step_attempts: step_attempts,
-        step_agent_events,
-        step_agent_run,
-        all_run_steps,
-        fan_out_items,
-    })))
+    Ok(Action::WorkflowDataRefreshed(Box::new(
+        WorkflowDataPayload {
+            workflow_runs: runs,
+            workflow_steps: steps,
+            workflow_step_attempts: step_attempts,
+            step_agent_events,
+            step_agent_run,
+            all_run_steps,
+            fan_out_items,
+        },
+    )))
 }
 
 /// Steps for every listed run, plus the steps of their parents outside the list.
@@ -1596,13 +1598,17 @@ mod tests {
         let (mut poller, other, _dir) = poller_with_other_conn();
         poller.poll(immediate(visible_scope())).unwrap();
         // Break the runs query: the load must fail, not send empty runs.
-        other.execute_batch("ALTER TABLE workflow_runs RENAME TO workflow_runs_gone").unwrap();
+        other
+            .execute_batch("ALTER TABLE workflow_runs RENAME TO workflow_runs_gone")
+            .unwrap();
         assert!(poller.poll(immediate(visible_scope())).is_none());
         // The failure is not recorded as a good load: the next timed poll tries again.
         let before = poller.loads();
         assert!(poller.poll(None).is_none());
         assert_eq!(poller.loads(), before + 1);
-        other.execute_batch("ALTER TABLE workflow_runs_gone RENAME TO workflow_runs").unwrap();
+        other
+            .execute_batch("ALTER TABLE workflow_runs_gone RENAME TO workflow_runs")
+            .unwrap();
         assert!(poller.poll(None).is_some());
     }
 
