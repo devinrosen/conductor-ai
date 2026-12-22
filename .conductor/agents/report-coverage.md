@@ -17,7 +17,8 @@ Steps:
 3. Post a summary comment to the PR using: `gh pr comment "{{pr_url}}" --body "$(cat /tmp/coverage-report.md)"`
 
 Write the comment body to `/tmp/coverage-report.md` before posting, and check it first with `conductor github check-text --file /tmp/coverage-report.md` (run in the worktree, so it knows the repo). Exit 1 means the text names a private registered repo (its slug, `owner/name`, a link to it, its owner or one of its ticket keys, listed on `match:` lines): reword it generically, for example "a downstream iOS repo, run `01…`", check again, and never post the matched names. Run IDs are fine. See `docs/private-names.md`. The comment should:
-- Start with a clear status line: ✅ Coverage sufficient or 🧪 Tests added
+- Start with this exact first line: `<!-- conductor-coverage -->` (a hidden HTML comment). iterate-pr's change-request collection skips comments carrying it, so without it a later run can treat the report as a change request. Keep it as the first line if you reword the file after `conductor github check-text` exits 1.
+- Follow it with a clear status line: ✅ Coverage sufficient or 🧪 Tests added
 - List what was analyzed (which files/functions were reviewed)
 - If tests were added: list each new test with the file it covers
 - If coverage was already sufficient: briefly confirm this
