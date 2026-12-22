@@ -30,11 +30,20 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
     TestServer::spawn(setup).await.base
 }
 
-/// The pool routes over the database file `db`, as `main.rs` mounts them on a loopback `port`.
-fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
-    let bind = [127, 0, 0, 1].into();
-    let config = pools::http_config(bind, port, &[]).unwrap();
-    pools::router(open_pools(db).unwrap(), db, config, token).merge(pool_assignments::router(token))
+/// The `HttpConfig` of a server on loopback `port` that also answers for `hosts`, as `main.rs`
+/// builds it: the pool routes and the checks layer share it.
+fn http_config(port: u16, hosts: &[String]) -> runkon_http::HttpConfig {
+    pools::http_config([127, 0, 0, 1].into(), port, hosts).unwrap()
+}
+
+/// The pool routes over the database file `db`, as `main.rs` mounts them with `config`.
+fn pool_routes(
+    db: &Path,
+    config: &runkon_http::HttpConfig,
+    token: Option<&str>,
+) -> axum::Router<AppState> {
+    pools::router(open_pools(db).unwrap(), db, config.clone(), token)
+        .merge(pool_assignments::router(token))
 }
 
 /// A running test server and the database it serves.
@@ -79,8 +88,8 @@ impl TestServer {
 
         // Wired as in `main.rs`: CORS, then the Host and Origin checks, then the token check.
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
-        let config = pools::http_config([127, 0, 0, 1].into(), addr.port(), &hosts).unwrap();
-        let pool_routes = pool_routes(&db_path, addr.port(), token.as_deref());
+        let config = http_config(addr.port(), &hosts);
+        let pool_routes = pool_routes(&db_path, &config, token.as_deref());
         let app = with_checks(app_router().merge(pool_routes), &config, token, addr.port())
             .with_state(state);
 
@@ -2398,7 +2407,7 @@ async fn localhost_only_marks_match_the_server() {
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
     let app = app_router()
-        .merge(pool_routes(tmp.path(), 3000, None))
+        .merge(pool_routes(tmp.path(), &http_config(3000, &[]), None))
         .with_state(state);
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     let doc = api_document();
@@ -3084,7 +3093,7 @@ async fn cross_origin_write_is_refused_with_the_right_token() {
 // ── Host names (#4051) ──────────────────────────────────────────────────
 
 /// Routes that aren't the pool routes, which check the host on their own too.
-const HOST_CHECKED_ROUTES: [&str; 2] = ["/api/repos", "/api/queue"];
+const HOST_CHECKED_ROUTES: [&str; 3] = ["/api/repos", "/api/queue", "/api/pools"];
 
 /// GET `path` on `server` under the host `host`, with the bearer `token` when given.
 async fn get_under_host(
