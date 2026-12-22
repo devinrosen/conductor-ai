@@ -17,10 +17,13 @@
 
 # review_notice BASE_BRANCH — sets REVIEW_NOTICE (markdown starting with a `> [!WARNING]`
 # block, or empty) and REVIEW_NOTICE_WITHHOLD ("true" or "false"). Warnings go to stderr.
+# A changed .conductor/verify.toml is listed only when its [review] table changed, or when that
+# couldn't be compared (review_pipeline_files_in_range in lib-review-pipeline.sh, #4082).
 review_notice() {
   local base="${1:-}"
   local files="" unchecked="" pr_files err list
   local pin_section pin_fail pin_mb
+  local vt_file vt_mb_err="" vt_result vt_reason vt_line=""
   REVIEW_NOTICE=""
   REVIEW_NOTICE_WITHHOLD="false"
 
@@ -30,14 +33,43 @@ review_notice() {
   # --no-renames: a pipeline file moved out of the watched paths must show its old path too.
   elif ! pr_files=$(git diff --no-renames --name-only "origin/${base}...HEAD" 2>"${err}"); then
     unchecked="git diff against origin/${base} failed: $(head -c 300 "${err}" | tr '\n' ' ')"
+  elif ! declare -F review_pipeline_files_in_range >/dev/null; then
+    unchecked="the loaded lib-review-pipeline.sh has no review_pipeline_files_in_range"
   else
-    files=$(printf '%s\n' "${pr_files}" | review_pipeline_files)
+    if ! pin_mb=$(git merge-base "origin/${base}" HEAD 2>&1); then
+      vt_mb_err="git merge-base failed: $(printf '%s' "${pin_mb}" | head -c 200 | tr '\n' ' ')"
+      pin_mb=""
+    fi
+    # verify.toml counts only when its [review] table changed (#4082); a verify-only edit
+    # doesn't. When the comparison can't run, it counts as changed and the notice says why.
+    files=$(printf '%s\n' "${pr_files}" | review_pipeline_files_in_range "${pin_mb}" HEAD)
+    vt_file="${REVIEW_VERIFY_TOML:-.conductor/verify.toml}"
+    if grep -qxF "${vt_file}" <<< "${files}"; then
+      files=$(grep -vxF "${vt_file}" <<< "${files}" || true)
+      if [ -n "${vt_mb_err}" ]; then
+        vt_result="unchecked: ${vt_mb_err}"
+      else
+        vt_result=$(verify_review_table_change "${pin_mb}" HEAD)
+      fi
+      if [ "${vt_result}" = "changed" ]; then
+        vt_line="- \`${vt_file}\` (its \`[review]\` table)"
+      else
+        vt_reason="${vt_result#unchecked: }"
+        echo "Warning: couldn't compare verify.toml's [review] table (${vt_reason}); counting it as changed." >&2
+        vt_line="- \`${vt_file}\` (couldn't compare its \`[review]\` table: ${vt_reason}; counted as changed)"
+      fi
+    fi
   fi
   rm -f "${err}"
 
-  if [ -n "${files}" ]; then
+  if [ -n "${files}" ] || [ -n "${vt_line}" ]; then
     REVIEW_NOTICE_WITHHOLD="true"
-    list=$(printf '%s\n' "${files}" | sed 's/^/- `/; s/$/`/')
+    list=""
+    [ -z "${files}" ] || list=$(printf '%s\n' "${files}" | sed 's/^/- `/; s/$/`/')
+    if [ -n "${vt_line}" ]; then
+      list="${list:+${list}
+}${vt_line}"
+    fi
     REVIEW_NOTICE="> [!WARNING]
 > **This PR changes the review pipeline that reviewed it.** These files were read from the PR's own branch, so the changed reviewers produced this review. Check the changes to them by hand. This review is posted as a comment, not an approval, so it can't satisfy an approval gate on its own.
 

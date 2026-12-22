@@ -34,12 +34,14 @@ STUB
 }
 
 # new_case PATH... — scratch repo on branch feature (base origin/main) whose branch changes
-# src/a.txt and each PATH; a stub dir in $stub; cd into the repo.
+# src/a.txt and each PATH; a stub dir in $stub; cd into the repo. With $base_verify set, the
+# base also has .conductor/verify.toml with that content.
 new_case() {
   repo=$(scratch_repo)
   cd "$repo" || die "cd failed"
   commit_file "$repo" README.md base init
   commit_file "$repo" .conductor/pipeline.toml 'base = "0.25.0"' "pin"
+  [ -z "${base_verify:-}" ] || commit_file "$repo" .conductor/verify.toml "$base_verify" "verify config"
   git update-ref refs/remotes/origin/main HEAD
   git checkout -q -b feature
   commit_file "$repo" src/a.txt change "change"
@@ -142,6 +144,79 @@ for f in .conductor/scripts/lib-pipeline-conductor.sh .conductor/scripts/lib-rev
   assert_jq '.pipeline_notice_withhold == "true"'
   case "$(notice)" in *"- \`$f\`"*) ;; *) fail "$f not listed: $(notice)" ;; esac
 done
+
+case_begin "changing lib-verify-config.sh or hook-before-review.wf is a review-pipeline change (#4082)"
+for f in .conductor/scripts/lib-verify-config.sh .conductor/workflows/hook-before-review.wf; do
+  new_case "$f"
+  run_notice
+  assert_exit 0
+  both_fields
+  assert_jq '.pipeline_notice_withhold == "true"'
+  case "$(notice)" in *"- \`$f\`"*) ;; *) fail "$f not listed: $(notice)" ;; esac
+done
+
+case_begin "the scripts that pick reviewers, scope and inputs, and the shared review prompts, are review-pipeline files (#4082)"
+for f in .conductor/scripts/select-reviewers.sh .conductor/scripts/select-reviewers.py \
+  .conductor/scripts/review-scope.sh .conductor/scripts/fetch-previous-round.sh \
+  .conductor/scripts/fetch-plan-decisions.sh .conductor/scripts/validate-workflows.sh \
+  .conductor/scripts/lib-check-text.sh .conductor/prompts/review-diff-scope.md \
+  .conductor/prompts/off-diff-findings.md .conductor/prompts/repo-context.md; do
+  new_case "$f"
+  run_notice
+  assert_exit 0
+  assert_jq '.pipeline_notice_withhold == "true"'
+  case "$(notice)" in *"- \`$f\`"*) ;; *) fail "$f not listed: $(notice)" ;; esac
+done
+
+case_begin "a prompt no review step uses is not a review-pipeline change (#4082)"
+new_case .conductor/prompts/developer-context.md
+run_notice
+assert_exit 0
+both_fields
+assert_jq '.pipeline_notice == ""'
+assert_jq '.pipeline_notice_withhold == "false"'
+
+VERIFY_BASE='[review]
+code_extensions = ["rs"]
+
+[path_tests]
+"pipeline/" = { cli = "binary(cli_tests)" }'
+
+case_begin "verify.toml's [review] table changed: the notice lists it and withholds the approval (#4082)"
+base_verify="$VERIFY_BASE" new_case
+printf '[review]\ncode_extensions = ["rs", "py"]\n\n[path_tests]\n"pipeline/" = { cli = "binary(cli_tests)" }\n' \
+  > .conductor/verify.toml
+git add -A && git commit -q -m "review table"
+run_notice
+assert_exit 0
+both_fields
+assert_jq '.pipeline_notice_withhold == "true"'
+case "$(notice)" in *'- `.conductor/verify.toml` (its `[review]` table)'*) ;; *) fail "verify.toml not listed: $(notice)" ;; esac
+assert_context_contains "Review pipeline changed: 1 file(s)"
+
+case_begin "only verify.toml's [path_tests] changed: no notice, approval not withheld (#4082)"
+base_verify="$VERIFY_BASE" new_case
+printf '[review]\ncode_extensions = ["rs"]\n\n[path_tests]\n"docs/" = { cli = "binary(cli_tests)" }\n' \
+  > .conductor/verify.toml
+git add -A && git commit -q -m "path tests"
+run_notice
+assert_exit 0
+both_fields
+assert_jq '.pipeline_notice == ""'
+assert_jq '.pipeline_notice_withhold == "false"'
+assert_context_contains "Review pipeline unchanged"
+
+case_begin "verify.toml that doesn't parse: counted as changed, and the notice gives the reason (#4082)"
+base_verify="$VERIFY_BASE" new_case
+printf '[review\ncode_extensions = ["rs"]\n' > .conductor/verify.toml
+git add -A && git commit -q -m "broken"
+run_notice
+assert_exit 0
+both_fields
+assert_jq '.pipeline_notice_withhold == "true"'
+case "$(notice)" in *'- `.conductor/verify.toml` (couldn'"'"'t compare its `[review]` table: verify.toml at HEAD does not parse'*) ;;
+  *) fail "no reason for the unparseable verify.toml: $(notice)" ;; esac
+assert_stderr_contains "couldn't compare verify.toml's [review] table"
 
 case_begin "a hook that adds no reviewers is not a review-pipeline change"
 new_case .conductor/workflows/hook-before-push.wf
