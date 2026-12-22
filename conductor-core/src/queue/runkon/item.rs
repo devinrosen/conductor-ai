@@ -157,6 +157,9 @@ pub struct CheckRecord {
     /// until one more check (#4005). Such a hold isn't announced as not ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edited_during_check: bool,
+    /// When the re-check of an item marked `edited_during_check` is due (RFC 3339, #4220).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling_until: Option<String>,
 }
 
 /// The item this one is parked behind (a `dependency` park). runkon's item isn't parked: it

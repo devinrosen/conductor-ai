@@ -447,10 +447,13 @@ pub fn clear(
 ///
 /// An item its check held as not ready (#3872) is started anyway instead: its check becomes
 /// `overridden`, it goes back to `pending` and its dependents are released. The returned item is
-/// then `pending`, not `approved`.
+/// then `pending`, not `approved`. So is one settling after an edit during its check (#4220).
 pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
     let item = super::resolve_item(conn, spec)?;
-    if park_kind(&item) == Some(ParkKind::NotReady) {
+    if matches!(
+        park_kind(&item),
+        Some(ParkKind::NotReady | ParkKind::Settling)
+    ) {
         if !check::override_hold(conn, &item.id)? {
             return Err(ConductorError::InvalidInput(format!(
                 "{} changed while it was being approved; check `conductor queue status`",

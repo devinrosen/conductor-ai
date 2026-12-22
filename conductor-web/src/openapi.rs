@@ -590,6 +590,7 @@ mod tests {
                     "verdict",
                     "questions",
                     "checked_at",
+                    "settling_until",
                 ],
             ),
             (

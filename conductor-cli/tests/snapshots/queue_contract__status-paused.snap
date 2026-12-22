@@ -11,6 +11,7 @@
         "note": null,
         "questions": null,
         "run_id": null,
+        "settling_until": null,
         "state": "due",
         "verdict": null
       },
@@ -62,6 +63,7 @@
         "note": null,
         "questions": null,
         "run_id": "<check run alpha#2>",
+        "settling_until": null,
         "state": "passed",
         "verdict": null
       },
@@ -1110,6 +1112,7 @@
         "note": "the ticket couldn't be read again",
         "questions": "Which repos does this cover?\nIs a migration allowed?",
         "run_id": "<check run alpha#19>",
+        "settling_until": null,
         "state": "held",
         "verdict": "not_ready"
       },
