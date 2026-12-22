@@ -4,7 +4,8 @@
 # (aggregate-reviews.sh) and hook-context (hook-context.sh, #3707), commit-message
 # (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708; detect-removed-tests.sh,
 # #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853),
-# removed-tests (detect-removed-tests.sh, #3986) and changed (detect-declared-reviewers.sh, #3899).
+# removed-tests (detect-removed-tests.sh, #3986) and changed (detect-declared-reviewers.sh, #3899),
+# and `conductor workflow diagram` (workflow-diagrams.sh, #4283).
 # Source it; it defines functions and runs nothing.
 #
 # pipeline_conductor ARGS...

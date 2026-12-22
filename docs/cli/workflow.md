@@ -17,6 +17,7 @@ Commands:
   wait                   Block until a workflow run (and its child runs) finishes, stalls, waits at a gate, or times out
   run-stats              Time, review cycles, tokens and cost per step for a workflow run and its child runs
   review-show            Show a review-pr run's findings, scope, reviewers and posted review
+  diagram                Draw a workflow as a Mermaid flowchart (or its graph as JSON)
   validate               Validate a workflow definition (agents, schemas, scripts, gate types, variables)
   resume                 Resume a failed or stalled workflow run
   cancel                 Cancel a running or waiting workflow
@@ -334,6 +335,66 @@ Examples:
   conductor workflow review-show <review-run-id>
   conductor workflow review-show <ticket-to-pr-or-iterate-pr-id>   # its latest review
   conductor workflow review-show --repo my-repo --pr 123 --json
+```
+
+## conductor workflow diagram
+
+```text
+Draw a workflow as a Mermaid flowchart (or its graph as JSON)
+
+Resolves <NAME> as `workflow validate` and `workflow run` do: the worktree, the repo's .conductor/workflows/, then the pinned pipeline base. It validates the workflow first and marks the steps with errors. It exits 0 when it drew a diagram, errors included, and non-zero when the workflow doesn't resolve or parse, or --focus names no step.
+
+Usage: conductor workflow diagram [OPTIONS] [NAME] [REPO] [WORKTREE]
+
+Arguments:
+  [NAME]
+          Workflow name (required unless --file or --template-file is set)
+
+  [REPO]
+          Repo slug (optional; auto-detected from CWD when omitted). Alone, it means the repo's main checkout
+
+  [WORKTREE]
+          Worktree slug, branch or path (optional; auto-detected from CWD when omitted)
+
+Options:
+      --depth <DEPTH>
+          Levels of `call workflow` to draw as the child's own graph; 0 draws each as one node
+
+          [default: 0]
+
+      --collapse-do
+          Draw each plain `do { … }` block as one node
+
+      --focus <STEP>
+          Draw only this step and what it contains: a step name, or a block's id as the diagram shows it
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - mermaid: A Mermaid flowchart
+          - json:    The workflow graph as JSON
+
+          [default: mermaid]
+
+      --file <PATH>
+          Draw this .wf file instead of a workflow by name
+
+      --template-file <PATH>
+          Draw the body of this .wft workflow template
+
+      --no-validate
+          Don't validate first, so no step is marked with errors
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Examples:
+  conductor workflow diagram review-pr conductor-ai
+  conductor workflow diagram ticket-to-pr --depth 1
+  conductor workflow diagram review-pr --focus review-aggregator --format json
+  conductor workflow diagram --file .conductor/workflows/verify.wf
+  conductor workflow diagram --template-file conductor-core/templates/ticket-to-pr.wft
 ```
 
 ## conductor workflow validate

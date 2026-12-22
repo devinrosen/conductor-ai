@@ -17,7 +17,8 @@ The scripts read `.conductor/verify.toml` through `vc_load`, which runs `conduct
 `squash-merge.sh`, `pr-body.sh` and `update-pr-smokes.sh` run `conductor pipeline commit-message` and `pr-body` (#3708), and
 `detect-removed-tests.sh` runs `pipeline removed-tests` and `pr-body` (#3986, `test-detect-removed-tests.sh`), and
 `detect-declared-reviewers.sh` runs `pipeline changed` (#3899, conductor 0.35.0 or later), all through
-`lib-pipeline-conductor.sh`, while the tests stub `conductor` and `cargo` on `PATH`. So run.sh resolves a real conductor
+`lib-pipeline-conductor.sh` (`workflow-diagrams.sh` runs `workflow diagram` through it too, #4283, but its tests,
+`test-workflow-diagrams.sh` and a case in `test-pr-body.sh`, draw with a stub set in `WORKFLOW_DIAGRAM_CONDUCTOR`), while the tests stub `conductor` and `cargo` on `PATH`. So run.sh resolves a real conductor
 once, before any test runs, and exports it as an absolute `VERIFY_CONFIG_CONDUCTOR`, which those calls use before anything
 else: the caller's
 `VERIFY_CONFIG_CONDUCTOR`, else in conductor-ai this checkout's `cargo build -q --bin conductor` (CI builds it in an

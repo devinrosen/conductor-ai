@@ -11,6 +11,7 @@ pub use runkon_flow_executors::ChannelEventSink;
 pub(crate) mod constants;
 pub(crate) mod coordinator;
 mod declared_reviewers;
+pub mod diagram;
 pub(crate) mod engine_error;
 pub(crate) mod engine_store;
 pub mod estimation;
@@ -74,6 +75,7 @@ pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
     TimelineStep, WorkflowHistory,
 };
+pub use diagram::{draw as draw_diagram, DiagramFormat, DiagramOptions, DiagramSource};
 pub use manager::definitions::{
     list_defs, list_defs_with_pipeline, load_def_by_name, load_def_by_name_with_pipeline,
     load_def_for_run, load_def_for_validation, validate_single,

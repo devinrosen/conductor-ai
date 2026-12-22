@@ -838,6 +838,146 @@ pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
     validate(command, conn.as_ref(), &config)
 }
 
+/// `workflow diagram`, dispatched from `main()` before `Conductor::open()` like a static
+/// `workflow validate`: it only reads, so a branch build never migrates the real database.
+/// The database is opened read-only, only when it exists and its schema isn't newer than
+/// this binary's.
+pub fn handle_static_diagram(command: WorkflowCommands) -> Result<()> {
+    let config = conductor_core::config::load_config()?;
+    let db_path = conductor_core::config::db_path();
+    let conn = match conductor_core::db::open_database_read_only(&db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!(
+                "warning: not using the conductor database at {}: {e}",
+                db_path.display()
+            );
+            None
+        }
+    };
+    diagram(command, conn.as_ref(), &config)
+}
+
+/// The `(wt_path, repo_path)` a diagram resolves workflows against: `<repo> [<worktree>]`
+/// (a repo alone is its main checkout), else the registered worktree or repo containing the
+/// current directory. A diagram of a file (`from_file`) falls back to the current directory
+/// as-is when it is in neither, or when there is no database.
+fn diagram_dirs(
+    conn: Option<&Connection>,
+    config: &Config,
+    repo: Option<&str>,
+    worktree: Option<&str>,
+    from_file: bool,
+) -> Result<(String, String)> {
+    if let Some(repo) = repo {
+        let Some(conn) = conn else {
+            anyhow::bail!(
+                "looking up <repo> needs the conductor database, which was not found or not \
+                 readable at {}",
+                conductor_core::config::db_path().display()
+            );
+        };
+        let r = RepoManager::new(conn, config).get_by_slug(repo)?;
+        return match worktree {
+            Some(worktree) => {
+                let wt = WorktreeManager::new(conn, config).get_by_slug_or_branch(&r.id, worktree)?;
+                Ok((wt.path, r.local_path))
+            }
+            None => Ok((r.local_path.clone(), r.local_path)),
+        };
+    }
+    let cwd = std::env::current_dir()?;
+    let found = match resolve_dir_target(conn, config, &cwd) {
+        Ok(found) => found,
+        Err(e) if from_file => {
+            eprintln!(
+                "warning: could not resolve {} as a registered worktree, using it as-is: {e}",
+                cwd.display()
+            );
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    match found {
+        Some((wt_path, repo_path, _)) => Ok((wt_path, repo_path)),
+        None if from_file => {
+            let dir = cwd.to_string_lossy().into_owned();
+            Ok((dir.clone(), dir))
+        }
+        None => anyhow::bail!(
+            "Could not detect a registered repo or worktree from the current directory. Run \
+             from inside a registered repo's checkout or a conductor worktree, pass <repo> \
+             [<worktree>], or draw a file with --file.{}",
+            if conn.is_none() {
+                " (The conductor database was not available.)"
+            } else {
+                ""
+            }
+        ),
+    }
+}
+
+fn diagram(command: WorkflowCommands, conn: Option<&Connection>, config: &Config) -> Result<()> {
+    let WorkflowCommands::Diagram {
+        name,
+        repo,
+        worktree,
+        depth,
+        collapse_do,
+        focus,
+        format,
+        file,
+        template_file,
+        no_validate,
+    } = command
+    else {
+        unreachable!("diagram is only called with WorkflowCommands::Diagram");
+    };
+    use conductor_core::workflow::{DiagramFormat, DiagramOptions, DiagramSource};
+
+    let source = match (name, file, template_file) {
+        (_, Some(path), _) => DiagramSource::File(path),
+        (_, _, Some(path)) => DiagramSource::TemplateFile(path),
+        (Some(name), None, None) => DiagramSource::Name(name),
+        (None, None, None) => {
+            anyhow::bail!("pass a workflow <NAME>, --file <PATH> or --template-file <PATH>")
+        }
+    };
+    let from_file = !matches!(source, DiagramSource::Name(_));
+    let (wt_path, repo_path) =
+        diagram_dirs(conn, config, repo.as_deref(), worktree.as_deref(), from_file)?;
+
+    // Fetch the repo's pinned pipeline base if it isn't cached, so a workflow (or a
+    // `call workflow` child) that exists only in the base resolves, as `validate` does.
+    conductor_core::pipeline::RunPipeline::resolve(
+        std::path::Path::new(&wt_path),
+        std::path::Path::new(&repo_path),
+        conductor_core::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+
+    let options = DiagramOptions {
+        depth,
+        collapse_do,
+        focus,
+        format: match format {
+            crate::commands::DiagramFormatArg::Mermaid => DiagramFormat::Mermaid,
+            crate::commands::DiagramFormatArg::Json => DiagramFormat::Json,
+        },
+        validate: !no_validate,
+    };
+    let known_bots: std::collections::HashSet<String> =
+        config.github.apps.keys().cloned().collect();
+    let text = conductor_core::workflow::draw_diagram(
+        &source,
+        &wt_path,
+        &repo_path,
+        &options,
+        &known_bots,
+    )?;
+    print!("{text}");
+    Ok(())
+}
+
 pub fn handle_workflow(
     command: WorkflowCommands,
     conn: &Connection,
@@ -1566,6 +1706,7 @@ pub fn handle_workflow(
             }
         }
         cmd @ WorkflowCommands::Validate { .. } => validate(cmd, Some(conn), config)?,
+        cmd @ WorkflowCommands::Diagram { .. } => diagram(cmd, Some(conn), config)?,
         WorkflowCommands::Resume {
             id,
             from_step,

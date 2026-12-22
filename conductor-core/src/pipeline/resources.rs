@@ -217,15 +217,15 @@ pub fn resource_call_errors(
     resources
         .keys()
         .filter(|name| names.agents.contains(*name))
-        .map(|name| ValidationError {
-            message: format!(
+        .map(|name| {
+            ValidationError::new(format!(
                 "`[resources] {name}` in {PIN_FILE} names the agent step `call {name}`"
-            ),
-            hint: Some(
+            ))
+            .with_hint(
                 "only a `script` step can be given a pool: an agent step takes its place in the \
-                 queue's `agent` pool"
-                    .to_string(),
-            ),
+                 queue's `agent` pool",
+            )
+            .at_step(name.clone())
         })
         .collect()
 }

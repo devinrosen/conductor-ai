@@ -119,6 +119,102 @@ pub(super) fn tool_validate_workflow(
     format_validation_result(workflow_name, &entry)
 }
 
+/// Draw a workflow as a Mermaid flowchart (or its graph as JSON), as
+/// `conductor workflow diagram` does.
+pub(super) fn tool_workflow_diagram(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    use conductor_core::repo::RepoManager;
+    use conductor_core::workflow::{DiagramFormat, DiagramOptions, DiagramSource};
+
+    let file = get_arg(args, "file").filter(|s| !s.is_empty());
+    let template_file = get_arg(args, "template_file").filter(|s| !s.is_empty());
+    let source = match (get_arg(args, "workflow"), file, template_file) {
+        (_, Some(path), _) => DiagramSource::File(path.into()),
+        (_, _, Some(path)) => DiagramSource::TemplateFile(path.into()),
+        (Some(name), None, None) if !name.is_empty() => DiagramSource::Name(name.to_string()),
+        _ => {
+            return tool_err(
+                "Missing required argument: workflow (or file / template_file)".to_string(),
+            )
+        }
+    };
+    let format = match get_arg(args, "format").unwrap_or("mermaid").parse::<DiagramFormat>() {
+        Ok(f) => f,
+        Err(e) => return tool_err(e),
+    };
+    let depth = match args.get("depth") {
+        None | Some(Value::Null) => 0,
+        Some(v) => match v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            Some(n) => n,
+            None => return tool_err("depth must be a non-negative integer".to_string()),
+        },
+    };
+
+    let conn = &conductor.conn;
+    let config = &conductor.config;
+    let (wt_path, repo_path) = match get_arg(args, "repo").filter(|s| !s.is_empty()) {
+        Some(repo_slug) => {
+            let repo = match RepoManager::new(conn, config).get_by_slug(repo_slug) {
+                Ok(r) => r,
+                Err(e) => return tool_err(e),
+            };
+            let wt_path = match resolve_wt_path(conn, config, &repo, get_arg(args, "worktree")) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            (wt_path, repo.local_path.clone())
+        }
+        // A file with no repo: workflows and scripts are looked up next to the file.
+        None => match file.or(template_file) {
+            Some(path) => {
+                let dir = std::path::Path::new(path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (dir.clone(), dir)
+            }
+            None => return tool_err("Missing required argument: repo".to_string()),
+        },
+    };
+
+    // Fetch the pinned pipeline base if it isn't cached, as the validate tool does.
+    if let Err(e) = conductor_core::pipeline::RunPipeline::resolve(
+        std::path::Path::new(&wt_path),
+        std::path::Path::new(&repo_path),
+        conductor_core::pipeline::FetchPolicy::FetchIfMissing,
+    ) {
+        return tool_err(e);
+    }
+
+    let options = DiagramOptions {
+        depth,
+        collapse_do: get_bool_arg(args, "collapse_do"),
+        focus: get_arg(args, "focus")
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        format,
+        validate: !get_bool_arg(args, "no_validate"),
+    };
+    let known_bots: std::collections::HashSet<String> =
+        config.github.apps.keys().cloned().collect();
+    match conductor_core::workflow::draw_diagram(
+        &source,
+        &wt_path,
+        &repo_path,
+        &options,
+        &known_bots,
+    ) {
+        Ok(text) => tool_ok(text),
+        Err(e) => tool_err(e),
+    }
+}
+
 /// Format a [`WorkflowValidationEntry`] into a [`CallToolResult`].
 ///
 /// Extracted so that each branch (pass, warnings-only, errors) is independently
@@ -1110,6 +1206,100 @@ workflow deploy {
     }
 
     // -----------------------------------------------------------------------
+    // conductor_workflow_diagram
+    // -----------------------------------------------------------------------
+
+    fn result_text(result: &CallToolResult) -> String {
+        result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    /// A registered repo holding `.conductor/workflows/drawn.wf`.
+    fn diagram_repo(conductor_db: &std::path::Path) -> tempfile::TempDir {
+        use conductor_core::config::Config;
+        use conductor_core::db::open_database;
+        use conductor_core::repo::RepoManager;
+
+        let repo_dir = make_wf_dir_with_workflow(
+            "drawn",
+            "workflow drawn {\n  meta { trigger = \"manual\" targets = [\"worktree\"] }\n  script prep { run = \"prep.sh\" }\n  call workflow child\n}\n",
+        );
+        let conn = open_database(conductor_db).expect("open db");
+        RepoManager::new(&conn, &Config::default())
+            .register(
+                "diagram-repo",
+                repo_dir.path().to_str().unwrap(),
+                "https://github.com/x/diagram",
+                None,
+            )
+            .expect("register repo");
+        repo_dir
+    }
+
+    #[test]
+    fn test_workflow_diagram_missing_args() {
+        let (_f, conductor) = make_test_conductor();
+        let result = tool_workflow_diagram(&conductor, &empty_args());
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            result_text(&result).contains("Missing required argument"),
+            "got: {}",
+            result_text(&result)
+        );
+        let result = tool_workflow_diagram(&conductor, &args_with("workflow", "drawn"));
+        assert_eq!(result.is_error, Some(true));
+        assert!(result_text(&result).contains("repo"));
+    }
+
+    #[test]
+    fn test_workflow_diagram_unknown_repo() {
+        let (_f, conductor) = make_test_conductor();
+        let mut a = empty_args();
+        a.insert("repo".into(), Value::String("ghost-repo".into()));
+        a.insert("workflow".into(), Value::String("drawn".into()));
+        assert_eq!(tool_workflow_diagram(&conductor, &a).is_error, Some(true));
+    }
+
+    #[test]
+    fn test_workflow_diagram_draws_mermaid_and_json() {
+        let (_f, conductor) = make_test_conductor();
+        let _repo = diagram_repo(_f.path());
+        let mut a = empty_args();
+        a.insert("repo".into(), Value::String("diagram-repo".into()));
+        a.insert("workflow".into(), Value::String("drawn".into()));
+        let result = tool_workflow_diagram(&conductor, &a);
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(result_text(&result).starts_with("flowchart TD"));
+
+        a.insert("format".into(), Value::String("json".into()));
+        a.insert("depth".into(), Value::from(1));
+        a.insert("collapse_do".into(), Value::Bool(true));
+        let result = tool_workflow_diagram(&conductor, &a);
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let graph: Value = serde_json::from_str(&result_text(&result)).expect("json");
+        assert_eq!(graph["name"], "drawn");
+    }
+
+    #[test]
+    fn test_workflow_diagram_unknown_focus_is_an_error() {
+        let (_f, conductor) = make_test_conductor();
+        let _repo = diagram_repo(_f.path());
+        let mut a = empty_args();
+        a.insert("repo".into(), Value::String("diagram-repo".into()));
+        a.insert("workflow".into(), Value::String("drawn".into()));
+        a.insert("focus".into(), Value::String("no-such-step".into()));
+        let result = tool_workflow_diagram(&conductor, &a);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result_text(&result).contains("no-such-step"));
+
+        a.insert("focus".into(), Value::String("prep".into()));
+        let result = tool_workflow_diagram(&conductor, &a);
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    // -----------------------------------------------------------------------
     // Worktree path resolution tests (regression for #1966)
     // -----------------------------------------------------------------------
 
@@ -1399,10 +1589,10 @@ workflow wt-only-wf {
     #[test]
     fn test_format_validation_result_fail_with_errors() {
         let entry = make_entry(
-            vec![conductor_core::workflow::ValidationError {
-                message: "missing agent 'deployer'".to_string(),
-                hint: Some("add an agent config".to_string()),
-            }],
+            vec![
+                conductor_core::workflow::ValidationError::new("missing agent 'deployer'")
+                    .with_hint("add an agent config"),
+            ],
             vec![],
         );
         let result = format_validation_result("test-wf", &entry);
@@ -1419,10 +1609,9 @@ workflow wt-only-wf {
     #[test]
     fn test_format_validation_result_fail_with_errors_and_warnings() {
         let entry = make_entry(
-            vec![conductor_core::workflow::ValidationError {
-                message: "missing agent 'deployer'".to_string(),
-                hint: None,
-            }],
+            vec![conductor_core::workflow::ValidationError::new(
+                "missing agent 'deployer'",
+            )],
             vec![conductor_core::workflow::BatchValidationWarning {
                 message: "unknown bot name 'foo-bot'".to_string(),
             }],

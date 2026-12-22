@@ -115,8 +115,8 @@ pub(crate) fn reviewer_naming_issues(
                 });
             }
         } else if emits_findings || agent_named_review(agent) {
-            errors.push(ValidationError {
-                message: format!(
+            errors.push(
+                ValidationError::new(format!(
                     "reviewer step '{step}' in {} isn't found by the review aggregator: it \
                      calls agent '{}' (output '{}') but its step name doesn't start with \
                      'review-' (or is review-reply-check / review-aggregator), so its \
@@ -124,13 +124,13 @@ pub(crate) fn reviewer_naming_issues(
                     wf.name,
                     agent.label(),
                     schema.unwrap_or("none"),
-                ),
-                hint: Some(
+                ))
+                .with_hint(
                     "name the agent review-<name>; a call's step name is its agent's name \
-                     (`as` sets the bot identity, not the step name)"
-                        .to_string(),
-                ),
-            });
+                     (`as` sets the bot identity, not the step name)",
+                )
+                .at_step(step.clone()),
+            );
         }
     }
     (errors, warnings)

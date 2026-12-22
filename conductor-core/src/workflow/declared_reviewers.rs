@@ -124,27 +124,29 @@ fn declared_reviewer_issues(
         for (step, marker) in call.guards.iter().filter(|(step, _)| is_detect(step)) {
             let agent = &call.agent;
             match declared.iter().find(|r| r.agent == *agent) {
-                None => errors.push(ValidationError {
-                    message: format!(
+                None => errors.push(
+                    ValidationError::new(format!(
                         "reviewer '{agent}' in {} is guarded by '{step}.{marker}' but isn't \
                          declared in [[review.reviewers]], so it would never run",
                         hook.name
-                    ),
-                    hint: Some(format!(
+                    ))
+                    .with_hint(format!(
                         "add a [[review.reviewers]] entry with agent = \"{agent}\" and its \
                          paths to .conductor/pipeline.toml, or remove the call"
-                    )),
-                }),
+                    ))
+                    .at_step(agent.clone()),
+                ),
                 Some(reviewer) if reviewer.marker() != *marker => {
                     reported.insert(reviewer.agent.as_str());
-                    errors.push(ValidationError {
-                        message: format!(
+                    errors.push(
+                        ValidationError::new(format!(
                             "reviewer '{agent}' in {} is guarded by '{step}.{marker}', which \
                              isn't its own marker",
                             hook.name
-                        ),
-                        hint: Some(format!("use `if = \"{step}.{}\"`", reviewer.marker())),
-                    });
+                        ))
+                        .with_hint(format!("use `if = \"{step}.{}\"`", reviewer.marker()))
+                        .at_step(agent.clone()),
+                    );
                 }
                 Some(_) => {}
             }
@@ -156,14 +158,13 @@ fn declared_reviewer_issues(
             c.agent == reviewer.agent && c.guards.iter().any(|(s, m)| is_detect(s) && *m == marker)
         });
         if !has_call && !reported.contains(reviewer.agent.as_str()) {
-            errors.push(ValidationError {
-                message: format!(
-                    "reviewer '{}' is declared in [[review.reviewers]] but has no call in {} \
-                     guarded by '{hint_step}.{marker}', so its declaration has no effect",
-                    reviewer.agent, hook.name
-                ),
-                hint: call_hint(reviewer, hint_step),
-            });
+            let mut error = ValidationError::new(format!(
+                "reviewer '{}' is declared in [[review.reviewers]] but has no call in {} \
+                 guarded by '{hint_step}.{marker}', so its declaration has no effect",
+                reviewer.agent, hook.name
+            ));
+            error.hint = call_hint(reviewer, hint_step);
+            errors.push(error);
         }
     }
     errors
@@ -186,10 +187,7 @@ pub(super) fn declared_reviewer_errors(
     let declared = match declared {
         Ok(declared) => declared,
         Err(message) => {
-            return vec![ValidationError {
-                message,
-                hint: None,
-            }]
+            return vec![ValidationError::new(message)]
         }
     };
     if workflow.name == HOOK_WORKFLOW {
@@ -199,13 +197,14 @@ pub(super) fn declared_reviewer_errors(
         Ok(hook) => declared_reviewer_issues(&hook, &declared),
         Err(WorkflowLoadError::NotFound(_)) => declared
             .iter()
-            .map(|reviewer| ValidationError {
-                message: format!(
+            .map(|reviewer| {
+                let mut error = ValidationError::new(format!(
                     "reviewer '{}' is declared in [[review.reviewers]], but the repo has no \
                      {HOOK_WORKFLOW} workflow to call it",
                     reviewer.agent
-                ),
-                hint: call_hint(reviewer, DETECT_STEP),
+                ));
+                error.hint = call_hint(reviewer, DETECT_STEP);
+                error
             })
             .collect(),
         // The semantic checks already report a hook that exists but can't be loaded.
