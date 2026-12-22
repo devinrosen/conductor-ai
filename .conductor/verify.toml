@@ -18,18 +18,13 @@ analyze-ux = ["repo=conductor-ai"]
 generate-diagrams = ["repo=conductor-ai"]
 
 # A change under one of these paths runs the listed crates' tests, as a change inside them would (#3607):
-# replaceable_verify.rs and cli_tests.rs read .conductor/ and pipeline/. .config/ holds nextest.toml,
-# whose time limit applies to every crate's tests (#4131).
+# .config/ holds nextest.toml, whose time limit applies to every crate's tests (#4131). .conductor/
+# and pipeline/ run only the tests that read them, in [path_tests] below (a key can't be in both tables).
 [path_crates]
-".conductor/" = ["conductor-core", "conductor-cli"]
-"pipeline/"   = ["conductor-core", "conductor-cli"]
 ".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
 
-# The tests that read .conductor/ and pipeline/ (#4204), for [path_tests]: a pipeline-only change
-# would run these instead of both crates' whole suites and clippy. Commented out because the
-# installed conductor runs verify and parses this file, and conductor older than 0.39.0 rejects
-# the unknown table. Once 0.39.0 is installed everywhere, uncomment it and drop ".conductor/" and
-# "pipeline/" from [path_crates] above (a key can't be in both tables).
+# The tests that read .conductor/ and pipeline/ (#4204): a pipeline-only change runs these instead
+# of both crates' whole suites and clippy.
 #
 # How the list was found: a search of conductor-core, conductor-cli, conductor-tui and
 # conductor-web for include_str!/include_bytes! paths that hold .conductor/ or pipeline/, and for
@@ -37,14 +32,14 @@ generate-diagrams = ["repo=conductor-ai"]
 # .conductor or pipeline. Scratch .conductor/ dirs in a tempdir don't count; conductor-tui and
 # conductor-web had none; build.rs reads neither folder. Re-run that search when a test starts
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
-#
-# [path_tests.".conductor/"]
-# conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers)"
-# conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)) | (binary(queue_contract) & test(=check_release_ready_reads_the_queue_status))"
-#
-# [path_tests."pipeline/"]
-# conductor-core = "test(/^workflow::tests::replaceable_verify::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
-# conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
+
+[path_tests.".conductor/"]
+conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only)"
+conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)) | (binary(queue_contract) & test(=check_release_ready_reads_the_queue_status))"
+
+[path_tests."pipeline/"]
+conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
+conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
 
 # Warm probes (#4194, #4197): verify-acceptance copies the worktree's cargo target/ into a probe
 # worktree before building there, so a probe doesn't compile the workspace from cold.
