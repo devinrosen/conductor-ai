@@ -39,9 +39,13 @@ pub struct StageStatus {
     /// `pass`, `fail` or `not_run`.
     pub status: String,
     pub seconds: u64,
-    /// `nothing to run` for a stage without checks.
+    /// `nothing to run` for a stage without checks; `skipped: files unchanged since it passed
+    /// at <short sha>` for a stage skipped because its files still hold (#4116).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The commit a skipped stage's checks passed on (#4116); `None` for a stage that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_on: Option<String>,
 }
 
 /// Verify's result, the FLOW_OUTPUT object. The fields before `stage` are verify.sh's, in its

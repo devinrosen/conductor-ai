@@ -497,6 +497,25 @@ impl<'a> Ctx<'a> {
             for check in skipped {
                 skip_lines.push(check_line(check)?);
             }
+            // The stages skipped because their files hadn't changed since they passed (#4116).
+            let stage_lines: Vec<String> = match alt(index(&o, "stages")?) {
+                None => Vec::new(),
+                Some(st) => iterate(st)?
+                    .into_iter()
+                    .filter_map(|s| {
+                        let stage = s.get("stage").and_then(Value::as_str)?;
+                        let on = s
+                            .get("passed_on")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())?;
+                        Some(format!(
+                            "`verify-{stage}` was skipped: its files haven't changed since it \
+                             passed at `{on}`."
+                        ))
+                    })
+                    .collect(),
+            };
             // The commit verify tested, when it recorded one (#4022).
             let sha = index(&o, "tested_sha")?
                 .and_then(Value::as_str)
@@ -512,14 +531,17 @@ impl<'a> Ctx<'a> {
                     lines.push(check_line(check)?);
                 }
                 lines.extend(skip_lines);
+                lines.extend(stage_lines);
                 let intro = match sha {
                     Some(sha) => format!("The verify step passed at `{sha}`:"),
                     None => "The verify step passed before this PR was opened:".to_string(),
                 };
                 format!("{intro}\n\n{}", lines.join("\n"))
-            } else if !skip_lines.is_empty() {
+            } else if !skip_lines.is_empty() || !stage_lines.is_empty() {
                 // Nothing else ran (the plan skipped): verify's own line, then the skips.
-                format!("{c}\n\n{}", skip_lines.join("\n"))
+                let mut rest = skip_lines;
+                rest.extend(stage_lines);
+                format!("{c}\n\n{}", rest.join("\n"))
             } else {
                 c
             };

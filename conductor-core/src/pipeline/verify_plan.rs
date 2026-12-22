@@ -241,6 +241,27 @@ fn is_smoke_trigger(path: &str, templates: &str) -> bool {
             && direct_child(path, templates, ".wft").is_some_and(|s| !s.is_empty()))
 }
 
+/// Command mode's code (#3625): anything outside `.conductor/` that isn't Markdown.
+fn is_command_code(path: &str) -> bool {
+    !path.starts_with(".conductor/") && !path.ends_with(".md")
+}
+
+/// `path` is what the plan counts as code (#4116): a change to it runs checks. Cargo mode: a
+/// Rust file, a pipeline file, or a `[path_crates]` or `[path_tests]` key's path. Command
+/// mode: a pipeline file, or anything outside `.conductor/` that isn't Markdown.
+pub(crate) fn counts_as_code(path: &str, cfg: &VerifyConfig) -> bool {
+    let templates = cfg.templates.as_str();
+    if is_pipeline_file(path, templates) {
+        return true;
+    }
+    if cfg.commands.is_some() {
+        return is_command_code(path);
+    }
+    is_rust_file(path)
+        || !path_crates_of(path, cfg).is_empty()
+        || !path_tests_of(path, cfg).is_empty()
+}
+
 fn is_script_test_file(path: &str) -> bool {
     path.starts_with(".conductor/scripts/") || path.starts_with(".conductor/tests/")
 }
@@ -431,9 +452,7 @@ pub fn decide(
     }
 
     if command_mode {
-        plan.commands = changed
-            .iter()
-            .any(|p| !p.starts_with(".conductor/") && !p.ends_with(".md"));
+        plan.commands = changed.iter().any(|p| is_command_code(p));
         if !plan.commands && !plan.validate && !test_when_matched {
             plan.skip = Some(SKIP_COMMANDS.to_string());
         }

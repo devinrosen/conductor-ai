@@ -7,6 +7,10 @@
 //! A record is written to a temp file and renamed into place. Only the [`KEEP`] newest commits'
 //! directories are kept.
 //!
+//! A record of a pass that may be used to skip the stage later (#4116) also holds a
+//! [`Memo`]: the commit the checks ran on and what decided them ([`super::memo`]). A failure,
+//! a dirty run and a result an override kept with `record_result` have none.
+//!
 //! `--summary` takes each stage's result from `PRIOR_CONTEXTS` (the engine sets it) when a
 //! `verify-<stage>` step left one, so an override that never calls conductor still counts, and
 //! from the records otherwise.
@@ -23,6 +27,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::memo::Memo;
 use super::result::{
     context_from, pass_names, signature, unique_sorted, CheckRecord, StageStatus, VerifyResult,
 };
@@ -39,6 +44,9 @@ pub struct StageRecord {
     pub result: VerifyResult,
     pub clean: bool,
     pub recorded_at: String,
+    /// Set only on a pass that may skip the stage later (#4116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<Memo>,
 }
 
 /// The records of one repo.
@@ -66,14 +74,16 @@ impl Store {
         self.root.join(sha).join(format!("{stage}.json"))
     }
 
-    /// Write `stage`'s record for `sha`, then prune old commits. Errors are warnings: verify's
-    /// result doesn't depend on the record.
+    /// Write `stage`'s record for `sha`, with `memo` when the pass may skip the stage later,
+    /// then prune old commits. Errors are warnings: verify's result doesn't depend on the
+    /// record.
     pub fn write(
         &self,
         sha: &str,
         stage: Stage,
         result: &VerifyResult,
         clean: bool,
+        memo: Option<&Memo>,
     ) -> Result<(), String> {
         if sha.is_empty() {
             return Err("no commit to record the result for".to_string());
@@ -84,6 +94,7 @@ impl Store {
             result: result.clone(),
             clean,
             recorded_at: chrono::Utc::now().to_rfc3339(),
+            memo: memo.cloned(),
         };
         let json = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
@@ -99,6 +110,26 @@ impl Store {
         let p = self.path(sha, stage);
         let text = std::fs::read_to_string(&p).ok()?;
         Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display())))
+    }
+
+    /// Every readable record of `stage`, with the commit it is kept for, newest first by
+    /// `recorded_at` (not by file time).
+    pub fn records(&self, stage: Stage) -> Vec<(String, StageRecord)> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(chrono::DateTime<chrono::FixedOffset>, String, StageRecord)> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let sha = e.file_name().to_string_lossy().into_owned();
+                let rec = self.read(&sha, stage)?.ok()?;
+                let at = chrono::DateTime::parse_from_rfc3339(&rec.recorded_at).ok()?;
+                Some((at, sha, rec))
+            })
+            .collect();
+        out.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        out.into_iter().map(|(_, sha, rec)| (sha, rec)).collect()
     }
 
     /// Remove every commit's directory but the [`KEEP`] newest and `current`.
@@ -274,6 +305,7 @@ pub fn merge(
                 status: "not_run".to_string(),
                 seconds: 0,
                 note: None,
+                passed_on: None,
             });
             continue;
         }
@@ -297,6 +329,7 @@ pub fn merge(
                 status: "fail".to_string(),
                 seconds: 0,
                 note: None,
+                passed_on: None,
             });
             all_clean = false;
             stopped = true;
@@ -312,11 +345,9 @@ pub fn merge(
             .iter()
             .find(|s| s.stage == *stage)
             .map_or_else(|| r.checks.iter().map(|c| c.seconds).sum(), |s| s.seconds);
-        let note = r
-            .stages
-            .iter()
-            .find(|s| s.stage == *stage)
-            .and_then(|s| s.note.clone());
+        let own = r.stages.iter().find(|s| s.stage == *stage);
+        let note = own.and_then(|s| s.note.clone());
+        let passed_on = own.and_then(|s| s.passed_on.clone());
         if !r.passed {
             fail_text.push_str(&fail_part(&r));
             stopped = true;
@@ -333,6 +364,7 @@ pub fn merge(
             status: if r.passed { "pass" } else { "fail" }.to_string(),
             seconds: secs,
             note,
+            passed_on,
         });
     }
     let passed = !stopped;
