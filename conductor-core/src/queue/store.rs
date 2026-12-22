@@ -14,15 +14,14 @@ use chrono::{DateTime, Utc};
 use runkon_ops::{PoolOps, PoolView};
 use runkon_pool::{PoolSpec, SchemaStore as _, SqlitePoolStore};
 use runkon_queue::{
-    Fenced, ItemId, ItemRevision, ParkReason, PhaseState, PhaseStep, QueueStore, RemoveOutcome,
-    SchemaStore as _, SqliteQueueStore, StoredItem,
+    Fenced, ItemId, ItemRevision, ParkReason, QueueStore, RemoveOutcome, SchemaStore as _,
+    SqliteQueueStore, StoredItem,
 };
 use rusqlite::Connection;
 
 use super::check::StoredVerdict;
-use super::pool_wait::slot_wait;
 use super::readiness::{item_facts, GateLookup};
-use super::runkon::item::{ConductorItem, CHECK_PHASE, RUN_PHASE};
+use super::runkon::item::{ConductorItem, CHECK_PHASE};
 use super::runkon::mapping::{
     from_remembered, keep_edited_during_check, to_runkon, to_view, uses_answer, RowFacts,
     RunkonItem, TicketNames,
@@ -405,7 +404,6 @@ pub(super) fn ticket_facts(
     Ok(RowFacts {
         names,
         blocked: false,
-        waiting_for_slot: false,
         after_label: after_label(conn, item)?,
         answer,
     })
@@ -419,18 +417,8 @@ fn facts(
     names: Option<&TicketNames>,
     answer: AnswerFrom<'_>,
 ) -> std::result::Result<RowFacts, ReadError> {
-    let waiting_for_slot = match &item.phase {
-        PhaseState::InPhase {
-            name,
-            step: PhaseStep::Running,
-            run_id: Some(run_id),
-            ..
-        } if name.as_str() == RUN_PHASE && !item.is_parked() => slot_wait(conn, run_id)?.is_some(),
-        _ => false,
-    };
     Ok(RowFacts {
         blocked: !item.payload.unblocked,
-        waiting_for_slot,
         ..ticket_facts(conn, store, item, names, answer)?
     })
 }
