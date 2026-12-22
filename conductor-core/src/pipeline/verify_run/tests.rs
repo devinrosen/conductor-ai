@@ -1088,7 +1088,7 @@ fn what_each_stage_covers_in_cargo_mode() {
         test_when: vec![tw(&["ios/"], Stage::Device), tw(&["docs/**"], Stage::Test)],
         ..VerifyConfig::default()
     };
-    let code = [Stage::Lint, Stage::Build, Stage::Test];
+    let code = [Stage::Build, Stage::Lint, Stage::Test];
     assert_eq!(covering("conductor-core/src/a.rs", &cfg), code);
     assert_eq!(covering("Cargo.lock", &cfg), code);
     assert_eq!(covering(".conductor/workflows/x.wf", &cfg), code);
@@ -1111,7 +1111,7 @@ fn what_each_stage_covers_in_command_mode() {
         test_when: vec![tw(&["ios/"], Stage::Device)],
         ..VerifyConfig::default()
     };
-    let code = [Stage::Lint, Stage::Build, Stage::Test];
+    let code = [Stage::Build, Stage::Lint, Stage::Test];
     assert_eq!(covering("src/x.c", &cfg), code);
     assert_eq!(covering(".conductor/verify.toml", &cfg), code);
     assert!(covering("README.md", &cfg).is_empty());
