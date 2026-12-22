@@ -205,8 +205,10 @@ pub(super) fn target_status(target: Option<&QueueItem>, now: DateTime<Utc>) -> T
         Some(ParkKind::SignOff) => TargetStatus::NeedsPerson(PersonNeed::SignOff),
         Some(ParkKind::AlreadyFixed) => TargetStatus::NeedsPerson(PersonNeed::AlreadyFixed),
         Some(ParkKind::NotReady) => TargetStatus::NeedsPerson(PersonNeed::NotReady),
-        // Being fixed, waiting behind another item, held for a person to merge, or unfinished.
-        Some(ParkKind::BeingFixed | ParkKind::Waiting | ParkKind::Held) | None => {
+        // Being fixed, waiting behind another item, held for a person to merge, settling before
+        // its re-check (#4220), or unfinished.
+        Some(ParkKind::BeingFixed | ParkKind::Waiting | ParkKind::Held | ParkKind::Settling)
+        | None => {
             TargetStatus::Waiting
         }
     }

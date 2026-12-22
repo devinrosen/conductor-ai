@@ -633,6 +633,14 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             }
         } else if let Some(b) = i.being_fixed_now() {
             format!("being fixed: {} (until {})", b.note, b.until_local())
+        } else if let Some(until) = i
+            .check
+            .as_ref()
+            .filter(|_| e.shown_state() == ParkKind::Settling.as_str())
+            .and_then(|c| c.settling_until_local())
+        {
+            // Held only until its edits settle (#4220): the runner checks it again, not a person.
+            format!("changed during its check: checked again at {until}")
         } else if e.shown_state() == ParkKind::NotReady.as_str() {
             let label = i.label();
             format!(
@@ -963,6 +971,38 @@ mod tests {
         );
     }
 
+    /// A ticket found ready but edited during its check (#4220) shows as settling, with the time
+    /// of its re-check and no questions, and needs no person.
+    #[test]
+    fn status_text_shows_a_settling_item_and_when_it_is_checked_again() {
+        let mut e = entry(QueueState::Parked, None);
+        e.item.parked_from = Some(ParkedFrom::Run);
+        e.item.parked_reason = Some("changed while it was being checked".into());
+        let until = "2099-01-01T12:34:00+00:00";
+        e.item.check = Some(queue::ItemCheck {
+            state: CheckState::Held,
+            note: None,
+            run_id: None,
+            fingerprint: None,
+            verdict: None,
+            questions: Some("1. Which API?".into()),
+            checked_at: None,
+            settling_until: Some(until.into()),
+        });
+        let e = settle(e);
+        assert!(e.person_request.is_none());
+        assert!(!e.needs_person());
+        let local = e.item.check.as_ref().unwrap().settling_until_local().unwrap();
+        let text = plain_text(std::slice::from_ref(&e));
+        let row = text.lines().nth(1).unwrap();
+        assert!(row.contains(" settling "), "{text}");
+        assert!(
+            row.ends_with(&format!("changed during its check: checked again at {local}")),
+            "{text}"
+        );
+        assert!(!text.contains("Which API?"), "{text}");
+    }
+
     #[test]
     fn status_text_gives_the_reason_a_start_is_held() {
         let waits_on = |change: fn(&mut QueueItem)| {
@@ -992,6 +1032,7 @@ mod tests {
                 verdict: None,
                 questions: None,
                 checked_at: None,
+                settling_until: None,
             });
         });
         assert_eq!(

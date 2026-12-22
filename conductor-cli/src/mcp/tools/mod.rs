@@ -757,9 +757,13 @@ fn all_tools() -> Vec<Tool> {
              not ready (`check.state` `held`, the questions in `check.questions`): it needs a \
              person, who answers on the ticket (it is checked again once it changes), calls \
              conductor_queue_approve to start it anyway or conductor_queue_retry to check it \
-             again. `check` is the ticket's ready check (`state`: due, checking, passed, held, \
+             again. A ticket found ready but edited while its check ran is held too, with \
+             `check.settling_until` set to when the runner checks it again once its edits settle \
+             (a further edit moves it): show it as settling; it needs no person (`needs_person` \
+             false). `check` is the ticket's ready check (`state`: due, checking, passed, held, \
              failed, skipped or overridden; `note` says why a failed check didn't check it, and \
-             the item then goes on unchecked); null when the item isn't checked. An item whose \
+             the item then goes on unchecked; `settling_until` as above, else null); null when \
+             the item isn't checked. An item whose \
              check is due or checking stays `pending`; other items start meanwhile. Its ticket \
              run found the ticket already fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
              evidence `comment_url`): nothing failed, a person confirms it, and `retry.options` \
@@ -834,7 +838,10 @@ fn all_tools() -> Vec<Tool> {
              being fixed (conductor_queue_fixing) or waiting for another to merge \
              (conductor_queue_retry with `after`) needs no person: the wait doesn't return \
              `parked` for it until the mark runs out or the other item fails, and an item being \
-             fixed keeps `nothing_to_run` from returning. Each item has `waiting_after`, \
+             fixed keeps `nothing_to_run` from returning. Nor does it return for an item settling \
+             after an edit during its check (`check.settling_until` set), which the runner \
+             checks again by itself: it counts as left to run, and the wait returns `parked` \
+             only if that re-check holds the ticket as not ready. Each item has `waiting_after`, \
              `being_fixed` and `run_status` as in conductor_queue_status. With the runner \
              stopped, an item whose run ended is still left to run and the wait returns \
              runner_gone: its terminal `run_status` shows the run ended. Pass `repo` to count only those \

@@ -629,6 +629,7 @@ pub fn check(state: CheckState) -> ItemCheck {
         verdict: None,
         questions: None,
         checked_at: None,
+        settling_until: None,
     }
 }
 
@@ -663,6 +664,36 @@ fn already_fixed(run_id: &str) -> AlreadyFixed {
         fixed_by: some("abc1234"),
         comment_url: some("https://example.test/alpha/issues/13#comment-1"),
     }
+}
+
+/// Hold item `item_id` as the runner holds a ticket found ready but edited during its check
+/// (#4220): parked by its check, settling until `until` (RFC 3339).
+pub fn mark_settling(conn: &Connection, item_id: &str, until: &str) {
+    let now = Utc::now();
+    queue::park_item(
+        conn,
+        item_id,
+        "changed while it was being checked",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    queue::edit_item(conn, item_id, |item| {
+        item.check = Some(check(CheckState::Held));
+    })
+    .unwrap();
+    crate::queue::store::Stores::on(conn)
+        .unwrap()
+        .update(item_id, now, |item| {
+            let mut record = item.payload.check.take().unwrap_or_default();
+            record.edited_during_check = true;
+            record.settling_until = Some(until.to_string());
+            item.payload.check = Some(record);
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// Leave the runner record as a runner that exited does: no process holds the claim.
