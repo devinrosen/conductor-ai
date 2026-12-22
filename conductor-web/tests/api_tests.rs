@@ -3084,7 +3084,7 @@ async fn cross_origin_write_is_refused_with_the_right_token() {
 // ── Host names (#4051) ──────────────────────────────────────────────────
 
 /// Routes that aren't the pool routes, which check the host on their own too.
-const HOST_CHECKED_ROUTES: [&str; 2] = ["/api/repos", "/api/worktrees"];
+const HOST_CHECKED_ROUTES: [&str; 2] = ["/api/repos", "/api/queue"];
 
 /// GET `path` on `server` under the host `host`, with the bearer `token` when given.
 async fn get_under_host(
