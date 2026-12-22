@@ -174,3 +174,33 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 4. [#4116](https://github.com/devinrosen/conductor-ai/issues/4116): **Skip stages whose files haven't changed.**
 5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` (decision 9).
 6. **Downstream repos** name their device checks, and move `[resources]` to `verify-device`.
+
+## Compiling fewer times (#4205)
+
+For a Rust change in conductor-core the runner used to build conductor-core about five ways: `cargo build` (no dev-dependency features), `cargo test --workspace --no-run` (`test targets compile`), the snapshot run `cargo test -p conductor-cli --test …`, clippy, and `cargo nextest run -p conductor-core`. With resolver 2 each `-p` call resolves features for its own packages, so the snapshot run and nextest rebuilt conductor-core and its test harness instead of reusing the test-target build.
+
+What changed:
+
+- **The test-target build is the compile check** of any run that tests crates. A failure records the first errors and skips the later checks with `not run: test targets don't compile`.
+- **The test calls reuse it.** The snapshot run (now one call), nextest and the flaky reruns run `--workspace` with the same `--features` (every `[features]` entry as `<crate>/<feature>`). nextest still makes one call per crate, `-E 'package(<crate>)'`, recorded as `cargo nextest -p <crate>`. Its summary is unchanged: nextest drops the other packages' binaries before listing, so they aren't counted as skipped (`4415 tests run: … 0 skipped` both ways).
+- **`cargo build` runs only for what the tests don't build:** `cargo build --bin conductor` before validate and the smokes when the conductor is `cargo run --bin conductor`, or the whole workspace when nothing else compiled the code.
+
+`scripts/measure-verify-cargo.sh` measured it on conductor-ai at the change's commit, with a comment line added to one file in `conductor-core/src/queue/`, on a 12-core machine with `sccache` on. Each binary ran verify twice cold (empty target dir) and twice warm (the same file changed again), before and after taking turns, each run started below the core count. Seconds, median of two runs:
+
+| Check | Before cold | After cold | Before warm | After warm |
+|---|---:|---:|---:|---:|
+| cargo build | 35.5 | – | 19.0 | – |
+| test targets compile | 50.0 | 43.0 | 52.0 | 37.5 |
+| pending snapshots | 108.0 | 6.0 | 97.5 | 5.0 |
+| cargo fmt | 1.0 | 1.0 | 1.5 | 1.0 |
+| cargo clippy -p conductor-core | 25.5 | 19.5 | 25.0 | 24.0 |
+| cargo nextest -p conductor-core | 51.5 | 30.0 | 97.0 | 38.0 |
+| **Total** | **271.5** | **99.5 (−63%)** | **292.0** | **105.5 (−64%)** |
+
+Other queue runs shared the machine: the 1-minute load at the start of the runs was 6.4 to 11.6, so each number carries several seconds of noise, but the drop is far larger than that. With `sccache` on, "cold" means an empty target dir with a warm compiler cache, which is why cold runs aren't slower than warm ones here. One conductor-core test (`notify::tests::repo_hooks_tests::a_failed_load_is_reused_until_its_retry_deadline_then_reloaded`) failed in the scratch worktree in both the before and the after runs; it doesn't affect the timings.
+
+The options, as the ticket numbers them:
+
+1. **Skip the separate `cargo build`: kept.** It saved 19 to 36 s, and the snapshot run and nextest stopped rebuilding (pending snapshots 108 → 6 s, nextest 52 → 30 s cold). What goes: nothing builds conductor-core without its dev-dependency features any more on a Rust change without validate, so code that uses a `test-helpers`-only item outside `cfg(test)` is caught by the bin build, CI or the install.
+2. **Clippy sharing work with the test build: dropped, no code.** Clippy compiles check metadata through clippy-driver and can't reuse rustc's build. It took 17 s right after the test-target build, and 19.5 to 25.5 s in the table, before and after alike.
+3. **One nextest call for every crate: measured, not adopted here.** With the build warm, the two per-crate calls for conductor-core and conductor-cli took 73 s (28 + 45), one call with `-E 'package(conductor-core) | package(conductor-cli)'` 55 s (−25%). The per-crate calls no longer compile anything, so the gain is from running both crates' tests in one pool, and it only applies to a change that tests several crates (a `.conductor/` change, `Cargo.lock`). One sample under load, and it needs one log split by package into per-crate lines, summaries and failures, with no per-crate time. Left for a follow-up ticket with a quieter measurement.

@@ -35,8 +35,9 @@ case "$1" in
     ;;
   nextest)
     case "$*" in
-      *" -E "*)
-        # A rerun of the changed tests: fail rerun number $(cat flaky_on).
+      *" --retries 0 "*)
+        # A rerun of the changed tests (its --retries 0 tells it from the main run, which since
+        # #4205 also selects its crate with -E): fail rerun number $(cat flaky_on).
         n=$(( $(cat "$REC_STUB_DIR/rerun_count" 2>/dev/null || echo 0) + 1 ))
         echo "$n" > "$REC_STUB_DIR/rerun_count"
         if [ -f "$REC_STUB_DIR/flaky_on" ] && [ "$(cat "$REC_STUB_DIR/flaky_on")" = "$n" ]; then

@@ -671,6 +671,36 @@ impl VerifyConfig {
             vec!["--features".to_string(), list.join(",")]
         }
     }
+
+    /// `["--features", "a/x,a/y,b/z"]`: every `[features]` entry, each feature written
+    /// `<crate>/<feature>`, each once in document order, or nothing (#4205). The workspace-wide
+    /// test calls (`test targets compile`, the snapshot run, nextest and the flaky reruns) all
+    /// pass exactly this, so they resolve features alike and reuse one build. A feature named
+    /// for one crate is then on while the other crates' tests build too (feature unification).
+    pub fn workspace_features_args(&self) -> Vec<String> {
+        let mut list: Vec<String> = Vec::new();
+        for l in &self.features {
+            if l.key.is_empty() {
+                continue;
+            }
+            for f in &l.values {
+                // A value already naming a package (`b/c`) stays as written.
+                let item = if f.contains('/') {
+                    f.clone()
+                } else {
+                    format!("{}/{f}", l.key)
+                };
+                if !list.contains(&item) {
+                    list.push(item);
+                }
+            }
+        }
+        if list.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--features".to_string(), list.join(",")]
+        }
+    }
 }
 
 /// `s` quoted as bash's `printf %q` quotes it, for the plain words verify.toml allows (no

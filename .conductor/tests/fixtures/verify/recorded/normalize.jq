@@ -2,9 +2,10 @@
 # `conductor pipeline verify` removed (#4114), for the recorded cases (cases.sh): `stage`,
 # `stages` and `load_at_start` dropped, `seconds` and the ` (N s)` context times dropped, the
 # tested commit's hash replaced, the checks, the context's FAIL blocks and its PASS names
-# sorted, and the build stage's precheck checks left out.
+# sorted, and the build stage's precheck checks left out (the shell verify's `cargo build` too:
+# the test-target build is the compile check now, #4205).
 def strip_times: gsub(" \\([0-9]+ s\\)"; "");
-def precheck: . == "test targets compile" or . == "pending snapshots";
+def precheck: . == "test targets compile" or . == "pending snapshots" or . == "cargo build";
 def sort_names: split(", ") | map(select(precheck | not)) | sort | join(", ");
 def norm_context:
   strip_times
