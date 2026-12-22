@@ -10,8 +10,12 @@
 //! |----------|------------|--------------|
 //! | `lint`   | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
 //! | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
-//! | `test`   | `cargo nextest -p <crate>`, `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
+//! | `test`   | `cargo nextest -p <crate>` (with `-E <filter>` for a `[path_tests]` crate), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
 //! | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` |
+//!
+//! A crate the plan runs with a `[path_tests]` filter (#4204) gets `cargo nextest run -p <crate>
+//! -E <filter> --no-tests=fail` (a filter matching no test is stale config, not a pass), its
+//! check's summary ends `(filtered: -E '<filter>')`, and it gets no clippy check.
 //!
 //! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
 //! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
@@ -432,6 +436,7 @@ fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, Str
     plan.warnings = warnings;
     if let Some(list) = crates_override {
         plan.crates = list;
+        plan.filters.clear();
         plan.skip = None;
         plan.build = true;
         plan.validate = false;
@@ -668,7 +673,8 @@ impl Run<'_> {
                 &[],
             );
         }
-        for krate in self.plan.crates.clone() {
+        // A [path_tests] crate runs filtered tests only, no clippy (#4204).
+        for krate in self.plan.clippy_crates() {
             let log = self.log("clippy");
             let mut a = args(&["clippy", "-p", &krate, "--all-targets"]);
             a.extend(self.cfg.clippy_args.iter().cloned());
@@ -990,21 +996,16 @@ impl Run<'_> {
         let mut passed = Vec::new();
         for krate in self.plan.crates.clone() {
             let log = self.log("nextest");
-            let mut a = args(&[
-                "nextest",
-                "run",
-                "-p",
-                &krate,
-                "--no-fail-fast",
-                "--no-tests=pass",
-            ]);
-            a.extend(self.cfg.features_args(&krate));
+            let filter = self.plan.filter_for(&krate).map(str::to_string);
+            let a = nextest_args(&krate, filter.as_deref(), self.cfg.features_args(&krate));
             let t0 = Instant::now();
             let ended = self.cargo(&a, &log, &[]);
             if self.cancelled {
                 return passed;
             }
             let secs = t0.elapsed().as_secs();
+            // The name stays `cargo nextest -p <crate>`: stages, the summary merge and the
+            // build-failed skips key on it. The filter goes in the summary (#4204).
             let name = format!("cargo nextest -p {krate}");
             let mut summary = readers::nextest_summary(&log);
             let leaks = readers::leaky_tests(&log);
@@ -1019,13 +1020,29 @@ impl Run<'_> {
                 } else {
                     summary.as_str()
                 };
-                rec.pass(&name, s, secs);
+                rec.pass(&name, &filtered_summary(s, filter.as_deref()), secs);
                 passed.push(krate);
                 continue;
             }
             let all = readers::nextest_failing(&log);
             let failing = readers::failing_for_detail(&all);
-            if !failing.is_empty() {
+            if let Some(f) = filter
+                .as_deref()
+                .filter(|_| failing.is_empty())
+                .filter(|_| readers::lines(&log).any(|l| l.contains("no tests to run")))
+            {
+                // --no-tests=fail: the [path_tests] filter selected nothing.
+                rec.fail(
+                    &name,
+                    &filtered_summary("the [path_tests] filter matched no tests", Some(f)),
+                    secs,
+                    &format!(
+                        "The [path_tests] filter for {krate} in .conductor/verify.toml matched no tests; fix or remove it: {f}\n{}",
+                        readers::join_trim(&readers::tail(&log, 5))
+                    ),
+                    &[],
+                );
+            } else if !failing.is_empty() {
                 let panics = readers::panics(&log, 20);
                 let mut detail = format!("Failing tests:\n{}", failing.join("\n"));
                 if !panics.is_empty() {
@@ -1037,15 +1054,22 @@ impl Run<'_> {
                 } else {
                     summary
                 };
-                rec.fail(&name, &s, secs, &detail, &all);
-            } else {
-                // No test failed, so it didn't compile or nextest couldn't run.
                 rec.fail(
                     &name,
-                    &match ended {
-                        Ended::TimedOut { .. } => ended.describe(),
-                        _ => format!("nextest exited {} without a test result", ended.code()),
-                    },
+                    &filtered_summary(&s, filter.as_deref()),
+                    secs,
+                    &detail,
+                    &all,
+                );
+            } else {
+                // No test failed, so it didn't compile or nextest couldn't run.
+                let s = match ended {
+                    Ended::TimedOut { .. } => ended.describe(),
+                    _ => format!("nextest exited {} without a test result", ended.code()),
+                };
+                rec.fail(
+                    &name,
+                    &filtered_summary(&s, filter.as_deref()),
                     secs,
                     &readers::first_errors(&log),
                     &readers::error_sig(&log),
@@ -1080,6 +1104,11 @@ impl Run<'_> {
         let mut total = 0usize;
         let mut diff_failed: Vec<String> = Vec::new();
         for krate in passed {
+            // A [path_tests] crate has no changed Rust files, and a rerun must never run it
+            // without its filter (#4204).
+            if self.plan.filter_for(krate).is_some() {
+                continue;
+            }
             let (names, failed) =
                 flaky::changed_tests(&self.opts.repo, krate, &merge_base, &self.plan.changed);
             diff_failed.extend(failed);
@@ -1552,6 +1581,32 @@ impl Run<'_> {
 
 fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
+}
+
+/// The `cargo nextest run` arguments for `krate`: the whole suite (`--no-tests=pass`), or with
+/// a `[path_tests]` filter `-E <filter>` and `--no-tests=fail` (#4204), so a filter that
+/// selects nothing fails instead of passing. The filter is one argument: no shell quoting.
+fn nextest_args(krate: &str, filter: Option<&str>, features: Vec<String>) -> Vec<String> {
+    let no_tests = if filter.is_some() {
+        "--no-tests=fail"
+    } else {
+        "--no-tests=pass"
+    };
+    let mut a = args(&["nextest", "run", "-p", krate, "--no-fail-fast", no_tests]);
+    a.extend(features);
+    if let Some(f) = filter {
+        a.extend(args(&["-E", f]));
+    }
+    a
+}
+
+/// A nextest check's summary with its `[path_tests]` filter named (#4204), so the record line
+/// and the PR's Verification list show the run was filtered.
+fn filtered_summary(summary: &str, filter: Option<&str>) -> String {
+    match filter {
+        Some(f) => format!("{summary} (filtered: -E '{f}')"),
+        None => summary.to_string(),
+    }
 }
 
 /// `timed out after N s` for a command that ran out of time, else `what`.
