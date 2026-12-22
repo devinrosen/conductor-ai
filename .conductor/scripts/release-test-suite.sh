@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # release-test-suite.sh — conductor-ai's release-test-suite step (hook-release-test, #3842): the
 # CI gates on the release branch, in order: build, the workspace tests, clippy, the format check
-# and the pipeline script tests. The workspace tests run with `cargo nextest`, as CI does, when it
-# is installed, and with `cargo test` otherwise (#3912). Stops at the first failure with the
+# and the pipeline script tests, with PIPELINE_BASE_FULL=1 so test-pipeline-base.sh also runs
+# the packaged base's own fixture tests standalone (#4234). The workspace tests run with
+# `cargo nextest`, as CI does, when it is installed, and with `cargo test` otherwise (#3912). Stops at the first failure with the
 # command and the end of its output; the run then stops before anything is pushed. The context
 # is the one-line result the release PR and the gate show. Not in the pipeline base: it is conductor-ai's cargo suite.
 #
@@ -41,7 +42,7 @@ else
 fi
 run clippy cargo clippy --workspace --all-targets -- -D warnings
 run fmt cargo fmt --all --check
-run "pipeline script tests" .conductor/tests/run.sh
+run "pipeline script tests" env PIPELINE_BASE_FULL=1 .conductor/tests/run.sh
 
 # cargo test: "test result: ok. N passed" per binary; nextest: "Summary [...] N tests run: N passed".
 TESTS=$( { grep -oE '^test result: ok\. [0-9]+ passed' "${LOG}" | awk '{ print $4 }'

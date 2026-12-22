@@ -52,7 +52,11 @@ scripts from their tests. The base is the development pipeline for code repos th
 conductor; domain pipelines (communication, business processes) are separate.
 
 The packaged base must pass its own fixture tests. `.conductor/tests/test-pipeline-base.sh`
-packages `HEAD`, extracts it and runs the extracted `tests/run.sh`. It also checks that every
+packages `HEAD`, extracts it and, with `PIPELINE_BASE_FULL=1`, runs the extracted `tests/run.sh`
+(the Pipeline Base CI job and the release suite step set it; otherwise the case prints a `SKIP`
+line). It always checks that no test kept in the base exercises an excluded path through
+`$SCRIPTS/`, `$TESTS_DIR/`, `$REPO_ROOT/.conductor/` or `lib_path`; a line marked
+`base-exclude-ok` (a reference guarded by an existence check) is skipped. It also checks that every
 workflow in the extracted base refers only to scripts, agents, child workflows, prompt snippets
 and schemas the base contains, except through an optional call, with fixture cases showing
 the check reports a dangling reference. The CLI test
