@@ -23,7 +23,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use super::verify_config::VerifyConfig;
+use super::verify_config::{ReaderKind, Stage, VerifyConfig};
 
 /// The workflows directory, relative to the repo root.
 const WORKFLOWS_DIR: &str = ".conductor/workflows";
@@ -102,6 +102,12 @@ pub struct TestWhenPlan {
     pub paths: Vec<String>,
     /// A changed path matches one of `paths`, or the diff is unknown.
     pub matched: bool,
+    /// The stage it runs in (#4114): `test` or `device`.
+    pub stage: Stage,
+    /// How its output is read; `None`: by exit code.
+    pub reader: Option<ReaderKind>,
+    /// Its own time limit in seconds, if set.
+    pub timeout: Option<u64>,
 }
 
 /// What verify runs for a change.
@@ -316,6 +322,9 @@ fn test_when_plans(cfg: &VerifyConfig, changed: Option<&[String]>) -> Vec<TestWh
                 repeat: t.repeat,
                 paths: t.paths.clone(),
                 matched,
+                stage: t.stage,
+                reader: t.reader,
+                timeout: t.timeout,
             }
         })
         .collect()
@@ -530,6 +539,52 @@ pub fn caller_walk(start: &[String], edges: &[(String, String)]) -> Vec<SmokeTar
         frontier = next.into_iter().collect();
     }
     found
+}
+
+// --- stages (#4114) -----------------------------------------------------------------------
+
+/// The checks that belong to no single stage: a config error is recorded by whichever stage
+/// meets it, and the schema tripwire runs around every stage.
+pub const CROSS_STAGE_CHECKS: &[&str] = &["verify config", "conductor database schema"];
+
+/// The stage check `check` of a verify run with `plan` belongs to, `None` for the
+/// [`CROSS_STAGE_CHECKS`] and a name verify never records. The runner and the "each check in
+/// exactly one stage" test both use it.
+///
+/// | Stage    | Cargo mode                                                     | Command mode |
+/// |----------|----------------------------------------------------------------|--------------|
+/// | `lint`   | `cargo fmt`, `cargo clippy -p <crate>`                         | `lint: …` |
+/// | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
+/// | `test`   | `cargo nextest -p <crate>`, `flaky tests`, script tests, smokes, `[[test_when]]` | `test: …`, script tests, smokes, `[[test_when]]` |
+/// | `device` | `[[test_when]]` with `stage = "device"`                        | `device: …`, those `[[test_when]]` |
+pub fn stage_of(check: &str, plan: &VerifyPlan) -> Option<Stage> {
+    if let Some(t) = plan.test_when.iter().find(|t| t.name == check) {
+        return Some(t.stage);
+    }
+    if CROSS_STAGE_CHECKS.contains(&check) {
+        return None;
+    }
+    match check {
+        "cargo fmt" => return Some(Stage::Lint),
+        "cargo build"
+        | "build"
+        | "test targets compile"
+        | "pending snapshots"
+        | "conductor workflow validate" => return Some(Stage::Build),
+        "flaky tests" | "pipeline script tests" | "workflow smokes" => return Some(Stage::Test),
+        _ => {}
+    }
+    let prefixed = [
+        ("cargo clippy -p ", Stage::Lint),
+        ("lint: ", Stage::Lint),
+        ("cargo nextest -p ", Stage::Test),
+        ("test: ", Stage::Test),
+        ("device: ", Stage::Device),
+    ];
+    prefixed
+        .iter()
+        .find(|(p, _)| check.starts_with(p))
+        .map(|(_, s)| *s)
 }
 
 // --- reading the inputs ------------------------------------------------------------------

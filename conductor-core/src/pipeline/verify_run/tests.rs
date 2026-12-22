@@ -1,0 +1,873 @@
+//! The runner's parts on their own: the command runner, the flaky rerun's test finder, the
+//! result and its context, the per-stage store and `--summary`'s merge, the schema check and
+//! the tripwire's text. The whole runner against scratch repos is in the shell suites
+//! (`test-verify-stages.sh`, `test-verify-recorded.sh`, `test-verify-override.sh`).
+
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::exec::{self, Ended, Spec};
+use super::result::{compact_json, flow_output_json, Common, Recorder, StageStatus};
+use super::schema::{self, Misfit, ScriptSource};
+use super::store::{self, Got, Store};
+use super::*;
+use crate::pipeline::verify_config::OutputSettings;
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|x| x.to_string()).collect()
+}
+
+// --- the command labels ---------------------------------------------------------------------
+
+#[test]
+fn cmd_labels_are_cut_at_60_characters_and_numbered_when_repeated() {
+    assert_eq!(cmd_label("test", "make test"), "test: make test");
+    let long = "x".repeat(61);
+    assert_eq!(
+        cmd_label("lint", &long),
+        format!("lint: {}…", "x".repeat(59))
+    );
+    let got = cmd_checks("test", &s(&["make test", "", "make test", "make test"]));
+    let labels: Vec<&str> = got.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "test: make test",
+            "test: make test (2)",
+            "test: make test (3)"
+        ]
+    );
+    // The index is the command's place in the list, for its `reader` and `timeout`.
+    let idx: Vec<usize> = got.iter().map(|(_, _, i)| *i).collect();
+    assert_eq!(idx, [0, 2, 3]);
+}
+
+#[test]
+fn precheck_files_and_pending_snapshots() {
+    for p in [
+        "a/b.rs",
+        "Cargo.toml",
+        "x/Cargo.lock",
+        "build.rs",
+        "s/t.snap",
+    ] {
+        assert!(is_precheck_file(p), "{p}");
+    }
+    for p in ["README.md", "a/Cargo.toml.bak", "x.snap.new"] {
+        assert!(!is_precheck_file(p), "{p}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    for f in [
+        "a/x.snap.new",
+        "target/y.snap.new",
+        "b/target/z.snap.new",
+        "c.snap",
+    ] {
+        let p = d.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "").unwrap();
+    }
+    let found: Vec<String> = snap_new_files(d.path())
+        .iter()
+        .map(|p| p.strip_prefix(d.path()).unwrap().display().to_string())
+        .collect();
+    // Only the top-level target/ is skipped, as `find . -path ./target -prune`.
+    assert_eq!(found, s(&["a/x.snap.new", "b/target/z.snap.new"]));
+}
+
+#[test]
+fn smokes_keep_their_key_order() {
+    let out =
+        "{\"smokes\": [{\"workflow\": \"b\", \"status\": \"pass\"}, {\"workflow\": \"a\"}]}\n";
+    let got = smokes_of(out).expect("smokes");
+    let texts: Vec<&str> = got.iter().map(|r| r.get()).collect();
+    assert_eq!(
+        texts,
+        [
+            "{\"workflow\":\"b\",\"status\":\"pass\"}",
+            "{\"workflow\":\"a\"}"
+        ]
+    );
+    assert!(smokes_of("{\"other\": 1}").is_none());
+}
+
+#[test]
+fn script_invocation_runs_sh_through_bash_and_the_rest_directly() {
+    assert_eq!(
+        script_invocation(Path::new("/x/verify.sh")),
+        ("bash".to_string(), s(&["/x/verify.sh"]))
+    );
+    assert_eq!(
+        script_invocation(Path::new("/x/verify.py")),
+        ("/x/verify.py".to_string(), Vec::new())
+    );
+}
+
+#[test]
+fn jq_text_and_timed_out_or() {
+    assert_eq!(jq_text(&json!("a")), "a");
+    assert_eq!(jq_text(&Value::Null), "null");
+    assert_eq!(jq_text(&json!(3)), "3");
+    assert_eq!(
+        timed_out_or(&Ended::TimedOut { secs: 5 }, "failed"),
+        "timed out after 5 s"
+    );
+    assert_eq!(timed_out_or(&Ended::Exited { code: 1 }, "failed"), "failed");
+}
+
+// --- exec -----------------------------------------------------------------------------------
+
+fn bash(cmd: &str, dir: &Path) -> (Ended, String) {
+    let log = dir.join("out.log");
+    let ended = exec::run(&Spec::bash(cmd, dir, exec::clean_env(), log.clone())).expect("run");
+    (
+        ended,
+        String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned(),
+    )
+}
+
+#[test]
+fn a_command_exits_with_its_code_and_its_output_merged_in_order() {
+    let d = tempfile::tempdir().unwrap();
+    let (ended, out) = bash("echo one; echo two >&2; echo three; exit 3", d.path());
+    assert_eq!(ended, Ended::Exited { code: 3 });
+    assert_eq!(out, "one\ntwo\nthree\n");
+    assert_eq!(ended.describe(), "exited 3");
+    assert!(!ended.success());
+}
+
+#[test]
+fn a_command_killed_by_a_signal_reads_as_128_plus_the_signal() {
+    let d = tempfile::tempdir().unwrap();
+    let (ended, _) = bash("kill -9 $$", d.path());
+    assert_eq!(ended, Ended::Exited { code: 137 });
+}
+
+#[test]
+fn a_command_that_cant_start_is_not_started_with_the_reason_in_its_log() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("out.log");
+    let spec = Spec {
+        program: "/nonexistent/verify-tool".to_string(),
+        args: Vec::new(),
+        cwd: d.path().to_path_buf(),
+        env: exec::clean_env(),
+        timeout: None,
+        capture: exec::Capture::Merged(log.clone()),
+    };
+    assert_eq!(exec::run(&spec).unwrap(), Ended::NotStarted);
+    assert_eq!(Ended::NotStarted.code(), 127);
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(
+        text.starts_with("could not start `/nonexistent/verify-tool`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_time_limit_ends_the_whole_process_group() {
+    let d = tempfile::tempdir().unwrap();
+    let pidfile = d.path().join("pid");
+    let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+    let log = d.path().join("out.log");
+    let t0 = Instant::now();
+    let ended =
+        exec::run(&Spec::bash(&cmd, d.path(), exec::clean_env(), log).with_timeout(Some(1)))
+            .unwrap();
+    assert_eq!(ended, Ended::TimedOut { secs: 1 });
+    assert_eq!(ended.code(), 124);
+    assert_eq!(ended.describe(), "timed out after 1 s");
+    assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    let pid: i32 = std::fs::read_to_string(pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The background sleep was in the group: it is gone (allow a moment for its reaping).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: kill with signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        assert!(Instant::now() < deadline, "sleep {pid} still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_background_process_holding_the_output_doesnt_hang_the_run() {
+    let d = tempfile::tempdir().unwrap();
+    let pidfile = d.path().join("pid");
+    let t0 = Instant::now();
+    let (ended, out) = bash(
+        &format!("sleep 30 & echo $! > {}; echo started", pidfile.display()),
+        d.path(),
+    );
+    let elapsed = t0.elapsed();
+    if let Ok(pid) = std::fs::read_to_string(&pidfile)
+        .unwrap_or_default()
+        .trim()
+        .parse::<i32>()
+    {
+        // SAFETY: kill(2) on the sleep this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert_eq!(ended, Ended::Exited { code: 0 });
+    assert!(out.starts_with("started"));
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+}
+
+#[test]
+fn endless_output_is_cut_at_the_cap_with_a_marker() {
+    let d = tempfile::tempdir().unwrap();
+    let cap_plus = exec::SPOOL_CAP + 1024 * 1024;
+    let (ended, _) = bash(
+        &format!("head -c {cap_plus} /dev/zero | tr '\\0' 'y'"),
+        d.path(),
+    );
+    assert!(ended.success(), "{ended:?}");
+    let bytes = std::fs::read(d.path().join("out.log")).unwrap();
+    let marker = format!("\n{}\n", exec::TRUNCATED_MARKER);
+    assert_eq!(bytes.len() as u64, exec::SPOOL_CAP + marker.len() as u64);
+    assert!(bytes.ends_with(marker.as_bytes()));
+}
+
+#[test]
+fn the_clean_environment_drops_the_engines_variables() {
+    for (k, _) in exec::clean_env() {
+        let k = k.to_string_lossy();
+        assert!(
+            !(k.starts_with("FLOW_")
+                || (k.starts_with("CONDUCTOR_")
+                    && k != "CONDUCTOR_HOME"
+                    && k != "CONDUCTOR_DB_PATH")),
+            "{k} kept"
+        );
+    }
+}
+
+// --- flaky ----------------------------------------------------------------------------------
+
+#[test]
+fn hunk_ranges_read_the_new_side() {
+    let diff = "diff --git a/x b/x\n@@ -1,2 +3,4 @@ fn a\n@@ -10 +20 @@\n@@ -5,3 +7,0 @@\n";
+    assert_eq!(flaky::hunk_ranges(diff), vec![(3, 6), (20, 20), (7, 7)]);
+}
+
+#[test]
+fn tests_in_finds_the_test_fns_a_hunk_touches() {
+    let text = "\
+mod tests {
+    #[test]
+    fn first() {
+        assert!(true);
+    }
+
+    #[tokio::test]
+    async fn second() {
+        let x = 1;
+    }
+
+    #[test]
+    fn third() {}
+}
+";
+    // Line 4 is in first; line 9 is in second; line 13 is third (one line).
+    assert_eq!(flaky::tests_in(text, &[(4, 4)]), s(&["first"]));
+    assert_eq!(flaky::tests_in(text, &[(9, 9)]), s(&["second"]));
+    assert_eq!(
+        flaky::tests_in(text, &[(1, 14)]),
+        s(&["first", "second", "third"])
+    );
+    assert!(flaky::tests_in(text, &[(6, 6)]).is_empty());
+    assert_eq!(flaky::filter_expr(&s(&["a", "b"])), "test(/(^|::)(a|b)$/)");
+}
+
+// --- result ---------------------------------------------------------------------------------
+
+fn out() -> OutputSettings {
+    OutputSettings::default()
+}
+
+#[test]
+fn the_context_of_a_pass_a_skip_and_no_checks() {
+    let mut r = Recorder::default();
+    r.pass("cargo build", "ok", 4);
+    r.skip("cargo nextest -p a", "not run: cargo build failed");
+    assert_eq!(r.context(None, &out()), "PASS: cargo build (4 s).");
+    assert_eq!(
+        r.context(Some("nothing to check"), &out()),
+        "PASS: nothing to check"
+    );
+    assert_eq!(
+        Recorder::default().context(None, &out()),
+        "PASS: no checks ran."
+    );
+}
+
+#[test]
+fn the_context_of_a_failure_is_cut_before_the_pass_line() {
+    let mut r = Recorder::default();
+    r.pass("cargo fmt", "ok", 1);
+    r.fail(
+        "cargo clippy -p a",
+        "1 error",
+        3,
+        "error: x",
+        &s(&["error: x @ a.rs:1:1"]),
+    );
+    assert_eq!(
+        r.context(None, &out()),
+        "FAIL:\n[cargo clippy -p a (3 s)] 1 error\nerror: x\nPASS: cargo fmt (1 s)."
+    );
+    let short = OutputSettings {
+        context_chars: 8,
+        ..out()
+    };
+    assert_eq!(r.context(None, &short), "FAIL:\n[c\nPASS: cargo fmt (1 s).");
+}
+
+#[test]
+fn the_signature_is_sorted_unique_and_capped() {
+    let mut r = Recorder::default();
+    r.fail("t", "x", 0, "", &s(&["b", "a", "b", ""]));
+    r.fail("plain", "x", 0, "", &[]);
+    let common = Common {
+        output: OutputSettings {
+            max_failures: 2,
+            ..out()
+        },
+        ..Common::default()
+    };
+    let res = r.result(None, &common, "test", Vec::new());
+    assert_eq!(res.failures, s(&["plain", "t: a"]));
+    assert_eq!(res.failure_count, 3);
+    assert_eq!(res.markers, s(&["has_failures"]));
+    assert!(!res.passed);
+}
+
+#[test]
+fn the_result_keeps_verify_shs_field_order_and_adds_stage_last() {
+    let mut r = Recorder::default();
+    r.pass("cargo build", "ok", 1);
+    let res = r.result(
+        None,
+        &Common::default(),
+        "build",
+        vec![StageStatus {
+            stage: Stage::Build,
+            status: "pass".to_string(),
+            seconds: 1,
+            note: None,
+        }],
+    );
+    let text = res.flow_output();
+    assert!(text.starts_with("<<<FLOW_OUTPUT>>>\n{\"markers\":[],\"context\":"));
+    assert!(text.ends_with("\n<<<END_FLOW_OUTPUT>>>\n"));
+    let order = [
+        "\"markers\"",
+        "\"context\"",
+        "\"passed\"",
+        "\"checks\"",
+        "\"smokes\"",
+        "\"failures\"",
+        "\"failure_count\"",
+        "\"leaky\"",
+        "\"fix_checks\"",
+        "\"tested_sha\"",
+        "\"load_at_start\"",
+        "\"stage\":",
+        "\"stages\"",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|k| text.find(k).unwrap_or_else(|| panic!("{k}")))
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
+    assert!(!text.contains("\"note\""), "a note only when set: {text}");
+}
+
+#[test]
+fn compact_json_and_flow_output_json() {
+    assert_eq!(
+        compact_json("{ \"a\" : [1, 2],\n \"b\": \"x y\\\" z\" }"),
+        "{\"a\":[1,2],\"b\":\"x y\\\" z\"}"
+    );
+    assert_eq!(
+        flow_output_json("log\n<<<FLOW_OUTPUT>>>\n{\"a\":1}\n<<<END_FLOW_OUTPUT>>>\n"),
+        "{\"a\":1}"
+    );
+    assert_eq!(flow_output_json("  {\"a\":1}\n"), "{\"a\":1}");
+}
+
+// --- store and merge ------------------------------------------------------------------------
+
+fn status(stage: Stage, st: &str, seconds: u64) -> StageStatus {
+    StageStatus {
+        stage,
+        status: st.to_string(),
+        seconds,
+        note: None,
+    }
+}
+
+fn common(sha: &str) -> Common {
+    Common {
+        fix_checks: "- Compile error: `cargo build`".to_string(),
+        tested_sha: sha.to_string(),
+        load_at_start: "1.50".to_string(),
+        output: out(),
+    }
+}
+
+/// Two stages: build passes, lint fails.
+fn build_and_lint() -> (Recorder, Recorder) {
+    let mut b = Recorder::default();
+    b.pass("cargo build", "ok", 4);
+    let mut l = Recorder::default();
+    l.pass("cargo fmt", "ok", 1);
+    l.fail(
+        "cargo clippy -p a",
+        "1 error",
+        3,
+        "error: x\n --> a.rs:1:1",
+        &s(&["error: x @ a.rs:1:1"]),
+    );
+    l.leaky.push("cargo nextest -p a: t".to_string());
+    (b, l)
+}
+
+#[test]
+fn the_summary_of_the_stages_equals_a_run_of_every_stage() {
+    let sha = "abc123";
+    let c = common(sha);
+    let (b, l) = build_and_lint();
+    let order = DEFAULT_ORDER.to_vec();
+    let statuses = vec![
+        status(Stage::Build, "pass", 4),
+        status(Stage::Lint, "fail", 4),
+        status(Stage::Test, "not_run", 0),
+        status(Stage::Device, "not_run", 0),
+    ];
+    let b_res = b.result(None, &c, "build", vec![statuses[0].clone()]);
+    let l_res = l.result(None, &c, "lint", vec![statuses[1].clone()]);
+    let mut all = Recorder::default();
+    all.extend(b);
+    all.extend(l);
+    let full = all.result(None, &c, "all", statuses.clone());
+
+    let got = vec![
+        (
+            Stage::Build,
+            Some(Got {
+                result: b_res,
+                clean: true,
+            }),
+        ),
+        (
+            Stage::Lint,
+            Some(Got {
+                result: l_res,
+                clean: true,
+            }),
+        ),
+        (Stage::Test, None),
+        (Stage::Device, None),
+    ];
+    let merged = store::merge(&order, sha, got, &out());
+    assert_eq!(merged.context, full.context);
+    assert_eq!(merged.checks, full.checks);
+    assert_eq!(merged.failures, full.failures);
+    assert_eq!(merged.failure_count, full.failure_count);
+    assert_eq!(merged.leaky, full.leaky);
+    assert_eq!(merged.passed, full.passed);
+    assert_eq!(merged.markers, full.markers);
+    assert_eq!(merged.fix_checks, full.fix_checks);
+    assert_eq!(merged.load_at_start, full.load_at_start);
+    assert_eq!(merged.tested_sha, sha);
+    assert_eq!(merged.stage, "all");
+    assert_eq!(merged.stages, statuses);
+}
+
+const DEFAULT_ORDER: [Stage; 4] = crate::pipeline::verify_config::DEFAULT_STAGE_ORDER;
+
+#[test]
+fn a_stage_without_a_result_fails_the_summary() {
+    let sha = "abc123";
+    let (b, _) = build_and_lint();
+    let b_res = b.result(
+        None,
+        &common(sha),
+        "build",
+        vec![status(Stage::Build, "pass", 4)],
+    );
+    let got = vec![
+        (
+            Stage::Build,
+            Some(Got {
+                result: b_res,
+                clean: true,
+            }),
+        ),
+        (Stage::Lint, None),
+        (Stage::Test, None),
+        (Stage::Device, None),
+    ];
+    let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
+    assert!(!merged.passed);
+    assert_eq!(
+        merged.failures,
+        s(&["verify: stage lint has no result for abc123"])
+    );
+    assert_eq!(merged.tested_sha, "");
+    let st: Vec<&str> = merged.stages.iter().map(|s| s.status.as_str()).collect();
+    assert_eq!(st, ["pass", "fail", "not_run", "not_run"]);
+    assert!(merged.context.starts_with(
+        "FAIL:\n[verify: stage lint has no result for abc123 (0 s)] no lint result was recorded"
+    ));
+}
+
+#[test]
+fn an_unclean_stage_clears_tested_sha() {
+    let sha = "abc123";
+    let mut got = Vec::new();
+    for (i, st) in DEFAULT_ORDER.iter().enumerate() {
+        let mut r = Recorder::default();
+        r.pass(&format!("check {i}"), "ok", 1);
+        let res = r.result(
+            None,
+            &common(sha),
+            st.as_str(),
+            vec![status(*st, "pass", 1)],
+        );
+        got.push((
+            *st,
+            Some(Got {
+                result: res,
+                clean: i != 2,
+            }),
+        ));
+    }
+    let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
+    assert!(merged.passed);
+    assert_eq!(merged.tested_sha, "");
+    assert_eq!(
+        merged.context,
+        "PASS: check 0 (1 s), check 1 (1 s), check 2 (1 s), check 3 (1 s)."
+    );
+}
+
+#[test]
+fn a_skipped_run_keeps_its_message_in_the_summary() {
+    let sha = "abc123";
+    let got: Vec<(Stage, Option<Got>)> = DEFAULT_ORDER
+        .iter()
+        .map(|st| {
+            let res = Recorder::default().result(
+                Some("no code changed"),
+                &common(sha),
+                st.as_str(),
+                vec![status(*st, "pass", 0)],
+            );
+            (
+                *st,
+                Some(Got {
+                    result: res,
+                    clean: true,
+                }),
+            )
+        })
+        .collect();
+    let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
+    assert_eq!(merged.context, "PASS: no code changed");
+    assert!(merged.passed);
+}
+
+#[test]
+fn the_store_keeps_each_stage_and_prunes_old_commits() {
+    let d = tempfile::tempdir().unwrap();
+    let st = Store::at(d.path().join("conductor-verify"));
+    let (b, _) = build_and_lint();
+    let res = b.result(None, &common("c0"), "build", Vec::new());
+    st.write("c0", Stage::Build, &res, true).unwrap();
+    let back = st
+        .read("c0", Stage::Build)
+        .expect("a record")
+        .expect("readable");
+    assert!(back.clean);
+    assert_eq!(back.result.checks, res.checks);
+    assert!(st.read("c0", Stage::Lint).is_none());
+    assert!(st.write("", Stage::Build, &res, true).is_err());
+    for i in 1..=store::KEEP + 3 {
+        st.write(&format!("c{i}"), Stage::Build, &res, false)
+            .unwrap();
+    }
+    let dirs = std::fs::read_dir(d.path().join("conductor-verify"))
+        .unwrap()
+        .count();
+    assert!(dirs <= store::KEEP, "{dirs} commits kept");
+    let newest = format!("c{}", store::KEEP + 3);
+    assert!(st.read(&newest, Stage::Build).is_some());
+}
+
+#[test]
+fn prior_contexts_give_the_last_verify_stage_entry() {
+    let prior = json!([
+        {"step": "verify-lint", "structured_output": "{\"stage\":\"lint\",\"n\":1}"},
+        {"step": "verify-build", "structured_output": {"stage": "build"}},
+        {"step": "verify-lint", "structured_output": "{\"stage\":\"lint\",\"n\":2}"},
+        {"step": "verify-test", "structured_output": "not json"}
+    ])
+    .to_string();
+    let lint = store::prior_result(&prior, Stage::Lint).unwrap().unwrap();
+    assert_eq!(lint["n"], 2);
+    let build = store::prior_result(&prior, Stage::Build).unwrap().unwrap();
+    assert_eq!(build["stage"], "build");
+    assert!(store::prior_result(&prior, Stage::Test).unwrap().is_err());
+    assert!(store::prior_result(&prior, Stage::Device).is_none());
+    assert!(store::prior_result("", Stage::Lint).is_none());
+}
+
+// --- schema ---------------------------------------------------------------------------------
+
+fn source() -> ScriptSource {
+    ScriptSource {
+        shown: ".conductor/scripts/verify.py".to_string(),
+        layer: "repo".to_string(),
+        path: None,
+    }
+}
+
+fn good() -> Value {
+    json!({
+        "markers": [],
+        "context": "PASS: x (1 s).",
+        "passed": true,
+        "checks": [{"name": "x", "status": "pass", "summary": "ok", "seconds": 1}],
+        "failures": [],
+        "failure_count": 0,
+        "stage": "lint",
+        "stages": [{"stage": "lint", "status": "pass", "seconds": 1}],
+        "extra": "allowed"
+    })
+}
+
+#[test]
+fn a_result_of_the_runner_fits_the_schema() {
+    let mut r = Recorder::default();
+    r.pass("cargo build", "ok", 1);
+    r.fail("t", "x", 2, "d", &[]);
+    let res = r.result(
+        None,
+        &common("abc"),
+        "build",
+        vec![status(Stage::Build, "fail", 3)],
+    );
+    let v = serde_json::to_value(&res).unwrap();
+    assert_eq!(schema::validate(&v), Ok(()));
+    assert_eq!(schema::validate(&good()), Ok(()));
+}
+
+#[test]
+fn a_misfit_names_the_first_field_that_doesnt_fit() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "/checks/0/status",
+            json!("ok"),
+            "checks[0].status must be one of pass, fail, skipped",
+        ),
+        (
+            "/checks/0/seconds",
+            json!(-1),
+            "checks[0].seconds must be a whole number, 0 or more",
+        ),
+        ("/passed", json!("yes"), "passed must be true or false"),
+        ("/failures", json!("x"), "failures must be an array"),
+        ("/markers", json!([1]), "markers[0] must be a string"),
+        (
+            "/stage",
+            json!("everything"),
+            "stage must be one of lint, build, test, device, all",
+        ),
+        (
+            "/stages/0/status",
+            json!("skipped"),
+            "stages[0].status must be one of pass, fail, not_run",
+        ),
+    ];
+    for (ptr, val, want) in cases {
+        let mut v = good();
+        *v.pointer_mut(ptr).unwrap() = val;
+        let m = schema::validate(&v).unwrap_err();
+        assert_eq!(m.to_string(), want);
+        let msg = schema::misfit_message(&source(), &m, "verify-lint", Some(Stage::Lint));
+        assert_eq!(
+            msg,
+            format!("verify result from .conductor/scripts/verify.py (repo layer) does not fit pipeline/verify-result.schema.json: {want}")
+        );
+    }
+    let mut v = good();
+    v.as_object_mut().unwrap().remove("context");
+    assert_eq!(
+        schema::validate(&v).unwrap_err().to_string(),
+        "context is missing"
+    );
+    let mut v = good();
+    v["checks"][0].as_object_mut().unwrap().remove("summary");
+    assert_eq!(
+        schema::validate(&v).unwrap_err().to_string(),
+        "checks[0].summary is missing"
+    );
+}
+
+#[test]
+fn a_result_without_its_stage_says_how_to_fix_the_script() {
+    let mut v = good();
+    v.as_object_mut().unwrap().remove("stage");
+    assert_eq!(schema::validate(&v), Err(Misfit::NoStage));
+    let msg = schema::check_result(&v, &source(), "verify-lint", Some(Stage::Lint)).unwrap_err();
+    assert_eq!(
+        msg,
+        "verify result from .conductor/scripts/verify.py (repo layer) has no stage but verify-lint asked for \"lint\": the script doesn't know about stages and may have run every check. Pass VERIFY_STAGE / --stage through to conductor pipeline verify, or set \"stage\" in its result."
+    );
+    let mut v = good();
+    v["stage"] = json!("all");
+    let msg = schema::check_result(&v, &source(), "verify-build", Some(Stage::Build)).unwrap_err();
+    assert!(
+        msg.contains(
+            "has stage \"all\" but verify-build asked for \"build\": the script ran every check."
+        ),
+        "{msg}"
+    );
+    let msg =
+        schema::check_result(&good(), &source(), "verify-build", Some(Stage::Build)).unwrap_err();
+    assert!(msg.contains("has stage \"lint\" but verify-build asked for \"build\": the script ran another stage's checks."), "{msg}");
+    assert_eq!(
+        schema::check_result(&good(), &source(), "verify-lint", Some(Stage::Lint)),
+        Ok(())
+    );
+}
+
+#[test]
+fn the_schema_file_and_the_validator_agree() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(schema::SCHEMA_PATH);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let v: Value = serde_json::from_str(&text).expect("the schema is JSON");
+    let required: Vec<&str> = v["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    let props = v["properties"].as_object().unwrap();
+    assert_eq!(
+        props.len(),
+        schema::FIELDS.len(),
+        "the schema's properties and FIELDS"
+    );
+    for (name, req, ty) in schema::FIELDS {
+        assert_eq!(required.contains(name), *req, "{name} required");
+        assert_eq!(props[*name]["type"], ty.json_type(), "{name} type");
+    }
+    let strs = |x: &Value| -> Vec<String> {
+        x.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(strs(&props["stage"]["enum"]), s(schema::STAGE_NAMES));
+    assert_eq!(
+        strs(&props["checks"]["items"]["properties"]["status"]["enum"]),
+        s(schema::CHECK_STATUSES)
+    );
+    assert_eq!(
+        strs(&props["stages"]["items"]["properties"]["status"]["enum"]),
+        s(schema::STAGE_STATUSES)
+    );
+    assert_eq!(
+        strs(&props["stages"]["items"]["properties"]["stage"]["enum"]),
+        s(&schema::STAGE_NAMES[..4])
+    );
+    assert_eq!(
+        strs(&props["checks"]["items"]["required"]),
+        s(&["name", "status", "summary", "seconds"])
+    );
+}
+
+#[test]
+fn find_script_takes_the_exact_name_or_one_script_ending() {
+    let d = tempfile::tempdir().unwrap();
+    let scripts = d.path().join(".conductor/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("verify.py"), "").unwrap();
+    // Only when neither layer variable is set does it look in the repo's own scripts.
+    if std::env::var_os("CONDUCTOR_PIPELINE_REPO").is_none()
+        && std::env::var_os("CONDUCTOR_PIPELINE_BASE").is_none()
+    {
+        let src = schema::find_script("verify", d.path()).unwrap();
+        assert_eq!(src.shown, ".conductor/scripts/verify.py");
+        assert_eq!(src.layer, "repo");
+        assert_eq!(src.describe(), ".conductor/scripts/verify.py (repo layer)");
+        std::fs::write(scripts.join("verify.sh"), "").unwrap();
+        let e = schema::find_script("verify", d.path()).unwrap_err();
+        assert!(e.contains("matches more than one file"), "{e}");
+        assert!(schema::find_script("absent", d.path()).is_err());
+    }
+}
+
+// --- tripwire -------------------------------------------------------------------------------
+
+fn reading(pairs: &[(&str, &str)]) -> tripwire::Reading {
+    pairs
+        .iter()
+        .map(|(t, v)| (t.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn schema_changes_name_each_store_that_moved() {
+    let before = reading(&[
+        ("_conductor_meta", "80"),
+        ("runkon_queue_schema_versions", "7"),
+    ]);
+    let after = reading(&[
+        ("_conductor_meta", "81"),
+        ("runkon_queue_schema_versions", "7"),
+        ("runkon_pool_schema_versions", "2"),
+    ]);
+    assert_eq!(
+        tripwire::schema_changes(&before, &after),
+        "conductor schema 80 to 81, runkon-pool schema none to 2"
+    );
+    assert!(tripwire::compare(&before, Ok(before.clone())).is_none());
+    let (summary, detail) = tripwire::compare(&before, Ok(after)).unwrap();
+    assert!(summary.starts_with(
+        "the real conductor database changed during verify: conductor schema 80 to 81"
+    ));
+    assert!(detail.contains("migrated it"));
+    let (summary, _) = tripwire::compare(&before, Err("locked".to_string())).unwrap();
+    assert!(
+        summary.contains("can't be read any more (locked)"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn record_result_refuses_input_that_is_not_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::record_result(dir.path(), "not json", None, None, false).unwrap_err();
+    assert!(err.contains("is not JSON"), "{err}");
+}
+
+#[test]
+fn record_result_refuses_json_that_misses_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::record_result(dir.path(), "{}", None, Some("verify"), false).unwrap_err();
+    assert!(err.contains("verify"), "{err}");
+}

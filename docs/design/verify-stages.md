@@ -100,11 +100,13 @@ It merges the stages' results into the shape that `verify.sh` gives now: `passed
 
 The check of the real database's schema runs around every stage, not once around all of them.
 
-### 6. One script, called by stage
+### 6. One command, called by stage
 
-`verify.sh` gets `--stage <name>`. It is not split into four scripts, because the plan, the config, the failure lists and the logs are shared. Run by hand without `--stage`, it runs every stage in order and stops at the first that fails.
+The checks run in one Rust command, `conductor pipeline verify --stage <name>` (#4114), and `verify.sh` becomes a short script that calls it. It is not split into four commands, because the plan, the config, the failure lists and the logs are shared. Run without `--stage`, it runs every stage in order and stops at the first that fails. `--summary` merges the stages' kept results into the `verify` step's result (decision 5).
 
-It stays a shell script. The fastest repo's whole verify takes under 30 seconds with its build and tests, so another language would save next to nothing.
+It was going to stay a shell script, since the time goes to the builds and tests, not to verify itself. What moved it is the parsing: `verify.sh` read every tool's output with `grep`, `sed` and `awk`, and needed eight fixes since November, most of them in that text handling. In Rust each command gets a clean environment, its own process group, a time limit and bounded output, and its output is read by a reader (`nextest`, `cargo` or `exit-code`) with unit tests. The outputs of the shell script were recorded before it was replaced, and a fixture test compares the new results with them.
+
+A repo can still replace the `verify` script, in any language, as long as its result fits `pipeline/verify-result.schema.json` and names its stage ([pipeline/README.md](../../pipeline/README.md#the-verify-scripts-contract)).
 
 ### 7. What goes away
 
@@ -135,7 +137,14 @@ Turned down: **a hook after verify.** A hook's failure would need its own fix lo
 
 ## Still open
 
-1. **The order of lint and build in cargo repos.** Clippy and the build compile separately, so clippy first may not be cheaper. Part 2 measures both orders, cold and warm. In the two Rust repos 30 of 111 first failures were clippy or fmt alone, so finding them early is worth something even at equal cost.
+1. **The order of lint and build in cargo repos.** Closed by part 2's measurement: **build first** is the default `[stages] order`. Clippy and the build compile separately, so clippy first is not cheaper. `scripts/measure-verify-order.sh` timed both orders on conductor-ai at one commit, each in a scratch `CARGO_TARGET_DIR` (cold: empty, warm: after a touch of one source file), on a 12-core machine:
+
+   | Order | Cold | Warm | Highest 1-minute load (cold, warm) |
+   |---|---|---|---|
+   | lint first (clippy, then build) | 69 s (clippy 35, build 34) | 23 s (clippy 18, build 5) | 9.08, 9.97 |
+   | build first (build, then clippy) | 65 s (build 35, clippy 30) | 24 s (build 5, clippy 19) | 10.25, 7.68 |
+
+   The rule agreed for the measurement was that the faster total wins and a tie goes to lint first. Build first took 89 s in all, lint first 92 s. The load stayed below the core count, but other queue runs shared the machine, and the 3 s between the totals is within that noise. `sccache` was on (the user's `rustc-wrapper`), so "cold" means an empty target directory with a warm compiler cache, not a first build on a new machine. A person can re-measure on a quiet machine with the same script, and a repo can choose its own order with `[stages] order`. In the two Rust repos 30 of 111 first failures were clippy or fmt alone; with build first they are still found before any test runs.
 2. **App B's failing UI tests.** Decision 9 runs them less often, but a failing suite still costs a whole rerun. Running only the tests that failed, then the whole suite once at the end, might. That is a design of its own.
 
 A better order suggested from recorded step times can come later. Conductor would suggest it and not apply it.
@@ -154,7 +163,7 @@ Also, the simulator is free during lint and builds, and the app and the TUI show
 ## Parts
 
 1. [#4113](https://github.com/devinrosen/conductor-ai/issues/4113): **Run the existing `lint-fix` first in `verify.wf`.** One call there covers every workflow that calls verify, and no caller gets two steps with one name. It already runs a repo's own lint commands, and fixes with the cheap agent. This gives most of the time saved, with no new code.
-2. [#4114](https://github.com/devinrosen/conductor-ai/issues/4114): **`verify.sh --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
+2. [#4114](https://github.com/devinrosen/conductor-ai/issues/4114): **`conductor pipeline verify --stage`,** with the results of each stage kept for the `verify` step, and the measurement for open point 1.
 3. [#4115](https://github.com/devinrosen/conductor-ai/issues/4115): **The staged `verify.wf`,** with the limits on fixes, and without `precheck-tests` and the later `lint-fix`.
 4. [#4116](https://github.com/devinrosen/conductor-ai/issues/4116): **Skip stages whose files haven't changed.**
 5. [#4117](https://github.com/devinrosen/conductor-ai/issues/4117): **The device stage once per review,** in `iterate-pr` (decision 9).

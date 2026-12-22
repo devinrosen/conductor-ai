@@ -1,0 +1,29 @@
+{
+  "checks": [
+    {
+      "name": "build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "test: sh slow.sh",
+      "seconds": 0,
+      "status": "fail",
+      "summary": "exited 100"
+    }
+  ],
+  "context": "FAIL:\n[test: sh slow.sh] exited 100\nCommand: sh slow.sh\nerror: test run failed\nPASS: build.",
+  "failure_count": 1,
+  "failures": [
+    "test: sh slow.sh"
+  ],
+  "fix_checks": "- Compile error: `sh build.sh`\n- Failing test: `sh slow.sh`, narrowed to that one test (skip it when the runner can't select one)",
+  "leaky": [],
+  "markers": [
+    "has_failures"
+  ],
+  "passed": false,
+  "smokes": [],
+  "tested_sha": "SHA"
+}
