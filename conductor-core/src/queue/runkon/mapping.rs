@@ -247,7 +247,11 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
                     Some(gate) => gated(Some(gate)),
                     None => PhaseStep::Running,
                 };
-                Ok(with_run(PREPARE_PHASE, item.prepare_run_id.as_deref(), step))
+                Ok(with_run(
+                    PREPARE_PHASE,
+                    item.prepare_run_id.as_deref(),
+                    step,
+                ))
             }
             QueueState::Prepared => Ok(Place::at(waiting(MERGE_PHASE))),
             QueueState::Merging => {

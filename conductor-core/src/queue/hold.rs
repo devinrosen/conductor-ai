@@ -443,7 +443,10 @@ mod tests {
     fn on_end_parks_now_only_an_approved_item() {
         assert_eq!(on_end(QueueState::Approved), EndAction::ParkNow);
         assert_eq!(on_end(QueueState::Prepared), EndAction::ParkNow);
-        assert_eq!(on_end(QueueState::Preparing), EndAction::ParkWhenFinishReady);
+        assert_eq!(
+            on_end(QueueState::Preparing),
+            EndAction::ParkWhenFinishReady
+        );
         for state in [
             QueueState::Pending,
             QueueState::Ready,

@@ -12,8 +12,8 @@ use runkon_queue::{
 use rusqlite::types::Value;
 use rusqlite::Connection;
 
-use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
 use super::item::PREPARE_PHASE;
+use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
 use super::mapping::{
     drop_prepare, has_prepare, is_sent_back, retry_actions, send_back_to_prepare, to_runkon,
     RunkonItem, KIND_PREPARE_AGAIN,
@@ -1191,7 +1191,10 @@ fn a_sent_back_item_waits_to_prepare_again() {
         item.sign_off = Some(SignOff::Given);
     });
     let mut item = db.copied(&row.id);
-    assert!(!send_back_to_prepare(&mut item), "only a sent-back item moves");
+    assert!(
+        !send_back_to_prepare(&mut item),
+        "only a sent-back item moves"
+    );
     item.park = Some(runkon_queue::Park {
         reason: runkon_queue::ParkReason::NeedsPerson {
             phase: Some(MERGE_PHASE.into()),

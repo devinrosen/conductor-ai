@@ -17,8 +17,8 @@ use super::runkon::item::{
 };
 use super::store::{not_found, Row, Stores};
 use super::{
-    clear_park, find_repo, get_item, item_workflow_def, pick_item, readiness, runner,
-    AddPlacement, AddReport, Placement, QueueItem, QueuePlace, QueueState, SignOff, Skipped,
+    clear_park, find_repo, get_item, item_workflow_def, pick_item, readiness, runner, AddPlacement,
+    AddReport, Placement, QueueItem, QueuePlace, QueueState, SignOff, Skipped,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};

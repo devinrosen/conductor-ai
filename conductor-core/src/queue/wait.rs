@@ -345,7 +345,9 @@ impl QueueWaitItem {
             return Some(own);
         }
         if item.parked_from == Some(ParkedFrom::Merge) {
-            item.merge_run_id.as_deref().or(item.prepare_run_id.as_deref())
+            item.merge_run_id
+                .as_deref()
+                .or(item.prepare_run_id.as_deref())
         } else {
             item.workflow_run_id.as_deref()
         }

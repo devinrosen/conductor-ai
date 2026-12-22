@@ -1456,47 +1456,49 @@ impl ConductorQueueHost {
     ) -> HostResult<RunVerdict> {
         let view = self.view(conn, item)?;
         let workflow = merge_workflow(item);
-        Ok(match merge_end(conn, run_id, &view.label(), workflow, class) {
-            MergeEnd::GoesOn => RunVerdict::Wait,
-            MergeEnd::Merged => {
-                let mut state = self.state();
-                if !state.merged.iter().any(|m| m.id == view.id) {
-                    state.merged.push(view);
+        Ok(
+            match merge_end(conn, run_id, &view.label(), workflow, class) {
+                MergeEnd::GoesOn => RunVerdict::Wait,
+                MergeEnd::Merged => {
+                    let mut state = self.state();
+                    if !state.merged.iter().any(|m| m.id == view.id) {
+                        state.merged.push(view);
+                    }
+                    RunVerdict::advance()
                 }
-                RunVerdict::advance()
-            }
-            // Parked only for a moment: the host moves it back to prepare as it hears of the
-            // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
-            MergeEnd::PrepareAgain(reason) => {
-                let times = item.payload.prepared_again.saturating_add(1);
-                if times > MAX_PREPARE_AGAIN {
-                    self.edit(&item.id, |p| p.prepared_again = 0)?;
-                    return Ok(RunVerdict::Fail {
-                        error: format!(
+                // Parked only for a moment: the host moves it back to prepare as it hears of the
+                // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
+                MergeEnd::PrepareAgain(reason) => {
+                    let times = item.payload.prepared_again.saturating_add(1);
+                    if times > MAX_PREPARE_AGAIN {
+                        self.edit(&item.id, |p| p.prepared_again = 0)?;
+                        return Ok(RunVerdict::Fail {
+                            error: format!(
                             "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so \
                              a person looks at it before it is prepared again"
                         ),
-                    });
+                        });
+                    }
+                    tracing::info!("queue: {}: {reason}", view.label());
+                    self.edit(&item.id, |p| p.prepared_again = times)?;
+                    RunVerdict::Park {
+                        kind: KIND_PREPARE_AGAIN.to_string(),
+                        reason,
+                    }
                 }
-                tracing::info!("queue: {}: {reason}", view.label());
-                self.edit(&item.id, |p| p.prepared_again = times)?;
-                RunVerdict::Park {
-                    kind: KIND_PREPARE_AGAIN.to_string(),
-                    reason,
+                MergeEnd::NeedsSignOff(reason) => {
+                    self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
+                    RunVerdict::Park {
+                        kind: KIND_SIGN_OFF.to_string(),
+                        reason,
+                    }
                 }
-            }
-            MergeEnd::NeedsSignOff(reason) => {
-                self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
-                RunVerdict::Park {
-                    kind: KIND_SIGN_OFF.to_string(),
-                    reason,
+                MergeEnd::Failed(error) => {
+                    self.edit(&item.id, |p| p.sign_off = None)?;
+                    RunVerdict::Fail { error }
                 }
-            }
-            MergeEnd::Failed(error) => {
-                self.edit(&item.id, |p| p.sign_off = None)?;
-                RunVerdict::Fail { error }
-            }
-        })
+            },
+        )
     }
 
     /// Record the PR the item's branch has, when GitHub can say.

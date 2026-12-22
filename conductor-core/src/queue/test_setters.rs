@@ -112,10 +112,8 @@ pub fn edit_item_at(
         Ok(item.clone())
     })?;
     // An item put where only the `prepare` phase leads gets that phase in its plan (#4217).
-    let prepares = matches!(
-        edited.state,
-        QueueState::Preparing | QueueState::Prepared
-    ) || edited.prepare_run_id.is_some();
+    let prepares = matches!(edited.state, QueueState::Preparing | QueueState::Prepared)
+        || edited.prepare_run_id.is_some();
     // The mapping starts the phase of an item with no run again. A test may want it as it is in
     // the moment before its run is recorded.
     let phase = match edited.state {
