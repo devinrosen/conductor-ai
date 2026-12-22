@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::queue::assignments::NO_POOL;
 use crate::queue::check::{CheckState, CHECK_WORKFLOW};
 use crate::queue::runner::{MERGE_PREPARED_WORKFLOW, PREPARE_WORKFLOW};
-use crate::queue::{AlreadyFixed, ItemHold, SignOff, DEFAULT_WORKFLOW};
+use crate::queue::{AlreadyFixed, FixFromNote, ItemHold, SignOff, DEFAULT_WORKFLOW};
 use crate::repo::slug_by_id;
 
 /// The phase that checks the ticket is ready. Its answers are remembered by ticket.
@@ -250,6 +250,10 @@ pub struct ConductorItem {
     /// while it waits: the item is parked, but no person is asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient_retry_at: Option<String>,
+    /// A `queue retry --fix-from-note` (#4251): the next `prepare-merge` (or `verify-and-merge`)
+    /// run fixes the PR from the rejected gate's note first. Cleared once that run is launched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_from_note: Option<FixFromNote>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -286,6 +290,7 @@ impl ConductorItem {
             base_to_prepare: false,
             transient_retries: 0,
             transient_retry_at: None,
+            fix_from_note: None,
         }
     }
 }

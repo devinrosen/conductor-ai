@@ -21,6 +21,17 @@
 #   the PR head moved off HEAD_SHA, pushes, posts a "Fix after a failed verification" comment
 #   listing each fix and each changed test with its reason, and emits head_sha (the new head)
 #   and rereview_since (HEAD_SHA), for the incremental review of the new commits.
+# - STAGE=note (note-fix, in prepare-merge, #4251): pure, and reads only PERSON_NOTE. Emits the fix_from_note marker when
+#   PERSON_NOTE, the note of the human_review gate a person rejected (the queue's `retry
+#   --fix-from-note`), is set: not empty, not blank and not the unfilled `{{person_note}}`
+#   placeholder. prepare-merge then calls fix-failed-verification with the note.
+#
+# With PERSON_NOTE (fix-failed-verification's person_note), the fix is for a person's note
+# instead of a failed verification: STAGE=check refuses every decline with the agent's reason
+# (no accept_unverified route: the person already answered at the gate), and STAGE=push posts a
+# "Fix for the note" comment (marker conductor-note-fix) that links the gate's rejection comment
+# (the trusted conductor-gate-answer comment with decision=rejected and the note's checksum, else
+# the newest rejected one) and quotes the note, then the fixes, test changes and commits.
 #
 # Unsafe: no commit, a head that doesn't descend from HEAD_SHA, a merge commit, a merge in
 # progress, uncommitted changes, or a change under .conductor/ or .github/ (the review pipeline,
@@ -33,11 +44,11 @@
 # post-verification found the tree clean before the agent ran), so nothing is pushed and a
 # retry starts clean. A refusal that couldn't restore it says so.
 #
-# Env vars: STAGE (check, push or status; status reads PRIOR_CONTEXTS only), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
+# Env vars: STAGE (check, push, status or note; status reads PRIOR_CONTEXTS only), HEAD_SHA (the PR head that failed verification), PR_NUMBER,
 # DRY_RUN; PRIOR_OUTPUT (check: fix-acceptance's output); FIRST_VERIFICATION (check, optional:
 # the failed report, above); FIX_REPORT (push: the check stage's
 # fix_report); TRUSTED_REVIEW_BOTS (push, optional: bot logins whose earlier fix comment counts
-# as already posted).
+# as already posted); PERSON_NOTE (note, check and push, optional: the person's note, above).
 set -euo pipefail
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
@@ -45,9 +56,12 @@ stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' ' 
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 STAGE="${STAGE:-}"
-case "${STAGE}" in check | push | status) ;; *) fail "STAGE must be check, push or status, got '${STAGE}'" ;; esac
-[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
-[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
+case "${STAGE}" in check | push | status | note) ;; *) fail "STAGE must be check, push, status or note, got '${STAGE}'" ;; esac
+# STAGE=note only reads PERSON_NOTE.
+if [ "${STAGE}" != "note" ]; then
+  [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
+  [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
+fi
 
 # restore_head: put the checkout back on HEAD_SHA (header). Returns 1 when it couldn't, with
 # RESTORE_NOTE saying why. Git's own output is captured, so FLOW_STOP stays the last stderr line.
@@ -77,6 +91,19 @@ emit() { # JSON — print it as the FLOW_OUTPUT block and exit
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$1"
   exit 0
 }
+
+# The person's note (header): empty when unset, blank or the unfilled placeholder.
+PERSON_NOTE="${PERSON_NOTE:-}"
+[ "${PERSON_NOTE}" = '{{person_note}}' ] && PERSON_NOTE=""
+[[ "${PERSON_NOTE}" =~ [^[:space:]] ]] || PERSON_NOTE=""
+
+# STAGE=note (note-fix, in prepare-merge): whether to fix the PR from a person's note first.
+if [ "${STAGE}" = "note" ]; then
+  if [ -n "${PERSON_NOTE}" ]; then
+    emit '{"markers":["fix_from_note"],"context":"A person rejected the merge at human_review with a note; one fix round makes the change it asks for before the checks."}'
+  fi
+  emit '{"markers":[],"context":"No note from a person to fix from."}'
+fi
 
 # STAGE=status (fix-outcome, in verify-and-merge itself): a condition can't name a step of a
 # called workflow, so this repeats check-acceptance-fix's accept_unverified marker from the
@@ -152,6 +179,9 @@ if [ "${STAGE}" = "check" ]; then
     REASON=$(printf '%s' "${PRIOR}" | jq -r '(.reason // "unclear") | tostring')
     SUMMARY=$(printf '%s' "${PRIOR}" | jq -r '(.summary // "no reason given") | tostring')
     DECLINED="verification failed; the fixing agent made no fix (${REASON}): ${SUMMARY}"
+    # A person's note already had its answer at the gate: every decline stops (header).
+    [ -z "${PERSON_NOTE}" ] \
+      || refuse "the fixing agent made no fix for the person's note at human_review (${REASON}): ${SUMMARY}"
     # A lone failed criterion the agent can't show either way goes to a person (header, #4171).
     UNVERIFIED=""
     if [ "$(printf '%s' "${PRIOR}" | jq -r '(.reason // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; "")')" = "unclear" ]; then
@@ -209,13 +239,48 @@ fi
 COMMITS=$(git log --reverse --format='- `%h` %s' "${HEAD_SHA}..HEAD")
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verification_fix.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
-printf '%s' "${FIX_REPORT}" | jq -r --arg head "${HEAD:0:7}" --arg was "${HEAD_SHA:0:7}" --arg commits "${COMMITS}" '
+
+OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
+COMMENTS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" | jq -cs 'add // []') \
+  || fail "could not list the comments of PR #${PR_NUMBER}"
+
+# A fix for a person's note links the gate's rejection comment (header). Only a trusted author's
+# comment counts; one with the note's checksum first, else the newest rejection.
+MARKER="<!-- conductor-verification-fix -->"
+GATE_URL=""
+if [ -n "${PERSON_NOTE}" ]; then
+  MARKER="<!-- conductor-note-fix -->"
+  NOTE_SUM=$(printf '%s' "${PERSON_NOTE}" | cksum | cut -d' ' -f1)
+  GATE_URL=$(printf '%s' "${COMMENTS}" | jq -r --arg sum "${NOTE_SUM}" --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+    [ .[] | select(trusted_author($bots))
+      | select((.body // "") | test("<!-- conductor-gate-answer run=[^ ]+ decision=rejected note=[0-9]+ -->")) ] as $rejected
+    | (([ $rejected[] | select(.body | contains("decision=rejected note=" + $sum + " -->")) ] | last) // ($rejected | last))
+    | (.html_url // "") | tostring') || GATE_URL=""
+fi
+
+printf '%s' "${FIX_REPORT}" | jq -r --arg head "${HEAD:0:7}" --arg was "${HEAD_SHA:0:7}" --arg commits "${COMMITS}" \
+  --arg marker "${MARKER}" --arg note "${PERSON_NOTE}" --arg gate "${GATE_URL}" --arg pr "${PR_NUMBER}" '
   def inert: tostring | gsub("<!--"; "&lt;!--");
   def cell: inert | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
-  "<!-- conductor-verification-fix -->",
-  "## verify-and-merge — Fix after a failed verification",
-  "",
-  "Head: `\($head)` (was `\($was)`). The fix was built and tested; the new commits are reviewed, and every criterion is verified again, before the merge.",
+  $marker,
+  (if $note == "" then
+     "## verify-and-merge — Fix after a failed verification",
+     "",
+     "Head: `\($head)` (was `\($was)`). The fix was built and tested; the new commits are reviewed, and every criterion is verified again, before the merge."
+   else
+     "## verify-and-merge — Fix for the note at the gate",
+     "",
+     (if $gate == "" then "Fix for the note at the gate (#\($pr)): `\($head)`"
+      else "Fix for the note on \($gate): `\($head)`" end),
+     "",
+     "Head: `\($head)` (was `\($was)`). The fix was built and tested; the new commits are reviewed, every criterion is verified again, and a person is asked at the gate again if a criterion still needs one, before the merge.",
+     "",
+     "Note:",
+     "",
+     # GitHub refuses a body over 65536 characters.
+     ((if ($note | length) > 20000 then $note[0:20000] + "…" else $note end)
+      | gsub("\r"; "") | gsub("<!--"; "&lt;!--") | split("\n")[] | "> " + .)
+   end),
   "",
   (if ((.summary // "") | length) > 0 then (.summary | inert), "" else empty end),
   (if ((.fixes // []) | length) > 0 then
@@ -231,10 +296,9 @@ printf '%s' "${FIX_REPORT}" | jq -r --arg head "${HEAD:0:7}" --arg was "${HEAD_S
   "### Commits", "", ($commits | inert)
 ' > "${BODY_FILE}" || fail "could not write the fix comment"
 
-OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
 # A resume must not post the same comment twice; only a trusted author's comment counts.
-EXISTING=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" | jq -s --arg head "${HEAD:0:7}" --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
-  [ add // [] | .[] | select((.body // "") | contains("<!-- conductor-verification-fix -->"))
+EXISTING=$(printf '%s' "${COMMENTS}" | jq --arg head "${HEAD:0:7}" --arg marker "${MARKER}" --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+  [ .[] | select((.body // "") | contains($marker))
     | select(trusted_author($bots))
     | select((.body // "") | contains("Head: `" + $head + "`")) ] | length') \
   || fail "could not list the comments of PR #${PR_NUMBER}"
@@ -247,5 +311,7 @@ else
     || fail "pushed the fix but could not comment on PR #${PR_NUMBER}"
 fi
 
-emit "$(jq -nc --arg head "${HEAD}" --arg since "${HEAD_SHA}" \
-  '{markers: [], context: "Pushed the fix after a failed verification (new head \($head[0:7])); its commits are reviewed next.", head_sha: $head, rereview_since: $since}')"
+FIXED_WHAT="the fix after a failed verification"
+[ -z "${PERSON_NOTE}" ] || FIXED_WHAT="the fix for the person's note"
+emit "$(jq -nc --arg head "${HEAD}" --arg since "${HEAD_SHA}" --arg what "${FIXED_WHAT}" \
+  '{markers: [], context: "Pushed \($what) (new head \($head[0:7])); its commits are reviewed next.", head_sha: $head, rereview_since: $since}')"

@@ -499,6 +499,7 @@ mod tests {
             hold: None,
             hold_ended: None,
             transient_retry_at: None,
+            fix_from_note: None,
         }
     }
 

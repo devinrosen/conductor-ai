@@ -144,12 +144,15 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             from_step,
             close_as_fixed,
             start_over,
+            fix_from_note,
             after,
         } => {
             let action = if close_as_fixed {
                 Some(queue::RetryAction::CloseAsFixed)
             } else if start_over {
                 Some(queue::RetryAction::StartOver)
+            } else if fix_from_note {
+                Some(queue::RetryAction::FixFromNote)
             } else {
                 None
             };
@@ -1000,6 +1003,7 @@ mod tests {
                 hold: None,
                 hold_ended: None,
                 transient_retry_at: None,
+                fix_from_note: None,
             },
             waiting_on: vec![],
             waiting_gate: None,

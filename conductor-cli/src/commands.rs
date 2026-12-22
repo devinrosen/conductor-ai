@@ -438,13 +438,19 @@ pub enum QueueCommands {
     /// it is closed as fixed). `queue status` shows the recommended command for each item.
     /// With --after, the item waits for another queued ticket to merge first, and the runner
     /// then does the retry; a ticket run gets the new base in its worktree before it runs. On an
-    /// item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
+    /// item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway).
+    /// An item whose merge stopped at a human_review gate a person rejected with a note is fixed
+    /// from that note with --fix-from-note
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
         /// Resume the failed run from this step instead of starting a new run (not for an
         /// item that failed in its merge)
-        #[arg(long, value_name = "STEP", conflicts_with_all = ["close_as_fixed", "start_over"])]
+        #[arg(
+            long,
+            value_name = "STEP",
+            conflicts_with_all = ["close_as_fixed", "start_over", "fix_from_note"]
+        )]
         from_step: Option<String>,
         /// For an item whose run found it already fixed: close its GitHub issue as completed,
         /// with a link to the evidence, and finish the item
@@ -454,6 +460,11 @@ pub enum QueueCommands {
         /// its run parked)
         #[arg(long)]
         start_over: bool,
+        /// For an item whose merge stopped at the human_review gate a person rejected with a
+        /// note: have an agent make the change the note asks for (one fix round: build, test,
+        /// push and review), then run the merge again and ask at the gate again if needed
+        #[arg(long, conflicts_with_all = ["close_as_fixed", "start_over", "after"])]
+        fix_from_note: bool,
         /// Wait for this queued ticket to merge (or be closed as fixed) first: the item is
         /// pending until then, and needs a person again if that ticket fails or leaves the queue
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
@@ -1679,11 +1690,12 @@ mod tests {
                 from_step,
                 close_as_fixed,
                 start_over,
+                fix_from_note,
                 after,
             } => {
                 assert_eq!(ticket, "alpha#7");
                 assert_eq!(from_step, None);
-                assert!(!close_as_fixed && !start_over);
+                assert!(!close_as_fixed && !start_over && !fix_from_note);
                 assert_eq!(after, None);
             }
             _ => panic!("expected retry"),
@@ -1712,6 +1724,16 @@ mod tests {
             QueueCommands::Retry { start_over, .. } => assert!(start_over),
             _ => panic!("expected retry"),
         }
+        match queue_command(&["retry", "7", "--fix-from-note"]) {
+            QueueCommands::Retry {
+                fix_from_note,
+                start_over,
+                close_as_fixed,
+                from_step,
+                ..
+            } => assert!(fix_from_note && !start_over && !close_as_fixed && from_step.is_none()),
+            _ => panic!("expected retry"),
+        }
         match queue_command(&["retry", "7", "--from-step", "verify", "--after", "alpha#3"]) {
             QueueCommands::Retry {
                 from_step, after, ..
@@ -1733,6 +1755,10 @@ mod tests {
             &["--close-as-fixed", "--start-over"][..],
             &["--close-as-fixed", "--from-step", "verify"][..],
             &["--start-over", "--from-step", "verify"][..],
+            &["--fix-from-note", "--from-step", "verify"][..],
+            &["--fix-from-note", "--close-as-fixed"][..],
+            &["--fix-from-note", "--start-over"][..],
+            &["--fix-from-note", "--after", "3"][..],
         ] {
             let mut argv = vec!["conductor", "queue", "retry", "7"];
             argv.extend_from_slice(conflict);

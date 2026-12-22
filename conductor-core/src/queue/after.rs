@@ -99,6 +99,7 @@ impl QueueStatusAfter {
             (RetryAction::MergeAgain, _) => "merge again".to_string(),
             (RetryAction::CloseAsFixed, _) => "close as fixed".to_string(),
             (RetryAction::CheckAgain, _) => "check again".to_string(),
+            (RetryAction::FixFromNote, _) => "fix from the note".to_string(),
         }
     }
 }
@@ -182,6 +183,12 @@ pub(super) fn retry_after(
     if action == RetryAction::CloseAsFixed {
         return Err(unavailable(format!(
             "--after doesn't go with closing {label} as fixed: that finishes it now"
+        )));
+    }
+    if action == RetryAction::FixFromNote {
+        return Err(unavailable(format!(
+            "--after doesn't go with fixing {label} from the gate's note: retry it with \
+             --fix-from-note once the other item merges"
         )));
     }
     if action == RetryAction::CheckAgain {

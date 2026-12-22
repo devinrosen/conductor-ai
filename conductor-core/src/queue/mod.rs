@@ -437,6 +437,18 @@ pub struct QueueItem {
     /// Set while the failed item waits for the runner to run its merge again itself, after a
     /// transient GitHub error (#4265): when (RFC 3339). It needs no person meanwhile.
     pub transient_retry_at: Option<String>,
+    /// Set by `queue retry --fix-from-note` (#4251): the next `prepare-merge` (or
+    /// `verify-and-merge`) run first fixes the PR from the note of the person gate that was
+    /// rejected in this run. Cleared once that run is launched.
+    pub fix_from_note: Option<FixFromNote>,
+}
+
+/// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
+/// the gate's prompt and note are read from its `human_review` step when the run is launched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixFromNote {
+    /// The merge run whose tree holds the rejected gate.
+    pub run_id: String,
 }
 
 impl QueueItem {
@@ -1606,6 +1618,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             hold_ended: _,
             // Shown as the `transient_retry` wait, with its time.
             transient_retry_at: _,
+            // Consumed by the next launch; the retry options say whether a note can be fixed.
+            fix_from_note: _,
         } = item.clone();
         QueueStatusItem {
             id,

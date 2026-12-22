@@ -144,6 +144,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         // How many retries the runner made isn't in the view; a command keeps the count.
         transient_retries: 0,
         transient_retry_at: item.transient_retry_at.clone(),
+        fix_from_note: item.fix_from_note.clone(),
     };
     let mut mapped = RunkonItem {
         id,
@@ -383,6 +384,8 @@ fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result
         .iter()
         .map(|o| runkon_option(o.action, o.from_step.as_deref(), run_id.map(String::as_str)))
         .collect();
+    // `fix_from_note` and `merge_again` both run the phase again (#4251).
+    options.dedup();
     // A sign-off has no retry plan: approving it runs the merge again.
     if options.is_empty() {
         options.push(runkon_queue::RetryOption::RunPhaseAgain);
@@ -461,8 +464,8 @@ fn in_prepare(item: &QueueItem) -> bool {
 /// prepares it again.
 fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
     match action {
-        RetryAction::MergeAgain if in_prepare(item) => PREPARE_PHASE,
-        RetryAction::MergeAgain => MERGE_PHASE,
+        RetryAction::MergeAgain | RetryAction::FixFromNote if in_prepare(item) => PREPARE_PHASE,
+        RetryAction::MergeAgain | RetryAction::FixFromNote => MERGE_PHASE,
         RetryAction::CheckAgain => CHECK_PHASE,
         RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
     }
@@ -741,6 +744,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         hold: payload.hold.clone(),
         hold_ended: payload.hold_ended.clone(),
         transient_retry_at: payload.transient_retry_at.clone(),
+        fix_from_note: payload.fix_from_note.clone(),
     })
 }
 

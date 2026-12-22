@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v2.0.0
+// Generated from template: verify-and-merge v2.1.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -22,6 +22,10 @@ workflow verify-and-merge {
     ask_sign_off default = "false"
     // "false" restores the stop after a failed verification, with no fix attempt (#3876).
     auto_fix default = "true"
+    // The note and the prompt of the human_review gate a person rejected in an earlier run
+    // (#4251), passed to prepare-merge, which first makes one fix for the note.
+    person_note default = ""
+    note_prompt default = ""
   }
 
   // Two parts since 2.0.0 (#4216). prepare-merge does everything that doesn't need the latest
@@ -38,6 +42,8 @@ workflow verify-and-merge {
       sign_off        = "{{sign_off}}"
       ask_sign_off    = "{{ask_sign_off}}"
       auto_fix        = "{{auto_fix}}"
+      person_note     = "{{person_note}}"
+      note_prompt     = "{{note_prompt}}"
     }
   }
 

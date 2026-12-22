@@ -11,6 +11,11 @@
 //! ([`RetryAction::CheckAgain`]): its stored verdict is forgotten and the runner runs the check
 //! once more. (`queue approve` starts it anyway instead.)
 //!
+//! An item whose merge stopped at a `human_review` gate a person rejected with a note (#4251) can
+//! be retried by fixing the PR from that note ([`RetryAction::FixFromNote`]): the merge runs
+//! again with the gate's prompt and the note as inputs, and fixes the PR before its checks. The
+//! note is read from the gate step ([`rejected_gate_note`]), so it is stored nowhere new.
+//!
 //! A retry can also wait for another item to merge first ([`retry_item_after`], #3877): the
 //! checks and the wait are in [`super::after`]. A retry ends a being-fixed mark.
 
@@ -46,6 +51,10 @@ pub enum RetryAction {
     CloseAsFixed,
     /// Check a ticket held as not ready again (#3872), even if it didn't change.
     CheckAgain,
+    /// Fix the PR from the note of the `human_review` gate a person rejected (#4251), then run
+    /// the merge again as [`RetryAction::MergeAgain`] does. Offered only when the rejection has
+    /// a note.
+    FixFromNote,
 }
 
 impl RetryAction {
@@ -56,6 +65,7 @@ impl RetryAction {
             RetryAction::StartOver => "start_over",
             RetryAction::CloseAsFixed => "close_as_fixed",
             RetryAction::CheckAgain => "check_again",
+            RetryAction::FixFromNote => "fix_from_note",
         }
     }
 }
@@ -70,6 +80,7 @@ impl std::str::FromStr for RetryAction {
             RetryAction::StartOver,
             RetryAction::CloseAsFixed,
             RetryAction::CheckAgain,
+            RetryAction::FixFromNote,
         ]
         .into_iter()
         .find(|a| a.as_str() == s)
@@ -109,6 +120,10 @@ impl RetryPlan {
                 ..
             }) => " --close-as-fixed".to_string(),
             Some(RetryOption {
+                action: RetryAction::FixFromNote,
+                ..
+            }) => " --fix-from-note".to_string(),
+            Some(RetryOption {
                 from_step: Some(step),
                 ..
             }) => format!(" --from-step {step}"),
@@ -132,6 +147,8 @@ pub enum RetryRequest {
     CloseAsFixed,
     /// Check an item held as not ready again (#3872).
     CheckAgain,
+    /// Fix the PR from a rejected person gate's note, then merge again (#4251).
+    FixFromNote,
 }
 
 impl RetryRequest {
@@ -151,6 +168,7 @@ impl RetryRequest {
             (Some(RetryAction::StartOver), None) => Ok(RetryRequest::StartOver),
             (Some(RetryAction::CloseAsFixed), None) => Ok(RetryRequest::CloseAsFixed),
             (Some(RetryAction::CheckAgain), None) => Ok(RetryRequest::CheckAgain),
+            (Some(RetryAction::FixFromNote), None) => Ok(RetryRequest::FixFromNote),
             (Some(other), Some(_)) => Err(format!(
                 "from_step applies only to the action resume, not to {}",
                 other.as_str()
@@ -260,6 +278,11 @@ impl RetryOutcome {
         }
         let what = match (self.action, &self.resume_from_step) {
             (RetryAction::MergeAgain, _) => format!("{} runs again", rerun_workflow(&self.item)),
+            (RetryAction::FixFromNote, _) => format!(
+                "{} runs again and first has an agent make the change the person's note asks \
+                 for",
+                rerun_workflow(&self.item)
+            ),
             (RetryAction::Resume, Some(step)) => format!("its run resumes from step {step}"),
             (RetryAction::Resume, None) => "its run resumes".to_string(),
             (RetryAction::StartOver, _) => {
@@ -275,7 +298,10 @@ impl RetryOutcome {
         let Some(after) = &self.after else {
             return format!("Retrying {label}: {what}.{follow_up}");
         };
-        let base_sync = if self.action == RetryAction::MergeAgain {
+        let base_sync = if matches!(
+            self.action,
+            RetryAction::MergeAgain | RetryAction::FixFromNote
+        ) {
             ""
         } else {
             " Its worktree gets the new base first."
@@ -365,14 +391,23 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         _ => return Ok(None),
     }
     if lane(item) == ParkedFrom::Merge {
-        return Ok(Some(RetryPlan {
-            options: vec![RetryOption {
-                action: RetryAction::MergeAgain,
+        let mut options = Vec::new();
+        if rejected_gate_note(conn, item)?.is_some() {
+            options.push(RetryOption {
+                action: RetryAction::FixFromNote,
                 from_step: None,
-                description: "Runs the merge checks again and merges the PR if they pass."
+                description: "Has an agent make the change the person's note at the gate asks \
+                              for, then builds, tests, pushes and reviews it, runs the merge \
+                              checks again and asks at the gate again if needed."
                     .to_string(),
-            }],
-        }));
+            });
+        }
+        options.push(RetryOption {
+            action: RetryAction::MergeAgain,
+            from_step: None,
+            description: "Runs the merge checks again and merges the PR if they pass.".to_string(),
+        });
+        return Ok(Some(RetryPlan { options }));
     }
     let mut options = Vec::new();
     if item.state == QueueState::Parked {
@@ -396,6 +431,72 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         },
     });
     Ok(Some(RetryPlan { options }))
+}
+
+/// The gate whose rejection [`RetryAction::FixFromNote`] fixes from (#4251).
+pub const NOTE_GATE: &str = "human_review";
+
+/// A `human_review` gate a person rejected with a note (#4251).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateNote {
+    /// The merge run whose tree holds the gate: the item's `prepare-merge` run, or its
+    /// `verify-and-merge` run, whose gate is in a child `prepare-merge` run.
+    pub run_id: String,
+    /// The gate's prompt: the criterion and what was tried.
+    pub prompt: String,
+    /// The person's note. Never blank.
+    pub note: String,
+}
+
+/// The note of the `human_review` gate a person rejected in `item`'s last merge run, when the
+/// merge lane parked it for that rejection and the note isn't blank. Only reads.
+pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<GateNote>> {
+    if lane(item) != ParkedFrom::Merge
+        || !item
+            .parked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains(&format!("rejected at {NOTE_GATE}")))
+    {
+        return Ok(None);
+    }
+    // The gate is in `prepare-merge`; a repo without it has it under `verify-and-merge`.
+    let Some(run_id) = item
+        .prepare_run_id
+        .as_deref()
+        .or(item.merge_run_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    gate_note_in(conn, run_id)
+}
+
+/// The newest `human_review` gate a person rejected with a note that isn't blank, in the run
+/// tree of `run_id`. `None` when there is none, or the run is gone.
+pub fn gate_note_in(conn: &Connection, run_id: &str) -> Result<Option<GateNote>> {
+    let found: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            &format!(
+                "{cte}
+                 SELECT s.gate_prompt, s.gate_feedback FROM workflow_run_steps s \
+                 WHERE s.workflow_run_id IN (SELECT id FROM tree) \
+                   AND s.step_name = :gate AND s.gate_type = :gate AND s.status = 'failed' \
+                   AND s.gate_approved_by IS NOT NULL \
+                 ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC LIMIT 1",
+                cte = crate::workflow::RUN_TREE_CTE,
+            ),
+            named_params! { ":root": run_id, ":gate": NOTE_GATE },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // An empty or blank note is no note, as `record-gate-answer.sh` has it.
+    Ok(found.and_then(|(prompt, note)| {
+        let note = note.filter(|n| !n.trim().is_empty())?;
+        Some(GateNote {
+            run_id: run_id.to_string(),
+            prompt: prompt.unwrap_or_default(),
+            note,
+        })
+    }))
 }
 
 /// The options for an item whose run found its ticket already fixed (#3891): close it, or start
@@ -722,6 +823,13 @@ fn choose_action(
         RetryRequest::MergeAgain => Err(unavailable(format!(
             "{label} didn't fail in its merge, so there is no merge to run again"
         ))),
+        RetryRequest::FixFromNote if !in_merge => Err(unavailable(format!(
+            "{label} didn't fail in its merge, so there is no gate note to fix from"
+        ))),
+        RetryRequest::FixFromNote => match rejected_gate_note(conn, item)? {
+            Some(_) => Ok((RetryAction::FixFromNote, None)),
+            None => Err(unavailable(format!("{label}: the rejection has no note to fix from"))),
+        },
         RetryRequest::StartOver if !in_merge => Ok((RetryAction::StartOver, None)),
         RetryRequest::StartOver => Err(unavailable(format!(
             "{label} failed in {}, and a retry runs only its merge again",
@@ -753,8 +861,20 @@ fn choose_action(
 /// Apply `action` to `item`: the state it goes to and the runs it forgets. `step` is what a
 /// resume resumes from.
 fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
+    // Only the retry that asks for it fixes from a note.
+    item.fix_from_note = None;
     match action {
         RetryAction::MergeAgain => {
+            item.state = QueueState::Approved;
+            item.merge_run_id = None;
+        }
+        RetryAction::FixFromNote => {
+            // The run whose tree holds the gate, read before the merge run is forgotten.
+            item.fix_from_note = item
+                .prepare_run_id
+                .clone()
+                .or_else(|| item.merge_run_id.clone())
+                .map(|run_id| super::FixFromNote { run_id });
             item.state = QueueState::Approved;
             item.merge_run_id = None;
         }

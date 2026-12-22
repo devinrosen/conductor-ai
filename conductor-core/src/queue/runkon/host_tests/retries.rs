@@ -593,3 +593,263 @@ fn the_host_refuses_to_resume_a_dismissed_run() {
     f.host.resume_run(&run, &resume).unwrap();
     assert_eq!(f.fake().resumes.len(), 1, "an undismissed run resumes");
 }
+
+// ---------------------------------------------------------------------------------------
+// Fixing a PR from a rejected person gate's note (#4251)
+// ---------------------------------------------------------------------------------------
+
+mod fix_from_note {
+    use super::*;
+    use crate::queue::runner::PREPARE_WORKFLOW;
+    use crate::queue::{
+        retry_item, retry_item_after, retry_plan, IssueCloser, RetryAction, RetryRequest,
+    };
+    use crate::test_helpers::insert_test_pushback_gate;
+
+    const NOTE: &str = "Say \"Retry\" on the button,\nnot \"Try again\".";
+    const GATE_PROMPT: &str = "1. The button reads well on a phone.\n   Tried: the simulator only.";
+
+    /// An [`IssueCloser`] for retries that never close an issue.
+    struct NoClose;
+
+    impl IssueCloser for NoClose {
+        fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
+            panic!("closed issue {issue} unexpectedly")
+        }
+    }
+
+    impl Fixture {
+        /// Give alpha a `workflow` that declares the note's inputs, or not with `note_inputs`
+        /// false (a pipeline base from before them).
+        fn note_workflow(&self, workflow: &str, note_inputs: bool) {
+            let dir = self.alpha_dir.path().join(".conductor/workflows");
+            std::fs::create_dir_all(&dir).unwrap();
+            let inputs = if note_inputs {
+                "    person_note default = \"\"\n    note_prompt default = \"\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                dir.join(format!("{workflow}.wf")),
+                format!(
+                    "workflow {workflow} {{\n  meta {{\n    description = \"test\"\n    \
+                     trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    \
+                     sign_off default = \"false\"\n{inputs}  }}\n  script check {{\n    \
+                     run = \"true.sh\"\n  }}\n}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        /// A person rejects the `human_review` gate in `gate_run` with `note`, and `run` (the
+        /// gate's own run, or the `verify-and-merge` above it) stops for it.
+        fn rejects(&self, run: &str, gate_run: &str, note: Option<&str>) {
+            let gate = format!("{gate_run}-human-review");
+            insert_test_pushback_gate(
+                &self.conn,
+                &gate,
+                gate_run,
+                5,
+                "2026-01-01T00:00:00Z",
+                "failed",
+                Some("person"),
+                Some("2026-01-01T00:00:01Z"),
+                note,
+            );
+            self.conn
+                .execute(
+                    "UPDATE workflow_run_steps SET gate_prompt = ?2 WHERE id = ?1",
+                    [&gate, GATE_PROMPT],
+                )
+                .unwrap();
+            let reason = match note {
+                Some(n) => format!("not merged: rejected at human_review: {n}"),
+                None => "not merged: rejected at human_review".to_string(),
+            };
+            self.stop_run(run, "record-rejection", &reason);
+            self.settle();
+        }
+
+        /// Alpha with the split, item 1 parked by a person's rejection with `note` in its
+        /// `prepare-merge` run, which is returned.
+        fn rejected_in_prepare(note: Option<&str>, note_inputs: bool) -> (Self, String) {
+            let f = Self::split(1, 1);
+            f.note_workflow(PREPARE_WORKFLOW, note_inputs);
+            let prepare = f.to_preparing(1);
+            f.rejects(&prepare, &prepare, note);
+            assert_eq!(f.state(1), QueueState::Parked);
+            assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Merge));
+            (f, prepare)
+        }
+
+        fn retry_actions(&self, n: usize) -> Vec<RetryAction> {
+            retry_plan(&self.conn, &self.item(n))
+                .unwrap()
+                .unwrap()
+                .options
+                .iter()
+                .map(|o| o.action)
+                .collect()
+        }
+    }
+
+    fn input<'a>(launch: &'a Launch, name: &str) -> Option<&'a str> {
+        launch.inputs.get(name).map(String::as_str)
+    }
+
+    #[test]
+    fn a_rejection_with_a_note_offers_the_fix_first_and_passes_the_note_to_prepare_merge() {
+        let (f, prepare) = Fixture::rejected_in_prepare(Some(NOTE), true);
+        assert_eq!(
+            f.retry_actions(1),
+            [RetryAction::FixFromNote, RetryAction::MergeAgain]
+        );
+        let plan = retry_plan(&f.conn, &f.item(1)).unwrap().unwrap();
+        assert_eq!(
+            plan.command("alpha#1"),
+            "conductor queue retry alpha#1 --fix-from-note"
+        );
+
+        let outcome = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        assert_eq!(outcome.action, RetryAction::FixFromNote);
+        assert!(
+            outcome.message(true).contains("prepare-merge runs again"),
+            "{}",
+            outcome.message(true)
+        );
+        let one = f.item(1);
+        assert_eq!(one.state, QueueState::Approved);
+        assert_eq!(one.fix_from_note.map(|n| n.run_id), Some(prepare.clone()));
+
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Preparing);
+        let launches = f.launches_of(PREPARE_WORKFLOW);
+        assert_eq!(launches.len(), 2);
+        assert_eq!(input(&launches[1], "person_note"), Some(NOTE));
+        assert_eq!(input(&launches[1], "note_prompt"), Some(GATE_PROMPT));
+        assert_eq!(input(&launches[0], "person_note"), None);
+        // Consumed by the launch: a later run is a plain one.
+        assert_eq!(f.item(1).fix_from_note, None);
+
+        // Rejected again without a note this time: only merge_again, whose run has no note.
+        let again = f.prepare_run_of(1);
+        assert_ne!(again, prepare);
+        f.rejects(&again, &again, None);
+        assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain]);
+        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        f.settle();
+        let launches = f.launches_of(PREPARE_WORKFLOW);
+        assert_eq!(launches.len(), 3);
+        assert_eq!(input(&launches[2], "person_note"), None);
+        assert_eq!(input(&launches[2], "note_prompt"), None);
+    }
+
+    #[test]
+    fn a_rejection_without_a_note_offers_only_merge_again_and_refuses_the_fix() {
+        for note in [None, Some(""), Some("  \n ")] {
+            let (f, _) = Fixture::rejected_in_prepare(note, true);
+            assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain], "{note:?}");
+            let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("the rejection has no note to fix from"),
+                "{note:?}: {err}"
+            );
+            assert_eq!(f.state(1), QueueState::Parked, "nothing is written");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_isnt_a_rejection_has_no_note_to_fix_from() {
+        let (f, _) = Fixture::rejected_in_prepare(Some(NOTE), true);
+        // The same gate, but the item parked for another reason, as after a declined fix.
+        let prepare = f.prepare_run_of(1);
+        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        f.settle();
+        let again = f.prepare_run_of(1);
+        assert_ne!(again, prepare);
+        f.stop_run(&again, "check-pr-ready", "not merged: required checks failing: Test");
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Parked);
+        assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain]);
+        let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the rejection has no note to fix from"), "{err}");
+    }
+
+    #[test]
+    fn a_ticket_run_failure_refuses_the_fix() {
+        let f = parked_chain();
+        let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("didn't fail in its merge"), "{err}");
+    }
+
+    #[test]
+    fn the_fix_doesnt_go_with_after() {
+        let (f, _) = Fixture::rejected_in_prepare(Some(NOTE), true);
+        let err = retry_item_after(
+            &f.conn,
+            "alpha#1",
+            &RetryRequest::FixFromNote,
+            &NoClose,
+            Some("alpha#1"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--after doesn't go with fixing"), "{err}");
+        assert_eq!(f.state(1), QueueState::Parked);
+        assert_eq!(f.item(1).fix_from_note, None);
+    }
+
+    #[test]
+    fn a_prepare_merge_without_the_note_input_parks_the_item_again() {
+        let (f, _) = Fixture::rejected_in_prepare(Some(NOTE), false);
+        retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Parked);
+        let reason = f.reason(1);
+        assert!(reason.contains("has no person_note input"), "{reason}");
+        assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 1, "no plain merge again");
+        // A merge again still runs, and the fix is forgotten.
+        retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
+        assert_eq!(f.item(1).fix_from_note, None);
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Preparing);
+    }
+
+    #[test]
+    fn verify_and_merge_reads_the_gate_in_its_prepare_merge_child() {
+        let f = Fixture::new(1);
+        f.note_workflow(MERGE_WORKFLOW, true);
+        let merge = f.to_merging(1);
+        let worktree = f.item(1).worktree_id.unwrap();
+        let child = seed_workflow_run_on_worktree(
+            &f.conn,
+            &worktree,
+            PREPARE_WORKFLOW,
+            WorkflowRunStatus::Stopped,
+            Some(&merge),
+            None,
+        );
+        f.rejects(&merge, &child, Some(NOTE));
+        assert_eq!(f.state(1), QueueState::Parked);
+        assert_eq!(
+            f.retry_actions(1),
+            [RetryAction::FixFromNote, RetryAction::MergeAgain]
+        );
+
+        retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
+        assert_eq!(f.item(1).fix_from_note.map(|n| n.run_id), Some(merge.clone()));
+        f.settle();
+        assert_eq!(f.state(1), QueueState::Merging);
+        assert_ne!(f.merge_run_of(1), merge);
+        assert_eq!(f.merge_input(1, "person_note").as_deref(), Some(NOTE));
+        assert_eq!(f.merge_input(1, "note_prompt").as_deref(), Some(GATE_PROMPT));
+        assert_eq!(f.merge_input(0, "person_note"), None);
+        assert_eq!(f.item(1).fix_from_note, None);
+    }
+}
