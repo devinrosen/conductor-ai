@@ -1,5 +1,5 @@
 use utoipa::openapi::extensions::ExtensionsBuilder;
-use utoipa::openapi::schema::{ArrayBuilder, Schema};
+use utoipa::openapi::schema::{ArrayBuilder, ObjectBuilder, Schema, Type};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme};
 use utoipa::openapi::{Ref, RefOr};
 use utoipa::{Modify, OpenApi};
@@ -174,7 +174,32 @@ impl Modify for PoolRoutes {
         }
         openapi.merge(pools);
         add_unpooled(openapi);
+        add_item_id(openapi);
     }
+}
+
+/// `item_id` on runkon's `HolderView`, which [`crate::pools::router`] adds to the holders and
+/// waiters of `GET /api/pools` that belong to a queue item (#4264).
+fn add_item_id(openapi: &mut utoipa::openapi::OpenApi) {
+    let holder = openapi
+        .components
+        .as_mut()
+        .and_then(|components| components.schemas.get_mut("HolderView"));
+    let Some(RefOr::T(Schema::Object(holder))) = holder else {
+        return;
+    };
+    let item_id = ObjectBuilder::new()
+        .schema_type(Type::String)
+        .description(Some(
+            "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a \
+             queue item holder's own item, or the item whose run (or the root of that run's \
+             tree) holds or waits for the place, such as its `prepare-merge` run. Absent when \
+             it belongs to no queue item (#4264).",
+        ))
+        .build();
+    holder
+        .properties
+        .insert("item_id".to_string(), RefOr::T(Schema::Object(item_id)));
 }
 
 /// `unpooled` in runkon's `PoolList`, as [`crate::pools::router`] adds it to `GET /api/pools`.
@@ -527,7 +552,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 15] = [
+        let expected: [(&str, &[&str]); 16] = [
             (
                 "LivePoolSize",
                 &["pool", "capacity", "default_capacity", "until"],
@@ -552,6 +577,10 @@ mod tests {
                 "QueueStatusItem",
                 &[
                     "state",
+                    "stage",
+                    "display",
+                    "active_run_id",
+                    "run_ids",
                     "needs_person",
                     "person_request",
                     "wait",
@@ -605,6 +634,7 @@ mod tests {
                     "hold",
                 ],
             ),
+            ("QueueDisplay", &["label", "detail", "tone", "icon"]),
             ("BeingFixed", &["note", "since", "until"]),
             ("QueueStatusBlocker", &["repo", "ticket", "reason"]),
             ("RetryPlan", &["options"]),
@@ -628,6 +658,20 @@ mod tests {
             for field in fields {
                 assert!(properties.get(field).is_some(), "{schema}.{field}");
             }
+        }
+    }
+
+    #[test]
+    fn pool_holders_document_their_queue_item() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["HolderView"]["properties"]["item_id"]["type"], "string",
+            "{}",
+            schemas["HolderView"]
+        );
+        for schema in ["QueueStage", "DisplayTone", "DisplayIcon"] {
+            assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }
     }
 

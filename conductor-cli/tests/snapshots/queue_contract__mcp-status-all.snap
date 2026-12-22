@@ -5,6 +5,7 @@
       "in_flight": true,
       "items": [
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -20,6 +21,12 @@
           },
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "its check that the ticket is ready",
+            "icon": "clock",
+            "label": "Queued",
+            "tone": "neutral"
+          },
           "id": "<item alpha#1>",
           "merge_run_id": null,
           "needs_person": false,
@@ -33,8 +40,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "pending",
           "ticket": "1",
           "ticket_id": "<ticket alpha#1>",
@@ -52,6 +61,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -67,6 +77,12 @@
           },
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "alpha#PROJ-7 (main)",
+            "icon": "link",
+            "label": "Queued",
+            "tone": "neutral"
+          },
           "id": "<item alpha#2>",
           "merge_run_id": null,
           "needs_person": false,
@@ -80,8 +96,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "pending",
           "ticket": "2",
           "ticket_id": "<ticket alpha#2>",
@@ -116,12 +134,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "waiting for #10 to merge",
+            "icon": "link",
+            "label": "Ready to start",
+            "tone": "neutral"
+          },
           "id": "<item alpha#3>",
           "merge_run_id": null,
           "needs_person": false,
@@ -135,8 +160,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "ready",
           "ticket": "3",
           "ticket_id": "<ticket alpha#3>",
@@ -166,12 +193,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "release/9.9",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": null,
+            "icon": "gauge",
+            "label": "Ready to start",
+            "tone": "neutral"
+          },
           "id": "<item alpha#4>",
           "merge_run_id": null,
           "needs_person": false,
@@ -185,8 +219,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "ready",
           "ticket": "4",
           "ticket_id": "<ticket alpha#4>",
@@ -209,12 +245,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": "<run alpha#5>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": null,
+            "icon": "run",
+            "label": "Running",
+            "tone": "info"
+          },
           "id": "<item alpha#5>",
           "merge_run_id": null,
           "needs_person": false,
@@ -228,8 +271,12 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run alpha#5>"
+          ],
           "run_status": "running",
           "sign_off": null,
+          "stage": "running",
           "state": "running",
           "ticket": "5",
           "ticket_id": "<ticket alpha#5>",
@@ -247,12 +294,19 @@
           "worktree_id": "<worktree alpha#5>"
         },
         {
+          "active_run_id": "<run alpha#6>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "a person, at gate human_review (conductor workflow gate-approve <run alpha#6> --step-id <gate alpha#6>)",
+            "icon": "alert",
+            "label": "Waiting at a gate",
+            "tone": "attention"
+          },
           "id": "<item alpha#6>",
           "merge_run_id": null,
           "needs_person": true,
@@ -290,8 +344,12 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run alpha#6>"
+          ],
           "run_status": "waiting",
           "sign_off": null,
+          "stage": "needs_you",
           "state": "gated",
           "ticket": "6",
           "ticket_id": "<ticket alpha#6>",
@@ -342,12 +400,19 @@
           "worktree_id": "<worktree alpha#6>"
         },
         {
+          "active_run_id": "<run alpha#7>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "answered at gate human_review; waiting for a free slot",
+            "icon": "pool",
+            "label": "Running",
+            "tone": "info"
+          },
           "id": "<item alpha#7>",
           "merge_run_id": null,
           "needs_person": false,
@@ -361,8 +426,12 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run alpha#7>"
+          ],
           "run_status": "waiting",
           "sign_off": null,
+          "stage": "running",
           "state": "running",
           "ticket": "7",
           "ticket_id": "<ticket alpha#7>",
@@ -395,12 +464,19 @@
           "worktree_id": "<worktree alpha#7>"
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "alpha#10 is merging",
+            "icon": "check",
+            "label": "Approved",
+            "tone": "success"
+          },
           "id": "<item alpha#8>",
           "merge_run_id": null,
           "needs_person": false,
@@ -414,8 +490,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "approved",
           "state": "approved",
           "ticket": "8",
           "ticket_id": "<ticket alpha#8>",
@@ -438,12 +516,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "merge held until alpha#8 merges",
+            "icon": "link",
+            "label": "Approved",
+            "tone": "success"
+          },
           "id": "<item alpha#9>",
           "merge_run_id": null,
           "needs_person": false,
@@ -457,8 +542,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": "given",
+          "stage": "approved",
           "state": "approved",
           "ticket": "9",
           "ticket_id": "<ticket alpha#9>",
@@ -490,12 +577,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": "<merge run alpha#10>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": null,
+            "icon": "merge",
+            "label": "Merging",
+            "tone": "info"
+          },
           "id": "<item alpha#10>",
           "merge_run_id": "<merge run alpha#10>",
           "needs_person": false,
@@ -509,8 +603,13 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<prepare run alpha#10>",
+            "<merge run alpha#10>"
+          ],
           "run_status": "running",
           "sign_off": null,
+          "stage": "merging",
           "state": "merging",
           "ticket": "10",
           "ticket_id": "<ticket alpha#10>",
@@ -528,12 +627,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": "<merge run alpha#11>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "a person, at gate human_review (conductor workflow gate-approve <merge run alpha#11> --step-id <gate alpha#11>)",
+            "icon": "alert",
+            "label": "Merging",
+            "tone": "attention"
+          },
           "id": "<item alpha#11>",
           "merge_run_id": "<merge run alpha#11>",
           "needs_person": true,
@@ -572,8 +678,12 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<merge run alpha#11>"
+          ],
           "run_status": "waiting",
           "sign_off": null,
+          "stage": "needs_you",
           "state": "merging",
           "ticket": "11",
           "ticket_id": "<ticket alpha#11>",
@@ -625,12 +735,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": null,
+            "icon": "check",
+            "label": "Merged",
+            "tone": "success"
+          },
           "id": "<item alpha#12>",
           "merge_run_id": null,
           "needs_person": false,
@@ -644,8 +761,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "done",
           "state": "merged",
           "ticket": "12",
           "ticket_id": "<ticket alpha#12>",
@@ -663,6 +782,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": {
             "base": "main",
             "comment_url": "https://example.test/alpha/issues/13#comment-1",
@@ -674,6 +794,12 @@
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "closed as already fixed (evidence: https://example.test/alpha/issues/13#comment-1)",
+            "icon": "check",
+            "label": "Closed as already fixed",
+            "tone": "success"
+          },
           "id": "<item alpha#13>",
           "merge_run_id": null,
           "needs_person": false,
@@ -687,8 +813,12 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run alpha#13>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "done",
           "state": "closed",
           "ticket": "13",
           "ticket_id": "<ticket alpha#13>",
@@ -706,12 +836,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "failed at verify: boom; retry: conductor queue retry alpha#14 --from-step verify",
+            "icon": "cross",
+            "label": "Failed",
+            "tone": "danger"
+          },
           "id": "<item alpha#14>",
           "merge_run_id": null,
           "needs_person": true,
@@ -759,8 +896,12 @@
               }
             ]
           },
+          "run_ids": [
+            "<run alpha#14>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "failed",
           "state": "parked",
           "ticket": "14",
           "ticket_id": "<ticket alpha#14>",
@@ -801,12 +942,19 @@
           "worktree_id": "<worktree alpha#14>"
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "not merged: a check failed; retry: conductor queue retry alpha#15",
+            "icon": "cross",
+            "label": "Failed",
+            "tone": "danger"
+          },
           "id": "<item alpha#15>",
           "merge_run_id": "<merge run alpha#15>",
           "needs_person": true,
@@ -848,8 +996,13 @@
               }
             ]
           },
+          "run_ids": [
+            "<prepare run alpha#15>",
+            "<merge run alpha#15>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "failed",
           "state": "parked",
           "ticket": "15",
           "ticket_id": "<ticket alpha#15>",
@@ -889,12 +1042,19 @@
           "worktree_id": "<worktree alpha#15>"
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "not merged: the review was a comment",
+            "icon": "alert",
+            "label": "Needs sign-off",
+            "tone": "attention"
+          },
           "id": "<item alpha#16>",
           "merge_run_id": "<merge run alpha#16>",
           "needs_person": true,
@@ -926,8 +1086,13 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<prepare run alpha#16>",
+            "<merge run alpha#16>"
+          ],
           "run_status": null,
           "sign_off": "needed",
+          "stage": "needs_you",
           "state": "parked",
           "ticket": "16",
           "ticket_id": "<ticket alpha#16>",
@@ -965,12 +1130,19 @@
           "worktree_id": "<worktree alpha#16>"
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "waiting on alpha#14",
+            "icon": "link",
+            "label": "Waiting on another item",
+            "tone": "neutral"
+          },
           "id": "<item alpha#17>",
           "merge_run_id": null,
           "needs_person": false,
@@ -984,8 +1156,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "parked",
           "ticket": "17",
           "ticket_id": "<ticket alpha#17>",
@@ -1010,6 +1184,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": {
             "base": "main",
             "comment_url": "https://example.test/alpha/issues/13#comment-1",
@@ -1021,6 +1196,12 @@
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "already fixed on main by abc1234; retry: conductor queue retry alpha#18 --close-as-fixed",
+            "icon": "alert",
+            "label": "Found already fixed",
+            "tone": "attention"
+          },
           "id": "<item alpha#18>",
           "merge_run_id": null,
           "needs_person": true,
@@ -1071,8 +1252,12 @@
               }
             ]
           },
+          "run_ids": [
+            "<run alpha#18>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "needs_you",
           "state": "parked",
           "ticket": "18",
           "ticket_id": "<ticket alpha#18>",
@@ -1116,6 +1301,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1131,6 +1317,12 @@
           },
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "not ready: Which repos does this cover?; answer on the ticket, or `conductor queue approve alpha#19` to start it anyway",
+            "icon": "alert",
+            "label": "Not ready",
+            "tone": "attention"
+          },
           "id": "<item alpha#19>",
           "merge_run_id": null,
           "needs_person": true,
@@ -1174,8 +1366,10 @@
               }
             ]
           },
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "needs_you",
           "state": "parked",
           "ticket": "19",
           "ticket_id": "<ticket alpha#19>",
@@ -1217,12 +1411,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "held for a person to merge: QA merges this PR",
+            "icon": "link",
+            "label": "Held for a person to merge",
+            "tone": "success"
+          },
           "id": "<item alpha#20>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1236,8 +1437,10 @@
           "repo": "alpha",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "approved",
           "state": "parked",
           "ticket": "20",
           "ticket_id": "<ticket alpha#20>",
@@ -1261,6 +1464,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": {
@@ -1271,6 +1475,12 @@
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "being fixed: fixing the build by hand (until <time>)",
+            "icon": "cross",
+            "label": "Being fixed",
+            "tone": "danger"
+          },
           "id": "<item alpha#21>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1320,8 +1530,12 @@
               }
             ]
           },
+          "run_ids": [
+            "<run alpha#21>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "failed",
           "state": "parked",
           "ticket": "21",
           "ticket_id": "<ticket alpha#21>",
@@ -1369,12 +1583,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "waiting on alpha#10 to merge, then resume from step verify",
+            "icon": "link",
+            "label": "Queued",
+            "tone": "neutral"
+          },
           "id": "<item alpha#22>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1388,8 +1609,12 @@
           "repo": "alpha",
           "resume_from_step": "verify",
           "retry": null,
+          "run_ids": [
+            "<run alpha#22>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "pending",
           "ticket": "22",
           "ticket_id": "<ticket alpha#22>",
@@ -1421,12 +1646,19 @@
           "worktree_id": "<worktree alpha#22>"
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "failed at plan: boom; retry: conductor queue retry beta#1",
+            "icon": "cross",
+            "label": "Failed",
+            "tone": "danger"
+          },
           "id": "<item beta#1>",
           "merge_run_id": null,
           "needs_person": true,
@@ -1468,8 +1700,12 @@
               }
             ]
           },
+          "run_ids": [
+            "<run beta#1>"
+          ],
           "run_status": null,
           "sign_off": null,
+          "stage": "failed",
           "state": "parked",
           "ticket": "1",
           "ticket_id": "<ticket beta#1>",
@@ -1509,12 +1745,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": "<run gamma#1>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": null,
+            "icon": "run",
+            "label": "Running",
+            "tone": "info"
+          },
           "id": "<item gamma#1>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1528,8 +1771,12 @@
           "repo": "gamma",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run gamma#1>"
+          ],
           "run_status": "running",
           "sign_off": null,
+          "stage": "running",
           "state": "running",
           "ticket": "1",
           "ticket_id": "<ticket gamma#1>",
@@ -1547,12 +1794,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "waiting on gamma#1 to merge, then start over",
+            "icon": "link",
+            "label": "Queued",
+            "tone": "neutral"
+          },
           "id": "<item gamma#2>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1566,8 +1820,10 @@
           "repo": "gamma",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "pending",
           "ticket": "2",
           "ticket_id": "<ticket gamma#2>",
@@ -1599,12 +1855,19 @@
           "worktree_id": null
         },
         {
+          "active_run_id": null,
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
           "check": null,
           "created_at": "<time>",
           "delayed_step": null,
+          "display": {
+            "detail": "waiting on alpha#14",
+            "icon": "link",
+            "label": "Waiting on another item",
+            "tone": "neutral"
+          },
           "id": "<item delta#1>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1618,8 +1881,10 @@
           "repo": "delta",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [],
           "run_status": null,
           "sign_off": null,
+          "stage": "queued",
           "state": "parked",
           "ticket": "1",
           "ticket_id": "<ticket delta#1>",
@@ -1644,6 +1909,7 @@
           "worktree_id": null
         },
         {
+          "active_run_id": "<run epsilon#1>",
           "already_fixed": null,
           "base_branch": "main",
           "being_fixed": null,
@@ -1665,6 +1931,12 @@
             "step_name": "verify",
             "workflow": "ticket-to-pr"
           },
+          "display": {
+            "detail": "slow: verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
+            "icon": "run",
+            "label": "Running",
+            "tone": "info"
+          },
           "id": "<item epsilon#1>",
           "merge_run_id": null,
           "needs_person": false,
@@ -1678,8 +1950,12 @@
           "repo": "epsilon",
           "resume_from_step": null,
           "retry": null,
+          "run_ids": [
+            "<run epsilon#1>"
+          ],
           "run_status": "running",
           "sign_off": null,
+          "stage": "running",
           "state": "running",
           "ticket": "1",
           "ticket_id": "<ticket epsilon#1>",

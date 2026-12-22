@@ -335,6 +335,64 @@ async fn the_pool_list_has_the_running_steps_in_no_pool() {
     assert!(one.get("unpooled").is_none(), "{one}");
 }
 
+/// A holder or waiter of `GET /api/pools` whose run belongs to a queue item carries the item's
+/// `item_id` (#4264): here a `prepare-merge` run that waits for an agent, and the merge lane's
+/// queue item holder.
+#[tokio::test]
+async fn the_pool_list_names_the_queue_item_of_a_holder_and_a_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conductor.db");
+    let conn = open_test_db_file(&path);
+    let fixture = fx::seed(&conn);
+    fx::pools(&conn, &fixture);
+    let (preparing, prepare_run) = fx::prepare_waiter(&conn, &fixture);
+    let merging = fixture.item(fx::MERGING).to_string();
+    let state = AppState::new(conn, Config::default(), path, 64);
+    let db = Db { dir, state };
+    let addr = db.serve(&[], None).await;
+    let list: Value = reqwest::get(format!("http://{addr}/api/pools"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent = list["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pool| pool["key"] == "agent")
+        .unwrap_or_else(|| panic!("{list}"));
+    let waiter = agent["waiters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["holder"]["run_id"] == prepare_run.as_str())
+        .unwrap_or_else(|| panic!("{agent}"));
+    assert_eq!(waiter["item_id"], preparing.as_str(), "{waiter}");
+
+    let lane = list["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|pool| pool["holders"].as_array().unwrap())
+        .find(|h| h["holder"]["kind"] == "queue_item")
+        .unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(lane["item_id"], merging.as_str(), "{lane}");
+
+    let one: Value = reqwest::get(format!("http://{addr}/api/pools/agent"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // A single pool's answer stays runkon's.
+    for side in ["holders", "waiters"] {
+        for entry in one[side].as_array().unwrap() {
+            assert!(entry.get("item_id").is_none(), "{one}");
+        }
+    }
+}
+
 /// Read events from `stream` until the one named `name`. Returns what came before it too.
 async fn events_until(stream: &mut reqwest::Response, name: &str) -> String {
     let mut text = String::new();
