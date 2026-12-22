@@ -2141,7 +2141,10 @@ fn an_approved_gate_waiting_for_a_slot_is_running_at_the_next_poll() {
     let held = w.entry(&first);
     assert_eq!(held.item.state, QueueState::Running);
     assert!(held.waiting_gate.is_none());
-    let slot = held.waiting_for_slot.as_ref().expect("no slot wait is shown");
+    let slot = held
+        .waiting_for_slot
+        .as_ref()
+        .expect("no slot wait is shown");
     assert!(slot.answered_gate.is_some(), "{slot:?}");
     assert!(!held.needs_person());
     assert_eq!(held.shown_state(), "running");

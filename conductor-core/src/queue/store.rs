@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use runkon_ops::{PoolOps, PoolView};
 use runkon_pool::{PoolSpec, SchemaStore as _, SqlitePoolStore};
 use runkon_queue::{
-    Fenced, ItemId, ItemRevision, ParkReason, QueueStore, RemoveOutcome,
-    SchemaStore as _, SqliteQueueStore, StoredItem,
+    Fenced, ItemId, ItemRevision, ParkReason, QueueStore, RemoveOutcome, SchemaStore as _,
+    SqliteQueueStore, StoredItem,
 };
 use rusqlite::Connection;
 
