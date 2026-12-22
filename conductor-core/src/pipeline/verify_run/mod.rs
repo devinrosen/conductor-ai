@@ -128,10 +128,7 @@ pub enum VerifyOutcome {
 /// default was used when the config can't be loaded.
 fn compute_places() -> (u32, Option<String>) {
     match crate::config::load_config() {
-        Ok(cfg) => (
-            pool_size(&cfg.queue, &PoolKey::new(COMPUTE_POOL)),
-            None,
-        ),
+        Ok(cfg) => (pool_size(&cfg.queue, &PoolKey::new(COMPUTE_POOL)), None),
         Err(e) => (
             DEFAULT_COMPUTE_PLACES,
             Some(format!(
