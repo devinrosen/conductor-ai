@@ -51,7 +51,11 @@ fn parse_status(json: &[u8]) -> Option<Vec<String>> {
     };
     let name = me.dns_name.strip_suffix('.').unwrap_or(&me.dns_name);
     let name = (!name.is_empty()).then(|| name.to_string());
-    Some(name.into_iter().chain(me.ips.into_iter().map(url_host)).collect())
+    Some(
+        name.into_iter()
+            .chain(me.ips.into_iter().map(url_host))
+            .collect(),
+    )
 }
 
 /// This machine's Tailscale names, from `program status --json`. Empty, with one info line that
@@ -228,10 +232,7 @@ mod tests {
         async fn turned_off_tailscale_is_not_asked() {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("ran");
-            let script = format!(
-                "touch '{}'\ncat <<'EOF'\n{STATUS}\nEOF",
-                marker.display()
-            );
+            let script = format!("touch '{}'\ncat <<'EOF'\n{STATUS}\nEOF", marker.display());
             let program = stub(dir.path(), &script);
             let config = web(&["proxy.example.com"], false);
             assert_eq!(
