@@ -18,6 +18,7 @@
             "verdict": null
           },
           "created_at": "<time>",
+          "fix_from_note": null,
           "hold": null,
           "hold_ended": null,
           "id": "<ulid>",
@@ -59,6 +60,7 @@
             "verdict": null
           },
           "created_at": "<time>",
+          "fix_from_note": null,
           "hold": null,
           "hold_ended": null,
           "id": "<ulid>",

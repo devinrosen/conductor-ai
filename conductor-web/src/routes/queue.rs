@@ -45,7 +45,9 @@ pub struct QueueRetryRequest {
     /// the evidence and finishes the item (state `closed`); the items waiting on it become
     /// ready. `check_again`, for an item its check held as not ready (`check.state` `held`),
     /// checks the ticket again; it is the only action such an item takes, and also what it does
-    /// without one.
+    /// without one. `fix_from_note`, for an item whose merge stopped at the `human_review` gate a
+    /// person rejected with a note, runs the merge again and first has an agent make the change
+    /// the note asks for; it is refused when the rejection has no note.
     pub action: Option<RetryAction>,
     /// The step to resume the run from, only with the action `resume` (or alone, which means
     /// `resume`). Without it, `resume` takes the recommended step.
