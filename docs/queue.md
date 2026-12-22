@@ -1048,9 +1048,15 @@ pushback or its review limit after a base merge. That can take days, so the othe
 - **Then it brings in the moved base** and merges:
   [When the base moved while the gate waited](workflow/verify-and-merge.md#when-the-base-moved-while-the-gate-waited).
 
-A merge keeps its place at its gate when its `verify-and-merge` has no `sync-base` step
-(template older than 1.9.0, also a run that started before the upgrade): it would merge on a base it
-never saw. So does one at a gate that conductor decides itself, such as `pr_approval`.
+A merge keeps its place at its gate when its `verify-and-merge` neither has a `sync-base` step
+nor calls `merge-prepared` (template older than 1.9.0, also a run that started before the upgrade):
+it would merge on a base it never saw. Since template 2.0.0 (#4216) the gate waits in a
+`prepare-merge` child run and `sync-base` is a step of `merge-prepared`: the queue (conductor
+0.38.0 or later) reads the call to `merge-prepared` in the definition the run started with, and
+the gate of the `prepare-merge` run as the merge's sign-off or check. The queue still runs
+`verify-and-merge`. A merge that ends with "prepare again" (a conflict or a failure after the base
+moved) stops, and `conductor queue retry` runs it again from the start; a step that `--from-step`
+names is one of verify-and-merge's own, `workflow:prepare-merge` or `workflow:merge-prepared`. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
 **When a blocker counts as done.** A dependent becomes `ready` when each ticket that blocks it
 is done: its queue item is `merged` (or `closed` as already fixed), a PR that closes it merged

@@ -1572,21 +1572,21 @@ the matching suites on the merged head itself (#3980, `merged-suites.sh`):
 - **When.** Whenever the branch holds a merge of its base, before the acceptance criteria are
   checked: the merge at the start (`base_merged`, an earlier run's merge, the merge with accepted
   findings, and the merge an agent resolves after a conflict), again on the fixed head before the
-  second verification after a fix, after `sync-base`'s clean merge that follows the merge gate
-  (before the squash-merge), and in the second verification after a merge with hand-made changes.
+  second verification after a fix, and after `merge-prepared`'s `sync-base` clean merge that
+  follows the merge gate (`merged-base-suites`, before `verify` and the squash-merge, #4216).
   A later run on the same branch runs them again; a branch with no base merge runs nothing here.
 - **What matches.** A suite runs when the PR's own diff touches its `paths`, **or** when the
   merge brought in changes under them: the diff to the merged head from the head before the
   branch's first base merge (check-pr-ready's `merged_from`, read from the history) or from the
-  verified head (sync-base's `synced_from`). The globs and check
+  prepared head (sync-base's `synced_from`). The globs and check
   names are verify's (`conductor pipeline verify-plan --paths`). When a listing fails, every
   suite runs. An entry that doesn't match is named as skipped in the step's context.
 - **A failure** names the failing tests (the `Failing tests:` line above). Before the criteria,
   `verify-acceptance` is skipped and the failure is posted on the PR as a failed verification:
   with `auto_fix` on the run makes its one fix attempt ([One fix after a failed
   verification](../docs/workflow/verify-and-merge.md)), and it stops when `auto_fix` is off or
-  the attempt fails. After `sync-base`'s merge it stops the run before the squash-merge, with no
-  fix attempt, since the person's answer at the gate was for the earlier head. A config error
+  the attempt fails. After `merge-prepared`'s base merge it ends with `prepare_again`
+  (`failed_after_base`), with no fix attempt there: the PR is prepared again. A config error
   fails the step.
 - **A dirty worktree** stops the run before any suite runs. The refusal lists the files (up to
   10) and marks an untracked `<tracked file>-E`, `-e` or `.bak` as a likely `sed -i` backup
@@ -1630,7 +1630,7 @@ can skip it when verify ran it on the very commit being merged (#4022).
 - **When it is refreshed.** `ticket-to-pr` writes it when it opens the PR. After each
   `iterate-pr` and `quick-fix-pr` push, `update-pr-smokes.sh` rewrites it from the latest verify,
   in the same body edit as `## Smokes`; a round whose verify recorded no commit leaves it as it
-  was. A base merge (verify-and-merge's `sync-base`, the queue's base check) doesn't rewrite it,
+  was. A base merge (merge-prepared's `sync-base`, the queue's base check) doesn't rewrite it,
   and the merge commit never equals the recorded SHA.
 - **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`. A repo
   that pins the base has no copy under `.conductor/scripts/`: the script is in the base cache.

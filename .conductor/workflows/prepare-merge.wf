@@ -1,0 +1,279 @@
+// Generated from template: prepare-merge v1.0.0
+//
+// The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
+// every gate a person answers. It ends by recording on the PR the head it prepared, the base it
+// prepared against and the evidence, which merge-prepared reads. A base that moves after that is
+// merge-prepared's: it never asks a person, and a conflict or a failure there sends the PR back
+// here.
+workflow prepare-merge {
+  meta {
+    description = "verify-and-merge's first part: check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, ask a person when needed, and record it on the PR as prepared for merge-prepared"
+    trigger     = "manual"
+    targets     = ["worktree"] // the agent builds and runs the branch; the ephemeral --pr clone can't (see merge-when-ready)
+    group       = "Development"
+  }
+
+  inputs {
+    confirm boolean
+    // "false" restores the old stop after a base merge: merge, push, refuse (#3436); it also
+    // refuses new commits after the last review instead of re-reviewing them (#3610).
+    auto_rereview default = "true"
+    // "false" restores the refusal when required checks are still running (#3480).
+    wait_for_checks default = "true"
+    // "true" accepts a review posted as a COMMENT (a withheld approval) without asking at the
+    // gate: the milestone queue passes it after `conductor queue approve` (#3496).
+    sign_off default = "false"
+    // "true" asks about a withheld approval at the human_review gate instead of refusing. The
+    // milestone queue passes it to every merge when this input exists (#3846).
+    ask_sign_off default = "false"
+    // "false" restores the stop after a failed verification, with no fix attempt (#3876).
+    auto_fix default = "true"
+  }
+
+  script check-pr-ready {
+    run = ".conductor/scripts/check-pr-ready"
+    env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "{{auto_rereview}}" WAIT_FOR_CHECKS = "{{wait_for_checks}}" }
+  }
+
+  // The base was merged in and pushed: the new head has no review and no CI yet (#3436).
+  // The re-check runs with AUTO_REREVIEW off, so it doesn't start a second round. With
+  // DEFER_BASE a base that moved again is left to merge-prepared: other PRs can merge while one
+  // of iterate-pr's gates waits for a person (#3855, #4216).
+  if check-pr-ready.base_merged {
+    // A merge, not a restart: don't run the repo's hook-at-start (#3879).
+    call workflow iterate-pr {
+      inputs {
+        skip_start_hook = "true"
+      }
+    }
+
+    script wait-for-pr-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-pr-ready {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
+    }
+  }
+
+  // Commits after the last review (a follow-up fix): review just those commits, wait for CI on
+  // the head, then recheck with AUTO_REREVIEW off. No triage here: a blocking finding refuses
+  // and iterate-pr stays the tool for fixing (#3610). This also runs after a review with
+  // blocking findings (#3870): the incremental review-pr loads them (fetch-previous-round) and
+  // carries each one over as blocking unless it is fixed or answered (#3587), so one still open
+  // keeps the recheck from passing even when the new commits have no findings of their own.
+  // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
+  if check-pr-ready.needs_rereview {
+    call workflow review-pr {
+      inputs {
+        scope = "{{rereview_scope}}"
+        since = "{{rereview_since}}"
+      }
+    }
+
+    script wait-for-rereview-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-rereview {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+    }
+  }
+
+  // The base conflicts with the branch (#3869): an agent resolves it, the merge is pushed and the
+  // whole PR is reviewed again, all in resolve-base-conflict so that no step name repeats here.
+  // The recheck needs an All Clear review on the new head: SIGNED_OFF is "false" and there is no
+  // WORKFLOW_RUN_ID, so neither a sign-off nor accepted findings cover the agent's resolution.
+  // AUTO_REREVIEW is off and DEFER_BASE on: one round, and a base that moves again is left to
+  // merge-prepared.
+  if check-pr-ready.base_conflicts {
+    call workflow resolve-base-conflict {
+      inputs {
+        head_sha       = "{{head_sha}}"
+        pr_number      = "{{pr_number}}"
+        base_branch    = "{{base_branch}}"
+        conflict_files = "{{conflict_files}}"
+      }
+    }
+
+    script wait-for-start-conflict-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-start-conflicts {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "false" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" POST_CONFLICT = "true" }
+    }
+  }
+
+  // After a base merge (#3980), run the [[test_when]] suites of verify.toml that the PR or the
+  // merge touches on the merged head, before the criteria: a test the base brought in can fail
+  // against this PR when neither is wrong on its own. merged_from is the head before the
+  // branch's first merge of the base (check-pr-ready reads it from the history, so a new run
+  // after a failure still has it), and a branch without one does nothing here. A failure skips
+  // verify-acceptance, and post-verification acts on its report as on any failed verification:
+  // one fix with auto_fix, otherwise a stop with the failing tests named. A pass is passed to
+  // verify-acceptance, which records it and doesn't run the suite again on the same head. The
+  // timeout (seconds) must fit the slowest suite's repeats.
+  script merged-suites {
+    run     = ".conductor/scripts/merged-suites"
+    env     = { MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  unless merged-suites.suites_failed {
+    call verify-acceptance {
+      output  = "verify-acceptance"
+      as      = "developer"
+      retries = 1
+    }
+  }
+
+  // Approved head, CI still running (#3480). The wait comes after verify-acceptance, so CI
+  // runs while the agent verifies the same head (#4187): merges into one base run one at a
+  // time, and the criteria don't need CI's result. A failing check, or a head that moved during
+  // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
+  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so anything that changed during the wait
+  // refuses rather than starting a second round.
+  if check-pr-ready.checks_pending {
+    script wait-for-pending-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-checks {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+    }
+  }
+
+  script post-verification {
+    run = ".conductor/scripts/post-verification"
+    as  = "reviewer"
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PRIOR_CONTEXTS = "{{prior_contexts}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
+  }
+
+  // Verification failed, not incomplete, and auto_fix is on (#3876): one fix attempt.
+  // fix-failed-verification has a separate agent fix it or decline, refuses a declined or unsafe
+  // fix without pushing, builds and tests it, pushes it and reviews the new commits. Then the
+  // run waits for the checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the
+  // fix refuses, and DEFER_BASE on, so a base that moved is left to merge-prepared. Last, every
+  // criterion is verified again: a second failure stops the run, with both reports on the PR.
+  // When the fix agent can't show whether the only failed criterion holds (#4171), nothing was
+  // pushed and the rest is skipped: merge-gate asks a person to accept it unverified.
+  if post-verification.try_fix {
+    call workflow fix-failed-verification {
+      inputs {
+        head_sha           = "{{head_sha}}"
+        pr_number          = "{{pr_number}}"
+        base_branch        = "{{base_branch}}"
+        linked_issues      = "{{linked_issues}}"
+        first_verification = "{{first_verification}}"
+      }
+    }
+
+    script fix-outcome {
+      run = ".conductor/scripts/acceptance-fix"
+      env = { STAGE = "status" PRIOR_CONTEXTS = "{{prior_contexts}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" }
+    }
+
+    unless fix-outcome.accept_unverified {
+      script wait-for-fix-checks {
+        run     = ".conductor/scripts/wait-for-pr-checks"
+        env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+        timeout = 3000
+      }
+
+      script recheck-after-fix {
+        run = ".conductor/scripts/check-pr-ready"
+        env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
+      }
+
+      call workflow reverify-acceptance-fix {
+        inputs {
+          first_verification = "{{first_verification}}"
+          pr_number          = "{{pr_number}}"
+          head_sha           = "{{head_sha}}"
+          base_branch        = "{{base_branch}}"
+          linked_issues      = "{{linked_issues}}"
+          suites_from        = "{{merged_from}}"
+        }
+      }
+    }
+  }
+
+  script check-summary {
+    run = ".conductor/scripts/check-summary"
+    env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  // Review rounds and hand fixes can leave the PR's Summary describing code that is gone,
+  // and the squash commit is built from it (#3471). Refresh it only when the head moved.
+  if check-summary.summary_stale {
+    call refresh-summary {
+      output  = "refresh-summary"
+      as      = "developer"
+      retries = 1
+    }
+
+    script update-pr-summary {
+      run = ".conductor/scripts/update-pr-summary"
+      as  = "developer"
+      env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+    }
+  }
+
+  // One gate before the merge (#3778), when a criterion needs a person, when the review was
+  // withheld because the PR changes the review pipeline (#3846), or with confirm. The script
+  // combines them, because conditions have no `or`, and writes the prompt: the changed pipeline
+  // files, and each criterion with what to check.
+  script merge-gate {
+    run = ".conductor/scripts/merge-gate"
+    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" CONFIRM = "{{confirm}}" PR_NUMBER = "{{pr_number}}" PR_URL = "{{pr_url}}" HEAD_SHA = "{{head_sha}}" REVIEW_WITHHELD = "{{review_withheld}}" WITHHELD_FILES = "{{withheld_files}}" }
+  }
+
+  if merge-gate.ask_person {
+    // on_reject = continue, so that a rejection can be posted on the PR too: record-rejection
+    // then refuses with the note as the reason, and the run never reaches record-prepared.
+    gate human_review {
+      prompt     = "{{merge_gate_prompt}}"
+      timeout    = "72h"
+      on_timeout = fail
+      on_reject  = continue
+    }
+
+    if human_review.rejected {
+      script record-rejection {
+        run = ".conductor/scripts/record-gate-answer"
+        as  = "reviewer"
+        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+      }
+    }
+
+    unless human_review.rejected {
+      script record-approval {
+        run = ".conductor/scripts/record-gate-answer"
+        as  = "reviewer"
+        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" ASKED_SIGN_OFF = "{{asked_sign_off}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+      }
+    }
+  }
+
+  // The record merge-prepared reads (#4216): the prepared head, the newest base commit it
+  // contains and the evidence, as a `## Prepared for merge` section of the PR body. A rejection
+  // at the gate has stopped the run before this.
+  script record-prepared {
+    run = ".conductor/scripts/record-prepared"
+    as  = "reviewer"
+    env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" LINKED_ISSUES = "{{linked_issues}}" REQUIRED_CHECKS = "{{required_checks}}" REVIEW_WITHHELD = "{{review_withheld}}" SIGNED_OFF_SHA = "{{signed_off_sha}}" ACCEPTED_UNVERIFIED = "{{accepted_unverified}}" ASKED_PERSON = "{{asked_person}}" PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+  }
+}

@@ -20,10 +20,15 @@ use crate::waits::{named_pool, ResourceWait};
 use crate::workflow::helpers::person_gate_sql;
 use crate::workflow::{get_run_place, get_workflow_run, WaitingOn, WorkflowRunStatus};
 
-/// The step of `verify-and-merge` that merges a moved base into the branch after a gate. A
-/// workflow without it would merge on a base it never saw, so its runs keep their merge place
-/// while they wait for a person.
+/// The step that merges a moved base into the branch after a gate: `merge-prepared` has it, and
+/// a `verify-and-merge` older than 2.0.0 had it itself. A workflow without it would merge on a
+/// base it never saw, so its runs keep their merge place while they wait for a person.
 pub(crate) const BASE_SYNC_STEP: &str = "sync-base";
+
+/// The workflow that brings in the latest base before the merge (#4216). `verify-and-merge` 2.0.0
+/// calls it after `prepare-merge`, whose gate comes first, so the wrapper's own definition holds
+/// the call and not the [`BASE_SYNC_STEP`] step.
+pub(crate) const MERGE_PREPARED_WORKFLOW: &str = "merge-prepared";
 
 /// A queue run that stopped until a place in its pool is free.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,15 +212,18 @@ fn can_yield(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(snapshot.flatten().is_some_and(|s| names_base_sync(&s)))
 }
 
-/// Whether `def` brings a moved base into the branch after its gate, so that its runs can give
-/// their merge place up while they wait for a person.
+/// Whether `def` brings a moved base into the branch after its gate, itself or by calling
+/// [`MERGE_PREPARED_WORKFLOW`], so that its runs can give their merge place up while they wait
+/// for a person.
 pub(crate) fn syncs_base(def: &runkon_flow::dsl::WorkflowDef) -> bool {
     serde_json::to_string(def).is_ok_and(|json| names_base_sync(&json))
 }
 
-/// Whether the definition in `json` has the step [`BASE_SYNC_STEP`].
+/// Whether the definition in `json` has the step [`BASE_SYNC_STEP`] or calls
+/// [`MERGE_PREPARED_WORKFLOW`].
 fn names_base_sync(json: &str) -> bool {
     json.contains(&format!("\"{BASE_SYNC_STEP}\""))
+        || json.contains(&format!("\"{MERGE_PREPARED_WORKFLOW}\""))
 }
 
 /// The merge that `item` lets go first: the one with the place in `pool`, else the first in the
@@ -315,6 +323,24 @@ mod tests {
         )
         .unwrap();
         assert!(can_yield(&conn, &run).unwrap());
+    }
+
+    fn def_of(body: &str) -> runkon_flow::dsl::WorkflowDef {
+        const META: &str = r#"meta { trigger = "manual" targets = ["worktree"] }"#;
+        let src = format!("workflow w {{\n  {META}\n  {body}\n}}");
+        crate::workflow::parse_workflow_str(&src, "<test>").unwrap()
+    }
+
+    /// verify-and-merge 2.0.0 has no sync-base step of its own: it calls merge-prepared, which
+    /// has it (#4216). A definition with neither keeps its place.
+    #[test]
+    fn a_definition_that_calls_merge_prepared_can_yield() {
+        let calls = def_of("call workflow prepare-merge\n  call workflow merge-prepared");
+        assert!(syncs_base(&calls));
+        let syncs = def_of(r#"script sync-base { run = "x" }"#);
+        assert!(syncs_base(&syncs));
+        let neither = def_of("call workflow prepare-merge\n  script squash-merge { run = \"x\" }");
+        assert!(!syncs_base(&neither));
     }
 
     /// The runner passes these inputs by name, and `ask_sign_off` only when it is declared, so a

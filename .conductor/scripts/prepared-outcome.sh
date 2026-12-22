@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# prepared-outcome.sh — merge-prepared, before the merge (#4216): decides whether the prepared PR
+# merges, or has to be prepared again. Pure: it reads only PRIOR_CONTEXTS, no gh or git.
+#
+# It reads the entries after the last read-prepared one: read-prepared, sync-base,
+# merged-base-suites, verify and wait-for-merged-checks (the last of each).
+#   - read-prepared or sync-base said prepare_again: passes their reason and files on
+#     (not_prepared, conflict, head_moved).
+#   - merged-base-suites has suites_failed, verify has has_failures, or wait-for-merged-checks
+#     has checks_failed: reason failed_after_base, with checks naming the failing suites, verify
+#     checks and CI checks. Any failure after the base moved counts, whatever caused it: prepare
+#     decides with its fix whether the PR or the base is wrong.
+#   - otherwise the PR merges: no marker, and base_moved says whether sync-base merged the base.
+#
+# Always emits prepare_again ("true" or "false"), reason, files, checks and base_moved, with the
+# marker prepare_again when it is true. These are the output the milestone queue reads.
+#
+# Env vars: PRIOR_CONTEXTS. An empty or unreadable one is an error: a merge must not go on
+# without knowing what ran.
+set -euo pipefail
+
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+
+CTX="${PRIOR_CONTEXTS:-}"
+case "${CTX}" in *"{{"*) CTX="" ;; esac
+jq -e 'type == "array"' <<< "${CTX}" >/dev/null 2>&1 \
+  || fail "could not read prior_contexts to decide whether the prepared PR merges; nothing was merged"
+
+OUT=$(jq -c '
+  def out: (.structured_output // null) as $s
+    | ([$s, .context] | map(strings | try fromjson catch empty | objects) | first) // {};
+  def marks: (.markers // []) + ((out | .markers // []) | if type == "array" then . else [] end);
+  def marked(m): any(marks[]?; . == m);
+  def str: if . == null then "" else tostring end;
+  [ .[] | objects ] as $all
+  | ([ $all | to_entries[] | select(.value.step == "read-prepared") | .key ] | last) as $from
+  | (if $from == null then $all else $all[$from:] end) as $e
+  | def last_of(name): [ $e[] | select(.step == name) ] | last;
+  last_of("read-prepared") as $read
+  | last_of("sync-base") as $sync
+  | last_of("merged-base-suites") as $suites
+  | last_of("verify") as $verify
+  | last_of("wait-for-merged-checks") as $wait
+  | (if $sync != null and ($sync | marked("base_synced")) then "true" else "false" end) as $moved
+  | if $read != null and ($read | marked("prepare_again")) then
+      {again: "true", reason: ($read | (out | .reason) | str), files: "", checks: "",
+       context: ($read.context // "")}
+    elif $sync != null and ($sync | marked("prepare_again")) then
+      {again: "true", reason: ($sync | (out | .reason) | str), files: ($sync | (out | .files) | str), checks: "",
+       context: ($sync.context // "")}
+    else
+      ([ (if $suites != null and ($suites | marked("suites_failed")) then
+            ($suites | (out | .suite_report) | str | try fromjson catch {} | [ (.checks // [])[]? | select(.result == "fail") | .command ] | if length == 0 then ["merged-base-suites"] else . end)
+          else [] end),
+         (if $verify != null and ($verify | marked("has_failures")) then
+            ($verify | out | [ (.checks // [])[]? | objects | select(.status == "fail") | .name ] | if length == 0 then ["verify"] else . end)
+          else [] end),
+         (if $wait != null and ($wait | marked("checks_failed")) then
+            ($wait | (out | .failed_checks) | str | split(",") | map(sub("^ +"; "") | sub(" +$"; "")) | map(select(. != "")) | if length == 0 then ["required checks"] else . end)
+          else [] end)
+       ] | add | map(tostring)) as $failed
+      | if ($failed | length) > 0 then
+          {again: "true", reason: "failed_after_base", files: "", checks: ($failed | join(", ")),
+           context: "the base moved and the merged head fails: \($failed | join(", "))"}
+        else
+          {again: "false", reason: "", files: "", checks: "", context: ""}
+        end
+    end
+  | . + {moved: $moved}
+' <<< "${CTX}") || fail "could not read prior_contexts to decide whether the prepared PR merges; nothing was merged"
+
+field() { jq -r ".$1" <<< "${OUT}"; }
+AGAIN=$(field again)
+REASON=$(field reason)
+MOVED=$(field moved)
+if [ "${AGAIN}" = "true" ]; then
+  [ -n "${REASON}" ] || REASON="not_prepared"
+  CONTEXT="Prepare again (${REASON}): $(field context)"
+  MARKERS='["prepare_again"]'
+elif [ "${MOVED}" = "true" ]; then
+  CONTEXT="The base moved since the PR was prepared and merged without conflict; the merged head passes. Merging."
+  MARKERS='[]'
+else
+  CONTEXT="The base hasn't moved since the PR was prepared. Merging."
+  MARKERS='[]'
+fi
+
+jq -n --argjson markers "${MARKERS}" --arg ctx "${CONTEXT}" --arg again "${AGAIN}" --arg reason "${REASON}" \
+  --arg files "$(field files)" --arg checks "$(field checks)" --arg moved "${MOVED}" \
+  '{markers: $markers, context: $ctx, prepare_again: $again, reason: (if $again == "true" then $reason else "" end),
+    files: $files, checks: $checks, base_moved: $moved}' \
+  | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
