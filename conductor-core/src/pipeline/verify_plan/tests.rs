@@ -2,7 +2,7 @@
 //! before #3706, over plain path lists.
 
 use super::*;
-use crate::pipeline::verify_config::{CommandSettings, KeyList, TestWhen};
+use crate::pipeline::verify_config::{CommandSettings, KeyList, PathTests, TestWhen};
 
 fn paths(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -305,6 +305,140 @@ fn path_crates_select_their_crates() {
     // Combined with a Rust change: config order, each once.
     let p = plan(&["pipeline/base.toml", "conductor-web/src/main.rs"], &cfg);
     assert_eq!(p.crates, paths(&["conductor-core", "conductor-web"]));
+}
+
+// --- [path_tests] (#4204) -----------------------------------------------------------------
+
+fn pt(key: &str, filters: &[(&str, &str)]) -> PathTests {
+    PathTests {
+        key: key.to_string(),
+        filters: filters
+            .iter()
+            .map(|(c, f)| (c.to_string(), f.to_string()))
+            .collect(),
+    }
+}
+
+/// `.conductor` and `pipeline` mapped to filters for core and cli; `docs` to the whole web
+/// suite.
+fn pt_cfg() -> VerifyConfig {
+    VerifyConfig {
+        path_tests: vec![
+            pt(
+                ".conductor",
+                &[
+                    ("conductor-core", "test(replaceable_verify)"),
+                    ("conductor-cli", "binary(cli_tests)"),
+                ],
+            ),
+            pt("pipeline", &[("conductor-cli", "binary(base_tests)")]),
+        ],
+        path_crates: vec![KeyList {
+            key: "docs".to_string(),
+            values: paths(&["conductor-web"]),
+        }],
+        ..cfg()
+    }
+}
+
+fn filters(p: &VerifyPlan) -> Vec<(String, String)> {
+    p.filters
+        .iter()
+        .map(|f| (f.krate.clone(), f.filter.clone()))
+        .collect()
+}
+
+#[test]
+fn path_tests_a_pipeline_only_change_runs_filtered_crates_without_clippy() {
+    let p = plan(&[".conductor/scripts/x.sh", "README.md"], &pt_cfg());
+    assert_eq!(p.skip, None);
+    assert!(p.build);
+    assert_eq!(p.crates, paths(&["conductor-core", "conductor-cli"]));
+    assert_eq!(
+        filters(&p),
+        vec![
+            (
+                "conductor-core".to_string(),
+                "test(replaceable_verify)".to_string()
+            ),
+            ("conductor-cli".to_string(), "binary(cli_tests)".to_string()),
+        ]
+    );
+    assert_eq!(p.filter_for("conductor-cli"), Some("binary(cli_tests)"));
+    assert!(p.clippy_crates().is_empty());
+}
+
+#[test]
+fn path_tests_alone_keep_the_plan_from_skipping() {
+    // `pipeline/` is not a pipeline file for validate, so only the [path_tests] hit runs it.
+    let p = plan(&["pipeline/README.md"], &pt_cfg());
+    assert_eq!(p.skip, None);
+    assert!(!p.validate);
+    assert_eq!(p.crates, paths(&["conductor-cli"]));
+    assert_eq!(p.filter_for("conductor-cli"), Some("binary(base_tests)"));
+    // Not a prefix of `pipelinex/`.
+    assert_eq!(
+        plan(&["pipelinex/a.md"], &pt_cfg()).skip.as_deref(),
+        Some(SKIP_CARGO)
+    );
+}
+
+#[test]
+fn path_tests_a_rust_file_in_the_crate_runs_its_whole_suite_and_clippy() {
+    let p = plan(
+        &[".conductor/scripts/x.sh", "conductor-core/src/lib.rs"],
+        &pt_cfg(),
+    );
+    assert_eq!(p.crates, paths(&["conductor-core", "conductor-cli"]));
+    assert_eq!(p.filter_for("conductor-core"), None);
+    assert_eq!(p.filter_for("conductor-cli"), Some("binary(cli_tests)"));
+    assert_eq!(p.clippy_crates(), paths(&["conductor-core"]));
+}
+
+#[test]
+fn path_tests_a_path_crates_match_runs_the_whole_suite() {
+    let mut c = pt_cfg();
+    c.path_tests
+        .push(pt("docs/api", &[("conductor-web", "test(api)")]));
+    let p = plan(&["docs/api/x.md"], &c);
+    assert_eq!(p.crates, paths(&["conductor-web"]));
+    assert!(p.filters.is_empty());
+    assert_eq!(p.clippy_crates(), paths(&["conductor-web"]));
+}
+
+#[test]
+fn path_tests_cargo_files_run_every_crate_whole() {
+    let p = plan(&[".conductor/scripts/x.sh", "Cargo.lock"], &pt_cfg());
+    assert_eq!(
+        p.crates,
+        paths(&["conductor-core", "conductor-cli", "conductor-web"])
+    );
+    assert!(p.filters.is_empty());
+}
+
+#[test]
+fn path_tests_two_keys_join_their_filters() {
+    let p = plan(
+        &[".conductor/a.sh", "pipeline/base.toml", ".conductor/b.sh"],
+        &pt_cfg(),
+    );
+    assert_eq!(
+        p.filter_for("conductor-cli"),
+        Some("(binary(cli_tests)) | (binary(base_tests))")
+    );
+    // The same filter from two keys is used once.
+    let mut c = pt_cfg();
+    c.path_tests[1].filters[0].1 = "binary(cli_tests)".to_string();
+    let p = plan(&[".conductor/a.sh", "pipeline/base.toml"], &c);
+    assert_eq!(p.filter_for("conductor-cli"), Some("binary(cli_tests)"));
+}
+
+#[test]
+fn path_tests_an_unknown_diff_runs_every_crate_whole() {
+    let p = decide(None, &pt_cfg(), &crates(), &index());
+    assert!(p.unknown_diff);
+    assert_eq!(p.crates.len(), 3);
+    assert!(p.filters.is_empty());
 }
 
 #[test]
@@ -802,6 +936,17 @@ fn resolve_crates_errors_and_fallbacks() {
     assert_eq!(
         e,
         ".conductor/verify.toml: [path_crates] \".conductor\" lists `ghost`, which is not a checked crate (checked: app core)"
+    );
+
+    // A [path_tests] crate that is not a member (#4204).
+    let ptc = VerifyConfig {
+        path_tests: vec![pt(".conductor", &[("ghost", "test(a)")])],
+        ..cfg()
+    };
+    let e = resolve_crates(&ptc, || Ok(META.to_string())).unwrap_err();
+    assert_eq!(
+        e,
+        ".conductor/verify.toml: [path_tests] \".conductor\" lists `ghost`, which is not a checked crate (checked: app core)"
     );
 }
 

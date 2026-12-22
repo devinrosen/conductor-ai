@@ -299,35 +299,21 @@ assert_eq "pass" "$(check_status)" "script tests status"
 assert_jq '[.checks[] | select(.name == "workflow smokes")][0] | .status == "skipped" and .summary == "not run: could not list the changed files"'
 assert_jq '[.checks[] | select(.name == "flaky tests")][0].summary | contains("no merge base")'
 
-case_begin "a conductor without verify-plan checks everything instead of failing"
+case_begin "a conductor without pipeline verify fails, naming 0.38.0"
 new_repo "$PASSING"
 commit_file "$repo" README.md "hi" change
 OLD_CONDUCTOR=$(scratch_dir)
 cat > "$OLD_CONDUCTOR/conductor" <<SHIM
 #!/usr/bin/env bash
-case "\$2" in verify | verify-plan) echo "error: unrecognized subcommand '\$2'" >&2; exit 2 ;; esac
+case "\$2" in verify) echo "error: unrecognized subcommand '\$2'" >&2; exit 2 ;; esac
 exec "${VERIFY_CONFIG_CONDUCTOR:?run.sh sets it}" "\$@"
 SHIM
 chmod +x "$OLD_CONDUCTOR/conductor"
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR/conductor"
-assert_exit 0
-# #4114: a conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the
-# shell verify, which is the one that calls verify-plan. The pipeline base leaves it out: there
-# the result is one failing `verify runner` check.
-if [ -f "$SCRIPTS/verify-legacy.sh" ]; then
-  assert_no_markers
-  assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
-  assert_stderr_contains "has no \`pipeline verify-plan\`"
-  assert_stderr_contains "checking everything"
-  assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
-  assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-  assert_eq "pass" "$(check_status)" "script tests status"
-  assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
-else
-  assert_marker has_failures
-  assert_jq '[.checks[] | select(.name == "verify runner")][0].status == "fail"'
-  assert_context_contains "install conductor 0.38.0 or later"
-fi
+assert_exit_nonzero
+assert_stderr_contains "older than 0.38.0"
+assert_stderr_contains "install conductor 0.38.0 or later"
+assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
 case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
 new_repo "$PASSING"
@@ -909,6 +895,77 @@ commit_file "$repo" pipeline/README.md "docs" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_marker has_failures
 assert_context_contains "not a checked crate"
+unset REPO_CONFIG
+
+# --- [path_tests] (#4204) --------------------------------------------------------
+# alpha and beta, each with a filter for .conductor/: a crate selected only through
+# [path_tests] runs its filter and no clippy; one whose own files changed runs whole.
+PT_CONFIG='crates = ["alpha", "beta"]
+
+[path_tests]
+".conductor/" = { alpha = "test(reads_pipeline)", beta = "binary(cli_tests) | binary(queue_contract)" }'
+no_clippy_for() {
+  if grep -E -- "^clippy -p $1( |$)" "$STUB_DIR/calls" >/dev/null 2>&1; then fail "clippy ran on $1: $(cat "$STUB_DIR/calls")"; fi
+}
+
+case_begin "path_tests: a pipeline-only change runs each crate's filter, no clippy, and records the filter"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p alpha --no-fail-fast --no-tests=fail -E test(reads_pipeline)" || fail "alpha filtered call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+if grep -E -- '^clippy ' "$STUB_DIR/calls" >/dev/null 2>&1; then fail "clippy ran: $(cat "$STUB_DIR/calls")"; fi
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | endswith("(filtered: -E '"'"'test(reads_pipeline)'"'"')")'
+assert_jq '[.checks[] | select(.name == "cargo nextest -p beta") | .summary][0] | endswith("(filtered: -E '"'"'binary(cli_tests) | binary(queue_contract)'"'"')")'
+assert_jq '[.checks[] | select(.name | startswith("cargo clippy"))] | length == 0'
+unset REPO_CONFIG
+
+case_begin "path_tests: a pipeline file and a Rust file in one crate run that crate whole with clippy"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "alpha whole-suite call: $(cat "$STUB_DIR/calls")"
+has_call "clippy -p alpha --all-targets -- -D warnings" || fail "alpha clippy: $(cat "$STUB_DIR/calls")"
+if grep -F -- "nextest run -p alpha" "$STUB_DIR/calls" | grep -F -- " -E " >/dev/null; then fail "alpha ran filtered: $(cat "$STUB_DIR/calls")"; fi
+has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+no_clippy_for beta
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | contains("filtered") | not'
+unset REPO_CONFIG
+
+case_begin "path_tests: a filter that matches no tests fails the crate's check"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+touch "$STUB_DIR/empty_filter"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .status][0] == "fail"'
+assert_context_contains "matched no tests"
+unset REPO_CONFIG
+
+case_begin "path_tests: a key in both [path_crates] and [path_tests] fails as a config error"
+REPO_CONFIG='crates = ["alpha"]
+
+[path_crates]
+".conductor/" = ["alpha"]
+
+[path_tests]
+".conductor" = { alpha = "test(a)" }'
+new_repo "$PASSING"
+printf 'alpha crates/alpha\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.checks[0].name == "verify config" and (.checks | length) == 1'
+assert_context_contains "is a key of both [path_crates] and [path_tests]"
 unset REPO_CONFIG
 
 case_begin "config: clippy_args reach clippy before the -- and not nextest"
