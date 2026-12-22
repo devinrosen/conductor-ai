@@ -828,7 +828,9 @@ fn choose_action(
         ))),
         RetryRequest::FixFromNote => match rejected_gate_note(conn, item)? {
             Some(_) => Ok((RetryAction::FixFromNote, None)),
-            None => Err(unavailable(format!("{label}: the rejection has no note to fix from"))),
+            None => Err(unavailable(format!(
+                "{label}: the rejection has no note to fix from"
+            ))),
         },
         RetryRequest::StartOver if !in_merge => Ok((RetryAction::StartOver, None)),
         RetryRequest::StartOver => Err(unavailable(format!(

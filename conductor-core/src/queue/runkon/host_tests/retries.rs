@@ -769,14 +769,21 @@ mod fix_from_note {
         f.settle();
         let again = f.prepare_run_of(1);
         assert_ne!(again, prepare);
-        f.stop_run(&again, "check-pr-ready", "not merged: required checks failing: Test");
+        f.stop_run(
+            &again,
+            "check-pr-ready",
+            "not merged: required checks failing: Test",
+        );
         f.settle();
         assert_eq!(f.state(1), QueueState::Parked);
         assert_eq!(f.retry_actions(1), [RetryAction::MergeAgain]);
         let err = retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("the rejection has no note to fix from"), "{err}");
+        assert!(
+            err.contains("the rejection has no note to fix from"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -813,7 +820,11 @@ mod fix_from_note {
         assert_eq!(f.state(1), QueueState::Parked);
         let reason = f.reason(1);
         assert!(reason.contains("has no person_note input"), "{reason}");
-        assert_eq!(f.launches_of(PREPARE_WORKFLOW).len(), 1, "no plain merge again");
+        assert_eq!(
+            f.launches_of(PREPARE_WORKFLOW).len(),
+            1,
+            "no plain merge again"
+        );
         // A merge again still runs, and the fix is forgotten.
         retry_item(&f.conn, "alpha#1", &RetryRequest::MergeAgain, &NoClose).unwrap();
         assert_eq!(f.item(1).fix_from_note, None);
@@ -843,12 +854,18 @@ mod fix_from_note {
         );
 
         retry_item(&f.conn, "alpha#1", &RetryRequest::FixFromNote, &NoClose).unwrap();
-        assert_eq!(f.item(1).fix_from_note.map(|n| n.run_id), Some(merge.clone()));
+        assert_eq!(
+            f.item(1).fix_from_note.map(|n| n.run_id),
+            Some(merge.clone())
+        );
         f.settle();
         assert_eq!(f.state(1), QueueState::Merging);
         assert_ne!(f.merge_run_of(1), merge);
         assert_eq!(f.merge_input(1, "person_note").as_deref(), Some(NOTE));
-        assert_eq!(f.merge_input(1, "note_prompt").as_deref(), Some(GATE_PROMPT));
+        assert_eq!(
+            f.merge_input(1, "note_prompt").as_deref(),
+            Some(GATE_PROMPT)
+        );
         assert_eq!(f.merge_input(0, "person_note"), None);
         assert_eq!(f.item(1).fix_from_note, None);
     }
