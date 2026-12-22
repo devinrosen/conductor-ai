@@ -48,6 +48,8 @@ wf="$REPO_ROOT/.conductor/workflows"
 last_step=$(grep -E '^\s*(script|call)\s' "$wf/resolve-base-conflict.wf" | tail -n 1)
 assert_eq "script rereview-outcome {" "$(echo "$last_step" | sed 's/^ *//')" "resolve-base-conflict's last step"
 for f in "$wf/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  # The template isn't in the extracted pipeline base, which runs these tests on its own.
+  [ -f "$f" ] || continue
   grep -q 'if resolve-base-conflict.rereview_blocking {' "$f" || fail "$f doesn't read resolve-base-conflict.rereview_blocking"
   if grep -q 'review-aggregator.has_blocking_findings' "$f"; then
     fail "$f still reads review-aggregator, two levels down"
