@@ -1,0 +1,42 @@
+{
+  "checks": [
+    {
+      "name": "build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "lint: sh lint.sh",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "test: sh t1.sh",
+      "seconds": 0,
+      "status": "fail",
+      "summary": "exited 1"
+    },
+    {
+      "name": "test: sh t2.sh",
+      "seconds": 0,
+      "status": "fail",
+      "summary": "exited 2"
+    }
+  ],
+  "context": "FAIL:\n[test: sh t1.sh] exited 1\nCommand: sh t1.sh\nFAILED tests/test_a.py::test_one - AssertionError\nFAILED tests/test_a.py::test_two - AssertionError\nerror: 2 failed\n[test: sh t2.sh] exited 2\nCommand: sh t2.sh\nFailure: widget broke\nPASS: build, lint: sh lint.sh.",
+  "failure_count": 2,
+  "failures": [
+    "test: sh t1.sh",
+    "test: sh t2.sh"
+  ],
+  "fix_checks": "- Compile error: `sh build.sh`\n- Lint error: `sh lint.sh` (limit it to the changed files where the tool allows it)\n- Failing test: `sh t1.sh`, narrowed to that one test (skip it when the runner can't select one)\n- Failing test: `sh t2.sh`, narrowed to that one test (skip it when the runner can't select one)",
+  "leaky": [],
+  "markers": [
+    "has_failures"
+  ],
+  "passed": false,
+  "smokes": [],
+  "tested_sha": "SHA"
+}

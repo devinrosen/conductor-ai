@@ -1,0 +1,31 @@
+{
+  "checks": [
+    {
+      "name": "build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "lint: sh lint.sh",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "test: sh t1.sh",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    }
+  ],
+  "context": "PASS: build, lint: sh lint.sh, test: sh t1.sh.",
+  "failure_count": 0,
+  "failures": [],
+  "fix_checks": "- Compile error: `sh build.sh`\n- Lint error: `sh lint.sh` (limit it to the changed files where the tool allows it)\n- Failing test: `sh t1.sh`, narrowed to that one test (skip it when the runner can't select one)",
+  "leaky": [],
+  "markers": [],
+  "passed": true,
+  "smokes": [],
+  "tested_sha": "SHA"
+}

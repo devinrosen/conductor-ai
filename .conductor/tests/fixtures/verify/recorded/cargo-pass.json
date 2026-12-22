@@ -1,0 +1,39 @@
+{
+  "checks": [
+    {
+      "name": "cargo build",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "cargo clippy -p app",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "no warnings"
+    },
+    {
+      "name": "cargo fmt",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "ok"
+    },
+    {
+      "name": "cargo nextest -p app",
+      "seconds": 0,
+      "status": "pass",
+      "summary": "3 tests run: 3 passed (1 leaky: app tests::spawns), 0 skipped"
+    }
+  ],
+  "context": "PASS: cargo build, cargo clippy -p app, cargo fmt, cargo nextest -p app.",
+  "failure_count": 0,
+  "failures": [],
+  "fix_checks": "- Compile error: `cargo build`\n- Clippy error: `cargo clippy -p <crate> --all-targets -- -D warnings`, for the crate the error is in\n- Failing test: `cargo nextest run -p <crate> <features> <test name>`, with `<features>` the crate's line below (none when it has no line)\n  - app: `--features test-helpers`",
+  "leaky": [
+    "cargo nextest -p app: app tests::spawns"
+  ],
+  "markers": [],
+  "passed": true,
+  "smokes": [],
+  "tested_sha": "SHA"
+}
