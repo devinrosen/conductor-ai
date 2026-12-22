@@ -290,7 +290,7 @@ workflow prepare-merge {
   }
 
   // The record merge-prepared reads (#4216): the prepared head, the newest base commit it
-  // contains and the evidence, as a `## Prepared for merge` section of the PR body. A rejection
+  // contains and the evidence, as a `## Prepared for merge` comment. A rejection
   // at the gate has stopped the run before this.
   script record-prepared {
     run = ".conductor/scripts/record-prepared"

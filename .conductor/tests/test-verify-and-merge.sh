@@ -5348,6 +5348,11 @@ assert_no_stop_marker
 
 # set_body TEXT — the PR body.
 set_body() { jq -c --arg b "$1" '.body = $b' "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"; }
+# set_record TEXT [LOGIN TYPE ASSOC] — the PR's one comment, a prepared record (by a trusted owner by default).
+set_record() {
+  jq -n --arg b "$1" --arg l "${2:-pat}" --arg t "${3:-User}" --arg a "${4:-OWNER}" \
+    '[{id: 301, user: {login: $l, type: $t}, author_association: $a, created_at: "2026-01-02T00:00:00Z", body: $b}]' > "$stub/comments.json"
+}
 run_record() { # [ENV=VAL...]
   run_script record-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
     PR_NUMBER=7 HEAD_SHA="$head" BASE_BRANCH="$BASE" LINKED_ISSUES="1 2" REQUIRED_CHECKS="Clippy,Test" \
@@ -5355,14 +5360,14 @@ run_record() { # [ENV=VAL...]
     PRIOR_CONTEXTS="$PREPARED_CTX" WORKFLOW_RUN_ID=01RUN "$@"
 }
 run_read() { # [ENV=VAL...]
-  run_script read-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 "$@"
+  run_script read-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]" "$@"
 }
 PREPARED_CTX=$(jq -nc --arg out '{"verified":true,"criteria":[{"criterion":"a","status":"pass"},{"criterion":"b","status":"needs_person"}]}' \
   '[{step: "verify-acceptance", markers: [], context: "verified", structured_output: $out}]')
 
-case_begin "record-prepared: writes the section and the markers, and a rerun replaces it (#4216)"
+case_begin "record-prepared: posts the record as a comment, and read-prepared reads it (#4216)"
 sync_case
-set_body $'## Summary\n\nDoes a thing.\n\n## Test plan\n\nnone\n\n<!-- conductor-summary-head: abc1234 -->'
 run_record
 assert_exit 0
 assert_marker prepared
@@ -5370,28 +5375,48 @@ assert_jq ".prepared_head == \"$head\""
 git fetch -q origin
 prepared_base=$(git merge-base HEAD "origin/$BASE")
 assert_jq ".prepared_base == \"$prepared_base\""
-edited=$(cat "$stub/edited")
-for want in "## Summary" "## Prepared for merge" "<!-- conductor:prepared-head $head -->" \
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "the PR body isn't edited"
+posted=$(cat "$stub/comment")
+for want in "## Prepared for merge" "<!-- conductor:prepared-head $head -->" \
   "<!-- conductor:prepared-base $prepared_base -->" "<!-- conductor:prepared-evidence " "1 criteria pass, 1 need a person"; do
-  case "$edited" in *"$want"*) ;; *) fail "the body lacks [$want]: $edited" ;; esac
+  case "$posted" in *"$want"*) ;; *) fail "the comment lacks [$want]: $posted" ;; esac
 done
-assert_eq "<!-- conductor-summary-head: abc1234 -->" "$(printf '%s\n' "$edited" | awk 'NF { l = $0 } END { print l }')" "the last line"
-ev=$(printf '%s\n' "$edited" | sed -n -E 's/^<!-- conductor:prepared-evidence ([^ ]+) -->$/\1/p' | jq -Rr '@base64d')
+ev=$(printf '%s\n' "$posted" | sed -n -E 's/^<!-- conductor:prepared-evidence ([^ ]+) -->$/\1/p' | jq -Rr '@base64d')
 assert_eq '"1 2" "verified" 2 "01RUN"' "$(jq -r '[.linked_issues, .verdict, (.criteria | length), .run_id] | map(tojson) | join(" ")' <<< "$ev")" "the evidence"
-# Again, on the body it wrote: still one section.
-set_body "$edited"
-run_record
-assert_exit 0
-assert_eq "1" "$(grep -c '^## Prepared for merge' "$stub/edited")" "sections"
-assert_eq "1" "$(grep -c '^<!-- conductor:prepared-head ' "$stub/edited")" "prepared-head markers"
-# read-prepared reads what it wrote.
-set_body "$(cat "$stub/edited")"
+# read-prepared reads what it wrote, from a trusted author.
+set_record "$posted"
 run_read
 assert_exit 0
 assert_no_markers
 assert_jq ".prepare_again == \"false\" and .prepared_head == \"$head\" and .head_sha == \"$head\""
 assert_jq ".prepared_base == \"$prepared_base\" and .pr_number == \"7\" and .base_branch == \"$BASE\""
 assert_jq '.linked_issues == "1 2" and .required_checks == "Clippy,Test" and .review_withheld == "false" and .signed_off_sha == "" and .accepted_unverified == "[]"'
+# The review bot's record counts; a stranger's record, or one in the PR body, doesn't (a forgery).
+set_record "$posted" 'conductor-ai-reviewer[bot]' Bot NONE
+run_read
+assert_jq '.prepare_again == "false"'
+set_record "$posted" stranger User NONE
+run_read
+assert_prepare_again not_prepared
+set_record "$posted" 'other[bot]' Bot NONE
+run_read
+assert_prepare_again not_prepared
+echo '[]' > "$stub/comments.json"
+set_body "$posted"
+run_read
+assert_prepare_again not_prepared
+
+case_begin "record-prepared: bad evidence input fails instead of recording less (#4216)"
+sync_case
+run_record ACCEPTED_UNVERIFIED='not json'
+assert_exit 1
+assert_stderr_contains "ACCEPTED_UNVERIFIED is not a JSON array"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+run_record PRIOR_CONTEXTS='[{"step":"verify-acceptance","context":"not json","structured_output":"nope"}]'
+assert_exit 1
+assert_stderr_contains "verify-acceptance report in PRIOR_CONTEXTS can't be read"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
 
 case_begin "record-prepared: a moved head or a dirty tree is refused, and nothing is written (#4216)"
 sync_case
@@ -5399,7 +5424,7 @@ set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
 run_record
 assert_refused
 assert_stderr_contains "is not the verified head"
-assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "edited"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
 sync_case
 echo x > left.txt
 run_record
@@ -5410,14 +5435,14 @@ commit_file "$repo" more.txt more "a follow-up"
 run_record
 assert_refused
 assert_stderr_contains "the branch head moved"
-assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "edited"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
 
 case_begin "record-prepared: a dry run prints the section and edits nothing (#4216)"
 sync_case
 run_record DRY_RUN=true
 assert_exit 0
 assert_stdout_contains "<!-- conductor:prepared-head $head -->"
-assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "edited"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
 
 case_begin "read-prepared: the evidence fields; no record is not_prepared; a draft refuses (#4216)"
 sync_case
@@ -5426,11 +5451,7 @@ prepared_base=$(git merge-base HEAD "origin/$BASE")
 ev=$(jq -nc --arg h "$head" --arg b "$prepared_base" --arg base "$BASE" \
   '{head: $h, base: $b, base_branch: $base, linked_issues: "4", required_checks: "Test", review_withheld: "true",
     signed_off_sha: $h, accepted_unverified: ["c"], asked_person: "true", verdict: "verified", criteria: [], run_id: "01RUN"}')
-set_body "## Summary
-
-x
-
-## Prepared for merge
+set_record "## Prepared for merge
 
 line
 
@@ -5446,12 +5467,12 @@ run_read
 assert_refused
 assert_stderr_contains "draft"
 set_pr '.isDraft = false'
-set_body $'## Summary\n\nx'
+set_record $'## Summary\n\nx'
 run_read
 assert_prepare_again not_prepared
 assert_jq '.prepared_head == ""'
 # A record for another base doesn't count either.
-set_body "<!-- conductor:prepared-head $head -->
+set_record "<!-- conductor:prepared-head $head -->
 <!-- conductor:prepared-base $prepared_base -->
 <!-- conductor:prepared-evidence $(b64 "$(jq -c '.base_branch = "main"' <<< "$ev")") -->"
 run_read

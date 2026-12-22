@@ -33,10 +33,10 @@ workflow merge-prepared {
   }
 
   // The prepared head, the base commit it was prepared against and the evidence, from the PR
-  // body (record-prepared). A PR without them emits prepare_again with reason not_prepared.
+  // comment a trusted author posted (record-prepared). A PR without them emits prepare_again with reason not_prepared.
   script read-prepared {
     run = ".conductor/scripts/read-prepared"
-    env = { DRY_RUN = "{{dry_run}}" }
+    env = { DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }
 
   unless read-prepared.prepare_again {

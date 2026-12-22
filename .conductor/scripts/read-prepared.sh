@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # read-prepared.sh — merge-prepared's first step (#4216): reads what prepare-merge recorded on the
-# PR (record-prepared.sh's `## Prepared for merge` section) so that the merge can go on without
+# PR (record-prepared.sh's `## Prepared for merge` comment, from a trusted author only) so that the merge can go on without
 # verifying again.
 #
 # Finds the open PR of the checked-out branch, as check-pr-ready does, and reads its three hidden
@@ -45,7 +45,7 @@ LIST=$(gh_retry gh pr list --head "${BRANCH}" --state open --json number -q '.[0
 [[ "${LIST}" =~ ^[0-9]+$ ]] || refuse "no open PR for branch ${BRANCH}"
 PR_NUMBER="${LIST}"
 
-PR=$(gh_retry gh pr view "${PR_NUMBER}" --json number,body,isDraft,state,baseRefName,headRefName,headRefOid,url) \
+PR=$(gh_retry gh pr view "${PR_NUMBER}" --json number,isDraft,state,baseRefName,headRefName,headRefOid,url) \
   || fail "could not read PR #${PR_NUMBER}"
 pr() { printf '%s' "${PR}" | jq -r "$1"; }
 [ "$(pr '.state')" = "OPEN" ] || refuse "PR #${PR_NUMBER} is not open"
@@ -64,7 +64,18 @@ case "${HEAD_BRANCH}" in
     fi ;;
 esac
 
-BODY=$(pr '.body // ""' | tr -d '\r')
+# The record is the newest comment from a trusted author (lib-trusted-review.sh) that has a
+# prepared-head marker. The PR body isn't read: whoever can edit the PR could forge a record there.
+# shellcheck source=lib-trusted-review.sh
+source "$(lib_path lib-trusted-review.sh)"
+OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
+  || fail "could not resolve the repository"
+COMMENTS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments") \
+  || fail "could not read the comments of PR #${PR_NUMBER}"
+BODY=$(printf '%s' "${COMMENTS}" | jq -rs --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+  [ .[] | if type == "array" then .[] else . end | objects | select(trusted_author($bots))
+    | select((.body // "") | test("(^|\n)<!-- conductor:prepared-head ")) ] | last | .body // ""' | tr -d '\r') \
+  || fail "could not read the comments of PR #${PR_NUMBER}"
 # marker NAME — the value of the last `<!-- conductor:NAME VALUE -->` line, "" without one.
 marker() {
   printf '%s\n' "${BODY}" | sed -n -E "s/^<!-- conductor:$1 ([^ ]+) -->[[:space:]]*\$/\\1/p" | tail -n 1

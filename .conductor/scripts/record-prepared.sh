@@ -2,8 +2,9 @@
 # record-prepared.sh — prepare-merge's last step (#4216): records on the PR what was prepared, so
 # that merge-prepared, a later step or a later run, can merge it without verifying it again.
 #
-# It writes one `## Prepared for merge` section into the PR body, replacing the one an earlier
-# run wrote, so a new prepare overwrites the record. The section has a line a person reads and
+# It posts one `## Prepared for merge` comment on the PR; read-prepared.sh takes the newest one
+# from a trusted author, so a new prepare overwrites the record. It is a comment, not the PR body,
+# because the body can be edited by anyone who can edit the PR and would let a record be forged. The section has a line a person reads and
 # three hidden markers that read-prepared.sh reads:
 #   <!-- conductor:prepared-head SHA -->      the head that was reviewed, verified and answered for
 #   <!-- conductor:prepared-base SHA -->      the newest base commit that head contains
@@ -23,7 +24,7 @@
 # Env vars: PR_NUMBER, HEAD_SHA, BASE_BRANCH, LINKED_ISSUES, REQUIRED_CHECKS (check-pr-ready's),
 # REVIEW_WITHHELD (check-pr-ready's), SIGNED_OFF_SHA (record-gate-answer's, empty without a
 # sign-off), ACCEPTED_UNVERIFIED and ASKED_PERSON (merge-gate's), PRIOR_CONTEXTS, WORKFLOW_RUN_ID,
-# DRY_RUN (print the section instead of editing the PR). An unfilled `{{...}}` reads as empty.
+# DRY_RUN (print the section instead of posting it). An unfilled `{{...}}` reads as empty.
 #
 # Emits prepared_head and prepared_base, with the marker prepared.
 #
@@ -56,8 +57,9 @@ done
 case "${REVIEW_WITHHELD:=false}" in true | false) ;; *) fail "REVIEW_WITHHELD must be true or false, got '${REVIEW_WITHHELD}'" ;; esac
 case "${ASKED_PERSON:=false}" in true | false) ;; *) fail "ASKED_PERSON must be true or false, got '${ASKED_PERSON}'" ;; esac
 [[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit SHA: '${SIGNED_OFF_SHA}'"
-jq -e 'type == "array"' <<< "${ACCEPTED_UNVERIFIED:-[]}" >/dev/null 2>&1 || ACCEPTED_UNVERIFIED="[]"
 [ -n "${ACCEPTED_UNVERIFIED}" ] || ACCEPTED_UNVERIFIED="[]"
+jq -e 'type == "array"' <<< "${ACCEPTED_UNVERIFIED}" >/dev/null 2>&1 \
+  || fail "ACCEPTED_UNVERIFIED is not a JSON array, so what was accepted unverified can't be recorded: ${ACCEPTED_UNVERIFIED:0:200}"
 
 REDO="run verify-and-merge again to prepare it again"
 LOCAL=$(git rev-parse HEAD) || fail "could not read the local HEAD"
@@ -71,15 +73,20 @@ FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
 PREPARED_BASE=$(git merge-base HEAD "origin/${BASE_BRANCH}" 2>/dev/null) \
   || fail "${HEAD_SHA:0:7} has no common commit with origin/${BASE_BRANCH}"
 
-# The last verification report: its verdict and each criterion's status.
+# The last verification report: its verdict and each criterion's status. A verify-acceptance
+# entry whose report can't be read fails the record; no entry at all (a dry-run smoke) is null.
 REPORT=$(jq -c '
   [ .[]? | select(type == "object" and .step == "verify-acceptance") ] | last
   | if . == null then null else
       [ .structured_output, .context ] | map(strings | try fromjson catch empty | objects) | first
     end
   | if type == "object" then . else null end
-' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || REPORT=null
+' <<< "${PRIOR_CONTEXTS:-[]}" 2>/dev/null) || fail "PRIOR_CONTEXTS is not readable JSON, so the verification report can't be recorded"
 [ -n "${REPORT}" ] || REPORT=null
+if [ "${REPORT}" = "null" ] && jq -e '[ .[]? | select(type == "object" and .step == "verify-acceptance") ] | length > 0' \
+  <<< "${PRIOR_CONTEXTS:-[]}" >/dev/null 2>&1; then
+  fail "the verify-acceptance report in PRIOR_CONTEXTS can't be read, so its verdict can't be recorded"
+fi
 
 EVIDENCE=$(jq -cn --arg head "${HEAD_SHA}" --arg base "${PREPARED_BASE}" --arg branch "${BASE_BRANCH}" \
   --arg issues "${LINKED_ISSUES}" --arg req "${REQUIRED_CHECKS}" --arg withheld "${REVIEW_WITHHELD}" \
@@ -112,7 +119,7 @@ emit() {
 }
 
 if [ "${DRY_RUN}" = "true" ]; then
-  echo "[dry run] would write into the body of PR #${PR_NUMBER}:"
+  echo "[dry run] would post on PR #${PR_NUMBER}:"
   printf '%s\n' "${SECTION}"
   emit "[dry run] ${HEAD_SHA:0:7} would be recorded as prepared against ${BASE_BRANCH} ${PREPARED_BASE:0:7}."
   exit 0
@@ -120,32 +127,21 @@ fi
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
   || fail "could not resolve the repository"
-PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json body,headRefOid,state) \
+PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json headRefOid,state) \
   || fail "could not read PR #${PR_NUMBER}"
 PR_HEAD=$(jq -r '.headRefOid // ""' <<< "${PR}")
 [ "${PR_HEAD}" = "${HEAD_SHA}" ] \
   || refuse "PR #${PR_NUMBER}'s head ${PR_HEAD:0:7} is not the verified head ${HEAD_SHA:0:7}; ${REDO}"
 [ "$(jq -r '.state' <<< "${PR}")" = "OPEN" ] || refuse "PR #${PR_NUMBER} is no longer open"
-BODY=$(jq -r '.body // ""' <<< "${PR}" | tr -d '\r')
 
-# Drop an earlier section (up to the next `## ` heading or a summary-head marker) and any stray
-# prepared marker, then put the section before the summary-head marker, which stays last.
-SUMMARY_MARK=$(printf '%s\n' "${BODY}" | grep -E '^<!-- conductor-summary-head: [0-9a-f]* -->[[:space:]]*$' | tail -n 1 || true)
-BODY=$(printf '%s\n' "${BODY}" | awk '
-  /^## Prepared for merge[[:space:]]*$/ { skip = 1; next }
-  skip && (/^## / || /^<!-- conductor-summary-head: /) { skip = 0 }
-  skip { next }
-  /^<!-- conductor:prepared-(head|base|evidence) / { next }
-  /^<!-- conductor-summary-head: [0-9a-f]* -->[[:space:]]*$/ { next }
-  { print }' | cat -s | awk 'NF { last = NR } { l[NR] = $0 } END { for (i = 1; i <= last; i++) print l[i] }')
-NEW_BODY="${BODY}${BODY:+$'\n\n'}${SECTION}"
-[ -z "${SUMMARY_MARK}" ] || NEW_BODY="${NEW_BODY}"$'\n\n'"${SUMMARY_MARK}"
-
-BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/prepared_body.XXXXXX")
+# The record goes in a comment, not the body: the body can be edited by the PR's author or any
+# collaborator, so a section there could be forged, while read-prepared.sh only trusts a comment
+# whose author is trusted (lib-trusted-review.sh). A newer comment replaces an older one.
+BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/prepared_record.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
-printf '%s\n' "${NEW_BODY}" > "${BODY_FILE}"
+printf '%s\n' "${SECTION}" > "${BODY_FILE}"
 check_text_before_post "${OWNER_REPO}" "${BODY_FILE}" \
-  || refuse "the PR description names a private registered repo (${CHECK_TEXT_MATCHES}); reword it (docs/private-names.md) and ${REDO}"
-gh_retry gh pr edit "${PR_NUMBER}" --repo "${OWNER_REPO}" --body-file "${BODY_FILE}" >/dev/null \
+  || refuse "the prepared record names a private registered repo (${CHECK_TEXT_MATCHES}); reword the PR (docs/private-names.md) and ${REDO}"
+gh_retry gh pr comment "${PR_NUMBER}" --repo "${OWNER_REPO}" --body-file "${BODY_FILE}" >/dev/null \
   || fail "could not record the prepared head on PR #${PR_NUMBER}"
-emit "${HEAD_SHA:0:7} is prepared for merge against ${BASE_BRANCH} ${PREPARED_BASE:0:7}; recorded on PR #${PR_NUMBER}."
+emit "${HEAD_SHA:0:7} is prepared for merge against ${BASE_BRANCH} ${PREPARED_BASE:0:7}; recorded in a comment on PR #${PR_NUMBER}."
