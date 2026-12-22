@@ -618,7 +618,10 @@ otherwise: `verify`, `analyze-lint`, `reanalyze-lint`, `precheck-tests`, `merged
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
-REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed.
+REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed after the new one is posted
+(#4213). The whole review body is checked for private repo names before it is posted
+([docs/private-names.md](../docs/private-names.md)), so a refused body, a check that fails
+closed or a failed post leaves the earlier review standing.
 
 The review is recorded against the commit the reviewers read, not the PR head at submit time
 (#3860). `review-scope.sh` captures it as `review_head` before any reviewer runs, and
