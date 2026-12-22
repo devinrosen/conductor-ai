@@ -10,7 +10,11 @@ conductor_core::isolate_test_home!();
 
 /// Start conductor-web in `home` with `env`, which has to fail. Returns what it says.
 fn refused_start(home: &Path, env: &[(&str, &str)]) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_conductor-web"))
+    // Under a nextest archive (CI's split Test jobs) the compile-time path is the build job's:
+    // nextest's NEXTEST_BIN_EXE_conductor-web names the extracted copy (#4234).
+    let exe = std::env::var_os("NEXTEST_BIN_EXE_conductor-web")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_conductor-web").into());
+    let mut child = Command::new(exe)
         .env_clear()
         .env("CONDUCTOR_HOME", home)
         .env("HOME", home)

@@ -179,11 +179,14 @@ fn wrapper_drains_large_stdin_on_early_exit() {
 // Wrapper + real binary
 // ---------------------------------------------------------------------------
 
+/// The directory of the built `conductor`. Under a nextest archive (CI's split Test jobs) the
+/// compile-time path is the build job's and doesn't exist here: nextest's
+/// `NEXTEST_BIN_EXE_conductor` names the extracted copy (#4234).
 fn real_bin_dir() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_conductor"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
+    let exe = std::env::var_os("NEXTEST_BIN_EXE_conductor")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_conductor")));
+    exe.parent().unwrap().to_path_buf()
 }
 
 fn session_start(cwd: &str) -> Vec<u8> {
