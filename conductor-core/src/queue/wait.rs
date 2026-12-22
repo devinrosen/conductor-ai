@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(s.items[0].run_lag(), None);
         assert_eq!(status_lag(&f, "alpha#1"), None);
         let text = format_queue_wait(&s);
-        assert!(text.contains("left to run: alpha#1 (gated)\n"), "{text}");
+        assert!(text.contains("left to run: alpha#1 (running)\n"), "{text}");
         assert!(!text.contains("runs ended"), "{text}");
     }
 
