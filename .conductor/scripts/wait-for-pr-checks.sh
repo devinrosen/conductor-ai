@@ -25,6 +25,12 @@
 #   Two finished reads in a row must show the same checks, because a job that needs another one
 #   registers only when that one ends. An unreadable list fails the step. With `[ci] pr_checks =
 #   false` it doesn't wait for these checks and reports them as they are.
+#
+# ON_FAIL (refuse or report, default refuse; #4216): with report, a failing or cancelled required
+# check, or the timeout while required checks still run, doesn't refuse. It emits the marker
+# checks_failed and failed_checks (the comma-separated names) and exits 0, so that merge-prepared
+# can end with "prepare again" instead of a stop. Unreadable gh output, a bad input and a PR head
+# that never matches the local head still fail or refuse as before.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -68,11 +74,25 @@ case "${WAIT_ALL_CHECKS:=false}" in
   true|false) ;;
   *) fail "WAIT_ALL_CHECKS must be true or false, got '${WAIT_ALL_CHECKS}'" ;;
 esac
+ON_FAIL=$(clean ON_FAIL)
+case "${ON_FAIL:=refuse}" in
+  refuse|report) ;;
+  *) fail "ON_FAIL must be refuse or report, got '${ON_FAIL}'" ;;
+esac
 
 emit() { # CONTEXT [CHECK_RESULTS_JSON]
   jq -n --arg c "$1" --argjson r "${2:-null}" \
     '{markers: ["checks_green"], context: $c} + (if $r == null then {} else {check_results: $r} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+}
+
+# checks_failed NAMES REASON — a required check failed or didn't finish: refuse, or with
+# ON_FAIL=report emit checks_failed and failed_checks and exit 0.
+checks_failed() {
+  [ "${ON_FAIL}" = "report" ] || refuse "$2"
+  jq -n --arg c "$2" --arg f "$1" '{markers: ["checks_failed"], context: $c, failed_checks: $f}' \
+    | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+  exit 0
 }
 
 if [ "${DRY_RUN}" = "true" ]; then
@@ -153,7 +173,7 @@ while :; do
   else
     read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
     FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
-    [ -z "${FAILING}" ] || refuse "required check failing on ${SHORT}: ${FAILING}"
+    [ -z "${FAILING}" ] || checks_failed "${FAILING}" "required check failing on ${SHORT}: ${FAILING}"
     # Pending: reported not passing, or named before the merge and not passing yet.
     WAITING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket != "pass" and .bucket != "skipping") | .name] | join(", ")')
     PASSED=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pass" or .bucket == "skipping") | .name] | join("\n")')
@@ -209,7 +229,7 @@ while :; do
       ALL=$(describe_all) || fail "could not parse the checks of PR #${PR_NUMBER}"
       # A required check can have been re-run since the read above.
       FAILING=$(field '.required_failing')
-      [ -z "${FAILING}" ] || refuse "required check failing on ${SHORT}: ${FAILING}"
+      [ -z "${FAILING}" ] || checks_failed "${FAILING}" "required check failing on ${SHORT}: ${FAILING}"
       LAST=$(field '.required_waiting')
       if [ -z "${LAST}" ]; then
         ACCEPT=false
@@ -224,7 +244,7 @@ while :; do
         fi
       fi
     fi
-    ${TIMED_OUT} && refuse "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}"
+    ${TIMED_OUT} && checks_failed "${LAST}" "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}"
   fi
   sleep "${POLL_INTERVAL}"
 done

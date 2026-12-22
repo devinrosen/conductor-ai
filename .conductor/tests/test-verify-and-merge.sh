@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, acceptance-fix.sh and squash-merge.sh end to end against a stub gh (#3407), the env of verify-and-merge's block for a conflict at the start (#3869), its one fix after a failed verification with its child workflows (#3876), and its wait for still-running checks after verify-acceptance, with post-verification reading the report from prior_contexts (#4187).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, acceptance-fix.sh, squash-merge.sh, and since #4216 record-prepared.sh, read-prepared.sh, prepared-outcome.sh, post-prepared.sh and stop-prepare-again.sh, end to end against a stub gh (#3407), the env of verify-and-merge's block for a conflict at the start (#3869), its one fix after a failed verification with its child workflows (#3876), and its wait for still-running checks after verify-acceptance, with post-verification reading the report from prior_contexts (#4187). Since #4216 those blocks live in prepare-merge, and merge-prepared and the verify-and-merge wrapper have structural checks of their own.
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -4245,7 +4245,8 @@ assert_stderr_contains "the fix changes pipeline or CI files (.conductor/scripts
 case_begin "acceptance-fix check: a file that verifies or merges the PR stops, also one changed back (#3876)"
 for f in .conductor/verify-recipe.md .conductor/agents/verify-acceptance.md .conductor/schemas/verify-acceptance.yaml \
   .conductor/scripts/post-verification.sh .conductor/scripts/lib-criteria.sh .conductor/scripts/merge-gate.sh \
-  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf .conductor/verify.toml \
+  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf .conductor/workflows/prepare-merge.wf \
+  .conductor/workflows/merge-prepared.wf .conductor/scripts/record-prepared.sh .conductor/verify.toml \
   .conductor/scripts/lib-path.sh .conductor/scripts/lib-pr-checks.sh .github/workflows/ci.yml; do
   sync_case
   commit_file "$repo" "$f" weaker "fix: $f"
@@ -5101,8 +5102,10 @@ grep -qF 'Never suggest writing, editing or deferring anything under a `## Decis
 grep -qF 'never advise writing or editing a `## Decisions` section' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
   || fail "the verify-acceptance brief doesn't say never to advise a ## Decisions section"
 
-case_begin "verify-and-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+# Since #4216 these blocks are in prepare-merge, verify-and-merge's first part: the structural checks
+# read it instead of verify-and-merge, which now only calls prepare-merge and merge-prepared.
+case_begin "prepare-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   # The template is not in the pipeline base.
   [ -f "$wf" ] || continue
   block=$(awk '/^  if check-pr-ready\.base_conflicts \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
@@ -5125,7 +5128,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
     case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
   done
 done
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   block=$(awk '/^  if check-pr-ready\.needs_rereview \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
   grep -qF 'scope = "{{rereview_scope}}"' <<< "$block" || fail "$wf: review-pr doesn't take check-pr-ready's rereview_scope (#4141)"
@@ -5138,8 +5141,8 @@ grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf 
 grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
 grep -q 'scope = "full"' "$child" || fail "resolve-base-conflict.wf doesn't review the whole PR"
 
-case_begin "verify-and-merge: one fix after a failed verification, in its own block (#3876)"
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+case_begin "prepare-merge: one fix after a failed verification, in its own block (#3876)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   grep -qE '^    auto_fix default = "true"$' "$wf" || fail "$wf: no auto_fix input defaulting to true"
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
@@ -5167,8 +5170,11 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   done
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
-grep -q 'version: "1.15.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
-  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.15.0"
+# 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0.
+for tv in verify-and-merge:2.0.0 prepare-merge:1.0.0 merge-prepared:1.0.0; do
+  t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
+  grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
+done
 fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
 [ -f "$fix" ] || fail "no fix-failed-verification.wf"
 order=$(grep -oE '^ +(call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
@@ -5178,13 +5184,15 @@ skipped=$(awk '/^  unless check-acceptance-fix\.accept_unverified \{/ { p = 1 } 
 order=$(printf '%s\n' "$skipped" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
 assert_eq "verify push-acceptance-fix review-pr" "$order" "fix-failed-verification's steps skipped for accept_unverified"
 grep -q 'FIRST_VERIFICATION = "{{first_verification}}"' "$fix" || fail "fix-failed-verification.wf doesn't pass FIRST_VERIFICATION"
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   for step in record-rejection record-approval; do
     env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$wf")
     case "$env_line" in *'ACCEPTED_UNVERIFIED = "{{accepted_unverified}}"'*) ;; *) fail "$wf: $step doesn't pass ACCEPTED_UNVERIFIED" ;; esac
   done
-  grep -qE '^        accepted_unverified = "\{\{accepted_unverified\}\}"$' "$wf" || fail "$wf: reverify-resolved-base doesn't get accepted_unverified"
+  # Before #4216 this also checked that reverify-resolved-base got accepted_unverified: the
+  # conflict after the gate is no longer resolved in the run but prepared again, so neither
+  # part calls reverify-resolved-base. Its own file is still checked below.
 done
 resolved="$REPO_ROOT/.conductor/workflows/reverify-resolved-base.wf"
 grep -qE '^    accepted_unverified default = "\[\]"$' "$resolved" || fail "reverify-resolved-base.wf has no accepted_unverified input"
@@ -5205,8 +5213,8 @@ done
 grep -q '{{#if first_verification}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
   || fail "the verify-acceptance brief has no earlier-report section"
 
-case_begin "verify-and-merge: path-triggered suites after a base merge (#3980)"
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+case_begin "prepare-merge: path-triggered suites after a base merge (#3980)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   step=$(awk '/^  script merged-suites \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
   for want in 'MERGED_FROM = "{{merged_from}}"' 'HEAD_SHA = "{{head_sha}}"' 'ON_FAIL = "report"' 'timeout = '; do
@@ -5220,14 +5228,25 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   if grep -qE '^  call verify-acceptance' "$wf"; then fail "$wf: verify-acceptance runs outside the unless"; fi
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'SUITE_REPORT = "{{suite_report}}"'*) ;; *) fail "$wf: post-verification doesn't pass SUITE_REPORT" ;; esac
-  synced=$(awk '/^  if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  order=$(printf '%s\n' "$synced" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "wait-for-synced-checks synced-suites" "$order" "$wf: the base_synced block's steps"
-  for want in 'MERGED_FROM = "{{synced_from}}"' 'ON_FAIL = "stop"'; do
-    grep -qF "$want" <<< "$synced" || fail "$wf: synced-suites lacks $want"
-  done
   grep -qE '^          suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
-  grep -qE '^        suites_from   = "\{\{synced_from\}\}"$' "$wf" || fail "$wf: reverify-resolved-base doesn't get suites_from"
+  # Before #4216 the reverify-resolved-base call got suites_from = "{{synced_from}}" here; the
+  # conflict after the gate now sends the PR back to be prepared again, so nothing calls it.
+done
+# The base merged after the gate: merge-prepared's base_synced block (#4216). It used to be
+# wait-for-synced-checks and synced-suites with ON_FAIL = "stop" in verify-and-merge; the ticket
+# moves it to merge-prepared, which runs the suites, verify and the CI wait, and a failure is
+# prepare_again (ON_FAIL = "report"), not a stop.
+for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conductor-core/templates/merge-prepared.wft"; do
+  [ -f "$wf" ] || continue
+  synced=$(awk '/^    if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  order=$(printf '%s\n' "$synced" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "merged-base-suites verify wait-for-merged-checks" "$order" "$wf: the base_synced block's steps"
+  suites=$(printf '%s\n' "$synced" | awk '/script merged-base-suites/ { p = 1 } p && /env *=/ { print; exit }')
+  for want in 'MERGED_FROM = "{{synced_from}}"' 'ON_FAIL = "report"' 'HEAD_SHA = "{{head_sha}}"'; do
+    grep -qF "$want" <<< "$suites" || fail "$wf: merged-base-suites lacks $want"
+  done
+  checks=$(printf '%s\n' "$synced" | awk '/script wait-for-merged-checks/ { p = 1 } p && /env *=/ { print; exit }')
+  grep -qF 'ON_FAIL = "report"' <<< "$checks" || fail "$wf: wait-for-merged-checks doesn't report"
 done
 for pair in "reverify-acceptance-fix fixed-suites post-fixed-verification" "reverify-resolved-base resolved-suites post-resolved-verification"; do
   set -- $pair
@@ -5243,8 +5262,8 @@ grep -q '{{#if suites_passed}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.
   || fail "the verify-acceptance brief has no section for the suites that passed"
 
 
-case_begin "verify-and-merge: the wait for still-running checks comes after verify-acceptance (#4187)"
-for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+case_begin "prepare-merge: the wait for still-running checks comes after verify-acceptance (#4187)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
   block=$(awk '/^  if check-pr-ready\.checks_pending \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
   if [ -z "$block" ]; then
@@ -5267,7 +5286,394 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-grep -qF 'verify-and-merge v1.15.0' "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" \
-  || fail "verify-and-merge.wf isn't generated from template 1.15.0"
+for tv in verify-and-merge:2.0.0 prepare-merge:1.0.0 merge-prepared:1.0.0; do
+  grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
+    || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
+done
+
+# --- verify-and-merge in two parts: prepare-merge and merge-prepared (#4216) ---
+
+case_begin "wait: ON_FAIL=report: a failing check or the timeout is reported, not refused (#4216)"
+new_case
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_FAIL=report
+assert_exit 0
+assert_marker checks_failed
+assert_jq '.failed_checks == "Test"'
+rm -f "$stub/checks.n"
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stop_marker
+new_case
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+run_wait REQUIRED_CHECKS="Clippy,Test" ON_FAIL=report WAIT_TIMEOUT=0
+assert_exit 0
+assert_marker checks_failed
+assert_jq '.failed_checks == "Test"'
+run_wait ON_FAIL=sometimes
+assert_exit 1
+assert_stderr_contains "ON_FAIL must be refuse or report"
+assert_no_stop_marker
+
+# assert_prepare_again REASON — sync-base, read-prepared or prepared-outcome said prepare again.
+assert_prepare_again() {
+  assert_exit 0
+  assert_marker prepare_again
+  assert_jq ".prepare_again == \"true\" and .reason == \"$1\""
+}
+
+case_begin "sync-base PREPARE_AGAIN: unchanged base does nothing; a clean merge is base_synced (#4216)"
+sync_case
+run_sync PREPARE_AGAIN=true
+assert_exit 0
+assert_no_markers
+assert_jq ".head_sha == \"$head\""
+assert_nothing_merged
+base_commit base.txt
+run_sync PREPARE_AGAIN=true
+assert_exit 0
+assert_jq '.markers == ["base_synced"]'
+assert_jq ".synced_from == \"$head\""
+assert_pushed
+
+case_begin "sync-base PREPARE_AGAIN: a conflict is prepare_again with the files, and nothing is pushed (#4216)"
+sync_case
+base_commit shared.txt
+run_sync PREPARE_AGAIN=true
+assert_prepare_again conflict
+assert_jq '.files == "shared.txt"'
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+
+case_begin "sync-base PREPARE_AGAIN: a hand-edited base merge is prepare_again, conflict (#4216)"
+sync_case
+base_commit shared.txt
+merge_base "by hand"
+push_head
+run_sync PREPARE_AGAIN=true
+assert_prepare_again conflict
+assert_jq '.files | contains("shared.txt")'
+
+case_begin "sync-base PREPARE_AGAIN: a new commit or a rebased head is prepare_again, head_moved (#4216)"
+sync_case
+commit_file "$repo" more.txt more "a follow-up"
+push_head
+run_sync PREPARE_AGAIN=true
+assert_prepare_again head_moved
+assert_context_contains "new commits since it was prepared"
+sync_case
+git commit -q --amend -m "feature: reworded"
+push_head
+run_sync PREPARE_AGAIN=true
+assert_prepare_again head_moved
+assert_context_contains "rebased or force-pushed"
+run_sync PREPARE_AGAIN=maybe
+assert_exit 1
+assert_no_stop_marker
+
+# set_body TEXT — the PR body.
+set_body() { jq -c --arg b "$1" '.body = $b' "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"; }
+# set_record TEXT [LOGIN TYPE ASSOC] — the PR's one comment, a prepared record (by a trusted owner by default).
+set_record() {
+  jq -n --arg b "$1" --arg l "${2:-pat}" --arg t "${3:-User}" --arg a "${4:-OWNER}" \
+    '[{id: 301, user: {login: $l, type: $t}, author_association: $a, created_at: "2026-01-02T00:00:00Z", body: $b}]' > "$stub/comments.json"
+}
+run_record() { # [ENV=VAL...]
+  run_script record-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    PR_NUMBER=7 HEAD_SHA="$head" BASE_BRANCH="$BASE" LINKED_ISSUES="1 2" REQUIRED_CHECKS="Clippy,Test" \
+    REVIEW_WITHHELD=false SIGNED_OFF_SHA= ACCEPTED_UNVERIFIED='[]' ASKED_PERSON=true \
+    PRIOR_CONTEXTS="$PREPARED_CTX" WORKFLOW_RUN_ID=01RUN "$@"
+}
+run_read() { # [ENV=VAL...]
+  run_script read-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]" "$@"
+}
+PREPARED_CTX=$(jq -nc --arg out '{"verified":true,"criteria":[{"criterion":"a","status":"pass"},{"criterion":"b","status":"needs_person"}]}' \
+  '[{step: "verify-acceptance", markers: [], context: "verified", structured_output: $out}]')
+
+case_begin "record-prepared: posts the record as a comment, and read-prepared reads it (#4216)"
+sync_case
+run_record
+assert_exit 0
+assert_marker prepared
+assert_jq ".prepared_head == \"$head\""
+git fetch -q origin
+prepared_base=$(git merge-base HEAD "origin/$BASE")
+assert_jq ".prepared_base == \"$prepared_base\""
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "the PR body isn't edited"
+posted=$(cat "$stub/comment")
+for want in "## Prepared for merge" "<!-- conductor:prepared-head $head -->" \
+  "<!-- conductor:prepared-base $prepared_base -->" "<!-- conductor:prepared-evidence " "1 criteria pass, 1 need a person"; do
+  case "$posted" in *"$want"*) ;; *) fail "the comment lacks [$want]: $posted" ;; esac
+done
+ev=$(printf '%s\n' "$posted" | sed -n -E 's/^<!-- conductor:prepared-evidence ([^ ]+) -->$/\1/p' | jq -Rr '@base64d')
+assert_eq '"1 2" "verified" 2 "01RUN"' "$(jq -r '[.linked_issues, .verdict, (.criteria | length), .run_id] | map(tojson) | join(" ")' <<< "$ev")" "the evidence"
+# read-prepared reads what it wrote, from a trusted author.
+set_record "$posted"
+run_read
+assert_exit 0
+assert_no_markers
+assert_jq ".prepare_again == \"false\" and .prepared_head == \"$head\" and .head_sha == \"$head\""
+assert_jq ".prepared_base == \"$prepared_base\" and .pr_number == \"7\" and .base_branch == \"$BASE\""
+assert_jq '.linked_issues == "1 2" and .required_checks == "Clippy,Test" and .review_withheld == "false" and .signed_off_sha == "" and .accepted_unverified == "[]"'
+# The review bot's record counts; a stranger's record, or one in the PR body, doesn't (a forgery).
+set_record "$posted" 'conductor-ai-reviewer[bot]' Bot NONE
+run_read
+assert_jq '.prepare_again == "false"'
+set_record "$posted" stranger User NONE
+run_read
+assert_prepare_again not_prepared
+set_record "$posted" 'other[bot]' Bot NONE
+run_read
+assert_prepare_again not_prepared
+echo '[]' > "$stub/comments.json"
+set_body "$posted"
+run_read
+assert_prepare_again not_prepared
+
+case_begin "record-prepared: bad evidence input fails instead of recording less (#4216)"
+sync_case
+run_record ACCEPTED_UNVERIFIED='not json'
+assert_exit 1
+assert_stderr_contains "ACCEPTED_UNVERIFIED is not a JSON array"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+run_record PRIOR_CONTEXTS='[{"step":"verify-acceptance","context":"not json","structured_output":"nope"}]'
+assert_exit 1
+assert_stderr_contains "verify-acceptance report in PRIOR_CONTEXTS can't be read"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+
+case_begin "record-prepared: a moved head or a dirty tree is refused, and nothing is written (#4216)"
+sync_case
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_record
+assert_refused
+assert_stderr_contains "is not the verified head"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+sync_case
+echo x > left.txt
+run_record
+assert_refused
+assert_stderr_contains "uncommitted changes"
+rm left.txt
+commit_file "$repo" more.txt more "a follow-up"
+run_record
+assert_refused
+assert_stderr_contains "the branch head moved"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+
+case_begin "record-prepared: a dry run prints the section and edits nothing (#4216)"
+sync_case
+run_record DRY_RUN=true
+assert_exit 0
+assert_stdout_contains "<!-- conductor:prepared-head $head -->"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment"
+
+case_begin "read-prepared: the evidence fields; no record is not_prepared; a draft refuses (#4216)"
+sync_case
+git fetch -q origin
+prepared_base=$(git merge-base HEAD "origin/$BASE")
+ev=$(jq -nc --arg h "$head" --arg b "$prepared_base" --arg base "$BASE" \
+  '{head: $h, base: $b, base_branch: $base, linked_issues: "4", required_checks: "Test", review_withheld: "true",
+    signed_off_sha: $h, accepted_unverified: ["c"], asked_person: "true", verdict: "verified", criteria: [], run_id: "01RUN"}')
+set_record "## Prepared for merge
+
+line
+
+<!-- conductor:prepared-head $head -->
+<!-- conductor:prepared-base $prepared_base -->
+<!-- conductor:prepared-evidence $(b64 "$ev") -->"
+run_read
+assert_exit 0
+assert_jq ".prepare_again == \"false\" and .prepared_head == \"$head\" and .signed_off_sha == \"$head\""
+assert_jq '.linked_issues == "4" and .required_checks == "Test" and .review_withheld == "true" and .accepted_unverified == "[\"c\"]"'
+set_pr '.isDraft = true'
+run_read
+assert_refused
+assert_stderr_contains "draft"
+set_pr '.isDraft = false'
+set_record $'## Summary\n\nx'
+run_read
+assert_prepare_again not_prepared
+assert_jq '.prepared_head == ""'
+# A record for another base doesn't count either.
+set_record "<!-- conductor:prepared-head $head -->
+<!-- conductor:prepared-base $prepared_base -->
+<!-- conductor:prepared-evidence $(b64 "$(jq -c '.base_branch = "main"' <<< "$ev")") -->"
+run_read
+assert_prepare_again not_prepared
+# A dry run without a record goes on with the PR head.
+set_body $'## Summary\n\nx'
+run_read DRY_RUN=true
+assert_exit 0
+assert_no_markers
+assert_jq ".prepared_head == \"$head\" and .head_sha == \"$head\""
+
+# step_ctx STEP MARKERS_JSON [OUTPUT_JSON] — one prior_contexts entry.
+step_ctx() {
+  local o="${3:-}"
+  [ -n "$o" ] || o='{}'
+  jq -nc --arg s "$1" --argjson m "$2" --arg o "$o" '{step: $s, markers: $m, context: ($s + " ran"), structured_output: $o}'
+}
+run_outcome() { # ENTRY...
+  run_script prepared-outcome.sh PRIOR_CONTEXTS="$(printf '%s\n' "$@" | jq -sc .)"
+}
+READ_OK=$(step_ctx read-prepared '[]' '{"prepare_again":"false"}')
+
+case_begin "prepared-outcome: an unchanged base merges, without verify (#4216)"
+run_outcome "$READ_OK" "$(step_ctx sync-base '[]')"
+assert_exit 0
+assert_no_markers
+assert_jq '.prepare_again == "false" and .reason == "" and .base_moved == "false"'
+# A failure before the last read-prepared (an earlier run, or prepare's own verify) doesn't count.
+run_outcome "$(step_ctx verify '["has_failures"]')" "$READ_OK" "$(step_ctx sync-base '[]')"
+assert_no_markers
+
+case_begin "prepared-outcome: a moved base that passes merges (#4216)"
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" "$(step_ctx merged-base-suites '[]')" \
+  "$(step_ctx verify '[]' '{"checks":[{"name":"cargo test","status":"pass"}]}')" "$(step_ctx wait-for-merged-checks '["checks_green"]')"
+assert_exit 0
+assert_no_markers
+assert_jq '.prepare_again == "false" and .base_moved == "true"'
+
+case_begin "prepared-outcome: a failure after the base moved is failed_after_base, with the checks (#4216)"
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" "$(step_ctx merged-base-suites '[]')" \
+  "$(step_ctx verify '["has_failures"]' '{"checks":[{"name":"cargo build","status":"pass"},{"name":"cargo test","status":"fail"}]}')" \
+  "$(step_ctx wait-for-merged-checks '["checks_failed"]' '{"failed_checks":"Test, Clippy"}')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "cargo test, Test, Clippy" and .base_moved == "true"'
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" \
+  "$(step_ctx merged-base-suites '["suites_failed"]' "$(jq -nc '{suite_report: ({checks: [{command: "suite-a", result: "fail"}]} | tojson)}')")"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "suite-a"'
+run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" "$(step_ctx wait-for-merged-checks '["checks_failed"]' '{"failed_checks":"Test"}')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "Test"'
+
+case_begin "prepared-outcome: sync-base's and read-prepared's reasons pass on (#4216)"
+run_outcome "$READ_OK" "$(step_ctx sync-base '["prepare_again"]' '{"reason":"conflict","files":"shared.txt"}')"
+assert_prepare_again conflict
+assert_jq '.files == "shared.txt"'
+run_outcome "$(step_ctx read-prepared '["prepare_again"]' '{"reason":"not_prepared"}')"
+assert_prepare_again not_prepared
+run_script prepared-outcome.sh PRIOR_CONTEXTS='{{prior_contexts}}'
+assert_exit 1
+assert_no_stop_marker
+
+run_post() { # [ENV=VAL...]
+  run_script post-prepared.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    PR_NUMBER=7 HEAD_SHA="$head" PREPARED_HEAD="$head" BASE_BRANCH="$BASE" BASE_MOVED=false WORKFLOW_RUN_ID=01RUN "$@"
+}
+
+case_begin "post-prepared: posts the merge verification once (#4216)"
+sync_case
+run_post
+assert_exit 0
+assert_commented yes
+grep -qF "merging \`${head:0:7}\`." "$stub/comment" || fail "the comment doesn't name the head: $(cat "$stub/comment")"
+grep -qF "<!-- conductor-prepared-merge head=$head -->" "$stub/comment" || fail "the comment has no marker"
+jq -nc --arg b "$(cat "$stub/comment")" '[{body: $b, user: {login: "bot"}, author_association: "MEMBER"}]' > "$stub/comments.json"
+rm "$stub/comment"
+run_post
+assert_exit 0
+assert_commented no
+rm "$stub/comments.json"
+run_post BASE_MOVED=true
+assert_exit 0
+grep -qF "was merged without conflict; verify passed on it" "$stub/comment" || fail "the comment doesn't say the base moved: $(cat "$stub/comment")"
+rm "$stub/comment"
+run_post DRY_RUN=true
+assert_exit 0
+assert_commented no
+
+case_begin "stop-prepare-again: a stop for each reason, never a sign-off request (#4216)"
+for r in conflict failed_after_base head_moved not_prepared other; do
+  run_script stop-prepare-again.sh REASON="$r" FILES="shared.txt" CHECKS="Test" PR_NUMBER=7 BASE_BRANCH="$BASE"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "run verify-and-merge again to prepare it again"
+  case "$STDERR" in *"a person must approve"* | "verify-and-merge:"*) fail "$r: reads as a sign-off request or an error: $STDERR" ;; esac
+done
+run_script stop-prepare-again.sh REASON=conflict FILES="a.txt, b.txt" PR_NUMBER=7 BASE_BRANCH="$BASE"
+assert_stderr_contains "$BASE moved and conflicts with the branch in: a.txt, b.txt"
+run_script stop-prepare-again.sh REASON=failed_after_base CHECKS="cargo test" PR_NUMBER=7 BASE_BRANCH="$BASE"
+assert_stderr_contains "$BASE moved and the merged head fails: cargo test"
+
+# wf_body FILE — the workflow of a .wf or .wft file without its comments (and a template's
+# front matter), so a hint or a comment that names a step or a gate doesn't count.
+wf_body() { awk '/^workflow / { p = 1 } p && !/^ *\/\// { print }' "$1"; }
+# steps_of TEXT — the names of the steps in TEXT, in order.
+steps_of() { printf '%s\n' "$1" | grep -oE '(call workflow|call|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -; }
+
+case_begin "merge-prepared: an unchanged base merges without verify; a moved one runs verify, never verify-acceptance (#4216)"
+for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conductor-core/templates/merge-prepared.wft"; do
+  [ -f "$wf" ] || continue
+  assert_eq "read-prepared sync-base merged-base-suites verify wait-for-merged-checks prepared-outcome post-prepared squash-merge" \
+    "$(steps_of "$(wf_body "$wf")")" "$wf: the steps"
+  # verify runs only when sync-base merged a moved base.
+  assert_eq "1" "$(grep -cE '^ +script verify \{' "$wf")" "$wf: verify steps"
+  synced=$(awk '/^    if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  grep -qE '^      script verify \{' <<< "$synced" || fail "$wf: verify isn't in the base_synced block"
+  outer=$(awk '/^  unless read-prepared\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  assert_eq "sync-base merged-base-suites verify wait-for-merged-checks" "$(steps_of "$outer")" "$wf: the steps skipped without a record"
+  sync=$(awk '/script sync-base \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  for want in 'PREPARE_AGAIN = "true"' 'HEAD_SHA = "{{prepared_head}}"' 'ASKED = "true"'; do
+    case "$sync" in *"$want"*) ;; *) fail "$wf: sync-base lacks $want" ;; esac
+  done
+  merge=$(awk '/^  unless prepared-outcome\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  assert_eq "post-prepared squash-merge" "$(steps_of "$merge")" "$wf: the steps skipped for prepare_again"
+  if grep -qE 'verify-acceptance|call workflow|^ +gate |^ +call ' <<< "$(wf_body "$wf")"; then fail "$wf calls a workflow, an agent or a gate"; fi
+done
+
+case_begin "verify-and-merge: calls prepare-merge with every input, then merge-prepared, and stops to prepare again (#4216)"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  assert_eq "prepare-merge merge-prepared stop-prepare-again" "$(steps_of "$(wf_body "$wf")")" "$wf: the steps"
+  for i in confirm auto_rereview wait_for_checks sign_off ask_sign_off auto_fix; do
+    grep -qE "^    ${i} (boolean|default)" "$wf" || fail "$wf: no $i input"
+    grep -qE "^      ${i} += \"\\{\\{${i}\\}\\}\"$" "$wf" || fail "$wf: prepare-merge doesn't get $i"
+  done
+  grep -qE '^  if prepared-outcome\.prepare_again \{' "$wf" || fail "$wf: doesn't stop on prepare_again"
+done
+
+# closure_files FILE — FILE and the .conductor/workflows file of every workflow it calls,
+# directly or through a callee (optional hooks too, when the repo has them), one per line.
+closure_files() { # FILE...
+  local todo="$*" seen=" " f c
+  while [ -n "${todo// /}" ]; do
+    todo="${todo# }"
+    f="${todo%% *}"
+    todo="${todo#"$f"}"
+    case "$seen" in *" $f "*) continue ;; esac
+    seen="$seen$f "
+    [ -f "$f" ] || continue
+    printf '%s\n' "$f"
+    for c in $(wf_body "$f" | grep -oE '^ *call workflow [a-z0-9-]+' | awk '{ print $NF }'); do
+      todo="$todo $REPO_ROOT/.conductor/workflows/$c.wf"
+    done
+  done
+}
+gates_in() { grep -lE '^ *gate [a-z_]+' "$@" 2>/dev/null; }
+
+case_begin "every person gate is in prepare-merge, none in merge-prepared (#4216)"
+for kind in wf wft; do
+  if [ "$kind" = wf ]; then dir="$REPO_ROOT/.conductor/workflows"; else dir="$REPO_ROOT/conductor-core/templates"; fi
+  [ -f "$dir/merge-prepared.$kind" ] || continue
+  merge=$(closure_files "$dir/merge-prepared.$kind")
+  # shellcheck disable=SC2086
+  [ -z "$(gates_in $merge)" ] || fail "merge-prepared.$kind reaches a gate: $(gates_in $merge | tr '\n' ' ')"
+  for f in $merge; do
+    if grep -qE '^ *call workflow iterate-pr' "$f"; then fail "merge-prepared.$kind reaches iterate-pr through $f"; fi
+  done
+  # A template's callees are the repo's workflows, prepare-merge.wf among them.
+  prepare=$(closure_files "$dir/prepare-merge.$kind" "$REPO_ROOT/.conductor/workflows/prepare-merge.wf")
+  grep -qE '^ *gate human_review \{' "$dir/prepare-merge.$kind" || fail "prepare-merge.$kind has no human_review gate"
+  if grep -qE '^ *gate ' "$dir/verify-and-merge.$kind"; then fail "verify-and-merge.$kind has a gate of its own"; fi
+  # shellcheck disable=SC2086
+  for f in $(gates_in $(closure_files "$dir/verify-and-merge.$kind")); do
+    grep -qxF "$f" <<< "$prepare" || fail "$f has a gate outside prepare-merge.$kind's calls"
+  done
+done
 
 finish
