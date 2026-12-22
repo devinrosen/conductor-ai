@@ -9,13 +9,23 @@
 //! | Stage    | Cargo mode | Command mode |
 //! |----------|------------|--------------|
 //! | `lint`   | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
-//! | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
-//! | `test`   | `cargo nextest -p <crate>` (with `-E <filter>` for a `[path_tests]` crate), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
+//! | `build`  | `test targets compile`, `pending snapshots`, `cargo build` (only `--bin <X>` for validate and the smokes, or when nothing else compiles), `conductor workflow validate` | `build`, validate |
+//! | `test`   | `cargo nextest -p <crate>` (run as `--workspace -E 'package(<crate>)'`), `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
 //! | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` |
 //!
-//! A crate the plan runs with a `[path_tests]` filter (#4204) gets `cargo nextest run -p <crate>
-//! -E <filter> --no-tests=fail` (a filter matching no test is stale config, not a pass), its
-//! check's summary ends `(filtered: -E '<filter>')`, and it gets no clippy check.
+//! Compiling once (#4205): when the change tests crates (or is a Rust change), `test targets
+//! compile` (`cargo test --workspace --no-run` with [`VerifyConfig::workspace_features_args`])
+//! is the build stage's compile check, and the snapshot run, nextest and the flaky reruns use
+//! the same `--workspace` resolution and features, so they reuse its build instead of
+//! compiling again. nextest keeps one call per crate, `-E 'package(<crate>)'`, recorded as
+//! `cargo nextest -p <crate>`. `cargo build` runs only for what the tests don't build: `cargo
+//! build --bin <X>` before validate and the smokes when the configured conductor is `cargo run
+//! … --bin <X>`, or the whole workspace when nothing else compiled the code (a
+//! `[[test_when]]`-only change, validate with an installed conductor).
+//!
+//! A crate the plan runs with a `[path_tests]` filter (#4204) gets `-E 'package(<crate>) &
+//! (<filter>)'` and `--no-tests=fail` (a filter matching no test is stale config, not a pass),
+//! its check's summary ends `(filtered: -E '<filter>')`, and it gets no clippy check.
 //!
 //! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
 //! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
@@ -35,10 +45,11 @@
 //! as a stage that ran. Failures, dirty runs and results an override kept are never used; a
 //! skip keeps the memo it stood on.
 //!
-//! Across stages: a failed build skips the checks that need it. In a run without `--stage`
-//! they are in later stages, which don't run; `--stage test` (or `device`) on its own after a
-//! failed `build` record for the same commit records them as skipped,
-//! `not run: cargo build failed`, as verify.sh did.
+//! Across stages: a failed build (`cargo build`, `build` or `test targets compile`) skips the
+//! checks that need it. In a run without `--stage` they are in later stages, which don't run;
+//! `--stage test` (or `device`) on its own after a failed `build` record for the same commit
+//! records them as skipped, `not run: cargo build failed` (or `not run: test targets don't
+//! compile`), as verify.sh did.
 
 pub mod exec;
 pub mod flaky;
@@ -278,7 +289,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         env: exec::clean_env(),
         logs: logs.path().to_path_buf(),
         n: 0,
-        build_failed: false,
+        build_failed: None,
         validate_status: None,
         cancelled: false,
     };
@@ -288,12 +299,14 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
             .as_ref()
             .and_then(|s| s.read(&tested.sha, Stage::Build))
         {
-            let build = rec
+            // A failing compile gate of the build stage (#4205): the bin or whole `cargo
+            // build`, command mode's `build`, or `test targets compile`.
+            run.build_failed = rec
                 .result
                 .checks
                 .iter()
-                .find(|c| c.name == "cargo build" || c.name == "build");
-            run.build_failed = build.is_some_and(|c| c.status == "fail");
+                .filter(|c| c.status == "fail")
+                .find_map(|c| BUILD_GATES.iter().find(|g| **g == c.name).copied());
             run.validate_status = rec
                 .result
                 .checks
@@ -614,6 +627,14 @@ fn snap_new_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// `cargo build`'s check name.
+const CARGO_BUILD: &str = "cargo build";
+/// The test-target build's check name, the compile gate of a run that tests crates (#4205).
+const TEST_TARGETS: &str = "test targets compile";
+/// The build-stage checks whose failure skips the checks that need a build: `cargo build`,
+/// command mode's `build` and `test targets compile`.
+const BUILD_GATES: &[&str] = &[CARGO_BUILD, "build", TEST_TARGETS];
+
 struct Run<'a> {
     opts: &'a VerifyOptions,
     cfg: &'a VerifyConfig,
@@ -621,8 +642,9 @@ struct Run<'a> {
     env: Vec<(OsString, OsString)>,
     logs: PathBuf,
     n: usize,
-    /// The build failed, in this run or (for `--stage test`/`device`) in the commit's record.
-    build_failed: bool,
+    /// The build check that failed ([`BUILD_GATES`]), in this run or (for `--stage
+    /// test`/`device`) in the commit's record; it names the skip reason ([`Run::not_run`]).
+    build_failed: Option<&'static str>,
     /// The status of `conductor workflow validate`, when known.
     validate_status: Option<String>,
     cancelled: bool,
@@ -631,6 +653,17 @@ struct Run<'a> {
 impl Run<'_> {
     fn cmd_mode(&self) -> bool {
         self.cfg.commands.is_some()
+    }
+
+    /// The skip reason of a check a failed build makes pointless: `not run: test targets
+    /// don't compile` after the compile gate, else `not run: cargo build failed` (command
+    /// mode: `not run: build failed`).
+    fn not_run(&self) -> &'static str {
+        match self.build_failed {
+            Some(TEST_TARGETS) => "not run: test targets don't compile",
+            _ if self.cmd_mode() => "not run: build failed",
+            _ => "not run: cargo build failed",
+        }
     }
 
     fn log(&mut self, what: &str) -> PathBuf {
@@ -762,7 +795,7 @@ impl Run<'_> {
             if self.plan.commands && !c.build.is_empty() {
                 let (reader, timeout) = c.option("build", 0);
                 if !self.cmd_check(rec, "build", &c.build, reader, timeout) {
-                    self.build_failed = true;
+                    self.build_failed = Some("build");
                 }
                 if self.cancelled {
                     return;
@@ -773,50 +806,92 @@ impl Run<'_> {
             self.validate(rec);
             return;
         }
+        // The test-target build is the compile check of a run that tests crates (#4205): the
+        // test calls after it resolve features alike and reuse it, so no separate `cargo
+        // build` compiles the crates again.
+        let rust_change =
+            self.plan.unknown_diff || self.plan.changed.iter().any(|p| is_precheck_file(p));
+        let gate = rust_change || !self.plan.crates.is_empty();
+        if gate {
+            self.test_targets(rec);
+            if self.cancelled {
+                return;
+            }
+        }
+        if rust_change {
+            self.snapshots(rec);
+            if self.cancelled {
+                return;
+            }
+        }
+        // `cargo build` only for what the tests don't build: the binary validate and the
+        // smokes run when the repo's conductor is `cargo run --bin <X>`, else (nothing else
+        // compiled the code) the whole workspace, as before.
+        let bin = if self.plan.validate || self.plan.smoke {
+            cargo_run_bin_args(&self.cfg.conductor)
+        } else {
+            None
+        };
+        if let Some(bin) = bin {
+            self.cargo_build(rec, &bin);
+        } else if !gate && self.plan.build {
+            self.cargo_build(rec, &[]);
+        }
+        if self.cancelled {
+            return;
+        }
+        self.validate(rec);
+    }
+
+    /// `cargo build` with `extra` (the `--bin` of the configured `cargo run`, or nothing for
+    /// the whole workspace), recorded as `cargo build`; skipped after a failed compile gate.
+    fn cargo_build(&mut self, rec: &mut Recorder, extra: &[String]) {
+        if self.build_failed.is_some() {
+            rec.skip(CARGO_BUILD, self.not_run());
+            return;
+        }
         let log = self.log("build");
+        let mut a = args(&["build"]);
+        a.extend(extra.iter().cloned());
         let t0 = Instant::now();
-        let ended = self.cargo(&args(&["build"]), &log, &[]);
+        let ended = self.cargo(&a, &log, &[]);
         if self.cancelled {
             return;
         }
         let secs = t0.elapsed().as_secs();
         if ended.success() {
-            rec.pass("cargo build", "ok", secs);
+            let summary = if extra.is_empty() {
+                "ok".to_string()
+            } else {
+                format!("ok ({})", extra.join(" "))
+            };
+            rec.pass(CARGO_BUILD, &summary, secs);
         } else {
-            self.build_failed = true;
+            self.build_failed = Some(CARGO_BUILD);
             rec.fail(
-                "cargo build",
+                CARGO_BUILD,
                 &timed_out_or(&ended, "build failed"),
                 secs,
                 &readers::first_errors(&log),
                 &readers::error_sig(&log),
             );
         }
-        let rust_change =
-            self.plan.unknown_diff || self.plan.changed.iter().any(|p| is_precheck_file(p));
-        if rust_change {
-            self.test_targets(rec);
-            if self.cancelled {
-                return;
-            }
-            self.snapshots(rec);
-            if self.cancelled {
-                return;
-            }
-        }
-        self.validate(rec);
     }
 
-    /// precheck-tests.sh's first check (#3238): every test target in the workspace compiles.
+    /// precheck-tests.sh's first check (#3238): every test target in the workspace compiles,
+    /// with the workspace features the test calls use. Since #4205 it is the compile gate:
+    /// a failure skips the checks that need a build.
     fn test_targets(&mut self, rec: &mut Recorder) {
-        const NAME: &str = "test targets compile";
-        if self.build_failed {
-            rec.skip(NAME, "not run: cargo build failed");
+        const NAME: &str = TEST_TARGETS;
+        if self.build_failed.is_some() {
+            rec.skip(NAME, self.not_run());
             return;
         }
         let log = self.log("no-run");
+        let mut a = args(&["test", "--workspace", "--no-run"]);
+        a.extend(self.cfg.workspace_features_args());
         let t0 = Instant::now();
-        let ended = self.cargo(&args(&["test", "--workspace", "--no-run"]), &log, &[]);
+        let ended = self.cargo(&a, &log, &[]);
         if self.cancelled {
             return;
         }
@@ -824,6 +899,7 @@ impl Run<'_> {
         if ended.success() {
             rec.pass(NAME, "ok", secs);
         } else {
+            self.build_failed = Some(TEST_TARGETS);
             rec.fail(
                 NAME,
                 &timed_out_or(&ended, "test targets don't compile (cargo test --workspace --no-run)"),
@@ -859,8 +935,8 @@ impl Run<'_> {
         if targets.is_empty() {
             return;
         }
-        if self.build_failed {
-            rec.skip(NAME, "not run: cargo build failed");
+        if self.build_failed.is_some() {
+            rec.skip(NAME, self.not_run());
             return;
         }
         // Clear leftovers from earlier runs first, so only this change's are reported.
@@ -868,17 +944,22 @@ impl Run<'_> {
             let _ = std::fs::remove_file(f);
         }
         let t0 = Instant::now();
-        for (krate, bin) in targets {
-            let log = self.log("snap");
-            // A failing snapshot assertion fails the test; only the .snap.new files matter.
-            self.cargo(
-                &args(&["test", "-p", &krate, "--test", &bin]),
-                &log,
-                &[("INSTA_UPDATE", "new")],
-            );
-            if self.cancelled {
-                return;
-            }
+        // One call for every snapshot test binary, with the workspace's feature resolution, so
+        // it reuses the test targets just built (#4205). A failing snapshot assertion fails the
+        // test; only the .snap.new files matter.
+        let log = self.log("snap");
+        let mut a = args(&["test", "--workspace"]);
+        a.extend(self.cfg.workspace_features_args());
+        let mut bins: Vec<String> = targets.into_iter().map(|(_, bin)| bin).collect();
+        bins.sort();
+        bins.dedup();
+        for bin in bins {
+            a.push("--test".to_string());
+            a.push(bin);
+        }
+        self.cargo(&a, &log, &[("INSTA_UPDATE", "new")]);
+        if self.cancelled {
+            return;
         }
         let secs = t0.elapsed().as_secs();
         let pending = snap_new_files(&self.opts.repo);
@@ -945,8 +1026,8 @@ impl Run<'_> {
         if !self.plan.validate {
             return;
         }
-        if !self.cmd_mode() && self.build_failed {
-            rec.skip(NAME, "not run: cargo build failed");
+        if !self.cmd_mode() && self.build_failed.is_some() {
+            rec.skip(NAME, self.not_run());
             self.validate_status = Some("skipped".to_string());
             return;
         }
@@ -1007,8 +1088,8 @@ impl Run<'_> {
         if let Some(c) = self.cfg.commands.clone() {
             if self.plan.commands {
                 for (name, cmd, i) in cmd_checks("test", &c.test) {
-                    if self.build_failed {
-                        rec.skip(&name, "not run: build failed");
+                    if self.build_failed.is_some() {
+                        rec.skip(&name, self.not_run());
                         continue;
                     }
                     let (reader, timeout) = c.option("test", i);
@@ -1018,12 +1099,9 @@ impl Run<'_> {
                     }
                 }
             }
-        } else if self.build_failed {
+        } else if self.build_failed.is_some() {
             for krate in &self.plan.crates {
-                rec.skip(
-                    &format!("cargo nextest -p {krate}"),
-                    "not run: cargo build failed",
-                );
+                rec.skip(&format!("cargo nextest -p {krate}"), self.not_run());
             }
         } else {
             let passed = self.nextest(rec);
@@ -1052,7 +1130,11 @@ impl Run<'_> {
         for krate in self.plan.crates.clone() {
             let log = self.log("nextest");
             let filter = self.plan.filter_for(&krate).map(str::to_string);
-            let a = nextest_args(&krate, filter.as_deref(), self.cfg.features_args(&krate));
+            let a = nextest_args(
+                &krate,
+                filter.as_deref(),
+                self.cfg.workspace_features_args(),
+            );
             let t0 = Instant::now();
             let ended = self.cargo(&a, &log, &[]);
             if self.cancelled {
@@ -1207,17 +1289,17 @@ impl Run<'_> {
             }
             for (krate, expr) in &targets {
                 let log = self.log("rerun");
+                // The same workspace resolution as the main run, so nothing rebuilds (#4205).
                 let mut a = args(&[
                     "nextest",
                     "run",
-                    "-p",
-                    krate,
+                    "--workspace",
                     "--no-fail-fast",
                     "--retries",
                     "0",
                 ]);
-                a.extend(self.cfg.features_args(krate));
-                a.extend(args(&["-E", expr]));
+                a.extend(self.cfg.workspace_features_args());
+                a.extend(args(&["-E", &package_filter(krate, Some(expr.as_str()))]));
                 let ended = self.cargo(&a, &log, &[]);
                 if self.cancelled {
                     return;
@@ -1289,8 +1371,8 @@ impl Run<'_> {
             rec.skip(NAME, "not run: could not list the changed files");
             return;
         }
-        if !self.cmd_mode() && self.build_failed {
-            rec.skip(NAME, "not run: cargo build failed");
+        if !self.cmd_mode() && self.build_failed.is_some() {
+            rec.skip(NAME, self.not_run());
             return;
         }
         if let Some(s) = &self.validate_status {
@@ -1474,8 +1556,8 @@ impl Run<'_> {
         if let Some(c) = self.cfg.commands.clone() {
             if self.plan.commands {
                 for (name, cmd, i) in cmd_checks("device", &c.device) {
-                    if self.build_failed {
-                        rec.skip(&name, "not run: build failed");
+                    if self.build_failed.is_some() {
+                        rec.skip(&name, self.not_run());
                         continue;
                     }
                     let (reader, timeout) = c.option("device", i);
@@ -1520,13 +1602,8 @@ impl Run<'_> {
                 );
                 continue;
             }
-            if self.build_failed {
-                let why = if self.cmd_mode() {
-                    "not run: build failed"
-                } else {
-                    "not run: cargo build failed"
-                };
-                rec.skip(&t.name, why);
+            if self.build_failed.is_some() {
+                rec.skip(&t.name, self.not_run());
                 continue;
             }
             let reader = t.reader.unwrap_or(ReaderKind::ExitCode);
@@ -1639,20 +1716,66 @@ fn args(a: &[&str]) -> Vec<String> {
 }
 
 /// The `cargo nextest run` arguments for `krate`: the whole suite (`--no-tests=pass`), or with
-/// a `[path_tests]` filter `-E <filter>` and `--no-tests=fail` (#4204), so a filter that
-/// selects nothing fails instead of passing. The filter is one argument: no shell quoting.
+/// a `[path_tests]` filter `--no-tests=fail` (#4204), so a filter that selects nothing fails
+/// instead of passing. Since #4205 it runs `--workspace` with the workspace `features` (the
+/// resolution `test targets compile` built with, so nothing rebuilds) and selects the crate
+/// with `-E 'package(<krate>)'`, AND-ed with the filter. The expression is one argument: no
+/// shell quoting.
 fn nextest_args(krate: &str, filter: Option<&str>, features: Vec<String>) -> Vec<String> {
     let no_tests = if filter.is_some() {
         "--no-tests=fail"
     } else {
         "--no-tests=pass"
     };
-    let mut a = args(&["nextest", "run", "-p", krate, "--no-fail-fast", no_tests]);
+    let mut a = args(&["nextest", "run", "--workspace", "--no-fail-fast", no_tests]);
     a.extend(features);
-    if let Some(f) = filter {
-        a.extend(args(&["-E", f]));
-    }
+    a.extend(args(&["-E", &package_filter(krate, filter)]));
     a
+}
+
+/// The nextest filter expression selecting `krate`'s tests: `package(<krate>)`, or with a
+/// filter `package(<krate>) & (<filter>)`.
+fn package_filter(krate: &str, filter: Option<&str>) -> String {
+    match filter {
+        Some(f) => format!("package({krate}) & ({f})"),
+        None => format!("package({krate})"),
+    }
+}
+
+/// The `cargo build` arguments after `build` that build the binary a `cargo run` conductor
+/// command runs (#4205): its `--bin`, with its `-p`/`--package`, `--release` and `--profile`,
+/// in the order given. `None` when the command isn't `cargo run` or names no `--bin` (then
+/// there is no one binary to build).
+fn cargo_run_bin_args(conductor: &[String]) -> Option<Vec<String>> {
+    let mut words = conductor.iter().map(String::as_str);
+    if words.next() != Some("cargo") || words.next() != Some("run") {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut has_bin = false;
+    while let Some(w) = words.next() {
+        if w == "--" {
+            break;
+        }
+        match w {
+            "--bin" | "-p" | "--package" | "--profile" => {
+                let v = words.next()?;
+                has_bin |= w == "--bin";
+                out.push(w.to_string());
+                out.push(v.to_string());
+            }
+            "--release" | "-r" => out.push("--release".to_string()),
+            _ => {
+                for flag in ["--bin=", "--package=", "--profile="] {
+                    if w.starts_with(flag) {
+                        has_bin |= flag == "--bin=";
+                        out.push(w.to_string());
+                    }
+                }
+            }
+        }
+    }
+    has_bin.then_some(out)
 }
 
 /// A nextest check's summary with its `[path_tests]` filter named (#4204), so the record line

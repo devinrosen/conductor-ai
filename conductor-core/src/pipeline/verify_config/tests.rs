@@ -2021,3 +2021,31 @@ fn bash_printf_q_matches_bash() {
     assert_eq!(bash_printf_q("x'y"), "x\\'y");
     assert_eq!(bash_printf_q(""), "''");
 }
+
+// --- workspace_features_args (#4205) -----------------------------------------------------
+
+#[test]
+fn workspace_features_args_is_empty_without_features() {
+    assert!(ok("").workspace_features_args().is_empty());
+    assert!(ok("[features]\n").workspace_features_args().is_empty());
+}
+
+#[test]
+fn workspace_features_args_qualifies_each_feature_with_its_crate() {
+    let c = ok("[features]\nconductor-core = [\"test-helpers\"]\n");
+    assert_eq!(
+        c.workspace_features_args(),
+        v(&["--features", "conductor-core/test-helpers"])
+    );
+}
+
+#[test]
+fn workspace_features_args_is_the_union_of_every_entry_in_order_each_once() {
+    let c = ok("[features]\na = [\"x\", \"y\"]\nb = [\"z\", \"a/x\"]\n");
+    assert_eq!(
+        c.workspace_features_args(),
+        v(&["--features", "a/x,a/y,b/z"])
+    );
+    // The per-crate form is unchanged.
+    assert_eq!(c.features_args("a"), v(&["--features", "x,y"]));
+}

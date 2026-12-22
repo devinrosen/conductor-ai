@@ -133,7 +133,9 @@ pub struct VerifyPlan {
     pub skip: Option<String>,
     /// `[commands]` is configured (#3625): no cargo.
     pub command_mode: bool,
-    /// Cargo mode and not skipped: `cargo build` (and fmt) run.
+    /// Cargo mode and not skipped: the build stage (and fmt) run. Its compile check is `test
+    /// targets compile` when crates are tested (#4205); `cargo build` runs for the bin
+    /// validate and the smokes use, or when nothing else compiles the code.
     pub build: bool,
     /// The crates to test, in `all_crates` order; each is linted too unless it is in
     /// `filters`.
@@ -660,7 +662,7 @@ pub const CROSS_STAGE_CHECKS: &[&str] = &["verify config", "conductor database s
 /// | Stage    | Cargo mode                                                     | Command mode |
 /// |----------|----------------------------------------------------------------|--------------|
 /// | `lint`   | `cargo fmt`, `cargo clippy -p <crate>`                         | `lint: …` |
-/// | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
+/// | `build`  | `test targets compile`, `pending snapshots`, `cargo build` (`--bin <X>` or the fallback, #4205), `conductor workflow validate` | `build`, validate |
 /// | `test`   | `cargo nextest -p <crate>` (with `-E <filter>` for a `[path_tests]` crate), `flaky tests`, script tests, smokes, `[[test_when]]` | `test: …`, script tests, smokes, `[[test_when]]` |
 /// | `device` | `[[test_when]]` with `stage = "device"`                        | `device: …`, those `[[test_when]]` |
 pub fn stage_of(check: &str, plan: &VerifyPlan) -> Option<Stage> {
