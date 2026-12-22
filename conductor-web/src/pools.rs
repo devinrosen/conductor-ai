@@ -34,6 +34,7 @@ use crate::auth::{bearer_from, BearerToken};
 use crate::events::{ConductorEvent, EventBus};
 use crate::fallback::not_found;
 use crate::origin::localhost_origins;
+use crate::tailscale::url_host;
 
 /// Why [`may_call`] refuses a request.
 pub(crate) enum CallRefusal {
@@ -91,11 +92,8 @@ impl Authorizer for PoolAccess {
 
 /// The host names a server bound to `bind` answers for: this machine's, the bind address when it
 /// is a single one, and `hosts`.
-pub(crate) fn host_names(bind: IpAddr, hosts: &[String]) -> impl Iterator<Item = String> + '_ {
-    let bind = (!bind.is_unspecified()).then(|| match bind {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    });
+pub fn host_names(bind: IpAddr, hosts: &[String]) -> impl Iterator<Item = String> + '_ {
+    let bind = (!bind.is_unspecified()).then(|| url_host(bind));
     LOOPBACK_HOSTS
         .iter()
         .map(|host| host.to_string())
