@@ -31,7 +31,7 @@ impl Fixture {
     }
 
     /// Alpha with the split, tickets 1 to `n` queued, places for `slots` agent runs.
-    fn split(slots: u32, n: usize) -> Self {
+    pub(super) fn split(slots: u32, n: usize) -> Self {
         let mut config = counting_config();
         config.queue.max_concurrent = slots;
         let f = Self::build(config);
@@ -42,7 +42,7 @@ impl Fixture {
         f
     }
 
-    fn prepare_run_of(&self, n: usize) -> String {
+    pub(super) fn prepare_run_of(&self, n: usize) -> String {
         self.item(n).prepare_run_id.unwrap()
     }
 
@@ -58,7 +58,7 @@ impl Fixture {
     }
 
     /// Item `n`'s ticket run ends approved and its `prepare-merge` starts.
-    fn to_preparing(&self, n: usize) -> String {
+    pub(super) fn to_preparing(&self, n: usize) -> String {
         self.settle();
         self.finish_approved(n);
         self.settle();
@@ -67,7 +67,7 @@ impl Fixture {
     }
 
     /// Item `n`'s `prepare-merge` run completes.
-    fn finish_prepare(&self, n: usize) {
+    pub(super) fn finish_prepare(&self, n: usize) {
         self.set_run_status(&self.prepare_run_of(n), "completed");
         self.settle();
     }

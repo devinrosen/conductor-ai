@@ -23,8 +23,8 @@ use super::check::StoredVerdict;
 use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE};
 use super::runkon::mapping::{
-    drop_prepare, from_remembered, has_prepare, keep_edited_during_check, to_runkon, to_view,
-    uses_answer, RowFacts, RunkonItem, TicketNames,
+    drop_prepare, from_remembered, has_prepare, keep_edited_during_check, retried_into_prepare,
+    to_runkon, to_view, uses_answer, RowFacts, RunkonItem, TicketNames,
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
@@ -260,6 +260,11 @@ fn remap(
     }
     // The view doesn't show how often `merge-prepared` sent it back; a command keeps the count.
     mapped.payload.prepared_again = item.payload.prepared_again;
+    // Nor whose the conflict with its base is (#4218). A retry from a park in the merge lane
+    // into `prepare` makes it the new `prepare-merge` run's, so no base check parks it again
+    // before that run completes.
+    mapped.payload.base_to_prepare =
+        item.payload.base_to_prepare || retried_into_prepare(item, &mapped);
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),

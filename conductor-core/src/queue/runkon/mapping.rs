@@ -16,7 +16,8 @@
 //! | sign-off, already fixed, not ready | parked as `NeedsPerson`, with that kind |
 //! | parked behind another item | not parked: where it was, with `waits_behind` |
 //! | held for a person to merge | not parked: waiting in `prepare` (in `merge` without it), with `hold_merge` |
-//! | sent back by `merge-prepared` | parked as `NeedsPerson` with kind `prepare_again` for a moment: the host moves it back to waiting in `prepare` at once |
+//! | sent back by `merge-prepared` | parked as `NeedsPerson` with kind `prepare_again` for a moment: the host moves it back to waiting in `prepare` at once, with `base_to_prepare` |
+//! | `prepared`, sent back by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare` |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | `hold` in the payload |
 //!
@@ -139,6 +140,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
         unblocked: item.state == QueueState::Ready,
         prepared_again: 0,
+        base_to_prepare: false,
     };
     let mut mapped = RunkonItem {
         id,
@@ -1039,13 +1041,67 @@ pub(in crate::queue) fn send_back_to_prepare(item: &mut RunkonItem) -> bool {
         return false;
     }
     item.park = None;
+    back_to_prepare(item);
+    true
+}
+
+/// Whether `item` is `prepared`: its `prepare-merge` run completed, and it waits in `merge` for
+/// its turn, unparked and with no run.
+pub(in crate::queue) fn is_prepared(item: &RunkonItem) -> bool {
+    has_prepare(item)
+        && item.park.is_none()
+        && item.after.is_none()
+        && matches!(
+            &item.phase,
+            PhaseState::InPhase {
+                name,
+                step: PhaseStep::Waiting,
+                run_id: None,
+                ..
+            } if name.as_str() == MERGE_PHASE
+        )
+}
+
+/// Move the `prepared` `item` ([`is_prepared`]), whose base check failed, back to waiting in
+/// `prepare` with no run, as `approved` (#4218): a new `prepare-merge` run resolves the conflict
+/// or fixes the build, and no person is asked. True when it moved.
+pub(in crate::queue) fn send_back_after_base_check(item: &mut RunkonItem) -> bool {
+    if !is_prepared(item) {
+        return false;
+    }
+    back_to_prepare(item);
+    true
+}
+
+/// What a send-back to `prepare` does to an unparked item: it waits in `prepare` with no run, the
+/// runs of the old preparation and merge are forgotten, and its base is its `prepare-merge`'s to
+/// bring in ([`ConductorItem::base_to_prepare`]).
+fn back_to_prepare(item: &mut RunkonItem) {
     add_prepare(item);
     item.phase = PhaseState::in_phase(PREPARE_PHASE, PhaseStep::Waiting);
     item.payload.runs.prepare = None;
     item.payload.runs.merge = None;
     // A sign-off was for the PR as it was: the new preparation asks again if it needs one.
     item.payload.sign_off = None;
-    true
+    item.payload.base_to_prepare = true;
+}
+
+/// Whether the person's command that moved `before` to `after` retried it from a park in the merge
+/// lane into `prepare` (#4218): its new `prepare-merge` run brings the base in, so it is
+/// [`ConductorItem::base_to_prepare`].
+pub(in crate::queue) fn retried_into_prepare(before: &RunkonItem, after: &RunkonItem) -> bool {
+    let parked_in_merge_lane = before.park.is_some()
+        && matches!(
+            &before.phase,
+            PhaseState::InPhase { name, .. } if matches!(name.as_str(), MERGE_PHASE | PREPARE_PHASE)
+        );
+    parked_in_merge_lane
+        && after.park.is_none()
+        && has_prepare(after)
+        && matches!(
+            &after.phase,
+            PhaseState::InPhase { name, .. } if name.as_str() == PREPARE_PHASE
+        )
 }
 
 fn item_id(id: &str) -> Result<ItemId> {
