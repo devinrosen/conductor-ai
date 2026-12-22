@@ -71,11 +71,7 @@ fi
 
 /// The stub formatter: logs `fmt` and passes.
 fn stub_fmt(s: &Path) -> String {
-    OK_SCRIPT.replacen(
-        "\n",
-        &format!("\necho fmt >> '{}/log'\n", s.display()),
-        1,
-    )
+    OK_SCRIPT.replacen("\n", &format!("\necho fmt >> '{}/log'\n", s.display()), 1)
 }
 
 /// The stub agent: counts the fix, logs `agent` and ends its turn as the Claude runtime's
@@ -370,7 +366,13 @@ fn the_same_failures_again_stop_the_run_at_fail_verify() {
     st.fail("test", 1, &["nextest: t1"]);
     let run = st.run_verify();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
-    let round = ["verify-build", "verify-lint", "verify-test", "verify", "verify-next"];
+    let round = [
+        "verify-build",
+        "verify-lint",
+        "verify-test",
+        "verify",
+        "verify-next",
+    ];
     assert_eq!(
         st.completed(&run.id),
         steps(&[&round, &["fix-verify", "fmt-fix-pre-reverify"], &round])

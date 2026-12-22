@@ -479,7 +479,12 @@ mod tests {
         for step in ["verify-build", "verify-lint", "verify-test", "verify"] {
             assert_eq!(pool_of(step).as_deref(), Some(COMPUTE_POOL), "{step}");
         }
-        for step in ["verify-next", "fail-verify", "fmt-fix-post-lint", "fmt-fix-pre-reverify"] {
+        for step in [
+            "verify-next",
+            "fail-verify",
+            "fmt-fix-post-lint",
+            "fmt-fix-pre-reverify",
+        ] {
             assert_eq!(pool_of(step), None, "{step}");
         }
         assert!(staged_verify_warning(&table(&[("verify", "simulator")]), Some(&def)).is_some());

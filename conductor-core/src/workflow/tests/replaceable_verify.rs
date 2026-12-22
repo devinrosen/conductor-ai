@@ -143,7 +143,13 @@ fn the_base_verify_workflow_runs_when_the_repo_ships_none() {
     install_verify_base(version);
     let e = env(version);
     let (rec, steps) = smoke_caller(&e);
-    for stage in ["verify-build", "verify-lint", "verify-test", "verify-device", "verify"] {
+    for stage in [
+        "verify-build",
+        "verify-lint",
+        "verify-test",
+        "verify-device",
+        "verify",
+    ] {
         assert!(steps.iter().any(|s| s == stage), "{stage}: {steps:?}");
     }
     assert!(steps.iter().any(|s| s == "after"), "{steps:?}");

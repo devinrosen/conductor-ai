@@ -646,7 +646,12 @@ fn one_check(sha: &str, stage: Stage, name: &str, pass: bool) -> VerifyResult {
         r.fail(name, "broke", 1, "broke", &[]);
     }
     let st = if pass { "pass" } else { "fail" };
-    r.result(None, &common(sha), stage.as_str(), vec![status(stage, st, 1)])
+    r.result(
+        None,
+        &common(sha),
+        stage.as_str(),
+        vec![status(stage, st, 1)],
+    )
 }
 
 /// `--summary`'s merge as `summarize` composes it from `PRIOR_CONTEXTS`, without the store.
