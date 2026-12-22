@@ -296,6 +296,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         verdict,
         questions,
         checked_at,
+        settling_until,
     }) = check
     {
         out.insert("check.state", state.to_string());
@@ -308,6 +309,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
             "check.checked_at",
             format!("{:?}", checked_at.as_deref().map(micros)),
         );
+        out.insert("check.settling_until", format!("{settling_until:?}"));
     }
     out
 }
