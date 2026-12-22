@@ -463,6 +463,10 @@ pub fn mark_fixing(
             "{label} wasn't started: its check found it not ready. Answer on the ticket, or run \
              `conductor queue approve {label}` to start it anyway"
         )),
+        Some(ParkKind::Settling) => Some(format!(
+            "{label} wasn't started: its ticket changed while it was being checked, and it is \
+             checked again once its edits settle. Nothing failed, so there is nothing to fix"
+        )),
         None => Some(match waiting_after(conn, &item).filter(|a| !a.hold) {
             Some(after) => format!("{label} already waits for {} to merge", after.label()),
             None => format!(

@@ -34,6 +34,8 @@ const UNSET_ONLY_IN_WAIT: &[&str] = &[
     "items[].waiting_after.from_step",
     // An item being fixed is never behind an outcome: it needs no person and keeps the queue busy.
     "items[].being_fixed",
+    // The seeded queue has no item settling (#4220); the host tests of `queue wait` cover it.
+    "items[].check.settling_until",
 ];
 
 fn unset_in_wait() -> Vec<&'static str> {
@@ -345,7 +347,7 @@ fn mcp_queue_add_remove_and_clear() {
     assert_every_field_seen(
         "the queue items of conductor_queue_add and conductor_queue_clear",
         &[&new_items, &clear["removed"], &clear["in_flight"]],
-        &[],
+        &["[].check.settling_until"],
     );
 }
 

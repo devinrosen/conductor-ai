@@ -462,6 +462,13 @@ such as an unknown repo.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
   Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
   `--after`, or marking it as being fixed, also stops it from making the wait return.
+- **A settling item counts as left to run** (a ticket edited while its ready check ran; see
+  [Checking tickets before they start](#checking-tickets-before-they-start)). It needs no person,
+  so the wait doesn't return `parked` for it, nor `nothing_to_run`: the runner checks it again
+  once its edits settle, and the wait returns `parked` (5, cause `not_ready`) only if that re-check
+  holds the ticket as not ready. It counts for `runner_gone`, listed as `left_to_run`, since only
+  the runner re-checks it; while the queue is paused it is held, as a pending item is. `--exit-on`
+  has no value for it: settling is never a reason to end a wait.
 - **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run`
   while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
   This is the rule `needs_person` follows in `queue status`: an item marked with `queue fixing`
@@ -1410,6 +1417,15 @@ verdict.
   however many edits it had. That is also so when the check found it ready: it is held, with a
   reason that says it changed during its check and isn't in a `queue.items_not_ready`
   notification, and doesn't start before the second check passes.
+- **Settling.** Such a ticket, found ready but edited while its check ran, shows as `settling` in
+  `queue status`, with the time its re-check is due (`changed during its check: checked again at
+  <time>`). In `--json` its `check.state` stays `held`, and `check.settling_until` is that time
+  (RFC 3339); it is null on every other item. Each further edit starts the time over and moves it.
+  The runner checks the ticket again by itself, so it needs no person: `needs_person` is false,
+  and it isn't in `GET /api/needs-you`, the MCP tools' needs-you list or the app. It holds its
+  dependents as a not-ready item does, and counts as left to run, so `queue wait` doesn't return
+  for it (#4220). If the re-check holds the ticket as not ready, it is an ordinary not-ready item
+  from then on. `queue approve` and `queue retry` work on it as on a not-ready item.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`

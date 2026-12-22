@@ -57,6 +57,10 @@ pub enum ParkKind {
     /// Its check found the ticket not ready (#3872): a person answers on the ticket, which checks
     /// it again, or starts it anyway (`queue approve`).
     NotReady,
+    /// Its check found the ticket ready, but the ticket changed while it was checked (#4220).
+    /// The runner checks it again at its `check.settling_until`, once its edits settle. It needs
+    /// no person and holds its dependents, as a not-ready item does.
+    Settling,
     /// Its ticket run finished and its PR matches a `[[queue.hold_merge]]` rule (#3920): a person
     /// merges it, not the queue. It needs no action and isn't a root: it leaves the queue when the
     /// PR merges, and its dependents wait on that merge.
@@ -77,6 +81,7 @@ impl ParkKind {
             ParkKind::AlreadyFixed => "already-fixed",
             ParkKind::BeingFixed => "waiting",
             ParkKind::NotReady => "not-ready",
+            ParkKind::Settling => "settling",
             ParkKind::Held => "held",
         }
     }
@@ -90,14 +95,26 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
 
 /// [`park_kind`] at `now`. A failed item whose being-fixed mark (#3877) runs out after `now` is
 /// [`ParkKind::BeingFixed`]; once it has run out the item is failed again, before the runner
-/// clears the mark.
+/// clears the mark. A not-ready item with a `check.settling_until` is [`ParkKind::Settling`]
+/// whatever the time: past it, the runner still owes the re-check, not a person.
 pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
     let kind = stored_park_kind(item);
     let marked = item.being_fixed.as_ref().is_some_and(|b| b.counts_at(now));
     if kind == Some(ParkKind::Failed) && marked {
         return Some(ParkKind::BeingFixed);
     }
+    if kind == Some(ParkKind::NotReady) && is_settling(item) {
+        return Some(ParkKind::Settling);
+    }
     kind
+}
+
+/// Whether `item`'s check shows it settling: held only because its ticket changed during its
+/// check (#4220).
+fn is_settling(item: &QueueItem) -> bool {
+    item.check
+        .as_ref()
+        .is_some_and(|c| c.settling_until.is_some())
 }
 
 /// [`park_kind`] without the being-fixed mark, so without the clock.
@@ -135,7 +152,7 @@ pub fn hold_reason(item: &QueueItem) -> Option<&str> {
 
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
 /// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
-/// ready. A held item (#3920) is not a root: its dependents wait on its PR's merge as pending
+/// ready or settling. A held item (#3920) is not a root: its dependents wait on its PR's merge as pending
 /// items. Whether an item needs a person, which also counts an
 /// open gate, is [`super::person::needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
@@ -147,6 +164,7 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
                 | ParkKind::AlreadyFixed
                 | ParkKind::BeingFixed
                 | ParkKind::NotReady
+                | ParkKind::Settling
         )
     )
 }
