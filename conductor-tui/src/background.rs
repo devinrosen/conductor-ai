@@ -950,11 +950,22 @@ impl WorkflowPoller {
             return None;
         }
 
-        let action = poll_workflow_data(&self.conn, &scope);
         self.loads += 1;
-        self.last_scope = Some(scope);
-        self.last_data_version = data_version;
-        Some(action)
+        match poll_workflow_data(&self.conn, &scope) {
+            Ok(action) => {
+                self.last_scope = Some(scope);
+                self.last_data_version = data_version;
+                Some(action)
+            }
+            Err(e) => {
+                // Don't record the failed load: the next timed poll must retry it,
+                // and the UI keeps its last good data instead of getting empty runs.
+                tracing::warn!("workflow poll failed, will retry: {e}");
+                self.last_scope = Some(scope);
+                self.last_data_version = None;
+                None
+            }
+        }
     }
 }
 
@@ -970,14 +981,9 @@ pub fn spawn_workflow_poller(
 ) -> mpsc::Sender<PollRequest> {
     let (req_tx, req_rx) = mpsc::channel::<PollRequest>();
     thread::spawn(move || {
-        let conn = match open_database(&db_path) {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::warn!("workflow poller could not open {}: {e}", db_path.display());
-                return;
-            }
-        };
-        let mut poller = WorkflowPoller::new(conn);
+        let mut poller: Option<WorkflowPoller> = None;
+        // A request received while the connection could not be opened, kept for the retry.
+        let mut pending: Option<PollRequest> = None;
         loop {
             let req = match req_rx.recv_timeout(interval) {
                 Ok(mut req) => {
@@ -994,7 +1000,32 @@ pub fn spawn_workflow_poller(
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            if let Some(action) = poller.poll(req) {
+            let req = match (req, pending.take()) {
+                (Some(r), Some(p)) => Some(PollRequest {
+                    scope: r.scope,
+                    immediate: r.immediate || p.immediate,
+                }),
+                (r, p) => r.or(p),
+            };
+            if poller.is_none() {
+                // Retry the open on every wake-up: a transient error such as SQLITE_BUSY must not
+                // end workflow refreshes for the whole session.
+                match open_database(&db_path) {
+                    Ok(conn) => poller = Some(WorkflowPoller::new(conn)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "workflow poller could not open {}, will retry: {e}",
+                            db_path.display()
+                        );
+                        pending = req.map(|r| PollRequest {
+                            immediate: true,
+                            ..r
+                        });
+                        continue;
+                    }
+                }
+            }
+            if let Some(action) = poller.as_mut().and_then(|p| p.poll(req)) {
                 if !tx.send(action) {
                     break;
                 }
@@ -1004,18 +1035,21 @@ pub fn spawn_workflow_poller(
     req_tx
 }
 
-fn poll_workflow_data(conn: &Connection, scope: &WorkflowPollScope) -> Action {
+fn poll_workflow_data(
+    conn: &Connection,
+    scope: &WorkflowPollScope,
+) -> Result<Action, ConductorError> {
     let selected_run_id = scope.selected_run_id.as_deref();
 
     let runs = if let Some(wt_id) = scope.worktree_id.as_deref() {
-        conductor_core::workflow::list_workflow_runs(conn, wt_id).unwrap_or_default()
+        conductor_core::workflow::list_workflow_runs(conn, wt_id)?
     } else if let Some(rid) = scope.repo_id.as_deref() {
-        conductor_core::workflow::list_workflow_runs_for_repo(conn, rid, 50).unwrap_or_default()
+        conductor_core::workflow::list_workflow_runs_for_repo(conn, rid, 50)?
     } else {
-        conductor_core::workflow::list_all_workflow_runs(conn, 50).unwrap_or_default()
+        conductor_core::workflow::list_all_workflow_runs(conn, 50)?
     };
     let steps = if let Some(run_id) = selected_run_id {
-        conductor_core::workflow::get_workflow_steps(conn, run_id).unwrap_or_default()
+        conductor_core::workflow::get_workflow_steps(conn, run_id)?
     } else {
         Vec::new()
     };
@@ -1049,16 +1083,14 @@ fn poll_workflow_data(conn: &Connection, scope: &WorkflowPollScope) -> Action {
     let agent_mgr = AgentManager::new(conn);
     let (step_agent_events, step_agent_run) =
         if let Some(child_run_id) = scope.selected_step_child_run_id.as_deref() {
-            let events = agent_mgr
-                .list_events_for_run(child_run_id)
-                .unwrap_or_default();
+            let events = agent_mgr.list_events_for_run(child_run_id)?;
             let run = agent_mgr.get_run(child_run_id).ok().flatten();
             (events, run)
         } else {
             (Vec::new(), None)
         };
 
-    Action::WorkflowDataRefreshed(Box::new(WorkflowDataPayload {
+    Ok(Action::WorkflowDataRefreshed(Box::new(WorkflowDataPayload {
         workflow_runs: runs,
         workflow_steps: steps,
         workflow_step_attempts: step_attempts,
@@ -1066,7 +1098,7 @@ fn poll_workflow_data(conn: &Connection, scope: &WorkflowPollScope) -> Action {
         step_agent_run,
         all_run_steps,
         fan_out_items,
-    }))
+    })))
 }
 
 /// Steps for every listed run, plus the steps of their parents outside the list.
@@ -1557,6 +1589,21 @@ mod tests {
             Some(Action::WorkflowDataRefreshed(payload)) => payload,
             other => panic!("expected WorkflowDataRefreshed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn failed_load_sends_nothing_and_next_timed_poll_retries() {
+        let (mut poller, other, _dir) = poller_with_other_conn();
+        poller.poll(immediate(visible_scope())).unwrap();
+        // Break the runs query: the load must fail, not send empty runs.
+        other.execute_batch("ALTER TABLE workflow_runs RENAME TO workflow_runs_gone").unwrap();
+        assert!(poller.poll(immediate(visible_scope())).is_none());
+        // The failure is not recorded as a good load: the next timed poll tries again.
+        let before = poller.loads();
+        assert!(poller.poll(None).is_none());
+        assert_eq!(poller.loads(), before + 1);
+        other.execute_batch("ALTER TABLE workflow_runs_gone RENAME TO workflow_runs").unwrap();
+        assert!(poller.poll(None).is_some());
     }
 
     #[test]
