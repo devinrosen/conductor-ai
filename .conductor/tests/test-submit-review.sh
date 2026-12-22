@@ -314,8 +314,8 @@ assert_stderr_contains "No earlier review was dismissed and no issue was filed"
 assert_eq "1" "$(jq -s 'length' "$stub/reviews.json")" "reviews on the PR"
 
 # --- the whole body is checked before the post; the earlier review is dismissed after it (#4213) ---
-# check-text stubs that act only on the built review body (it carries the marker), so the up-front
-# check of PRIOR_OUTPUT passes and the step-6 check decides. BODY_REFUSE refuses a body naming
+# check-text stubs that act only on the built review body (it carries the marker), so the check of
+# PRIOR_OUTPUT passes and the whole-body check, which runs before any issue is filed, decides. BODY_REFUSE refuses a body naming
 # secret-app; BODY_FAIL fails closed (exit 2, a gh error) on any body.
 body_check_stub() { # FILE MODE
   cat > "$1" <<STUB
@@ -334,17 +334,18 @@ STUB
 BODY_PRIOR='{"overall_approved":false,"reviewed_by":"Correctness","summary":"see secret-app",
   "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Correctness","message":"m"}],
   "answered_findings":[{"file":"src/a.txt","line":3,"reviewer":"Correctness","message":"m","reply":"as in secret-app","answered_by":"carol"}],
-  "off_diff_findings":[]}'
+  "off_diff_findings":[{"file":"src/b.txt","line":2,"severity":"warning","reviewer":"Correctness","title":"t","message":"clean text"}]}'
 for mode in refuse fail; do
-  case_begin "the step-6 body check ($mode) leaves the PR as it was: nothing posted, nothing dismissed (#4213)"
+  case_begin "the whole-body check ($mode) leaves the PR as it was: nothing filed, posted or dismissed (#4213)"
   new_case
   body_check_stub "$stub/check-text-body" "$mode"
   echo "[$(review 4000 'conductor-ai-reviewer[bot]' Bot "$OLD" | jq -c '.state = "APPROVED"')]" > "$stub/reviews.json"
   before=$(cat "$stub/reviews.json")
-  run_submit PRIOR_OUTPUT="$BODY_PRIOR" CHECK_TEXT_CONDUCTOR="$stub/check-text-body"
+  run_submit FILE_OFF_DIFF=true PRIOR_OUTPUT="$BODY_PRIOR" CHECK_TEXT_CONDUCTOR="$stub/check-text-body"
   assert_exit 1
   assert_stderr_contains "No review was posted on PR #7"
-  assert_stderr_contains "No earlier review was dismissed"
+  assert_stderr_contains "No earlier review was dismissed and no issue was filed"
+  [ -f "$stub/titles" ] && fail "an issue was filed: $(cat "$stub/titles")"
   if [ "$mode" = refuse ]; then
     assert_stderr_contains "private registered repo (secret-app)"
   else

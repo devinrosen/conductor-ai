@@ -424,203 +424,21 @@ NONBLOCKING_WARNINGS=$(echo "${PRIOR_OUTPUT}" | jq -c '
                    | if . == "" then "Review warning" else . end)} ]')
 WARNING_COUNT=$(echo "${NONBLOCKING_WARNINGS}" | jq 'length')
 
-FILED_ISSUES=""
-FILED_WARNINGS=""
-UNFILED_OFF_DIFF=""
-
-# Labels an off-diff finding may carry. Keep in step with the reviewer label map
-# in aggregate-reviews.sh (plus its critical -> bug rule); test-submit-review.sh
-# fails when a label there is missing here.
-OFF_DIFF_LABEL_ALLOWLIST="refactor security enhancement bug documentation"
-
-# Create a label if it doesn't exist. Failures other than "already exists" are
-# logged, not hidden (#3081) — labelling is best-effort and never fails the step.
-ensure_label() {
-  local name="$1" color="$2" description="${3:-}" err
-  if err=$(gh label create "${name}" --color "${color}" --description "${description}" 2>&1); then
-    return 0
-  fi
-  case "${err}" in
-    *"already exists"*) ;;
-    *) echo "Warning: could not create label ${name}: ${err}" >&2 ;;
-  esac
-  return 0
-}
-
-# file_review_issue KIND_LABEL KIND FINDING — files FINDING (file, line, severity, title, message,
-# reviewer, labels) as an issue labelled KIND_LABEL plus its allowlisted labels, unless an open
-# issue (EXISTING_ISSUES) already has its "(file:line)" title suffix. KIND names the finding in
-# messages ("off-diff"). On success it sets FILED_LINE (a markdown list line), adds the issue to
-# EXISTING_ISSUES and returns 0; it returns 1 when the finding is skipped or the create fails.
-file_review_issue() {
-  local kind_label="$1" kind="$2" finding="$3"
-  local FILE LINE SEVERITY TITLE MESSAGE REVIEWER FILE_LINE_REF ALREADY_EXISTS ISSUE_BODY
-  local ISSUE_URL ISSUE_NUMBER APPLIED_LABELS MISSING_CSV LABEL_ERR UPSERT_LABELS label ok allowed
-  local -a REQUESTED_LABELS LABEL_ARGS MISSING_LABELS
-  FILED_LINE=""
-  FILE=$(echo "${finding}" | jq -r '.file')
-  LINE=$(echo "${finding}" | jq -r '.line')
-  SEVERITY=$(echo "${finding}" | jq -r '.severity')
-  TITLE=$(echo "${finding}" | jq -r '.title')
-  MESSAGE=$(echo "${finding}" | jq -r '.message')
-  REVIEWER=$(echo "${finding}" | jq -r '.reviewer')
-
-  # Skip suggestion-severity findings — they appear in PR review body but are not filed as tracked issues
-  if [ "${SEVERITY}" = "suggestion" ]; then
-    echo "Skipping suggestion-severity ${kind} finding: ${FILE}:${LINE} (not filed as issue)"
-    return 1
-  fi
-
-  FILE_LINE_REF="${FILE}:${LINE}"
-
-  # Skip if already tracked. Match the parenthesised ref so foo.rs:3 doesn't match foo.rs:38.
-  ALREADY_EXISTS=$(echo "${EXISTING_ISSUES}" | jq -r \
-    --arg ref "(${FILE_LINE_REF})" \
-    '[.[] | select(.title | contains($ref))] | length')
-
-  if [ "${ALREADY_EXISTS}" -gt 0 ]; then
-    echo "Skipping already-tracked ${kind} finding: ${FILE_LINE_REF}"
-    return 1
-  fi
-
-  # Requested labels: the kind label plus the finding's own, each ensured to exist
-  REQUESTED_LABELS=("${kind_label}")
-  LABEL_ARGS=(--label "${kind_label}")
-  while IFS= read -r label; do
-    [ -z "${label}" ] && continue
-    # Labels come from reviewer agents that read PR content: only allowlisted
-    # names are created or applied (#3539). Exact match, no globbing.
-    allowed=false
-    for ok in ${OFF_DIFF_LABEL_ALLOWLIST}; do
-      if [ "${label}" = "${ok}" ]; then allowed=true; break; fi
-    done
-    if [ "${allowed}" != "true" ]; then
-      echo "Warning: ignoring ${kind} label ${label} (not in the allowlist)" >&2
-      continue
-    fi
-    ensure_label "${label}" "ededed"
-    REQUESTED_LABELS+=("${label}")
-    LABEL_ARGS+=(--label "${label}")
-  done < <(echo "${finding}" | jq -r '(.labels // []) | .[]')
-
-  ISSUE_BODY="**Severity:** ${SEVERITY}
-**Location:** ${FILE_LINE_REF}
-**Found by:** ${REVIEWER}
-
-${MESSAGE}"
-
-  # Text naming a private registered repo isn't filed in a public repo (#4176).
-  if ! check_text_string_before_post "${OWNER_REPO:-}" "${TITLE} (${FILE_LINE_REF})
-${ISSUE_BODY}"; then
-    echo "Warning: did not file ${kind} issue for ${FILE_LINE_REF}: it names a private registered repo (${CHECK_TEXT_MATCHES}) — skipping." >&2
-    return 1
-  fi
-  if ! ISSUE_URL=$(gh issue create \
-    --title "${TITLE} (${FILE_LINE_REF})" \
-    "${LABEL_ARGS[@]}" \
-    --body "${ISSUE_BODY}"); then
-    echo "Warning: could not file ${kind} issue for ${FILE_LINE_REF} — skipping." >&2
-    return 1
-  fi
-  ISSUE_URL=$(echo "${ISSUE_URL}" | tail -n 1)
-
-  ISSUE_NUMBER=$(echo "${ISSUE_URL}" | grep -o '[0-9]*$' || true)
-  echo "Filed ${kind} issue: ${ISSUE_URL}"
-
-  # Same-run dedup: later findings at this location must not be filed again
-  EXISTING_ISSUES=$(echo "${EXISTING_ISSUES}" | jq -c \
-    --arg title "${TITLE} (${FILE_LINE_REF})" --arg url "${ISSUE_URL}" \
-    '. + [{title: $title, url: $url}]')
-
-  # GitHub silently drops labels on create when the caller lacks push access.
-  # Read them back, retry the missing ones, and warn if that fails too (#3081).
-  if [ -n "${ISSUE_NUMBER}" ]; then
-    APPLIED_LABELS=$(gh issue view "${ISSUE_NUMBER}" --json labels -q '[.labels[].name] | .[]' 2>/dev/null || true)
-    MISSING_LABELS=()
-    for label in "${REQUESTED_LABELS[@]}"; do
-      if ! grep -qxF -- "${label}" <<< "${APPLIED_LABELS}"; then
-        MISSING_LABELS+=("${label}")
-      fi
-    done
-    if [ "${#MISSING_LABELS[@]}" -gt 0 ]; then
-      MISSING_CSV=$(IFS=,; echo "${MISSING_LABELS[*]}")
-      if LABEL_ERR=$(gh issue edit "${ISSUE_NUMBER}" --add-label "${MISSING_CSV}" 2>&1); then
-        echo "Applied labels ${MISSING_CSV} to #${ISSUE_NUMBER} after create dropped them"
-      else
-        echo "Warning: issue #${ISSUE_NUMBER} was created without labels [${MISSING_CSV}]: ${LABEL_ERR}" >&2
-        echo "         The reviewer identity likely lacks permission to label issues." >&2
-      fi
-    fi
-  fi
-
-  FILED_LINE="- [#${ISSUE_NUMBER} — ${TITLE}](${ISSUE_URL}) — \`${FILE_LINE_REF}\` (${SEVERITY})"
-
-  # Upsert as a conductor ticket and link to source ticket (best-effort)
-  if [ -n "${TICKET_SOURCE_ID:-}" ] && [ -n "${CONDUCTOR_REPO:-}" ] \
-      && [[ "${TICKET_SOURCE_ID}" != *"{{"* ]] \
-      && [[ "${CONDUCTOR_REPO}" != *"{{"* ]]; then
-    UPSERT_LABELS=$(IFS=,; echo "${REQUESTED_LABELS[*]}")
-
-    conductor tickets upsert "${CONDUCTOR_REPO}" \
-      --source-type github \
-      --source-id "${ISSUE_NUMBER}" \
-      --title "${TITLE} (${FILE_LINE_REF})" \
-      --state open \
-      --body "${ISSUE_BODY}" \
-      --url "${ISSUE_URL}" \
-      --labels "${UPSERT_LABELS}" \
-      --parent "${TICKET_SOURCE_ID}" \
-      2>/dev/null || echo "Warning: conductor ticket upsert failed for issue #${ISSUE_NUMBER} (non-fatal)" >&2
-  fi
-  return 0
-}
-
+# Everything the review body says is known before an issue is filed, except the links to the
+# issues filed below. Count what step 4 won't file and list the off-diff findings it won't file
+# now, so step 5 builds the body first (#4213).
 UNFILED_NO_LOCATION=0
-if [ "${FILE_OFF_DIFF_ENABLED}" = "true" ] && { [ "${FINDING_COUNT}" -gt 0 ] || [ "${WARNING_COUNT}" -gt 0 ]; }; then
-  # Fetch ALL open issues for dedup, matching on the "(file:line)" title suffix.
-  # Deliberately not filtered by label: the reviewer identity can create issues
-  # that GitHub then drops labels from, so a label filter never finds them (#3081).
-  if ! EXISTING_ISSUES=$(gh issue list --state open --limit 1000 --json title,url); then
-    echo "Warning: could not list open issues for dedup — already-tracked findings may be filed again." >&2
-    EXISTING_ISSUES="[]"
-  fi
-
-  if [ "${FINDING_COUNT}" -gt 0 ]; then
-    ensure_label conductor-off-diff "0075ca" "Finding in unchanged/removed code, not blocking the PR"
-    while IFS= read -r finding; do
-      if file_review_issue conductor-off-diff off-diff "${finding}"; then
-        FILED_ISSUES="${FILED_ISSUES}${FILED_LINE}
-"
-      fi
-    done < <(echo "${OFF_DIFF_FINDINGS}" | jq -c '.[]')
-  fi
-
-  if [ "${WARNING_COUNT}" -gt 0 ]; then
-    ensure_label conductor-review-warning "fbca04" "Warning from a conductor review, not blocking the PR"
-    while IFS= read -r finding; do
-      # A warning with no file would share the "(:0)" dedup suffix with every other one, so only
-      # the first would be filed. Leave it listed in the section and say so (#3722).
-      if [ -z "$(echo "${finding}" | jq -r '.file // ""')" ]; then
-        echo "Warning: not filing a warning with no file location." >&2
-        UNFILED_NO_LOCATION=$((UNFILED_NO_LOCATION + 1))
-        continue
-      fi
-      if file_review_issue conductor-review-warning "non-blocking warning" "${finding}"; then
-        FILED_WARNINGS="${FILED_WARNINGS}${FILED_LINE}
-"
-      fi
-    done < <(echo "${NONBLOCKING_WARNINGS}" | jq -c '.[]')
-  fi
+if [ "${FILE_OFF_DIFF_ENABLED}" = "true" ] && [ "${WARNING_COUNT}" -gt 0 ]; then
+  UNFILED_NO_LOCATION=$(echo "${NONBLOCKING_WARNINGS}" | jq '[.[] | select((.file // "") == "")] | length')
 fi
+UNFILED_OFF_DIFF=""
 if [ "${FILE_OFF_DIFF_ENABLED}" != "true" ] && [ "${FINDING_COUNT}" -gt 0 ]; then
-  echo "file_off_diff=false — listing ${FINDING_COUNT} off-diff finding(s) in the review body without filing issues."
   UNFILED_OFF_DIFF=$(echo "${OFF_DIFF_FINDINGS}" | jq -r '
     .[] | "- **\(.severity)** `\(.file):\(.line)` (\(.reviewer)) — \(.title): \(.message)"
   ')
 fi
-if [ "${FILE_OFF_DIFF_ENABLED}" != "true" ] && [ "${WARNING_COUNT}" -gt 0 ]; then
-  echo "file_off_diff=false — listing ${WARNING_COUNT} non-blocking warning(s) in the review body without filing issues."
-fi
+FILED_ISSUES=""
+FILED_WARNINGS=""
 
 # ---------------------------------------------------------------------------
 # 5. Build complete review body programmatically
@@ -920,6 +738,17 @@ if [ "$(echo "${PRIOR_OUTPUT}" | jq '.decided_findings // [] | length')" -gt 0 ]
 ${DECIDED_SECTION}"
 fi
 
+
+# finish_review_body — completes REVIEW_BODY (everything built above) with the warnings and issue
+# sections, the markers and the data payload, and writes it to REVIEW_BODY_FILE. It runs twice
+# (#4213): before step 4, with no issue filed yet, to check the whole body; and after it, with the
+# links to the filed issues. The filed issues' titles and messages are in PRIOR_OUTPUT, which the
+# first check covers, and each is checked on its own before it is created.
+REVIEW_BODY_HEAD="${REVIEW_BODY}"
+finish_review_body() {
+REVIEW_BODY="${REVIEW_BODY_HEAD}"
+
+
 # Warnings that don't block under `[review] warnings_block = false` (#3722); a filed one links its
 # issue.
 if [ "${WARNING_COUNT}" -gt 0 ]; then
@@ -1008,20 +837,215 @@ else
   echo "Warning: could not build the review data payload; the next iterate-pr does a full review." >&2
 fi
 
+echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
+}
+
 REVIEW_BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_body.XXXXXXXXXX")
 REVIEW_REQUEST_FILE=""
 trap 'rm -f "${REVIEW_BODY_FILE}" ${REVIEW_REQUEST_FILE:+"${REVIEW_REQUEST_FILE}"}' EXIT
-echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
 
-# The whole review is checked before any of the ways below posts it (#4176): text naming a
-# private registered repo never goes to a public repo. This gates the post, and the earlier
-# review is dismissed only after the post (step 6b, #4213), so a refusal here, or a check that
-# fails closed, leaves the PR's earlier review standing. An issue filed in step 4 was checked on
-# its own before it was created.
+# The whole review is checked before anything changes on the PR (#4176, #4213): text naming a
+# private registered repo never goes to a public repo. A refusal, or a check that fails closed,
+# leaves the PR as it was: no earlier review dismissed, no issue filed, no review posted.
+finish_review_body
 if ! check_text_before_post "${OWNER_REPO:-}" "${REVIEW_BODY_FILE}"; then
-  echo "No review was posted on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the findings (docs/private-names.md) and resume. No earlier review was dismissed; any issue already filed was checked on its own." >&2
+  echo "No review was posted on PR #${PR_NUMBER}: it names a private registered repo (${CHECK_TEXT_MATCHES}). Reword the findings (docs/private-names.md) and resume. No earlier review was dismissed and no issue was filed." >&2
   exit 1
 fi
+
+
+# Labels an off-diff finding may carry. Keep in step with the reviewer label map
+# in aggregate-reviews.sh (plus its critical -> bug rule); test-submit-review.sh
+# fails when a label there is missing here.
+OFF_DIFF_LABEL_ALLOWLIST="refactor security enhancement bug documentation"
+
+# Create a label if it doesn't exist. Failures other than "already exists" are
+# logged, not hidden (#3081) — labelling is best-effort and never fails the step.
+ensure_label() {
+  local name="$1" color="$2" description="${3:-}" err
+  if err=$(gh label create "${name}" --color "${color}" --description "${description}" 2>&1); then
+    return 0
+  fi
+  case "${err}" in
+    *"already exists"*) ;;
+    *) echo "Warning: could not create label ${name}: ${err}" >&2 ;;
+  esac
+  return 0
+}
+
+# file_review_issue KIND_LABEL KIND FINDING — files FINDING (file, line, severity, title, message,
+# reviewer, labels) as an issue labelled KIND_LABEL plus its allowlisted labels, unless an open
+# issue (EXISTING_ISSUES) already has its "(file:line)" title suffix. KIND names the finding in
+# messages ("off-diff"). On success it sets FILED_LINE (a markdown list line), adds the issue to
+# EXISTING_ISSUES and returns 0; it returns 1 when the finding is skipped or the create fails.
+file_review_issue() {
+  local kind_label="$1" kind="$2" finding="$3"
+  local FILE LINE SEVERITY TITLE MESSAGE REVIEWER FILE_LINE_REF ALREADY_EXISTS ISSUE_BODY
+  local ISSUE_URL ISSUE_NUMBER APPLIED_LABELS MISSING_CSV LABEL_ERR UPSERT_LABELS label ok allowed
+  local -a REQUESTED_LABELS LABEL_ARGS MISSING_LABELS
+  FILED_LINE=""
+  FILE=$(echo "${finding}" | jq -r '.file')
+  LINE=$(echo "${finding}" | jq -r '.line')
+  SEVERITY=$(echo "${finding}" | jq -r '.severity')
+  TITLE=$(echo "${finding}" | jq -r '.title')
+  MESSAGE=$(echo "${finding}" | jq -r '.message')
+  REVIEWER=$(echo "${finding}" | jq -r '.reviewer')
+
+  # Skip suggestion-severity findings — they appear in PR review body but are not filed as tracked issues
+  if [ "${SEVERITY}" = "suggestion" ]; then
+    echo "Skipping suggestion-severity ${kind} finding: ${FILE}:${LINE} (not filed as issue)"
+    return 1
+  fi
+
+  FILE_LINE_REF="${FILE}:${LINE}"
+
+  # Skip if already tracked. Match the parenthesised ref so foo.rs:3 doesn't match foo.rs:38.
+  ALREADY_EXISTS=$(echo "${EXISTING_ISSUES}" | jq -r \
+    --arg ref "(${FILE_LINE_REF})" \
+    '[.[] | select(.title | contains($ref))] | length')
+
+  if [ "${ALREADY_EXISTS}" -gt 0 ]; then
+    echo "Skipping already-tracked ${kind} finding: ${FILE_LINE_REF}"
+    return 1
+  fi
+
+  # Requested labels: the kind label plus the finding's own, each ensured to exist
+  REQUESTED_LABELS=("${kind_label}")
+  LABEL_ARGS=(--label "${kind_label}")
+  while IFS= read -r label; do
+    [ -z "${label}" ] && continue
+    # Labels come from reviewer agents that read PR content: only allowlisted
+    # names are created or applied (#3539). Exact match, no globbing.
+    allowed=false
+    for ok in ${OFF_DIFF_LABEL_ALLOWLIST}; do
+      if [ "${label}" = "${ok}" ]; then allowed=true; break; fi
+    done
+    if [ "${allowed}" != "true" ]; then
+      echo "Warning: ignoring ${kind} label ${label} (not in the allowlist)" >&2
+      continue
+    fi
+    ensure_label "${label}" "ededed"
+    REQUESTED_LABELS+=("${label}")
+    LABEL_ARGS+=(--label "${label}")
+  done < <(echo "${finding}" | jq -r '(.labels // []) | .[]')
+
+  ISSUE_BODY="**Severity:** ${SEVERITY}
+**Location:** ${FILE_LINE_REF}
+**Found by:** ${REVIEWER}
+
+${MESSAGE}"
+
+  # Text naming a private registered repo isn't filed in a public repo (#4176).
+  if ! check_text_string_before_post "${OWNER_REPO:-}" "${TITLE} (${FILE_LINE_REF})
+${ISSUE_BODY}"; then
+    echo "Warning: did not file ${kind} issue for ${FILE_LINE_REF}: it names a private registered repo (${CHECK_TEXT_MATCHES}) — skipping." >&2
+    return 1
+  fi
+  if ! ISSUE_URL=$(gh issue create \
+    --title "${TITLE} (${FILE_LINE_REF})" \
+    "${LABEL_ARGS[@]}" \
+    --body "${ISSUE_BODY}"); then
+    echo "Warning: could not file ${kind} issue for ${FILE_LINE_REF} — skipping." >&2
+    return 1
+  fi
+  ISSUE_URL=$(echo "${ISSUE_URL}" | tail -n 1)
+
+  ISSUE_NUMBER=$(echo "${ISSUE_URL}" | grep -o '[0-9]*$' || true)
+  echo "Filed ${kind} issue: ${ISSUE_URL}"
+
+  # Same-run dedup: later findings at this location must not be filed again
+  EXISTING_ISSUES=$(echo "${EXISTING_ISSUES}" | jq -c \
+    --arg title "${TITLE} (${FILE_LINE_REF})" --arg url "${ISSUE_URL}" \
+    '. + [{title: $title, url: $url}]')
+
+  # GitHub silently drops labels on create when the caller lacks push access.
+  # Read them back, retry the missing ones, and warn if that fails too (#3081).
+  if [ -n "${ISSUE_NUMBER}" ]; then
+    APPLIED_LABELS=$(gh issue view "${ISSUE_NUMBER}" --json labels -q '[.labels[].name] | .[]' 2>/dev/null || true)
+    MISSING_LABELS=()
+    for label in "${REQUESTED_LABELS[@]}"; do
+      if ! grep -qxF -- "${label}" <<< "${APPLIED_LABELS}"; then
+        MISSING_LABELS+=("${label}")
+      fi
+    done
+    if [ "${#MISSING_LABELS[@]}" -gt 0 ]; then
+      MISSING_CSV=$(IFS=,; echo "${MISSING_LABELS[*]}")
+      if LABEL_ERR=$(gh issue edit "${ISSUE_NUMBER}" --add-label "${MISSING_CSV}" 2>&1); then
+        echo "Applied labels ${MISSING_CSV} to #${ISSUE_NUMBER} after create dropped them"
+      else
+        echo "Warning: issue #${ISSUE_NUMBER} was created without labels [${MISSING_CSV}]: ${LABEL_ERR}" >&2
+        echo "         The reviewer identity likely lacks permission to label issues." >&2
+      fi
+    fi
+  fi
+
+  FILED_LINE="- [#${ISSUE_NUMBER} — ${TITLE}](${ISSUE_URL}) — \`${FILE_LINE_REF}\` (${SEVERITY})"
+
+  # Upsert as a conductor ticket and link to source ticket (best-effort)
+  if [ -n "${TICKET_SOURCE_ID:-}" ] && [ -n "${CONDUCTOR_REPO:-}" ] \
+      && [[ "${TICKET_SOURCE_ID}" != *"{{"* ]] \
+      && [[ "${CONDUCTOR_REPO}" != *"{{"* ]]; then
+    UPSERT_LABELS=$(IFS=,; echo "${REQUESTED_LABELS[*]}")
+
+    conductor tickets upsert "${CONDUCTOR_REPO}" \
+      --source-type github \
+      --source-id "${ISSUE_NUMBER}" \
+      --title "${TITLE} (${FILE_LINE_REF})" \
+      --state open \
+      --body "${ISSUE_BODY}" \
+      --url "${ISSUE_URL}" \
+      --labels "${UPSERT_LABELS}" \
+      --parent "${TICKET_SOURCE_ID}" \
+      2>/dev/null || echo "Warning: conductor ticket upsert failed for issue #${ISSUE_NUMBER} (non-fatal)" >&2
+  fi
+  return 0
+}
+
+if [ "${FILE_OFF_DIFF_ENABLED}" = "true" ] && { [ "${FINDING_COUNT}" -gt 0 ] || [ "${WARNING_COUNT}" -gt 0 ]; }; then
+  # Fetch ALL open issues for dedup, matching on the "(file:line)" title suffix.
+  # Deliberately not filtered by label: the reviewer identity can create issues
+  # that GitHub then drops labels from, so a label filter never finds them (#3081).
+  if ! EXISTING_ISSUES=$(gh issue list --state open --limit 1000 --json title,url); then
+    echo "Warning: could not list open issues for dedup — already-tracked findings may be filed again." >&2
+    EXISTING_ISSUES="[]"
+  fi
+
+  if [ "${FINDING_COUNT}" -gt 0 ]; then
+    ensure_label conductor-off-diff "0075ca" "Finding in unchanged/removed code, not blocking the PR"
+    while IFS= read -r finding; do
+      if file_review_issue conductor-off-diff off-diff "${finding}"; then
+        FILED_ISSUES="${FILED_ISSUES}${FILED_LINE}
+"
+      fi
+    done < <(echo "${OFF_DIFF_FINDINGS}" | jq -c '.[]')
+  fi
+
+  if [ "${WARNING_COUNT}" -gt 0 ]; then
+    ensure_label conductor-review-warning "fbca04" "Warning from a conductor review, not blocking the PR"
+    while IFS= read -r finding; do
+      # A warning with no file would share the "(:0)" dedup suffix with every other one, so only
+      # the first would be filed. Leave it listed in the section and say so (#3722).
+      if [ -z "$(echo "${finding}" | jq -r '.file // ""')" ]; then
+        echo "Warning: not filing a warning with no file location." >&2
+        continue
+      fi
+      if file_review_issue conductor-review-warning "non-blocking warning" "${finding}"; then
+        FILED_WARNINGS="${FILED_WARNINGS}${FILED_LINE}
+"
+      fi
+    done < <(echo "${NONBLOCKING_WARNINGS}" | jq -c '.[]')
+  fi
+fi
+if [ "${FILE_OFF_DIFF_ENABLED}" != "true" ] && [ "${FINDING_COUNT}" -gt 0 ]; then
+  echo "file_off_diff=false — listing ${FINDING_COUNT} off-diff finding(s) in the review body without filing issues."
+fi
+if [ "${FILE_OFF_DIFF_ENABLED}" != "true" ] && [ "${WARNING_COUNT}" -gt 0 ]; then
+  echo "file_off_diff=false — listing ${WARNING_COUNT} non-blocking warning(s) in the review body without filing issues."
+fi
+
+# Rebuild the body with the links to the issues just filed. A body that is unchanged was checked.
+finish_review_body
+
 
 # post_formal_review EVENT — post the formal review (APPROVE, REQUEST_CHANGES or COMMENT),
 # anchored to REVIEWED_SHA through the reviews API's commit_id (#3860): `gh pr review` always
