@@ -53,20 +53,34 @@ conductor-web conductor-web"
     fi
     ;;
   test)
-    # snap_new: `cargo test -p <crate> --test <bin>`, the build stage's pending-snapshot check,
+    # test --workspace --no-run, the compile gate (#4205): fail_no_run (or fail_build, the
+    # code doesn't compile) makes it fail with build_errors; slow_build makes it take a second.
+    # snap_new: `cargo test … --test <bin>`, the build stage's pending-snapshot check,
     # writes the .snap.new file the content names, relative to the repo (#4115).
     case "$*" in
       *" --test "*)
         [ -f "$CARGO_STUB_DIR/snap_new" ] && printf 'new rendering\n' > "$PWD/$(cat "$CARGO_STUB_DIR/snap_new")"
         ;;
+      *--no-run*)
+        [ -f "$CARGO_STUB_DIR/slow_build" ] && sleep 1
+        if [ -f "$CARGO_STUB_DIR/fail_no_run" ] || [ -f "$CARGO_STUB_DIR/fail_build" ]; then
+          if [ -f "$CARGO_STUB_DIR/build_errors" ]; then
+            cat "$CARGO_STUB_DIR/build_errors"
+          else
+            echo "error: stub build failure"
+          fi
+          exit 101
+        fi
+        ;;
     esac
     ;;
   nextest)
-    # A call with -E is a rerun of changed tests (#3485): count it, and fail on the
-    # rerun numbered in flaky_on, naming the test in flaky_name with the status in
-    # flaky_status (default FAIL).
+    # Every call has -E 'package(<crate>)' (#4205). One with a filter AND-ed to it
+    # (' & (') is a rerun of changed tests (#3485) or a [path_tests] run (#4204): count it,
+    # and fail on the call numbered in flaky_on, naming the test in flaky_name with the
+    # status in flaky_status (default FAIL).
     case "$*" in
-      *" -E "*)
+      *" & ("*)
         n=$(( $(cat "$CARGO_STUB_DIR/rerun_count" 2>/dev/null || echo 0) + 1 ))
         echo "$n" > "$CARGO_STUB_DIR/rerun_count"
         if [ -f "$CARGO_STUB_DIR/flaky_on" ] && [ "$(cat "$CARGO_STUB_DIR/flaky_on")" = "$n" ]; then
@@ -147,7 +161,7 @@ templates = "conductor-core/templates"
 conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build" "$STUB_DIR/snap_new"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build" "$STUB_DIR/fail_no_run" "$STUB_DIR/snap_new"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -427,7 +441,8 @@ ERR
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_marker has_failures
 assert_jq '.failure_count == 3 and (.failures | length) == 3'
-assert_jq '.failures | all(startswith("cargo build: error[E0382]"))'
+# Since #4205 the test-target build is the compile gate of a Rust change: no cargo build.
+assert_jq '.failures | all(startswith("test targets compile: error[E0382]"))'
 assert_jq '.failures | any(contains("conductor-core/src/y.rs:30:9"))'
 
 case_begin "signature: failing tests count one each"
@@ -632,8 +647,9 @@ flaky_status() { # status of the flaky tests check, or "none"
   flow_output | jq -r '[.checks[] | select(.name == "flaky tests") | .status][0] // "none"'
 }
 base_on_main() { git -C "$repo" branch -f main HEAD; } # the "base" commit belongs to main, not the diff
-rerun_calls() { grep -c -- ' -E ' "$STUB_DIR/calls" 2>/dev/null || true; }
-rerun_call_list() { grep -- ' -E ' "$STUB_DIR/calls" 2>/dev/null || true; }
+# Every nextest call has -E since #4205; only a rerun has --retries 0.
+rerun_calls() { grep -c -- '--retries 0' "$STUB_DIR/calls" 2>/dev/null || true; }
+rerun_call_list() { grep -- '--retries 0' "$STUB_DIR/calls" 2>/dev/null || true; }
 
 case_begin "flaky: a new test reruns 5 times and passes"
 new_repo "$PASSING"
@@ -873,16 +889,88 @@ commit_file "$repo" conductor-core/src/x.rs "fn helper() {}
 fn new_test() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_exit 0
-has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no features on the main run: $(cat "$STUB_DIR/calls")"
-[ "$(rerun_call_list | grep -c -- '--features test-helpers')" = "5" ] || fail "reruns must carry the features"
+# Since #4205 the test calls run --workspace with every [features] entry as <crate>/<feature>.
+has_call "nextest run --workspace --no-fail-fast --no-tests=pass --features conductor-core/test-helpers -E package(conductor-core)" || fail "no features on the main run: $(cat "$STUB_DIR/calls")"
+[ "$(rerun_call_list | grep -c -- '--features conductor-core/test-helpers')" = "5" ] || fail "reruns must carry the features"
 has_call "clippy -p conductor-core --all-targets -- -D warnings" || fail "clippy must not get features"
-if has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass --features test-helpers"; then fail "features leaked to another crate"; fi
+# The features are workspace-wide since #4205 (one build for every test call), so the check is
+# that no other crate's tests ran with them.
+if grep -F -- "package(conductor-cli)" "$STUB_DIR/calls" >/dev/null 2>&1; then fail "features leaked to another crate: $(cat "$STUB_DIR/calls")"; fi
 
 case_begin "config: conductor-ai's command and --templates run validate through cargo run"
 new_repo "$PASSING"
 commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+
+# --- compiling fewer times (#4205) ----------------------------------------------------
+
+call_line() { grep -nxF -- "$1" "$STUB_DIR/calls" 2>/dev/null | head -n 1 | cut -d: -f1; }
+no_call_matching() { # fail when a call matches the ERE $1
+  if grep -E -- "$1" "$STUB_DIR/calls" >/dev/null 2>&1; then fail "$2: $(cat "$STUB_DIR/calls")"; fi
+}
+
+case_begin "compile gate: a core compile error records the first errors and runs no build or tests (#4205)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() {}" change
+touch "$STUB_DIR/fail_no_run"
+cat > "$STUB_DIR/build_errors" <<'ERR'
+error[E0308]: mismatched types
+  --> conductor-core/src/queue/x.rs:3:5
+error[E0425]: cannot find value `y` in this scope
+  --> conductor-core/src/queue/x.rs:9:13
+error: could not compile `conductor-core` (lib test) due to 2 previous errors
+ERR
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "test targets compile") | .status][0] == "fail"'
+assert_context_contains "conductor-core/src/queue/x.rs:3:5"
+assert_context_contains "cannot find value"
+assert_jq '[.checks[] | select(.name == "cargo build")] == []'
+no_call_matching '^build( |$)' "cargo build ran"
+no_call_matching '^nextest ' "nextest ran"
+assert_jq '[.stages[] | .status] == ["fail", "not_run", "not_run", "not_run"]'
+# The test stage on its own reads the failed build record and skips the tests with the reason.
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest -p"))] | length > 0 and all(.status == "skipped" and .summary == "not run: test targets don'"'"'t compile")'
+no_call_matching '^nextest ' "nextest ran (--stage test)"
+
+case_begin "compile gate: a Rust change without validate builds through the test targets, no cargo build (#4205)"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/queue/x.rs "pub fn f() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_jq '[.checks[] | select(.name == "test targets compile") | .status][0] == "pass"'
+assert_jq '[.checks[] | select(.name == "cargo build")] == []'
+no_call_matching '^build( |$)' "cargo build ran"
+has_call "test --workspace --no-run --features conductor-core/test-helpers" || fail "test-target build call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run --workspace --no-fail-fast --no-tests=pass --features conductor-core/test-helpers -E package(conductor-core)" || fail "nextest call: $(cat "$STUB_DIR/calls")"
+no_call_matching '^nextest run -p ' "a nextest call with -p ran"
+
+case_begin "compile gate: a .wf change builds the conductor bin before validate runs it (#4205)"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "cargo build") | .summary][0] == "ok (--bin conductor)"'
+bin_at=$(call_line "build --bin conductor")
+validate_at=$(call_line "run -q --bin conductor -- workflow validate --all --templates --path .")
+{ [ -n "$bin_at" ] && [ -n "$validate_at" ] && [ "$bin_at" -lt "$validate_at" ]; } || fail "build --bin conductor must come before validate: $(cat "$STUB_DIR/calls")"
+no_call_matching '^build$' "the whole workspace was built too"
+
+case_begin "compile gate: a failing bin build skips validate and the smokes (#4205)"
+new_repo "$PASSING"
+touch "$STUB_DIR/fail_build"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_eq "fail" "$(build_status)" "build status"
+assert_jq '[.checks[] | select(.name == "conductor workflow validate")][0] | .status == "skipped" and .summary == "not run: cargo build failed"'
+no_call_matching 'workflow validate' "validate ran"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
+assert_jq '[.checks[] | select(.name == "workflow smokes")][0] | .status == "skipped" and .summary == "not run: cargo build failed"'
+no_call_matching '--dry-run' "a smoke ran"
 
 # --- [path_crates] (#3607) --------------------------------------------------------
 case_begin "path_crates: a mapped crate that is not checked fails as a config error"
@@ -915,8 +1003,8 @@ printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
 commit_file "$repo" .conductor/x.sh "echo x" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_exit 0
-has_call "nextest run -p alpha --no-fail-fast --no-tests=fail -E test(reads_pipeline)" || fail "alpha filtered call: $(cat "$STUB_DIR/calls")"
-has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run --workspace --no-fail-fast --no-tests=fail -E package(alpha) & (test(reads_pipeline))" || fail "alpha filtered call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run --workspace --no-fail-fast --no-tests=fail -E package(beta) & (binary(cli_tests) | binary(queue_contract))" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
 if grep -E -- '^clippy ' "$STUB_DIR/calls" >/dev/null 2>&1; then fail "clippy ran: $(cat "$STUB_DIR/calls")"; fi
 assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | endswith("(filtered: -E '"'"'test(reads_pipeline)'"'"')")'
 assert_jq '[.checks[] | select(.name == "cargo nextest -p beta") | .summary][0] | endswith("(filtered: -E '"'"'binary(cli_tests) | binary(queue_contract)'"'"')")'
@@ -931,10 +1019,10 @@ commit_file "$repo" .conductor/x.sh "echo x" change
 commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_exit 0
-has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "alpha whole-suite call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run --workspace --no-fail-fast --no-tests=pass -E package(alpha)" || fail "alpha whole-suite call: $(cat "$STUB_DIR/calls")"
 has_call "clippy -p alpha --all-targets -- -D warnings" || fail "alpha clippy: $(cat "$STUB_DIR/calls")"
-if grep -F -- "nextest run -p alpha" "$STUB_DIR/calls" | grep -F -- " -E " >/dev/null; then fail "alpha ran filtered: $(cat "$STUB_DIR/calls")"; fi
-has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+if grep -F -- "package(alpha)" "$STUB_DIR/calls" | grep -F -- " & (" >/dev/null; then fail "alpha ran filtered: $(cat "$STUB_DIR/calls")"; fi
+has_call "nextest run --workspace --no-fail-fast --no-tests=fail -E package(beta) & (binary(cli_tests) | binary(queue_contract))" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
 no_clippy_for beta
 assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | contains("filtered") | not'
 unset REPO_CONFIG
@@ -1004,7 +1092,7 @@ assert_exit 0
 has_call "conductor workflow validate --all --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
-has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "nextest call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run --workspace --no-fail-fast --no-tests=pass -E package(alpha)" || fail "nextest call: $(cat "$STUB_DIR/calls")"
 unset REPO_CONFIG
 
 case_begin "a bad config fails one verify config check and runs nothing else"
@@ -1415,10 +1503,11 @@ run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_exit 0
 assert_no_markers
 assert_jq 'all(.checks[]; (.seconds | type) == "number" and .seconds >= 0)'
-assert_jq '[.checks[] | select(.name == "cargo build")][0].seconds >= 1'
+# A Rust change's build stage compiles through test targets compile, not cargo build (#4205).
+assert_jq '[.checks[] | select(.name == "test targets compile")][0].seconds >= 1'
 # Wanted difference (#4114, "the order of the checks"): build, then lint (fmt, clippy), then
 # the tests.
-assert_jq '.context | test("^PASS: cargo build \\([0-9]+ s\\), cargo fmt \\([0-9]+ s\\), ")'
+assert_jq '.context | test("^PASS: test targets compile \\([0-9]+ s\\), cargo fmt \\([0-9]+ s\\), ")'
 assert_jq '.context | test("cargo nextest -p conductor-core \\([0-9]+ s\\)\\.$")'
 
 case_begin "times: a failed build's header shows its time; skips have 0 and the signature keeps bare names"
@@ -1427,8 +1516,8 @@ touch "$STUB_DIR/fail_build"
 commit_file "$repo" conductor-core/src/lib.rs "pub fn t() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_marker has_failures
-assert_jq '.context | test("\\[cargo build \\([0-9]+ s\\)\\] build failed")'
-assert_jq '.failures | length > 0 and all(startswith("cargo build: ") or . == "cargo build")'
+assert_jq '.context | test("\\[test targets compile \\([0-9]+ s\\)\\] test targets don.t compile")'
+assert_jq '.failures | length > 0 and all(startswith("test targets compile: ") or . == "test targets compile")'
 assert_jq '.failures | all(test("\\([0-9]+ s\\)") | not)'
 # Wanted difference (#4114, "the run stops at the first failed stage"): the checks the failed
 # build skips are in the test stage, so the skips are recorded by the test stage on its own.
