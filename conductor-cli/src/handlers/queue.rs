@@ -992,12 +992,20 @@ mod tests {
         let e = settle(e);
         assert!(e.person_request.is_none());
         assert!(!e.needs_person());
-        let local = e.item.check.as_ref().unwrap().settling_until_local().unwrap();
+        let local = e
+            .item
+            .check
+            .as_ref()
+            .unwrap()
+            .settling_until_local()
+            .unwrap();
         let text = plain_text(std::slice::from_ref(&e));
         let row = text.lines().nth(1).unwrap();
         assert!(row.contains(" settling "), "{text}");
         assert!(
-            row.ends_with(&format!("changed during its check: checked again at {local}")),
+            row.ends_with(&format!(
+                "changed during its check: checked again at {local}"
+            )),
             "{text}"
         );
         assert!(!text.contains("Which API?"), "{text}");

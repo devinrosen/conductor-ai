@@ -482,7 +482,11 @@ fn an_item_settling_after_an_edit_during_its_check_doesnt_end_the_queue_wait() {
     };
     let settling_until = |f: &Fixture| {
         let until = f.item(1).check.and_then(|c| c.settling_until);
-        until.map(|t| DateTime::parse_from_rfc3339(&t).unwrap().with_timezone(&Utc))
+        until.map(|t| {
+            DateTime::parse_from_rfc3339(&t)
+                .unwrap()
+                .with_timezone(&Utc)
+        })
     };
     let wait = |f: &Fixture, exit_on: &[QueueWaitEvent]| {
         let opts = QueueWaitOptions {

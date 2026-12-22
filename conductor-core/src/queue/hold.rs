@@ -208,9 +208,7 @@ pub(super) fn target_status(target: Option<&QueueItem>, now: DateTime<Utc>) -> T
         // Being fixed, waiting behind another item, held for a person to merge, settling before
         // its re-check (#4220), or unfinished.
         Some(ParkKind::BeingFixed | ParkKind::Waiting | ParkKind::Held | ParkKind::Settling)
-        | None => {
-            TargetStatus::Waiting
-        }
+        | None => TargetStatus::Waiting,
     }
 }
 
