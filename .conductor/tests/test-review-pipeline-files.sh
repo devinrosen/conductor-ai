@@ -113,7 +113,7 @@ uncovered() {
   pipeline_refs "$1" | while IFS=$'\t' read -r path from; do
     [ -n "$path" ] || continue
     [ -z "$(printf '%s\n' "$path" | review_pipeline_files)" ] || continue
-    if printf '%s\n' "$exceptions" | sed 's/[[:space:]].*//' | grep -qxF "$path"; then continue; fi
+    if grep -qxF "$path" <<< "$(sed 's/[[:space:]].*//' <<< "$exceptions")"; then continue; fi
     echo "$path (named by $from)"
   done
 }
@@ -154,7 +154,7 @@ for want in .conductor/scripts/lib-verify-config.sh .conductor/workflows/hook-be
   .conductor/prompts/review-diff-scope.md .conductor/schemas/review-findings.yaml \
   .conductor/agents/review-architecture.md .conductor/scripts/select-reviewers.sh \
   .conductor/scripts/lib-check-text.sh .conductor/scripts/lib-path.sh; do
-  printf '%s\n' "$refs" | grep -qxF "$want" || fail "the walk didn't reach $want; it reached:
+  grep -qxF "$want" <<< "$refs" || fail "the walk didn't reach $want; it reached:
 $refs"
 done
 
