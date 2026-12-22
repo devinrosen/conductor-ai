@@ -1,6 +1,6 @@
 //! This machine's Tailscale names (#4272): the MagicDNS name and the tailnet IPs that
 //! `tailscale status --json` reports for `Self`. The server adds them, once when it starts, to the
-//! host names the pool routes answer under, beside `[web] hosts`. `[web] tailscale_hosts = false`
+//! host names the server answers under, beside `[web] hosts`. `[web] tailscale_hosts = false`
 //! turns that off.
 //!
 //! A missing, failing, hung or unparseable `tailscale` adds nothing and writes one info line: the

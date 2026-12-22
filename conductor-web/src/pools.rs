@@ -2,7 +2,8 @@
 //! `PUT`/`DELETE /api/pools/{pool}/capacity`.
 //!
 //! The routes are runkon's ([`runkon_http::with_changes`]). Conductor decides who may call them,
-//! under which host names, and how a change reaches its own event stream. runkon has an event
+//! under which host names (the same for every route, [`crate::checks`]), and how a change reaches
+//! its own event stream. runkon has an event
 //! stream too, which isn't reachable here: [`router`] forwards the pool paths only.
 //!
 //! `GET /api/pools` gets conductor's `unpooled` beside runkon's `pools` (#4189): the running steps
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::request::Parts;
-use axum::http::{header, Extensions, HeaderMap, Method, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
@@ -25,8 +26,7 @@ use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{add_item_ids, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_now, UnpooledStep};
 use runkon_http::{
-    Action, Actor, Authorizer, ConfigError, Denied, ErrorBody, HttpConfig, LiveUpdates,
-    LOOPBACK_HOSTS,
+    Action, Actor, Authorizer, ConfigError, Denied, HttpConfig, LiveUpdates, LOOPBACK_HOSTS,
 };
 use tower::ServiceExt;
 
@@ -136,19 +136,17 @@ where
 }
 
 async fn forward(routes: Router, db: Arc<PathBuf>, request: Request) -> Response {
-    let host = host_of(request.uri(), request.headers());
     let lists = request.method() == Method::GET && request.uri().path() == "/api/pools";
     let response = match routes.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
     };
-    match host {
-        Some(host) if response.status() == StatusCode::FORBIDDEN => {
-            explain_foreign_host(response, &host).await
-        }
-        // Only an answer runkon gave, after its own checks.
-        _ if lists && response.status() == StatusCode::OK => with_unpooled(response, db).await,
-        _ => response,
+    // Only an answer runkon gave, after its own checks. A foreign host was refused before, by
+    // the same checks around every route (`crate::checks`), which also word that refusal.
+    if lists && response.status() == StatusCode::OK {
+        with_unpooled(response, db).await
+    } else {
+        response
     }
 }
 
@@ -220,45 +218,6 @@ fn read_from_db(
     let unpooled = unpooled_steps_now(&conn).map_err(|e| e.to_string())?;
     add_item_ids(&conn, &mut list).map_err(|e| format!("finding the queue items: {e}"))?;
     Ok((list, unpooled))
-}
-
-/// The host the request names.
-pub(crate) fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
-    match headers.get(header::HOST) {
-        Some(host) => Some(String::from_utf8_lossy(host.as_bytes()).into_owned()),
-        None => uri.authority().map(|authority| authority.to_string()),
-    }
-}
-
-pub(crate) fn foreign_host_message(host: &str) -> String {
-    format!(
-        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
-         config.toml and restart conductor-web"
-    )
-}
-
-/// The largest refusal read, in bytes. The host it names is as long as a header may be.
-const REFUSAL_LIMIT: usize = 64 * 1024;
-
-/// `refusal`, with a message that says how to allow `host` when it was refused for that: runkon
-/// can't know conductor's setting. Anything else stays as it is.
-async fn explain_foreign_host(refusal: Response, host: &str) -> Response {
-    let (mut parts, body) = refusal.into_parts();
-    let Ok(bytes) = to_bytes(body, REFUSAL_LIMIT).await else {
-        return Response::from_parts(parts, Body::empty());
-    };
-    let error = serde_json::from_slice::<ErrorBody>(&bytes).ok();
-    let Some(mut error) = error.filter(|error| error.code == "foreign_host") else {
-        return Response::from_parts(parts, Body::from(bytes));
-    };
-    error.message = foreign_host_message(host);
-    match serde_json::to_vec(&error) {
-        Ok(json) => {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            Response::from_parts(parts, Body::from(json))
-        }
-        Err(_) => Response::from_parts(parts, Body::from(bytes)),
-    }
 }
 
 /// Emit [`ConductorEvent::PoolsChanged`] on `events` for each change of the pools that `live`
