@@ -210,6 +210,10 @@ pub fn validate(v: &Value) -> Result<(), Misfit> {
                         STAGE_STATUSES,
                     )?;
                     count(format!("{sp}.seconds"), required(&sp, o, "seconds")?)?;
+                    // A skipped stage's commit (#4116); optional.
+                    if let Some(v) = o.get("passed_on") {
+                        string(format!("{sp}.passed_on"), v)?;
+                    }
                 }
             }
         }

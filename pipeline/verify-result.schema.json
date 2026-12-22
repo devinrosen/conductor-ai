@@ -80,7 +80,8 @@
           "stage": { "enum": ["lint", "build", "test", "device"] },
           "status": { "enum": ["pass", "fail", "not_run"] },
           "seconds": { "type": "integer", "minimum": 0 },
-          "note": { "type": "string" }
+          "note": { "type": "string" },
+          "passed_on": { "type": "string" }
         }
       }
     }

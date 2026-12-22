@@ -2123,14 +2123,37 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
   The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
   `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
   `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,
-  `tested_sha`, `load_at_start` and `stages` (`{stage, status: pass|fail|not_run, seconds}`) are
-  optional, and extra fields are allowed.
+  `tested_sha`, `load_at_start` and `stages` (`{stage, status: pass|fail|not_run, seconds}`,
+  with an optional `note` and `passed_on`) are optional, and extra fields are allowed.
+  `stages[].passed_on` is set on a stage that was skipped because its files hadn't changed since
+  it passed, and names the commit its checks ran on (below).
 - **`stage`** is the stage the result is for, or `all` for a run of every stage and a summary.
   A result for a stage step must name that stage: an override that doesn't know about stages
   would run every check in each stage's step.
 - **Step names.** A workflow that runs the stages as steps names them `verify-<stage>`
   (`verify-lint`, `verify-build`, …), which is how a summary finds their results in
   `PRIOR_CONTEXTS`.
+
+**Skipping a stage that still holds** (conductor 0.39.0+, #4116). A stage is not run again
+when none of the files it covers has changed since it passed:
+
+- A `[[test_when]]` entry covers its `paths`. The other checks cover what the plan counts as
+  code (cargo mode: Rust files, pipeline files and `[path_crates]`/`[path_tests]` keys; command
+  mode: everything outside `.conductor/` but Markdown, and pipeline files). The `device` stage
+  covers code only when `[commands] device` is set. A file no rule mentions, Markdown aside,
+  is covered by every stage.
+- Only a pass on a clean tree whose HEAD didn't move, with no untracked file the stage
+  covers, is remembered. It is remembered with the commit it ran on, a hash of what decides the
+  checks (conductor's version, the resolved `verify.toml`, the pipeline's scripts, the base and
+  its pin in `.conductor/pipeline.toml`) and the stage's part of the plan, so a change to any of
+  them runs the stage. A failure, a dirty run and a result kept by `verify-result record` are
+  never used.
+- A skipped stage reports the remembered checks again (0 seconds, their summaries starting
+  `passed at <sha>, files unchanged;`), with `stages[].passed_on` and a note. Its `tested_sha`
+  is HEAD only when the tree is clean and HEAD didn't move, as for a stage that ran. The PR
+  body's `## Verification` section names each skipped stage and its commit.
+- The passes live with the stage records in `<git dir>/conductor-verify`; deleting that
+  folder forgets every pass.
 
 To change the result rather than replace the checks, wrap the command and keep the changed
 result with `conductor pipeline verify-result record`, which checks it against the schema,

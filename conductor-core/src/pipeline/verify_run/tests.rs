@@ -1,7 +1,8 @@
 //! The runner's parts on their own: the command runner, the flaky rerun's test finder, the
 //! result and its context, the per-stage store and `--summary`'s merge, the schema check and
-//! the tripwire's text. The whole runner against scratch repos is in the shell suites
-//! (`test-verify-stages.sh`, `test-verify-recorded.sh`, `test-verify-override.sh`).
+//! the tripwire's text, and skipping a stage whose files haven't changed (#4116), end to end
+//! against scratch repos. The rest of the whole runner against scratch repos is in the shell
+//! suites (`test-verify-stages.sh`, `test-verify-recorded.sh`, `test-verify-override.sh`).
 
 use std::time::{Duration, Instant};
 
@@ -362,6 +363,7 @@ fn the_result_keeps_verify_shs_field_order_and_adds_stage_last() {
             status: "pass".to_string(),
             seconds: 1,
             note: None,
+            passed_on: None,
         }],
     );
     let text = res.flow_output();
@@ -411,6 +413,7 @@ fn status(stage: Stage, st: &str, seconds: u64) -> StageStatus {
         status: st.to_string(),
         seconds,
         note: None,
+        passed_on: None,
     }
 }
 
@@ -592,7 +595,7 @@ fn the_store_keeps_each_stage_and_prunes_old_commits() {
     let st = Store::at(d.path().join("conductor-verify"));
     let (b, _) = build_and_lint();
     let res = b.result(None, &common("c0"), "build", Vec::new());
-    st.write("c0", Stage::Build, &res, true).unwrap();
+    st.write("c0", Stage::Build, &res, true, None).unwrap();
     let back = st
         .read("c0", Stage::Build)
         .expect("a record")
@@ -600,9 +603,9 @@ fn the_store_keeps_each_stage_and_prunes_old_commits() {
     assert!(back.clean);
     assert_eq!(back.result.checks, res.checks);
     assert!(st.read("c0", Stage::Lint).is_none());
-    assert!(st.write("", Stage::Build, &res, true).is_err());
+    assert!(st.write("", Stage::Build, &res, true, None).is_err());
     for i in 1..=store::KEEP + 3 {
-        st.write(&format!("c{i}"), Stage::Build, &res, false)
+        st.write(&format!("c{i}"), Stage::Build, &res, false, None)
             .unwrap();
     }
     let dirs = std::fs::read_dir(d.path().join("conductor-verify"))
@@ -1052,4 +1055,500 @@ fn filtered_summary_names_the_filter() {
         super::filtered_summary("12 passed", Some("binary(cli_tests)")),
         "12 passed (filtered: -E 'binary(cli_tests)')"
     );
+}
+
+// --- skipping a stage whose files haven't changed (#4116) ---------------------------------
+
+use super::memo::{self, DeciderInputs, Memo};
+use crate::pipeline::verify_config::{CommandSettings, TestWhen, VerifyConfig};
+
+fn tw(paths: &[&str], stage: Stage) -> TestWhen {
+    TestWhen {
+        paths: s(paths),
+        run: "./x.sh".to_string(),
+        repeat: 1,
+        stage,
+        reader: None,
+        timeout: None,
+    }
+}
+
+/// The stages of `[lint, build, test, device]` that cover `path`.
+fn covering(path: &str, cfg: &VerifyConfig) -> Vec<Stage> {
+    DEFAULT_ORDER
+        .iter()
+        .copied()
+        .filter(|st| memo::covers(*st, path, cfg))
+        .collect()
+}
+
+#[test]
+fn what_each_stage_covers_in_cargo_mode() {
+    let cfg = VerifyConfig {
+        test_when: vec![tw(&["ios/"], Stage::Device), tw(&["docs/**"], Stage::Test)],
+        ..VerifyConfig::default()
+    };
+    let code = [Stage::Lint, Stage::Build, Stage::Test];
+    assert_eq!(covering("conductor-core/src/a.rs", &cfg), code);
+    assert_eq!(covering("Cargo.lock", &cfg), code);
+    assert_eq!(covering(".conductor/workflows/x.wf", &cfg), code);
+    // A file no rule mentions runs every stage.
+    assert_eq!(covering("notes.txt", &cfg), DEFAULT_ORDER);
+    assert_eq!(covering("scripts/x.sh", &cfg), DEFAULT_ORDER);
+    // Markdown is mentioned: nothing, unless an entry names it.
+    assert!(covering("README.md", &cfg).is_empty());
+    assert_eq!(covering("docs/guide.md", &cfg), [Stage::Test]);
+    assert_eq!(covering("ios/App.swift", &cfg), [Stage::Device]);
+}
+
+#[test]
+fn what_each_stage_covers_in_command_mode() {
+    let mut cfg = VerifyConfig {
+        commands: Some(CommandSettings {
+            test: s(&["make test"]),
+            ..CommandSettings::default()
+        }),
+        test_when: vec![tw(&["ios/"], Stage::Device)],
+        ..VerifyConfig::default()
+    };
+    let code = [Stage::Lint, Stage::Build, Stage::Test];
+    assert_eq!(covering("src/x.c", &cfg), code);
+    assert_eq!(covering(".conductor/verify.toml", &cfg), code);
+    assert!(covering("README.md", &cfg).is_empty());
+    // An ios/ file is code too in command mode.
+    assert_eq!(covering("ios/App.swift", &cfg), DEFAULT_ORDER);
+    // With device commands, the device stage covers code as well.
+    cfg.commands.as_mut().unwrap().device = s(&["./sim.sh"]);
+    assert_eq!(covering("src/x.c", &cfg), DEFAULT_ORDER);
+}
+
+#[test]
+fn deciders_change_with_the_version_the_base_the_config_and_the_scripts() {
+    let d = tempfile::tempdir().unwrap();
+    let config = d.path().join("verify.toml");
+    std::fs::write(&config, "[commands]\n").unwrap();
+    let scripts = d.path().join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("verify.sh"), "echo 1\n").unwrap();
+    let inputs = DeciderInputs {
+        version: "0.39.0".to_string(),
+        config: config.clone(),
+        script_dirs: vec![scripts.clone()],
+        base: Some("/bases/0.38.0".to_string()),
+        pin: d.path().join("pipeline.toml"),
+    };
+    let first = memo::deciders(&inputs);
+    assert_eq!(first, memo::deciders(&inputs));
+    let mut other = inputs.clone();
+    other.version = "0.39.1".to_string();
+    assert_ne!(memo::deciders(&other), first, "version");
+    let mut other = inputs.clone();
+    other.base = Some("/bases/0.39.0".to_string());
+    assert_ne!(memo::deciders(&other), first, "base");
+    std::fs::write(d.path().join("pipeline.toml"), "version = \"0.39.0\"\n").unwrap();
+    let pinned = memo::deciders(&inputs);
+    assert_ne!(pinned, first, "pin");
+    std::fs::write(&config, "[commands]\ntest = []\n").unwrap();
+    let configured = memo::deciders(&inputs);
+    assert_ne!(configured, pinned, "config");
+    std::fs::create_dir_all(scripts.join("lib")).unwrap();
+    std::fs::write(scripts.join("lib/x.sh"), "").unwrap();
+    assert_ne!(memo::deciders(&inputs), configured, "a new script");
+}
+
+#[test]
+fn an_old_record_without_a_memo_still_reads() {
+    let d = tempfile::tempdir().unwrap();
+    let st = Store::at(d.path().to_path_buf());
+    let res = Recorder::default().result(None, &common("c0"), "build", Vec::new());
+    let old = json!({"result": res, "clean": true, "recorded_at": "2026-12-01T00:00:00+00:00"});
+    std::fs::create_dir_all(d.path().join("c0")).unwrap();
+    std::fs::write(d.path().join("c0/build.json"), old.to_string()).unwrap();
+    let rec = st.read("c0", Stage::Build).unwrap().unwrap();
+    assert!(rec.memo.is_none());
+    let back = serde_json::to_value(&rec).unwrap();
+    assert!(back.get("memo").is_none(), "{back}");
+}
+
+#[test]
+fn records_are_listed_newest_first_by_recorded_at() {
+    let d = tempfile::tempdir().unwrap();
+    let st = Store::at(d.path().to_path_buf());
+    let res = Recorder::default().result(None, &common("x"), "lint", Vec::new());
+    for (sha, at) in [
+        ("b", "2026-12-02T00:00:00+00:00"),
+        ("c", "2026-12-01T00:00:00+00:00"),
+        ("a", "2026-12-03T00:00:00+00:00"),
+    ] {
+        let rec = json!({"result": &res, "clean": true, "recorded_at": at});
+        std::fs::create_dir_all(d.path().join(sha)).unwrap();
+        std::fs::write(d.path().join(sha).join("lint.json"), rec.to_string()).unwrap();
+    }
+    let order: Vec<String> = st
+        .records(Stage::Lint)
+        .into_iter()
+        .map(|(sha, _)| sha)
+        .collect();
+    assert_eq!(order, s(&["a", "b", "c"]));
+    assert!(st.records(Stage::Test).is_empty());
+}
+
+#[test]
+fn the_merge_carries_a_skipped_stages_commit() {
+    let sha = "abc123";
+    let got: Vec<(Stage, Option<Got>)> = DEFAULT_ORDER
+        .iter()
+        .map(|st| {
+            let mut r = Recorder::default();
+            r.pass(&format!("{st} check"), "ok", 0);
+            let mut status = status(*st, "pass", 0);
+            if *st == Stage::Device {
+                status.note = Some(memo::skip_note("0123456789abcdef"));
+                status.passed_on = Some("0123456789abcdef".to_string());
+            }
+            let res = r.result(None, &common(sha), st.as_str(), vec![status]);
+            (
+                *st,
+                Some(Got {
+                    result: res,
+                    clean: true,
+                }),
+            )
+        })
+        .collect();
+    let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
+    let device = merged.stages.iter().find(|s| s.stage == Stage::Device).unwrap();
+    assert_eq!(device.passed_on.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(
+        device.note.as_deref(),
+        Some("skipped: files unchanged since it passed at 0123456789ab")
+    );
+    assert!(merged.stages[0].passed_on.is_none());
+    // It fits the schema.
+    let v = serde_json::to_value(&merged).unwrap();
+    assert_eq!(
+        schema::check_result(&v, &source(), "verify", None),
+        Ok(())
+    );
+    let mut bad = v.clone();
+    bad["stages"][3]["passed_on"] = json!(3);
+    assert!(schema::check_result(&bad, &source(), "verify", None).is_err());
+}
+
+/// A scratch repo: `main` with `src/x.c`, `ios/a.swift`, `README.md` and a command-mode
+/// `.conductor/verify.toml` whose checks append their name to a log outside the repo; then a
+/// `feat` branch whose first commit changes `ios/a.swift`.
+struct Scratch {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    log: PathBuf,
+    /// Its existence fails the device check.
+    fail_flag: PathBuf,
+}
+
+const SCRATCH_CONFIG: &str = r#"[commands]
+lint = ["echo lint >> LOG"]
+test = ["echo test >> LOG"]
+
+[[test_when]]
+paths = ["ios/"]
+run = "echo device >> LOG; test ! -e FLAG"
+stage = "device"
+"#;
+
+impl Scratch {
+    fn new() -> Scratch {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let log = dir.path().join("checks.log");
+        let fail_flag = dir.path().join("fail");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sc = Scratch {
+            _dir: dir,
+            repo,
+            log,
+            fail_flag,
+        };
+        sc.git(&["init", "-q", "-b", "main"]);
+        sc.write(".conductor/verify.toml", &sc.config_text(""));
+        sc.write("src/x.c", "int x;\n");
+        sc.write("ios/a.swift", "let a = 1\n");
+        sc.write("README.md", "# r\n");
+        sc.commit("base");
+        sc.git(&["checkout", "-q", "-b", "feat"]);
+        sc.write("ios/a.swift", "let a = 2\n");
+        sc.commit("ios change");
+        sc
+    }
+
+    fn config_text(&self, extra: &str) -> String {
+        SCRATCH_CONFIG
+            .replace("LOG", &self.log.display().to_string())
+            .replace("FLAG", &self.fail_flag.display().to_string())
+            + extra
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&self.repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.repo.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn commit(&self, msg: &str) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", msg]);
+        self.head()
+    }
+
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn run(&self, stage: Stage) -> VerifyResult {
+        let opts = VerifyOptions {
+            repo: self.repo.clone(),
+            config: self.repo.join(".conductor/verify.toml"),
+            config_display: ".conductor/verify.toml".to_string(),
+            base: "main".to_string(),
+            stage: Some(stage),
+            summary: false,
+        };
+        match run_verify(&opts) {
+            VerifyOutcome::Result(r) => *r,
+            other => panic!("verify ended {other:?}"),
+        }
+    }
+
+    /// How many times check `name` ran.
+    fn ran(&self, name: &str) -> usize {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == name)
+            .count()
+    }
+
+    fn record(&self, stage: Stage) -> store::StageRecord {
+        Store::open(&self.repo)
+            .unwrap()
+            .read(&self.head(), stage)
+            .expect("a record")
+            .expect("readable")
+    }
+}
+
+fn passed_on(r: &VerifyResult) -> Option<&str> {
+    r.stages.first().and_then(|s| s.passed_on.as_deref())
+}
+
+#[test]
+fn a_fix_outside_a_device_checks_paths_skips_it_and_one_inside_runs_it() {
+    let sc = Scratch::new();
+    let a = sc.head();
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 1);
+    assert_eq!(passed_on(&r), None);
+    assert_eq!(r.tested_sha, a);
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+
+    sc.write("src/x.c", "int x = 1;\n");
+    let b = sc.commit("src fix");
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 1, "skipped");
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    assert_eq!(r.tested_sha, b);
+    assert!(r.checks[0]
+        .summary
+        .starts_with(&format!("passed at {}, files unchanged; ", &a[..12])));
+    assert_eq!(r.checks[0].seconds, 0);
+    // The skip is kept for b, still naming a.
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+    // A second skip on top of the first.
+    sc.write("src/x.c", "int x = 2;\n");
+    sc.commit("another src fix");
+    let r = sc.run(Stage::Device);
+    assert_eq!(sc.ran("device"), 1);
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+
+    sc.write("ios/a.swift", "let a = 3\n");
+    let c = sc.commit("ios fix");
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 2, "ran again");
+    assert_eq!(passed_on(&r), None);
+    assert_eq!(r.tested_sha, c);
+}
+
+#[test]
+fn the_test_stage_reruns_on_a_code_change_while_device_skips() {
+    let sc = Scratch::new();
+    sc.run(Stage::Test);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("test"), sc.ran("device")), (1, 1));
+    sc.write("src/x.c", "int x = 1;\n");
+    sc.commit("src fix");
+    let t = sc.run(Stage::Test);
+    let d = sc.run(Stage::Device);
+    assert_eq!((sc.ran("test"), sc.ran("device")), (2, 1));
+    assert_eq!(passed_on(&t), None);
+    assert!(passed_on(&d).is_some());
+    // Nothing changed since: both skip.
+    sc.run(Stage::Test);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("test"), sc.ran("device")), (2, 1));
+}
+
+#[test]
+fn a_new_code_file_runs_lint_and_skips_device() {
+    // In command mode every file outside .conductor/ that isn't Markdown is code, so a file no
+    // rule mentions exists only in cargo mode (what_each_stage_covers_in_cargo_mode).
+    let sc = Scratch::new();
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    sc.write("data/table.csv", "1,2\n");
+    sc.commit("data");
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    // The csv is code in command mode: lint covers it, device doesn't.
+    assert_eq!((sc.ran("lint"), sc.ran("device")), (2, 1));
+}
+
+#[test]
+fn a_changed_verify_toml_or_script_runs_every_stage() {
+    let sc = Scratch::new();
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("lint"), sc.ran("device")), (1, 1));
+    sc.write(".conductor/verify.toml", &sc.config_text("# changed\n"));
+    sc.commit("config");
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("lint"), sc.ran("device")), (2, 2));
+    // Unchanged since: skipped.
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("lint"), sc.ran("device")), (2, 2));
+    sc.write(".conductor/scripts/verify.sh", "echo hi\n");
+    sc.commit("script");
+    sc.run(Stage::Lint);
+    sc.run(Stage::Device);
+    assert_eq!((sc.ran("lint"), sc.ran("device")), (3, 3));
+}
+
+#[test]
+fn a_failure_is_never_remembered() {
+    let sc = Scratch::new();
+    std::fs::write(&sc.fail_flag, "").unwrap();
+    let r = sc.run(Stage::Device);
+    assert!(!r.passed);
+    assert!(sc.record(Stage::Device).memo.is_none());
+    std::fs::remove_file(&sc.fail_flag).unwrap();
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(sc.ran("device"), 2, "the failure didn't skip it");
+    assert_eq!(passed_on(&r), None);
+}
+
+#[test]
+fn a_dirty_pass_is_never_remembered() {
+    let sc = Scratch::new();
+    // A tracked file changed and not committed.
+    sc.write("ios/a.swift", "let a = 9\n");
+    let r = sc.run(Stage::Device);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(r.tested_sha, "");
+    assert!(sc.record(Stage::Device).memo.is_none());
+    sc.commit("ios");
+    sc.run(Stage::Device);
+    assert_eq!(sc.ran("device"), 2, "the dirty pass didn't skip it");
+
+    // An untracked file the stage covers: the pass names HEAD but isn't remembered.
+    sc.write("ios/new.swift", "let n = 1\n");
+    let r = sc.run(Stage::Device);
+    assert_eq!(r.tested_sha, sc.head());
+    assert_eq!(sc.ran("device"), 3, "the untracked file is a change");
+    assert!(sc.record(Stage::Device).memo.is_none());
+}
+
+#[test]
+fn a_skip_on_a_dirty_tree_names_no_tested_commit() {
+    let sc = Scratch::new();
+    let a = sc.head();
+    sc.run(Stage::Device);
+    // README.md is tracked and covered by no stage.
+    sc.write("README.md", "# changed\n");
+    let r = sc.run(Stage::Device);
+    assert!(r.passed);
+    assert_eq!(sc.ran("device"), 1, "skipped");
+    assert_eq!(passed_on(&r), Some(a.as_str()));
+    assert_eq!(r.tested_sha, "");
+    // The skip keeps the memo it stood on, which still names a.
+    assert_eq!(sc.record(Stage::Device).memo.unwrap().passed_on, a);
+    sc.git(&["checkout", "--", "README.md"]);
+    let r = sc.run(Stage::Device);
+    assert_eq!(sc.ran("device"), 1, "skipped");
+    assert_eq!(r.tested_sha, a);
+    // The summary names the commit once.
+    assert_eq!(
+        r.checks[0].summary.matches("files unchanged").count(),
+        1,
+        "{}",
+        r.checks[0].summary
+    );
+}
+
+#[test]
+fn a_different_plan_key_or_deciders_finds_no_pass() {
+    let sc = Scratch::new();
+    sc.run(Stage::Device);
+    let st = Store::open(&sc.repo).unwrap();
+    let rec = sc.record(Stage::Device);
+    let Memo {
+        deciders, plan_key, ..
+    } = rec.memo.clone().unwrap();
+    let cfg = crate::pipeline::verify_config::parse_verify_config(
+        &sc.config_text(""),
+        ".conductor/verify.toml",
+    )
+    .unwrap();
+    assert!(memo::find_skip(&st, Stage::Device, &deciders, &plan_key, &cfg, &sc.repo).is_some());
+    assert!(memo::find_skip(&st, Stage::Device, &deciders, "{}", &cfg, &sc.repo).is_none());
+    assert!(memo::find_skip(&st, Stage::Device, "other", &plan_key, &cfg, &sc.repo).is_none());
+    // A memo whose commit no longer exists runs the stage.
+    let gone = Memo {
+        passed_on: "0".repeat(40),
+        deciders: deciders.clone(),
+        plan_key: plan_key.clone(),
+    };
+    let d2 = tempfile::tempdir().unwrap();
+    let st2 = Store::at(d2.path().to_path_buf());
+    st2.write(&"1".repeat(40), Stage::Device, &rec.result, true, Some(&gone))
+        .unwrap();
+    assert!(memo::find_skip(&st2, Stage::Device, &deciders, &plan_key, &cfg, &sc.repo).is_none());
 }

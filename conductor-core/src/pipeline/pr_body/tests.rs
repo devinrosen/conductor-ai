@@ -209,6 +209,31 @@ fn verification_lists_skipped_test_when_checks_after_the_passing_ones() {
 }
 
 #[test]
+fn verification_names_a_stage_skipped_because_its_files_still_hold() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"},
+            {"name": "device: ./sim.sh", "status": "pass", "summary": "passed at 0123456789ab, files unchanged; ok"}
+        ], "stages": [
+            {"stage": "build", "status": "pass", "seconds": 3},
+            {"stage": "device", "status": "pass", "seconds": 0,
+             "note": "skipped: files unchanged since it passed at 0123456789ab",
+             "passed_on": "0123456789abcdef0123456789abcdef01234567"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - build: ok\n- device: ./sim.sh: passed at 0123456789ab, files unchanged; ok\n\
+         `verify-device` was skipped: its files haven't changed since it passed at \
+         `0123456789abcdef0123456789abcdef01234567`."
+    );
+}
+
+#[test]
 fn verification_with_only_test_when_skips_prints_the_context_then_the_skips() {
     let v = entry(
         "verify",
