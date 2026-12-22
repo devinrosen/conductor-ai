@@ -1180,8 +1180,10 @@ pub struct QueueStatusItem {
     /// already fixed (`already_fixed` is set), whose check found it not ready (`check.state` is
     /// `held`) or whose PR is held for a person to merge (`parked_from` is `merge` and
     /// `parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
-    /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
-    /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
+    /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. An item is `gated` while its run, or a run it called,
+    /// waits at a gate. Once the gate is answered (approved, or rejected with another round) the
+    /// runner makes it `running` at its next poll, also when the run then waits for a free slot
+    /// (`waiting_for_slot` is set).
     pub state: QueueState,
     /// Whether the item needs a person now: its run or merge waits at a gate a person has to
     /// answer, it failed, it needs a sign-off, its run found it already fixed and a person
@@ -1189,8 +1191,7 @@ pub struct QueueStatusItem {
     /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
     /// (`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for
     /// another to merge before it retries (`waiting_after`), one being fixed (`being_fixed`) and one
-    /// whose PR is held for a person to merge (it waits for that merge). `state` doesn't
-    /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
+    /// whose PR is held for a person to merge (it waits for that merge).
     pub needs_person: bool,
     /// The request a person is asked to answer for the item (its open gate, or its park), as
     /// `GET /api/needs-you` reports it; `null` when there is none. A claimed request is still

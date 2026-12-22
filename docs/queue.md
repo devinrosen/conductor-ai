@@ -58,9 +58,8 @@ already fixed is `closed`: finished, with no PR merged.
   `answered at gate <gate>; waiting for a free slot` (or `…; waiting for simulator (verify)`). The
   JSON has a `waiting_for_slot` object (`null` otherwise): `run_id`, `pool` (`agent` for a free
   slot), `step`, `answered_gate` (`null` when no gate is involved), `step_name` (the answered gate,
-  else the step) and `answered_at` (the time of that answer, else when the wait began). STATE shows
-  `ready` for a ticket run (no person is needed), whose JSON `state` stays `gated`; a merge stays
-  `merging`. For a `ready` item held by a merge into its
+  else the step) and `answered_at` (the time of that answer, else when the wait began). A ticket
+  run's item is `running` (no person is needed); a merge stays `merging`. For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise; a repo with `start_during_merges` on has no such hold, see
@@ -117,7 +116,7 @@ already fixed is `closed`: finished, with no PR merged.
   - **Color.** On a terminal the color follows `needs_person` first: red when the item needs a
     person to fix or sign off (`failed`, `sign-off`), yellow at a gate a person has to answer
     (`gated`, and `merging` while its run waits at one) and for an `already-fixed` item to confirm. Otherwise it follows the shown state:
-    the default color for `ready` (also an answered `gated` item waiting for a slot) and
+    the default color for `ready` and
     `approved`, cyan in progress (`running`, `merging`, and `gated` at a gate conductor decides
     itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
     `closed`, `cancelled`). Piped output and `NO_COLOR` have no
@@ -672,9 +671,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
 
    | The run | The item becomes |
    |---|---|
-   | live, a human gate waiting | `gated` |
-   | waiting for a free slot | stays, or is, `gated`, shown as `ready` |
-   | live again after the gate | `running` |
+   | live, a human gate waiting, in its own steps or in a called workflow | `gated` |
+   | live again after the gate was answered (approved, or rejected with another round) | `running`, at this poll |
+   | waiting for a free slot (also right after a gate was answered) | `running`, with `waiting_for_slot` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
    | completed after its plan found the ticket already fixed (`report-already-fixed`) | already-fixed, with the reason, with a notification (see [Already fixed](#already-fixed)) |
@@ -683,6 +682,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    | cancelled, or deleted | failed with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
 
+   So an item is `gated` only while its run, or a run it called, has a gate a person hasn't
+   answered. The poll after an approval, or a rejection that starts another round, makes it
+   `running` again (#4226).
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
 6. **Notices.** Announces the tickets held as not ready together (`queue.items_not_ready`), and,
@@ -746,8 +748,7 @@ agents at work.
   `a_merge_that_waits_for_compute_goes_on_when_a_verify_ends` in
   `conductor-core/src/queue/runkon/host_tests/acceptance.rs`.
 
-`queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
-`gated`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
+`queue status` shows a suspended ticket run as `running`, with `waiting_for_slot`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
 run's `wait`.
 
 ### A pool for a repo's own step

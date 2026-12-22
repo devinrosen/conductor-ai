@@ -430,8 +430,9 @@ impl StatusEntry {
     }
 
     /// The state in the word people read (#3867): a `gated` item whose run only waits for a
-    /// place in a pool shows as `ready`; anything else as
-    /// [`QueueItem::shown_state`]. The stored and JSON state stay `gated`.
+    /// place in a pool shows as `ready`; anything else as [`QueueItem::shown_state`]. Only an
+    /// item read between a gate's answer and the runner's next poll is so: that poll makes it
+    /// `running`, with `waiting_for_slot` still set.
     pub fn shown_state(&self) -> &'static str {
         if self.item.state == QueueState::Gated
             && self.waiting_gate.is_none()

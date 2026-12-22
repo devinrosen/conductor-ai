@@ -87,7 +87,9 @@ impl QueueHolds {
             return Ok(None);
         };
         match item.state {
-            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => {
+            QueueState::Running | QueueState::Gated
+                if item.workflow_run_id.as_deref() == Some(item_run.as_str()) =>
+            {
                 Ok(item_slot_wait(conn, item)?.as_ref().map(ResourceWait::from))
             }
             QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
