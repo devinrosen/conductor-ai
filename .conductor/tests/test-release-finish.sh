@@ -111,7 +111,11 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # A fuller stub set: gh knows the release, its assets (GH_ASSETS) and a closed milestone;
 # claude reports the plugin at 0.9.9; conductor logs its arguments to $CALLS (and exits
 # CONDUCTOR_RC), except the read-only `dev processes --json` (prints $PROCESSES_FILE when it
-# exists, else $PROCESSES_JSON, default []), which logs to $CALLS.probe. ps answers
+# exists, else $PROCESSES_JSON, default []), `queue status --json` (prints, in turn, the files
+# 1.json, 2.json, ... of $QUEUE_SEQ_DIR and then its last one again, else $QUEUE_JSON, default
+# an idle, unpaused queue with no runner) and `workflow active --json` (prints $ACTIVE_JSON,
+# default no runs), which log to $CALLS.probe. The other `queue` calls log to $CALLS and exit
+# PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. ps answers
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
 # server and the location text is the same everywhere.
@@ -151,6 +155,36 @@ case "$*" in
       echo "${PROCESSES_JSON:-[]}"
     fi
     exit 0 ;;
+  "queue status --json")
+    echo "conductor $*" >> "$CALLS.probe"
+    if [ -n "${QUEUE_SEQ_DIR:-}" ]; then
+      n=$(cat "$QUEUE_SEQ_DIR/n" 2>/dev/null || echo 0)
+      n=$((n + 1))
+      echo "$n" > "$QUEUE_SEQ_DIR/n"
+      while [ "$n" -gt 1 ] && [ ! -f "$QUEUE_SEQ_DIR/$n.json" ]; do n=$((n - 1)); done
+      cat "$QUEUE_SEQ_DIR/$n.json"
+    elif [ -n "${QUEUE_JSON:-}" ]; then
+      echo "$QUEUE_JSON"
+    else
+      echo '{"in_flight":false,"runner":{"pause":null,"running":false},"items":[]}'
+    fi
+    exit 0 ;;
+  "workflow active --json")
+    echo "conductor $*" >> "$CALLS.probe"
+    if [ -n "${ACTIVE_JSON:-}" ]; then
+      echo "$ACTIVE_JSON"
+    else
+      echo '{"runs":[],"pending_usage_resumes":[]}'
+    fi
+    exit 0 ;;
+  "queue "*)
+    echo "conductor $*" >> "$CALLS"
+    case "$2" in
+      pause) exit "${PAUSE_RC:-0}" ;;
+      resume) exit "${RESUME_RC:-0}" ;;
+      run) exit "${QUEUE_RUN_RC:-0}" ;;
+    esac
+    exit 0 ;;
 esac
 echo "conductor $*" >> "$CALLS"
 exit "${CONDUCTOR_RC:-0}"
@@ -174,12 +208,12 @@ STUBEOF
 chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/ps"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
-# new_release_clone — new_clone plus install-cli.sh and install-web.sh stubs (the web one
-# exits INSTALL_WEB_RC) and a pushed `release: 0.9.9`
+# new_release_clone — new_clone plus install-cli.sh and install-web.sh stubs (they exit
+# INSTALL_CLI_RC and INSTALL_WEB_RC) and a pushed `release: 0.9.9`
 # commit tagged v0.9.9, so step 1 sees an already released version.
 new_release_clone() {
   new_clone
-  printf '#!/bin/sh\necho install-cli >> "$CALLS"\n' > install-cli.sh
+  printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
   printf '#!/bin/sh\necho install-web >> "$CALLS"\nexit "${INSTALL_WEB_RC:-0}"\n' > install-web.sh
   chmod +x install-cli.sh install-web.sh
   git add -A
@@ -205,10 +239,12 @@ export CALLS
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
 assert_exit 0
 assert_stdout_contains "pipeline base assets present"
-assert_eq "install-cli
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
 install-web
-conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
-assert_eq "conductor dev processes --json" "$(cat "$CALLS.probe")" "probe calls"
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
 assert_stdout_contains "no running conductor-web predates the install"
 
 # new_tagged_clone TAG_AT — like new_release_clone, but with commits after `release: 0.9.9`
@@ -217,7 +253,7 @@ assert_stdout_contains "no running conductor-web predates the install"
 # commit) or "side" (a commit that isn't on main). Sets RELEASE_SHA.
 new_tagged_clone() {
   new_clone
-  printf '#!/bin/sh\necho install-cli >> "$CALLS"\n' > install-cli.sh
+  printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
   printf '#!/bin/sh\necho install-web >> "$CALLS"\nexit "${INSTALL_WEB_RC:-0}"\n' > install-web.sh
   chmod +x install-cli.sh install-web.sh
   git add -A
@@ -283,8 +319,10 @@ GH_ASSETS="conductor-pipeline-base-0.9.9.tar.gz" run_release_finish 0.9.9
 assert_exit 1
 assert_stdout_contains "has no asset conductor-pipeline-base-0.9.9.tar.gz.sha256"
 assert_stdout_contains "missing the pipeline base asset conductor-pipeline-base-0.9.9.tar.gz.sha256"
-assert_eq "install-cli
-install-web" "$(cat "$CALLS")" "calls"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+install-web
+conductor queue resume" "$(cat "$CALLS")" "calls"
 
 case_begin "--dry-run prints the fetch and takes no action"
 new_release_clone
@@ -307,10 +345,13 @@ assert_exit 1
 assert_stdout_contains "./install-web.sh failed"
 assert_stdout_contains "install conductor-web: ./install-web.sh"
 assert_stdout_contains "plugin conductor@conductor-ai: already at 0.9.9"
-assert_eq "install-cli
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
 install-web
 conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
-if [ -e "$CALLS.probe" ]; then fail "checked processes after a failed install: $(cat "$CALLS.probe")"; fi
+if grep -qF "dev processes" "$CALLS.probe"; then fail "checked processes after a failed install: $(cat "$CALLS.probe")"; fi
+assert_stdout_contains "leaving the queue paused"
+assert_stdout_contains "the queue is still paused (installing 0.9.9); once the above is fixed: conductor queue resume"
 
 # Stale-web fixtures: a real `sleep` stands in for the running server (started through bash
 # so it isn't this shell's child and is reaped when it dies), registered in $PROCESSES_FILE.
@@ -354,7 +395,7 @@ assert_exit 0
 assert_stdout_not_contains "Left over from this run"
 grep -qF "restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started" <<<"$(manual_section)" \
   || fail "the stale web is not under the manual steps: $STDOUT"
-assert_eq "conductor dev processes --json" "$(cat "$CALLS.probe")" "probe calls"
+assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
 end_web_fixture
 
 case_begin "a stale web with a tty and no tmux pane names the tty"
@@ -411,6 +452,157 @@ assert_exit 0
 assert_stdout_contains "would report: restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_web_fixture
+
+# --- The queue hold around the install (#4232) -----------------------------------------------
+# queue_seq STATUS... — `queue status --json` answers these in turn, then the last one again.
+queue_seq() {
+  local i=0 j
+  QUEUE_SEQ_DIR=$(scratch_dir)
+  export QUEUE_SEQ_DIR
+  for j in "$@"; do
+    i=$((i + 1))
+    printf '%s\n' "$j" > "$QUEUE_SEQ_DIR/$i.json"
+  done
+}
+end_queue_case() { unset QUEUE_SEQ_DIR QUEUE_JSON ACTIVE_JSON; }
+BUSY_UP='{"in_flight":true,"runner":{"pause":null,"running":true},"items":[{"repo":"app","ticket":"9","state":"running","workflow_run_id":"R9","merge_run_id":null,"check":null}]}'
+IDLE_UP='{"in_flight":false,"runner":{"pause":{"reason":"installing 0.9.9"},"running":true},"items":[]}'
+DOWN='{"in_flight":false,"runner":{"pause":{"reason":"installing 0.9.9"},"running":false},"items":[]}'
+BUSY_DOWN='{"in_flight":true,"runner":{"pause":null,"running":false},"items":[{"repo":"app","ticket":"9","state":"running","workflow_run_id":"R9","merge_run_id":null,"check":null}]}'
+
+case_begin "queue hold: pauses, waits for the drain, stops the runner, installs, starts it, fetches, resumes"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+queue_seq "$BUSY_UP" "$IDLE_UP" "$DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_POLL_SECS=0 run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "waiting for the queue to drain: app#9 (running)"
+assert_stdout_contains "stopped the queue runner"
+assert_stdout_contains "resumed the queue"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue stop
+install-cli
+install-web
+conductor queue run
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+end_queue_case
+
+case_begin "queue hold: a queue already paused keeps its pause, and isn't resumed"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+export QUEUE_JSON='{"in_flight":false,"runner":{"pause":{"reason":"a person"},"running":false},"items":[]}'
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "the queue is already paused; keeping that pause"
+assert_stdout_contains "the queue was paused before finish.sh; left paused"
+assert_eq "install-cli
+install-web
+conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
+end_queue_case
+
+case_begin "queue hold: a failed install-cli.sh leaves the queue paused and prints the resume command"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" INSTALL_CLI_RC=1 run_release_finish 0.9.9
+assert_exit_nonzero
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli" "$(cat "$CALLS")" "calls"
+assert_stderr_contains "the queue is left paused (installing 0.9.9); once fixed, resume it with: conductor queue resume"
+end_queue_case
+
+case_begin "queue hold: a failed install-cli.sh after a runner stop also prints how to start it"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+queue_seq "$BUSY_UP" "$IDLE_UP" "$DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_POLL_SECS=0 INSTALL_CLI_RC=1 run_release_finish 0.9.9
+assert_exit_nonzero
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+conductor queue stop
+install-cli" "$(cat "$CALLS")" "calls"
+assert_stderr_contains "start it with: conductor queue run"
+assert_stderr_contains "resume it with: conductor queue resume"
+end_queue_case
+
+case_begin "queue hold: a queue that doesn't drain in time stops with what is in flight, installs nothing"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+export QUEUE_JSON="$BUSY_DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_WAIT_SECS=0 FINISH_QUEUE_POLL_SECS=0 run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "the queue still has work in flight after 0s: app#9 (running)"
+assert_stderr_contains "resume it with: conductor queue resume"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9" "$(cat "$CALLS")" "calls"
+end_queue_case
+
+case_begin "queue hold: a failed pause stops before anything is installed"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" PAUSE_RC=1 run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "could not pause the queue"
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9" "$(cat "$CALLS")" "calls"
+case "$STDERR" in *"left paused"*) fail "a pause that failed is reported as left: $STDERR" ;; esac
+end_queue_case
+
+case_begin "queue hold: a failed runner start holds the pause"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+queue_seq "$BUSY_UP" "$IDLE_UP" "$DOWN"
+GH_ASSETS="$ASSETS" FINISH_QUEUE_POLL_SECS=0 QUEUE_RUN_RC=1 run_release_finish 0.9.9
+assert_exit 1
+assert_stdout_contains "start the queue runner: conductor queue run"
+assert_stdout_contains "the queue is still paused (installing 0.9.9); once the above is fixed: conductor queue resume"
+case "$(cat "$CALLS")" in *"conductor queue resume"*) fail "resumed after a failed runner start: $(cat "$CALLS")" ;; esac
+end_queue_case
+
+case_begin "queue hold: warns about live runs outside the queue and at a gate, and installs anyway"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+export QUEUE_JSON='{"in_flight":false,"runner":{"pause":null,"running":false},"items":[
+  {"repo":"app","ticket":"7","state":"gated","workflow_run_id":"G7","merge_run_id":null,"check":null},
+  {"repo":"app","ticket":"8","state":"merged","workflow_run_id":"R8","merge_run_id":"M8","check":null}]}'
+export ACTIVE_JSON='{"runs":[
+  {"id":"OUT1","workflow_name":"iterate-pr","parent_workflow_run_id":null},
+  {"id":"G7","workflow_name":"ticket-to-pr","parent_workflow_run_id":null},
+  {"id":"M8","workflow_name":"verify-and-merge","parent_workflow_run_id":null},
+  {"id":"CHILD","workflow_name":"review-pr","parent_workflow_run_id":"OUT1"}],"pending_usage_resumes":[]}'
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "warning: run OUT1 (iterate-pr) started outside the queue is still running"
+assert_stdout_contains "warning: run G7 (ticket-to-pr) of a gated queue item waits at a gate"
+assert_stdout_not_contains "M8"
+assert_stdout_not_contains "CHILD"
+grep -qx "install-cli" "$CALLS" || fail "did not install: $(cat "$CALLS")"
+end_queue_case
+
+case_begin "queue hold: --dry-run prints the pause, runner restart and resume, and runs nothing"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+export QUEUE_JSON="$BUSY_UP"
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains 'would run: conductor queue pause --let-merges-finish --reason "installing 0.9.9"'
+assert_stdout_contains "for nothing in flight (now: app#9 (running))"
+assert_stdout_contains "would run: conductor queue stop"
+assert_stdout_contains "would run: conductor queue run"
+assert_stdout_contains "would run: conductor queue resume"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+export QUEUE_JSON='{"in_flight":false,"runner":{"pause":{"reason":"a person"},"running":false},"items":[]}'
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "would keep that pause and not resume it"
+assert_stdout_not_contains "would run: conductor queue resume"
+end_queue_case
 
 case_begin "install-web.sh installs only the server binary, not gen-api-docs"
 cat > "$STUB/cargo" <<'STUBEOF'

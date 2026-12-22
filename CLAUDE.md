@@ -120,7 +120,7 @@ Decide when the milestone is created, and again if its contents change.
 
 Read [docs/milestones.md](docs/milestones.md) before starting a milestone or changing one (steps 1 and 2: the release branch, the queue, splitting and moving tickets), and [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
 
-The `release` workflow runs steps 3 to 5, with a person's approval at its gate before the merge, while the queue is idle ([docs/releasing.md](docs/releasing.md#release-workflow)). The manual steps below stay the fallback.
+The `release` workflow runs steps 3 to 5, with a person's approval at its gate before the merge, beside the queue: only unmerged queue items of the release branch stop it ([docs/releasing.md](docs/releasing.md#release-workflow)). `finish.sh` pauses the queue only around the install. The manual steps below stay the fallback.
 
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict. The milestone queue does the merge and build for the PRs it holds ([docs/queue.md](docs/queue.md#bringing-the-new-base-into-the-next-prs)).
