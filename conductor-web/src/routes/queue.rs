@@ -16,7 +16,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running or merging, a ticket check is running, or an approved one can still merge. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. A client shows an item `state` it doesn't know as running. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
@@ -150,7 +150,8 @@ pub struct QueueMoveRequest {
     /// Put the item directly after this queue item (`id` in `/api/queue`).
     pub after: Option<String>,
     /// Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,
-    /// approved and merging items keep their places. `false` counts as absent.
+    /// approved, preparing, prepared and merging items keep their places. `false` counts as
+    /// absent.
     #[serde(default)]
     pub first: bool,
     /// Put the item behind every item. `false` counts as absent.
@@ -183,7 +184,7 @@ pub struct QueueMoveRequest {
 /// `first` means ahead of every item not yet started, not ahead of the whole queue.
 ///
 /// Only requests from localhost are accepted. Order matters only for items not yet started:
-/// moving a running, gated or merging item changes nothing until it is retried, and the queue
+/// moving a running, gated, preparing or merging item changes nothing until it is retried, and the queue
 /// runner's ready check still runs before any start. Same as `conductor queue move`.
 pub async fn move_queue_item(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,

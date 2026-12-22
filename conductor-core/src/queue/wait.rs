@@ -330,8 +330,9 @@ impl QueueWaitItem {
     }
 
     /// The run to look at or act on: the one with the gate or the delayed step (a child's,
-    /// maybe), the `verify-and-merge` run of an item that is merging or was parked by its merge,
-    /// else the ticket run.
+    /// maybe), the merge run of an item that is merging or was parked by its merge, the
+    /// `prepare-merge` run of one that is preparing, gated during prepare or parked by its
+    /// preparation (#4217), else the ticket run.
     pub fn run_id(&self) -> Option<&str> {
         if let Some(gate) = &self.waiting_gate {
             return Some(&gate.run_id);
@@ -340,10 +341,11 @@ impl QueueWaitItem {
             return Some(&delay.run_id);
         }
         let item = &self.item;
-        let in_merge =
-            item.state == QueueState::Merging || item.parked_from == Some(ParkedFrom::Merge);
-        if in_merge {
-            item.merge_run_id.as_deref()
+        if let Some(own) = item.own_run_id() {
+            return Some(own);
+        }
+        if item.parked_from == Some(ParkedFrom::Merge) {
+            item.merge_run_id.as_deref().or(item.prepare_run_id.as_deref())
         } else {
             item.workflow_run_id.as_deref()
         }
@@ -693,6 +695,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "sign_off": i.sign_off,
                 "run_id": w.run_id(),
                 "workflow_run_id": i.workflow_run_id,
+                "prepare_run_id": i.prepare_run_id,
                 "merge_run_id": i.merge_run_id,
                 "run_status": w.run_status,
                 "delayed_step": w.delayed_step.as_ref().map(QueueStatusDelay::from),

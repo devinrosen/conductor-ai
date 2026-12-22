@@ -6,12 +6,17 @@
 //! | `pending`/`ready` | `Pending`, or waiting in `run` once its check passed or it has a run to resume |
 //! | its check in flight | running in `check` |
 //! | `running`, `gated` | running or gated in `run`; `gated` only while the run, or a run it called, waits at a gate, and running again at the runner's next poll once the gate is answered, also when the run then waits for a free slot |
-//! | `approved`, `merging` | waiting, running or gated in `merge` |
+//! | `approved` | done with `run`, or waiting in `prepare`; waiting in `merge` for an item whose plan has no `prepare` |
+//! | `preparing` | running in `prepare` (#4217), also when its answered gate waits for an agent place |
+//! | `gated` during prepare | gated in `prepare`: a person gate, which holds no merge place |
+//! | `prepared` | done with `prepare`, or waiting in `merge` |
+//! | `merging` | running or gated in `merge` |
 //! | `merged`, `closed` | `Done`, by itself or by a person |
 //! | failed in its run or merge, and a legacy `failed` row | parked as `Failed` |
 //! | sign-off, already fixed, not ready | parked as `NeedsPerson`, with that kind |
 //! | parked behind another item | not parked: where it was, with `waits_behind` |
-//! | held for a person to merge | not parked: waiting in `merge`, with `hold_merge` |
+//! | held for a person to merge | not parked: waiting in `prepare` (in `merge` without it), with `hold_merge` |
+//! | sent back by `merge-prepared` | parked as `NeedsPerson` with kind `prepare_again` for a moment: the host moves it back to waiting in `prepare` at once |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | `hold` in the payload |
 //!
@@ -36,7 +41,7 @@ use rusqlite::{named_params, Connection, Row};
 
 use super::item::{
     plan, ticket_blockers, CheckRecord, ConductorItem, PhaseRuns, WaitsBehind, CHECK_PHASE,
-    MAX_ATTEMPTS, MERGE_PHASE, RUN_PHASE,
+    MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
 };
 use crate::error::{ConductorError, Result};
 use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
@@ -55,6 +60,10 @@ pub const KIND_SIGN_OFF: &str = "sign_off";
 pub const KIND_ALREADY_FIXED: &str = "already_fixed";
 /// The kind of a park for a ticket its check found not ready.
 pub const KIND_NOT_READY: &str = "not_ready";
+/// The kind of the park a `merge-prepared` run that sends its PR back to `prepare-merge` ends in
+/// (#4217). runkon has no verdict that moves an item back a phase, so the host parks it and
+/// moves it back to waiting in `prepare` at once ([`send_back_to_prepare`]). No person is asked.
+pub const KIND_PREPARE_AGAIN: &str = "prepare_again";
 
 /// The error of a legacy `failed` row that has no reason.
 const LEGACY_FAILED: &str = "failed before the move";
@@ -109,6 +118,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         runs: PhaseRuns {
             check: run_of(CHECK_PHASE, &check_run),
             run: run_of(RUN_PHASE, &item.workflow_run_id),
+            prepare: run_of(PREPARE_PHASE, &item.prepare_run_id),
             merge: run_of(MERGE_PHASE, &item.merge_run_id),
         },
         // Set below, once the phase is there to compare with.
@@ -128,6 +138,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
             .clone()
             .filter(|step| carried_step(&phase, after.as_ref()) != Some(step.as_str())),
         unblocked: item.state == QueueState::Ready,
+        prepared_again: 0,
     };
     let mut mapped = RunkonItem {
         id,
@@ -203,7 +214,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
         ) => parked(item, kind, facts.retry.as_ref()),
         // Never stored: a settling item is stored as not ready, with its mark (#4220).
         Some(ParkKind::Settling) => parked(item, ParkKind::NotReady, facts.retry.as_ref()),
-        Some(ParkKind::Held) => Ok(Place::at(waiting(MERGE_PHASE))),
+        // It doesn't prepare either: a person merges the PR (#3920).
+        Some(ParkKind::Held) => Ok(Place::at(waiting(PREPARE_PHASE))),
         // A dependency park held back a `pending` or `ready` item.
         Some(ParkKind::Waiting) => not_started(item),
         None => match item.state {
@@ -221,9 +233,23 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
                 } else {
                     gated(facts.waiting_gate.as_ref())
                 };
-                Ok(with_run(RUN_PHASE, item.workflow_run_id.as_deref(), step))
+                // A gate during prepare (#4217): its run is the `prepare-merge` one.
+                let phase = if item.prepare_run_id.is_some() {
+                    PREPARE_PHASE
+                } else {
+                    RUN_PHASE
+                };
+                Ok(with_run(phase, item.gated_run_id(), step))
             }
-            QueueState::Approved => Ok(Place::at(waiting(MERGE_PHASE))),
+            QueueState::Approved => Ok(Place::at(waiting(PREPARE_PHASE))),
+            QueueState::Preparing => {
+                let step = match &facts.waiting_gate {
+                    Some(gate) => gated(Some(gate)),
+                    None => PhaseStep::Running,
+                };
+                Ok(with_run(PREPARE_PHASE, item.prepare_run_id.as_deref(), step))
+            }
+            QueueState::Prepared => Ok(Place::at(waiting(MERGE_PHASE))),
             QueueState::Merging => {
                 let step = match &facts.waiting_gate {
                     Some(gate) => gated(Some(gate)),
@@ -259,7 +285,7 @@ fn not_started(item: &QueueItem) -> Result<Place> {
                 )),
                 since: time(&item.id, "updated_at", &item.updated_at)?,
             }),
-            ..Place::at(waiting(action_phase(after.action)))
+            ..Place::at(waiting(action_phase(after.action, item)))
         });
     }
     if let Some(check) = &item.check {
@@ -301,6 +327,10 @@ fn parked(item: &QueueItem, kind: ParkKind, retry: Option<&RetryPlan>) -> Result
     let check = item.check.as_ref();
     let (name, run_id) = match (kind, item.parked_from) {
         (ParkKind::NotReady, _) => (CHECK_PHASE, check.and_then(|c| c.run_id.as_ref())),
+        // Parked during prepare (#4217): it has a `prepare-merge` run and no merge run yet.
+        (_, Some(ParkedFrom::Merge)) if in_prepare(item) => {
+            (PREPARE_PHASE, item.prepare_run_id.as_ref())
+        }
         (_, Some(ParkedFrom::Merge)) => (MERGE_PHASE, item.merge_run_id.as_ref()),
         // A row from before lanes were recorded counts as its run's.
         _ => (RUN_PHASE, item.workflow_run_id.as_ref()),
@@ -410,9 +440,17 @@ fn gated(gate: Option<&WaitGateSummary>) -> PhaseStep {
     }
 }
 
-/// The phase a retry with `action` runs.
-fn action_phase(action: RetryAction) -> &'static str {
+/// Whether `item`, which the merge lane parked, stopped during prepare: it has a `prepare-merge`
+/// run and no merge run.
+fn in_prepare(item: &QueueItem) -> bool {
+    item.prepare_run_id.is_some() && item.merge_run_id.is_none()
+}
+
+/// The phase a retry of `item` with `action` runs. A merge again of an item parked during prepare
+/// prepares it again.
+fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
     match action {
+        RetryAction::MergeAgain if in_prepare(item) => PREPARE_PHASE,
         RetryAction::MergeAgain => MERGE_PHASE,
         RetryAction::CheckAgain => CHECK_PHASE,
         RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
@@ -451,7 +489,9 @@ fn retry_action(
         runkon_queue::RetryOption::StartOver => (RetryAction::StartOver, None),
         runkon_queue::RetryOption::RunPhaseAgain => {
             let action = match phase {
-                PhaseState::InPhase { name, .. } if name.as_str() == MERGE_PHASE => {
+                PhaseState::InPhase { name, .. }
+                    if matches!(name.as_str(), MERGE_PHASE | PREPARE_PHASE) =>
+                {
                     RetryAction::MergeAgain
                 }
                 PhaseState::InPhase { name, .. } if name.as_str() == CHECK_PHASE => {
@@ -664,6 +704,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         created_at: item.created_at.to_rfc3339(),
         updated_at: item.updated_at.to_rfc3339(),
         merge_run_id: run_of(MERGE_PHASE, &payload.runs.merge),
+        prepare_run_id: run_of(PREPARE_PHASE, &payload.runs.prepare),
         sign_off: payload.sign_off,
         parked_from,
         parked_on,
@@ -738,7 +779,13 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
         (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
         (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
+        (PREPARE_PHASE, PhaseStep::Waiting) if item.after.is_some() => QueueState::Pending,
+        (PREPARE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
+        (PREPARE_PHASE, PhaseStep::Running) => QueueState::Preparing,
+        (PREPARE_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
+        (PREPARE_PHASE, PhaseStep::Done) => QueueState::Prepared,
         (MERGE_PHASE, PhaseStep::Waiting) if item.after.is_some() => QueueState::Pending,
+        (MERGE_PHASE, PhaseStep::Waiting) if has_prepare(item) => QueueState::Prepared,
         (MERGE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
         (MERGE_PHASE, PhaseStep::Running | PhaseStep::Gated { .. }) => QueueState::Merging,
         (MERGE_PHASE, PhaseStep::Done) => QueueState::Merged,
@@ -758,7 +805,11 @@ fn park_columns(
 ) -> (Option<ParkedFrom>, Option<String>, Option<String>) {
     if let Some(park) = &item.park {
         let from = match &item.phase {
-            PhaseState::InPhase { name, .. } if name.as_str() == MERGE_PHASE => ParkedFrom::Merge,
+            PhaseState::InPhase { name, .. }
+                if matches!(name.as_str(), MERGE_PHASE | PREPARE_PHASE) =>
+            {
+                ParkedFrom::Merge
+            }
             _ => ParkedFrom::Run,
         };
         let reason = Some(park_text(&park.reason, after)).filter(|r| !r.is_empty());
@@ -928,6 +979,69 @@ pub fn from_remembered(result: &RememberedResult) -> Result<StoredVerdict> {
         run_id: result.run_id.clone(),
         checked_at: result.recorded_at.to_rfc3339(),
     })
+}
+
+/// Whether `item`'s plan has the `prepare` phase (#4217). One stored before it, or in a repo
+/// without `merge-prepared`, merges with `verify-and-merge` in one run.
+pub fn has_prepare(item: &RunkonItem) -> bool {
+    item.phases.iter().any(|p| p.as_str() == PREPARE_PHASE)
+}
+
+/// Take the `prepare` phase out of `item`'s plan: it merges with `verify-and-merge` in one run.
+/// An item waiting to prepare waits to merge instead, with what its phase carries. One with a
+/// `prepare-merge` run keeps the phase.
+pub(in crate::queue) fn drop_prepare(item: &mut RunkonItem) {
+    let PhaseState::InPhase {
+        name, step, run_id, ..
+    } = &mut item.phase
+    else {
+        item.phases.retain(|p| p.as_str() != PREPARE_PHASE);
+        return;
+    };
+    if name.as_str() == PREPARE_PHASE {
+        if *step != PhaseStep::Waiting || run_id.is_some() {
+            return;
+        }
+        *name = MERGE_PHASE.into();
+    }
+    item.phases.retain(|p| p.as_str() != PREPARE_PHASE);
+}
+
+/// Put the `prepare` phase into `item`'s plan, before `merge`. Its phase stays where it is.
+pub(in crate::queue) fn add_prepare(item: &mut RunkonItem) {
+    if has_prepare(item) {
+        return;
+    }
+    let at = item
+        .phases
+        .iter()
+        .position(|p| p.as_str() == MERGE_PHASE)
+        .unwrap_or(item.phases.len());
+    item.phases.insert(at, PREPARE_PHASE.into());
+}
+
+/// Whether `item` is parked by a `merge-prepared` run that sent its PR back to `prepare-merge`.
+pub fn is_sent_back(item: &RunkonItem) -> bool {
+    item.park
+        .as_ref()
+        .is_some_and(|p| park_kind_of(&p.reason) == Some(KIND_PREPARE_AGAIN))
+}
+
+/// Move `item`, which a `merge-prepared` run sent back to `prepare-merge` ([`is_sent_back`]), back
+/// to waiting in `prepare` with no run, as `approved`: it isn't parked, and no person is asked.
+/// True when it moved.
+pub(in crate::queue) fn send_back_to_prepare(item: &mut RunkonItem) -> bool {
+    if !is_sent_back(item) {
+        return false;
+    }
+    item.park = None;
+    add_prepare(item);
+    item.phase = PhaseState::in_phase(PREPARE_PHASE, PhaseStep::Waiting);
+    item.payload.runs.prepare = None;
+    item.payload.runs.merge = None;
+    // A sign-off was for the PR as it was: the new preparation asks again if it needs one.
+    item.payload.sign_off = None;
+    true
 }
 
 fn item_id(id: &str) -> Result<ItemId> {

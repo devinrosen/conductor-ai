@@ -730,7 +730,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_status",
             "The machine-wide milestone queue: each item's state (pending, ready, running, \
-             gated, approved, merging, merged, closed, parked, failed, cancelled), base branch, \
+             gated, approved, preparing, prepared, merging, merged, closed, parked, failed, \
+             cancelled; show a state you don't know as running), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
              (any repo; for an item held as not ready, the ones it will wait for once started). Finished (merged, closed and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
@@ -742,6 +743,12 @@ fn all_tools() -> Vec<Tool> {
              (whose item keeps state `gated` while it waits for a slot), a gate conductor \
              decides itself (`pr_checks`, `quality_gate`) and an item waiting behind another. \
              Use it to decide whether to involve a person. \
+             An `approved` item waits to prepare its PR; `preparing` runs `prepare-merge` \
+             (`prepare_run_id`) off the merge lane, limited only by the agent and compute pools; \
+             a person gate during it shows as `gated`; `prepared` waits for its turn in the \
+             merge lane, then `merging` runs `merge-prepared` (`merge_run_id`). A repo whose \
+             pipeline base has no `merge-prepared` goes from `approved` to `merging` with \
+             verify-and-merge. \
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
              gate: the `run_id` and `step_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
@@ -749,7 +756,7 @@ fn all_tools() -> Vec<Tool> {
              item waits for a place: `pool` is `agent` for a free `max_concurrent` slot, or the \
              pool the repo's `[resources]` name; `step` is the step that waits; `answered_gate` is \
              the gate a person answered, null when no gate is involved (also `run_id`, \
-             `step_name`, `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
+             `step_name`, `answered_at`); null otherwise. `waiting_for_merge` names the approved, preparing, prepared or merging item a `ready` \
              one waits for, because both have the same repo and base, or the merge that a `merging` \
              item whose gate is answered lets go first (`repo`, `ticket`, \
              `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers five \
@@ -790,7 +797,8 @@ fn all_tools() -> Vec<Tool> {
              `merge_again`: it keeps its state, its run goes on, and its merge starts once that \
              item merged. `needs_person` is false for all of these, and for a held item. `retry` is null for any item that didn't \
              fail or wasn't found already fixed. `run_status` is the status of a `running`, \
-             `merging` or `gated` item's own run (its verify-and-merge run while merging), null \
+             `preparing`, `merging` or `gated` item's own run (its prepare-merge run while \
+             preparing or gated during prepare, its merge run while merging), null \
              for other states. Only the queue runner changes `state`: a terminal `run_status` \
              (completed, failed, cancelled, stopped), or `running` on a `gated` item whose gate \
              was answered, means the runner hasn't recorded it yet (check `runner.running`). \
@@ -802,8 +810,8 @@ fn all_tools() -> Vec<Tool> {
              `default_capacity`, the config's, and `until`; conductor_queue_pool_set), empty when \
              all have the config's. \
              `in_flight` is \
-             true while an item is running or merging, a ticket check is running, or an approved \
-             one can still merge; wait \
+             true while an item is running, preparing or merging, a ticket check is running, or \
+             an approved or prepared one can still merge; wait \
              for it to be false to know a paused queue has drained. \
              Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
@@ -887,7 +895,8 @@ fn all_tools() -> Vec<Tool> {
              (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue, or as one \
              block directly before or after a queued ticket with `before` or `after` (refused, \
              adding nothing, when it isn't queued), or with `first: true` ahead of every ticket \
-             not yet started (pending or ready; running, gated, approved and merging items keep \
+             not yet started (pending or ready; running, gated, approved, preparing, prepared and \
+             merging items keep \
              their places). `last: true` makes the default end explicit. Give at most one of \
              `before`, `after`, `first` and `last`; more is refused, adding nothing. `placed` in \
              the result says where they went. Order matters only for items not yet started; a \
@@ -1023,13 +1032,15 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_move",
             "Move one or several queued tickets, as a block in the order given, directly before \
              or after another queued ticket, first (`first: true`: ahead of every ticket not yet \
-             started, pending or ready, while running, gated, approved and merging items keep \
+             started, pending or ready, while running, gated, approved, preparing, prepared and \
+             merging items keep \
              their places) or last (`last: true`: behind every item), and renumber the queue. \
              Each is `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. Refused, \
              changing nothing, when a ticket isn't queued, when the anchor is one of the moved \
              tickets, and unless exactly one of `before`, `after`, `first` and `last` is given. \
              Order matters only for items not yet started: moving a running, \
-             gated or merging item changes nothing until it is retried, and the runner's ready \
+             gated, preparing or merging item changes nothing until it is retried, and the \
+             runner's ready \
              check still runs before any start. Same as `conductor queue move`.",
             schema_typed(&[
                 (
@@ -1057,7 +1068,8 @@ fn all_tools() -> Vec<Tool> {
                     "first",
                     "boolean",
                     "Place them ahead of every ticket not yet started (pending or ready); \
-                     running, gated, approved and merging items keep their places",
+                     running, gated, approved, preparing, prepared and merging items keep their \
+                     places",
                     false,
                 ),
                 (
@@ -1072,7 +1084,8 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_approve",
             "Sign off on a queue item whose PR's review was posted as a COMMENT \
              (state `parked`, `sign_off` `needed` in `conductor_queue_status`): the item goes \
-             back to `approved`, and the queue runner reruns verify-and-merge on its PR with \
+             back to `approved`, and the queue runner reruns prepare-merge (verify-and-merge in a \
+             repo without merge-prepared) on its PR with \
              the sign-off and squash-merges it. Only for a repo whose verify-and-merge is older \
              than pipeline base 0.31.0: a newer one asks for the sign-off at its `human_review` \
              gate, shown in `waiting_gate`, and conductor_approve_gate answers it. Refused for \
@@ -1187,10 +1200,12 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_hold",
             "Hold a queue item's merge until another queued ticket merges (or is closed as \
-             fixed). For a `pending`, `ready`, `running`, `gated` or `approved` item; refused for \
+             fixed). For a `pending`, `ready`, `running`, `gated`, `approved`, `preparing` or \
+             `prepared` item; refused for \
              one that is parked, failed, merging or finished (use conductor_queue_retry with \
-             `after` for a failed item). The item keeps its state and its run goes on; only its \
-             verify-and-merge waits, and approved items behind it may merge first. It needs no \
+             `after` for a failed item). The item keeps its state and its run goes on, and it \
+             still prepares its PR; only its merge waits, and prepared items behind it may merge \
+             first. It needs no \
              person while it holds, and conductor_queue_status shows the hold as `waiting_after` \
              with `hold` true. If the other ticket fails, needs a person or leaves the queue, the \
              hold ends and the item is parked as a failed merge with the reason once it is \
@@ -1231,9 +1246,13 @@ fn all_tools() -> Vec<Tool> {
              re-queues it. A usage-limit failure is not a failure: the item keeps running \
              and resumes after the reset. A run whose engine died is resumed too, also one \
              started outside the queue, at most `[general] auto_resume_limit` times; then its \
-             item fails. Nothing else resumes a dead run. An approved item is merged next, one \
-             at a time per repo and base, by verify-and-merge (merging, then merged; failed with \
-             the reason and a notification when it refuses). When the review was a COMMENT because the PR changes \
+             item fails. Nothing else resumes a dead run. An approved item's PR is prepared \
+             next by prepare-merge (preparing, then prepared), side by side with others' and \
+             limited only by the agent and compute pools, then merged one at a time per repo and \
+             base by merge-prepared (merging, then merged; failed with the reason and a \
+             notification when it refuses). When merge-prepared finds the PR needs preparing \
+             again, the item goes back to preparing; nothing failed. A repo whose pipeline base \
+             has no merge-prepared merges with verify-and-merge in one run instead. When the review was a COMMENT because the PR changes \
              the review pipeline, the merge asks a person at its `human_review` gate; in a repo \
              with a pipeline base before 0.31.0 the item waits for a sign-off instead, with a \
              notification, and `conductor_queue_approve` resumes it. `queue.empty` fires when nothing is left to \

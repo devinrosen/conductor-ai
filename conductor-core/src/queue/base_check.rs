@@ -1,13 +1,13 @@
 //! Bringing the new base into the next PRs (#3934): conductor's side of the follow-up checks
 //! ([`super::follow_up`]).
 //!
-//! When the queue sees a merge into a base (its own `verify-and-merge` completing, or an item's
-//! PR merged outside the queue), every other `approved` item on that repo and base gets a base
-//! check before its turn ([`queue_checks_of`]). The check ([`check_base`]) merges the new
+//! When the queue sees a merge into a base (its own merge run completing, or an item's PR merged
+//! outside the queue), every other `approved` or `prepared` item on that repo and base gets a
+//! base check before its turn ([`queue_checks_of`]). The check ([`check_base`]) merges the new
 //! `origin/<base>` into the item's PR branch, runs the build `verify.toml` chooses
 //! ([`build_plan`]) and pushes a clean result. A conflict or a failed build resets the merge and
 //! parks the item from the merge lane with the conflicting files or the compiler errors, so its
-//! `verify-and-merge` never starts.
+//! merge run never starts. A `prepared` item parked so is prepared again when it is retried.
 //!
 //! The checks make no agent calls and take no usage admission and no pool place. They run one at
 //! a time on a thread ([`ThreadCheck`]), only while no merge is going on that base, and the base's
@@ -20,6 +20,9 @@
 //!
 //! A check that couldn't be carried out (a fetch, the build's launch or the push failed) parks
 //! nothing and is reported as the runner's error.
+//!
+//! In a repo with `merge-prepared`, an item's `prepare-merge` waits while a check is pending on
+//! its base, because both work in the item's worktree.
 //!
 //! The checks live in the runner's memory: a restart drops the pending ones, and `verify-and-merge` still brings the base in at
 //! the item's turn.
@@ -64,7 +67,7 @@ pub(super) fn queue_checks_of(
         .into_iter()
         .filter(|i| {
             i.id != merged.id
-                && i.state == QueueState::Approved
+                && matches!(i.state, QueueState::Approved | QueueState::Prepared)
                 && i.repo_id == merged.repo_id
                 && i.base_branch == merged.base_branch
         })

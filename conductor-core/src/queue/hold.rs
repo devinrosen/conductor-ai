@@ -82,7 +82,9 @@ pub fn may_hold(state: QueueState) -> std::result::Result<(), HoldRefusal> {
         | QueueState::Ready
         | QueueState::Running
         | QueueState::Gated
-        | QueueState::Approved => Ok(()),
+        | QueueState::Approved
+        | QueueState::Preparing
+        | QueueState::Prepared => Ok(()),
         QueueState::Merging => Err(HoldRefusal::FinishStarted),
         QueueState::Parked | QueueState::Failed => Err(HoldRefusal::Parked),
         QueueState::Merged | QueueState::Closed | QueueState::Cancelled => {
@@ -134,9 +136,10 @@ pub enum EndAction {
     ParkWhenFinishReady,
 }
 
-/// [`EndAction::ParkNow`] exactly when the held item is `approved`, ready for its finish step.
+/// [`EndAction::ParkNow`] exactly when the held item is `approved` or `prepared`, ready for its
+/// finish step (#4217).
 pub fn on_end(holder: QueueState) -> EndAction {
-    if holder == QueueState::Approved {
+    if matches!(holder, QueueState::Approved | QueueState::Prepared) {
         EndAction::ParkNow
     } else {
         EndAction::ParkWhenFinishReady
@@ -308,7 +311,8 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
     Stores::on(conn)?.update_row(conn, &item.id, Utc::now(), |stored, view| {
         // Of a hold and the runner's start of the merge, only one wins: the runner claims the
         // item first, and reads the hold before it claims.
-        let merge_claimed = view.state == QueueState::Approved && stored.claim.is_some();
+        let merge_claimed = matches!(view.state, QueueState::Approved | QueueState::Prepared)
+            && stored.claim.is_some();
         if merge_claimed || may_hold(view.state).is_err() {
             return Err(ConductorError::InvalidInput(format!(
                 "{label} changed while it was being held (its merge may have started); check the \
@@ -380,12 +384,14 @@ pub(super) fn end_reason(target_label: &str, label: &str, cause: &EndCause) -> S
 mod tests {
     use super::*;
 
-    const HOLDABLE: [QueueState; 5] = [
+    const HOLDABLE: [QueueState; 7] = [
         QueueState::Pending,
         QueueState::Ready,
         QueueState::Running,
         QueueState::Gated,
         QueueState::Approved,
+        QueueState::Preparing,
+        QueueState::Prepared,
     ];
 
     #[test]
@@ -436,6 +442,8 @@ mod tests {
     #[test]
     fn on_end_parks_now_only_an_approved_item() {
         assert_eq!(on_end(QueueState::Approved), EndAction::ParkNow);
+        assert_eq!(on_end(QueueState::Prepared), EndAction::ParkNow);
+        assert_eq!(on_end(QueueState::Preparing), EndAction::ParkWhenFinishReady);
         for state in [
             QueueState::Pending,
             QueueState::Ready,

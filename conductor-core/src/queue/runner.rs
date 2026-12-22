@@ -4,7 +4,8 @@
 //! [`ConductorQueueHost`](super::runkon::ConductorQueueHost) and the passes around each poll in
 //! [`QueueDriver`](super::runkon::QueueDriver). One runs per database, as `conductor queue run`'s
 //! detached process. The rules both ask are here, as functions of the database: how a ticket run
-//! ([`run_end`]) and a `verify-and-merge` run ([`merge_end`]) ended, which PRs a person merges
+//! ([`run_end`]) and a `prepare-merge`, `merge-prepared` or `verify-and-merge` run
+//! ([`merge_end`]) ended, which PRs a person merges
 //! ([`merge_hold`], #3920), what became of a PR merged outside the queue ([`outside_end`],
 //! #3880), and what `queue.empty` says ([`empty_summary`]).
 //!
@@ -50,8 +51,24 @@ pub const READINESS_EVERY: Duration = Duration::from_secs(60);
 /// How long starts are held after an admission refusal that names no reset time.
 pub(super) const DEFAULT_HOLD_SECS: i64 = 15 * 60;
 
-/// The workflow the merge lane runs on an approved item's PR.
+/// The workflow the merge lane runs on an approved item's PR in a repo whose pipeline base has no
+/// [`MERGE_PREPARED_WORKFLOW`] (before 0.38.0): preparation and merge in one run, which holds the
+/// lane throughout.
 pub const MERGE_WORKFLOW: &str = "verify-and-merge";
+
+/// The workflow that gets an approved PR ready to merge, off the merge lane (#4216, #4217): the
+/// queue's `prepare` phase. Every person gate of the merge is in it.
+pub const PREPARE_WORKFLOW: &str = "prepare-merge";
+
+/// The workflow that merges a prepared PR: the queue's `merge` phase, the only run that holds
+/// `merge:{repo}/{base}` (#4217). It asks no person.
+pub const MERGE_PREPARED_WORKFLOW: &str = "merge-prepared";
+
+/// The step of [`MERGE_PREPARED_WORKFLOW`] that says whether the PR merges or is prepared again.
+pub(super) const PREPARED_OUTCOME_STEP: &str = "prepared-outcome";
+
+/// The marker of [`PREPARED_OUTCOME_STEP`] that sends the PR back to `prepare-merge`.
+pub(super) const PREPARE_AGAIN_MARKER: &str = "prepare_again";
 
 /// The phrase `check-pr-ready.sh` puts in its refusal of a COMMENT review ("review pipeline
 /// changed; a person must approve ..."). A merge run that fails with it parks the item for
@@ -620,13 +637,16 @@ pub(super) fn unreadable_merge_holds(e: &ConductorError) -> String {
     )
 }
 
-/// How a `verify-and-merge` run ended, for its item.
+/// How a `verify-and-merge`, `prepare-merge` or `merge-prepared` run ended, for its item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MergeEnd {
     /// It hasn't ended, or its usage-limit resume is coming (#3492).
     GoesOn,
-    /// The PR merged.
+    /// It completed: the PR merged, or for a `prepare-merge` run, it is prepared.
     Merged,
+    /// A `merge-prepared` run completed without merging and sends the PR back to
+    /// `prepare-merge` (#4217), for this reason. Nothing failed.
+    PrepareAgain(String),
     /// It refused a review posted as a COMMENT: the item parks with this reason and waits for a
     /// person's sign-off.
     NeedsSignOff(String),
@@ -634,12 +654,14 @@ pub(super) enum MergeEnd {
     Failed(String),
 }
 
-/// How the `verify-and-merge` run `run_id` of the item `label`, which is in `class`, ended.
-/// Whether a dead engine brings it back is the caller's to say: here it failed.
+/// How the run `run_id` of `workflow` (`verify-and-merge`, `prepare-merge` or `merge-prepared`)
+/// of the item `label`, which is in `class`, ended. Whether a dead engine brings it back is the
+/// caller's to say: here it failed.
 pub(super) fn merge_end(
     conn: &Connection,
     run_id: &str,
     label: &str,
+    workflow: &str,
     class: crate::workflow::RunClass,
 ) -> MergeEnd {
     use crate::workflow::{failed_step_message, RunClass};
@@ -650,6 +672,17 @@ pub(super) fn merge_end(
             pending_resume: true,
             ..
         } => MergeEnd::GoesOn,
+        RunClass::Completed if workflow == MERGE_PREPARED_WORKFLOW => {
+            match prepare_again(conn, run_id) {
+                Ok(Some(reason)) => MergeEnd::PrepareAgain(reason),
+                Ok(None) => MergeEnd::Merged,
+                // Asked again at the next poll: a merge must not be taken for one it wasn't.
+                Err(e) => {
+                    tracing::warn!("{label}: reading how {workflow} run {run_id} ended: {e}");
+                    MergeEnd::GoesOn
+                }
+            }
+        }
         RunClass::Completed => MergeEnd::Merged,
         // A refusal stops the run (`FLOW_STOP:`, #3747); a legacy `conductor-stop:` refusal
         // or an error fails it. Both park the item, and the sign-off refusal asks for one.
@@ -664,29 +697,82 @@ pub(super) fn merge_end(
                     "needs sign-off: the review was posted as a COMMENT; run \
                      `conductor queue approve {label}` to verify and merge"
                 ))
-            } else if refusal.starts_with("verify-and-merge:") {
+            } else if refusal.starts_with("verify-and-merge:")
+                || refusal.starts_with(&format!("{workflow}:"))
+            {
                 MergeEnd::Failed(refusal)
             } else {
-                MergeEnd::Failed(format!("verify-and-merge: {refusal}"))
+                MergeEnd::Failed(format!("{workflow}: {refusal}"))
             }
         }
-        RunClass::Cancelled => MergeEnd::Failed("the verify-and-merge run was cancelled".into()),
-        RunClass::Missing => MergeEnd::Failed("the verify-and-merge run no longer exists".into()),
+        RunClass::Cancelled => MergeEnd::Failed(format!("the {workflow} run was cancelled")),
+        RunClass::Missing => MergeEnd::Failed(format!("the {workflow} run no longer exists")),
     }
 }
 
-/// The inputs of `item`'s `verify-and-merge` run besides its ticket: a person's sign-off, and
-/// that the run may ask for one at its own gate, when the workflow declares that input.
+/// Why the completed `merge-prepared` run `run_id` sends its PR back to `prepare-merge`: its
+/// last [`PREPARED_OUTCOME_STEP`] completed with [`PREPARE_AGAIN_MARKER`], or said
+/// `prepare_again: "true"` in its output. `None` when it merged.
+pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    let step: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT markers_out, structured_output FROM workflow_run_steps \
+             WHERE workflow_run_id = :run AND step_name = :step AND status = 'completed' \
+             ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1",
+            named_params! { ":run": run_id, ":step": PREPARED_OUTCOME_STEP },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((markers, output)) = step else {
+        return Ok(None);
+    };
+    let marked = markers
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<Vec<String>>(m).ok())
+        .is_some_and(|m| m.iter().any(|x| x == PREPARE_AGAIN_MARKER));
+    let output: serde_json::Value = output
+        .as_deref()
+        .and_then(|o| serde_json::from_str(o).ok())
+        .unwrap_or_default();
+    let field = |key: &str| {
+        output
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    if !marked && field("prepare_again").as_deref() != Some("true") {
+        return Ok(None);
+    }
+    let mut reason = format!(
+        "{MERGE_PREPARED_WORKFLOW} sent it back to {PREPARE_WORKFLOW}: {}",
+        field("reason").unwrap_or_else(|| "not_prepared".to_string())
+    );
+    if let Some(checks) = field("checks") {
+        reason.push_str(&format!(" (failing: {checks})"));
+    }
+    if let Some(files) = field("files") {
+        reason.push_str(&format!(" (files: {files})"));
+    }
+    Ok(Some(reason))
+}
+
+/// The inputs of `item`'s `workflow` run besides its ticket: a person's sign-off, and that the
+/// run may ask for one at its own gate, when the workflow declares that input. `workflow` is
+/// `prepare-merge`, whose gates ask for the sign-off (#4217), or the one-run `verify-and-merge`
+/// of a repo without the split.
 pub(super) fn merge_inputs(
     conn: &Connection,
     config: &Config,
     item: &QueueItem,
+    workflow: &str,
 ) -> HashMap<String, String> {
     let mut inputs = HashMap::new();
     if item.sign_off == Some(SignOff::Given) {
         inputs.insert("sign_off".to_string(), "true".to_string());
     }
-    match super::merge_def(conn, config, item) {
+    match super::item_workflow_def(conn, config, item, workflow) {
         Ok(def) if def.inputs.iter().any(|i| i.name == ASK_SIGN_OFF_INPUT) => {
             inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
         }
@@ -694,8 +780,8 @@ pub(super) fn merge_inputs(
         // The launch reports a definition it can't load. Without the input, a withheld review is
         // only refused as before.
         Err(e) => tracing::warn!(
-            "{}: couldn't load {MERGE_WORKFLOW} to see whether it has the \
-             {ASK_SIGN_OFF_INPUT} input: {e}",
+            "{}: couldn't load {workflow} to see whether it has the {ASK_SIGN_OFF_INPUT} \
+             input: {e}",
             item.label()
         ),
     }

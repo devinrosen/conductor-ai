@@ -13,7 +13,11 @@ use rusqlite::types::Value;
 use rusqlite::Connection;
 
 use super::item::{AGENT_POOL, CHECK_PHASE, MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS};
-use super::mapping::{retry_actions, to_runkon, RunkonItem};
+use super::item::PREPARE_PHASE;
+use super::mapping::{
+    drop_prepare, has_prepare, is_sent_back, retry_actions, send_back_to_prepare, to_runkon,
+    RunkonItem, KIND_PREPARE_AGAIN,
+};
 use super::*;
 use crate::config::{Config, QueueConfig};
 use crate::queue::check::{upsert_verdict, StoredVerdict};
@@ -101,6 +105,14 @@ impl Db {
         self.stored(id).decode().unwrap()
     }
 
+    /// Store `item`, changed from its copy, over it.
+    fn store_again(&self, item: &RunkonItem) {
+        let mut full = item.encode().unwrap();
+        full.revision = self.stored(&item.id.to_string()).revision;
+        let stored = self.store().update(&full, item.updated_at).unwrap();
+        assert!(stored.is_applied(), "{}", item.id);
+    }
+
     /// The copied item of `row`, mapped back with what a host reads outside runkon's store.
     fn back(&self, row: &QueueItem, blocked: bool) -> QueueItem {
         let item = self.copied(&row.id);
@@ -161,6 +173,7 @@ impl Db {
             created_at: now.clone(),
             updated_at: now,
             merge_run_id: None,
+            prepare_run_id: None,
             sign_off: None,
             parked_from: None,
             parked_on: None,
@@ -220,6 +233,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         created_at,
         updated_at,
         merge_run_id,
+        prepare_run_id,
         sign_off,
         parked_from,
         parked_on,
@@ -250,6 +264,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("created_at", micros(created_at)),
         ("updated_at", micros(updated_at)),
         ("merge_run_id", format!("{merge_run_id:?}")),
+        ("prepare_run_id", format!("{prepare_run_id:?}")),
         ("sign_off", format!("{sign_off:?}")),
         ("parked_from", format!("{parked_from:?}")),
         ("parked_on", format!("{parked_on:?}")),
@@ -484,6 +499,14 @@ fn some(text: &str) -> Option<String> {
 }
 
 /// `item` is parked by the lane `from` for `reason`.
+/// The phase `item` is in, by name.
+fn phase_of(item: &RunkonItem) -> Option<&str> {
+    match &item.phase {
+        PhaseState::InPhase { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 fn park(item: &mut QueueItem, from: ParkedFrom, reason: &str) {
     item.state = QueueState::Parked;
     item.parked_from = Some(from);
@@ -555,6 +578,34 @@ fn every_state_and_check_state_round_trips() {
             item.state = QueueState::Merging;
             item.workflow_run_id = some("run-f");
             item.merge_run_id = some("merge-f");
+        },
+        // Preparing its PR off the merge lane, at a gate there, prepared, and merging after it.
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Preparing;
+            item.workflow_run_id = some("run-f2");
+            item.prepare_run_id = some("prepare-f2");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Gated;
+            item.workflow_run_id = some("run-f3");
+            item.prepare_run_id = some("prepare-f3");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Prepared;
+            item.workflow_run_id = some("run-f4");
+            item.prepare_run_id = some("prepare-f4");
+        },
+        &|item: &mut QueueItem| {
+            item.state = QueueState::Merging;
+            item.workflow_run_id = some("run-f5");
+            item.prepare_run_id = some("prepare-f5");
+            item.merge_run_id = some("merge-f5");
+        },
+        // Its `prepare-merge` run failed.
+        &|item: &mut QueueItem| {
+            park(item, ParkedFrom::Merge, "prepare-merge failed");
+            item.workflow_run_id = some("run-f6");
+            item.prepare_run_id = some("prepare-f6");
         },
         &|item: &mut QueueItem| {
             item.state = QueueState::Merged;
@@ -1093,6 +1144,77 @@ fn each_repo_and_base_merges_in_a_pool_of_its_own() {
         };
         assert_eq!(sizes(&phase.pool), want, "{}", phase.name);
     }
+}
+
+/// An item stored without the `prepare` phase (before it, or in a repo without `merge-prepared`)
+/// waits to merge as `approved`, and a command's edit doesn't put the phase back (#4217).
+#[test]
+fn an_item_without_the_prepare_phase_waits_to_merge_as_approved() {
+    let db = Db::with_matrix_repo();
+    let row = db.copied_row("1", |item| {
+        item.state = QueueState::Approved;
+        item.workflow_run_id = some("run-a");
+    });
+    let mut item = db.copied(&row.id);
+    assert!(has_prepare(&item));
+    assert_eq!(phase_of(&item), Some(PREPARE_PHASE));
+    drop_prepare(&mut item);
+    assert!(!has_prepare(&item));
+    assert_eq!(phase_of(&item), Some(MERGE_PHASE));
+    db.store_again(&item);
+
+    assert_eq!(fields(&db.back(&row, false)), fields(&row));
+
+    // A sign-off given by a person keeps it in the plan it has.
+    queue::store::Stores::on(&db.conn)
+        .unwrap()
+        .update_view(&db.conn, &row.id, Utc::now(), |view| {
+            view.sign_off = Some(SignOff::Given);
+            Ok(())
+        })
+        .unwrap();
+    let item = db.copied(&row.id);
+    assert!(!has_prepare(&item));
+    assert_eq!(phase_of(&item), Some(MERGE_PHASE));
+}
+
+/// `merge-prepared` sending a PR back to `prepare-merge` leaves the item `approved`, waiting to
+/// prepare again with no run, no park and no sign-off (#4217).
+#[test]
+fn a_sent_back_item_waits_to_prepare_again() {
+    let db = Db::with_matrix_repo();
+    let row = db.copied_row("1", |item| {
+        item.state = QueueState::Merging;
+        item.workflow_run_id = some("run-a");
+        item.prepare_run_id = some("prepare-a");
+        item.merge_run_id = some("merge-a");
+        item.sign_off = Some(SignOff::Given);
+    });
+    let mut item = db.copied(&row.id);
+    assert!(!send_back_to_prepare(&mut item), "only a sent-back item moves");
+    item.park = Some(runkon_queue::Park {
+        reason: runkon_queue::ParkReason::NeedsPerson {
+            phase: Some(MERGE_PHASE.into()),
+            run_id: Some("merge-a".into()),
+            kind: KIND_PREPARE_AGAIN.into(),
+            message: "the base moved".into(),
+        },
+        options: vec![runkon_queue::RetryOption::RunPhaseAgain],
+        since: item.updated_at,
+        being_fixed: None,
+    });
+    assert!(is_sent_back(&item));
+    assert!(send_back_to_prepare(&mut item));
+    assert_eq!(phase_of(&item), Some(PREPARE_PHASE));
+    db.store_again(&item);
+
+    let back = db.back(&row, false);
+    assert_eq!(back.state, QueueState::Approved);
+    assert_eq!(back.workflow_run_id.as_deref(), Some("run-a"));
+    assert_eq!(back.prepare_run_id, None);
+    assert_eq!(back.merge_run_id, None);
+    assert_eq!(back.sign_off, None);
+    assert_eq!(back.parked_reason, None);
 }
 
 #[test]

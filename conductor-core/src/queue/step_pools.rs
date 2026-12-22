@@ -27,7 +27,7 @@ use runkon_pool::Holder;
 use rusqlite::{named_params, Connection};
 use serde::{Deserialize, Serialize};
 
-use super::runkon::item::{CHECK_PHASE, MERGE_PHASE, RUN_PHASE};
+use super::runkon::item::{CHECK_PHASE, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::store::{find_item, Stores};
 use crate::config::Config;
 use crate::error::Result;
@@ -261,6 +261,7 @@ fn phase_run(conn: &Connection, item_id: &str, phase: &str) -> Result<Option<Str
     Ok(match phase {
         CHECK_PHASE => item.check.and_then(|check| check.run_id),
         RUN_PHASE => item.workflow_run_id,
+        PREPARE_PHASE => item.prepare_run_id,
         MERGE_PHASE => item.merge_run_id,
         _ => None,
     })

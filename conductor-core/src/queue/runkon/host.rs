@@ -31,12 +31,12 @@ use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
     phases, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
-    MERGE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
+    MERGE_PHASE, PREPARE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
 use super::mapping::{
-    check_fingerprint, RowFacts, RunkonItem, TicketNames, KIND_ALREADY_FIXED, KIND_NOT_READY,
-    KIND_SIGN_OFF,
+    check_fingerprint, has_prepare, send_back_to_prepare, RowFacts, RunkonItem, TicketNames,
+    KIND_ALREADY_FIXED, KIND_NOT_READY, KIND_PREPARE_AGAIN, KIND_SIGN_OFF,
 };
 use crate::config::Config;
 use crate::db;
@@ -52,12 +52,12 @@ use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
     held_until, merge_end, merge_hold, merge_inputs, run_end, run_inputs,
     start_failure_is_transient, unreadable_merge_holds, MergeEnd, RunEnd, DEFAULT_HOLD_SECS,
-    MERGE_WORKFLOW, READINESS_EVERY,
+    MERGE_PREPARED_WORKFLOW, MERGE_WORKFLOW, PREPARE_WORKFLOW, READINESS_EVERY,
 };
 use crate::queue::store::{show, ticket_facts, AnswerFrom, Answers, ReadError, Stores};
 use crate::queue::{
-    merge_def, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem, QueueState, SignOff,
-    Verdict,
+    merge_def, uses_split, worktree_branch, CheckState, LiveItem, MergeLookup, QueueItem,
+    QueueState, SignOff, Verdict,
 };
 use crate::repo::{slug_by_id, Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
@@ -67,6 +67,29 @@ type HostResult<T> = std::result::Result<T, QueueError>;
 
 /// How often a payload write is tried again when the item changed under it.
 const EDIT_TRIES: usize = 3;
+
+/// How many times in a row a `merge-prepared` run may send a PR back to `prepare-merge` before
+/// the item parks as failed for a person (#4217): each preparation runs agents.
+pub(super) const MAX_PREPARE_AGAIN: u32 = 3;
+
+/// The workflow `item`'s `merge` phase runs: `merge-prepared` after its `prepare` phase, or the
+/// one-run `verify-and-merge` for an item without one (#4217).
+pub(super) fn merge_workflow(item: &RunkonItem) -> &'static str {
+    if has_prepare(item) {
+        MERGE_PREPARED_WORKFLOW
+    } else {
+        MERGE_WORKFLOW
+    }
+}
+
+/// Why an item in a repo without `merge-prepared` doesn't prepare: the driver moves it to merge
+/// with `verify-and-merge` after the poll.
+const NO_SPLIT: &str = "its repo's pipeline has no merge-prepared, so it merges with \
+     verify-and-merge in the merge lane";
+
+/// Why an item stored before the `prepare` phase, in a repo with `merge-prepared`, doesn't merge
+/// yet: the driver moves it to prepare after the poll.
+const PREPARES_FIRST: &str = "it is prepared with prepare-merge first";
 
 /// A connection from [`ConductorQueueHost::open`], which goes back to the host when dropped.
 pub(super) struct PooledConnection<'a> {
@@ -238,6 +261,9 @@ pub(super) struct HostState {
     unblocked: HashMap<ItemId, bool>,
     /// Items whose merge run completed since the driver last asked.
     pub(super) merged: Vec<QueueItem>,
+    /// Whether each item's repo has `merge-prepared` (#4217), and when that was read: it is read
+    /// again every [`READINESS_EVERY`].
+    split: HashMap<ItemId, (bool, DateTime<Utc>)>,
 }
 
 /// The shortest time between two forgets of the GitHub lookups after an item moved: the default
@@ -485,6 +511,7 @@ impl ConductorQueueHost {
         state.reads.retain(|id, _| known.contains(id));
         state.settling.retain(|id, _| known.contains(id));
         state.failed_steps.retain(|id, _| known.contains(id));
+        state.split.retain(|id, _| known.contains(id));
         Ok(())
     }
 
@@ -815,7 +842,8 @@ impl ConductorQueueHost {
         Ok(None)
     }
 
-    /// The admission `item`'s start passed, or why the check of it failed.
+    /// The admission `item`'s start passed, or why the check of it failed. A `merge-prepared`
+    /// run runs no agents and has none (#4217); `prepare-merge` has the merge's.
     fn admission(
         &self,
         item: &RunkonItem,
@@ -823,11 +851,28 @@ impl ConductorQueueHost {
     ) -> std::result::Result<Option<AdmissionDecision>, StartProblem> {
         let state = self.state();
         match phase.name.as_str() {
-            MERGE_PHASE => state.merge_admitted.get(&item.payload.repo_id),
+            MERGE_PHASE if has_prepare(item) => None,
+            MERGE_PHASE | PREPARE_PHASE => state.merge_admitted.get(&item.payload.repo_id),
             _ => state.admitted.get(&item.id),
         }
         .cloned()
         .transpose()
+    }
+
+    /// Whether `item`'s repo has `merge-prepared` ([`uses_split`]), read from its workflows at
+    /// most every [`READINESS_EVERY`] per item.
+    pub(super) fn has_split(&self, conn: &Connection, item: &RunkonItem) -> HostResult<bool> {
+        let now = self.now();
+        let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+        if let Some((known, at)) = self.state().split.get(&item.id) {
+            if now - *at < every {
+                return Ok(*known);
+            }
+        }
+        let view = self.view(conn, item)?;
+        let split = uses_split(conn, &self.config, &view).map_err(host_error)?;
+        self.state().split.insert(item.id, (split, now));
+        Ok(split)
     }
 
     fn label(&self, conn: &Connection, item: &RunkonItem) -> String {
@@ -1165,12 +1210,14 @@ impl ConductorQueueHost {
             })
     }
 
-    /// The inputs of `item`'s run in `phase`.
+    /// The inputs of `item`'s run in `phase`. `prepares` says the item has a `prepare` phase,
+    /// whose `prepare-merge` takes the sign-off inputs; a `merge-prepared` run has none.
     fn inputs(
         &self,
         conn: &Connection,
         item: &QueueItem,
         phase: &PhaseDef,
+        prepares: bool,
     ) -> Result<HashMap<String, String>> {
         let mut inputs = match phase.name.as_str() {
             CHECK_PHASE => {
@@ -1193,7 +1240,9 @@ impl ConductorQueueHost {
                 self.state().blockers_input_missing_logged = logged;
                 inputs
             }
-            MERGE_PHASE => merge_inputs(conn, &self.config, item),
+            PREPARE_PHASE => merge_inputs(conn, &self.config, item, PREPARE_WORKFLOW),
+            MERGE_PHASE if prepares => HashMap::new(),
+            MERGE_PHASE => merge_inputs(conn, &self.config, item, MERGE_WORKFLOW),
             RUN_PHASE => run_inputs(conn, &self.config, item),
             _ => HashMap::new(),
         };
@@ -1215,6 +1264,7 @@ impl ConductorQueueHost {
         let class = classify_run(&conn, run_id).map_err(host_error)?;
         match phase.name.as_str() {
             CHECK_PHASE => self.check_is_over(&conn, item, run_id, class),
+            PREPARE_PHASE => self.prepare_is_over(&conn, item, run_id, class),
             MERGE_PHASE => self.merge_is_over(&conn, item, run_id, class),
             _ => self.ticket_run_is_over(&conn, item, run_id, class),
         }
@@ -1368,6 +1418,35 @@ impl ConductorQueueHost {
         })
     }
 
+    /// A `prepare-merge` run that completed has the PR prepared (#4217); one that needs a sign-off
+    /// or failed parks the item as a `verify-and-merge` run did.
+    fn prepare_is_over(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        run_id: &str,
+        class: RunClass,
+    ) -> HostResult<RunVerdict> {
+        let view = self.view(conn, item)?;
+        Ok(
+            match merge_end(conn, run_id, &view.label(), PREPARE_WORKFLOW, class) {
+                MergeEnd::GoesOn => RunVerdict::Wait,
+                MergeEnd::Merged | MergeEnd::PrepareAgain(_) => RunVerdict::advance(),
+                MergeEnd::NeedsSignOff(reason) => {
+                    self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
+                    RunVerdict::Park {
+                        kind: KIND_SIGN_OFF.to_string(),
+                        reason,
+                    }
+                }
+                MergeEnd::Failed(error) => {
+                    self.edit(&item.id, |p| p.sign_off = None)?;
+                    RunVerdict::Fail { error }
+                }
+            },
+        )
+    }
+
     fn merge_is_over(
         &self,
         conn: &Connection,
@@ -1376,7 +1455,8 @@ impl ConductorQueueHost {
         class: RunClass,
     ) -> HostResult<RunVerdict> {
         let view = self.view(conn, item)?;
-        Ok(match merge_end(conn, run_id, &view.label(), class) {
+        let workflow = merge_workflow(item);
+        Ok(match merge_end(conn, run_id, &view.label(), workflow, class) {
             MergeEnd::GoesOn => RunVerdict::Wait,
             MergeEnd::Merged => {
                 let mut state = self.state();
@@ -1384,6 +1464,26 @@ impl ConductorQueueHost {
                     state.merged.push(view);
                 }
                 RunVerdict::advance()
+            }
+            // Parked only for a moment: the host moves it back to prepare as it hears of the
+            // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
+            MergeEnd::PrepareAgain(reason) => {
+                let times = item.payload.prepared_again.saturating_add(1);
+                if times > MAX_PREPARE_AGAIN {
+                    self.edit(&item.id, |p| p.prepared_again = 0)?;
+                    return Ok(RunVerdict::Fail {
+                        error: format!(
+                            "{reason}; it was sent back {MAX_PREPARE_AGAIN} times in a row, so \
+                             a person looks at it before it is prepared again"
+                        ),
+                    });
+                }
+                tracing::info!("queue: {}: {reason}", view.label());
+                self.edit(&item.id, |p| p.prepared_again = times)?;
+                RunVerdict::Park {
+                    kind: KIND_PREPARE_AGAIN.to_string(),
+                    reason,
+                }
             }
             MergeEnd::NeedsSignOff(reason) => {
                 self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
@@ -1500,7 +1600,8 @@ impl ConductorQueueHost {
         }
         let workflow = match kind {
             RunKind::Ticket => payload.workflow.as_str(),
-            RunKind::Check | RunKind::Merge => phase.workflow.as_str(),
+            RunKind::Merge => merge_workflow(item),
+            RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
         };
         let repo_id = Some(payload.repo_id.as_str());
         let queue = &self.config.queue;
@@ -1581,7 +1682,49 @@ impl ConductorQueueHost {
             // Its pool makes it wait, so usage isn't asked for it yet.
             return Ok(None);
         }
+        // `merge-prepared` runs no agents: its usage was asked when it prepared (#4217).
+        if has_prepare(item) {
+            return Ok(None);
+        }
         self.merge_refused(conn, &view.repo_id, now)
+    }
+
+    /// Why `item` doesn't start `prepare-merge` now (#4217). Not the merge lane: approved items
+    /// prepare side by side, limited by the `agent` and `compute` pools. A rule that leaves the
+    /// merge to a person keeps it from preparing too, and so does a base check that brings the
+    /// new base into its worktree. Usage is asked as for a merge.
+    fn prepare_waits(
+        &self,
+        conn: &Connection,
+        item: &RunkonItem,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        if !self.has_split(conn, item)? {
+            return Ok(Some(NO_SPLIT.to_string()));
+        }
+        if let Some(reason) = &item.payload.hold_merge {
+            return Ok(Some(person_merges(reason)));
+        }
+        if let Ok(Some(reason)) = merge_hold(conn, &self.config, view) {
+            return Ok(Some(person_merges(&reason)));
+        }
+        if self.state().base_check_lanes.contains(&lane_key(view)) {
+            return Ok(Some(format!(
+                "the new {} is being brought into the approved PRs",
+                view.base_branch
+            )));
+        }
+        self.merge_refused(conn, &view.repo_id, now)
+    }
+
+    /// Why `item`, which waits to merge, doesn't yet: one stored before the `prepare` phase, in a
+    /// repo that has `merge-prepared` now, is prepared first. The driver moves it after the poll.
+    fn merge_order(&self, conn: &Connection, item: &RunkonItem) -> HostResult<Option<String>> {
+        if has_prepare(item) || !self.has_split(conn, item)? {
+            return Ok(None);
+        }
+        Ok(Some(PREPARES_FIRST.to_string()))
     }
 }
 
@@ -1607,10 +1750,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let view = self.view(&conn, &item)?;
         let workflow = match phase.name.as_str() {
             RUN_PHASE => view.workflow.clone(),
+            MERGE_PHASE => merge_workflow(&item).to_string(),
             _ => phase.workflow.clone(),
         };
         let inputs = self
-            .inputs(&conn, &view, phase)
+            .inputs(&conn, &view, phase, has_prepare(&item))
             .map_err(|e| start_error(e.to_string(), &e))?;
         Ok(PhaseLaunch { workflow, inputs })
     }
@@ -1695,7 +1839,11 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                     waits => waits,
                 }
             }
-            _ => self.merge_waits(&conn, &snapshot, item, &view, now)?,
+            PREPARE_PHASE => self.prepare_waits(&conn, item, &view, now)?,
+            _ => match self.merge_order(&conn, item)? {
+                None => self.merge_waits(&conn, &snapshot, item, &view, now)?,
+                waits => waits,
+            },
         };
         Ok(match wait {
             Some(reason) => StartGate::NotYet { reason },
@@ -1736,7 +1884,8 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
     /// afterwards: without that step it would merge on a base it never saw. One whose workflow
     /// can't be read keeps its place too.
     fn keeps_place_at_gates(&self, item: &RunkonItem, phase: &PhaseDef) -> HostResult<bool> {
-        if phase.name.as_str() != MERGE_PHASE {
+        // `merge-prepared` asks no person (#4217); `prepare-merge` has no merge place.
+        if phase.name.as_str() != MERGE_PHASE || has_prepare(item) {
             return Ok(false);
         }
         let conn = self.conn()?;
@@ -1768,6 +1917,20 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             RUN_PHASE => {
                 admission.map_err(StartProblem::into_error)?;
                 self.prepare_run(&conn, item)?;
+            }
+            PREPARE_PHASE => {
+                // `may_start` holds it, and the driver moves it to merge after the poll.
+                if !self.has_split(&conn, item)? {
+                    return Err(QueueError::transient(NO_SPLIT));
+                }
+                admission.map_err(StartProblem::into_error)?;
+                let view = self.view(&conn, item)?;
+                self.needs_worktree(&conn, &view, "prepare and merge its PR by hand")?;
+                let held = merge_hold(&conn, &self.config, &view)
+                    .map_err(|e| StartProblem::Park(unreadable_merge_holds(&e)).into_error())?;
+                if let Some(reason) = held {
+                    return Err(QueueError::transient(person_merges(&reason)));
+                }
             }
             _ => {
                 admission.map_err(StartProblem::into_error)?;
@@ -1819,6 +1982,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             .map_err(|e| {
                 let what = match phase.name.as_str() {
                     CHECK_PHASE => return start_error(e.to_string(), &e),
+                    PREPARE_PHASE => "preparation",
                     MERGE_PHASE => "merge",
                     _ => "run",
                 };
@@ -1847,10 +2011,19 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             }
             RUN_PHASE => {
                 p.runs.run = Some(run_id.clone());
+                // A new ticket run makes a new PR head: what was prepared or merged of the old
+                // one is over (#4217).
+                p.runs.prepare = None;
+                p.runs.merge = None;
+                p.prepared_again = 0;
                 p.already_fixed = None;
                 p.sign_off = None;
                 p.resume_from_step = None;
                 p.hold_merge = None;
+            }
+            PREPARE_PHASE => {
+                p.runs.prepare = Some(run_id.clone());
+                p.runs.merge = None;
             }
             _ => p.runs.merge = Some(run_id.clone()),
         });
@@ -1928,9 +2101,12 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             let note = self.go_on_unchecked(item, record)?;
             return Ok(StartVerdict::Skip { note });
         }
+        let preparing = phase.name.as_str() == PREPARE_PHASE;
         let merging = phase.name.as_str() == MERGE_PHASE;
         let what = if merging {
             "couldn't start the merge"
+        } else if preparing {
+            "couldn't start the preparation"
         } else {
             "couldn't start"
         };
@@ -1950,6 +2126,12 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             // After a sign-off the item still names the refused run; this merge has none.
             self.edit(&item.id, |p| {
                 p.runs.merge = None;
+                p.sign_off = None;
+            })?;
+        }
+        if preparing {
+            self.edit(&item.id, |p| {
+                p.runs.prepare = None;
                 p.sign_off = None;
             })?;
         }

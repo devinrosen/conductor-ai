@@ -34,7 +34,8 @@ use crate::workflow::WorkflowStepStatus;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RetryAction {
-    /// Run `verify-and-merge` on the item's PR again.
+    /// Run the merge of the item's PR again: `prepare-merge` (#4217), or `verify-and-merge` in a
+    /// repo without `merge-prepared`.
     MergeAgain,
     /// Resume the item's run from a step.
     Resume,
@@ -258,7 +259,7 @@ impl RetryOutcome {
             return self.closed_message(runner_running);
         }
         let what = match (self.action, &self.resume_from_step) {
-            (RetryAction::MergeAgain, _) => "verify-and-merge runs again".to_string(),
+            (RetryAction::MergeAgain, _) => format!("{} runs again", rerun_workflow(&self.item)),
             (RetryAction::Resume, Some(step)) => format!("its run resumes from step {step}"),
             (RetryAction::Resume, None) => "its run resumes".to_string(),
             (RetryAction::StartOver, _) => {
@@ -543,8 +544,9 @@ fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()
 /// - An item its run parked (or a legacy `failed` one) starts a fresh run (`pending`; readiness
 ///   makes it `ready`), or with `from_step` resumes the parked run from that step (`ready`, the
 ///   runner does the resume through its admission check and cap).
-/// - An item the merge lane parked reruns `verify-and-merge` (`approved`). `from_step` doesn't
-///   apply to it.
+/// - An item the merge lane parked goes back to `approved`: it prepares its PR again with
+///   `prepare-merge` (#4217), or reruns `verify-and-merge` in a repo without `merge-prepared`.
+///   `from_step` doesn't apply to it.
 /// - An item whose run found its ticket already fixed (#3891) is closed as fixed with
 ///   [`RetryRequest::CloseAsFixed`]: `closer` closes its GitHub issue, then it becomes `closed`.
 ///   Without that request it starts over.
@@ -667,6 +669,27 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     }
 }
 
+/// The workflow a parked `item` failed in, of those of its merge: `merge-prepared` once it has a
+/// merge run after a `prepare-merge` one, `prepare-merge` before that (#4217), else the one-run
+/// `verify-and-merge`.
+fn failed_workflow(item: &QueueItem) -> &'static str {
+    match (&item.prepare_run_id, &item.merge_run_id) {
+        (Some(_), Some(_)) => super::runner::MERGE_PREPARED_WORKFLOW,
+        (Some(_), None) => super::runner::PREPARE_WORKFLOW,
+        _ => super::runner::MERGE_WORKFLOW,
+    }
+}
+
+/// The workflow a merge again of `item` runs: `prepare-merge` for an item that prepares its PR
+/// (#4217), else `verify-and-merge`.
+fn rerun_workflow(item: &QueueItem) -> &'static str {
+    if item.prepare_run_id.is_some() {
+        super::runner::PREPARE_WORKFLOW
+    } else {
+        super::runner::MERGE_WORKFLOW
+    }
+}
+
 /// The action `request` asks for, with the step to resume from. A refusal when it doesn't apply
 /// to the failed `item`.
 fn choose_action(
@@ -703,15 +726,17 @@ fn choose_action(
         RetryRequest::Default => Ok((RetryAction::StartOver, None)),
         RetryRequest::MergeAgain if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::MergeAgain => Err(unavailable(format!(
-            "{label} didn't fail in verify-and-merge, so there is no merge to run again"
+            "{label} didn't fail in its merge, so there is no merge to run again"
         ))),
         RetryRequest::StartOver if !in_merge => Ok((RetryAction::StartOver, None)),
         RetryRequest::StartOver => Err(unavailable(format!(
-            "{label} failed in verify-and-merge, and a retry runs only that again"
+            "{label} failed in {}, and a retry runs only its merge again",
+            failed_workflow(item)
         ))),
         RetryRequest::Resume(_) if in_merge => Err(unavailable(format!(
-            "{label} failed in verify-and-merge, which reruns from the start; only a ticket run \
-             can resume from a step"
+            "{label} failed in {}, which reruns from the start; only a ticket run \
+             can resume from a step",
+            failed_workflow(item)
         ))),
         RetryRequest::Resume(Some(step)) => {
             check_resumable(conn, item, step)?;

@@ -23,8 +23,8 @@ use super::check::StoredVerdict;
 use super::readiness::{item_facts, GateLookup};
 use super::runkon::item::{ConductorItem, CHECK_PHASE};
 use super::runkon::mapping::{
-    from_remembered, keep_edited_during_check, to_runkon, to_view, uses_answer, RowFacts,
-    RunkonItem, TicketNames,
+    drop_prepare, from_remembered, has_prepare, keep_edited_during_check, to_runkon, to_view,
+    uses_answer, RowFacts, RunkonItem, TicketNames,
 };
 use super::{LiveItem, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
@@ -253,6 +253,13 @@ fn remap(
     let facts = item_facts(conn, view, GateLookup::Strict, now)?;
     let mut mapped = to_runkon(view, &facts)?;
     keep_edited_during_check(item, &mut mapped);
+    // An item without the `prepare` phase (stored before it, or in a repo without
+    // `merge-prepared`) keeps merging with `verify-and-merge` (#4217).
+    if !has_prepare(item) {
+        drop_prepare(&mut mapped);
+    }
+    // The view doesn't show how often `merge-prepared` sent it back; a command keeps the count.
+    mapped.payload.prepared_again = item.payload.prepared_again;
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),
