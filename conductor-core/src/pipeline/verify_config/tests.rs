@@ -902,6 +902,7 @@ fn commands_the_table_parses_into_command_mode() {
             test: v(&["make test", "echo \"a b\""]),
             lint: v(&["swiftlint lint || true"]),
             fix: v(&["swiftformat ."]),
+            ..CommandSettings::default()
         })
     );
     assert_eq!(c.conductor, v(&["my-conductor"]));
@@ -1012,11 +1013,17 @@ fn test_when_entries_parse_in_order_with_repeat_defaulting_to_1() {
                 paths: v(&["ConductorUITests/**", ".conductor/scripts/ios-ui-test.sh"]),
                 run: ".conductor/scripts/ios-ui-test.sh".to_string(),
                 repeat: 3,
+                stage: Stage::Test,
+                reader: None,
+                timeout: None,
             },
             TestWhen {
                 paths: v(&["docs/"]),
                 run: "make docs-check".to_string(),
                 repeat: 1,
+                stage: Stage::Test,
+                reader: None,
+                timeout: None,
             },
         ]
     );
@@ -1575,4 +1582,293 @@ fn test_pattern_rejects_bad_entries() {
         Some(3),
         "`pattern` must be a string",
     );
+}
+
+// --- #4114: [stages], [flaky], [output], device commands, command options -------------------
+
+#[test]
+fn a_config_without_the_new_keys_keeps_their_defaults() {
+    let c = ok(FULL);
+    assert_eq!(c.stages, StageSettings::default());
+    assert_eq!(c.stages.order, DEFAULT_STAGE_ORDER.to_vec());
+    assert_eq!(c.stages.timeout, None);
+    assert_eq!(c.flaky, FlakySettings::default());
+    assert_eq!(c.output, OutputSettings::default());
+    assert!(c.test_when.is_empty());
+    let empty = ok("");
+    assert_eq!(empty.flaky.reruns, 5);
+    assert_eq!(empty.flaky.max_tests, 50);
+    assert_eq!(empty.flaky.budget_secs, 120);
+    assert!(empty.flaky.enabled);
+    assert_eq!(empty.output.context_chars, 6000);
+    assert_eq!(empty.output.max_failures, 200);
+}
+
+#[test]
+fn stages_order_and_timeout_parse() {
+    let c = ok("[stages]\norder = [\"lint\", \"build\", \"test\", \"device\"]\ntimeout = 600\n");
+    assert_eq!(
+        c.stages.order,
+        vec![Stage::Lint, Stage::Build, Stage::Test, Stage::Device]
+    );
+    assert_eq!(c.stages.timeout, Some(600));
+}
+
+#[test]
+fn stages_order_must_name_each_stage_once() {
+    rejects(
+        "[stages]\norder = [\"lint\", \"bild\", \"test\", \"device\"]\n",
+        Some(2),
+        "unknown stage `bild` in [stages] order",
+    );
+    rejects(
+        "[stages]\norder = [\"lint\", \"lint\", \"test\", \"device\"]\n",
+        Some(2),
+        "[stages] order lists `lint` twice",
+    );
+    rejects(
+        "[stages]\norder = [\"lint\", \"build\"]\n",
+        Some(2),
+        "must list each of lint, build, test and device once",
+    );
+    rejects(
+        "[stages]\norder = \"lint\"\n",
+        Some(2),
+        "must be an array of strings",
+    );
+    rejects(
+        "[stages]\ntimeout = 0\n",
+        Some(2),
+        "`timeout` must be a whole number from 1 to 86400",
+    );
+    rejects("[stages]\ntimeout = \"60\"\n", Some(2), "(unquoted)");
+    rejects(
+        "[stages]\nfoo = 1\n",
+        Some(2),
+        "unknown key `foo` in [stages]",
+    );
+}
+
+#[test]
+fn flaky_settings_parse_and_check_their_ranges() {
+    let c = ok("[flaky]\nenabled = false\nreruns = 3\nmax_tests = 0\nbudget_secs = 30\n");
+    assert_eq!(
+        c.flaky,
+        FlakySettings {
+            enabled: false,
+            reruns: 3,
+            max_tests: 0,
+            budget_secs: 30,
+        }
+    );
+    rejects(
+        "[flaky]\nreruns = 0\n",
+        Some(2),
+        "`reruns` must be a whole number from 1 to 100",
+    );
+    rejects(
+        "[flaky]\nenabled = \"yes\"\n",
+        Some(2),
+        "`enabled` must be true or false",
+    );
+    rejects(
+        "[flaky]\nmax_tests = -1\n",
+        Some(2),
+        "`max_tests` must be a whole number",
+    );
+    rejects(
+        "[flaky]\nbudget = 1\n",
+        Some(2),
+        "unknown key `budget` in [flaky]",
+    );
+}
+
+#[test]
+fn output_settings_parse_and_check_their_ranges() {
+    let c = ok("[output]\ncontext_chars = 2000\nmax_failures = 10\n");
+    assert_eq!(c.output.context_chars, 2000);
+    assert_eq!(c.output.max_failures, 10);
+    rejects(
+        "[output]\ncontext_chars = 0\n",
+        Some(2),
+        "`context_chars` must be a whole number from 1",
+    );
+    rejects(
+        "[output]\nlines = 3\n",
+        Some(2),
+        "unknown key `lines` in [output]",
+    );
+}
+
+#[test]
+fn commands_device_and_inline_tables_parse() {
+    let c = ok(r#"[commands]
+build = { run = "make", timeout = 900 }
+test = ["make test", { run = "go test ./...", reader = "exit-code", timeout = 60 }]
+lint = [{ run = "cargo clippy", reader = "cargo" }]
+device = ["xcodebuild test"]
+"#);
+    let cmds = c.commands.expect("command mode");
+    assert_eq!(cmds.build, "make");
+    assert_eq!(cmds.test, v(&["make test", "go test ./..."]));
+    assert_eq!(cmds.lint, v(&["cargo clippy"]));
+    assert_eq!(cmds.device, v(&["xcodebuild test"]));
+    assert_eq!(cmds.option("build", 0), (None, Some(900)));
+    assert_eq!(cmds.option("test", 0), (None, None));
+    assert_eq!(
+        cmds.option("test", 1),
+        (Some(ReaderKind::ExitCode), Some(60))
+    );
+    assert_eq!(cmds.option("lint", 0), (Some(ReaderKind::Cargo), None));
+    assert_eq!(cmds.option("device", 0), (None, None));
+}
+
+#[test]
+fn a_command_table_is_checked() {
+    rejects(
+        "[commands]\ntest = [{ reader = \"cargo\" }]\n",
+        Some(2),
+        "needs `run`, the command",
+    );
+    rejects(
+        "[commands]\ntest = [{ run = \"x\", reader = \"jest\" }]\n",
+        Some(2),
+        "`reader` must be \"nextest\", \"cargo\" or \"exit-code\", got `jest`",
+    );
+    rejects(
+        "[commands]\ntest = [{ run = \"x\", shell = \"zsh\" }]\n",
+        Some(2),
+        "unknown key `shell` in a [commands] `test` command",
+    );
+    rejects(
+        "[commands]\ndevice = \"xcodebuild\"\n",
+        Some(2),
+        "`device` must be an array of commands",
+    );
+    rejects(
+        "[commands]\ntest = [{ run = \"x\", timeout = 0 }]\n",
+        Some(2),
+        "`timeout` must be a whole number from 1",
+    );
+}
+
+#[test]
+fn test_when_takes_stage_reader_and_timeout() {
+    let c = ok(r#"[[test_when]]
+paths = ["ios/**"]
+run = "xcodebuild test"
+stage = "device"
+reader = "exit-code"
+timeout = 1200
+
+[[test_when]]
+paths = ["web/**"]
+run = "bun test"
+"#);
+    assert_eq!(c.test_when.len(), 2);
+    assert_eq!(c.test_when[0].stage, Stage::Device);
+    assert_eq!(c.test_when[0].reader, Some(ReaderKind::ExitCode));
+    assert_eq!(c.test_when[0].timeout, Some(1200));
+    assert_eq!(c.test_when[1].stage, Stage::Test);
+    assert_eq!(c.test_when[1].reader, None);
+    assert_eq!(c.test_when[1].timeout, None);
+}
+
+#[test]
+fn test_when_stage_must_be_test_or_device() {
+    rejects(
+        "[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\nstage = \"lint\"\n",
+        Some(4),
+        "[[test_when]] `stage` must be \"test\" or \"device\", got `lint`",
+    );
+    rejects(
+        "[[test_when]]\npaths = [\"a/**\"]\nrun = \"x\"\nstage = \"simulator\"\n",
+        Some(4),
+        "got `simulator`",
+    );
+}
+
+#[test]
+fn stage_names_round_trip() {
+    for st in Stage::ALL {
+        assert_eq!(Stage::parse(st.as_str()), Some(st));
+        assert_eq!(st.to_string(), st.as_str());
+    }
+    assert_eq!(Stage::parse("all"), None);
+    for r in [ReaderKind::Nextest, ReaderKind::Cargo, ReaderKind::ExitCode] {
+        assert_eq!(ReaderKind::parse(r.as_str()), Some(r));
+    }
+}
+
+// --- fix_checks_markdown: byte for byte the vc_fix_checks cases of test-verify-config.sh -----
+
+#[test]
+fn fix_checks_command_mode_lists_build_each_lint_and_each_test() {
+    let c = ok(r#"[commands]
+build = "make build"
+test = ["make test"]
+lint = ["swiftlint lint", "swiftformat . --lint"]
+fix = ["swiftformat ."]
+"#);
+    assert_eq!(
+        c.fix_checks_markdown(),
+        "- Compile error: `make build`
+- Lint error: `swiftlint lint` (limit it to the changed files where the tool allows it)
+- Lint error: `swiftformat . --lint` (limit it to the changed files where the tool allows it)
+- Failing test: `make test`, narrowed to that one test (skip it when the runner can't select one)"
+    );
+}
+
+#[test]
+fn fix_checks_command_mode_without_build_or_lint() {
+    let c = ok("[commands]\ntest = [\"npm test\"]\n");
+    assert_eq!(
+        c.fix_checks_markdown(),
+        "- Failing test: `npm test`, narrowed to that one test (skip it when the runner can't select one)"
+    );
+    assert_eq!(ok("[commands]\n").fix_checks_markdown(), "");
+}
+
+#[test]
+fn fix_checks_cargo_mode_with_clippy_args_and_features() {
+    let c = ok(r#"clippy_args = ["--all-features", "a b"]
+
+[features]
+alpha = ["x", "y"]
+beta = ["z"]
+"#);
+    assert_eq!(
+        c.fix_checks_markdown(),
+        "- Compile error: `cargo build`
+- Clippy error: `cargo clippy -p <crate> --all-targets --all-features a\\ b -- -D warnings`, for the crate the error is in
+- Failing test: `cargo nextest run -p <crate> <features> <test name>`, with `<features>` the crate's line below (none when it has no line)
+  - alpha: `--features x,y`
+  - beta: `--features z`"
+    );
+}
+
+#[test]
+fn fix_checks_cargo_mode_without_a_file() {
+    assert_eq!(
+        ok("").fix_checks_markdown(),
+        "- Compile error: `cargo build`
+- Clippy error: `cargo clippy -p <crate> --all-targets -- -D warnings`, for the crate the error is in
+- Failing test: `cargo nextest run -p <crate> <features> <test name>`, with `<features>` the crate's line below (none when it has no line)"
+    );
+}
+
+#[test]
+fn fix_checks_is_empty_when_run_checks_is_false() {
+    let c =
+        ok("[commands]\nbuild = \"make\"\nlint = [\"swiftlint\"]\n\n[fix]\nrun_checks = false\n");
+    assert_eq!(c.fix_checks_markdown(), "");
+    assert_eq!(ok("[fix]\nrun_checks = false\n").fix_checks_markdown(), "");
+}
+
+#[test]
+fn bash_printf_q_matches_bash() {
+    assert_eq!(bash_printf_q("--all-features"), "--all-features");
+    assert_eq!(bash_printf_q("a b"), "a\\ b");
+    assert_eq!(bash_printf_q("x'y"), "x\\'y");
+    assert_eq!(bash_printf_q(""), "''");
 }

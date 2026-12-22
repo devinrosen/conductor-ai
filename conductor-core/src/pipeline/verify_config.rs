@@ -27,6 +27,15 @@
 //!   `crates` when `crates` is set (without `crates`, membership needs `cargo metadata`, so
 //!   `vc_resolve_crates` checks it in bash).
 //!
+//! The stage runner's keys (#4114), all mode-neutral and all defaulting to the behaviour before
+//! them: `[stages]` (`order`, a permutation of the four [`Stage`] names, and `timeout`, the
+//! default time limit of every command in seconds), `[flaky]` (the changed-test rerun:
+//! `enabled`, `reruns`, `max_tests`, `budget_secs`), `[output]` (`context_chars`,
+//! `max_failures`), `[commands] device` (commands for checks that need something scarce, such as
+//! a simulator), a `[commands]` command written as an inline table `{ run, reader, timeout }`,
+//! and `stage`, `reader` and `timeout` on a `[[test_when]]` entry. An unknown stage or reader
+//! name is an error at its line.
+//!
 //! TOML syntax errors (an unclosed array, a duplicate key or table, an unquoted value) carry
 //! the `toml` crate's message and the line it reports, which for an unclosed array is where
 //! the parser noticed rather than where the array opened.
@@ -106,6 +115,92 @@ impl Default for ReviewSettings {
     }
 }
 
+/// A stage of verify (#4114): the checks that run together and keep one result. Each of
+/// verify's checks belongs to exactly one (`verify_plan::stage_of`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// fmt and clippy, or the `lint` commands.
+    Lint,
+    /// The build, the test targets' compile, pending snapshots and workflow validation.
+    Build,
+    /// The tests, the flaky rerun, the script tests, the smokes and `[[test_when]]` suites.
+    Test,
+    /// The `device` commands and `[[test_when]]` entries with `stage = "device"`: checks that
+    /// need something scarce, such as a simulator.
+    Device,
+}
+
+impl Stage {
+    /// Every stage, in declaration order.
+    pub const ALL: [Stage; 4] = [Stage::Lint, Stage::Build, Stage::Test, Stage::Device];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Lint => "lint",
+            Stage::Build => "build",
+            Stage::Test => "test",
+            Stage::Device => "device",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|st| st.as_str() == s)
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The default `[stages] order`, chosen by measurement (#4114, docs/design/verify-stages.md):
+/// clippy after the build was the faster total, cold and warm together.
+pub const DEFAULT_STAGE_ORDER: [Stage; 4] = [Stage::Build, Stage::Lint, Stage::Test, Stage::Device];
+
+/// How verify reads a command's output (#4114).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReaderKind {
+    /// cargo-nextest's statuses, `Summary` line, LEAK lines and panics.
+    Nextest,
+    /// rustc and clippy `error:` headers with their locations.
+    Cargo,
+    /// The exit code, the error-like lines and the failing test names a runner printed.
+    ExitCode,
+}
+
+impl ReaderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReaderKind::Nextest => "nextest",
+            ReaderKind::Cargo => "cargo",
+            ReaderKind::ExitCode => "exit-code",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ReaderKind> {
+        [ReaderKind::Nextest, ReaderKind::Cargo, ReaderKind::ExitCode]
+            .into_iter()
+            .find(|r| r.as_str() == s)
+    }
+}
+
+/// The `reader` and `timeout` of one `[commands]` command written as an inline table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandOption {
+    /// `build`, `test`, `lint` or `device`.
+    pub kind: String,
+    /// The command's index in its list (0 for `build`).
+    pub index: usize,
+    pub reader: Option<ReaderKind>,
+    /// Seconds.
+    pub timeout: Option<u64>,
+}
+
 /// `[commands]` (#3625); its presence, even empty, is command mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CommandSettings {
@@ -113,6 +208,78 @@ pub struct CommandSettings {
     pub test: Vec<String>,
     pub lint: Vec<String>,
     pub fix: Vec<String>,
+    /// Commands of the `device` stage (#4114), like `test`.
+    pub device: Vec<String>,
+    /// The `reader` and `timeout` of the commands written as inline tables; a command written
+    /// as a string has none.
+    pub options: Vec<CommandOption>,
+}
+
+impl CommandSettings {
+    /// The reader and timeout set on command `index` of `kind`.
+    pub fn option(&self, kind: &str, index: usize) -> (Option<ReaderKind>, Option<u64>) {
+        self.options
+            .iter()
+            .find(|o| o.kind == kind && o.index == index)
+            .map_or((None, None), |o| (o.reader, o.timeout))
+    }
+}
+
+/// `[stages]` (#4114).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StageSettings {
+    /// The order a run without `--stage` takes, and `--summary` merges in.
+    pub order: Vec<Stage>,
+    /// The default time limit of every command, in seconds; `None`: no limit.
+    pub timeout: Option<u64>,
+}
+
+impl Default for StageSettings {
+    fn default() -> Self {
+        Self {
+            order: DEFAULT_STAGE_ORDER.to_vec(),
+            timeout: None,
+        }
+    }
+}
+
+/// `[flaky]` (#4114): the rerun of the tests a change adds or changes (#3485).
+/// `VERIFY_RERUNS`, `VERIFY_RERUN_MAX_TESTS` and `VERIFY_RERUN_BUDGET` win over these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlakySettings {
+    pub enabled: bool,
+    pub reruns: u32,
+    pub max_tests: u32,
+    pub budget_secs: u64,
+}
+
+impl Default for FlakySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reruns: 5,
+            max_tests: 50,
+            budget_secs: 120,
+        }
+    }
+}
+
+/// `[output]` (#4114): the size of verify's result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputSettings {
+    /// The FAIL part of the context is cut to this many characters.
+    pub context_chars: usize,
+    /// `failures` lists at most this many entries (`failure_count` has them all).
+    pub max_failures: usize,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            context_chars: 6000,
+            max_failures: 200,
+        }
+    }
 }
 
 /// `[fix]` (#3990): what the fix-verify agent may run. Mode-neutral: it works with and
@@ -150,10 +317,19 @@ pub struct TestWhen {
     pub run: String,
     /// 1 to 100; default 1.
     pub repeat: u32,
+    /// The stage it runs in (#4114): `test` (the default) or `device`.
+    pub stage: Stage,
+    /// How its output is read; `None`: by exit code.
+    pub reader: Option<ReaderKind>,
+    /// Its time limit in seconds; `None`: `[stages] timeout`.
+    pub timeout: Option<u64>,
 }
 
 /// The largest `repeat` accepted, to catch typos such as `1000`.
 pub const TEST_WHEN_MAX_REPEAT: i64 = 100;
+
+/// The largest time limit accepted, in seconds (a day), to catch typos.
+pub const MAX_SECONDS: i64 = 86_400;
 
 /// One `[[test_pattern]]` entry (#3986): a test declaration review-pr's detect-removed-tests
 /// step recognises, in addition to the built-in Rust, Swift and JS/TS ones, in the files
@@ -193,6 +369,9 @@ pub struct VerifyConfig {
     /// `[[test_pattern]]`, in document order.
     pub test_patterns: Vec<TestPattern>,
     pub acceptance: AcceptanceSettings,
+    pub stages: StageSettings,
+    pub flaky: FlakySettings,
+    pub output: OutputSettings,
 }
 
 impl Default for VerifyConfig {
@@ -213,6 +392,9 @@ impl Default for VerifyConfig {
             fix: FixSettings::default(),
             test_patterns: Vec::new(),
             acceptance: AcceptanceSettings::default(),
+            stages: StageSettings::default(),
+            flaky: FlakySettings::default(),
+            output: OutputSettings::default(),
         }
     }
 }
@@ -374,6 +556,93 @@ impl VerifyConfig {
         }
         out
     }
+
+    /// The Markdown list of the commands the fix-verify agent may run once after its edits
+    /// (#3990), byte for byte what `vc_fix_checks` in lib-verify-config.sh prints, without the
+    /// trailing newline: one bullet per kind of failure, the narrowest command that reproduces
+    /// it. Empty when `[fix] run_checks = false`. fmt, `[[test_when]]` suites, the `device`
+    /// commands, validation and smokes are never listed.
+    pub fn fix_checks_markdown(&self) -> String {
+        if !self.fix.run_checks {
+            return String::new();
+        }
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(c) = &self.commands {
+            if !c.build.is_empty() {
+                lines.push(format!("- Compile error: `{}`", c.build));
+            }
+            for cmd in c.lint.iter().filter(|c| !c.is_empty()) {
+                lines.push(format!(
+                    "- Lint error: `{cmd}` (limit it to the changed files where the tool allows it)"
+                ));
+            }
+            for cmd in c.test.iter().filter(|c| !c.is_empty()) {
+                lines.push(format!(
+                    "- Failing test: `{cmd}`, narrowed to that one test (skip it when the runner can't select one)"
+                ));
+            }
+            return lines.join("\n");
+        }
+        let args: String = self
+            .clippy_args
+            .iter()
+            .map(|a| format!(" {}", bash_printf_q(a)))
+            .collect();
+        lines.push("- Compile error: `cargo build`".to_string());
+        lines.push(format!(
+            "- Clippy error: `cargo clippy -p <crate> --all-targets{args} -- -D warnings`, for the crate the error is in"
+        ));
+        lines.push(
+            "- Failing test: `cargo nextest run -p <crate> <features> <test name>`, with `<features>` the crate's line below (none when it has no line)"
+                .to_string(),
+        );
+        let mut seen: Vec<&str> = Vec::new();
+        for l in &self.features {
+            if l.key.is_empty() || l.values.is_empty() || seen.contains(&l.key.as_str()) {
+                continue;
+            }
+            seen.push(&l.key);
+            lines.push(format!(
+                "  - {}: `{}`",
+                l.key,
+                self.features_args(&l.key).join(" ")
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// `["--features", "a,b"]` for `krate` (every `[features]` entry of it, in order), or
+    /// nothing: the arguments `vc_features` gives cargo.
+    pub fn features_args(&self, krate: &str) -> Vec<String> {
+        let list: Vec<&str> = self
+            .features
+            .iter()
+            .filter(|l| l.key == krate)
+            .flat_map(|l| l.values.iter().map(String::as_str))
+            .collect();
+        if list.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--features".to_string(), list.join(",")]
+        }
+    }
+}
+
+/// `s` quoted as bash's `printf %q` quotes it, for the plain words verify.toml allows (no
+/// control characters): unchanged when every character is safe, else each unsafe one
+/// backslash-escaped; `''` for an empty string.
+pub fn bash_printf_q(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if !(c.is_ascii_alphanumeric() || "_./:=,+@%^-".contains(c) || !c.is_ascii()) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `s` as one single-quoted shell word (`'` written as `'\''`).
@@ -531,6 +800,9 @@ const TABLES: &[&str] = &[
     "commands",
     "fix",
     "acceptance",
+    "stages",
+    "flaky",
+    "output",
 ];
 
 impl Builder<'_> {
@@ -571,6 +843,9 @@ impl Builder<'_> {
                     "commands" => self.commands(entries)?,
                     "fix" => self.fix(entries)?,
                     "acceptance" => self.acceptance(entries)?,
+                    "stages" => self.stages(entries)?,
+                    "flaky" => self.flaky(entries)?,
+                    "output" => self.output(entries)?,
                     _ => self.key_lists(t, entries)?,
                 }
             }
@@ -651,14 +926,228 @@ impl Builder<'_> {
             let at = key.span().start;
             let name = key.into_inner();
             match name.as_str() {
-                "build" => c.build = self.scalar("commands", &name, value, at)?,
-                "test" => c.test = self.list("commands", &name, value, at)?,
-                "lint" => c.lint = self.list("commands", &name, value, at)?,
+                "build" => {
+                    if matches!(value, Raw::Array(_)) {
+                        return Err(self.src.err_at(at, "`build` must be a string"));
+                    }
+                    let (run, option) = self.command_entry(&name, value, at)?;
+                    c.build = run;
+                    c.options.retain(|o| o.kind != "build");
+                    if let Some((reader, timeout)) = option {
+                        c.options.push(CommandOption {
+                            kind: name.clone(),
+                            index: 0,
+                            reader,
+                            timeout,
+                        });
+                    }
+                }
+                "test" | "lint" | "device" => {
+                    let Raw::Array(items) = value else {
+                        return Err(self.src.err_at(
+                            at,
+                            format!(
+                                "`{name}` must be an array of commands, each a string or an inline table {{ run, reader, timeout }}"
+                            ),
+                        ));
+                    };
+                    let mut runs = Vec::new();
+                    c.options.retain(|o| o.kind != name);
+                    for (index, item) in items.into_iter().enumerate() {
+                        let off = item.span().start;
+                        let (run, option) = self.command_entry(&name, item.into_inner(), off)?;
+                        runs.push(run);
+                        if let Some((reader, timeout)) = option {
+                            c.options.push(CommandOption {
+                                kind: name.clone(),
+                                index,
+                                reader,
+                                timeout,
+                            });
+                        }
+                    }
+                    match name.as_str() {
+                        "test" => c.test = runs,
+                        "lint" => c.lint = runs,
+                        _ => c.device = runs,
+                    }
+                }
                 "fix" => c.fix = self.list("commands", &name, value, at)?,
                 _ => return Err(self.unknown_key(at, &name, "commands")),
             }
         }
         self.cfg.commands = Some(c);
+        Ok(())
+    }
+
+    /// One `[commands]` command (#4114): a string, or an inline table `{ run, reader, timeout }`
+    /// whose reader and timeout come back as `Some`. `key` is the `[commands]` key, `at` the
+    /// value's offset.
+    #[allow(clippy::type_complexity)]
+    fn command_entry(
+        &self,
+        key: &str,
+        value: Raw,
+        at: usize,
+    ) -> R<(String, Option<(Option<ReaderKind>, Option<u64>)>)> {
+        match value {
+            Raw::Str(s) => {
+                self.check("commands", key, &[(s.clone(), at)])?;
+                Ok((s, None))
+            }
+            Raw::Table(entries) => {
+                let mut run: Option<String> = None;
+                let mut reader = None;
+                let mut timeout = None;
+                for (k, v) in entries {
+                    let kat = k.span().start;
+                    let kname = k.into_inner();
+                    match kname.as_str() {
+                        "run" => {
+                            let (s, off) = self.string("run", v, kat)?;
+                            self.check("commands", key, &[(s.clone(), off)])?;
+                            run = Some(s);
+                        }
+                        "reader" => reader = Some(self.reader_value(v, kat)?),
+                        "timeout" => timeout = Some(self.seconds("timeout", v, kat)?),
+                        _ => {
+                            return Err(self.src.err_at(
+                                kat,
+                                format!("unknown key `{kname}` in a [commands] `{key}` command; it takes run, reader and timeout"),
+                            ))
+                        }
+                    }
+                }
+                let Some(run) = run else {
+                    return Err(self.src.err_at(
+                        at,
+                        format!("a [commands] `{key}` command written as a table needs `run`, the command"),
+                    ));
+                };
+                Ok((run, Some((reader, timeout))))
+            }
+            Raw::Array(_) => Err(self.src.err_at(at, "nested arrays are not supported")),
+            _ => Err(self.src.err_at(
+                at,
+                format!("a [commands] `{key}` command must be a string or an inline table {{ run, reader, timeout }}"),
+            )),
+        }
+    }
+
+    /// A `reader` value: `nextest`, `cargo` or `exit-code`.
+    fn reader_value(&self, value: Raw, at: usize) -> R<ReaderKind> {
+        let (s, _) = self.string("reader", value, at)?;
+        ReaderKind::parse(&s).ok_or_else(|| {
+            self.src.err_at(
+                at,
+                format!("`reader` must be \"nextest\", \"cargo\" or \"exit-code\", got `{s}`"),
+            )
+        })
+    }
+
+    /// A whole number of seconds, at least 1.
+    fn seconds(&self, name: &str, value: Raw, at: usize) -> R<u64> {
+        self.int_in(name, value, at, 1, MAX_SECONDS)
+            .map(|n| n as u64)
+    }
+
+    /// A whole number from `min` to `max` (unquoted).
+    fn int_in(&self, name: &str, value: Raw, at: usize, min: i64, max: i64) -> R<i64> {
+        match value {
+            Raw::Int(n) if (min..=max).contains(&n) => Ok(n),
+            _ => Err(self.src.err_at(
+                at,
+                format!("`{name}` must be a whole number from {min} to {max} (unquoted)"),
+            )),
+        }
+    }
+
+    /// A bare TOML bool.
+    fn boolean(&self, name: &str, value: Raw, at: usize) -> R<bool> {
+        match value {
+            Raw::Bool(b) => Ok(b),
+            _ => Err(self
+                .src
+                .err_at(at, format!("`{name}` must be true or false (unquoted)"))),
+        }
+    }
+
+    /// `[stages]` (#4114): `order`, a permutation of the four stage names, and `timeout`.
+    fn stages(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            match name.as_str() {
+                "order" => {
+                    let items = self.array(&name, value, at)?;
+                    let mut order: Vec<Stage> = Vec::new();
+                    for (s, off) in &items {
+                        let Some(st) = Stage::parse(s) else {
+                            return Err(self.src.err_at(
+                                *off,
+                                format!("unknown stage `{s}` in [stages] order; the stages are lint, build, test and device"),
+                            ));
+                        };
+                        if order.contains(&st) {
+                            return Err(self
+                                .src
+                                .err_at(*off, format!("[stages] order lists `{s}` twice")));
+                        }
+                        order.push(st);
+                    }
+                    if order.len() != Stage::ALL.len() {
+                        return Err(self.src.err_at(
+                            at,
+                            "[stages] order must list each of lint, build, test and device once",
+                        ));
+                    }
+                    self.cfg.stages.order = order;
+                }
+                "timeout" => self.cfg.stages.timeout = Some(self.seconds(&name, value, at)?),
+                _ => return Err(self.unknown_key(at, &name, "stages")),
+            }
+        }
+        Ok(())
+    }
+
+    /// `[flaky]` (#4114): the changed-test rerun.
+    fn flaky(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            match name.as_str() {
+                "enabled" => self.cfg.flaky.enabled = self.boolean(&name, value, at)?,
+                "reruns" => self.cfg.flaky.reruns = self.int_in(&name, value, at, 1, 100)? as u32,
+                "max_tests" => {
+                    self.cfg.flaky.max_tests = self.int_in(&name, value, at, 0, 100_000)? as u32
+                }
+                "budget_secs" => {
+                    self.cfg.flaky.budget_secs =
+                        self.int_in(&name, value, at, 0, MAX_SECONDS)? as u64
+                }
+                _ => return Err(self.unknown_key(at, &name, "flaky")),
+            }
+        }
+        Ok(())
+    }
+
+    /// `[output]` (#4114): the size of the result.
+    fn output(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            match name.as_str() {
+                "context_chars" => {
+                    self.cfg.output.context_chars =
+                        self.int_in(&name, value, at, 1, 1_000_000)? as usize
+                }
+                "max_failures" => {
+                    self.cfg.output.max_failures =
+                        self.int_in(&name, value, at, 1, 1_000_000)? as usize
+                }
+                _ => return Err(self.unknown_key(at, &name, "output")),
+            }
+        }
         Ok(())
     }
 
@@ -724,6 +1213,9 @@ impl Builder<'_> {
             let mut paths: Option<Vec<String>> = None;
             let mut run: Option<String> = None;
             let mut repeat: u32 = 1;
+            let mut stage = Stage::Test;
+            let mut reader = None;
+            let mut timeout = None;
             for (key, value) in entries {
                 let at = key.span().start;
                 let name = key.into_inner();
@@ -743,6 +1235,20 @@ impl Builder<'_> {
                             ))
                         }
                     },
+                    "stage" => {
+                        let (s, _) = self.string(&name, value, at)?;
+                        stage = match Stage::parse(&s) {
+                            Some(st @ (Stage::Test | Stage::Device)) => st,
+                            _ => {
+                                return Err(self.src.err_at(
+                                    at,
+                                    format!("[[test_when]] `stage` must be \"test\" or \"device\", got `{s}`"),
+                                ))
+                            }
+                        };
+                    }
+                    "reader" => reader = Some(self.reader_value(value, at)?),
+                    "timeout" => timeout = Some(self.seconds(&name, value, at)?),
                     _ => return Err(self.unknown_key(at, &name, "test_when")),
                 }
             }
@@ -760,7 +1266,14 @@ impl Builder<'_> {
                     .src
                     .err_at(entry_at, "[[test_when]] needs `run`, the command to run"));
             };
-            self.cfg.test_when.push(TestWhen { paths, run, repeat });
+            self.cfg.test_when.push(TestWhen {
+                paths,
+                run,
+                repeat,
+                stage,
+                reader,
+                timeout,
+            });
         }
         Ok(())
     }

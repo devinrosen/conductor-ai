@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/devinrosen/conductor-ai/blob/main/pipeline/verify-result.schema.json",
+  "title": "verify result",
+  "description": "The FLOW_OUTPUT object of the pipeline's verify script (#4114): what `conductor pipeline verify` prints, and what a repo's override of the script must print. Extra properties are allowed. conductor-core's pipeline::verify_run::schema validates against this; a unit test keeps the two in step.",
+  "type": "object",
+  "required": ["markers", "context", "passed", "checks", "failures", "failure_count", "stage"],
+  "properties": {
+    "markers": {
+      "description": "[\"has_failures\"] when a check failed, else [].",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "context": {
+      "description": "FAIL: and a block per failing check, then PASS: and the passing checks; or PASS: and the passing checks.",
+      "type": "string"
+    },
+    "passed": {
+      "description": "true when no check failed.",
+      "type": "boolean"
+    },
+    "checks": {
+      "description": "Every check that ran or was skipped.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "status", "summary", "seconds"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "enum": ["pass", "fail", "skipped"] },
+          "summary": { "type": "string" },
+          "seconds": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "smokes": {
+      "description": "smoke-workflows' entries, one per smoked workflow.",
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "failures": {
+      "description": "The failure signature: `<check>: <item>` entries, sorted, unique, capped.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "failure_count": {
+      "description": "How many signature entries there are, uncapped.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "leaky": {
+      "description": "`<check>: <test>` for each test nextest reported as LEAK.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "fix_checks": {
+      "description": "The Markdown list of the commands fix-verify may run.",
+      "type": "string"
+    },
+    "tested_sha": {
+      "description": "The commit verify ran on, or \"\" when the tree wasn't clean or HEAD moved.",
+      "type": "string"
+    },
+    "load_at_start": {
+      "description": "The 1-minute load average when verify started, or \"\".",
+      "type": "string"
+    },
+    "stage": {
+      "description": "The stage the result is for, or all for a run of every stage and a summary.",
+      "type": "string",
+      "enum": ["lint", "build", "test", "device", "all"]
+    },
+    "stages": {
+      "description": "Each stage's outcome.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "status", "seconds"],
+        "properties": {
+          "stage": { "enum": ["lint", "build", "test", "device"] },
+          "status": { "enum": ["pass", "fail", "not_run"] },
+          "seconds": { "type": "integer", "minimum": 0 },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}
