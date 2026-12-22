@@ -23,8 +23,9 @@ conductor-ai's copies; they are expected overrides.
 Excluded, and why:
 
 - the schema diagram script and its test (built from conductor-ai's SQLite migrations);
-- the DB Migrations and Doc Accuracy reviewers, their detect scripts and the test of those
-  scripts (they hardcode conductor-ai's migrations and `docs/workflow/**`);
+- the DB Migrations and Doc Accuracy reviewers, Doc Accuracy's detect script and its test
+  (it hardcodes `docs/workflow/**`); DB Migrations has no detect script, since conductor-ai
+  declares it in its `pipeline.toml` (`[[review.reviewers]]`);
 - conductor-ai's fillings of the hook points (`hook-before-push`, `hook-before-push-review`,
   `hook-reviewers`);
 - `cargo-audit.sh`, which hardcodes cargo, and the workflow that runs it, with the agent only
@@ -1024,7 +1025,7 @@ is passed and the host variables, so `hook-reviewers` declares all seven inputs 
 `default = ""`. `scope_paths` (0.40.0, a JSON array of the files an incremental review is limited to, see
 [Re-review after a conflict](#re-review-after-a-conflict)) goes to the detect scripts as `SCOPE_PATHS`; a hook that
 doesn't declare it still runs, and its reviewers then see the incremental diff without the limit. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
-`hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
+`hook-reviewers` (the DB Migrations reviewer, declared in `[[review.reviewers]]`, and Doc Accuracy with its detect script);
 those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
 the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
 an optional hook call, so a repo with only `pipeline.toml` can run them all.
@@ -1139,7 +1140,7 @@ as `only_reviewers` ("" for a full review) and is skipped when every selected re
 one. A repo hook honours it by running `select-reviewers.sh` in hook mode (no `CARRY`;
 `ONLY_REVIEWERS = "{{only_reviewers}}"`, `PRIOR_CONTEXTS`, and `REVIEWERS` listing its reviewer
 steps as `step` or `step:detect-step.marker`) under a name other than `select-reviewers`, and
-gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does.
+gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does for Doc Accuracy.
 `detect-declared-reviewers.sh` honours it itself, given `ONLY_REVIEWERS`. A hook
 that ignores the input still runs all its reviewers; their fresh results win over carried ones.
 The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`. When the re-review

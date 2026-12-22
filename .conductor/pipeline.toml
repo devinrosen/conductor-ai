@@ -1,0 +1,8 @@
+# conductor-ai's own pipeline settings. No `base`: conductor-ai is the pipeline base's source,
+# not a repo pinned to it. A settings table makes a file without `base` valid.
+
+# Reviewers triggered by paths (#3899); hook-reviewers.wf guards each call on its
+# detect-declared-reviewers marker.
+[[review.reviewers]]
+agent = "review-db-migrations"
+paths = ["conductor-core/src/db/migrations/**"]
