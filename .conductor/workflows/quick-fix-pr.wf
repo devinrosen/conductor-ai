@@ -30,33 +30,9 @@ workflow quick-fix-pr {
     }
   }
 
-  // Mechanical breakage (another module's test literals, a crate verify
-  // doesn't test, pending insta snapshots) goes to fix-precheck with the
-  // compiler output or snapshot diffs before verify runs (#3238).
-  script precheck-tests {
-    run = ".conductor/scripts/precheck-tests"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-  }
-
-  // A dedicated agent with its own step name: a third implement call would
-  // make resume's occurrence matching and prior_contexts lookups ambiguous.
-  if precheck-tests.has_precheck_failures {
-    call fix-precheck {
-      with = ["developer-context"]
-      retries = 1
-      as      = "developer"
-    }
-    script fmt-fix-post-precheck {
-      run = ".conductor/scripts/fmt-fix"
-      env = {
-        FMT_FIX_ALLOW_FAILURE = "1"
-      }
-    }
-  }
-
+  // verify.wf runs the checks in stages and fixes the first stage that fails; its build
+  // stage compiles every test target and its lint stage fixes lint (#4115).
   call workflow verify
-
-  call workflow lint-fix
 
   script fmt-fix {
     run = ".conductor/scripts/fmt-fix"
@@ -191,8 +167,6 @@ workflow quick-fix-pr {
         }
 
         call workflow verify
-
-        call workflow lint-fix
 
         script fmt-fix-review {
           run = ".conductor/scripts/fmt-fix"

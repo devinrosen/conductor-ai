@@ -264,3 +264,50 @@ fn unreadable_values_are_an_error() {
     assert_eq!(u.context, "Hook caller values: unavailable (x).");
     assert_eq!(u.hook_pr_number, "");
 }
+
+/// verify.wf's stage loop (#4115) adds `verify-<stage>` and `verify-next` entries, and its
+/// `verify` summary keeps the shape of the old single `verify`. For the same results the
+/// caller values are the same: the stage entries don't count, and each round's summary counts
+/// as one verify.
+#[test]
+fn a_staged_verify_gives_the_values_of_one_verify_with_the_same_results() {
+    let failing = json!({"passed": false, "failure_count": 2, "failures": ["t1", "t2"],
+                         "checks": [{"name": "nextest", "status": "fail"}]});
+    let passing = json!({"passed": true, "failure_count": 0, "failures": [],
+                         "checks": [{"name": "nextest", "status": "pass"}]});
+    let stage = |name: &str, passed: bool| {
+        entry(
+            &format!("verify-{name}"),
+            Some(json!({"passed": passed, "stage": name,
+                        "failure_count": if passed { 0 } else { 2 }})),
+        )
+    };
+    let legacy = vec![
+        entry("verify", Some(failing.clone())),
+        entry("fix-verify", None),
+        entry("verify", Some(passing.clone())),
+        // The entry `call workflow verify` appends, without output.
+        entry("verify", None),
+    ];
+    let staged = vec![
+        stage("build", true),
+        stage("lint", true),
+        stage("test", false),
+        entry("verify", Some(failing)),
+        entry("verify-next", Some(json!({"markers": ["check_failed"]}))),
+        entry("fix-verify", None),
+        entry("fmt-fix-pre-reverify", None),
+        stage("build", true),
+        stage("lint", true),
+        stage("test", true),
+        stage("device", true),
+        entry("verify", Some(passing)),
+        entry("verify", None),
+    ];
+    let a = hook_context(&legacy, &inputs()).unwrap();
+    let b = hook_context(&staged, &inputs()).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(b.hook_verify_result, "passed");
+    assert_eq!(b.hook_verify_failures, "0");
+    assert_eq!(b.hook_verify_runs, "2");
+}

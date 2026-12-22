@@ -52,6 +52,15 @@ conductor-web conductor-web"
       exit 1
     fi
     ;;
+  test)
+    # snap_new: `cargo test -p <crate> --test <bin>`, the build stage's pending-snapshot check,
+    # writes the .snap.new file the content names, relative to the repo (#4115).
+    case "$*" in
+      *" --test "*)
+        [ -f "$CARGO_STUB_DIR/snap_new" ] && printf 'new rendering\n' > "$PWD/$(cat "$CARGO_STUB_DIR/snap_new")"
+        ;;
+    esac
+    ;;
   nextest)
     # A call with -E is a rerun of changed tests (#3485): count it, and fail on the
     # rerun numbered in flaky_on, naming the test in flaky_name with the status in
@@ -138,7 +147,7 @@ templates = "conductor-core/templates"
 conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/bump_runkon_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/flaky_status" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail" "$STUB_DIR/slow_build" "$STUB_DIR/snap_new"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -187,6 +196,24 @@ assert_eq "none" "$(check_status)" "check status"
 assert_jq '[.stages[] | .status] == ["fail", "not_run", "not_run", "not_run"]'
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
 assert_eq "pass" "$(check_status)" "check status (--stage test)"
+
+# precheck-tests is gone from the callers (#4115): the build stage finds a pending insta
+# snapshot, and verify.wf sends it to fix-verify.
+case_begin "build stage: a pending insta snapshot fails it, naming the snapshot"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/tests/snapshots/golden__case.snap "old rendering" base
+git -C "$repo" branch -f main HEAD
+commit_file "$repo" conductor-core/src/lib.rs "fn x() {}" change
+echo "conductor-core/tests/snapshots/golden__case.snap.new" > "$STUB_DIR/snap_new"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=build
+assert_exit 0
+assert_marker has_failures
+assert_jq '.stage == "build"'
+assert_jq '[.checks[] | select(.name == "pending snapshots") | .status][0] == "fail"'
+assert_jq '.failures | index("pending snapshots: conductor-core/tests/snapshots/golden__case.snap") != null'
+assert_context_contains "1 insta snapshot(s) changed"
+assert_context_contains "new rendering"
+rm -f "$STUB_DIR/snap_new"
 
 smoke_status() { # status of the workflow smokes check, or "none"
   flow_output | jq -r '[.checks[] | select(.name == "workflow smokes") | .status][0] // "none"'

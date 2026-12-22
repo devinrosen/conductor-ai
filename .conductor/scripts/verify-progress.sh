@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # verify-progress.sh — did the first fix-verify make progress? (#3486)
 #
+# Kept for runs started before 0.39.0, which resume on their saved workflow definition: the
+# base workflows no longer call it since verify.wf runs the checks in stages (#4115).
+#
 # verify.wf runs this after its second verify still fails. It reads the last
 # two `verify` entries of PRIOR_CONTEXTS (JSON) and emits `failures_shrank` only
 # when both carry a failure signature (`failures` array and numeric

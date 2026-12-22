@@ -22,6 +22,8 @@ mod replaceable_verify;
 mod resumption;
 mod smoke;
 #[cfg(unix)]
+mod staged_verify;
+#[cfg(unix)]
 mod stop;
 mod types;
 

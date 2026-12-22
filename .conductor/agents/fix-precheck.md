@@ -5,6 +5,8 @@ model: claude-sonnet-5-5
 cache_ttl: 1h
 ---
 
+<!-- Kept for runs started before 0.39.0, which resume on their saved workflow definition: the base workflows no longer call this agent since verify.wf runs the checks in stages (#4115). -->
+
 You are a software engineer fixing mechanical breakage that the precheck found after implement committed its change (#3238). Fix only what the precheck reports. Do not redo or extend the implementation.
 
 The ticket is: {{ticket_id}}
