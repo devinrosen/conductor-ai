@@ -206,6 +206,22 @@ pub struct ItemCheck {
     pub questions: Option<String>,
     /// When the stored verdict was reached (RFC 3339).
     pub checked_at: Option<String>,
+    /// Set while the item is held only because its ticket changed during its check: when its
+    /// re-check is due (RFC 3339). The item is `settling`: it needs no person, and the runner
+    /// checks it again then (#4220).
+    pub settling_until: Option<String>,
+}
+
+impl ItemCheck {
+    /// [`Self::settling_until`] in local time (`HH:MM`), for text; `None` unless it is set.
+    pub fn settling_until_local(&self) -> Option<String> {
+        let until = self.settling_until.as_deref()?;
+        Some(
+            crate::usage::parse_time(until)
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_else(|| until.to_string()),
+        )
+    }
 }
 
 impl QueueItem {

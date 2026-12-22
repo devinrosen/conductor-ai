@@ -1555,6 +1555,13 @@
               "null"
             ]
           },
+          "settling_until": {
+            "description": "Set while the item is held only because its ticket changed during its check: when its\nre-check is due (RFC 3339). The item is `settling`: it needs no person, and the runner\nchecks it again then (#4220).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "state": {
             "$ref": "#/components/schemas/CheckState"
           },
