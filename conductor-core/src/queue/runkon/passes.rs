@@ -947,6 +947,29 @@ impl QueueDriver {
                     "parking {} after its base check failed ({reason}): {e}",
                     label(&item)
                 )),
+                FollowUpEvent::Conflicted {
+                    item,
+                    reason,
+                    error: Some(e),
+                    ..
+                } => report.note(format!(
+                    "marking {}'s base conflict ({reason}): {e}",
+                    label(&item)
+                )),
+                // The base now merges cleanly: a conflict found before is gone (#4143).
+                FollowUpEvent::Passed { item, note } => {
+                    tracing::info!("queue: {}: base check passed: {note:?}", label(&item));
+                    let cleared = item
+                        .parse::<ItemId>()
+                        .map_err(|e| e.to_string())
+                        .and_then(|id| host.clear_base_conflict(&id).map_err(|e| e.to_string()));
+                    if let Err(e) = cleared {
+                        report.note(format!(
+                            "clearing {}'s base conflict after its check passed: {e}",
+                            label(&item)
+                        ));
+                    }
+                }
                 other => tracing::info!("queue: base check: {other:?}"),
             }
         }
@@ -1181,6 +1204,46 @@ impl StoreHost<'_> {
         ))
     }
 
+    /// The check of `id` found a conflict in `files` (#4143). A `prepared` item takes
+    /// [`Self::park_item`]'s path back to prepare. Any other approved item keeps its place and
+    /// turn with runkon's base-conflict mark and the files, for its own merge run
+    /// (`verify-and-merge`, or `prepare-merge`) to resolve at its turn, with no person and no
+    /// notice. A mark already there keeps the time it was first found. Read afresh, as
+    /// [`Self::park_item`] does.
+    fn mark_conflict(&mut self, id: &str, files: &[String], reason: &str) -> HostResult<()> {
+        let Some((item, view)) = self.item(id)? else {
+            return Ok(());
+        };
+        if !waits_for_merge(&view) || item.payload.base_to_prepare {
+            return Ok(());
+        }
+        if is_prepared(&item) {
+            return self.park_item(id, reason);
+        }
+        let now = self.host.now();
+        let marked = std::cell::Cell::new(false);
+        self.host.update(&item.id, |item| {
+            marked.set(false);
+            if item.payload.base_to_prepare || is_prepared(item) {
+                return Ok(Vec::new());
+            }
+            let since = item.base_conflict.as_ref().map_or(now, |mark| mark.since);
+            // Refused on a parked or done item, which no longer waits for its turn.
+            if item.set_base_conflict(files.to_vec(), since).is_ok() {
+                marked.set(true);
+            }
+            Ok(Vec::new())
+        })?;
+        if marked.get() {
+            tracing::info!(
+                "queue: {}: {}; its merge run resolves it at its turn",
+                view.label(),
+                park_reason(&view.base_branch, reason)
+            );
+        }
+        Ok(())
+    }
+
     /// The check of `id` failed with `reason`. A `prepared` item goes back to prepare, where a new
     /// `prepare-merge` run resolves the conflict or fixes the build (#4218), unless it was sent
     /// back [`MAX_PREPARE_AGAIN`] times in a row. Any other approved item parks from the merge
@@ -1271,5 +1334,14 @@ impl FollowUpHost for StoreHost<'_> {
 
     fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String> {
         self.park_item(item, reason).map_err(|e| e.to_string())
+    }
+
+    fn conflicted(
+        &mut self,
+        item: &str,
+        files: &[String],
+        reason: &str,
+    ) -> std::result::Result<(), String> {
+        self.mark_conflict(item, files, reason).map_err(|e| e.to_string())
     }
 }

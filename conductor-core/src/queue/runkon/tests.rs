@@ -24,8 +24,8 @@ use crate::queue::check::{upsert_verdict, StoredVerdict};
 use crate::queue::readiness::{evaluate, item_facts, GateLookup, StoredLookup};
 use crate::queue::store::after_label;
 use crate::queue::{
-    self, AlreadyFixed, BeingFixed, CheckState, ItemCheck, ItemHold, ParkedFrom, QueueItem,
-    QueueState, RetryAction, RetryAfter, SignOff, Verdict,
+    self, AlreadyFixed, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold,
+    ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, SignOff, Verdict,
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
@@ -186,6 +186,7 @@ impl Db {
             hold_ended: None,
             transient_retry_at: None,
             fix_from_note: None,
+            base_conflict: None,
         };
         change(&mut row);
         row
@@ -248,6 +249,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         hold_ended,
         transient_retry_at,
         fix_from_note,
+        base_conflict,
     } = item;
     let mut out = BTreeMap::from([
         ("id", id.clone()),
@@ -278,6 +280,9 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("transient_retry_at", format!("{transient_retry_at:?}")),
         ("fix_from_note", format!("{fix_from_note:?}")),
     ]);
+    if let Some(ItemBaseConflict { files, since }) = base_conflict {
+        out.insert("base_conflict", format!("{} {}", files.join(","), micros(since)));
+    }
     if let Some(AlreadyFixed {
         run_id,
         base,
@@ -1155,6 +1160,24 @@ fn each_repo_and_base_merges_in_a_pool_of_its_own() {
 
 /// An item stored without the `prepare` phase (before it, or in a repo without `merge-prepared`)
 /// waits to merge as `approved`, and a command's edit doesn't put the phase back (#4217).
+#[test]
+fn a_base_conflict_round_trips_as_runkons_mark() {
+    let db = Db::with_matrix_repo();
+    let since = "2026-12-20T10:00:00+00:00";
+    let row = db.copied_row("1", |item| {
+        item.state = QueueState::Approved;
+        item.workflow_run_id = some("run-a");
+        item.base_conflict = Some(ItemBaseConflict {
+            files: vec!["a.rs".into(), "b.rs".into()],
+            since: since.into(),
+        });
+    });
+    let mark = db.copied(&row.id).base_conflict.expect("the mark is stored");
+    assert_eq!(mark.files, vec!["a.rs".to_string(), "b.rs".to_string()]);
+    assert_eq!(mark.since.to_rfc3339(), micros(since));
+    assert_eq!(fields(&db.back(&row, false)), fields(&row));
+}
+
 #[test]
 fn an_item_without_the_prepare_phase_waits_to_merge_as_approved() {
     let db = Db::with_matrix_repo();

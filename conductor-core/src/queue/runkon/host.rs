@@ -42,7 +42,7 @@ use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
 use crate::queue::assignments::{resolve, Runs};
-use crate::queue::base_check::lane_key;
+use crate::queue::base_check::{lane_key, with_base_conflict_note};
 use crate::queue::check::{
     self, check_end, check_not_started, CheckEnd, CHECK_REFRESH_EVERY, CHECK_RUN_GONE,
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
@@ -635,6 +635,15 @@ impl ConductorQueueHost {
         Err(QueueError::backend(format!(
             "item {id} kept changing while the host wrote it"
         )))
+    }
+
+    /// Remove `id`'s base-conflict mark (#4143), if it has one.
+    pub(super) fn clear_base_conflict(&self, id: &ItemId) -> HostResult<()> {
+        self.update(id, |item| {
+            item.clear_base_conflict();
+            Ok(Vec::new())
+        })
+        .map(|_| ())
     }
 
     /// [`Self::update`] for conductor's own data only.
@@ -1448,6 +1457,9 @@ impl ConductorQueueHost {
     /// The end of `item`'s `workflow` run, `prepare-merge` or the merge's. A `prepare-merge` run
     /// that completed has the PR prepared (#4217); one that needs a sign-off or failed parks the
     /// item as a `verify-and-merge` run did.
+    ///
+    /// Whatever the end, the item's base-conflict mark goes (#4143): the run brought the base in
+    /// and resolved the conflict, or its failure names the files ([`Self::merge_failed`]).
     fn merge_is_over(
         &self,
         conn: &Connection,
@@ -1457,60 +1469,64 @@ impl ConductorQueueHost {
         class: RunClass,
     ) -> HostResult<RunVerdict> {
         let view = self.view(conn, item)?;
-        Ok(
-            match merge_end(conn, run_id, &view.label(), workflow, class) {
-                MergeEnd::GoesOn => RunVerdict::Wait,
-                MergeEnd::Merged | MergeEnd::PrepareAgain(_) if workflow == PREPARE_WORKFLOW => {
-                    // Its run brought the base in: base checks cover it again (#4218).
-                    if item.payload.base_to_prepare {
-                        self.edit(&item.id, |p| p.base_to_prepare = false)?;
-                    }
-                    RunVerdict::advance()
+        let end = merge_end(conn, run_id, &view.label(), workflow, class);
+        if !matches!(end, MergeEnd::GoesOn) && item.base_conflict.is_some() {
+            self.clear_base_conflict(&item.id)?;
+        }
+        Ok(match end {
+            MergeEnd::GoesOn => RunVerdict::Wait,
+            MergeEnd::Merged | MergeEnd::PrepareAgain(_) if workflow == PREPARE_WORKFLOW => {
+                // Its run brought the base in: base checks cover it again (#4218).
+                if item.payload.base_to_prepare {
+                    self.edit(&item.id, |p| p.base_to_prepare = false)?;
                 }
-                MergeEnd::Merged => {
-                    let mut state = self.state();
-                    if !state.merged.iter().any(|m| m.id == view.id) {
-                        state.merged.push(view);
-                    }
-                    RunVerdict::advance()
+                RunVerdict::advance()
+            }
+            MergeEnd::Merged => {
+                let mut state = self.state();
+                if !state.merged.iter().any(|m| m.id == view.id) {
+                    state.merged.push(view);
                 }
-                // Parked only for a moment: the host moves it back to prepare as it hears of the
-                // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
-                MergeEnd::PrepareAgain(reason) => {
-                    if sent_back_too_often(item.payload.prepared_again) {
-                        self.edit(&item.id, |p| p.prepared_again = 0)?;
-                        return Ok(RunVerdict::Fail {
-                            error: too_many_send_backs(&reason),
-                        });
-                    }
-                    let times = item.payload.prepared_again.saturating_add(1);
-                    tracing::info!("queue: {}: {reason}", view.label());
-                    self.edit(&item.id, |p| p.prepared_again = times)?;
-                    RunVerdict::Park {
-                        kind: KIND_PREPARE_AGAIN.to_string(),
-                        reason,
-                    }
+                RunVerdict::advance()
+            }
+            // Parked only for a moment: the host moves it back to prepare as it hears of the
+            // park, which asks no person ([`Self::send_back`]). runkon gives the merge place up.
+            MergeEnd::PrepareAgain(reason) => {
+                if sent_back_too_often(item.payload.prepared_again) {
+                    self.edit(&item.id, |p| p.prepared_again = 0)?;
+                    return Ok(RunVerdict::Fail {
+                        error: too_many_send_backs(&reason),
+                    });
                 }
-                MergeEnd::NeedsSignOff(reason) => {
-                    self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
-                    RunVerdict::Park {
-                        kind: KIND_SIGN_OFF.to_string(),
-                        reason,
-                    }
+                let times = item.payload.prepared_again.saturating_add(1);
+                tracing::info!("queue: {}: {reason}", view.label());
+                self.edit(&item.id, |p| p.prepared_again = times)?;
+                RunVerdict::Park {
+                    kind: KIND_PREPARE_AGAIN.to_string(),
+                    reason,
                 }
-                MergeEnd::Failed(error) => {
-                    self.edit(&item.id, |p| p.sign_off = None)?;
-                    self.merge_failed(conn, item, run_id, &view.label(), error)?
+            }
+            MergeEnd::NeedsSignOff(reason) => {
+                self.edit(&item.id, |p| p.sign_off = Some(SignOff::Needed))?;
+                RunVerdict::Park {
+                    kind: KIND_SIGN_OFF.to_string(),
+                    reason,
                 }
-            },
-        )
+            }
+            MergeEnd::Failed(error) => {
+                self.edit(&item.id, |p| p.sign_off = None)?;
+                self.merge_failed(conn, item, run_id, &view.label(), error)?
+            }
+        })
     }
 
     /// The verdict on a merge-lane run that failed with `error`. When its failed step gave up on
     /// a transient GitHub error and the runner may retry it once more, the item parks with a
     /// time for the retry, which asks no person (#4265): the driver's
     /// [`retry_transient_failures`](super::passes) runs its merge again then. Otherwise it parks
-    /// for a person, with a note on the retries the runner made.
+    /// for a person, with a note on the retries the runner made and, when a base check found a
+    /// conflict before its turn, a note naming its files (#4143). [`Self::merge_is_over`] has
+    /// cleared the mark by then.
     fn merge_failed(
         &self,
         conn: &Connection,
@@ -1539,8 +1555,13 @@ impl ConductorQueueHost {
         if item.payload.transient_retry_at.is_some() {
             self.edit(&item.id, |p| p.transient_retry_at = None)?;
         }
+        let error = transient_retry::with_retry_note(&error, done);
         Ok(RunVerdict::Fail {
-            error: transient_retry::with_retry_note(&error, done),
+            error: with_base_conflict_note(
+                &error,
+                &item.payload.base_branch,
+                item.base_conflict.as_ref(),
+            ),
         })
     }
 

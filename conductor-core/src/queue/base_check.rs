@@ -8,12 +8,16 @@
 //! [`remote_head`] per base (#4218): a direct push or a PR merged by hand. The check
 //! ([`check_base`]) merges the new `origin/<base>` into the item's PR branch, runs the build
 //! `verify.toml` chooses ([`build_plan`]) and pushes a clean result; a `prepared` item stays
-//! `prepared`. A conflict or a failed build resets the merge. A `prepared` item then goes back to
-//! `preparing`, where a new `prepare-merge` run resolves the conflict or fixes the build with no
-//! person, unless it was sent back too often in a row. Any other item parks from the merge lane
-//! with the conflicting files or the compiler errors, so its merge run never starts. An item sent
-//! back, or retried from a park in the merge lane, isn't checked again until its `prepare-merge`
-//! run completes: the conflict is that run's to resolve.
+//! `prepared`. A conflict or a failed build resets the merge; the check tells the two apart
+//! ([`CheckOutcome::Conflicted`] with the files, [`CheckOutcome::Failed`] with the compiler
+//! errors). A `prepared` item then goes back to `preparing`, where a new `prepare-merge` run
+//! resolves the conflict or fixes the build with no person, unless it was sent back too often in
+//! a row. Any other item that conflicts keeps its place with a base-conflict mark and the files
+//! (#4143): its own merge run (`verify-and-merge`, or `prepare-merge` in a `merge-prepared` repo)
+//! resolves the conflict at its turn, with no person, and its dependents wait as before. Any
+//! other item whose build fails parks from the merge lane with the compiler errors, so its merge
+//! run never starts. An item sent back, or retried from a park in the merge lane, isn't checked
+//! again until its `prepare-merge` run completes: the conflict is that run's to resolve.
 //!
 //! The checks make no agent calls and take no usage admission and no pool place. They run one at
 //! a time on a thread ([`ThreadCheck`]), only while no merge is going on that base, and the base's
@@ -40,7 +44,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::after::{fetch_base, merge_base, push_head, MergeOutcome};
+use super::after::{conflict_reason, fetch_base, merge_base_checked, push_head, MergeTry};
 use super::follow_up::{CheckOutcome, FollowUps, PendingCheck};
 use super::QueueItem;
 use crate::error::{ConductorError, Result};
@@ -202,6 +206,24 @@ pub(super) fn park_reason(base: &str, reason: &str) -> String {
     format!("after a merge into {base}: {reason}")
 }
 
+/// `error`, the reason a merge-lane run failed, with a note naming the files of the base conflict
+/// `mark` that run was to resolve (#4143):
+/// `<error>; before its turn, merging origin/<base> conflicted in a, b`. `error` as it is when
+/// there is no mark.
+pub(crate) fn with_base_conflict_note(
+    error: &str,
+    base: &str,
+    mark: Option<&runkon_queue::BaseConflict>,
+) -> String {
+    match mark {
+        Some(mark) if !mark.files.is_empty() => format!(
+            "{error}; before its turn, merging origin/{base} conflicted in {}",
+            mark.files.join(", ")
+        ),
+        _ => error.to_string(),
+    }
+}
+
 /// A base check running on its own thread, which touches no database.
 pub struct ThreadCheck {
     rx: mpsc::Receiver<CheckOutcome>,
@@ -295,8 +317,9 @@ fn cargo_args(features: &[String], excluded: &[String]) -> Vec<String> {
 /// - Errored when git or the build can't be run, including a fetch or a push that fails. A merge
 ///   already made is reset.
 /// - Passed with nothing done when the branch already has the base.
-/// - Failed on a conflict (aborted, with the files) or a failed build (the merge is reset, with
-///   the first compiler errors). Nothing is pushed.
+/// - Conflicted on a conflict (aborted, with the files). Nothing is pushed.
+/// - Failed on a failed build (the merge is reset, with the first compiler errors). Nothing is
+///   pushed.
 /// - Failed also when a merge that wasn't pushed can't be reset, so it is never merged as is.
 /// - Passed once the merge is built and pushed.
 pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
@@ -331,14 +354,19 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
         }
         Err(e) => return CheckOutcome::Errored(format!("reading the worktree's status: {e}")),
     }
-    match merge_base(dir, base) {
-        Ok(MergeOutcome::UpToDate) => {
+    match merge_base_checked(dir, base) {
+        Ok(MergeTry::UpToDate) => {
             return CheckOutcome::Passed {
                 note: Some(format!("already has {remote}")),
             }
         }
-        Ok(MergeOutcome::Merged) => {}
+        Ok(MergeTry::Merged) => {}
         // The conflict, with its files; the merge was aborted.
+        Ok(MergeTry::Conflicts(files)) => {
+            let reason = conflict_reason(base, &files);
+            return CheckOutcome::Conflicted { files, reason };
+        }
+        // A merge that failed with no conflicted file.
         Err(ConductorError::InvalidInput(message)) => return CheckOutcome::Failed(message),
         Err(e) => return CheckOutcome::Errored(format!("merging {remote}: {e}")),
     }
@@ -680,6 +708,30 @@ mod tests {
         }
     }
 
+    /// The files and reason of a conflict.
+    fn conflict(outcome: CheckOutcome) -> (Vec<String>, String) {
+        match outcome {
+            CheckOutcome::Conflicted { files, reason } => (files, reason),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_names_the_files_of_the_base_conflict() {
+        let mark = runkon_queue::BaseConflict {
+            files: vec!["a.rs".to_string(), "b.rs".to_string()],
+            since: chrono::Utc::now(),
+        };
+        assert_eq!(
+            with_base_conflict_note("a check failed", "main", Some(&mark)),
+            "a check failed; before its turn, merging origin/main conflicted in a.rs, b.rs"
+        );
+        assert_eq!(
+            with_base_conflict_note("a check failed", "main", None),
+            "a check failed"
+        );
+    }
+
     #[test]
     fn a_branch_that_has_the_base_is_left_alone() {
         let r = Repos::new();
@@ -703,12 +755,13 @@ mod tests {
     }
 
     #[test]
-    fn a_conflict_fails_with_the_files_and_leaves_the_branch() {
+    fn a_conflict_is_reported_with_the_files_and_leaves_the_branch() {
         let r = Repos::new();
         r.commit_feat("a.txt", "feature's a\n");
         r.advance_base("a.txt", "base's a\n");
         let before = r.head();
-        let reason = failure(r.check());
+        let (files, reason) = conflict(r.check());
+        assert_eq!(files, vec!["a.txt".to_string()]);
         assert!(reason.contains("conflicts in a.txt"), "{reason}");
         assert_eq!(r.head(), before);
         assert_eq!(r.origin_feat(), before);
@@ -717,7 +770,7 @@ mod tests {
 
     /// Two PRs that each add a row to the same table, as #4206 and the PR merged before it did.
     #[test]
-    fn two_rows_added_to_the_same_readme_table_fail_naming_the_file() {
+    fn two_rows_added_to_the_same_readme_table_conflict_naming_the_file() {
         const README: &str = ".conductor/tests/README.md";
         let table = "| Case | Covers |\n|---|---|\n| base | the base |\n";
         let r = Repos::new();
@@ -728,7 +781,8 @@ mod tests {
         r.commit_feat(README, &format!("{table}| feat | the PR's case |\n"));
         r.advance_base(README, &format!("{table}| other | another PR's case |\n"));
         let before = r.head();
-        let reason = failure(r.check());
+        let (files, reason) = conflict(r.check());
+        assert_eq!(files, vec![README.to_string()]);
         assert!(reason.contains("conflicts in"), "{reason}");
         assert!(reason.contains(README), "{reason}");
         assert_eq!(r.head(), before);

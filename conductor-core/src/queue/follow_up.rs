@@ -1,5 +1,7 @@
 //! Follow-up checks in a lane (#3934): when an item in a lane finishes, each later item in the
 //! same lane is checked before its turn, and one whose check fails is parked with its reason.
+//! A check that finds a conflict the item's own turn resolves (#4143) is handed to the host as
+//! such ([`FollowUpHost::conflicted`]) instead of parking the item.
 //!
 //! Generic queue logic: it knows items and lanes only as strings, and what a check does, whether
 //! an item still needs one, whether the lane is free and how an item is parked are the host's
@@ -21,6 +23,10 @@ pub enum CheckOutcome {
     Passed { note: Option<String> },
     /// The item can't take its turn: it is parked with this reason.
     Failed(String),
+    /// Bringing the lane's new work into the item conflicts in `files` (#4143). Nothing was
+    /// kept; the host decides what the conflict means ([`FollowUpHost::conflicted`]), with
+    /// `reason` for the log or a park.
+    Conflicted { files: Vec<String>, reason: String },
     /// There was nothing to judge (say, the item's work wasn't in a state to check). Logged,
     /// not parked.
     Skipped(String),
@@ -49,6 +55,14 @@ pub trait FollowUpHost {
     ) -> std::result::Result<Box<dyn PendingCheck>, String>;
     /// Park `item`, whose check failed, with `reason`.
     fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String>;
+    /// `item`'s check found a conflict in `files` (`reason` says it in words). The host marks
+    /// the item for its turn to resolve, or parks it where its turn can't (#4143).
+    fn conflicted(
+        &mut self,
+        item: &str,
+        files: &[String],
+        reason: &str,
+    ) -> std::result::Result<(), String>;
 }
 
 /// What one [`FollowUps::step`] did, for the host's report and log.
@@ -66,6 +80,14 @@ pub enum FollowUpEvent {
         item: String,
         reason: String,
         park_error: Option<String>,
+    },
+    /// The check found a conflict, handed to the host's
+    /// [`conflicted`](FollowUpHost::conflicted) (`error` is `None`) or not.
+    Conflicted {
+        item: String,
+        files: Vec<String>,
+        reason: String,
+        error: Option<String>,
     },
     Skipped {
         item: String,
@@ -173,7 +195,8 @@ impl FollowUps {
     }
 
     /// Poll the check in flight, if any, and act on its outcome (a failed check parks its
-    /// item). Starts nothing: a runner that stops waits through this for its last check.
+    /// item, a conflict goes to the host's [`conflicted`](FollowUpHost::conflicted)). Starts
+    /// nothing: a runner that stops waits through this for its last check.
     pub fn poll_in_flight(&mut self, host: &mut dyn FollowUpHost) -> Vec<FollowUpEvent> {
         let Some(current) = self.in_flight.as_mut() else {
             return Vec::new();
@@ -203,6 +226,15 @@ impl FollowUps {
                     park_error,
                 }
             }
+            CheckOutcome::Conflicted { files, reason } => {
+                let error = host.conflicted(&done.item, &files, &reason).err();
+                FollowUpEvent::Conflicted {
+                    item: done.item,
+                    files,
+                    reason,
+                    error,
+                }
+            }
         }]
     }
 }
@@ -230,6 +262,7 @@ mod tests {
         start_errors: HashSet<String>,
         started: Vec<String>,
         parked: Vec<(String, String)>,
+        conflicted: Vec<(String, Vec<String>)>,
         outcomes: HashMap<String, Rc<RefCell<Option<CheckOutcome>>>>,
     }
 
@@ -261,6 +294,15 @@ mod tests {
         }
         fn park(&mut self, item: &str, reason: &str) -> std::result::Result<(), String> {
             self.parked.push((item.to_string(), reason.to_string()));
+            Ok(())
+        }
+        fn conflicted(
+            &mut self,
+            item: &str,
+            files: &[String],
+            _reason: &str,
+        ) -> std::result::Result<(), String> {
+            self.conflicted.push((item.to_string(), files.to_vec()));
             Ok(())
         }
     }
@@ -401,6 +443,36 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_goes_to_the_host_and_parks_nothing() {
+        let mut f = FollowUps::default();
+        f.on_finished("x", ids(&["a", "b"]));
+        let mut host = FakeHost::default();
+        f.step(&mut host);
+        host.finish(
+            "a",
+            CheckOutcome::Conflicted {
+                files: ids(&["x.rs", "y.rs"]),
+                reason: "conflicts in x.rs, y.rs".into(),
+            },
+        );
+        let events = f.step(&mut host);
+        assert_eq!(
+            events,
+            vec![
+                FollowUpEvent::Conflicted {
+                    item: "a".into(),
+                    files: ids(&["x.rs", "y.rs"]),
+                    reason: "conflicts in x.rs, y.rs".into(),
+                    error: None,
+                },
+                FollowUpEvent::Started { item: "b".into() },
+            ]
+        );
+        assert!(host.parked.is_empty());
+        assert_eq!(host.conflicted, vec![("a".into(), ids(&["x.rs", "y.rs"]))]);
+    }
+
+    #[test]
     fn a_skipped_check_parks_nothing() {
         let mut f = FollowUps::default();
         f.on_finished("x", ids(&["a"]));
@@ -462,6 +534,14 @@ mod tests {
                 Ok(Box::new(Done))
             }
             fn park(&mut self, _: &str, _: &str) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn conflicted(
+                &mut self,
+                _: &str,
+                _: &[String],
+                _: &str,
+            ) -> std::result::Result<(), String> {
                 Ok(())
             }
         }

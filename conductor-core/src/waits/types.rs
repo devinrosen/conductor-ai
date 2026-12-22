@@ -324,6 +324,9 @@ pub enum ResourceWait {
     /// A merge failed on a transient GitHub error, and the queue's runner runs it again itself
     /// at `at` (RFC 3339, #4265).
     TransientRetry { at: String },
+    /// Merging the new base into the approved item's PR conflicts in `files` (#4143). Its own
+    /// merge run resolves the conflict at its turn, with no person.
+    BaseConflict { files: Vec<String> },
 }
 
 impl ResourceWait {
@@ -421,6 +424,10 @@ impl ResourceWait {
             Self::TransientRetry { at } => {
                 format!("Merging again at {at}, after a transient GitHub error")
             }
+            Self::BaseConflict { files } => format!(
+                "Waiting for its turn; merging the base conflicts in {}, which its merge resolves",
+                files.join(", ")
+            ),
         }
     }
 }
@@ -669,6 +676,12 @@ mod tests {
                     at: "2026-12-22T14:32:00+00:00".into(),
                 },
                 json!({"kind": "transient_retry", "at": "2026-12-22T14:32:00+00:00"}),
+            ),
+            (
+                ResourceWait::BaseConflict {
+                    files: vec!["a.rs".into(), "b.rs".into()],
+                },
+                json!({"kind": "base_conflict", "files": ["a.rs", "b.rs"]}),
             ),
         ];
         for (wait, want) in cases {
@@ -953,6 +966,9 @@ mod tests {
             ResourceWait::start_held("the admission check:\n  over the limit"),
             ResourceWait::TransientRetry {
                 at: "2026-12-22T14:32:00Z".into(),
+            },
+            ResourceWait::BaseConflict {
+                files: vec!["a.rs".into()],
             },
         ]
     }

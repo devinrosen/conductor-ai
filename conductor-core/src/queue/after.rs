@@ -369,10 +369,42 @@ pub(crate) fn fetch_base(dir: &Path, base: &str) -> Result<()> {
     Ok(())
 }
 
+/// What [`merge_base_checked`] did: [`MergeOutcome`]'s two cases, or a conflict with its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeTry {
+    /// The branch already has `origin/<base>`: nothing was merged.
+    UpToDate,
+    /// `origin/<base>` was merged into the branch (a merge commit or a fast-forward).
+    Merged,
+    /// Merging `origin/<base>` conflicts in these files. The merge was aborted, so the branch
+    /// is as it was.
+    Conflicts(Vec<String>),
+}
+
+/// The reason a conflicting merge of `origin/<base>` is reported with:
+/// `merging origin/<base> conflicts in a, b`.
+pub(crate) fn conflict_reason(base: &str, files: &[String]) -> String {
+    format!("merging origin/{base} conflicts in {}", files.join(", "))
+}
+
 /// Merge the already fetched `origin/<base>` into the branch checked out in `dir`. Does nothing
 /// when the branch already has it. Refuses a worktree with uncommitted changes; a conflict is
 /// aborted and reported with the conflicted paths, leaving the branch as it was.
 pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
+    match merge_base_checked(dir, base)? {
+        MergeTry::UpToDate => Ok(MergeOutcome::UpToDate),
+        MergeTry::Merged => Ok(MergeOutcome::Merged),
+        MergeTry::Conflicts(files) => Err(ConductorError::InvalidInput(conflict_reason(
+            base, &files,
+        ))),
+    }
+}
+
+/// [`merge_base`], with a conflict returned as [`MergeTry::Conflicts`] and its files rather than
+/// as an error (#4143), so the queue's base check can tell it from a failed build. The merge is
+/// aborted, leaving the branch as it was. A merge that fails with no conflicted file is still an
+/// error.
+pub(crate) fn merge_base_checked(dir: &Path, base: &str) -> Result<MergeTry> {
     use crate::git::{check_output, git_in};
 
     let remote = format!("origin/{base}");
@@ -382,7 +414,7 @@ pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
         .map_err(|e| ConductorError::InvalidInput(format!("running git: {e}")))?
         .success();
     if has_base {
-        return Ok(MergeOutcome::UpToDate);
+        return Ok(MergeTry::UpToDate);
     }
     if !crate::git::is_clean(dir)? {
         return Err(ConductorError::InvalidInput(format!(
@@ -395,18 +427,18 @@ pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
                     .split_whitespace()
+                    .map(str::to_string)
                     .collect::<Vec<_>>()
-                    .join(", ")
             })
             .unwrap_or_default();
         let _ = git_in(dir).args(["merge", "--abort"]).output();
-        return Err(if conflicted.is_empty() {
-            e
+        return if conflicted.is_empty() {
+            Err(e)
         } else {
-            ConductorError::InvalidInput(format!("merging {remote} conflicts in {conflicted}"))
-        });
+            Ok(MergeTry::Conflicts(conflicted))
+        };
     }
-    Ok(MergeOutcome::Merged)
+    Ok(MergeTry::Merged)
 }
 
 /// `git push origin HEAD` in `dir`.

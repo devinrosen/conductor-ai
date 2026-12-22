@@ -3504,6 +3504,28 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "Merging the new base into the approved item's PR conflicts in `files` (#4143). Its own\nmerge run resolves the conflict at its turn, with no person.",
+            "properties": {
+              "files": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "base_conflict"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "files",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },

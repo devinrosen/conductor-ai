@@ -7,6 +7,7 @@
 # Every brief that posts to GitHub must name `conductor github check-text` (#4176).
 # The ready check holds both kinds of timing and load criterion, and verify-acceptance caps the
 # load it adds and stops what it started (#4230).
+# resolve-base-merge carries the migration-version rule (#4143).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -82,6 +83,23 @@ else
 fi
 grep -F 'see *Load on the machine*' "$VERIFY_ACCEPTANCE" >/dev/null \
   || fail "verify-acceptance.md's statuses and rules do not point at *Load on the machine*"
+
+# Two PRs that each add the same schema version conflict, and the queue leaves their resolution
+# to resolve-base-merge with no person (#4143). Its brief must say which side keeps the version
+# and where the renumbering goes, so that the rule can't be dropped unnoticed.
+RESOLVE="$AGENTS/resolve-base-merge.md"
+case_begin "resolve-base-merge carries the migration-version rule (#4143)"
+if [ ! -f "$RESOLVE" ]; then
+  fail "no resolve-base-merge brief at $RESOLVE"
+else
+  for phrase in '**Migration versions.**' 'the base keeps its version' \
+    'renumbered to the next free version' 'the version constant' \
+    'tests that assert the version or the version history' 'docs that list the versions' \
+    'changelog fragments' 'any versioned schema' 'The renumbering under *Migration versions*'; do
+    grep -F -- "$phrase" "$RESOLVE" >/dev/null \
+      || fail "resolve-base-merge.md's migration-version rule does not say '$phrase'"
+  done
+fi
 
 # Every brief that posts to GitHub (an issue, a comment, a PR or a review) must tell the agent to
 # run `conductor github check-text` first (#4176), so text naming a private registered repo isn't

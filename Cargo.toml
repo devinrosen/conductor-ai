@@ -7,3 +7,19 @@ version = "0.40.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/devinrosen/conductor-ai"
+
+# Build on runkon's unreleased 0.23.0-alpha (runkon#407, the base-conflict wait; #4143), as
+# docs/development.md ("Building on an unreleased runkon") describes. Remove this section and
+# raise every runkon-* requirement to 0.23.0-alpha once runkon publishes it, before 0.41.0's
+# release commit: scripts/release/bump.sh refuses a release while it is here.
+[patch.crates-io]
+runkon-anthropic = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-flow = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-flow-executors = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-google = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-http = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-notify = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-ops = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-pool = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-queue = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }
+runkon-runtimes = { git = "https://github.com/runkon/runkon", branch = "release/0.23.0-alpha" }

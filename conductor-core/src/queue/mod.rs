@@ -441,6 +441,11 @@ pub struct QueueItem {
     /// `verify-and-merge`) run first fixes the PR from the note of the person gate that was
     /// rejected in this run. Cleared once that run is launched.
     pub fix_from_note: Option<FixFromNote>,
+    /// Set while merging the new base into the approved item's PR conflicts (#4143): a base
+    /// check found it, and the item's own merge run resolves it at its turn, with no person.
+    /// Not in the JSON when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_conflict: Option<ItemBaseConflict>,
 }
 
 /// A retry that fixes a PR from a rejected person gate's note (#4251). Only the run is kept:
@@ -449,6 +454,16 @@ pub struct QueueItem {
 pub struct FixFromNote {
     /// The merge run whose tree holds the rejected gate.
     pub run_id: String,
+}
+
+/// A base check found that merging the new base into an item's PR conflicts (#4143): runkon's
+/// base-conflict mark, as conductor shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemBaseConflict {
+    /// The conflicting files.
+    pub files: Vec<String>,
+    /// When the conflict was first found (RFC 3339).
+    pub since: String,
 }
 
 impl QueueItem {
@@ -1620,6 +1635,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             transient_retry_at: _,
             // Consumed by the next launch; the retry options say whether a note can be fixed.
             fix_from_note: _,
+            // Shown as the `base_conflict` wait, with its files.
+            base_conflict: _,
         } = item.clone();
         QueueStatusItem {
             id,
