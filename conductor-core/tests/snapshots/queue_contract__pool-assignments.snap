@@ -41,6 +41,14 @@
       "workflow": "verify-and-merge"
     },
     {
+      "pool": "merge:{repo}/{base}",
+      "repo": null,
+      "runs": "queue",
+      "source": "built_in",
+      "until": null,
+      "workflow": "merge-prepared"
+    },
+    {
       "pool": "agent",
       "repo": null,
       "runs": "queue",

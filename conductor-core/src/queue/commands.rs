@@ -17,7 +17,7 @@ use super::runkon::item::{
 };
 use super::store::{not_found, Row, Stores};
 use super::{
-    clear_park, find_repo, get_item, merge_def, pick_item, readiness, runner, AddPlacement,
+    clear_park, find_repo, get_item, item_workflow_def, pick_item, readiness, runner, AddPlacement,
     AddReport, Placement, QueueItem, QueuePlace, QueueState, SignOff, Skipped,
 };
 use crate::config::Config;
@@ -366,13 +366,13 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
 
 /// A run, gate or merge is in flight for `row`'s item: it is active and its own run hasn't ended
 /// (see [`own_run_ended`]), its ticket is being checked, or the runner is starting one of them.
-/// `queue remove` refuses such an item and `queue clear` keeps it. An `approved` item whose merge
-/// is held (#3933) isn't: its merge can't start until the hold ends.
+/// `queue remove` refuses such an item and `queue clear` keeps it. An `approved` or `prepared`
+/// item whose merge is held (#3933) isn't: its merge can't start until the hold ends.
 fn in_flight(conn: &Connection, row: &Row) -> Result<bool> {
     let item = &row.view;
     // The runner claims an item before it starts a run for it, which changes nothing else.
     let claimed = row.item.has_live_claim(Utc::now());
-    if item.state == QueueState::Approved {
+    if item.state.awaits_merge() {
         return Ok(claimed || item.may_finish());
     }
     if !item.state.is_active() {
@@ -437,10 +437,10 @@ pub fn clear(
 }
 
 /// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
-/// runner reruns `verify-and-merge` with the sign-off. Refused unless the item is parked
-/// waiting for sign-off, and when the item's `verify-and-merge` has no `sign_off` input (a
-/// copy older than template 1.5.0): the rerun would fail on the unknown input. The one path
-/// `queue approve` and `conductor_queue_approve` share.
+/// runner reruns `prepare-merge` (#4217), or `verify-and-merge` in a repo without the split, with
+/// the sign-off. Refused unless the item is parked waiting for sign-off, and when that workflow
+/// has no `sign_off` input (a `verify-and-merge` older than template 1.5.0): the rerun would fail
+/// on the unknown input. The one path `queue approve` and `conductor_queue_approve` share.
 ///
 /// Only for a `verify-and-merge` older than the `ask_sign_off` input (#3846); a newer one asks at
 /// its own gate. `docs/queue.md` says when this can be removed.
@@ -490,14 +490,19 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
             item.label()
         )));
     }
-    let def = merge_def(conn, config, &item)?;
+    // A sign-off asked for during prepare is passed to `prepare-merge` (#4217).
+    let workflow = if item.prepare_run_id.is_some() && item.merge_run_id.is_none() {
+        runner::PREPARE_WORKFLOW
+    } else {
+        runner::MERGE_WORKFLOW
+    };
+    let def = item_workflow_def(conn, config, &item, workflow)?;
     if !def.inputs.iter().any(|i| i.name == "sign_off") {
         return Err(ConductorError::InvalidInput(format!(
-            "{}'s {} workflow has no `sign_off` input, so the queue can't pass the sign-off to \
-             it: update it from the template (v1.5.0 or later), or approve the PR on GitHub and \
-             run it by hand with confirm=true",
+            "{}'s {workflow} workflow has no `sign_off` input, so the queue can't pass the \
+             sign-off to it: update it from the template (v1.5.0 or later), or approve the PR on \
+             GitHub and run it by hand with confirm=true",
             item.repo_slug,
-            runner::MERGE_WORKFLOW
         )));
     }
     // Checked again on the stored item, so a runner moving the item meanwhile wins.

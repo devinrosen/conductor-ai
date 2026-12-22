@@ -10,6 +10,7 @@
       "parked_from": null,
       "parked_reason": null,
       "pr_number": null,
+      "prepare_run_id": null,
       "repo": "alpha",
       "retry": null,
       "run_id": "<run alpha#6>",
@@ -40,6 +41,7 @@
       "parked_from": null,
       "parked_reason": null,
       "pr_number": 111,
+      "prepare_run_id": null,
       "repo": "alpha",
       "retry": null,
       "run_id": "<merge run alpha#11>",
@@ -70,6 +72,7 @@
       "parked_from": "run",
       "parked_reason": "failed at verify: boom",
       "pr_number": 114,
+      "prepare_run_id": null,
       "repo": "alpha",
       "retry": {
         "options": [
@@ -106,6 +109,7 @@
       "parked_from": "merge",
       "parked_reason": "not merged: a check failed",
       "pr_number": 115,
+      "prepare_run_id": "<prepare run alpha#15>",
       "repo": "alpha",
       "retry": {
         "options": [
@@ -137,6 +141,7 @@
       "parked_from": "merge",
       "parked_reason": "not merged: the review was a comment",
       "pr_number": 116,
+      "prepare_run_id": "<prepare run alpha#16>",
       "repo": "alpha",
       "retry": null,
       "run_id": "<merge run alpha#16>",
@@ -160,6 +165,7 @@
       "parked_from": "run",
       "parked_reason": "already fixed on main by abc1234",
       "pr_number": null,
+      "prepare_run_id": null,
       "repo": "alpha",
       "retry": {
         "options": [
@@ -205,6 +211,7 @@
       "parked_from": "run",
       "parked_reason": "not ready: Which repos does this cover?",
       "pr_number": null,
+      "prepare_run_id": null,
       "repo": "alpha",
       "retry": {
         "options": [

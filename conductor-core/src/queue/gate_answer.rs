@@ -147,6 +147,10 @@ fn after_answer(conn: &Connection, run_id: &str) -> Result<AfterAnswer> {
     let in_tree = |run: &Option<String>| run.as_ref().is_some_and(|run| tree.contains(run));
     for row in stores.open_rows(conn)? {
         let (kind, waits) = match row.view.state {
+            // A gate during prepare (#4217): its run needs an agent place, as a ticket run does.
+            QueueState::Gated | QueueState::Preparing if in_tree(&row.view.prepare_run_id) => {
+                (RunKind::Prepare, AfterAnswer::WaitsForSlot)
+            }
             QueueState::Running | QueueState::Gated if in_tree(&row.view.workflow_run_id) => {
                 (RunKind::Ticket, AfterAnswer::WaitsForSlot)
             }
@@ -173,6 +177,7 @@ fn after_answer(conn: &Connection, run_id: &str) -> Result<AfterAnswer> {
 fn item_pool(conn: &Connection, kind: RunKind, item: &QueueItem) -> Result<PoolKey> {
     let run_id = match kind {
         RunKind::Merge => item.merge_run_id.as_deref(),
+        RunKind::Prepare => item.prepare_run_id.as_deref(),
         _ => item.workflow_run_id.as_deref(),
     };
     let kept = match run_id {

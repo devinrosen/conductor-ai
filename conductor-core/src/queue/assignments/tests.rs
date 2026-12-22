@@ -243,6 +243,7 @@ fn assigning_every_workflow_names_what_it_does_not_change() {
         (DEFAULT_WORKFLOW, Runs::Queue),
         (CHECK_WORKFLOW, Runs::Queue),
         (MERGE_WORKFLOW, Runs::Queue),
+        (MERGE_PREPARED_WORKFLOW, Runs::Queue),
         ("review-pr", Runs::Outside),
     ];
     expected.sort_by_key(|(workflow, _)| *workflow);
