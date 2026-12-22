@@ -943,6 +943,13 @@ pub fn handle_verify(
         .filter(|b| !b.is_empty())
         .or_else(|| env_non_empty("FEATURE_BASE_BRANCH"))
         .unwrap_or_else(|| "main".to_string());
+    let compute_places = match conductor_core::config::load_config() {
+        Ok(cfg) => Some(conductor_core::queue::runkon::item::compute_places(&cfg)),
+        Err(e) => {
+            eprintln!("verify: config unreadable: {e}");
+            None
+        }
+    };
     let opts = pipeline::VerifyOptions {
         repo: root,
         config,
@@ -951,6 +958,7 @@ pub fn handle_verify(
         stage,
         summary,
         defer,
+        compute_places,
     };
     match pipeline::run_verify(&opts) {
         pipeline::VerifyOutcome::Result(r) => {

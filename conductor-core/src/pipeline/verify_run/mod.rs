@@ -75,8 +75,7 @@ pub mod script_select;
 pub mod store;
 pub mod tripwire;
 
-use crate::queue::runkon::item::{pool_size, COMPUTE_POOL, DEFAULT_COMPUTE_PLACES};
-use runkon_pool::PoolKey;
+use crate::queue::runkon::item::DEFAULT_COMPUTE_PLACES;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -109,6 +108,9 @@ pub struct VerifyOptions {
     /// Leave the device stage for the end of the review when it would run (#4117): only with
     /// `stage` = device; the CLI refuses it otherwise.
     pub defer: bool,
+    /// The `compute` pool's size, which the caller reads from its config; `None` when it
+    /// couldn't, and verify assumes [`DEFAULT_COMPUTE_PLACES`] and says so in the result line.
+    pub compute_places: Option<u32>,
 }
 
 /// How the command ends.
@@ -122,20 +124,22 @@ pub enum VerifyOutcome {
     Misfit(String),
 }
 
-/// The `compute` pool's size from `config.toml` `[queue.pools]`, else
-/// [`DEFAULT_COMPUTE_PLACES`]; the live size `conductor queue pool set` keeps in the database
-/// isn't read (verify doesn't open the real database for this). The second value says why the
-/// default was used when the config can't be loaded.
-fn compute_places() -> (u32, Option<String>) {
-    match crate::config::load_config() {
-        Ok(cfg) => (pool_size(&cfg.queue, &PoolKey::new(COMPUTE_POOL)), None),
-        Err(e) => (
-            DEFAULT_COMPUTE_PLACES,
-            Some(format!(
-                "config unreadable: {e}, assuming {DEFAULT_COMPUTE_PLACES} compute places"
-            )),
-        ),
-    }
+/// `RUN_JOBS` for the script tests and, when `compute_places` wasn't given and `RUN_JOBS` isn't
+/// already set, a note that the default pool size was assumed.
+fn jobs_for(
+    existing: Option<&str>,
+    cpus: usize,
+    compute_places: Option<u32>,
+) -> (String, Option<String>) {
+    let jobs = script_select::run_jobs(
+        existing,
+        cpus,
+        compute_places.unwrap_or(DEFAULT_COMPUTE_PLACES),
+    );
+    let note = (compute_places.is_none() && existing.is_none_or(str::is_empty)).then(|| {
+        format!("compute pool size not given, assuming {DEFAULT_COMPUTE_PLACES} compute places")
+    });
+    (jobs, note)
 }
 
 /// The 1-minute load average when verify starts (#4166), found as verify.sh found it: the
@@ -1589,14 +1593,17 @@ impl Run<'_> {
             .iter()
             .find(|(k, _)| k == "RUN_JOBS")
             .map(|(_, v)| v.to_string_lossy().into_owned());
-        let (places, places_note) = compute_places();
-        let jobs = script_select::run_jobs(existing.as_deref(), script_select::cpus(), places);
+        let (jobs, places_note) = jobs_for(
+            existing.as_deref(),
+            script_select::cpus(),
+            self.opts.compute_places,
+        );
         if existing.as_deref().is_none_or(str::is_empty) {
             env.retain(|(k, _)| k != "RUN_JOBS");
             env.push(("RUN_JOBS".into(), jobs.clone().into()));
         }
         let mut suffix = format!("{}; RUN_JOBS={jobs}", selection.describe());
-        if let Some(note) = places_note.filter(|_| existing.as_deref().is_none_or(str::is_empty)) {
+        if let Some(note) = places_note {
             suffix.push_str(&format!(" ({note})"));
         }
         let log = self.log("script-tests");

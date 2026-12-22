@@ -1424,6 +1424,7 @@ impl Scratch {
             stage: Some(stage),
             summary: false,
             defer,
+            compute_places: Some(2),
         };
         match run_verify(&opts) {
             VerifyOutcome::Result(r) => *r,
@@ -1808,4 +1809,16 @@ fn the_merge_keeps_a_deferred_stage_as_a_pass() {
     );
     let v = serde_json::to_value(&merged).unwrap();
     assert_eq!(schema::check_result(&v, &source(), "verify", None), Ok(()));
+}
+
+#[test]
+fn run_jobs_follow_the_compute_size_the_caller_passes() {
+    // 12 cores over 3 places: 4 jobs, no note.
+    assert_eq!(jobs_for(None, 12, Some(3)), ("4".to_string(), None));
+    // Not given: the default size is assumed, and the result line says so.
+    let (jobs, note) = jobs_for(None, 12, None);
+    assert_eq!(jobs, "6");
+    assert!(note.unwrap().contains("not given"));
+    // A RUN_JOBS already set is kept, with no note.
+    assert_eq!(jobs_for(Some("5"), 12, None), ("5".to_string(), None));
 }
