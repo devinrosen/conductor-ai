@@ -470,6 +470,12 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
             Some(ParkKind::BeingFixed) => format!(
                 "it failed ({reason}) and is marked as being fixed; retry it once it is fixed"
             ),
+            Some(ParkKind::TransientRetry) => format!(
+                "its merge failed on a transient GitHub error ({reason}), and the runner runs it \
+                 again itself at {}; run `conductor queue retry {}` to run it now",
+                item.transient_retry_local().unwrap_or_default(),
+                item.label()
+            ),
             Some(ParkKind::AlreadyFixed) => format!(
                 "its run found it already fixed; run `conductor queue retry {} --close-as-fixed` \
                  to close it",

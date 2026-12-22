@@ -31,6 +31,11 @@
 //! returns `parked` only if that re-check holds the ticket as not ready. `--exit-on` has no value
 //! for it: settling is never a reason to end a wait.
 //!
+//! So does an item whose merge failed on a transient GitHub error and that the runner retries
+//! itself (#4265, [`ParkKind::TransientRetry`], shown as `retrying`): it needs no person and is
+//! left to run for the runner, so the wait returns `runner_gone` when no runner is left to retry
+//! it, and `parked` only once a failure after the last retry parks it for a person.
+//!
 //! While the queue is paused (#4040), the items the pause holds (`pending`, `ready`, and
 //! `approved` when merges wait too, and settling items, whose re-check doesn't start) aren't left
 //! to run: a paused queue with nothing in flight returns `nothing_to_run`, listing them with the
@@ -264,8 +269,9 @@ impl QueueWaitCause {
     /// Why `item` belongs in a summary at `now`, from its person `request` (#3924), or `None`
     /// when it doesn't. A request that needs a person gives [`Self::Gate`] (from an open gate,
     /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise an item left to run, or
-    /// settling before the runner checks it again (#4220), is [`Self::LeftToRun`], and any other
-    /// parked item (behind another, or a failure being fixed) is [`Self::Dependency`].
+    /// settling before the runner checks it again (#4220) or retries its merge (#4265), is
+    /// [`Self::LeftToRun`], and any other parked item (behind another, or a failure being fixed)
+    /// is [`Self::Dependency`].
     pub fn of(
         request: Option<&PersonRequest>,
         from_gate: bool,
@@ -281,7 +287,7 @@ impl QueueWaitCause {
                 NeedsPerson::NotReady => Self::NotReady,
             });
         }
-        if is_settling(item, now) {
+        if owed_by_runner(item, now) {
             Some(Self::LeftToRun)
         } else if item.state == QueueState::Parked {
             Some(Self::Dependency)
@@ -297,6 +303,15 @@ impl QueueWaitCause {
 /// during its check (#4220).
 fn is_settling(item: &QueueItem, now: DateTime<Utc>) -> bool {
     park_kind_at(item, now) == Some(ParkKind::Settling)
+}
+
+/// Whether `item` is parked at `now` only until the runner acts on it by itself: it is settling
+/// (#4220), or the runner retries its merge after a transient GitHub error (#4265).
+fn owed_by_runner(item: &QueueItem, now: DateTime<Utc>) -> bool {
+    matches!(
+        park_kind_at(item, now),
+        Some(ParkKind::Settling | ParkKind::TransientRetry)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -421,14 +436,15 @@ fn evaluate(
             .is_some_and(|p| idle_while_paused(i, p) || is_settling(i, now))
     };
     // An item being fixed is left to run, but not for the runner (#3877). A settling one is
-    // left to run for the runner, which checks it again (#4220).
+    // left to run for the runner, which checks it again (#4220), and so is one whose merge the
+    // runner retries (#4265).
     let remaining = items
         .iter()
         .filter(|i| item_left_to_run(i, now) && !held(i))
         .count();
     let for_runner = items
         .iter()
-        .filter(|i| (i.state.is_left_to_run() || is_settling(i, now)) && !held(i))
+        .filter(|i| (i.state.is_left_to_run() || owed_by_runner(i, now)) && !held(i))
         .count();
 
     let mut need_person = Vec::new();

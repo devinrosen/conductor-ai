@@ -103,6 +103,7 @@ pub mod step_pools;
 pub(crate) mod store;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_setters;
+pub mod transient_retry;
 pub mod wait;
 
 #[cfg(test)]
@@ -433,6 +434,9 @@ pub struct QueueItem {
     /// Why a hold ended without the other item being done. The item parks as a failed merge
     /// once it is `approved`, and its merge doesn't start meanwhile.
     pub hold_ended: Option<String>,
+    /// Set while the failed item waits for the runner to run its merge again itself, after a
+    /// transient GitHub error (#4265): when (RFC 3339). It needs no person meanwhile.
+    pub transient_retry_at: Option<String>,
 }
 
 impl QueueItem {
@@ -494,6 +498,16 @@ impl QueueItem {
         ids
     }
 
+    /// [`Self::transient_retry_at`] in local time (`HH:MM`), for text; `None` unless it is set.
+    pub fn transient_retry_local(&self) -> Option<String> {
+        let at = self.transient_retry_at.as_deref()?;
+        Some(
+            crate::usage::parse_time(at)
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                .unwrap_or_else(|| at.to_string()),
+        )
+    }
+
     /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
     /// `held`, ...
     pub fn shown_state(&self) -> &'static str {
@@ -505,14 +519,15 @@ impl QueueItem {
 }
 
 /// Whether the runner still has something to do for `item` at `now`: its state is left to run
-/// ([`QueueState::is_left_to_run`]), it is being fixed (#3877), or it is settling before the
-/// runner checks it again (#4220). `queue.empty` and `queue wait`'s `nothing_to_run` wait for
-/// all three, so a fix under way or a re-check that is due doesn't end them.
+/// ([`QueueState::is_left_to_run`]), it is being fixed (#3877), it is settling before the
+/// runner checks it again (#4220), or it waits for the runner to retry its merge after a
+/// transient GitHub error (#4265). `queue.empty` and `queue wait`'s `nothing_to_run` wait for
+/// all of them, so a fix under way or a re-check or retry that is due doesn't end them.
 pub fn item_left_to_run(item: &QueueItem, now: chrono::DateTime<Utc>) -> bool {
     item.state.is_left_to_run()
         || matches!(
             park_kind_at(item, now),
-            Some(ParkKind::BeingFixed | ParkKind::Settling)
+            Some(ParkKind::BeingFixed | ParkKind::Settling | ParkKind::TransientRetry)
         )
 }
 
@@ -1589,6 +1604,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown as `waiting_after` with `hold: true`. A hold that ended parks the item.
             hold: _,
             hold_ended: _,
+            // Shown as the `transient_retry` wait, with its time.
+            transient_retry_at: _,
         } = item.clone();
         QueueStatusItem {
             id,

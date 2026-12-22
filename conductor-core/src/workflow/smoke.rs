@@ -431,6 +431,15 @@ pub fn failed_step_message(conn: &rusqlite::Connection, run_id: &str) -> Option<
     (!lines.is_empty()).then(|| lines.join("; "))
 }
 
+/// True when the deepest failed or stopped step of a run logged gh_retry's gave-up line on
+/// stderr ([`crate::workflow::GH_RETRY_GAVE_UP_MARKER`]): the run failed because a gh call kept
+/// failing on a transient error, such as a brief GitHub outage. False when the run has no
+/// failed step or nothing readable, so a caller falls back to treating it as any failure.
+pub fn failed_step_gave_up_on_transient(conn: &rusqlite::Connection, run_id: &str) -> bool {
+    deepest_failed_step(conn, run_id, 0)
+        .is_some_and(|(step, _)| crate::workflow::step_gave_up_on_transient(&step))
+}
+
 /// Make sure a smoke run that stopped on purpose ends `cancelled`, whatever
 /// state the engine left it in.
 fn ensure_cancelled(
