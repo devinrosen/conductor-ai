@@ -78,6 +78,11 @@ This ticket is being checked by the milestone queue before it starts. The queue'
     - When such a criterion doesn't say what counts as done when nobody can run the check (for example "if no device is available, the unit tests are enough"), add a one-line note citing *By-hand checks* in the ticket guide. This never makes the ticket NOT READY.
     - When the ticket is an investigation ("find out why …") and doesn't say what counts as done when the failure doesn't reproduce, add a one-line note citing *Investigations* in the ticket guide. This never makes the ticket NOT READY either.
     - A criterion the pipeline can't meet and that isn't marked for a person makes the ticket NOT READY. Quote the criterion as the issue words it, say what the pipeline lacks, and offer the fixes: mark it for a person to check before the merge, reword it to something the pipeline can do, or drop it.
+    - The machine the pipeline runs on is shared and rarely idle. Two kinds of criterion make the ticket NOT READY:
+      - a criterion that measures time and requires an idle machine ("with no other run going", "on an idle Mac"), with no line on what's enough on a busy machine and not marked for a person;
+      - a criterion that states load as a number of extra processes to start ("while 4 concurrent `run.sh` runs are going").
+
+      Quote the criterion and offer the fixes: say what's enough on a busy machine (for example "record the 1-minute load average next to each time, and compare like with like"), mark it as a by-hand check on a quiet machine, or state the load relative to the cores, counting what's already running (for example "keep the 1-minute load average near 2× the core count").
 
 11. **Reversed behavior** — Does the ticket remove, forbid, refuse or narrow something the code does today? Look for acceptance criteria or proposals like "X can't …", "stop doing …", "remove …" or "no longer …", and for a change that would invert what an existing test asserts. A ticket that only adds behavior passes this criterion without comment.
     - For each such removal, find where the behavior came from. Find the code and the tests that implement it, then search their history for the specific string or test, not the whole log: `git log -S '<string>'` on the code, and `git log --follow <test file>` on the test (scoped to `base_branch` when the prior context has one, as criterion 4 says). Read those commits' messages for the issues and PRs they close (`Closes #N`, `(#N)`) and open them with `gh issue view` / `gh pr view`. Check the docs that describe the behavior.
@@ -112,6 +117,7 @@ The pipeline base ships a guide to writing tickets the pipeline can prove: `prom
 
 - a number, limit, timeout or name left unsettled, or a design choice left open (criteria 3 and 6) → *Numbers and limits*;
 - a criterion the pipeline can't meet or check that isn't marked for a person (criterion 10) → *Provable criteria*;
+- a time criterion that requires an idle machine with no fallback, or a load criterion stated as a number of extra processes (criterion 10) → *Timing and load*;
 - a reversal of deliberate behavior the ticket doesn't cite (criterion 11) → *Reversals*;
 - a blocker written only in the text, or a missing or stale "blocked by" link (criterion 5) → *Blockers*.
 

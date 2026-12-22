@@ -58,9 +58,8 @@ already fixed is `closed`: finished, with no PR merged.
   `answered at gate <gate>; waiting for a free slot` (or `…; waiting for simulator (verify)`). The
   JSON has a `waiting_for_slot` object (`null` otherwise): `run_id`, `pool` (`agent` for a free
   slot), `step`, `answered_gate` (`null` when no gate is involved), `step_name` (the answered gate,
-  else the step) and `answered_at` (the time of that answer, else when the wait began). STATE shows
-  `ready` for a ticket run (no person is needed), whose JSON `state` stays `gated`; a merge stays
-  `merging`. For a `ready` item held by a merge into its
+  else the step) and `answered_at` (the time of that answer, else when the wait began). A ticket
+  run's item is `running` (no person is needed); a merge stays `merging`. For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise; a repo with `start_during_merges` on has no such hold, see
@@ -117,7 +116,7 @@ already fixed is `closed`: finished, with no PR merged.
   - **Color.** On a terminal the color follows `needs_person` first: red when the item needs a
     person to fix or sign off (`failed`, `sign-off`), yellow at a gate a person has to answer
     (`gated`, and `merging` while its run waits at one) and for an `already-fixed` item to confirm. Otherwise it follows the shown state:
-    the default color for `ready` (also an answered `gated` item waiting for a slot) and
+    the default color for `ready` and
     `approved`, cyan in progress (`running`, `merging`, and `gated` at a gate conductor decides
     itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
     `closed`, `cancelled`). Piped output and `NO_COLOR` have no
@@ -251,8 +250,8 @@ going; the queue stops starting new work.
   `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
   held with `queue hold --after`, and the queue isn't paused or its pause lets merges finish).
   A `gated` item doesn't count: it waits for a person. A script waits for
-  `in_flight` to be false to know a paused queue has drained; the release's
-  `check-release-ready` does.
+  `in_flight` to be false to know a paused queue has drained; `scripts/release/finish.sh` does
+  before installing a release.
 - **`queue wait`.** The items the pause holds aren't left to run, so a paused queue with nothing
   in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
   conductor queue resume`.
@@ -462,6 +461,13 @@ such as an unknown repo.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
   Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
   `--after`, or marking it as being fixed, also stops it from making the wait return.
+- **A settling item counts as left to run** (a ticket edited while its ready check ran; see
+  [Checking tickets before they start](#checking-tickets-before-they-start)). It needs no person,
+  so the wait doesn't return `parked` for it, nor `nothing_to_run`: the runner checks it again
+  once its edits settle, and the wait returns `parked` (5, cause `not_ready`) only if that re-check
+  holds the ticket as not ready. It counts for `runner_gone`, listed as `left_to_run`, since only
+  the runner re-checks it; while the queue is paused it is held, as a pending item is. `--exit-on`
+  has no value for it: settling is never a reason to end a wait.
 - **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run`
   while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
   This is the rule `needs_person` follows in `queue status`: an item marked with `queue fixing`
@@ -672,9 +678,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
 
    | The run | The item becomes |
    |---|---|
-   | live, a human gate waiting | `gated` |
-   | waiting for a free slot | stays, or is, `gated`, shown as `ready` |
-   | live again after the gate | `running` |
+   | live, a human gate waiting, in its own steps or in a called workflow | `gated` |
+   | live again after the gate was answered (approved, or rejected with another round) | `running`, at this poll |
+   | waiting for a free slot (also right after a gate was answered) | `running`, with `waiting_for_slot` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
    | completed after its plan found the ticket already fixed (`report-already-fixed`) | already-fixed, with the reason, with a notification (see [Already fixed](#already-fixed)) |
@@ -683,6 +689,9 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    | cancelled, or deleted | failed with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
 
+   So an item is `gated` only while its run, or a run it called, has a gate a person hasn't
+   answered. The poll after an approval, or a rejection that starts another round, makes it
+   `running` again (#4226).
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
 6. **Notices.** Announces the tickets held as not ready together (`queue.items_not_ready`), and,
@@ -746,8 +755,7 @@ agents at work.
   `a_merge_that_waits_for_compute_goes_on_when_a_verify_ends` in
   `conductor-core/src/queue/runkon/host_tests/acceptance.rs`.
 
-`queue status` shows a suspended ticket run as `ready`, with `waiting_for_slot`; its stored state is
-`gated`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
+`queue status` shows a suspended ticket run as `running`, with `waiting_for_slot`. `conductor workflow active` says what each such run waits for, and `--json` has it in the
 run's `wait`.
 
 ### A pool for a repo's own step
@@ -1410,6 +1418,15 @@ verdict.
   however many edits it had. That is also so when the check found it ready: it is held, with a
   reason that says it changed during its check and isn't in a `queue.items_not_ready`
   notification, and doesn't start before the second check passes.
+- **Settling.** Such a ticket, found ready but edited while its check ran, shows as `settling` in
+  `queue status`, with the time its re-check is due (`changed during its check: checked again at
+  <time>`). In `--json` its `check.state` stays `held`, and `check.settling_until` is that time
+  (RFC 3339); it is null on every other item. Each further edit starts the time over and moves it.
+  The runner checks the ticket again by itself, so it needs no person: `needs_person` is false,
+  and it isn't in `GET /api/needs-you`, the MCP tools' needs-you list or the app. It holds its
+  dependents as a not-ready item does, and counts as left to run, so `queue wait` doesn't return
+  for it (#4220). If the re-check holds the ticket as not ready, it is an ordinary not-ready item
+  from then on. `queue approve` and `queue retry` work on it as on a not-ready item.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`

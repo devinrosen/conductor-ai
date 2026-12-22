@@ -25,9 +25,16 @@
 //! returns `parked`. It doesn't keep a wait from returning `runner_gone`: the runner has nothing
 //! to do for it.
 //!
+//! An item settling after an edit during its check (#4220, [`ParkKind::Settling`]) needs no
+//! person and counts as left to run for the runner, which checks it again once its edits settle:
+//! the wait doesn't end for it, but returns `runner_gone` when no runner is left to do that. It
+//! returns `parked` only if that re-check holds the ticket as not ready. `--exit-on` has no value
+//! for it: settling is never a reason to end a wait.
+//!
 //! While the queue is paused (#4040), the items the pause holds (`pending`, `ready`, and
-//! `approved` when merges wait too) aren't left to run: a paused queue with nothing in flight
-//! returns `nothing_to_run`, listing them with the cause `paused`.
+//! `approved` when merges wait too, and settling items, whose re-check doesn't start) aren't left
+//! to run: a paused queue with nothing in flight returns `nothing_to_run`, listing them with the
+//! cause `paused`.
 //!
 //! Each item carries `run_status`, the status of its own run (#3951), read the same way as for
 //! `queue status`. The outcomes don't use it: only the runner writes item states, so with the
@@ -44,7 +51,7 @@ use serde_json::{json, Value};
 
 use super::after::waiting_after;
 use super::item_wait::idle_while_paused;
-use super::parking::{park_kind, ParkKind};
+use super::parking::{park_kind, park_kind_at, ParkKind};
 use super::person::NeedsPerson;
 use super::readiness::{delayed_steps, item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
@@ -256,9 +263,9 @@ pub enum QueueWaitCause {
 impl QueueWaitCause {
     /// Why `item` belongs in a summary at `now`, from its person `request` (#3924), or `None`
     /// when it doesn't. A request that needs a person gives [`Self::Gate`] (from an open gate,
-    /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise a parked item (behind
-    /// another, or a failure being fixed) is [`Self::Dependency`], and an item left to run is
-    /// [`Self::LeftToRun`].
+    /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise an item left to run, or
+    /// settling before the runner checks it again (#4220), is [`Self::LeftToRun`], and any other
+    /// parked item (behind another, or a failure being fixed) is [`Self::Dependency`].
     pub fn of(
         request: Option<&PersonRequest>,
         from_gate: bool,
@@ -274,7 +281,9 @@ impl QueueWaitCause {
                 NeedsPerson::NotReady => Self::NotReady,
             });
         }
-        if item.state == QueueState::Parked {
+        if is_settling(item, now) {
+            Some(Self::LeftToRun)
+        } else if item.state == QueueState::Parked {
             Some(Self::Dependency)
         } else if item.state.is_left_to_run() {
             Some(Self::LeftToRun)
@@ -282,6 +291,12 @@ impl QueueWaitCause {
             None
         }
     }
+}
+
+/// Whether `item` is settling at `now`: held only until the runner checks it again after an edit
+/// during its check (#4220).
+fn is_settling(item: &QueueItem, now: DateTime<Utc>) -> bool {
+    park_kind_at(item, now) == Some(ParkKind::Settling)
 }
 
 #[derive(Debug, Clone)]
@@ -393,21 +408,23 @@ fn evaluate(
     let now = Utc::now();
     // An item the queue pause holds (#4040) isn't left to run while the pause lasts: a paused
     // queue with nothing in flight has nothing to run. That includes an `approved` item whose
-    // merge is held after one the pause keeps from starting.
+    // merge is held after one the pause keeps from starting, and a settling item (#4220), whose
+    // re-check doesn't start.
     let held = |i: &QueueItem| {
         runner
             .pause
             .as_ref()
-            .is_some_and(|p| idle_while_paused(i, p))
+            .is_some_and(|p| idle_while_paused(i, p) || is_settling(i, now))
     };
-    // An item being fixed is left to run, but not for the runner (#3877).
+    // An item being fixed is left to run, but not for the runner (#3877). A settling one is
+    // left to run for the runner, which checks it again (#4220).
     let remaining = items
         .iter()
         .filter(|i| item_left_to_run(i, now) && !held(i))
         .count();
     let for_runner = items
         .iter()
-        .filter(|i| i.state.is_left_to_run() && !held(i))
+        .filter(|i| (i.state.is_left_to_run() || is_settling(i, now)) && !held(i))
         .count();
 
     let mut need_person = Vec::new();
@@ -1271,6 +1288,63 @@ mod tests {
         }
     }
 
+    /// A ticket found ready but edited during its check (#4220) waits for the runner's re-check,
+    /// not a person, whether or not its time is up.
+    #[test]
+    fn a_settling_item_needs_no_person_and_is_left_to_run_for_the_runner() {
+        use crate::test_helpers::queue_fixture::mark_settling;
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#3"]);
+        let until = (Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+        mark_settling(&f.conn, &f.id("alpha#1"), &until);
+        mark_settling(&f.conn, &f.id("alpha#2"), "2000-01-01T00:00:00Z");
+        for spec in ["alpha#1", "alpha#2"] {
+            assert!(!needs(&f, spec), "{spec}");
+            assert!(person_request_of(&f, spec).is_none(), "{spec}");
+            let item = resolve_item(&f.conn, spec).unwrap();
+            assert_eq!(item.shown_state(), "settling", "{spec}");
+            assert_eq!(park_kind(&item), Some(ParkKind::Settling), "{spec}");
+            assert_eq!(item.check_state(), Some(CheckState::Held), "{spec}");
+        }
+        let shown = resolve_item(&f.conn, "alpha#1").unwrap();
+        assert_eq!(
+            shown.check.unwrap().settling_until.as_deref(),
+            Some(until.as_str())
+        );
+
+        // Neither parked nor nothing to run: the wait goes on.
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!(s.remaining, 2);
+
+        // Only the runner checks them again.
+        f.no_runner();
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(
+            causes(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::LeftToRun),
+                ("alpha#2".to_string(), QueueWaitCause::LeftToRun),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_paused_queue_does_not_wait_for_a_settling_item() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3"]);
+        let until = (Utc::now() + chrono::Duration::seconds(90)).to_rfc3339();
+        crate::test_helpers::queue_fixture::mark_settling(&f.conn, &f.id("alpha#1"), &until);
+        pause(&f, false);
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::Paused)]
+        );
+    }
+
     #[test]
     fn an_answered_gate_waiting_for_a_slot_shows_ready_and_keeps_gated() {
         let f = Fixture::new();
@@ -1942,7 +2016,7 @@ mod tests {
         assert_eq!(s.items[0].run_lag(), None);
         assert_eq!(status_lag(&f, "alpha#1"), None);
         let text = format_queue_wait(&s);
-        assert!(text.contains("left to run: alpha#1 (gated)\n"), "{text}");
+        assert!(text.contains("left to run: alpha#1 (running)\n"), "{text}");
         assert!(!text.contains("runs ended"), "{text}");
     }
 

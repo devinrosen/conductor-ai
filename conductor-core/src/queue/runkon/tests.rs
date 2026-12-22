@@ -104,7 +104,6 @@ impl Db {
     /// The copied item of `row`, mapped back with what a host reads outside runkon's store.
     fn back(&self, row: &QueueItem, blocked: bool) -> QueueItem {
         let item = self.copied(&row.id);
-        let facts = item_facts(&self.conn, row, GateLookup::Strict, Utc::now()).unwrap();
         let answer = self
             .store()
             .remembered(&row.ticket_id, &CHECK_PHASE.into())
@@ -113,7 +112,6 @@ impl Db {
         let facts = RowFacts {
             names: TicketNames::read(&self.conn, &item.payload).unwrap(),
             blocked,
-            waiting_for_slot: facts.waiting_for_slot.is_some(),
             after_label: after_label(&self.conn, &item).unwrap(),
             answer,
         };
@@ -296,6 +294,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         verdict,
         questions,
         checked_at,
+        settling_until,
     }) = check
     {
         out.insert("check.state", state.to_string());
@@ -308,6 +307,7 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
             "check.checked_at",
             format!("{:?}", checked_at.as_deref().map(micros)),
         );
+        out.insert("check.settling_until", format!("{settling_until:?}"));
     }
     out
 }

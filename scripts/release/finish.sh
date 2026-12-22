@@ -23,15 +23,31 @@
 #   3. For every later `release/*` branch with no `v` tag, fast-forward it to main when it
 #      has no commits of its own (a plain, non-force push). Otherwise print that main needs
 #      merging in; this script never merges or force-pushes.
-#   4. `./install-cli.sh`, then `./install-web.sh` (installs conductor-web;
+#   4. Hold the milestone queue around the install, since the install replaces the
+#      `conductor` every run's script steps call (and a migration release locks out the old
+#      processes). Read `conductor queue status --json` (unreadable: stop, nothing paused);
+#      `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"` unless the queue
+#      is paused already (that pause is kept as it is, and never ended here); wait until
+#      `in_flight` is false, polling every FINISH_QUEUE_POLL_SECS (default 10) for up to
+#      FINISH_QUEUE_WAIT_SECS (default 1800), then stop with what is still in flight; warn
+#      about live top-level runs the queue doesn't count (`conductor workflow active --json`:
+#      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
+#      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
+#      exit. Then `./install-cli.sh`, then `./install-web.sh` (installs conductor-web;
 #      a failure is left over, not fatal). After a web install, each running
 #      conductor-web that predates it (`conductor dev processes --json`, kind web, stale) is
 #      reported as a manual restart step with its PID, where it runs (tmux pane or tty, when
-#      known) and why it's stale; nothing is signalled. Then
+#      known) and why it's stale; nothing is signalled. Then `conductor queue run` with the
+#      new binary when a runner was up before, then
 #      `conductor pipeline fetch X.Y.Z` (downloads the base into the
 #      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
-#      missing), then (when `claude` is on PATH) `claude plugin marketplace update conductor-ai` and
+#      missing), then `conductor queue resume`, only for a pause this script made and only
+#      when nothing in the hold failed (the web install, the runner start or the fetch); a
+#      failure leaves the queue paused, lists it as left over and prints the resume command,
+#      as does any exit with an error after the pause. Then (when `claude` is on PATH)
+#      `claude plugin marketplace update conductor-ai` and
 #      `claude plugin update conductor@conductor-ai`, and check the plugin is at X.Y.Z.
+#      Steps 1-3 run before the pause, so the wait for the Release workflow holds nothing.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, and restart each stale
 #      conductor-web step 4 reported (a manual step, not a leftover), plus anything steps 1-4
 #      could not do (a missing `claude`, a failed plugin update or web install included).
@@ -39,7 +55,8 @@
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
 # prints each action it would take instead of taking it, the plugin commands included.
 # It lists the running conductor-web servers it would report as needing a restart (when
-# the installed conductor predates `dev processes --json`, it says so).
+# the installed conductor predates `dev processes --json`, it says so), and reads the queue
+# status and live runs to print the pause, wait, runner restart and resume it would make.
 # It doesn't pull; when the script differs on origin/main it says it would re-exec the
 # updated copy, and carries on with the current one.
 #
@@ -180,6 +197,79 @@ dry_run_stale_web() {
     web_location "$pid"
     echo "[dry-run] would report: restart conductor-web pid $pid${w_where:+ ($w_where)}: ${reason:-predates the install}"
   done 3<<<"$records"
+}
+
+# --- The queue hold (step 4) -------------------------------------------------
+number_env() { # NAME DEFAULT — a whole number of seconds from the environment
+  local val=${!1:-$2}
+  [[ $val =~ ^[0-9]+$ ]] || die "$1 must be a whole number of seconds, got '$val'"
+  printf '%s' "$val"
+}
+queue_wait_secs=$(number_env FINISH_QUEUE_WAIT_SECS 1800)
+queue_poll_secs=$(number_env FINISH_QUEUE_POLL_SECS 10)
+runner_stop_secs=$(number_env FINISH_RUNNER_STOP_SECS 120)
+
+# The items `in_flight` counts, as `repo#ticket (state)`.
+in_flight_jq='[ (.items // [])[]
+  | select(.state == "running" or .state == "merging" or .state == "approved"
+           or ((.check // {}).state == "checking"))
+  | "\(.repo)#\(.ticket) (\(if (.check // {}).state == "checking" then "check running" else .state end))" ]
+  | join(", ")'
+
+# read_queue — sets q to `conductor queue status --json`, and q_paused, q_in_flight and
+# q_running (true/false) from it. Returns 1 when the status can't be read.
+read_queue() {
+  q=$(conductor queue status --json 2>/dev/null) || return 1
+  q_paused=$(jq -r '.runner.pause != null' <<<"$q" 2>/dev/null) || return 1
+  q_in_flight=$(jq -r '.in_flight // false | tostring' <<<"$q" 2>/dev/null) || return 1
+  q_running=$(jq -r '.runner.running // false | tostring' <<<"$q" 2>/dev/null) || return 1
+}
+
+# Warn about live top-level runs the queue doesn't count, from `conductor workflow active
+# --json` and the last status in $q: runs started outside the queue, and runs of `gated`
+# items (not in flight, but their engine still runs the old conductor). Never fatal.
+warn_live_runs() {
+  local active ids lines line
+  if ! active=$(conductor workflow active --json 2>/dev/null); then
+    echo "warning: could not list live runs (conductor workflow active --json)"
+    return 0
+  fi
+  ids=$(jq -c '{
+      gated: [ (.items // [])[] | select(.state == "gated") | .workflow_run_id | strings ],
+      queued: [ (.items // [])[] | .workflow_run_id, .merge_run_id, (.check // {}).run_id | strings ] }' \
+    <<<"$q" 2>/dev/null) || ids='{"gated":[],"queued":[]}'
+  if ! lines=$(jq -r --argjson ids "$ids" '
+      (.runs // [])[] | select(.parent_workflow_run_id == null) | .id as $id
+      | if ($ids.gated | any(. == $id)) then "run \($id) (\(.workflow_name)) of a gated queue item waits at a gate"
+        elif ($ids.queued | any(. == $id)) then empty
+        else "run \($id) (\(.workflow_name)) started outside the queue is still running" end' \
+      <<<"$active" 2>/dev/null); then
+    echo "warning: could not read the live runs (conductor workflow active --json)"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    echo "warning: $line; it keeps the old conductor until it ends (a release with a migration locks it out)"
+  done <<<"$lines"
+}
+
+# State of the hold, for the exit trap and the resume.
+we_paused=0
+runner_stopped=0
+hold=0
+# On an exit with an error between the pause and the resume: say the queue is left paused
+# and how to resume it.
+hold_exit() {
+  local rc=$?
+  [[ $rc -ne 0 ]] || return 0
+  if [[ $runner_stopped == 1 ]]; then
+    echo "the queue runner was stopped for the install; once fixed, start it with: conductor queue run" >&2
+  fi
+  if [[ $we_paused == 1 ]]; then
+    echo "the queue is left paused (installing $v); once fixed, resume it with: conductor queue resume" >&2
+  else
+    echo "the queue was paused before finish.sh and stays paused" >&2
+  fi
 }
 
 # --- Preflight -------------------------------------------------------------
@@ -352,17 +442,35 @@ done
 [[ $found_any == 1 ]] || echo "no other open release branches"
 
 # --- 4. Update and install -------------------------------------------------
-say "Step 4: install the CLI and web, update the plugin"
+say "Step 4: hold the queue, install the CLI and web, update the plugin"
 plugin_cmds="claude plugin marketplace update $marketplace && claude plugin update $plugin"
 if [[ $dry == 1 ]]; then
+  if command -v conductor >/dev/null && read_queue; then
+    echo "queue: paused $q_paused, in flight $q_in_flight, runner running $q_running"
+    if [[ $q_paused == true ]]; then
+      echo "[dry-run] the queue is already paused; would keep that pause and not resume it"
+    else
+      echo "[dry-run] would run: conductor queue pause --let-merges-finish --reason \"installing $v\""
+    fi
+    busy=$(jq -r "$in_flight_jq" <<<"$q" 2>/dev/null) || busy=
+    echo "[dry-run] would wait up to ${queue_wait_secs}s for nothing in flight${busy:+ (now: $busy)}"
+    warn_live_runs
+    [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue stop, and wait for the runner to exit"
+  else
+    q_paused=false
+    q_running=false
+    echo "[dry-run] could not read the queue status; would pause the queue (conductor queue pause --let-merges-finish --reason \"installing $v\") and wait for nothing in flight"
+  fi
   echo "[dry-run] would run: ./install-cli.sh"
   echo "[dry-run] would run: ./install-web.sh"
   dry_run_stale_web
+  [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue run"
   if [[ $base_ok == 1 ]]; then
     echo "[dry-run] would run: conductor pipeline fetch $v"
   else
     echo "[dry-run] would skip conductor pipeline fetch $v (release assets missing)"
   fi
+  [[ $q_paused == true ]] || echo "[dry-run] would run: conductor queue resume"
   echo "[dry-run] would run: claude plugin marketplace update $marketplace"
   echo "[dry-run] would run: claude plugin update $plugin"
   if command -v claude >/dev/null; then
@@ -376,22 +484,87 @@ if [[ $dry == 1 ]]; then
     leftover "update the plugin: $plugin_cmds"
   fi
 else
+  # Hold the queue: pause it, unless it is paused already, and wait for it to drain.
+  read_queue || die "could not read the milestone queue (conductor queue status --json); nothing is paused or installed"
+  runner_was_running=$q_running
+  if [[ $q_paused == true ]]; then
+    echo "the queue is already paused; keeping that pause (finish.sh won't end it)"
+  else
+    conductor queue pause --let-merges-finish --reason "installing $v" \
+      || die "could not pause the queue (conductor queue pause); nothing is installed"
+    we_paused=1
+    echo "paused the queue (installing $v), letting approved merges finish"
+  fi
+  trap hold_exit EXIT
+  wait_start=$SECONDS
+  while [[ $q_in_flight != false ]]; do
+    busy=$(jq -r "$in_flight_jq" <<<"$q" 2>/dev/null) || busy=
+    if (( SECONDS - wait_start >= queue_wait_secs )); then
+      die "the queue still has work in flight after ${queue_wait_secs}s: ${busy:-in_flight is true}; nothing is installed (wait longer with FINISH_QUEUE_WAIT_SECS)"
+    fi
+    echo "waiting for the queue to drain: ${busy:-in_flight is true}"
+    sleep "$queue_poll_secs"
+    read_queue || die "could not read the milestone queue (conductor queue status --json) while waiting for it to drain; nothing is installed"
+  done
+  echo "the queue has nothing in flight"
+  warn_live_runs
+  if [[ $runner_was_running == true ]]; then
+    conductor queue stop || die "could not stop the queue runner (conductor queue stop); nothing is installed"
+    runner_stopped=1
+    stop_start=$SECONDS
+    while :; do
+      read_queue || die "could not read the milestone queue (conductor queue status --json) while waiting for the runner to stop; nothing is installed"
+      [[ $q_running == true ]] || break
+      if (( SECONDS - stop_start >= runner_stop_secs )); then
+        die "the queue runner is still running ${runner_stop_secs}s after conductor queue stop; nothing is installed"
+      fi
+      sleep "$queue_poll_secs"
+    done
+    echo "stopped the queue runner"
+  fi
+
   ./install-cli.sh
   if [[ ! -x ./install-web.sh ]]; then
     echo "warning: no ./install-web.sh in this checkout; conductor-web not installed"
     leftover "install conductor-web: cargo install --path conductor-web --bin conductor-web --locked --force"
+    hold=1
   elif ./install-web.sh; then
     report_stale_web
   else
     echo "warning: ./install-web.sh failed; conductor-web not installed"
     leftover "install conductor-web: ./install-web.sh"
+    hold=1
+  fi
+  if [[ $runner_stopped == 1 ]]; then
+    if conductor queue run; then
+      runner_stopped=0
+      echo "started the queue runner again"
+    else
+      echo "warning: conductor queue run failed"
+      leftover "start the queue runner: conductor queue run"
+      hold=1
+    fi
   fi
   if [[ $base_ok == 0 ]]; then
     echo "skipping conductor pipeline fetch $v: the release assets are missing"
   elif ! conductor pipeline fetch "$v"; then
     echo "warning: conductor pipeline fetch $v failed"
     leftover "fetch the pipeline base: conductor pipeline fetch $v"
+    hold=1
   fi
+  if [[ $we_paused == 0 ]]; then
+    echo "the queue was paused before finish.sh; left paused"
+  elif [[ $hold == 1 ]]; then
+    echo "leaving the queue paused: a step of the install failed"
+    leftover "the queue is still paused (installing $v); once the above is fixed: conductor queue resume"
+  elif conductor queue resume; then
+    echo "resumed the queue"
+  else
+    echo "warning: conductor queue resume failed"
+    leftover "resume the queue: conductor queue resume"
+  fi
+  trap - EXIT
+
   if ! command -v claude >/dev/null; then
     echo "warning: claude not found on PATH; plugin not updated"
     leftover "update the plugin: $plugin_cmds"

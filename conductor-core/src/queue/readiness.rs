@@ -430,8 +430,9 @@ impl StatusEntry {
     }
 
     /// The state in the word people read (#3867): a `gated` item whose run only waits for a
-    /// place in a pool shows as `ready`; anything else as
-    /// [`QueueItem::shown_state`]. The stored and JSON state stay `gated`.
+    /// place in a pool shows as `ready`; anything else as [`QueueItem::shown_state`]. Only an
+    /// item read between a gate's answer and the runner's next poll is so: that poll makes it
+    /// `running`, with `waiting_for_slot` still set.
     pub fn shown_state(&self) -> &'static str {
         if self.item.state == QueueState::Gated
             && self.waiting_gate.is_none()
@@ -878,9 +879,13 @@ fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWa
 
 /// Whether `item` is parked because its ready check held it as not ready, with no `after`: it
 /// gets its blockers listed as `waiting_on`, so a person can see what it will wait for once
-/// started, but its state stays parked (#3979).
+/// started, but its state stays parked (#3979). So is one settling before its re-check (#4220).
 fn is_held(item: &QueueItem) -> bool {
-    item.after.is_none() && super::park_kind(item) == Some(super::ParkKind::NotReady)
+    item.after.is_none()
+        && matches!(
+            super::park_kind(item),
+            Some(super::ParkKind::NotReady | super::ParkKind::Settling)
+        )
 }
 
 /// Evaluate every item and return them in queue order. For an item that is `pending` or

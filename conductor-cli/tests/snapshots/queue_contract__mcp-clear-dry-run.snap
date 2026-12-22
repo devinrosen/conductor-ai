@@ -83,7 +83,7 @@
           "repo_slug": "alpha",
           "resume_from_step": null,
           "sign_off": null,
-          "state": "gated",
+          "state": "running",
           "ticket_id": "<ticket alpha#7>",
           "ticket_source_id": "7",
           "ticket_title": "alpha ticket 7",
@@ -256,6 +256,7 @@
             "note": null,
             "questions": null,
             "run_id": null,
+            "settling_until": null,
             "state": "due",
             "verdict": null
           },
@@ -294,6 +295,7 @@
             "note": null,
             "questions": null,
             "run_id": "<check run alpha#2>",
+            "settling_until": null,
             "state": "passed",
             "verdict": null
           },
@@ -580,6 +582,7 @@
             "note": "the ticket couldn't be read again",
             "questions": "Which repos does this cover?\nIs a migration allowed?",
             "run_id": "<check run alpha#19>",
+            "settling_until": null,
             "state": "held",
             "verdict": "not_ready"
           },

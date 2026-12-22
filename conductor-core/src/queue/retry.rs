@@ -347,7 +347,8 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         // A retry of an item being fixed ends the mark (#3877).
         Some(ParkKind::Failed | ParkKind::BeingFixed) => {}
         Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
-        Some(ParkKind::NotReady) => {
+        // A settling item (#4220) is checked again at once, as a not-ready one.
+        Some(ParkKind::NotReady | ParkKind::Settling) => {
             return Ok(Some(RetryPlan {
                 options: vec![RetryOption {
                     action: RetryAction::CheckAgain,
@@ -602,7 +603,11 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
         Some(
-            ParkKind::Failed | ParkKind::AlreadyFixed | ParkKind::BeingFixed | ParkKind::NotReady,
+            ParkKind::Failed
+            | ParkKind::AlreadyFixed
+            | ParkKind::BeingFixed
+            | ParkKind::NotReady
+            | ParkKind::Settling,
         ) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,
@@ -672,7 +677,10 @@ fn choose_action(
     let label = item.label();
     let in_merge = lane(item) == ParkedFrom::Merge;
     let already_fixed = park_kind(item) == Some(ParkKind::AlreadyFixed);
-    if park_kind(item) == Some(ParkKind::NotReady) {
+    if matches!(
+        park_kind(item),
+        Some(ParkKind::NotReady | ParkKind::Settling)
+    ) {
         return match request {
             RetryRequest::Default | RetryRequest::CheckAgain => Ok((RetryAction::CheckAgain, None)),
             _ => Err(unavailable(format!(

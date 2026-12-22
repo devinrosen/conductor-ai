@@ -14,12 +14,12 @@ workflow release {
   }
 
   // The release branch, version, settings ([release] in .conductor/pipeline.toml on the release
-  // branch) and readiness: queue idle, milestone done, no PR open against the branch, the
+  // branch) and readiness: no unmerged queue item of this repo on this branch, milestone done, no PR open against the branch, the
   // default branch merged in, branch CI green, worktree on the branch's tip. Every reason is
   // reported. release_pr_open: a run already opened the release PR (a resume or a second run).
   script check-release-ready {
     run     = ".conductor/scripts/check-release-ready"
-    env     = { BASE_BRANCH = "{{feature_base_branch}}" VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
+    env     = { BASE_BRANCH = "{{feature_base_branch}}" VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" REPO_SLUG = "{{repo_name}}" }
     timeout = 900
   }
 

@@ -133,14 +133,14 @@ pub(crate) fn slot_wait(conn: &Connection, root_run_id: &str) -> Result<Option<W
     }))
 }
 
-/// The place that the run of a `gated` or `merging` `item` waits for. A merge that waits for its
+/// The place that the run of a `running`, `gated` or `merging` `item` waits for. A merge that waits for its
 /// own place waits for another merge instead ([`held_merge`]).
 pub(crate) fn item_slot_wait(
     conn: &Connection,
     item: &QueueItem,
 ) -> Result<Option<WaitingForSlot>> {
     let run_id = match item.state {
-        QueueState::Gated => item.workflow_run_id.as_deref(),
+        QueueState::Running | QueueState::Gated => item.workflow_run_id.as_deref(),
         QueueState::Merging => item.merge_run_id.as_deref(),
         _ => None,
     };

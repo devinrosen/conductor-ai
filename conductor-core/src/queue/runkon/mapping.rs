@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `pending`/`ready` | `Pending`, or waiting in `run` once its check passed or it has a run to resume |
 //! | its check in flight | running in `check` |
-//! | `running`, `gated` | running or gated in `run`; running once the gate is answered |
+//! | `running`, `gated` | running or gated in `run`; `gated` only while the run, or a run it called, waits at a gate, and running again at the runner's next poll once the gate is answered, also when the run then waits for a free slot |
 //! | `approved`, `merging` | waiting, running or gated in `merge` |
 //! | `merged`, `closed` | `Done`, by itself or by a person |
 //! | failed in its run or merge, and a legacy `failed` row | parked as `Failed` |
@@ -163,24 +163,30 @@ fn check_record(check: &ItemCheck, item: &RunkonItem) -> Option<CheckRecord> {
             .fingerprint
             .clone()
             .filter(|f| check_fingerprint(&item.phase) != Some(f.as_str())),
-        // The view has no place for it: [`keep_edited_during_check`] carries it over.
+        // The view has no place for it: [`keep_edited_during_check`] carries it over, with
+        // `settling_until`.
         edited_during_check: false,
+        settling_until: None,
     };
     (record != CheckRecord::default()).then_some(record)
 }
 
 /// Carry `before`'s [`CheckRecord::edited_during_check`] over to `after`, the same item mapped
-/// again from its view, while it is still held for its check. A retry or an approve that moved it
-/// on drops it.
+/// again from its view, while it is still held for its check, together with its
+/// [`CheckRecord::settling_until`]. A retry or an approve that moved it on drops both.
 pub(in crate::queue) fn keep_edited_during_check(before: &RunkonItem, after: &mut RunkonItem) {
-    let marked = before
+    let Some(marked) = before
         .payload
         .check
         .as_ref()
-        .is_some_and(|c| c.edited_during_check);
-    if marked && check_state_in_phase(after) == Some(CheckState::Held) {
+        .filter(|c| c.edited_during_check)
+    else {
+        return;
+    };
+    if check_state_in_phase(after) == Some(CheckState::Held) {
         let mut record = after.payload.check.take().unwrap_or_default();
         record.edited_during_check = true;
+        record.settling_until = marked.settling_until.clone();
         after.payload.check = Some(record);
     }
 }
@@ -195,6 +201,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
             | ParkKind::AlreadyFixed
             | ParkKind::NotReady),
         ) => parked(item, kind, facts.retry.as_ref()),
+        // Never stored: a settling item is stored as not ready, with its mark (#4220).
+        Some(ParkKind::Settling) => parked(item, ParkKind::NotReady, facts.retry.as_ref()),
         Some(ParkKind::Held) => Ok(Place::at(waiting(MERGE_PHASE))),
         // A dependency park held back a `pending` or `ready` item.
         Some(ParkKind::Waiting) => not_started(item),
@@ -206,7 +214,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
                 PhaseStep::Running,
             )),
             QueueState::Gated => {
-                // Once a person answered, the run only waits for a slot.
+                // Once a person answered, the run only waits for a slot: it is running, which
+                // is what `state_of` maps back.
                 let step = if facts.waiting_gate.is_none() && facts.waiting_for_slot.is_some() {
                     PhaseStep::Running
                 } else {
@@ -615,8 +624,6 @@ pub struct RowFacts {
     pub names: TicketNames,
     /// A ticket that blocks it isn't done: it is `pending` and not `ready`.
     pub blocked: bool,
-    /// Its ticket run stopped until its pool has a free place: it is `gated`.
-    pub waiting_for_slot: bool,
     /// `<repo>#<n>` of the ticket that a failed `queue retry --after` waited for.
     pub after_label: Option<String>,
     /// The remembered answer of its ticket's check ([`from_remembered`]).
@@ -728,7 +735,6 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
         (CHECK_PHASE, PhaseStep::Done) => awaits_start,
         (CHECK_PHASE, _) => QueueState::Pending,
         (RUN_PHASE, PhaseStep::Waiting) => awaits_start,
-        (RUN_PHASE, PhaseStep::Running) if facts.waiting_for_slot => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
         (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
@@ -853,9 +859,14 @@ fn item_check(
     run_id: Option<String>,
     answer: Option<&StoredVerdict>,
 ) -> Option<ItemCheck> {
-    let record = item.payload.check.clone().unwrap_or_default();
+    let mut record = item.payload.check.clone().unwrap_or_default();
+    let state = check_state(item)?;
+    // Only an item held for nothing but an edit during its check is settling (#4220).
+    if !(record.edited_during_check && state == CheckState::Held) {
+        record.settling_until = None;
+    }
     Some(ItemCheck {
-        state: check_state(item)?,
+        state,
         note: record.note,
         run_id,
         fingerprint: check_fingerprint(&item.phase)
@@ -864,6 +875,7 @@ fn item_check(
         verdict: answer.map(|a| a.verdict),
         questions: answer.and_then(|a| a.questions.clone()),
         checked_at: answer.map(|a| a.checked_at.clone()),
+        settling_until: record.settling_until,
     })
 }
 
