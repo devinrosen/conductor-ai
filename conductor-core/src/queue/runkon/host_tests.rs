@@ -1280,7 +1280,10 @@ impl Fixture {
         self.conn
             .execute(
                 "UPDATE workflow_run_steps SET output_file = ?2 WHERE id = ?1",
-                rusqlite::params![format!("{run_id}-{step}"), log.to_string_lossy().into_owned()],
+                rusqlite::params![
+                    format!("{run_id}-{step}"),
+                    log.to_string_lossy().into_owned()
+                ],
             )
             .unwrap();
     }

@@ -101,13 +101,19 @@ fn a_transient_merge_failure_is_retried_after_three_then_six_minutes_then_parks(
     let first = f.merge_fails(1, true);
     f.assert_retrying(1);
     let left = f.secs_to_retry(1);
-    assert!((170..=180).contains(&left), "3 minutes after the failure: {left}s");
+    assert!(
+        (170..=180).contains(&left),
+        "3 minutes after the failure: {left}s"
+    );
     let second = f.ride_out(1, &first);
 
     f.merge_fails(1, true);
     f.assert_retrying(1);
     let left = f.secs_to_retry(1);
-    assert!((350..=360).contains(&left), "6 minutes after the failure: {left}s");
+    assert!(
+        (350..=360).contains(&left),
+        "6 minutes after the failure: {left}s"
+    );
     let third = f.ride_out(1, &second);
 
     // A third failure is a person's.
@@ -153,7 +159,10 @@ fn queue_status_shows_the_wait_for_the_retry_and_no_person() {
     let json = status_json(&entries, &RunnerStatus::default());
     let items = json["items"].as_array().unwrap();
     let shown = items.iter().find(|i| i["id"] == id.as_str()).unwrap();
-    assert_eq!(shown["wait"]["resource"]["kind"], "transient_retry", "{shown}");
+    assert_eq!(
+        shown["wait"]["resource"]["kind"], "transient_retry",
+        "{shown}"
+    );
     assert_eq!(shown["wait"]["resource"]["at"], at.as_str());
     assert_eq!(shown["needs_person"], false);
     assert_eq!(shown["person_request"], serde_json::Value::Null);

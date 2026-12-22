@@ -690,8 +690,15 @@ mod tests {
             Some(ParkKind::TransientRetry)
         );
         assert_eq!(retrying.shown_state(), "retrying");
-        assert_eq!(request(&retrying), None, "the runner retries it, not a person");
-        assert!(crate::queue::parking::is_root(&retrying), "its dependents wait");
+        assert_eq!(
+            request(&retrying),
+            None,
+            "the runner retries it, not a person"
+        );
+        assert!(
+            crate::queue::parking::is_root(&retrying),
+            "its dependents wait"
+        );
         assert!(crate::queue::item_left_to_run(&retrying, now()));
         let wait = resource(&[entry(retrying.clone())], &running(), "r");
         assert_eq!(wait, Some(ResourceWait::TransientRetry { at: at.into() }));
