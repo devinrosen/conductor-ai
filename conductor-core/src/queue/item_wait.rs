@@ -50,8 +50,7 @@ fn pausable(state: QueueState) -> bool {
 /// Whether `pause` keeps an item in `state` from going on: a `pending` or `ready` one always,
 /// an `approved` or `prepared` one unless the pause lets merges finish (#4040, #4217).
 pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
-    pausable(state)
-        && (!state.awaits_merge() || pause.holds_merges())
+    pausable(state) && (!state.awaits_merge() || pause.holds_merges())
 }
 
 /// Whether nothing of `item` goes on while `pause` lasts, so `queue wait` doesn't wait for it.
