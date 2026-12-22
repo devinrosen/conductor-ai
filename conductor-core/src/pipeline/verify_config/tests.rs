@@ -649,6 +649,133 @@ fn path_crates_an_unquoted_dotted_key_is_a_nested_table() {
     );
 }
 
+// --- [path_tests] (#4204) -----------------------------------------------------------------
+
+fn pt(key: &str, filters: &[(&str, &str)]) -> PathTests {
+    PathTests {
+        key: key.to_string(),
+        filters: filters
+            .iter()
+            .map(|(c, f)| (c.to_string(), f.to_string()))
+            .collect(),
+    }
+}
+
+#[test]
+fn path_tests_parse_in_order_with_the_trailing_slash_stripped() {
+    let c = ok(r#"[path_tests]
+".conductor/" = { beta = "binary(cli_tests) | binary(queue_contract)", alpha = "test(replaceable_verify)" }
+"pipeline"    = { beta = "binary(cli_tests)" }
+
+[path_tests."docs/"]
+alpha = "test(/^docs::/)"
+"#);
+    assert_eq!(
+        c.path_tests,
+        vec![
+            pt(
+                ".conductor",
+                &[
+                    ("beta", "binary(cli_tests) | binary(queue_contract)"),
+                    ("alpha", "test(replaceable_verify)"),
+                ]
+            ),
+            pt("pipeline", &[("beta", "binary(cli_tests)")]),
+            pt("docs", &[("alpha", "test(/^docs::/)")]),
+        ]
+    );
+    // Only the Rust runner reads it: no shell variable.
+    assert!(!c.to_shell().contains("PATH_TESTS"));
+}
+
+#[test]
+fn path_tests_a_crate_that_crates_leaves_out_is_an_error_at_its_line() {
+    rejects(
+        "crates = [\"alpha\"]\n\n[path_tests.\"docs/\"]\nalpha = \"test(a)\"\nbeta = \"test(b)\"",
+        Some(5),
+        "[path_tests] \"docs\" lists `beta`, which is not a checked crate (checked: alpha)",
+    );
+    assert_eq!(
+        ok("crates = [\"alpha\", \"beta\"]\n[path_tests]\n\"docs/\" = { beta = \"test(b)\" }")
+            .path_tests,
+        vec![pt("docs", &[("beta", "test(b)")])]
+    );
+    // Without `crates`, resolve_crates checks it against cargo metadata.
+    assert_eq!(
+        ok("[path_tests]\n\"docs/\" = { nope = \"test(b)\" }").path_tests,
+        vec![pt("docs", &[("nope", "test(b)")])]
+    );
+}
+
+#[test]
+fn path_tests_rejections() {
+    rejects(
+        "[path_tests]\n\"\" = { alpha = \"test(a)\" }",
+        Some(2),
+        "path_tests keys are paths relative to the repo root, not empty or absolute",
+    );
+    rejects(
+        "[path_tests]\n\"/etc\" = { alpha = \"test(a)\" }",
+        Some(2),
+        "not empty or absolute",
+    );
+    rejects(
+        "[path_tests]\n\".conductor/\" = \"test(a)\"",
+        Some(2),
+        "`.conductor/` must be a table of crate name to nextest filter",
+    );
+    rejects(
+        "[path_tests]\n\".conductor/\" = [\"alpha\"]",
+        Some(2),
+        "must be a table of crate name to nextest filter",
+    );
+    rejects(
+        "[path_tests]\n\"x/\" = { \"a b\" = \"test(a)\" }",
+        Some(2),
+        "path_tests crates are crate names (letters, digits, _ and - only), got `a b`",
+    );
+    rejects(
+        "[path_tests]\n\"x/\" = { alpha = [\"test(a)\"] }",
+        Some(2),
+        "[path_tests] \"x\" `alpha` must be a nextest filter expression string",
+    );
+    rejects(
+        "[path_tests]\n\"x/\" = { alpha = \"  \" }",
+        Some(2),
+        "[path_tests] \"x\" `alpha` must not hold an empty filter",
+    );
+    rejects(
+        "[path_tests]\n\"x/\" = { alpha = \"test(a)\\tx\" }",
+        Some(2),
+        "a value contains a tab or control character",
+    );
+}
+
+#[test]
+fn path_tests_a_key_also_in_path_crates_is_an_error() {
+    // The trailing slash doesn't matter: both keys are compared without it.
+    rejects(
+        "[path_crates]\n\".conductor/\" = [\"alpha\"]\n\n[path_tests]\n\".conductor\" = { alpha = \"test(a)\" }",
+        Some(5),
+        "\".conductor\" is a key of both [path_crates] and [path_tests]",
+    );
+    // A nested path is not the same key.
+    let c = ok("[path_crates]\n\".conductor/\" = [\"alpha\"]\n[path_tests]\n\".conductor/scripts/\" = { alpha = \"test(a)\" }");
+    assert_eq!(
+        c.path_tests,
+        vec![pt(".conductor/scripts", &[("alpha", "test(a)")])]
+    );
+}
+
+#[test]
+fn path_tests_is_cargo_only() {
+    rejects(
+        "[path_tests]\n\"docs/\" = { alpha = \"test(a)\" }\n[commands]",
+        None,
+        "remove `[path_tests]`",
+    );
+}
+
 #[test]
 fn map_tables_keep_document_order() {
     let c = ok(r#"[features]

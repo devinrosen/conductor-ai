@@ -40,6 +40,13 @@
 #                                  # matches that path or anything under it. Each crate must be
 #                                  # a checked crate (see `crates`)
 #
+#   [path_tests]                   # conductor 0.39.0+ (#4204): a change under a path runs only
+#   ".conductor/" = { core = "test(x)" } # these nextest filters (-E, --no-tests=fail) for a crate
+#                                  # nothing else selects, and no clippy on it. A crate's own
+#                                  # files, Cargo.toml/lock or [path_crates] still run it whole.
+#                                  # Read only by `conductor pipeline verify`, never exported to
+#                                  # VC_*. A key may not also be a [path_crates] key
+#
 #   [commands]                     # present (even empty) = command mode (#3625): verify,
 #   build = "make"                 # analyze-lint and fmt-fix run these instead of cargo and
 #   test = ["make test"]           # the repo needs no Cargo.toml. Each runs with bash -c from
@@ -47,7 +54,7 @@
 #   fix = ["swiftformat ."]        # failure skips test; test and lint (arrays) are verify's
 #                                  # checks, lint also analyze-lint's; fix (array) is what
 #                                  # fmt-fix runs. Every key is optional. crates, clippy_args,
-#                                  # [prebuild], [features] and [path_crates] are cargo-only:
+#                                  # [prebuild], [features], [path_crates] and [path_tests] are cargo-only:
 #                                  # combining one with [commands] is an error
 #   [[test_when]]                  # verify only (#3785), in either mode: when a changed file
 #   paths = ["ui/**"]              # matches one of the `**`-style globs, run `run` (bash -c,
