@@ -20,6 +20,7 @@
 //! | `prepared`, sent back by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare` |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
 //! | `hold --after` | `hold` in the payload |
+//! | `approved`, its base conflicting (#4143) | runkon's `base_conflict` mark, set and cleared by the host only |
 //!
 //! The two that aren't parked need no person today and keep their dependents waiting. A park
 //! would do the opposite in runkon: every park is a request to a person, and it ends the holds
@@ -35,8 +36,8 @@ use chrono::{DateTime, Utc};
 use runkon_flow::dsl::GateKind;
 use runkon_flow::types::GateWait;
 use runkon_queue::{
-    After, AfterEnd, ItemId, Park, ParkReason, PhaseMemo, PhaseName, PhaseState, PhaseStep,
-    RememberedOutcome, RememberedResult, ResumeFrom,
+    After, AfterEnd, BaseConflict, ItemId, Park, ParkReason, PhaseMemo, PhaseName, PhaseState,
+    PhaseStep, RememberedOutcome, RememberedResult, ResumeFrom,
 };
 use rusqlite::{named_params, Connection, Row};
 
@@ -49,8 +50,8 @@ use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
 use crate::queue::{
-    hold_reason, BeingFixed, CheckState, ItemCheck, ParkKind, ParkedFrom, QueueItem, QueueState,
-    RetryAction, RetryAfter, RetryPlan, Verdict, MERGE_HOLD_PREFIX,
+    hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ParkKind, ParkedFrom,
+    QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict, MERGE_HOLD_PREFIX,
 };
 use crate::usage::parse_time;
 use crate::workflow::WaitGateSummary;
@@ -160,8 +161,17 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         max_attempts: MAX_ATTEMPTS,
         claim_generation: 0,
         revision: 0,
-        base_conflict: None,
         unique_key: Some(item.ticket_id.clone()),
+        base_conflict: item
+            .base_conflict
+            .as_ref()
+            .map(|mark| -> Result<BaseConflict> {
+                Ok(BaseConflict {
+                    files: mark.files.clone(),
+                    since: time(&item.id, "base_conflict.since", &mark.since)?,
+                })
+            })
+            .transpose()?,
         created_at: time(&item.id, "created_at", &item.created_at)?,
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
     };
@@ -753,6 +763,10 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
         hold_ended: payload.hold_ended.clone(),
         transient_retry_at: payload.transient_retry_at.clone(),
         fix_from_note: payload.fix_from_note.clone(),
+        base_conflict: item.base_conflict.as_ref().map(|mark| ItemBaseConflict {
+            files: mark.files.clone(),
+            since: mark.since.to_rfc3339(),
+        }),
     })
 }
 

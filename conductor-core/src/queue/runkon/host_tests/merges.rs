@@ -786,6 +786,113 @@ fn a_failed_base_check_parks_the_item_from_the_merge_and_never_merges_it() {
     assert_eq!(f.fake().base_checks.len(), 1);
 }
 
+/// What a base check gives when merging the new base conflicts in `a.rs`.
+fn conflict_in_a_rs() -> CheckOutcome {
+    CheckOutcome::Conflicted {
+        files: vec!["a.rs".into()],
+        reason: "merging origin/main conflicts in a.rs".into(),
+    }
+}
+
+/// The files of item `n`'s base-conflict mark, if it has one.
+fn conflict_files(f: &Fixture, n: usize) -> Option<Vec<String>> {
+    f.raw(n).base_conflict.map(|mark| mark.files)
+}
+
+/// A conflict found before its turn leaves the approved item in its place, with no person: its
+/// own merge run resolves it (#4143).
+#[test]
+fn a_conflicting_base_check_marks_the_item_and_its_merge_starts_at_its_turn() {
+    let f = Fixture::one_merging_and_one_approved(3);
+    f.block("alpha#2", "alpha#3");
+    f.set_base_check(Some(conflict_in_a_rs()));
+    f.first_merges();
+    let two = f.item(2);
+    assert_eq!(two.parked_reason, None, "{two:?}");
+    assert_eq!(two.parked_from, None);
+    assert_eq!(conflict_files(&f, 2), Some(vec!["a.rs".to_string()]));
+    assert_eq!(f.park_notices(2), 0);
+    assert_eq!(f.notices(PARKED), 0);
+    // Its dependent isn't parked behind it, as it is behind a failed check: it waits for its
+    // merge.
+    assert_eq!(f.item(3).parked_from, None);
+    assert_ne!(f.state(3), QueueState::Merging);
+    // Its merge starts at its turn, with the conflict for it to resolve.
+    assert_eq!(f.state(2), QueueState::Merging);
+    assert_eq!(f.merges(), [f.item(1).id, two.id]);
+    assert_eq!(conflict_files(&f, 2), Some(vec!["a.rs".to_string()]));
+}
+
+#[test]
+fn a_merge_that_resolves_the_base_conflict_clears_the_mark() {
+    let f = Fixture::one_merging_and_one_approved(3);
+    f.block("alpha#2", "alpha#3");
+    f.set_base_check(Some(conflict_in_a_rs()));
+    f.first_merges();
+    assert!(conflict_files(&f, 2).is_some());
+    f.finish_merge(2);
+    assert_eq!(f.raw(2).base_conflict, None);
+    assert_eq!(f.notices(PARKED), 0);
+}
+
+#[test]
+fn a_merge_that_fails_to_resolve_the_base_conflict_parks_naming_the_files() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    f.set_base_check(Some(conflict_in_a_rs()));
+    f.first_merges();
+    assert_eq!(f.state(2), QueueState::Merging);
+    f.fail_merge(&f.merge_run_of(2), REFUSED);
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked, "{two:?}");
+    assert_eq!(two.parked_from, Some(ParkedFrom::Merge));
+    let reason = f.reason(2);
+    assert!(reason.contains(REFUSED), "{reason}");
+    assert!(
+        reason.ends_with("; before its turn, merging origin/main conflicted in a.rs"),
+        "{reason}"
+    );
+    assert_eq!(f.raw(2).base_conflict, None);
+    assert_eq!(f.park_notices(2), 1);
+}
+
+#[test]
+fn a_later_base_check_that_passes_clears_the_mark() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    let now = f.now.get();
+    f.change(2, |item| {
+        item.set_base_conflict(vec!["a.rs".into()], now)?;
+        Ok(Vec::new())
+    });
+    f.set_base_check(Some(CheckOutcome::Passed { note: None }));
+    f.first_merges();
+    assert_eq!(f.state(2), QueueState::Merging);
+    assert_eq!(f.raw(2).base_conflict, None);
+}
+
+#[test]
+fn queue_status_shows_a_base_conflict_as_a_wait_for_its_turn_with_no_person() {
+    let f = Fixture::one_merging_and_one_approved(2);
+    let now = f.now.get();
+    f.change(2, |item| {
+        item.set_base_conflict(vec!["a.rs".into(), "b.rs".into()], now)?;
+        Ok(Vec::new())
+    });
+    assert_eq!(f.state(2), QueueState::Approved);
+    let id = f.item(2).id;
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    let json = crate::queue::status_json(&entries, &crate::queue::RunnerStatus::default());
+    let items = json["items"].as_array().unwrap();
+    let shown = items.iter().find(|i| i["id"] == id.as_str()).unwrap();
+    assert_eq!(
+        shown["wait"]["resource"],
+        serde_json::json!({"kind": "base_conflict", "files": ["a.rs", "b.rs"]}),
+        "{shown}"
+    );
+    assert_eq!(shown["needs_person"], false);
+    assert_eq!(shown["person_request"], serde_json::Value::Null);
+    assert_eq!(shown["display"]["icon"], "clock");
+}
+
 #[test]
 fn a_base_check_that_errored_is_reported_and_parks_nothing() {
     let f = Fixture::one_merging_and_one_approved(2);

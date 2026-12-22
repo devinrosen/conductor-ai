@@ -189,6 +189,16 @@ pub(crate) fn resource_wait(
             .and_then(|e| e.item.pr_number);
         return Some(ResourceWait::merge_of(after.label(), pr));
     }
+    // A base check found that merging the new base conflicts (#4143): the item waits for its
+    // turn, whose merge run resolves the conflict with no person. After its own waits, before
+    // the queue-wide ones, as runkon orders its `base_conflict` wait.
+    if item.state.awaits_merge() {
+        if let Some(mark) = &item.base_conflict {
+            return Some(ResourceWait::BaseConflict {
+                files: mark.files.clone(),
+            });
+        }
+    }
     if let Some(merge) = &entry.waiting_for_merge {
         return Some(ResourceWait::merge_of(
             ticket_label(&merge.repo_slug, &merge.source_id),
@@ -337,6 +347,7 @@ mod tests {
             hold_ended: None,
             transient_retry_at: None,
             fix_from_note: None,
+            base_conflict: None,
         }
     }
 
@@ -714,6 +725,42 @@ mod tests {
         };
         assert_eq!(park_kind_at(&failed, now()), Some(ParkKind::Failed));
         assert_eq!(kind(&failed), Some(PersonRequestKind::Failed));
+    }
+
+    #[test]
+    fn an_item_whose_base_conflicts_waits_for_its_turn_and_needs_no_person() {
+        let marked = QueueItem {
+            base_conflict: Some(crate::queue::ItemBaseConflict {
+                files: vec!["a.rs".into(), "b.rs".into()],
+                since: "2026-12-16T11:00:00+00:00".into(),
+            }),
+            ..item("c", "1", QueueState::Approved)
+        };
+        assert_eq!(park_kind_at(&marked, now()), None);
+        assert_eq!(marked.shown_state(), "approved");
+        assert_eq!(request(&marked), None, "its merge run resolves it");
+        let wait = resource(&[entry(marked.clone())], &running(), "c");
+        assert_eq!(
+            wait,
+            Some(ResourceWait::BaseConflict {
+                files: vec!["a.rs".into(), "b.rs".into()]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Wait::Resource(wait.unwrap())).unwrap()["resource"],
+            serde_json::json!({"kind": "base_conflict", "files": ["a.rs", "b.rs"]})
+        );
+        // Without the mark it waits as any approved item does.
+        let clean = QueueItem {
+            base_conflict: None,
+            ..marked
+        };
+        assert_ne!(
+            resource(&[entry(clean)], &running(), "c"),
+            Some(ResourceWait::BaseConflict {
+                files: vec!["a.rs".into(), "b.rs".into()]
+            })
+        );
     }
 
     #[test]

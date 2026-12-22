@@ -275,6 +275,14 @@ fn remap(
     // before that run completes.
     mapped.payload.base_to_prepare =
         item.payload.base_to_prepare || retried_into_prepare(item, &mapped);
+    // runkon's base-conflict mark is the host's (#4143): a command keeps it, as it was, unless
+    // it took the item out of its park, which a person's retry does once the conflict's merge
+    // run failed; that run's reason names the files already.
+    mapped.base_conflict = if item.park.is_some() && mapped.park.is_none() {
+        None
+    } else {
+        item.base_conflict.clone()
+    };
     Ok(RunkonItem {
         position: item.position,
         claim: item.claim.clone(),

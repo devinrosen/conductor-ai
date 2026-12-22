@@ -1062,18 +1062,43 @@ the runner checks the other PRs on that base before their turn (#3934).
   fraction of a test run. `verify-and-merge` still runs everything at the item's turn. The log
   is `queue-base-check.log` in the worktree's git directory. There is no time limit: a cold
   `target/` takes a while, and only that base's merges wait meanwhile.
-- **A conflict or a failed build** resets the merge (nothing is pushed).
+- **A conflict or a failed build** resets the merge (nothing is pushed). The check tells the two
+  apart: a conflict comes with its files, a failed build with its first compiler errors.
   - A `prepared` item goes back to `approved` and then `preparing`, with a new `prepare-merge`
     run, which resolves the conflict or fixes the build. No person is asked and nothing is
     parked; the runner logs `<label> goes back to prepare: after a merge into <base>: …`. The
     send-backs count with those of `merge-prepared`: after 3 in a row (`MAX_PREPARE_AGAIN`) the
     next failed check fails the item from the merge for a person, with `it was sent back 3 times
     in a row` in its reason. A new ticket run starts the count over.
-  - Any other item (`approved`, not yet preparing) fails from the merge, with the conflicting
-    files or the first compiler errors, before its turn:
-    `after a merge into <base>: merging origin/<base> conflicts in a.rs`. Its dependents wait,
-    and `queue retry` runs its `prepare-merge` (or `verify-and-merge`), which resolves a conflict
-    and tries one fix.
+  - **A conflict** on any other item (`approved`, not yet preparing) doesn't fail it (#4143). The
+    runner marks the item with the conflicting files (runkon's base-conflict mark) and leaves it
+    in its place: no park, no notice, no person. Its dependents wait, because it hasn't merged.
+    At its turn its merge run (`verify-and-merge`, or `prepare-merge` in a repo with
+    `merge-prepared`) resolves the conflict as for any
+    [conflict at the start](workflow/verify-and-merge.md#a-conflict-at-the-start): the
+    `resolve-base-merge` agent, a push, a review of the result, the checks, then the merge. The
+    runner logs `<label>: after a merge into <base>: merging origin/<base> conflicts in a.rs; its
+    merge run resolves it at its turn`. While the item waits, `queue status` shows it as:
+
+    | `queue status` | |
+    |---|---|
+    | STATE | `approved` |
+    | `wait` | `{"resource": {"kind": "base_conflict", "files": ["a.rs"]}}` |
+    | `needs_person` | false, with no `person_request` |
+    | `display` | stage `approved`, icon `clock` |
+    | WAITS ON | `base conflict in a.rs: resolved at its turn` |
+
+    The mark goes when that merge run ends, whatever its end, or when a later base check merges
+    the base cleanly. A person is asked only when the run fails: the agent can't resolve the
+    conflict, the review of the result has a blocking finding, or a check fails. The item then
+    fails from the merge with the run's reason, followed by
+    `; before its turn, merging origin/<base> conflicted in a.rs`. A person's `queue retry`
+    drops the mark with the park; any other command keeps it.
+  - **A failed build** on any other item (`approved`, not yet preparing) fails it from the merge,
+    with the first compiler errors, before its turn, as before:
+    ``after a merge into <base>: the build (`<command>`) fails after merging origin/<base>: …``.
+    Its dependents wait, and `queue retry` runs its `prepare-merge` (or `verify-and-merge`),
+    which tries one fix.
   - **No retry loop.** An item sent back to prepare, by a check or by `merge-prepared`, or
     retried from a park in the merge lane into `prepare`, isn't checked or failed by any base
     check until its `prepare-merge` run completes: the conflict is that run's to resolve, also when
@@ -1438,6 +1463,10 @@ second try failed for another reason).
 
 The count and the time are kept in the runkon item's payload (`transient_retries`,
 `transient_retry_at`), so they needed no migration.
+
+The other wait that needs no person while an item stays in its place is `base_conflict`, with the
+files of a conflict a base check found: the item's own merge run resolves it at its turn
+([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
 
 ### Retry after another item, and being fixed
 

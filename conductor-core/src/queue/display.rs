@@ -281,6 +281,8 @@ fn tone(e: &StatusEntry, stage: QueueStage) -> DisplayTone {
 fn icon(e: &StatusEntry, stage: QueueStage) -> DisplayIcon {
     match &e.wait {
         Some(Wait::Resource(ResourceWait::TransientRetry { .. })) => DisplayIcon::Clock,
+        // Its turn comes, and its merge run resolves the conflict (#4143).
+        Some(Wait::Resource(ResourceWait::BaseConflict { .. })) => DisplayIcon::Clock,
         Some(Wait::Resource(ResourceWait::Slot { .. })) => DisplayIcon::Pool,
         Some(Wait::Resource(ResourceWait::Usage { .. })) => DisplayIcon::Gauge,
         Some(Wait::Resource(ResourceWait::Blocker { .. } | ResourceWait::Merge { .. })) => {
@@ -330,6 +332,12 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         )
     } else if let Some(s) = &e.waiting_for_slot {
         s.describe()
+    } else if let Some(Wait::Resource(ResourceWait::BaseConflict { files })) = &e.wait {
+        // A base check found it (#4143); its own merge run resolves it, not a person.
+        format!(
+            "base conflict in {}: resolved at its turn",
+            files.join(", ")
+        )
     } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
         // An item the pause holds (#4040): ready, pending, or approved while merges wait.
         "the queue pause (`conductor queue resume`)".to_string()
@@ -500,6 +508,7 @@ mod tests {
             hold_ended: None,
             transient_retry_at: None,
             fix_from_note: None,
+            base_conflict: None,
         }
     }
 
@@ -847,6 +856,22 @@ mod tests {
         i.prepare_run_id = None;
         assert_eq!(i.run_ids(), ["TICKET", "MERGE"]);
         assert!(item(QueueState::Pending).run_ids().is_empty());
+    }
+
+    #[test]
+    fn a_base_conflict_shows_its_files_and_waits_its_turn() {
+        let mut e = entry(item(QueueState::Approved));
+        e.wait = Some(Wait::Resource(ResourceWait::BaseConflict {
+            files: vec!["a.rs".into(), "b.rs".into()],
+        }));
+        let d = display(&e);
+        assert_eq!(stage(&e), QueueStage::Approved);
+        assert_eq!(d.tone, QueueStage::Approved.tone());
+        assert_eq!(d.icon, DisplayIcon::Clock);
+        assert_eq!(
+            d.detail.as_deref(),
+            Some("base conflict in a.rs, b.rs: resolved at its turn")
+        );
     }
 
     #[test]
