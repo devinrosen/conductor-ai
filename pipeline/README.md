@@ -1461,6 +1461,9 @@ analyze-ux = ["repo=my-repo"]
 [path_crates]                   # default: empty. A change under a path runs these crates' tests too
 ".conductor/" = ["core", "cli"] # the key is a quoted, repo-relative directory or file
 
+[path_tests]                    # default: empty; conductor 0.39.0+. A change under a path runs only
+"pipeline/" = { cli = "binary(cli_tests)" } # this nextest filter for the crate, and no clippy
+
 [review]                        # detect-file-types.sh only
 code_extensions = ["swift", "py"] # default: rs ts tsx js css. Extensions without the dot; replaces the default
 code_names = ["Package.resolved"] # default: the root Cargo.toml and Cargo.lock. Exact file names, any directory
@@ -1547,7 +1550,7 @@ from the repo root, so a report-only check is written `… || true`. Every key i
   unchanged.
 - **precheck-tests** skips itself.
 
-`crates`, `clippy_args`, `[prebuild]`, `[features]` and `[path_crates]` are cargo-only:
+`crates`, `clippy_args`, `[prebuild]`, `[features]`, `[path_crates]` and `[path_tests]` are cargo-only:
 combining one with `[commands]` is an error naming the key. `conductor`, `templates` and
 `[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
 above exactly; the only commands that run on top of cargo are the `[[test_when]]` suites below.
@@ -1867,6 +1870,37 @@ matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-c
 `nextest.toml` limits every test's time, to all four crates. Without the table,
 crate selection is unchanged.
 
+`[path_tests]` (#4204, conductor 0.39.0 or later) is the narrower form: a path maps to a
+[nextest filter expression](https://nexte.st/docs/filtersets/) per crate, for the few tests that
+read it, instead of to the crates' whole suites. The key follows the `[path_crates]` rules
+(quoted, repo-relative, matches the path or anything under it); the value is an inline table, or
+a `[path_tests."<path>"]` sub-table, of crate name to a non-empty filter string:
+
+```toml
+[path_tests]
+".conductor/" = { core = "test(/^workflow::tests::replaceable_verify::/)", cli = "binary(cli_tests) & test(=reads_the_base)" }
+```
+
+A crate selected **only** through `[path_tests]` matches runs `cargo nextest run -p <crate> -E
+'<filter>'` (with its `[features]`) and no clippy, since none of its code changed; when several
+matched keys name the same crate their filters are joined as `(a) | (b)`. Anything else that
+selects the crate runs its whole suite and clippy as before: a changed file inside it,
+`Cargo.toml` or `Cargo.lock`, a `[path_crates]` match, an unknown diff or `VERIFY_CRATES`. So a
+PR that changes a pipeline script and one Rust file in `core` runs `core` whole and `cli`
+filtered. A filtered run uses `--no-tests=fail`, so a filter that selects no test (a renamed or
+deleted test) fails the crate's check with "the [path_tests] filter matched no tests" instead of
+passing with nothing run. The check keeps its name, `cargo nextest -p <crate>`, and its summary
+ends `(filtered: -E '<filter>')`, which the PR's Verification list shows. The flaky rerun skips a
+filtered crate. A key that is in both `[path_crates]` and `[path_tests]` is an error (keep it in
+one), as is a crate that isn't checked, and the table is cargo-only. Unit tests in a library run
+in the library's test binary, so filter them by module path (`test(/^queue::check::tests::/)`);
+an integration test file is `binary(<file stem>)`. To find a repo's tests that read a path,
+search the crates for `include_str!`/`include_bytes!` paths holding it and for
+`CARGO_MANIFEST_DIR` paths that go up to the repo root and into it; a test the filter misses is a
+test a change under that path no longer runs. A conductor older than 0.39.0 rejects the table as
+unknown, so turn it on only once every machine that runs verify has 0.39.0. conductor-ai's own
+list is in its `verify.toml`, commented out until then.
+
 `[review]` decides which changed files set `has_code_changes` (all the code reviewers) and
 `has_security_changes` (the security reviewer) in review-pr. Each list **replaces** its default
 rather than adding to it, so a Swift repo doesn't get `.rs` or `Cargo.lock` as code; a repo that
@@ -1946,7 +1980,8 @@ and the values the scripts see are unchanged. An unknown key or table, a value o
 type, an array element that isn't a string, a value holding a tab or newline, a TOML syntax
 error (an unclosed array, a duplicate key or table, an unquoted value) or a broken rule (an
 element `--` in `clippy_args`, a `[smoke_inputs]` entry that isn't `k=v`, a `[path_crates]`
-crate that `crates` leaves out, `[commands]` with a cargo-only key, the `[review]` mode
+or `[path_tests]` crate that `crates` leaves out, a key in both `[path_crates]` and
+`[path_tests]`, an empty `[path_tests]` filter, `[commands]` with a cargo-only key, the `[review]` mode
 combinations, an incomplete `[prebuild]`) is an error naming the file and line; it is never
 ignored. Without the file `vc_load` runs nothing.
 

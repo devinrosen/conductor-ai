@@ -5,8 +5,8 @@
 //! assignments `vc_load` in `.conductor/scripts/lib-verify-config.sh` evals, which replaced
 //! that library's awk parser. The file is real TOML read with the `toml` crate: the document
 //! is deserialized through serde into an ordered tree with the span of every key and array
-//! element ([`Raw`]), so `[features]`, `[smoke_inputs]` and `[path_crates]` keep their
-//! document order and every error names the file and line. The keys, their types and the
+//! element ([`Raw`]), so `[features]`, `[smoke_inputs]`, `[path_crates]` and `[path_tests]`
+//! keep their document order and every error names the file and line. The keys, their types and the
 //! rules between them are checked here, with the messages the bash parser gave:
 //!
 //! - an unknown key or table, a value of the wrong type, an array element that is not a
@@ -20,12 +20,16 @@
 //!   true or false, the only key; mode-neutral) and `[[test_pattern]]` (#3986: non-empty
 //!   `paths` of relative globs, a `pattern` regex that compiles and has a capture group, no
 //!   other key) and `[acceptance]` (#4194: `probe_copy`, repo-relative paths without `..`,
-//!   globs or `.git`, the only key; mode-neutral);
+//!   globs or `.git`, the only key; mode-neutral) and `[path_tests]` (#4204: relative path
+//!   keys, each an inline table or sub-table of crate name to a non-empty nextest filter
+//!   expression; cargo-only);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
 //!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
-//!   keys with it, an incomplete `[prebuild]`, and a `[path_crates]` crate missing from
-//!   `crates` when `crates` is set (without `crates`, membership needs `cargo metadata`, so
-//!   `vc_resolve_crates` checks it in bash).
+//!   keys with it, an incomplete `[prebuild]`, a `[path_crates]` or `[path_tests]` crate
+//!   missing from `crates` when `crates` is set (without `crates`, membership needs `cargo
+//!   metadata`, so `verify_plan::resolve_crates` checks it), and a path that is a key of both
+//!   `[path_crates]` and `[path_tests]` (#4204: it would mean both the whole suite and a
+//!   filtered run).
 //!
 //! The stage runner's keys (#4114), all mode-neutral and all defaulting to the behaviour before
 //! them: `[stages]` (`order`, a permutation of the four [`Stage`] names, and `timeout`, the
@@ -343,6 +347,17 @@ pub struct TestPattern {
     pub pattern: String,
 }
 
+/// A `[path_tests]` entry (#4204): a changed path under `key` runs only the tests each
+/// crate's nextest filter expression selects, without clippy, when nothing else selects that
+/// crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PathTests {
+    /// The path, without its trailing slash.
+    pub key: String,
+    /// `(crate, nextest filter expression)`, in document order.
+    pub filters: Vec<(String, String)>,
+}
+
 /// A loaded `verify.toml` with the defaults applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyConfig {
@@ -360,6 +375,9 @@ pub struct VerifyConfig {
     pub smoke_inputs: Vec<KeyList>,
     /// Keys without a trailing slash.
     pub path_crates: Vec<KeyList>,
+    /// `[path_tests]` (#4204), in document order, keys without a trailing slash. Not in
+    /// `to_shell`: only the Rust runner reads it.
+    pub path_tests: Vec<PathTests>,
     pub review: ReviewSettings,
     pub commands: Option<CommandSettings>,
     /// `[[test_when]]`, in document order. verify.sh reads them from the plan
@@ -386,6 +404,7 @@ impl Default for VerifyConfig {
             features: Vec::new(),
             smoke_inputs: Vec::new(),
             path_crates: Vec::new(),
+            path_tests: Vec::new(),
             review: ReviewSettings::default(),
             commands: None,
             test_when: Vec::new(),
@@ -440,6 +459,7 @@ pub fn parse_verify_config(
         have_prebuild: false,
         not_code_key: None,
         path_crate_lines: Vec::new(),
+        path_test_lines: Vec::new(),
     };
     for (key, value) in entries {
         b.top_entry(key, value)?;
@@ -789,6 +809,8 @@ struct Builder<'a> {
     not_code_key: Option<String>,
     /// Every `[path_crates]` entry: (path without its trailing slash, crate, offset).
     path_crate_lines: Vec<(String, String, usize)>,
+    /// Every `[path_tests]` crate: (path without its trailing slash, crate, offset).
+    path_test_lines: Vec<(String, String, usize)>,
 }
 
 const TABLES: &[&str] = &[
@@ -796,6 +818,7 @@ const TABLES: &[&str] = &[
     "features",
     "smoke_inputs",
     "path_crates",
+    "path_tests",
     "review",
     "commands",
     "fix",
@@ -834,7 +857,7 @@ impl Builder<'_> {
                         .src
                         .err_at(at, format!("`{name}` must be a [{name}] table")));
                 };
-                if matches!(t, "prebuild" | "features" | "path_crates") {
+                if matches!(t, "prebuild" | "features" | "path_crates" | "path_tests") {
                     self.cargo_only.get_or_insert_with(|| format!("[{name}]"));
                 }
                 match t {
@@ -846,6 +869,7 @@ impl Builder<'_> {
                     "stages" => self.stages(entries)?,
                     "flaky" => self.flaky(entries)?,
                     "output" => self.output(entries)?,
+                    "path_tests" => self.path_tests(entries)?,
                     _ => self.key_lists(t, entries)?,
                 }
             }
@@ -1364,6 +1388,71 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// `[path_tests]` (#4204): a relative path key, each an inline table or sub-table of crate
+    /// name to a non-empty nextest filter expression.
+    fn path_tests(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            if has_control(&name) {
+                return Err(self
+                    .src
+                    .err_at(at, "a value contains a tab or control character"));
+            }
+            if name.is_empty() || name.starts_with('/') {
+                return Err(self.src.err_at(
+                    at,
+                    "path_tests keys are paths relative to the repo root, not empty or absolute",
+                ));
+            }
+            let Raw::Table(crates) = value else {
+                return Err(self.src.err_at(
+                    at,
+                    format!(
+                        "`{name}` must be a table of crate name to nextest filter, like {{ my-crate = \"test(foo)\" }}"
+                    ),
+                ));
+            };
+            let path = name.strip_suffix('/').unwrap_or(&name).to_string();
+            let mut filters = Vec::new();
+            for (krate, filter) in crates {
+                let off = krate.span().start;
+                let krate = krate.into_inner();
+                if !chars_in(&krate, "_-") {
+                    return Err(self.src.err_at(
+                        off,
+                        format!(
+                            "path_tests crates are crate names (letters, digits, _ and - only), got `{krate}`"
+                        ),
+                    ));
+                }
+                let Raw::Str(filter) = filter else {
+                    return Err(self.src.err_at(
+                        off,
+                        format!(
+                            "[path_tests] \"{path}\" `{krate}` must be a nextest filter expression string"
+                        ),
+                    ));
+                };
+                if has_control(&filter) {
+                    return Err(self
+                        .src
+                        .err_at(off, "a value contains a tab or control character"));
+                }
+                if filter.trim().is_empty() {
+                    return Err(self.src.err_at(
+                        off,
+                        format!("[path_tests] \"{path}\" `{krate}` must not hold an empty filter"),
+                    ));
+                }
+                self.path_test_lines.push((path.clone(), krate.clone(), off));
+                filters.push((krate, filter));
+            }
+            self.cfg.path_tests.push(PathTests { key: path, filters });
+        }
+        Ok(())
+    }
+
     fn unknown_key(&self, at: usize, name: &str, table: &str) -> VerifyConfigError {
         self.src
             .err_at(at, format!("unknown key `{name}` in [{table}]"))
@@ -1486,6 +1575,31 @@ impl Builder<'_> {
                         ),
                     ));
                 }
+            }
+            for (path, krate, off) in &self.path_test_lines {
+                if !crates.contains(krate) {
+                    return Err(src.err_at(
+                        *off,
+                        format!(
+                            "[path_tests] \"{path}\" lists `{krate}`, which is not a checked crate (checked: {})",
+                            crates.join(" ")
+                        ),
+                    ));
+                }
+            }
+        }
+        for t in &self.cfg.path_tests {
+            if self.cfg.path_crates.iter().any(|l| l.key == t.key) {
+                let message = format!(
+                    "\"{}\" is a key of both [path_crates] and [path_tests]; keep it in one ([path_crates] runs the crates' whole suites, [path_tests] only the filtered tests)",
+                    t.key
+                );
+                return Err(
+                    match self.path_test_lines.iter().find(|(p, _, _)| *p == t.key) {
+                        Some((_, _, off)) => src.err_at(*off, message),
+                        None => src.err(message),
+                    },
+                );
             }
         }
         Ok(self.cfg)

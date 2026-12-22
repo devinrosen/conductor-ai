@@ -871,3 +871,47 @@ fn record_result_refuses_json_that_misses_the_schema() {
     let err = super::record_result(dir.path(), "{}", None, Some("verify"), false).unwrap_err();
     assert!(err.contains("verify"), "{err}");
 }
+
+// --- [path_tests] (#4204) -----------------------------------------------------------------
+
+#[test]
+fn nextest_args_add_the_filter_and_fail_an_empty_selection() {
+    let feats = vec!["--features".to_string(), "x".to_string()];
+    assert_eq!(
+        super::nextest_args("core", None, feats.clone()),
+        vec![
+            "nextest",
+            "run",
+            "-p",
+            "core",
+            "--no-fail-fast",
+            "--no-tests=pass",
+            "--features",
+            "x"
+        ]
+    );
+    assert_eq!(
+        super::nextest_args("core", Some("test(a) | binary(b)"), feats),
+        vec![
+            "nextest",
+            "run",
+            "-p",
+            "core",
+            "--no-fail-fast",
+            "--no-tests=fail",
+            "--features",
+            "x",
+            "-E",
+            "test(a) | binary(b)"
+        ]
+    );
+}
+
+#[test]
+fn filtered_summary_names_the_filter() {
+    assert_eq!(super::filtered_summary("12 passed", None), "12 passed");
+    assert_eq!(
+        super::filtered_summary("12 passed", Some("binary(cli_tests)")),
+        "12 passed (filtered: -E 'binary(cli_tests)')"
+    );
+}

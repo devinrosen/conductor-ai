@@ -884,6 +884,77 @@ assert_marker has_failures
 assert_context_contains "not a checked crate"
 unset REPO_CONFIG
 
+# --- [path_tests] (#4204) --------------------------------------------------------
+# alpha and beta, each with a filter for .conductor/: a crate selected only through
+# [path_tests] runs its filter and no clippy; one whose own files changed runs whole.
+PT_CONFIG='crates = ["alpha", "beta"]
+
+[path_tests]
+".conductor/" = { alpha = "test(reads_pipeline)", beta = "binary(cli_tests) | binary(queue_contract)" }'
+no_clippy_for() {
+  if grep -E -- "^clippy -p $1( |$)" "$STUB_DIR/calls" >/dev/null 2>&1; then fail "clippy ran on $1: $(cat "$STUB_DIR/calls")"; fi
+}
+
+case_begin "path_tests: a pipeline-only change runs each crate's filter, no clippy, and records the filter"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p alpha --no-fail-fast --no-tests=fail -E test(reads_pipeline)" || fail "alpha filtered call: $(cat "$STUB_DIR/calls")"
+has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+if grep -E -- '^clippy ' "$STUB_DIR/calls" >/dev/null 2>&1; then fail "clippy ran: $(cat "$STUB_DIR/calls")"; fi
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | endswith("(filtered: -E '"'"'test(reads_pipeline)'"'"')")'
+assert_jq '[.checks[] | select(.name == "cargo nextest -p beta") | .summary][0] | endswith("(filtered: -E '"'"'binary(cli_tests) | binary(queue_contract)'"'"')")'
+assert_jq '[.checks[] | select(.name | startswith("cargo clippy"))] | length == 0'
+unset REPO_CONFIG
+
+case_begin "path_tests: a pipeline file and a Rust file in one crate run that crate whole with clippy"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "alpha whole-suite call: $(cat "$STUB_DIR/calls")"
+has_call "clippy -p alpha --all-targets -- -D warnings" || fail "alpha clippy: $(cat "$STUB_DIR/calls")"
+if grep -F -- "nextest run -p alpha" "$STUB_DIR/calls" | grep -F -- " -E " >/dev/null; then fail "alpha ran filtered: $(cat "$STUB_DIR/calls")"; fi
+has_call "nextest run -p beta --no-fail-fast --no-tests=fail -E binary(cli_tests) | binary(queue_contract)" || fail "beta filtered call: $(cat "$STUB_DIR/calls")"
+no_clippy_for beta
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .summary][0] | contains("filtered") | not'
+unset REPO_CONFIG
+
+case_begin "path_tests: a filter that matches no tests fails the crate's check"
+REPO_CONFIG="$PT_CONFIG"
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+touch "$STUB_DIR/empty_filter"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "cargo nextest -p alpha") | .status][0] == "fail"'
+assert_context_contains "matched no tests"
+unset REPO_CONFIG
+
+case_begin "path_tests: a key in both [path_crates] and [path_tests] fails as a config error"
+REPO_CONFIG='crates = ["alpha"]
+
+[path_crates]
+".conductor/" = ["alpha"]
+
+[path_tests]
+".conductor" = { alpha = "test(a)" }'
+new_repo "$PASSING"
+printf 'alpha crates/alpha\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/x.sh "echo x" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.checks[0].name == "verify config" and (.checks | length) == 1'
+assert_context_contains "is a key of both [path_crates] and [path_tests]"
+unset REPO_CONFIG
+
 case_begin "config: clippy_args reach clippy before the -- and not nextest"
 REPO_CONFIG='crates = ["beta"]
 clippy_args = ["--all-features"]'
