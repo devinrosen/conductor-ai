@@ -83,7 +83,7 @@
           "repo_slug": "alpha",
           "resume_from_step": null,
           "sign_off": null,
-          "state": "gated",
+          "state": "running",
           "ticket_id": "<ticket alpha#7>",
           "ticket_source_id": "7",
           "ticket_title": "alpha ticket 7",
