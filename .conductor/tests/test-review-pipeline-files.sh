@@ -88,12 +88,12 @@ $path"
     next=""
     while IFS= read -r path; do
       [ -n "$path" ] || continue
-      if printf '%s\n' "$seen" | grep -qxF "$path"; then continue; fi
+      if grep -qxF "$path" <<< "$seen"; then continue; fi
       seen="$seen
 $path"
       while IFS= read -r ref; do
         [ -n "$ref" ] || continue
-        if ! printf '%s\n' "$out" | cut -f1 | grep -qxF "$ref"; then
+        if ! grep -qxF "$ref" <<< "$(cut -f1 <<< "$out")"; then
           out="$out
 $ref	$path"
         fi
