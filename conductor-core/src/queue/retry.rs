@@ -58,6 +58,12 @@ pub enum RetryAction {
 }
 
 impl RetryAction {
+    /// Whether the action continues the merge lane as `merge_again` does (#4251): the item goes
+    /// back to `approved` on its own worktree, which needs no base sync first.
+    pub fn continues_merge(self) -> bool {
+        matches!(self, RetryAction::MergeAgain | RetryAction::FixFromNote)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             RetryAction::MergeAgain => "merge_again",
@@ -298,10 +304,7 @@ impl RetryOutcome {
         let Some(after) = &self.after else {
             return format!("Retrying {label}: {what}.{follow_up}");
         };
-        let base_sync = if matches!(
-            self.action,
-            RetryAction::MergeAgain | RetryAction::FixFromNote
-        ) {
+        let base_sync = if self.action.continues_merge() {
             ""
         } else {
             " Its worktree gets the new base first."
@@ -448,6 +451,14 @@ pub struct GateNote {
     pub note: String,
 }
 
+/// The run whose tree holds `item`'s rejected gate: its `prepare-merge` run, or a repo without
+/// that, its `verify-and-merge` run.
+fn gate_tree_run(item: &QueueItem) -> Option<&str> {
+    item.prepare_run_id
+        .as_deref()
+        .or(item.merge_run_id.as_deref())
+}
+
 /// The note of the `human_review` gate a person rejected in `item`'s last merge run, when the
 /// merge lane parked it for that rejection and the note isn't blank. Only reads.
 pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<GateNote>> {
@@ -460,11 +471,7 @@ pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<
         return Ok(None);
     }
     // The gate is in `prepare-merge`; a repo without it has it under `verify-and-merge`.
-    let Some(run_id) = item
-        .prepare_run_id
-        .as_deref()
-        .or(item.merge_run_id.as_deref())
-    else {
+    let Some(run_id) = gate_tree_run(item) else {
         return Ok(None);
     };
     gate_note_in(conn, run_id)
@@ -872,11 +879,9 @@ fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
         }
         RetryAction::FixFromNote => {
             // The run whose tree holds the gate, read before the merge run is forgotten.
-            item.fix_from_note = item
-                .prepare_run_id
-                .clone()
-                .or_else(|| item.merge_run_id.clone())
-                .map(|run_id| super::FixFromNote { run_id });
+            item.fix_from_note = gate_tree_run(item).map(|run_id| super::FixFromNote {
+                run_id: run_id.to_string(),
+            });
             item.state = QueueState::Approved;
             item.merge_run_id = None;
         }

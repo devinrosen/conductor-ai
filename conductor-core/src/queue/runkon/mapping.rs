@@ -463,10 +463,17 @@ fn in_prepare(item: &QueueItem) -> bool {
 /// The phase a retry of `item` with `action` runs. A merge again of an item parked during prepare
 /// prepares it again.
 fn action_phase(action: RetryAction, item: &QueueItem) -> &'static str {
+    if action.continues_merge() {
+        return if in_prepare(item) {
+            PREPARE_PHASE
+        } else {
+            MERGE_PHASE
+        };
+    }
     match action {
-        RetryAction::MergeAgain | RetryAction::FixFromNote if in_prepare(item) => PREPARE_PHASE,
-        RetryAction::MergeAgain | RetryAction::FixFromNote => MERGE_PHASE,
         RetryAction::CheckAgain => CHECK_PHASE,
+        // Handled above; listed so a new action must choose a phase.
+        RetryAction::MergeAgain | RetryAction::FixFromNote => MERGE_PHASE,
         RetryAction::Resume | RetryAction::StartOver | RetryAction::CloseAsFixed => RUN_PHASE,
     }
 }
