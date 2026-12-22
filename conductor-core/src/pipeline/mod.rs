@@ -24,6 +24,7 @@ pub mod smoke;
 pub mod text_scrub;
 pub mod verify_config;
 pub mod verify_plan;
+pub mod verify_run;
 
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
@@ -84,13 +85,14 @@ pub use review_state::{
 };
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
-    load_verify_config, parse_verify_config, TestPattern, VerifyConfig, VerifyConfigError,
-    VERIFY_CONFIG_PATH,
+    load_verify_config, parse_verify_config, ReaderKind, Stage, TestPattern, VerifyConfig,
+    VerifyConfigError, VERIFY_CONFIG_PATH,
 };
 pub use verify_plan::{
-    changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, workflow_index,
-    CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
+    changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, stage_of,
+    workflow_index, CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
 };
+pub use verify_run::{run_verify, VerifyOptions, VerifyOutcome};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};

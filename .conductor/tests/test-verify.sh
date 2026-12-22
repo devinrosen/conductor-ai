@@ -180,7 +180,13 @@ touch "$STUB_DIR/fail_build"
 commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "fail" "$(build_status)" "build status"
-assert_eq "pass" "$(check_status)" "check status"
+# Wanted difference (#4114, "the run stops at the first failed stage"): the script tests are in
+# the test stage, which a run of every stage no longer reaches after a failed build. They still
+# run after a failed build when the test stage runs on its own.
+assert_eq "none" "$(check_status)" "check status"
+assert_jq '[.stages[] | .status] == ["fail", "not_run", "not_run", "not_run"]'
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
+assert_eq "pass" "$(check_status)" "check status (--stage test)"
 
 smoke_status() { # status of the workflow smokes check, or "none"
   flow_output | jq -r '[.checks[] | select(.name == "workflow smokes") | .status][0] // "none"'
@@ -226,7 +232,13 @@ new_repo "$PASSING"
 touch "$STUB_DIR/fail_build"
 commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "skipped" "$(smoke_status)" "smokes status"
+# Wanted difference (#4114, "the run stops at the first failed stage"): a run of every stage
+# stops at the failed build, so the smokes aren't recorded; the test stage on its own, after
+# the failed build stage for the same commit, records them as skipped, as before.
+assert_eq "none" "$(smoke_status)" "smokes status"
+assert_jq '.smokes == []'
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
+assert_eq "skipped" "$(smoke_status)" "smokes status (--stage test)"
 assert_jq '.smokes == []'
 
 case_begin "a .wf change smokes the workflows that call it, with the plan's reasons"
@@ -266,19 +278,51 @@ commit_file "$repo" README.md "hi" change
 OLD_CONDUCTOR=$(scratch_dir)
 cat > "$OLD_CONDUCTOR/conductor" <<SHIM
 #!/usr/bin/env bash
-case "\$2" in verify-plan) echo "error: unrecognized subcommand 'verify-plan'" >&2; exit 2 ;; esac
+case "\$2" in verify | verify-plan) echo "error: unrecognized subcommand '\$2'" >&2; exit 2 ;; esac
 exec "${VERIFY_CONFIG_CONDUCTOR:?run.sh sets it}" "\$@"
 SHIM
 chmod +x "$OLD_CONDUCTOR/conductor"
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR/conductor"
 assert_exit 0
-assert_no_markers
-assert_stderr_contains "has no \`pipeline verify-plan\`"
-assert_stderr_contains "checking everything"
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "pass" "$(check_status)" "script tests status"
-assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
+# #4114: a conductor without `pipeline verify` (older than 0.38.0) runs verify-legacy.sh, the
+# shell verify, which is the one that calls verify-plan. The pipeline base leaves it out: there
+# the result is one failing `verify runner` check.
+if [ -f "$SCRIPTS/verify-legacy.sh" ]; then
+  assert_no_markers
+  assert_stderr_contains "has no \`pipeline verify\` (conductor older than 0.38.0); running"
+  assert_stderr_contains "has no \`pipeline verify-plan\`"
+  assert_stderr_contains "checking everything"
+  assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
+  assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+  assert_eq "pass" "$(check_status)" "script tests status"
+  assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
+else
+  assert_marker has_failures
+  assert_jq '[.checks[] | select(.name == "verify runner")][0].status == "fail"'
+  assert_context_contains "install conductor 0.38.0 or later"
+fi
+
+case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
+new_repo "$PASSING"
+BROKEN_CONDUCTOR=$(scratch_dir)
+cat > "$BROKEN_CONDUCTOR/conductor" <<'SHIM'
+#!/usr/bin/env bash
+echo "error: database schema is newer than this binary" >&2
+exit 1
+SHIM
+chmod +x "$BROKEN_CONDUCTOR/conductor"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$BROKEN_CONDUCTOR/conductor"
+assert_exit 0
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("database schema is newer")'
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("older than 0.38.0") | not'
+
+case_begin "a missing conductor binary is named in the verify runner check"
+new_repo "$PASSING"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="/nonexistent/no-such-conductor"
+assert_exit 0
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "verify runner")][0].summary | contains("/nonexistent/no-such-conductor") and contains("was not found")'
 
 # --- the real database (#3469) -------------------------------------------------
 
@@ -291,7 +335,11 @@ before=$(cksum < "$home/conductor.db")
 run_script verify.sh FEATURE_BASE_BRANCH=main CONDUCTOR_HOME="$home" CONDUCTOR_DB_PATH="$home/conductor.db"
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "$home" "$(cut -d'|' -f1 < "$STUB_DIR/validate_env")" "CONDUCTOR_HOME for validate"
-assert_eq "$home/conductor.db" "$(cut -d'|' -f2 < "$STUB_DIR/validate_env")" "CONDUCTOR_DB_PATH for validate"
+# Every conductor binary drops a CONDUCTOR_DB_PATH that is just CONDUCTOR_HOME's own database
+# (drop_redundant_db_path_env), so validate gets either the path or nothing: the same database.
+db_seen=$(cut -d'|' -f2 < "$STUB_DIR/validate_env")
+[ "$db_seen" = "$home/conductor.db" ] || [ "$db_seen" = unset ] \
+  || fail "CONDUCTOR_DB_PATH for validate: expected [$home/conductor.db] or unset, got [$db_seen]"
 assert_eq "89" "$(sqlite3 -readonly "$home/conductor.db" "SELECT value FROM _conductor_meta WHERE key = 'schema_version'")" "schema_version"
 assert_eq "$before" "$(cksum < "$home/conductor.db")" "database file checksum"
 assert_jq '[.checks[] | select(.name == "conductor database schema")] | length == 0'
@@ -961,8 +1009,9 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_exit 0
 assert_no_markers
 assert_jq '.passed == true and .failures == [] and .failure_count == 0 and .leaky == []'
-assert_eq '["build","test: cmd-ok unit","test: cmd-ok ui","lint: cmd-ok lint"]' "$(check_names)" "checks"
-assert_eq "build,unit,ui,lint" "$(cmds_run)" "commands run"
+# Wanted difference (#4114, "the order of the checks"): grouped by stage, build, lint, test.
+assert_eq '["build","lint: cmd-ok lint","test: cmd-ok unit","test: cmd-ok ui"]' "$(check_names)" "checks"
+assert_eq "build,lint,unit,ui" "$(cmds_run)" "commands run"
 no_cargo_calls
 
 case_begin "commands: a failing test command fails with its command, error lines and check name"
@@ -990,10 +1039,17 @@ commit_file "$repo" Sources/App.swift "let x = 1" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_marker has_failures
 assert_jq '[.checks[] | select(.name == "build")][0].status == "fail"'
+assert_jq '.failures == ["build"]'
+# Wanted difference (#4114, "the run stops at the first failed stage"): a run of every stage
+# stops at the failed build stage. The test and lint stages, run on their own after it, skip
+# the tests and still run lint, as before.
+assert_jq '[.checks[].name] == ["build"]'
+assert_eq "build" "$(cmds_run)" "commands run"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
 assert_jq '[.checks[] | select(.name == "test: cmd-ok unit")][0] | .status == "skipped" and .summary == "not run: build failed"'
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=lint
 assert_jq '[.checks[] | select(.name == "lint: cmd-ok lint")][0].status == "pass"'
 assert_eq "build,lint" "$(cmds_run)" "commands run"
-assert_jq '.failures == ["build"]'
 
 case_begin "fix checks: a failing verify carries the commands fix-verify may run (#3990)"
 cmd_repo '[commands]
@@ -1231,6 +1287,10 @@ commit_file "$repo" ui/LoginTests.swift "let t = 1" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_marker has_failures
 assert_eq "fail" "$(build_status)" "build status"
+# Wanted difference (#4114, "the run stops at the first failed stage"): the entry is in the
+# test stage, which a run of every stage doesn't reach; the test stage on its own skips it.
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")] == []'
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_STAGE=test
 assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "skipped" and .summary == "not run: cargo build failed"'
 assert_eq "" "$(tw_calls)" "test_when runs"
 
@@ -1272,8 +1332,10 @@ assert_exit 0
 assert_no_markers
 assert_jq 'all(.checks[]; (.seconds | type) == "number" and .seconds >= 0)'
 assert_jq '[.checks[] | select(.name == "cargo build")][0].seconds >= 1'
-assert_jq '.context | test("^PASS: cargo build \\([0-9]+ s\\), cargo nextest -p conductor-core \\([0-9]+ s\\), ")'
-assert_jq '.context | test("cargo fmt \\([0-9]+ s\\)\\.$")'
+# Wanted difference (#4114, "the order of the checks"): build, then lint (fmt, clippy), then
+# the tests.
+assert_jq '.context | test("^PASS: cargo build \\([0-9]+ s\\), cargo fmt \\([0-9]+ s\\), ")'
+assert_jq '.context | test("cargo nextest -p conductor-core \\([0-9]+ s\\)\\.$")'
 
 case_begin "times: a failed build's header shows its time; skips have 0 and the signature keeps bare names"
 new_repo "$PASSING"
@@ -1282,9 +1344,12 @@ commit_file "$repo" conductor-core/src/lib.rs "pub fn t() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_marker has_failures
 assert_jq '.context | test("\\[cargo build \\([0-9]+ s\\)\\] build failed")'
-assert_jq '[.checks[] | select(.status == "skipped") | .seconds] | length > 0 and all(. == 0)'
 assert_jq '.failures | length > 0 and all(startswith("cargo build: ") or . == "cargo build")'
 assert_jq '.failures | all(test("\\([0-9]+ s\\)") | not)'
+# Wanted difference (#4114, "the run stops at the first failed stage"): the checks the failed
+# build skips are in the test stage, so the skips are recorded by the test stage on its own.
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core VERIFY_STAGE=test
+assert_jq '[.checks[] | select(.status == "skipped") | .seconds] | length > 0 and all(. == 0)'
 
 case_begin "load_at_start: read from the load file"
 new_repo "$PASSING"

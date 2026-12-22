@@ -1479,6 +1479,20 @@ probe_copy = ["target"]         # default: none. Build output copied into a prob
 [[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
 paths = ["**/*.kt"]             # path globs (below); the files the pattern applies to
 pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the test name
+
+[stages]                        # verify's stages (conductor 0.38.0+, below)
+order = ["build", "lint", "test", "device"] # default. A run of every stage takes this order
+timeout = 1800                  # default: none. Seconds every command may run before it is ended
+
+[flaky]                         # the rerun of the tests a change adds or edits (cargo mode)
+enabled = true                  # default: true
+reruns = 5                      # default: 5 (1 to 100). VERIFY_RERUNS wins
+max_tests = 50                  # default: 50. More changed tests than this skips the rerun. VERIFY_RERUN_MAX_TESTS wins
+budget_secs = 120               # default: 120. No new rerun starts after this. VERIFY_RERUN_BUDGET wins
+
+[output]                        # the size of verify's result
+context_chars = 6000            # default: 6000. The FAIL part of the context is cut to this
+max_failures = 200              # default: 200. `failures` keeps this many; `failure_count` counts them all
 ```
 
 A repo that isn't built with cargo declares its commands instead (#3625):
@@ -1492,15 +1506,34 @@ lint = [
   "swift package plugin --allow-writing-to-package-directory swiftlint lint || true",
 ]
 fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]
+device = ["xcodebuild test -scheme AppUITests -destination 'platform=iOS Simulator,name=iPhone 16'"]
 ```
+
+A `build`, `test`, `lint` or `device` command can also be an inline table, to choose how its
+output is read and how long it may run (conductor 0.38.0+):
+
+```toml
+test = [{ run = "go test ./...", reader = "exit-code", timeout = 600 }]
+```
+
+`reader` is `nextest` (nextest's statuses, `Summary` line, LEAK lines and panics), `cargo`
+(rustc and clippy `error:` headers with their locations) or `exit-code`, the default for a
+configured command (the error-like lines and the failing test names a known runner printed).
+A reader that finds nothing it knows in a failing command's output falls back to `exit-code`
+and says so in the detail: `reader cargo could not read the output; read by exit code`.
+`timeout` is in seconds and wins over `[stages] timeout`; a command that runs out of time has its
+process group ended (SIGTERM, then SIGKILL 5 s later) and fails as `timed out after N s`.
 
 With a `[commands]` table the repo needs no `Cargo.toml`, and each command runs with `bash -c`
 from the repo root, so a report-only check is written `… || true`. Every key is optional:
 
 - **verify** runs the commands when a changed file is outside `.conductor/` and isn't Markdown
-  (a failed diff runs them too): `build` first as check `build`, then each `test` command as
-  `test: <command>` (skipped when the build failed), then each `lint` command as
-  `lint: <command>` (run even after a failed build). Check names are cut to 60 characters and
+  (a failed diff runs them too), by stage ([below](#verifys-stages-stages-flaky-and-output)):
+  `build` as check `build`, each `lint` command as `lint: <command>`, each `test` command as
+  `test: <command>`, and each `device` command as `device: <command>`. A run of every stage
+  stops at the first stage that fails, so a failed build runs no lint or tests; the `test` or
+  `device` stage run on its own after a failed `build` stage for the same commit records its
+  commands as skipped, `not run: build failed`. Check names are cut to 60 characters and
   numbered when two would match. A failure reports `Command:` with the full command and its
   first error-like lines (or the log's tail), and its failure signature entry is the check name.
   There is no flaky-test rerun and no `cargo fmt` check. `conductor workflow validate`, the
@@ -1538,9 +1571,11 @@ repeat = 3                      # default 1
   something else. A matching entry also keeps verify from skipping a PR that changes nothing
   else it checks (a `.md` file or a script under `.conductor/` the globs name). When the
   changed files can't be listed, every entry runs.
-- **How it runs.** In both modes, after the mode's own checks (the `test` and `lint` commands,
-  or nextest and clippy) and before `workflow validate`, as check `test_when: <run>` (cut to 60
-  characters and numbered like the command checks). It runs with `bash -c` from the repo root,
+- **How it runs.** In the `test` stage, after the mode's own tests (the `test` commands, or
+  nextest and the flaky rerun) and before the smokes, as check `test_when: <run>` (cut to 60
+  characters and numbered like the command checks). An entry with `stage = "device"` runs in
+  the `device` stage instead (conductor 0.38.0+); `stage` takes only `test` and `device`.
+  `reader` and `timeout` work as on a `[commands]` command; the default reader is `exit-code`. It runs with `bash -c` from the repo root,
   with `FEATURE_BASE_BRANCH` in its environment so a script can scope its own run, up to
   `repeat` times, and stops at the first failure. A failure in any run fails verify like any
   other check, with that run's `Command:`, a `Failing tests:` line and its error lines, and the
@@ -1932,9 +1967,9 @@ installed `conductor`) and exports it as `VERIFY_CONFIG_CONDUCTOR`; a repo whose
 tests load a `verify.toml` needs conductor 0.29.0 or later on its CI's `PATH`
 ([below](#running-the-repos-fixture-tests-in-ci)).
 
-Which checks verify runs is decided by `conductor pipeline verify-plan` (#3706; conductor-core's
-`pipeline::verify_plan`), which `verify.sh` calls once through `vc_plan`, with the same parser
-command as `vc_load` (never the file's `conductor` key). It reads the diff against the merge base
+Which checks verify runs is decided by conductor-core's `pipeline::verify_plan` (#3706), which
+`conductor pipeline verify` calls in-process (#4114) and `conductor pipeline verify-plan` prints
+for other callers. It reads the diff against the merge base
 with `--base` (default `$FEATURE_BASE_BRANCH`, else `main`) plus the untracked files, or
 `--paths FILE` (`-` for stdin), loads `verify.toml` (`--file`), resolves the crates with
 `cargo metadata` (none in command mode) and the workflow call lines of
@@ -1957,8 +1992,112 @@ metacharacters in its name matches only literally. `--smokes-only` prints just `
 `SMOKE_PLAN`). It also passes each `k=v` line of the env var `SMOKE_INPUTS` as `--input` to
 every smoke, after the `[smoke_inputs]` rows; a key those rows set for the workflow keeps their
 value. A config or crate error exits 1 with the message; a failed diff exits 0 with
-`unknown_diff`. With a conductor older than the subcommand, verify warns and checks everything.
-`VERIFY_CRATES` still replaces the crate list (the plan then reads no diff).
+`unknown_diff`. `VERIFY_CRATES` still replaces the crate list (the plan then reads no diff).
+
+#### Verify's stages: `[stages]`, `[flaky]` and `[output]`
+
+Verify's checks are grouped into four stages (#4114), and `conductor pipeline verify --stage
+<stage>` runs one of them. Each check belongs to exactly one stage:
+
+| Stage | Cargo mode | Command mode |
+|---|---|---|
+| `build` | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
+| `lint` | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
+| `test` | `cargo nextest -p <crate>`, `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
+| `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` entries |
+
+`test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (each test
+binary with tracked insta snapshots, then a look for `*.snap.new`) are precheck-tests.sh's
+checks, run when the change touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot;
+`pending snapshots` only in a repo that tracks snapshots. The schema tripwire (`conductor
+database schema`) reads the real database before and after each stage, and a `verify config`
+error belongs to no stage.
+
+- **A run of every stage** (no `--stage`) takes `[stages] order` and stops at the first stage
+  that fails: its later stages are `not_run` in `stages`. The default order, build first, was
+  chosen by measurement ([design notes](../docs/design/verify-stages.md#still-open)).
+- **A stage with nothing to run** passes at once, as `{stage, status: "pass", note: "nothing to
+  run"}`.
+- **Each stage's result is kept** for the commit it ran on, in the worktree's git directory
+  (`<git dir>/conductor-verify/<sha>/<stage>.json`, the 20 newest commits), and `--summary`
+  merges them into one result, as a run of every stage gives it. It takes a stage's result from
+  `PRIOR_CONTEXTS` when a step named `verify-<stage>` left one, else from the kept records; a
+  stage without either fails the summary as `verify: stage <s> has no result for <sha>`.
+- **`[flaky]`** sets the rerun of the tests a change adds or edits (#3485), which used to take
+  only the `VERIFY_RERUN*` variables; they still win over the file.
+- **`[output]`** sets the size of the result: the FAIL part of the context and the `failures`
+  list (`failure_count` counts them all).
+- **Errors.** An `order` that doesn't name each of `lint`, `build`, `test` and `device` once
+  (``unknown stage `bild` in [stages] order; …``), a `[[test_when]] stage` other than `test` or
+  `device`, an unknown `reader`, and a `timeout` or number out of its range are config errors
+  naming the line.
+
+Every command runs in its own process group, with the engine's `CONDUCTOR_*` and `FLOW_*`
+variables removed (`CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` stay). Its output is kept up to 64
+MiB (then `[output truncated after 64 MiB]`), read line by line with ANSI escapes removed and
+invalid UTF-8 replaced. A SIGTERM, SIGINT or SIGHUP to verify ends the running command's
+process group and exits 143 without a result. On Linux a command also dies when verify is
+killed outright (SIGKILL); macOS has no such link, so there a SIGKILL of verify leaves its
+command running.
+
+### The verify script's contract
+
+`verify.sh` runs `conductor pipeline verify` (conductor 0.38.0+, #4114), which runs the checks,
+reads their output and prints the result; the script only finds what the command needs in the
+pipeline layers and parses nothing. A repo that replaces `verify` (any [script
+ending](#layered-resolution), so it may be Python or anything else) must keep this contract.
+
+- **Inputs.** `VERIFY_STAGE` (`lint`, `build`, `test` or `device`: run that stage only) or
+  `VERIFY_SUMMARY=1` (merge the stages' results); `FEATURE_BASE_BRANCH`; `PRIOR_CONTEXTS` (the
+  engine's, read by a summary); `VERIFY_CONFIG`, `VERIFY_CRATES`, `VERIFY_RERUNS`,
+  `VERIFY_RERUN_MAX_TESTS`, `VERIFY_RERUN_BUDGET` and `VERIFY_LOADAVG_FILE`, as before. The
+  command takes `--stage`, `--summary`, `--base`, `--repo` and `--config` for the same.
+- **Output.** One FLOW_OUTPUT block on stdout and exit 0, whether or not the checks passed.
+  The object fits [`pipeline/verify-result.schema.json`](verify-result.schema.json): `markers`,
+  `context`, `passed`, `checks` (`{name, status: pass|fail|skipped, summary, seconds}`),
+  `failures`, `failure_count` and `stage` are required; `smokes`, `leaky`, `fix_checks`,
+  `tested_sha`, `load_at_start` and `stages` (`{stage, status: pass|fail|not_run, seconds}`) are
+  optional, and extra fields are allowed.
+- **`stage`** is the stage the result is for, or `all` for a run of every stage and a summary.
+  A result for a stage step must name that stage: an override that doesn't know about stages
+  would run every check in each stage's step.
+- **Step names.** A workflow that runs the stages as steps names them `verify-<stage>`
+  (`verify-lint`, `verify-build`, …), which is how a summary finds their results in
+  `PRIOR_CONTEXTS`.
+
+To change the result rather than replace the checks, wrap the command and keep the changed
+result with `conductor pipeline verify-result record`, which checks it against the schema,
+keeps it as the stage's result for HEAD and prints it back:
+
+```bash
+#!/usr/bin/env bash
+# .conductor/scripts/verify.sh
+set -uo pipefail
+conductor pipeline verify --stage "$VERIFY_STAGE" \
+  | my-extra-check \
+  | conductor pipeline verify-result record --stage "$VERIFY_STAGE"
+```
+
+`conductor pipeline verify-result check [--stage <s>]` checks a result on stdin without keeping
+it. A result that doesn't fit is refused with the script, its layer and the first field that
+doesn't fit:
+
+```text
+verify result from .conductor/scripts/verify.py (repo layer) does not fit pipeline/verify-result.schema.json: checks[0].status must be one of pass, fail, skipped
+```
+
+and one without its stage with how to fix the script:
+
+```text
+verify result from .conductor/scripts/verify.py (repo layer) has no stage but verify-build asked for "build": the script doesn't know about stages and may have run every check. Pass VERIFY_STAGE / --stage through to conductor pipeline verify, or set "stage" in its result.
+```
+
+`verify.sh` runs `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else `conductor`, never
+the checkout's own build or the file's `conductor` key (#3755). With a conductor older than
+0.38.0, which has no `pipeline verify`, it runs `verify-legacy.sh`, the shell verify of 0.37,
+with a warning, when a layer has it. conductor-ai keeps that file until 0.38.0 is installed and
+the pipeline base leaves it out, so in another repo the result is one failing `verify runner`
+check asking for conductor 0.38.0.
 
 A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
