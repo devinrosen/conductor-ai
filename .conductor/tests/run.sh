@@ -113,10 +113,13 @@ fi
 # slots/<n>/ (#3689): home/ is the file's CONDUCTOR_HOME, tmp/ its TMPDIR (so its TEST_TMP
 # (lib.sh), every mktemp and every script under test land there), out its output and rc its
 # exit code. The EXIT trap removes the run dir even when a test file is killed before its own
-# trap runs. After the tests, anything a file left in its slot's tmp/ or in the run dir, or a
-# new pipeline-test* entry in the real temp dir, fails the run: leaked scratch dirs once piled
-# up by the quarter million (scratch_dir registered them in a subshell), made the suite 6x
-# slower and made bash's getcwd fallback, in a stub started from a deleted cwd, scan them all.
+# trap runs. After the tests, anything a file left in its slot's tmp/ or in the run dir fails
+# the run: leaked scratch dirs once piled up by the quarter million (scratch_dir registered
+# them in a subshell), made the suite 6x slower and made bash's getcwd fallback, in a stub
+# started from a deleted cwd, scan them all. A new pipeline-test* entry in the real temp dir
+# fails the run too, but only when no other run.sh ran at the same time (#4223): each run logs
+# `<pid> <run dir>` in pipeline-test-runs.log there, and a run that overlapped another prints
+# such an entry as a WARN line instead, since it may be the other run's.
 # A run stopped with INT or TERM (#3692) stops the running test files (the -j 1 child or the
 # pool's scheduler, which stops its files), removes the run dir and exits 130 or 143. Test
 # files never run in the foreground of run.sh, because bash runs a trap only after a
@@ -126,6 +129,35 @@ ORIG_TMP=${ORIG_TMP%/}
 tmp_before=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' 2>/dev/null | sort)
 RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mktemp failed" >&2; exit 2; }
 export TMPDIR="$RUN_TMP"
+# The run registry (#4223), shared by every run.sh on this temp dir: one `<pid> <run dir>` line
+# per run. A run whose own line has a running run's line before it, or any line after it, or
+# that can't find its own line, wasn't alone. Every race here (a lost append, a rotation, a
+# reused pid) can only make a run think it wasn't alone: a warning, never a wrong failure.
+RUNS_LOG="$ORIG_TMP/pipeline-test-runs.log"
+echo "$$ $RUN_TMP" >>"$RUNS_LOG" 2>/dev/null
+# own_run_line — the line number of this run's line in the registry, or nothing.
+own_run_line() {
+  awk -v d="$RUN_TMP" '{ i = index($0, " "); if (i > 0 && substr($0, i + 1) == d) { print NR; exit } }' \
+    "$RUNS_LOG" 2>/dev/null
+}
+others_at_start=0
+own_line=$(own_run_line)
+if [ -n "$own_line" ]; then
+  while read -r other_pid _; do
+    [ -n "$other_pid" ] || continue
+    # ps -p as well: kill -0 fails on another user's live process.
+    if kill -0 "$other_pid" 2>/dev/null || ps -p "$other_pid" >/dev/null 2>&1; then
+      others_at_start=1
+      break
+    fi
+  done < <(head -n $((own_line - 1)) "$RUNS_LOG" 2>/dev/null)
+fi
+# Keep the registry small: past 1000 lines, keep the last 200 (after the check above, so a
+# running run's line is never dropped before it is seen).
+if [ "$(wc -l <"$RUNS_LOG" 2>/dev/null | tr -d ' ')" -gt 1000 ] 2>/dev/null; then
+  tail -n 200 "$RUNS_LOG" >"$RUNS_LOG.$$" 2>/dev/null && mv -f "$RUNS_LOG.$$" "$RUNS_LOG" 2>/dev/null
+  rm -f "$RUNS_LOG.$$" 2>/dev/null
+fi
 sched_pid=""
 child=""
 # tree_pids PID... — the PIDs and all their descendants, one per line.
@@ -332,6 +364,17 @@ report_leaks() {
   total_failed=$((total_failed + 1))
 }
 
+# report_maybe_leaks LIST — print a `WARN  temp entry` line per entry (at most 20, then a
+# count) and count no failure: another run.sh ran at the same time, so it may be that run's.
+report_maybe_leaks() {
+  [ -n "$1" ] || return 0
+  local n w="WARN  temp entry, maybe another run's (another run.sh ran at the same time):"
+  n=$(printf '%s\n' "$1" | wc -l | tr -d ' ')
+  printf '%s\n' "$1" | head -20 | while IFS= read -r e; do echo "$w $e"; done
+  [ "$n" -gt 20 ] && echo "$w ... and $((n - 20)) more"
+  return 0
+}
+
 # Left by a test file (passing or failing) in its slot's tmp/ or beside the slot's own entries,
 # named with the file; then anything else in the run dir.
 leaks=""
@@ -348,10 +391,24 @@ for f in "${files[@]}"; do
 done
 report_leaks "$(printf '%s' "$leaks"; find "$RUN_TMP" -mindepth 1 -maxdepth 1 ! -path "$RUN_TMP/slots" 2>/dev/null | sort)"
 # New in the real temp dir, from a test writing to a hard-coded path instead of $TMPDIR.
-# Run dirs (ours and a concurrent run's in another worktree) don't count.
+# Run dirs (ours and a concurrent run's in another worktree) and the run registry don't count.
+# Such an entry fails the run only when this run was alone (#4223): its registry line was
+# found, no run listed before it was running at its start and none started after it. Otherwise
+# another run.sh shared this temp dir and may have made the entry, so it is a WARN line.
 tmp_after=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' \
-  ! -name 'pipeline-test-run.*' 2>/dev/null | sort)
-report_leaks "$(comm -13 <(printf '%s\n' "$tmp_before") <(printf '%s\n' "$tmp_after") | sed '/^$/d')"
+  ! -name 'pipeline-test-run.*' ! -name 'pipeline-test-runs.log*' 2>/dev/null | sort)
+new_entries=$(comm -13 <(printf '%s\n' "$tmp_before") <(printf '%s\n' "$tmp_after") | sed '/^$/d')
+alone=0
+own_line=$(own_run_line)
+if [ "$others_at_start" -eq 0 ] && [ -n "$own_line" ] \
+  && [ "$(wc -l <"$RUNS_LOG" 2>/dev/null | tr -d ' ')" = "$own_line" ]; then
+  alone=1
+fi
+if [ "$alone" -eq 1 ]; then
+  report_leaks "$new_entries"
+else
+  report_maybe_leaks "$new_entries"
+fi
 
 echo
 echo "passed: $total_passed, failed: $total_failed"

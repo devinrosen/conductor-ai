@@ -82,8 +82,11 @@ trap or ignore `USR1` in a test file. `run.sh` runs
 the whole suite inside a run dir of its own (`pipeline-test-run.*`), and each test file in its own slot
 of it, `slots/<n>/`: `home/` is the file's `CONDUCTOR_HOME`, `tmp/` its `TMPDIR`, plus its output and
 exit code. It fails with `temp leak: <path> (test-x.sh)` when a test file leaves anything in its slot's
-`tmp/`, `temp leak: <path>` for anything else left in the run dir, and for a new `pipeline-test*` entry
-in the real temp dir, whether the tests passed or not. Since files run at the same time, a test must not
+`tmp/`, `temp leak: <path>` for anything else left in the run dir, whether the tests passed or not, and
+for a new `pipeline-test*` entry in the real temp dir when no other `run.sh` ran at the same time (#4223).
+Each run logs its start in `pipeline-test-runs.log` in the real temp dir; a run that overlapped another
+prints such an entry as `WARN  temp entry, maybe another run's ...` and doesn't count it, since it may be
+the other run's. A test file run directly, outside `run.sh`, isn't logged (`test-run-repo.sh`). Since files run at the same time, a test must not
 rely on state another file can touch: no fixed paths, no ports, no global git config (`lib.sh` sets
 `GIT_CONFIG_GLOBAL=/dev/null`) and no writes to the real `$HOME` (point the script's override variable,
 such as `CARGO_HOME` or `FINISH_WEB_LOG`, at a scratch dir). A `run.sh` stopped with INT or TERM stops the running test files, removes its run

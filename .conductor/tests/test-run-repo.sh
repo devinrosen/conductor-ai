@@ -274,4 +274,48 @@ left=$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')
 [ -z "$left" ] || fail "run dir left behind: $left"
 done
 
+# The real-temp-dir check (#4223). Each case gives its nested runs a TMPDIR of their own, so the
+# outer suite's runs never share it.
+
+case_begin "a test that writes pipeline-test* to the real temp dir fails the run"
+tmp=$(cd "$(scratch_dir)" && pwd)
+# The run's real temp dir, reached by a hard-coded derivation instead of $TMPDIR.
+repo=$(make_files test-hard.sh 'touch "${TMPDIR%%/pipeline-test-run.*}/pipeline-test-hardcoded"; echo "PASS  hard"')
+STDOUT=$(env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  bash "$RUN_SH" --repo "$repo" 2>&1)
+EXIT=$?
+assert_exit_nonzero
+assert_stdout_contains "FAIL  temp leak: $tmp/pipeline-test-hardcoded"
+assert_stdout_contains "passed: 1, failed: 1"
+
+case_begin "a concurrent run's pipeline-test* entry in the shared temp dir doesn't fail this run"
+tmp=$(cd "$(scratch_dir)" && pwd)
+# Run A starts, then waits (up to about 20s) for run B to finish before it ends.
+repo_a=$(make_files test-a.sh "touch \"$tmp/a-started\"
+n=0
+while [ ! -e \"$tmp/go\" ] && [ \"\$n\" -lt 200 ]; do sleep 0.1; n=\$((n + 1)); done
+echo \"PASS  a\"")
+# Run B creates an entry in the shared real temp dir.
+repo_b=$(make_files test-b.sh "touch \"$tmp/pipeline-test-from-b\"; echo \"PASS  b\"")
+env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  bash "$RUN_SH" --repo "$repo_a" >"$tmp/out-a" 2>&1 &
+pid=$!
+n=0
+while [ ! -e "$tmp/a-started" ] && [ "$n" -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$tmp/a-started" ] || fail "run A's test never started: $(cat "$tmp/out-a")"
+out_b=$(env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  bash "$RUN_SH" --repo "$repo_b" 2>&1)
+touch "$tmp/go"
+wait "$pid"
+EXIT=$?
+STDOUT=$(cat "$tmp/out-a")
+assert_exit 0
+assert_stdout_not_contains "FAIL  temp leak"
+assert_stdout_contains "WARN  temp entry"
+assert_stdout_contains "$tmp/pipeline-test-from-b"
+assert_stdout_contains "passed: 1, failed: 0"
+case "$out_b" in *"FAIL  temp leak"*) fail "run B blamed itself, though run A was running: $out_b" ;; esac
+log=$(cat "$tmp/pipeline-test-runs.log" 2>/dev/null)
+[ "$(grep -c ' .*/pipeline-test-run\.' <<<"$log")" = 2 ] || fail "the run registry doesn't list both runs: $log"
+
 finish
