@@ -140,7 +140,10 @@ pub(super) fn tool_workflow_diagram(
             )
         }
     };
-    let format = match get_arg(args, "format").unwrap_or("mermaid").parse::<DiagramFormat>() {
+    let format = match get_arg(args, "format")
+        .unwrap_or("mermaid")
+        .parse::<DiagramFormat>()
+    {
         Ok(f) => f,
         Err(e) => return tool_err(e),
     };

@@ -193,9 +193,8 @@ fn render(graph: &WorkflowGraph, format: DiagramFormat) -> Result<String> {
 }
 
 fn read(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).map_err(|e| {
-        ConductorError::Workflow(format!("could not read {}: {e}", path.display()))
-    })
+    std::fs::read_to_string(path)
+        .map_err(|e| ConductorError::Workflow(format!("could not read {}: {e}", path.display())))
 }
 
 /// Parse a `.wf` file. Any other ending is refused: a template takes `--template-file`.
@@ -267,15 +266,17 @@ pub fn readme_with_diagrams(readme: &str, repo_root: &Path) -> Result<String> {
     let mut out = readme.to_string();
     for name in README_WORKFLOWS {
         let start = readme_start_marker(name);
-        let begin = out.find(&start).ok_or_else(|| {
-            ConductorError::Workflow(format!("no `{start}` block in the README"))
-        })?;
+        let begin = out
+            .find(&start)
+            .ok_or_else(|| ConductorError::Workflow(format!("no `{start}` block in the README")))?;
         let body_start = begin + start.len();
         let end = out[body_start..]
             .find(README_END_MARKER)
             .map(|i| body_start + i)
             .ok_or_else(|| {
-                ConductorError::Workflow(format!("the `{start}` block has no `{README_END_MARKER}`"))
+                ConductorError::Workflow(format!(
+                    "the `{start}` block has no `{README_END_MARKER}`"
+                ))
             })?;
         let path = repo_root
             .join(".conductor/workflows")
@@ -389,7 +390,10 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("not found"), "{out}");
-        assert!(out.contains(" error\n"), "the child is in the error class: {out}");
+        assert!(
+            out.contains(" error\n"),
+            "the child is in the error class: {out}"
+        );
     }
 
     #[test]
@@ -419,7 +423,8 @@ mod tests {
 
     #[test]
     fn collapse_do_changes_the_drawing() {
-        let body = "  do {\n    script one { run = \"1.sh\" }\n    script two { run = \"2.sh\" }\n  }\n";
+        let body =
+            "  do {\n    script one { run = \"1.sh\" }\n    script two { run = \"2.sh\" }\n  }\n";
         let repo = layer(&[("blocky", wf("blocky", body))]);
         let draw_it = |collapse_do| {
             draw_in(
@@ -450,7 +455,10 @@ mod tests {
         .unwrap();
         let unmarked = draw_in(repo.path(), DiagramSource::Name("broken".into()), &opts()).unwrap();
         assert!(marked.contains("class missing_script error"), "{marked}");
-        assert!(!unmarked.contains("class missing_script error"), "{unmarked}");
+        assert!(
+            !unmarked.contains("class missing_script error"),
+            "{unmarked}"
+        );
     }
 
     #[test]
@@ -467,7 +475,10 @@ mod tests {
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["name"], "parent");
-        assert!(value["nodes"].is_array() && value["edges"].is_array(), "{out}");
+        assert!(
+            value["nodes"].is_array() && value["edges"].is_array(),
+            "{out}"
+        );
     }
 
     #[test]
@@ -501,7 +512,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.wft");
         std::fs::write(&path, content).unwrap();
-        let out = draw_in(dir.path(), DiagramSource::TemplateFile(path.clone()), &opts()).unwrap();
+        let out = draw_in(
+            dir.path(),
+            DiagramSource::TemplateFile(path.clone()),
+            &opts(),
+        )
+        .unwrap();
         assert!(out.starts_with("flowchart TD"), "{out}");
         // Validation runs the template checks and still draws.
         let validated = draw_in(
@@ -518,7 +534,10 @@ mod tests {
 
     #[test]
     fn format_parses_from_text() {
-        assert_eq!("json".parse::<DiagramFormat>().unwrap(), DiagramFormat::Json);
+        assert_eq!(
+            "json".parse::<DiagramFormat>().unwrap(),
+            DiagramFormat::Json
+        );
         assert_eq!(
             "mermaid".parse::<DiagramFormat>().unwrap(),
             DiagramFormat::Mermaid
@@ -530,7 +549,10 @@ mod tests {
     fn readme_blocks_are_rewritten_between_their_markers() {
         let root = layer(&[
             ("ticket-to-pr", wf("ticket-to-pr", PARENT_BODY)),
-            ("review-pr", wf("review-pr", "  script check { run = \"c.sh\" }\n")),
+            (
+                "review-pr",
+                wf("review-pr", "  script check { run = \"c.sh\" }\n"),
+            ),
         ]);
         let readme = "# Title\n\n<!-- generated: workflow-diagram ticket-to-pr -->\nold\n<!-- end generated -->\n\ntext\n\n<!-- generated: workflow-diagram review-pr -->\n<!-- end generated -->\n";
         let out = readme_with_diagrams(readme, root.path()).unwrap();

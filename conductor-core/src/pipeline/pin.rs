@@ -823,7 +823,10 @@ mod tests {
         assert_eq!(diagrams_of("base = \"0.41.0\"\n"), None);
         assert!(PrBodyConfig::default().workflow_diagrams);
         // A settings table alone lets the file omit `base`.
-        assert_eq!(diagrams_of("[pr_body]\nworkflow_diagrams = false\n"), Some(false));
+        assert_eq!(
+            diagrams_of("[pr_body]\nworkflow_diagrams = false\n"),
+            Some(false)
+        );
         let msg = err_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagram = false\n");
         assert!(msg.contains("unknown field `workflow_diagram`"), "{msg}");
         let msg = err_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagrams = \"no\"\n");

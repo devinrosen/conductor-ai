@@ -880,7 +880,8 @@ fn diagram_dirs(
         let r = RepoManager::new(conn, config).get_by_slug(repo)?;
         return match worktree {
             Some(worktree) => {
-                let wt = WorktreeManager::new(conn, config).get_by_slug_or_branch(&r.id, worktree)?;
+                let wt =
+                    WorktreeManager::new(conn, config).get_by_slug_or_branch(&r.id, worktree)?;
                 Ok((wt.path, r.local_path))
             }
             None => Ok((r.local_path.clone(), r.local_path)),
@@ -944,8 +945,13 @@ fn diagram(command: WorkflowCommands, conn: Option<&Connection>, config: &Config
         }
     };
     let from_file = !matches!(source, DiagramSource::Name(_));
-    let (wt_path, repo_path) =
-        diagram_dirs(conn, config, repo.as_deref(), worktree.as_deref(), from_file)?;
+    let (wt_path, repo_path) = diagram_dirs(
+        conn,
+        config,
+        repo.as_deref(),
+        worktree.as_deref(),
+        from_file,
+    )?;
 
     // Fetch the repo's pinned pipeline base if it isn't cached, so a workflow (or a
     // `call workflow` child) that exists only in the base resolves, as `validate` does.

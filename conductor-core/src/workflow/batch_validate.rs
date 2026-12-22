@@ -93,21 +93,19 @@ where
         })
         .filter_map(|node| {
             let (path, contents) = read_script_text(&node.run, resolver)?;
-            contents
-                .contains(LEGACY_OUTPUT_MARKER)
-                .then(|| {
-                    ValidationError::new(format!(
-                        "Script step '{}': {} prints the legacy <<<CONDUCTOR_OUTPUT>>> block, \
+            contents.contains(LEGACY_OUTPUT_MARKER).then(|| {
+                ValidationError::new(format!(
+                    "Script step '{}': {} prints the legacy <<<CONDUCTOR_OUTPUT>>> block, \
                          which is no longer parsed; the step will fail at runtime",
-                        node.name,
-                        path.display()
-                    ))
-                    .with_hint(
-                        "rename <<<CONDUCTOR_OUTPUT>>> to <<<FLOW_OUTPUT>>> and \
+                    node.name,
+                    path.display()
+                ))
+                .with_hint(
+                    "rename <<<CONDUCTOR_OUTPUT>>> to <<<FLOW_OUTPUT>>> and \
                          <<<END_CONDUCTOR_OUTPUT>>> to <<<END_FLOW_OUTPUT>>>",
-                    )
-                    .at_step(node.name.clone())
-                })
+                )
+                .at_step(node.name.clone())
+            })
         })
         .collect()
 }
@@ -651,8 +649,7 @@ where
                 .is_empty()
             {
                 wf_errors.push(
-                    make_error(format!("missing agent: {}", r.label()), None)
-                        .at_step(r.step_key()),
+                    make_error(format!("missing agent: {}", r.label()), None).at_step(r.step_key()),
                 );
             }
         }

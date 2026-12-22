@@ -186,9 +186,7 @@ pub(super) fn declared_reviewer_errors(
 ) -> Vec<ValidationError> {
     let declared = match declared {
         Ok(declared) => declared,
-        Err(message) => {
-            return vec![ValidationError::new(message)]
-        }
+        Err(message) => return vec![ValidationError::new(message)],
     };
     if workflow.name == HOOK_WORKFLOW {
         return declared_reviewer_issues(workflow, &declared);

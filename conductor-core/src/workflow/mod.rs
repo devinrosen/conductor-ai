@@ -71,11 +71,11 @@ pub use coordinator::{
     resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
 };
+pub use diagram::{draw as draw_diagram, DiagramFormat, DiagramOptions, DiagramSource};
 pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
     TimelineStep, WorkflowHistory,
 };
-pub use diagram::{draw as draw_diagram, DiagramFormat, DiagramOptions, DiagramSource};
 pub use manager::definitions::{
     list_defs, list_defs_with_pipeline, load_def_by_name, load_def_by_name_with_pipeline,
     load_def_for_run, load_def_for_validation, validate_single,
