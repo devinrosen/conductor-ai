@@ -14,10 +14,9 @@ use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 use conductor_web::api_docs::LOCALHOST_ONLY;
-use conductor_web::auth::with_auth;
+use conductor_web::checks::with_checks;
 use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
-use conductor_web::origin::{localhost_origins, with_origin_check};
 use conductor_web::state::AppState;
 use conductor_web::{pool_assignments, pools};
 
@@ -31,16 +30,20 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
     TestServer::spawn(setup).await.base
 }
 
-/// The pool routes over the database file `db`, as `main.rs` mounts them on a loopback `port`.
-fn pool_routes(db: &Path, port: u16, token: Option<&str>) -> axum::Router<AppState> {
-    let bind = [127, 0, 0, 1].into();
-    let config = pools::http_config(bind, port, &[]).unwrap();
-    pools::router(open_pools(db).unwrap(), db, config, token).merge(pool_assignments::router(
-        bind,
-        port,
-        &[],
-        token,
-    ))
+/// The `HttpConfig` of a server on loopback `port` that also answers for `hosts`, as `main.rs`
+/// builds it: the pool routes and the checks layer share it.
+fn http_config(port: u16, hosts: &[String]) -> runkon_http::HttpConfig {
+    pools::http_config([127, 0, 0, 1].into(), port, hosts).unwrap()
+}
+
+/// The pool routes over the database file `db`, as `main.rs` mounts them with `config`.
+fn pool_routes(
+    db: &Path,
+    config: &runkon_http::HttpConfig,
+    token: Option<&str>,
+) -> axum::Router<AppState> {
+    pools::router(open_pools(db).unwrap(), db, config.clone(), token)
+        .merge(pool_assignments::router(token))
 }
 
 /// A running test server and the database it serves.
@@ -54,16 +57,25 @@ impl TestServer {
     /// live file — routes that open their own connection inside `spawn_blocking` will
     /// see the same data as the shared `db` handle.
     async fn spawn(setup: impl Fn(&Connection)) -> Self {
-        Self::spawn_inner(setup, None).await
+        Self::spawn_inner(setup, None, &[]).await
     }
 
     /// A test server that requires `token` as a bearer token, as `main.rs` builds it when one
     /// is configured.
     async fn spawn_with_token(token: &str) -> Self {
-        Self::spawn_inner(|_| {}, Some(token.to_string())).await
+        Self::spawn_inner(|_| {}, Some(token.to_string()), &[]).await
     }
 
-    async fn spawn_inner(setup: impl Fn(&Connection), token: Option<String>) -> Self {
+    /// A test server that also answers for `hosts`, as for `[web] hosts`.
+    async fn spawn_with_hosts(hosts: &[&str]) -> Self {
+        Self::spawn_inner(|_| {}, None, hosts).await
+    }
+
+    async fn spawn_inner(
+        setup: impl Fn(&Connection),
+        token: Option<String>,
+        hosts: &[&str],
+    ) -> Self {
         let tmp = tempfile::NamedTempFile::new().expect("create temp db");
         let db_path = tmp.path().to_path_buf();
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
@@ -74,13 +86,12 @@ impl TestServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // Wired as in `main.rs`: the cross-origin write check ahead of the token check.
-        let pool_routes = pool_routes(&db_path, addr.port(), token.as_deref());
-        let app = with_origin_check(
-            with_auth(app_router().merge(pool_routes), token),
-            localhost_origins(addr.port()),
-        )
-        .with_state(state);
+        // Wired as in `main.rs`: CORS, then the Host and Origin checks, then the token check.
+        let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
+        let config = http_config(addr.port(), &hosts);
+        let pool_routes = pool_routes(&db_path, &config, token.as_deref());
+        let app = with_checks(app_router().merge(pool_routes), &config, token, addr.port())
+            .with_state(state);
 
         tokio::spawn(async move {
             // Keep `tmp` alive for the lifetime of the server so the temp file is not
@@ -2396,7 +2407,7 @@ async fn localhost_only_marks_match_the_server() {
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
     let app = app_router()
-        .merge(pool_routes(tmp.path(), 3000, None))
+        .merge(pool_routes(tmp.path(), &http_config(3000, &[]), None))
         .with_state(state);
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     let doc = api_document();
@@ -2971,13 +2982,7 @@ fn allowed_origins(server: &TestServer) -> [String; 2] {
 async fn assert_cross_origin_refused(resp: reqwest::Response) {
     assert_eq!(resp.status(), 403);
     let body: Value = resp.json().await.unwrap();
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("cross-origin request refused"),
-        "{body}"
-    );
+    assert_eq!(body["code"], "foreign_origin", "{body}");
 }
 
 const FOREIGN_ORIGIN: (&str, &str) = ("origin", "https://example.com");
@@ -3083,6 +3088,88 @@ async fn cross_origin_write_is_refused_with_the_right_token() {
         .await
         .unwrap();
     assert_cross_origin_refused(resp).await;
+}
+
+// ── Host names (#4051) ──────────────────────────────────────────────────
+
+/// Routes that aren't the pool routes, which check the host on their own too.
+const HOST_CHECKED_ROUTES: [&str; 3] = ["/api/repos", "/api/queue", "/api/pools"];
+
+/// GET `path` on `server` under the host `host`, with the bearer `token` when given.
+async fn get_under_host(
+    server: &TestServer,
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+) -> reqwest::Response {
+    let mut req = reqwest::Client::new()
+        .get(format!("{}{path}", server.base))
+        .header("host", host);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    req.send().await.unwrap()
+}
+
+/// A DNS-rebound page reaches the server under its own name: every route refuses it, whether or
+/// not a token is set.
+#[tokio::test]
+async fn a_foreign_host_is_refused_on_every_route() {
+    let open = TestServer::spawn(|_| {}).await;
+    let guarded = TestServer::spawn_with_token(TEST_TOKEN).await;
+    for (server, token) in [(&open, None), (&guarded, Some(TEST_TOKEN))] {
+        for path in HOST_CHECKED_ROUTES {
+            let case = format!("{path} with token {token:?}");
+            let resp = get_under_host(server, path, "evil.example", token).await;
+            assert_eq!(resp.status(), 403, "{case}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "foreign_host", "{case}: {body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("evil.example"), "{case}: {message}");
+            assert!(message.contains("`[web] hosts`"), "{case}: {message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn listed_hosts_are_answered() {
+    const LISTED: &str = "mac.example.ts.net";
+    let server = TestServer::spawn_with_hosts(&[LISTED]).await;
+    let port = server.base.rsplit(':').next().unwrap().to_string();
+    for host in [
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        LISTED.to_string(),
+    ] {
+        for path in HOST_CHECKED_ROUTES {
+            let resp = get_under_host(&server, path, &host, None).await;
+            assert_eq!(resp.status(), 200, "{path} under {host}");
+        }
+    }
+}
+
+/// CORS stays outermost: a browser's preflight gets its answer without the token.
+#[tokio::test]
+async fn a_cors_preflight_from_localhost_needs_no_token() {
+    let server = TestServer::spawn_with_token(TEST_TOKEN).await;
+    let origin = server.base.replace("127.0.0.1", "localhost");
+    let resp = reqwest::Client::new()
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/api/repos", server.base),
+        )
+        .header("origin", &origin)
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(origin.as_str())
+    );
 }
 
 conductor_core::isolate_test_home!();

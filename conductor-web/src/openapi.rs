@@ -28,17 +28,20 @@ or Caddy in front of it.
 from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
 localhost, so the requests it forwards are accepted.
 
+**Host names.** Every route, `/health` included, answers only under this machine's names: its \
+loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
+tailnet IPs (read when the server starts) unless `[web] tailscale_hosts = false`, and those in \
+`[web] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is \
+`foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and \
+OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is \
+`foreign_origin`, from every route.
+
 **Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web \
 framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
-with an empty body. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its \
-`code`, show its `message`, and find what it is about in `ids`. They and \
-`/api/pool-assignments` answer only under this machine's names (including, unless \
-`[web] tailscale_hosts = false`, its Tailscale name and tailnet IPs, read when the server starts) \
-and those in `[web] hosts` of conductor's config: another `Host` gets a 403, from the pool routes \
-with the code `foreign_host`. \
-A write by a page of another origin gets a 403 with an `ErrorResponse` \
-from every route.";
+with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) have \
+an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in \
+`ids`.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
