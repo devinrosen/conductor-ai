@@ -631,6 +631,137 @@ fn prior_contexts_give_the_last_verify_stage_entry() {
     assert!(store::prior_result("", Stage::Lint).is_none());
 }
 
+/// A `verify-<stage>` entry of `PRIOR_CONTEXTS` holding `r`, as the engine records a stage step.
+fn stage_entry(stage: Stage, r: &VerifyResult) -> Value {
+    json!({"step": format!("verify-{stage}"), "iteration": 0, "context": r.context,
+           "structured_output": serde_json::to_string(r).unwrap()})
+}
+
+/// A stage result with one check named `name` that passes or fails.
+fn one_check(sha: &str, stage: Stage, name: &str, pass: bool) -> VerifyResult {
+    let mut r = Recorder::default();
+    if pass {
+        r.pass(name, "ok", 1);
+    } else {
+        r.fail(name, "broke", 1, "broke", &[]);
+    }
+    let st = if pass { "pass" } else { "fail" };
+    r.result(None, &common(sha), stage.as_str(), vec![status(stage, st, 1)])
+}
+
+/// `--summary`'s merge as `summarize` composes it from `PRIOR_CONTEXTS`, without the store.
+fn summarize_prior(prior: &str, config_order: &[Stage], sha: &str) -> VerifyResult {
+    let order = store::round_order(prior, config_order).unwrap_or_else(|| config_order.to_vec());
+    let got = order
+        .iter()
+        .map(|st| {
+            let g = store::prior_result(prior, *st).map(|v| Got {
+                result: serde_json::from_value(v.unwrap()).unwrap(),
+                clean: true,
+            });
+            (*st, g)
+        })
+        .collect();
+    store::merge(&order, sha, got, &out())
+}
+
+#[test]
+fn a_stage_result_from_an_earlier_round_does_not_count() {
+    let sha = "abc123";
+    // Round 1: every stage passed, so the summary passed.
+    let mut prior = vec![
+        stage_entry(Stage::Build, &one_check(sha, Stage::Build, "build", true)),
+        stage_entry(Stage::Lint, &one_check(sha, Stage::Lint, "clippy", true)),
+        stage_entry(Stage::Test, &one_check(sha, Stage::Test, "nextest", true)),
+        stage_entry(
+            Stage::Device,
+            &one_check(sha, Stage::Device, "ui tests", true),
+        ),
+    ];
+    prior.push(json!({"step": "verify", "structured_output": "{\"passed\": false}"}));
+    // Round 2: build passed and lint failed, so test and device didn't run.
+    prior.push(json!({"step": "fix-verify", "structured_output": null}));
+    prior.push(stage_entry(
+        Stage::Build,
+        &one_check(sha, Stage::Build, "build", true),
+    ));
+    prior.push(stage_entry(
+        Stage::Lint,
+        &one_check(sha, Stage::Lint, "clippy", false),
+    ));
+    let prior = Value::Array(prior).to_string();
+
+    assert!(store::prior_result(&prior, Stage::Device).is_none());
+    assert!(store::prior_result(&prior, Stage::Test).is_none());
+    let merged = summarize_prior(&prior, &DEFAULT_ORDER, sha);
+    assert!(!merged.passed);
+    assert_eq!(merged.failures, s(&["clippy"]));
+    let st: Vec<(Stage, &str)> = merged
+        .stages
+        .iter()
+        .map(|s| (s.stage, s.status.as_str()))
+        .collect();
+    assert_eq!(
+        st,
+        [
+            (Stage::Build, "pass"),
+            (Stage::Lint, "fail"),
+            (Stage::Test, "not_run"),
+            (Stage::Device, "not_run"),
+        ]
+    );
+    let names: Vec<&str> = merged.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["build", "clippy"]);
+}
+
+#[test]
+fn the_round_is_merged_in_the_order_it_ran_not_the_configured_one() {
+    let sha = "abc123";
+    // verify.wf runs build first; a repo's [stages] order says lint first.
+    let lint_first = [Stage::Lint, Stage::Build, Stage::Test, Stage::Device];
+    let prior = Value::Array(vec![stage_entry(
+        Stage::Build,
+        &one_check(sha, Stage::Build, "build", false),
+    )])
+    .to_string();
+    assert_eq!(
+        store::round_order(&prior, &lint_first).unwrap(),
+        [Stage::Build, Stage::Lint, Stage::Test, Stage::Device]
+    );
+    let merged = summarize_prior(&prior, &lint_first, sha);
+    // The build's failure, not "lint has no result".
+    assert_eq!(merged.failures, s(&["build"]));
+    let st: Vec<&str> = merged.stages.iter().map(|s| s.status.as_str()).collect();
+    assert_eq!(st, ["fail", "not_run", "not_run", "not_run"]);
+
+    // Build passed and lint failed: both count.
+    let prior = Value::Array(vec![
+        stage_entry(Stage::Build, &one_check(sha, Stage::Build, "build", true)),
+        stage_entry(Stage::Lint, &one_check(sha, Stage::Lint, "clippy", false)),
+    ])
+    .to_string();
+    let merged = summarize_prior(&prior, &lint_first, sha);
+    assert_eq!(merged.failures, s(&["clippy"]));
+    let names: Vec<&str> = merged.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["build", "clippy"]);
+}
+
+#[test]
+fn without_a_stage_entry_in_the_round_the_configured_order_and_the_records_apply() {
+    let order = [Stage::Lint, Stage::Build, Stage::Test, Stage::Device];
+    assert!(store::round_order("", &order).is_none());
+    assert!(store::round_order("not json", &order).is_none());
+    // Stage entries before the last `verify` belong to an earlier round.
+    let prior = json!([
+        {"step": "verify-build", "structured_output": "{}"},
+        {"step": "verify", "structured_output": "{}"},
+        {"step": "verify-next", "structured_output": "{}"}
+    ])
+    .to_string();
+    assert!(store::round_order(&prior, &order).is_none());
+    assert!(store::prior_result(&prior, Stage::Build).is_none());
+}
+
 // --- schema ---------------------------------------------------------------------------------
 
 fn source() -> ScriptSource {

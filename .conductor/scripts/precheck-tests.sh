@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # precheck-tests.sh — cheap mechanical checks between implement and verify (#3238).
 #
+# Kept for runs started before 0.39.0, which resume on their saved workflow definition: the
+# base workflows no longer call it since verify.wf runs the checks in stages (#4115).
+#
 # 1. Every test target in the workspace compiles (`cargo test --workspace
 #    --no-run`). This catches a new struct field left out of another module's
 #    test literals, or a changed signature in a crate verify doesn't test.

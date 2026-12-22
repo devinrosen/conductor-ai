@@ -282,9 +282,10 @@ workflow iterate-pr {
           }
         }
 
+        // verify.wf's lint stage fixes lint, so no lint-fix follows it (#4115). The
+        // lint-fix after a rebase above stays.
         call workflow verify
 
-        call workflow lint-fix
         script fmt-fix {
           run = ".conductor/scripts/fmt-fix"
         }

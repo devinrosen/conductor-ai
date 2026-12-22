@@ -1615,6 +1615,18 @@ fn stages_order_and_timeout_parse() {
 }
 
 #[test]
+fn an_order_other_than_the_default_warns_that_verify_wf_uses_the_default() {
+    assert!(ok("").warnings(F).is_empty());
+    assert!(ok("[stages]\norder = [\"build\", \"lint\", \"test\", \"device\"]\n")
+        .warnings(F)
+        .is_empty());
+    let w = ok("[stages]\norder = [\"lint\", \"build\", \"test\", \"device\"]\n").warnings(F);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with(".conductor/verify.toml: [stages] order is lint, build, test, device"), "{}", w[0]);
+    assert!(w[0].contains("verify.wf's stage loop uses the default order (build, lint, test, device)"), "{}", w[0]);
+}
+
+#[test]
 fn stages_order_must_name_each_stage_once() {
     rejects(
         "[stages]\norder = [\"lint\", \"bild\", \"test\", \"device\"]\n",

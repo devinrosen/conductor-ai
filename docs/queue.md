@@ -787,15 +787,17 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
 
 Builds and test suites share the machine's CPUs. Several `cargo` verifies at once slowed every step
 to about twice its usual time, so the pipeline base's CPU-heavy script steps take a place in the
-`compute` pool (#4189): `verify`, `analyze-lint`, `reanalyze-lint`, `precheck-tests`,
-`merged-suites`, `synced-suites`, `fixed-suites` and `resolved-suites`. With the default 2 places, a
-third queued run that gets to `verify` is suspended until one of the first two ends its step.
+`compute` pool (#4189): `verify`, verify.wf's stage steps `verify-build`, `verify-lint`,
+`verify-test` and `verify-device` (#4115), `analyze-lint`, `reanalyze-lint`, `precheck-tests` (kept
+for runs started before 0.39.0), `merged-suites`, `synced-suites`, `fixed-suites` and
+`resolved-suites`. With the default 2 places, a third queued run that gets to a verify stage is
+suspended until one of the first two ends its step.
 
 - **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
   changes it live.
 - **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
-  these defaults. A repo whose `verify` needs the simulator keeps `verify = "simulator"` in its
-  `[resources]`, and its `verify` takes no `compute` place. A repo can also name `compute` for a step
+  these defaults. A repo whose device checks need the simulator sets `verify-device = "simulator"`
+  in its `[resources]`, and its `verify-device` takes no `compute` place. A repo can also name `compute` for a step
   of its own.
 - **Any repo's script step** with one of those names takes the place in a queued run, whether or not
   the repo pins the pipeline base.
@@ -907,7 +909,7 @@ start_during_merges = true  # default: off
 
 - **What happens.** A `ready` item starts while another item with its repo and base is `approved`
   or `merging`, and `queue status` shows no `waiting for #N to merge` for it. Its worktree is cut
-  from the base as it is. Before precheck and verify, `ticket-to-pr` fetches `origin/<base>` and
+  from the base as it is. Before verify, `ticket-to-pr` fetches `origin/<base>` and
   merges it in (`merge-base-before-verify`), without waiting for the merges still pending. A
   conflict is aborted and logged with the conflicting files, and the run goes on with the older
   base: starting early never adds a stop. Once the item is `approved`,

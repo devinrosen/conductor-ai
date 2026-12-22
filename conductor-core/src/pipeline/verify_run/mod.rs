@@ -447,10 +447,14 @@ fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, Str
 }
 
 /// `--summary`: merge each stage's result for HEAD, from `PRIOR_CONTEXTS` when a
-/// `verify-<stage>` step left one there, else from the store.
+/// `verify-<stage>` step left one there, else from the store. Inside verify.wf's stage loop
+/// only the current round's entries count, in the order they ran ([`store::round_order`],
+/// #4115): no record, and no earlier round's entry.
 fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> VerifyOutcome {
     let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
-    let store = Store::open(&opts.repo);
+    let round = store::round_order(&prior, &cfg.stages.order);
+    let order = round.clone().unwrap_or_else(|| cfg.stages.order.clone());
+    let store = Store::open(&opts.repo).filter(|_| round.is_none());
     let source =
         schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
             shown: ".conductor/scripts/verify".to_string(),
@@ -458,7 +462,7 @@ fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> Verif
             path: None,
         });
     let mut got: Vec<(Stage, Option<Got>)> = Vec::new();
-    for stage in &cfg.stages.order {
+    for stage in &order {
         let step = format!("verify-{stage}");
         let from_prior = match store::prior_result(&prior, *stage) {
             Some(Ok(v)) => {
@@ -485,7 +489,7 @@ fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> Verif
         });
         got.push((*stage, g));
     }
-    let mut result = store::merge(&cfg.stages.order, &tested.sha, got, &cfg.output);
+    let mut result = store::merge(&order, &tested.sha, got, &cfg.output);
     if result.tested_sha != tested.now(&opts.repo) {
         result.tested_sha = String::new();
     }

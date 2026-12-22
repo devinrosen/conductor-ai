@@ -1,6 +1,6 @@
 # Verify in stages
 
-Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19.
+Design for [#4109](https://github.com/devinrosen/conductor-ai/issues/4109). Status: agreed with the owner on 2026-12-19. Parts 1 to 3 landed: part 3 (#4115, 0.39.0) runs the stages in `verify.wf`, build first, as below.
 
 Today `verify` runs every check of a repo in one script step, and one agent fixes whatever failed. Then everything runs again. This design runs the checks in stages, cheapest first. A stage that fails is fixed before a dearer one starts. A stage that passes calls no agent.
 
@@ -35,35 +35,41 @@ The stages are fixed, and a repo fills them. A repo that changes nothing keeps i
 
 ```
 do {
-  script verify-lint
-  unless verify-lint.has_failures {
-    script verify-build
-    unless verify-build.has_failures {
+  script verify-build
+  unless verify-build.has_failures {
+    script verify-lint
+    unless verify-lint.has_failures {
       script verify-test
       unless verify-test.has_failures { script verify-device }
     }
   }
   script verify                       // adds up the stages; runs no check itself
-  if verify.out_of_fixes { script fail-verify }
-  if verify.lint_failed  { call lint-fix-impl }
-  if verify.check_failed { call fix-verify }
-  if verify.has_failures { script fmt-fix-after-fix }
+  if verify.has_failures {
+    script verify-next                // picks one of the three below
+    if verify-next.out_of_fixes { script fail-verify }
+    if verify-next.lint_failed  { call lint-fix-impl; script fmt-fix-post-lint }
+    if verify-next.check_failed { call fix-verify; script fmt-fix-pre-reverify }
+  }
 } while verify.has_failures
 ```
 
-The loop has `max_iterations` as a backstop only. `verify` decides when to stop, below.
+The loop has `max_iterations` as a backstop only. `verify-next` decides when to stop, below. It is a step of its own so that `verify` keeps its output (decision 5), which an override of the verify script writes.
+
+The order is build first, as open point 1 below settled, and fixed in `verify.wf`: a workflow can't take its step order from `verify.toml`, so `conductor pipeline verify-config` warns when a repo's `[stages] order` differs, and that order applies only to a run of every stage in one step (merge-prepared's `verify`). Code that doesn't compile fails the build stage, so the lint stage sees only the linters' findings and the cheap agent never gets a compile error.
 
 ### Three cases
 
 | Case | What runs |
 |---|---|
-| Everything passes | lint, build, test, device. No agent. |
-| Only lint fails | lint ✗, lint fix (Haiku), lint, build, test, device |
-| A UI test fails, and its fix breaks lint | lint, build, test, device ✗, fix, lint ✗, lint fix, lint, build, test, device |
+| Everything passes | build, lint, test, device. No agent. |
+| Only lint fails | build, lint ✗, lint fix (Haiku), build, lint, test, device |
+| A UI test fails, and its fix breaks lint | build, lint, test, device ✗, fix, build, lint ✗, lint fix, build, lint, test, device |
+
+The table first put lint before build; it follows open point 1's measurement since part 3.
 
 ## Decisions
 
-### 1. After a fix, start again at lint, and skip what still holds
+### 1. After a fix, start again at the first stage, and skip what still holds
 
 A stage that passed is remembered with a fingerprint of the files it covers. On the next round it is skipped when the fingerprint is the same, and its result says so. A `[[test_when]]` entry covers its `paths`. The other stages cover every file that counts as code. A file that no rule mentions counts as covered, so a doubt runs the check.
 

@@ -30,8 +30,17 @@ use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL
 /// The pipeline base's CPU-heavy script steps: builds, lints and test suites. Each takes a place
 /// in the `compute` pool unless the repo's `[resources]` or the workflow file names another
 /// ([`effective_step_resources`]).
+///
+/// `verify` is merge-prepared's run of every stage, and verify.wf's summary of them, which runs
+/// no check. verify.wf's stages run as `verify-build`, `verify-lint`, `verify-test` and
+/// `verify-device` (#4115). `precheck-tests` is no longer called by the base workflows; it stays
+/// for runs started before 0.39.0, which resume on their saved definition.
 pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "verify",
+    "verify-build",
+    "verify-lint",
+    "verify-test",
+    "verify-device",
     "analyze-lint",
     "reanalyze-lint",
     "precheck-tests",
@@ -225,6 +234,9 @@ pub fn resource_call_errors(
 /// Workflows are listed from every layer (worktree, repo, pinned base), so validating one
 /// doesn't flag a step of another. A name that an agent call has is left out: that is
 /// [`resource_call_errors`]' to report. An invalid `pipeline.toml` is an error.
+///
+/// Also a warning when `[resources]` gives `verify` a pool and not `verify-device`, while the
+/// `verify` workflow that applies runs the stages ([`staged_verify_warning`]).
 pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> {
     let resources = step_resources(Path::new(wt_path), Path::new(repo_path))?;
     if resources.is_empty() {
@@ -233,7 +245,7 @@ pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> 
     let (defs, _) = crate::workflow::list_defs(wt_path, repo_path)?;
     let mut names = StepNames::default();
     defs.iter().for_each(|def| names.add(def));
-    Ok(resources
+    let mut warnings: Vec<String> = resources
         .keys()
         .filter(|name| !names.scripts.contains(*name) && !names.agents.contains(*name))
         .map(|name| {
@@ -242,7 +254,37 @@ pub fn resource_warnings(wt_path: &str, repo_path: &str) -> Result<Vec<String>> 
                  workflows"
             )
         })
-        .collect())
+        .collect();
+    let verify = defs.iter().find(|def| def.name == "verify");
+    warnings.extend(staged_verify_warning(&resources, verify));
+    Ok(warnings)
+}
+
+/// `[resources] verify` without `verify-device` (#4115): the base verify.wf runs the checks in
+/// stage steps since 0.39.0, and its `verify` step only adds their results up, so a pool given to
+/// `verify` (a simulator) is held for that and not for the device checks. Only when `verify`, the
+/// workflow that applies, has a `verify-device` step: a repo's own verify.wf keeps its own steps.
+fn staged_verify_warning(
+    resources: &BTreeMap<String, String>,
+    verify: Option<&WorkflowDef>,
+) -> Option<String> {
+    let pool = resources.get("verify")?;
+    if resources.contains_key("verify-device") {
+        return None;
+    }
+    let mut names = StepNames::default();
+    names.add(verify?);
+    if !names.scripts.contains("verify-device") {
+        return None;
+    }
+    Some(format!(
+        "`[resources] verify = \"{pool}\"` in {PIN_FILE}: since 0.39.0 the base verify.wf runs the \
+         checks in stage steps (verify-build, verify-lint, verify-test, verify-device), and its \
+         `verify` step only adds their results up, so the pool is no longer held while the checks \
+         run. Give it to `verify-device` (`verify-device = \"{pool}\"`) and name the checks that \
+         need it in .conductor/verify.toml: `[commands] device`, or `stage = \"device\"` on a \
+         `[[test_when]]` entry. merge-prepared's `verify` still runs every stage in one step"
+    ))
 }
 
 #[cfg(test)]
@@ -388,6 +430,59 @@ mod tests {
         }
         let fine = def("call workflow verify\n script verify { run = \"v.sh\" }");
         assert!(resource_call_errors(&fine, &resources).is_empty());
+    }
+
+    #[test]
+    fn a_verify_pool_without_verify_device_warns_when_verify_runs_the_stages() {
+        let staged = def("script verify-build { run = \"v.sh\" }\n \
+             script verify-device { run = \"v.sh\" }\n script verify { run = \"v.sh\" }");
+        let own = def("script verify { run = \"v.sh\" }");
+        let w = staged_verify_warning(&table(&[("verify", "simulator")]), Some(&staged))
+            .expect("a warning");
+        assert!(w.contains("`[resources] verify = \"simulator\"`"), "{w}");
+        assert!(w.contains("`verify-device = \"simulator\"`"), "{w}");
+        assert!(w.contains("[commands] device"), "{w}");
+        // Moved to verify-device, or both named: no warning.
+        for t in [
+            table(&[("verify-device", "simulator")]),
+            table(&[("verify", "simulator"), ("verify-device", "simulator")]),
+            table(&[("build", "simulator")]),
+        ] {
+            assert_eq!(staged_verify_warning(&t, Some(&staged)), None, "{t:?}");
+        }
+        // A repo's own verify.wf without the stages, or no verify workflow: no warning.
+        let t = table(&[("verify", "simulator")]);
+        assert_eq!(staged_verify_warning(&t, Some(&own)), None);
+        assert_eq!(staged_verify_warning(&t, None), None);
+    }
+
+    #[test]
+    fn the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only() {
+        let src = std::fs::read_to_string(format!(
+            "{}/../.conductor/workflows/verify.wf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut def = runkon_flow::dsl::parse_workflow_str(&src, "verify.wf").unwrap();
+        let mut resources = base_step_resources();
+        resources.insert("verify-device".to_string(), "simulator".to_string());
+        apply_step_resources(&mut def, &resources);
+        let got = pools(&def.body);
+        let pool_of = |name: &str| {
+            got.iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("no step {name}: {got:?}"))
+                .1
+                .clone()
+        };
+        assert_eq!(pool_of("verify-device").as_deref(), Some("simulator"));
+        for step in ["verify-build", "verify-lint", "verify-test", "verify"] {
+            assert_eq!(pool_of(step).as_deref(), Some(COMPUTE_POOL), "{step}");
+        }
+        for step in ["verify-next", "fail-verify", "fmt-fix-post-lint", "fmt-fix-pre-reverify"] {
+            assert_eq!(pool_of(step), None, "{step}");
+        }
+        assert!(staged_verify_warning(&table(&[("verify", "simulator")]), Some(&def)).is_some());
     }
 
     #[test]

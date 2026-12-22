@@ -448,6 +448,31 @@ pub fn parse_verify_config(
 }
 
 impl VerifyConfig {
+    /// Warnings about settings that parse but don't do everything they say, for
+    /// `conductor pipeline verify-config` to print on stderr. Today one: a `[stages] order`
+    /// other than the default, which the pipeline base's verify.wf can't follow (#4115).
+    pub fn warnings(&self, file: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.stages.order != DEFAULT_STAGE_ORDER {
+            let names = |order: &[Stage]| {
+                order
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push(format!(
+                "{file}: [stages] order is {}, but verify.wf's stage loop uses the default order \
+                 ({}): a workflow can't take its step order from verify.toml. The order applies to \
+                 a run of `conductor pipeline verify` without --stage, such as merge-prepared's \
+                 verify",
+                names(&self.stages.order),
+                names(&DEFAULT_STAGE_ORDER),
+            ));
+        }
+        out
+    }
+
     /// The `VC_*` assignments `vc_load` sets, one per line, every value single-quoted.
     /// Newline lists are one quoted literal with real newlines; `VC_CONDUCTOR` and
     /// `VC_CLIPPY_ARGS` are arrays. `VC_CRATES` is empty (`vc_resolve_crates` sets it), and

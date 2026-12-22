@@ -10,6 +10,13 @@
 //! `--summary` takes each stage's result from `PRIOR_CONTEXTS` (the engine sets it) when a
 //! `verify-<stage>` step left one, so an override that never calls conductor still counts, and
 //! from the records otherwise.
+//!
+//! In verify.wf's stage loop (#4115) each round ends with the `verify` summary, so the entries
+//! after the last `verify` entry are the current round ([`round_order`]). When that round has a
+//! stage entry, the summary reads that round's entries only, never an earlier round's or a
+//! record: a stage the round didn't reach can't count with an old result. It merges them in the
+//! order they ran, so a stage the loop didn't reach after a failure is `not_run`, whatever
+//! `[stages] order` says.
 
 use std::path::{Path, PathBuf};
 
@@ -117,17 +124,59 @@ impl Store {
     }
 }
 
-/// The last `verify-<stage>` entry of `PRIOR_CONTEXTS` (a JSON array of
-/// `{step, structured_output, …}`) with a structured output, parsed. `Err` when its output isn't
-/// JSON.
+/// The step name of a `PRIOR_CONTEXTS` entry.
+fn step_of(entry: &Value) -> Option<&str> {
+    entry.get("step").and_then(Value::as_str)
+}
+
+/// The entries after the last `verify` entry: the current round of verify.wf's stage loop
+/// (#4115), whose previous round ended with its `verify` summary. Every entry when there is no
+/// `verify` entry.
+fn current_round(entries: &[Value]) -> &[Value] {
+    let start = entries
+        .iter()
+        .rposition(|e| step_of(e) == Some("verify"))
+        .map_or(0, |i| i + 1);
+    &entries[start..]
+}
+
+/// The stage a `verify-<stage>` step name names.
+fn stage_of_step(step: &str) -> Option<Stage> {
+    step.strip_prefix("verify-").and_then(Stage::parse)
+}
+
+/// The order to merge the current round in, when it has a `verify-<stage>` entry: the stages
+/// in the order they ran, then the others in `order`. `None` when the round has no stage
+/// entry (a `--summary` outside verify.wf's loop): then the records count too, in `order`.
+pub fn round_order(prior_contexts: &str, order: &[Stage]) -> Option<Vec<Stage>> {
+    let v: Value = serde_json::from_str(prior_contexts).ok()?;
+    let mut ran: Vec<Stage> = Vec::new();
+    for st in current_round(v.as_array()?)
+        .iter()
+        .filter_map(|e| step_of(e).and_then(stage_of_step))
+    {
+        if !ran.contains(&st) {
+            ran.push(st);
+        }
+    }
+    if ran.is_empty() {
+        return None;
+    }
+    let rest: Vec<Stage> = order.iter().filter(|s| !ran.contains(s)).copied().collect();
+    ran.extend(rest);
+    Some(ran)
+}
+
+/// The last `verify-<stage>` entry of the current round of `PRIOR_CONTEXTS` (a JSON array of
+/// `{step, structured_output, …}`; see [`current_round`]) with a structured output, parsed.
+/// `Err` when its output isn't JSON.
 pub fn prior_result(prior_contexts: &str, stage: Stage) -> Option<Result<Value, String>> {
     let v: Value = serde_json::from_str(prior_contexts).ok()?;
     let step = format!("verify-{stage}");
-    let entry = v
-        .as_array()?
+    let entry = current_round(v.as_array()?)
         .iter()
         .rev()
-        .find(|e| e.get("step").and_then(Value::as_str) == Some(step.as_str()))?;
+        .find(|e| step_of(e) == Some(step.as_str()))?;
     let out = entry.get("structured_output")?;
     match out {
         Value::String(s) => Some(
