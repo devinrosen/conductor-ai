@@ -514,9 +514,14 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
         color::MUTED
     } else {
         match e.item.state {
-            QueueState::Approved | QueueState::Ready => color::DEFAULT,
+            // A prepared PR waits for its turn in the merge lane, as an approved one waits to
+            // prepare (#4217).
+            QueueState::Approved | QueueState::Prepared | QueueState::Ready => color::DEFAULT,
             // A gate conductor decides itself (`pr_checks`, `quality_gate`): it is working on it.
-            QueueState::Gated | QueueState::Merging | QueueState::Running => color::ACTIVE,
+            QueueState::Gated
+            | QueueState::Preparing
+            | QueueState::Merging
+            | QueueState::Running => color::ACTIVE,
             QueueState::Parked
             | QueueState::Failed
             | QueueState::Pending
@@ -543,7 +548,7 @@ fn held_start(i: &queue::QueueItem, reason: &str) -> String {
         return format!("its check that the ticket is ready: {reason}");
     }
     match i.resume_from_step.as_deref() {
-        Some(step) if i.state != QueueState::Approved => {
+        Some(step) if !matches!(i.state, QueueState::Approved | QueueState::Prepared) => {
             format!("{reason}, then resume from step {step}")
         }
         _ => reason.to_string(),
@@ -573,9 +578,11 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
     );
     for e in shown {
         let i = &e.item;
-        // A merging item shows its verify-and-merge run, not the ticket run it came from.
+        // A merging item shows its merge run, and a preparing one (or one gated during prepare)
+        // its `prepare-merge` run (#4217), not the ticket run it came from.
         let run = match i.state {
             QueueState::Merging => i.merge_run_id.as_deref().or(i.workflow_run_id.as_deref()),
+            QueueState::Preparing | QueueState::Gated => i.gated_run_id(),
             _ => i.workflow_run_id.as_deref(),
         }
         .map(|r| r.chars().take(8).collect::<String>())
@@ -1121,6 +1128,7 @@ mod tests {
                 created_at: String::new(),
                 updated_at: String::new(),
                 merge_run_id: Some("MERGERUN2".into()),
+                prepare_run_id: None,
                 sign_off,
                 parked_from: None,
                 parked_on: None,
@@ -1386,6 +1394,8 @@ mod tests {
             // Its run ended: nothing is in progress until the runner catches up (#3951).
             (run_ended(), DIM, "running  "),
             (entry(QueueState::Approved, None), "", "approved "),
+            (entry(QueueState::Preparing, None), CYAN, "preparing"),
+            (entry(QueueState::Prepared, None), "", "prepared "),
             (entry(QueueState::Ready, None), "", "ready    "),
             (entry(QueueState::Pending, None), DIM, "pending  "),
             (parked_behind_another(), DIM, "waiting  "),
@@ -1475,6 +1485,23 @@ mod tests {
             "No unfinished items in the queue.\n\
              2 finished items hidden (use --all to show them)"
         );
+    }
+
+    /// A preparing item, and one gated during prepare, show their `prepare-merge` run (#4217).
+    #[test]
+    fn status_text_shows_the_prepare_run_of_a_preparing_item() {
+        for state in [QueueState::Preparing, QueueState::Gated] {
+            let mut e = entry(state, None);
+            e.item.merge_run_id = None;
+            e.item.prepare_run_id = Some("PREPARE3".into());
+            let text = plain_text(&[e]);
+            assert!(text.contains("PREPARE3"), "{text}");
+            assert!(!text.contains("TICKETRU"), "{text}");
+        }
+        let prepared = entry(QueueState::Prepared, None);
+        let text = plain_text(&[prepared]);
+        assert!(text.contains("prepared"), "{text}");
+        assert!(text.contains("TICKETRU"), "{text}");
     }
 
     #[test]

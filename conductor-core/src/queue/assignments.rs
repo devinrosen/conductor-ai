@@ -24,7 +24,7 @@ use super::pools::{set_pool_size, HolderView, PoolOps};
 use super::runkon::item::{
     is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, MERGE_POOL,
 };
-use super::runner::MERGE_WORKFLOW;
+use super::runner::{MERGE_PREPARED_WORKFLOW, MERGE_WORKFLOW};
 use super::store::Stores;
 use super::DEFAULT_WORKFLOW;
 use crate::config::QueueConfig;
@@ -376,13 +376,16 @@ fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The assignments nobody has to make: what each run used before any could be made.
-fn built_in() -> [Assignment; 5] {
+/// The assignments nobody has to make: what each run used before any could be made. Of the
+/// merge workflows only `merge-prepared` (and the one-run `verify-and-merge` of a repo without
+/// it) holds the merge lane; `prepare-merge` is in the `agent` pool, as any other (#4217).
+fn built_in() -> [Assignment; 6] {
     let merge = format!("{MERGE_POOL}:{REPO_PART}/{BASE_PART}");
     [
         Assignment::built_in(DEFAULT_WORKFLOW, Runs::Queue, Some(AGENT_POOL)),
         Assignment::built_in(CHECK_WORKFLOW, Runs::Queue, Some(CHECK_POOL)),
         Assignment::built_in(MERGE_WORKFLOW, Runs::Queue, Some(&merge)),
+        Assignment::built_in(MERGE_PREPARED_WORKFLOW, Runs::Queue, Some(&merge)),
         Assignment::built_in(EVERY_WORKFLOW, Runs::Queue, Some(AGENT_POOL)),
         Assignment::built_in(EVERY_WORKFLOW, Runs::Outside, None),
     ]
@@ -882,10 +885,13 @@ fn merge_warnings(
     assigned: &[Assignment],
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let Some(merge) = assigned
-        .iter()
-        .find(|a| a.covers(MERGE_WORKFLOW, a.repo.as_deref(), Runs::Queue) && !a.is_general())
-    else {
+    let merges = |a: &&Assignment| {
+        [MERGE_WORKFLOW, MERGE_PREPARED_WORKFLOW]
+            .iter()
+            .any(|w| a.covers(w, a.repo.as_deref(), Runs::Queue))
+            && !a.is_general()
+    };
+    let Some(merge) = assigned.iter().find(merges) else {
         return Ok(Vec::new());
     };
     let Some(pool) = merge.pool.as_deref().filter(|pool| !pool.contains('{')) else {

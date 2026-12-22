@@ -12,7 +12,7 @@ conductor workflow run verify-and-merge <repo> <worktree> --input ask_sign_off=t
 conductor workflow run verify-and-merge <repo> <worktree> --input auto_fix=false   # stop after a failed verification without a fix attempt, as before
 ```
 
-The [milestone queue](../queue.md) runs it for each approved item, one at a time per repo and base. It passes `ask_sign_off=true` when the workflow has that input, and `sign_off=true` after `conductor queue approve`.
+The [milestone queue](../queue.md) runs it for each approved item, one at a time per repo and base, only in a repo whose pipeline base has no `merge-prepared`. Since conductor 0.40.0 (#4217) the queue runs the two parts as separate runs instead: `prepare-merge` off the merge lane (state `preparing`), then `merge-prepared` in the lane (state `merging`); see [Preparing off the merge lane](../queue.md#preparing-off-the-merge-lane). It passes `ask_sign_off=true` when the workflow has that input, and `sign_off=true` after `conductor queue approve`, to `prepare-merge` or to the one-run `verify-and-merge`.
 
 It ships as the embedded template `verify-and-merge` (`conductor_instantiate_template`), with the `prepare-merge` and `merge-prepared` templates it calls; conductor-ai's own copies are in `.conductor/workflows/`.
 
@@ -25,7 +25,7 @@ Since template 2.0.0 (#4216) verify-and-merge is a wrapper around two workflows,
    - **The base hasn't moved:** it posts the verification (`post-prepared`) and squash-merges, without running `verify` again.
    - **The base moved and merges without conflict:** it pushes the merge and runs the `[[test_when]]` suites the incoming base touches (`merged-base-suites`), `verify` (verify.sh, which runs the checks and the suites the PR's own diff matches) and the CI wait (`wait-for-merged-checks`) on the merged head, but not `verify-acceptance`. Then it posts and merges.
    - **Otherwise it doesn't merge,** and ends without failing, with a `prepare_again` output from `prepared-outcome`: `prepare_again` (`"true"`), `reason`, `files` (the conflicting files) and `checks` (the failing suites and checks). The reasons are `conflict` (the base conflicts, or a merge of the base on the branch holds changes made by hand; nothing new is pushed), `failed_after_base` (a suite, `verify` or a required check fails on the merged head, whatever caused it), `head_moved` (the PR has commits that weren't prepared, or was rebased or force-pushed) and `not_prepared` (the PR has no readable record).
-3. **`verify-and-merge`** calls `prepare-merge` with its six inputs, then `merge-prepared`. When that ends with `prepare_again`, it stops with the reason (`stop-prepare-again`): `not merged: <base> moved and conflicts with the branch in: …; run verify-and-merge again to prepare it again`. The milestone queue keeps running verify-and-merge for now.
+3. **`verify-and-merge`** calls `prepare-merge` with its six inputs, then `merge-prepared`. When that ends with `prepare_again`, it stops with the reason (`stop-prepare-again`): `not merged: <base> moved and conflicts with the branch in: …; run verify-and-merge again to prepare it again`. The milestone queue runs the two parts as separate runs and starts a new `prepare-merge` on `prepare_again` itself.
 
 **A behaviour change:** before 2.0.0, a base that conflicted after the gate was resolved by an agent, reviewed and verified again in the same run, and a suite failure after the gate stopped the run. Both now stop with "prepare again", and a new run prepares the PR again, with its fix and, when needed, a person.
 

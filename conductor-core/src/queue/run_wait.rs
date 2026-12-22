@@ -32,7 +32,7 @@ struct QueueHolds {
     items: Vec<QueueItem>,
     pools: Vec<PoolView>,
     /// Run id to `(item id, the item's run it descends from)`, for every run in the tree of a
-    /// live item's ticket run or merge run. The nearest such ancestor wins, then queue order,
+    /// live item's ticket run, `prepare-merge` run or merge run. The nearest such ancestor wins, then queue order,
     /// as in [`crate::waits::person_request_for_run`].
     owners: HashMap<String, (String, String)>,
 }
@@ -54,7 +54,11 @@ impl QueueHolds {
         // The nearest ancestor wins, and on a tie the first item in queue order.
         let mut nearest: HashMap<String, (u32, String, String)> = HashMap::new();
         for item in &items {
-            let roots = [&item.workflow_run_id, &item.merge_run_id];
+            let roots = [
+                &item.workflow_run_id,
+                &item.prepare_run_id,
+                &item.merge_run_id,
+            ];
             for root in roots.into_iter().flatten() {
                 let runs = tree.query_map(named_params! { ":root": root }, |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
@@ -87,8 +91,8 @@ impl QueueHolds {
             return Ok(None);
         };
         match item.state {
-            QueueState::Running | QueueState::Gated
-                if item.workflow_run_id.as_deref() == Some(item_run.as_str()) =>
+            QueueState::Running | QueueState::Gated | QueueState::Preparing
+                if item.own_run_id() == Some(item_run.as_str()) =>
             {
                 Ok(item_slot_wait(conn, item)?.as_ref().map(ResourceWait::from))
             }

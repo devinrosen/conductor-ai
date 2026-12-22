@@ -12,6 +12,7 @@
           "parked_from": "run",
           "parked_reason": "failed at plan: boom",
           "pr_number": null,
+          "prepare_run_id": null,
           "repo": "beta",
           "retry": {
             "options": [

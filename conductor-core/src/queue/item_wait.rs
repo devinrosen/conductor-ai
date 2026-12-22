@@ -38,19 +38,19 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
     !runner.running || runner.stop_requested_at.is_some()
 }
 
-/// Whether an item in `state` is one a queue pause can hold: it has a run or a merge still to
-/// start.
+/// Whether an item in `state` is one a queue pause can hold: it has a run, a preparation or a
+/// merge still to start.
 fn pausable(state: QueueState) -> bool {
     matches!(
         state,
-        QueueState::Pending | QueueState::Ready | QueueState::Approved
+        QueueState::Pending | QueueState::Ready | QueueState::Approved | QueueState::Prepared
     )
 }
 
 /// Whether `pause` keeps an item in `state` from going on: a `pending` or `ready` one always,
-/// an `approved` one unless the pause lets merges finish (#4040).
+/// an `approved` or `prepared` one unless the pause lets merges finish (#4040, #4217).
 pub(crate) fn held_by_pause(state: QueueState, pause: &QueuePause) -> bool {
-    pausable(state) && (state != QueueState::Approved || pause.holds_merges())
+    pausable(state) && (!state.awaits_merge() || pause.holds_merges())
 }
 
 /// Whether nothing of `item` goes on while `pause` lasts, so `queue wait` doesn't wait for it.
@@ -61,17 +61,19 @@ pub(crate) fn idle_while_paused(item: &QueueItem, pause: &QueuePause) -> bool {
     pausable(item.state) && !under_way(item, Some(pause))
 }
 
-/// Whether `item` is under way under `pause`: its ticket check, run or merge is going, or it is
-/// `approved` and its merge can still start with nothing new starting first (no merge hold, and
-/// the pause, if any, lets merges finish). [`super::QueueStatus`]'s `in_flight` and `queue wait`
-/// both ask this, so they agree on when a paused queue has drained.
+/// Whether `item` is under way under `pause`: its ticket check, run, preparation or merge is
+/// going, or it is `approved` and its preparation can still start, or `prepared` and its merge
+/// can, with nothing new starting first (no merge hold, and the pause, if any, lets merges
+/// finish). A merge hold (`queue hold --after`) holds only the merge: an approved item prepares
+/// (#4217). [`super::QueueStatus`]'s `in_flight` and `queue wait` both ask this, so they agree on
+/// when a paused queue has drained.
 pub(crate) fn under_way(item: &QueueItem, pause: Option<&QueuePause>) -> bool {
+    let finishes = !pause.is_some_and(QueuePause::holds_merges);
     check::is_checking(item)
         || match item.state {
-            QueueState::Running | QueueState::Merging => true,
-            QueueState::Approved => {
-                item.may_finish() && !pause.is_some_and(QueuePause::holds_merges)
-            }
+            QueueState::Running | QueueState::Preparing | QueueState::Merging => true,
+            QueueState::Approved => finishes,
+            QueueState::Prepared => item.may_finish() && finishes,
             _ => false,
         }
 }
@@ -82,7 +84,7 @@ fn has_start(item: &QueueItem) -> bool {
     check::is_due(item)
         || (matches!(
             item.state,
-            QueueState::Pending | QueueState::Ready | QueueState::Approved
+            QueueState::Pending | QueueState::Ready | QueueState::Approved | QueueState::Prepared
         ) && !check::is_checking(item))
 }
 
@@ -167,12 +169,12 @@ pub(crate) fn resource_wait(
                 .collect(),
         });
     }
-    // A merge hold (#3933) only holds an `approved` item: before that the item runs, or waits
-    // to, as any other does.
+    // A merge hold (#3933) only holds an `approved` or `prepared` item: before that the item
+    // runs, or waits to, as any other does.
     let after = entry
         .waiting_after
         .as_ref()
-        .filter(|a| !a.hold || item.state == QueueState::Approved);
+        .filter(|a| !a.hold || item.state.awaits_merge());
     if let Some(after) = after {
         let pr = entries
             .iter()
@@ -205,7 +207,10 @@ pub(crate) fn resource_wait(
     if left_to_run && runner.is_some_and(runner_stopped) {
         return Some(ResourceWait::RunnerStopped);
     }
-    if matches!(item.state, QueueState::Running | QueueState::Merging) {
+    if matches!(
+        item.state,
+        QueueState::Running | QueueState::Preparing | QueueState::Merging
+    ) {
         return run_limit.cloned();
     }
     let ready = item.state == QueueState::Ready;
@@ -312,6 +317,7 @@ mod tests {
             created_at: "2026-12-16T09:00:00Z".into(),
             updated_at: "2026-12-16T10:00:00Z".into(),
             merge_run_id: None,
+            prepare_run_id: None,
             sign_off: None,
             parked_from: None,
             parked_on: None,

@@ -381,10 +381,13 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
     });
 
     let merge_run = s.run("merge run", MERGING, "verify-and-merge", "running");
+    // Its `prepare-merge` run is kept while it merges (#4217).
+    let prepare_run = s.run("prepare run", MERGING, "prepare-merge", "completed");
     let merging = s.item(&alpha, "10", main, |item| {
         item.state = QueueState::Merging;
         item.pr_number = Some(110);
         item.merge_run_id = some(&merge_run);
+        item.prepare_run_id = some(&prepare_run);
     });
 
     let merge_run = s.run("merge run", MERGE_GATED, "verify-and-merge", "waiting");
@@ -449,6 +452,7 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
     ] {
         let run = s.run("merge run", label, "verify-and-merge", "failed");
         let worktree = s.worktree(&alpha, n);
+        let prepare = s.run("prepare run", label, "prepare-merge", "completed");
         let pr = 100 + n.parse::<i64>().unwrap();
         s.item(&alpha, n, main, |item| {
             item.state = QueueState::Parked;
@@ -456,6 +460,7 @@ fn seed_alpha(s: &mut Seeder<'_>) -> String {
             item.parked_reason = some(reason);
             item.sign_off = sign_off;
             item.merge_run_id = some(&run);
+            item.prepare_run_id = some(&prepare);
             item.worktree_id = some(&worktree);
             item.pr_number = Some(pr);
         });
