@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # cases.sh — the recorded verify cases (#4114). Sourced by record.sh, which recorded each case's
-# output from the shell verify.sh (now verify-legacy.sh) into <case>.json, and by
+# output from the shell verify of 0.37 (since removed; it is .conductor/scripts/verify-legacy.sh
+# at the v0.38.0 tag) into <case>.json, and by
 # test-verify-recorded.sh, which runs the same case through today's verify.sh (the Rust
 # `conductor pipeline verify`) and compares. Needs lib.sh (scratch_dir, scratch_repo,
 # commit_file) sourced first.

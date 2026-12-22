@@ -3,8 +3,9 @@
 #
 #   .conductor/tests/fixtures/verify/recorded/record.sh VERIFY_SCRIPT
 #
-# runs VERIFY_SCRIPT (the shell verify.sh the cases were recorded from is kept as
-# .conductor/scripts/verify-legacy.sh until 0.38.0 is installed) in each case's scratch repo,
+# runs VERIFY_SCRIPT (the cases were recorded from the shell verify of 0.37, since removed;
+# recover it from git history at the v0.38.0 tag as .conductor/scripts/verify-legacy.sh) in
+# each case's scratch repo,
 # with FEATURE_BASE_BRANCH=main and an empty conductor home, and writes the normalized result
 # (normalize.jq) to <case>.json next to this file. VERIFY_CONFIG_CONDUCTOR must name a conductor
 # that has `pipeline verify-config` and `verify-plan` (0.29.0 or later). Rerun it only to
