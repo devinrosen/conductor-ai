@@ -166,27 +166,24 @@ pub struct QueueDisplay {
     pub icon: DisplayIcon,
 }
 
-/// The stage, tone, icon and label of an item in `state` when nothing else about it says
-/// otherwise. One arm per state and no catch-all, so a new state doesn't compile until it has all
-/// four.
-pub fn state_default(state: QueueState) -> (QueueStage, DisplayTone, DisplayIcon, &'static str) {
-    use DisplayIcon as I;
-    use DisplayTone as T;
+/// The stage and label of an item in `state` when nothing else about it says otherwise. One arm
+/// per state and no catch-all, so a new state doesn't compile until it has both. Its tone and
+/// icon are its stage's.
+pub fn state_default(state: QueueState) -> (QueueStage, &'static str) {
     use QueueStage as S;
     match state {
-        QueueState::Pending => (S::Queued, T::Neutral, I::Clock, "Queued"),
-        QueueState::Ready => (S::Queued, T::Neutral, I::Clock, "Ready to start"),
-        QueueState::Running => (S::Running, T::Info, I::Run, "Running"),
-        QueueState::Gated => (S::NeedsYou, T::Attention, I::Alert, "Waiting at a gate"),
-        QueueState::Approved => (S::Approved, T::Success, I::Check, "Approved"),
-        QueueState::Preparing => (S::Approved, T::Success, I::Check, "Preparing to merge"),
-        QueueState::Prepared => (S::Approved, T::Success, I::Check, "Ready to merge"),
-        QueueState::Merging => (S::Merging, T::Info, I::Merge, "Merging"),
-        QueueState::Merged => (S::Done, T::Success, I::Check, "Merged"),
-        QueueState::Closed => (S::Done, T::Success, I::Check, "Closed as already fixed"),
-        QueueState::Parked => (S::Failed, T::Danger, I::Cross, "Failed"),
-        QueueState::Failed => (S::Failed, T::Danger, I::Cross, "Failed"),
-        QueueState::Cancelled => (S::Cancelled, T::Neutral, I::Cross, "Cancelled"),
+        QueueState::Pending => (S::Queued, "Queued"),
+        QueueState::Ready => (S::Queued, "Ready to start"),
+        QueueState::Running => (S::Running, "Running"),
+        QueueState::Gated => (S::NeedsYou, "Waiting at a gate"),
+        QueueState::Approved => (S::Approved, "Approved"),
+        QueueState::Preparing => (S::Approved, "Preparing to merge"),
+        QueueState::Prepared => (S::Approved, "Ready to merge"),
+        QueueState::Merging => (S::Merging, "Merging"),
+        QueueState::Merged => (S::Done, "Merged"),
+        QueueState::Closed => (S::Done, "Closed as already fixed"),
+        QueueState::Parked | QueueState::Failed => (S::Failed, "Failed"),
+        QueueState::Cancelled => (S::Cancelled, "Cancelled"),
     }
 }
 
@@ -263,9 +260,9 @@ pub fn label(e: &StatusEntry) -> &'static str {
         return "Checking the ticket";
     }
     if e.shown_state() == QueueState::Ready.as_str() {
-        return state_default(QueueState::Ready).3;
+        return state_default(QueueState::Ready).1;
     }
-    state_default(i.state).3
+    state_default(i.state).1
 }
 
 /// The item's icon: from what it waits on when that is a pool, the usage limit or another
@@ -540,14 +537,11 @@ mod tests {
     #[test]
     fn every_state_has_a_stage_tone_icon_and_label() {
         for state in QueueState::ALL {
-            let (stage, tone, icon, label) = state_default(state);
+            let (stage, label) = state_default(state);
             assert!(QueueStage::ALL.contains(&stage), "{state}");
-            assert!(DisplayTone::ALL.contains(&tone), "{state}");
-            assert!(DisplayIcon::ALL.contains(&icon), "{state}");
+            assert!(DisplayTone::ALL.contains(&stage.tone()), "{state}");
+            assert!(DisplayIcon::ALL.contains(&stage.icon()), "{state}");
             assert!(!label.is_empty(), "{state}");
-            // The default tone and icon are the stage's.
-            assert_eq!(tone, stage.tone(), "{state}");
-            assert_eq!(icon, stage.icon(), "{state}");
         }
     }
 
@@ -584,8 +578,6 @@ mod tests {
 
     #[test]
     fn one_item_in_each_state_gets_its_stage_and_display() {
-        use DisplayIcon as I;
-        use DisplayTone as T;
         use QueueStage as S;
         for state in QueueState::ALL {
             let mut i = item(state);
@@ -597,27 +589,21 @@ mod tests {
             let gate = (state == QueueState::Gated).then(|| gate("RUN"));
             let e = entry_with_gate(i, gate);
             let expected = match state {
-                QueueState::Pending => (S::Queued, T::Neutral, I::Clock, "Queued"),
-                QueueState::Ready => (S::Queued, T::Neutral, I::Clock, "Ready to start"),
-                QueueState::Running => (S::Running, T::Info, I::Run, "Running"),
-                QueueState::Gated => (S::NeedsYou, T::Attention, I::Alert, "Waiting at a gate"),
-                QueueState::Approved => (S::Approved, T::Success, I::Check, "Approved"),
-                QueueState::Preparing => (S::Approved, T::Success, I::Check, "Preparing to merge"),
-                QueueState::Prepared => (S::Approved, T::Success, I::Check, "Ready to merge"),
-                QueueState::Merging => (S::Merging, T::Info, I::Merge, "Merging"),
-                QueueState::Merged => (S::Done, T::Success, I::Check, "Merged"),
-                QueueState::Closed => (S::Done, T::Success, I::Check, "Closed as already fixed"),
-                QueueState::Parked | QueueState::Failed => {
-                    (S::Failed, T::Danger, I::Cross, "Failed")
-                }
-                QueueState::Cancelled => (S::Cancelled, T::Neutral, I::Cross, "Cancelled"),
+                QueueState::Pending => (S::Queued, "Queued"),
+                QueueState::Ready => (S::Queued, "Ready to start"),
+                QueueState::Running => (S::Running, "Running"),
+                QueueState::Gated => (S::NeedsYou, "Waiting at a gate"),
+                QueueState::Approved => (S::Approved, "Approved"),
+                QueueState::Preparing => (S::Approved, "Preparing to merge"),
+                QueueState::Prepared => (S::Approved, "Ready to merge"),
+                QueueState::Merging => (S::Merging, "Merging"),
+                QueueState::Merged => (S::Done, "Merged"),
+                QueueState::Closed => (S::Done, "Closed as already fixed"),
+                QueueState::Parked | QueueState::Failed => (S::Failed, "Failed"),
+                QueueState::Cancelled => (S::Cancelled, "Cancelled"),
             };
-            let (stage, tone, icon, label) = shown(&e);
-            assert_eq!(
-                (stage, tone, icon, label.as_str()),
-                expected,
-                "state {state}"
-            );
+            let (stage, label) = (stage(&e), display(&e).label);
+            assert_eq!((stage, label.as_str()), expected, "state {state}");
         }
     }
 
@@ -792,7 +778,7 @@ mod tests {
 
     #[test]
     fn active_run_id_is_the_run_of_the_phase_the_item_is_in() {
-        let active = |i: &QueueItem| i.active_run_id();
+        let active = |i: &QueueItem| i.own_run_id().map(str::to_string);
         let ticket_only = |state| {
             let mut i = item(state);
             i.workflow_run_id = Some("TICKET".into());

@@ -463,7 +463,7 @@ impl QueueItem {
     }
 
     /// The run a `running`, `gated`, `preparing` or `merging` item is on, which the runner
-    /// watches. `None` for any other state.
+    /// watches. `None` for any other state. It is the `active_run_id` of the queue API (#4264).
     pub fn own_run_id(&self) -> Option<&str> {
         match self.state {
             QueueState::Merging => self.merge_run_id.as_deref(),
@@ -472,14 +472,6 @@ impl QueueItem {
             QueueState::Gated => self.gated_run_id(),
             _ => None,
         }
-    }
-
-    /// The item's live run, whichever phase it is in (#4264): its ticket run while `running`, the
-    /// run a `gated` item waits in (its `prepare-merge` run for a gate during prepare), its
-    /// `prepare-merge` run while `preparing` and its merge run while `merging`. `None` when no run
-    /// is live. The same run as [`QueueItem::own_run_id`].
-    pub fn active_run_id(&self) -> Option<String> {
-        self.own_run_id().map(str::to_string)
     }
 
     /// The runs the item records, oldest first: its ticket run, then its `prepare-merge` run and
@@ -1563,7 +1555,7 @@ impl From<&StatusEntry> for QueueStatusItem {
         let being_fixed = e.item.being_fixed_now().cloned();
         let stage = display::stage(e);
         let shown = display::display(e);
-        let active_run_id = e.item.active_run_id();
+        let active_run_id = e.item.own_run_id().map(str::to_string);
         let run_ids = e.item.run_ids();
         let QueueItem {
             id,

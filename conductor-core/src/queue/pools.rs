@@ -334,22 +334,31 @@ pub fn queue_items_of_runs(conn: &Connection) -> Result<HashMap<String, String>>
 
 /// The queue item `holder` belongs to, given [`queue_items_of_runs`]'s `runs`: a queue item
 /// holder's own item, or the item of a run or of the root of its tree (a child run of a ticket
-/// run belongs to the ticket's item). `None` when it belongs to none.
+/// run belongs to the ticket's item). `None` when it belongs to none. `seen` remembers the answer
+/// for each run id, so a run that holds or waits in several places is looked up once.
 pub fn item_of_holder(
     conn: &Connection,
     runs: &HashMap<String, String>,
+    seen: &mut HashMap<String, Option<String>>,
     holder: &Holder,
 ) -> Option<String> {
     match holder {
         Holder::QueueItem { item_id, .. } => Some(item_id.clone()),
-        Holder::Run { run_id, .. } => runs.get(run_id).cloned().or_else(|| {
-            let root = root_run_id(conn, run_id)
-                .inspect_err(|e| {
-                    tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
+        Holder::Run { run_id, .. } => {
+            if let Some(item) = runs.get(run_id) {
+                return Some(item.clone());
+            }
+            seen.entry(run_id.clone())
+                .or_insert_with(|| {
+                    let root = root_run_id(conn, run_id)
+                        .inspect_err(|e| {
+                            tracing::warn!("pools: looking up the root of run {run_id} failed: {e}")
+                        })
+                        .ok()?;
+                    runs.get(&root).cloned()
                 })
-                .ok()?;
-            runs.get(&root).cloned()
-        }),
+                .clone()
+        }
     }
 }
 
@@ -358,19 +367,27 @@ pub fn item_of_holder(
 /// An entry that belongs to none gets no `item_id`.
 pub fn add_item_ids(conn: &Connection, list: &mut Value) -> Result<()> {
     let runs = queue_items_of_runs(conn)?;
+    let mut seen = HashMap::new();
     let Some(pools) = list.get_mut("pools").and_then(Value::as_array_mut) else {
         return Ok(());
     };
     for pool in pools {
+        let key = pool.get("key").cloned().unwrap_or(Value::Null);
         for side in ["holders", "waiters"] {
             let Some(entries) = pool.get_mut(side).and_then(Value::as_array_mut) else {
                 continue;
             };
             for entry in entries {
-                let holder = entry
-                    .get("holder")
-                    .and_then(|h| serde_json::from_value::<Holder>(h.clone()).ok());
-                let item = holder.and_then(|h| item_of_holder(conn, &runs, &h));
+                let holder = entry.get("holder").and_then(|h| {
+                    serde_json::from_value::<Holder>(h.clone())
+                        .inspect_err(|e| {
+                            tracing::warn!(
+                                "pools: pool {key} has a {side} entry whose holder {h} doesn't parse: {e}"
+                            )
+                        })
+                        .ok()
+                });
+                let item = holder.and_then(|h| item_of_holder(conn, &runs, &mut seen, &h));
                 if let (Some(item), Some(fields)) = (item, entry.as_object_mut()) {
                     fields.insert("item_id".to_string(), Value::String(item));
                 }
@@ -504,10 +521,16 @@ mod tests {
         for run in ["root", "prep", "merge"] {
             assert_eq!(runs.get(run), Some(&item), "{run}");
         }
-        let of = |holder: Holder| item_of_holder(&db.conn, &runs, &holder);
+        let mut seen = HashMap::new();
+        let mut of = |holder: Holder| item_of_holder(&db.conn, &runs, &mut seen, &holder);
         assert_eq!(of(Holder::run("child", "implement")), Some(item.clone()));
         assert_eq!(of(Holder::run("prep", "rebase")), Some(item.clone()));
         assert_eq!(of(Holder::run("other", "implement")), None);
+        // A second ask for the same run is answered from the memo, not the database.
+        db.conn
+            .execute("DELETE FROM workflow_runs WHERE id = 'child'", [])
+            .unwrap();
+        assert_eq!(of(Holder::run("child", "plan")), Some(item.clone()));
         assert_eq!(
             of(Holder::queue_item(item.clone(), "merge")),
             Some(item.clone())
