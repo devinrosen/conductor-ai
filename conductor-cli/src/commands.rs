@@ -2056,6 +2056,73 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = VerifyPlanFormat::Json)]
         format: VerifyPlanFormat,
     },
+    /// Run the checks that gate a PR, in stages, and print the result as a FLOW_OUTPUT block
+    /// (#4114).
+    ///
+    /// The pipeline's verify.sh calls it. The checks are the ones `pipeline verify-plan` picks for the change, grouped into four
+    /// stages: lint (cargo fmt and clippy, or the `lint` commands), build (cargo build, the
+    /// test targets' compile, pending insta snapshots and workflow validate, or the `build`
+    /// command), test (nextest per crate, the flaky-test rerun, `[[test_when]]` suites, the
+    /// workflow smokes and the pipeline script tests, or the `test` commands) and device (the
+    /// `device` commands and `[[test_when]]` entries with `stage = "device"`).
+    ///
+    /// `--stage` runs one stage. Without it every stage runs in verify.toml's `[stages] order`
+    /// and the run stops at the first that fails. Each stage's result is kept in the worktree's
+    /// git directory for the commit, and `--summary` merges the kept results (or the
+    /// `verify-<stage>` steps' results in $PRIOR_CONTEXTS) into one, as a run without `--stage`
+    /// gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed, stdin
+    /// closed, in their own process group, with `[stages] timeout` or their own time limit.
+    /// SIGTERM, SIGINT and SIGHUP end the running command's process group and exit 143.
+    ///
+    /// Reads verify.toml and git; never opens the conductor database except read-only, for the
+    /// schema tripwire around each stage.
+    ///
+    /// Exit status: 0 with a result, whether or not the checks passed; 1 when `--summary` reads
+    /// a stage result that doesn't fit pipeline/verify-result.schema.json; 143 when cancelled.
+    Verify {
+        /// Run only this stage's checks
+        #[arg(long, value_enum)]
+        stage: Option<VerifyStageArg>,
+        /// Merge the stages' kept results for HEAD instead of running anything
+        #[arg(long, conflicts_with = "stage")]
+        summary: bool,
+        /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+        #[arg(long, value_name = "PATH")]
+        config: Option<std::path::PathBuf>,
+    },
+    /// Check a verify result against pipeline/verify-result.schema.json, for a repo's override
+    /// of the verify script (#4114).
+    ///
+    /// Reads the result on stdin, as a FLOW_OUTPUT block or as JSON. `check` exits 1 with a
+    /// message naming the script the step runs (`verify`, found as a workflow's `run` finds
+    /// it), its layer (repo or base) and the first field that doesn't fit. With `--stage`, a
+    /// result whose `stage` is missing or another stage's is an error that says how to fix
+    /// it. `record` also keeps the result as that stage's for HEAD, as `pipeline verify
+    /// --stage` does, and prints the input back unchanged, so a wrapping override can end
+    /// with `| conductor pipeline verify-result record --stage "$VERIFY_STAGE"`.
+    ///
+    /// Exit status: 0 when the result fits, 1 when it doesn't (or can't be read), 2 on a usage
+    /// error.
+    VerifyResult {
+        /// check: validate only; record: validate, keep it for HEAD and print it back
+        #[arg(value_enum)]
+        action: VerifyResultAction,
+        /// The stage the result must be for (required by record)
+        #[arg(long, value_enum)]
+        stage: Option<VerifyStageArg>,
+        /// The step name messages use (default: verify-<stage>, else verify)
+        #[arg(long, value_name = "NAME")]
+        step: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+    },
     /// Match changed paths against globs, or against the repo's declared reviewers, and print
     /// the result as one line of JSON (#3899).
     ///
@@ -2353,6 +2420,40 @@ pub enum HookContextFormat {
 pub enum ChangedFormat {
     /// One line of JSON
     Json,
+}
+
+/// A stage of `pipeline verify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyStageArg {
+    /// fmt and clippy, or the `lint` commands
+    Lint,
+    /// The build, test targets' compile, pending snapshots and validate
+    Build,
+    /// Tests, the flaky rerun, `[[test_when]]`, smokes and script tests
+    Test,
+    /// The `device` commands and `stage = "device"` suites
+    Device,
+}
+
+impl From<VerifyStageArg> for conductor_core::pipeline::Stage {
+    fn from(s: VerifyStageArg) -> Self {
+        use conductor_core::pipeline::Stage;
+        match s {
+            VerifyStageArg::Lint => Stage::Lint,
+            VerifyStageArg::Build => Stage::Build,
+            VerifyStageArg::Test => Stage::Test,
+            VerifyStageArg::Device => Stage::Device,
+        }
+    }
+}
+
+/// What `pipeline verify-result` does with the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyResultAction {
+    /// Validate the result
+    Check,
+    /// Validate it, keep it as the stage's result for HEAD and print it back
+    Record,
 }
 
 /// The output of `pipeline verify-plan`.

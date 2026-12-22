@@ -31,6 +31,7 @@ version = "0.37.3"
 # Set to "0.36.0" since the 0.36.0 release: lib-branch-home.sh calls conductor pipeline schema-versions (#4110)
 # Set to "0.37.1" since the 0.37.1 release: base workflows name their scripts without the ending and base scripts run siblings with lib_run "$(lib_path <name>)" (#4127), which need runkon-flow 0.22's script lookup (0.37.0), and 0.37.1's validate check of the ending-less detect-declared-reviewers step and the override matching in conductor pipeline drift and bump.
 # Set to "0.37.3" since the 0.37.3 release: the base scripts that post to GitHub call conductor github check-text through lib-check-text.sh (#4176; an older conductor posts unchecked, with a warning).
+# Raise it to "0.38.0" with the 0.38.0 release: verify.sh calls conductor pipeline verify (#4114)
 min_conductor = "0.37.3"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
@@ -38,6 +39,9 @@ min_conductor = "0.37.3"
 # can't linger. The packaged base must pass its own fixture tests (test-pipeline-base.sh
 # runs them), so a kept test must not exercise an excluded script.
 exclude = [
+  # The shell verify of 0.37, which conductor-ai's verify.sh runs while the installed conductor
+  # predates `pipeline verify` (#4114); the base raises min_conductor to 0.38.0 instead.
+  "scripts/verify-legacy.sh",
   # conductor-ai's schema diagram, built from its SQLite migrations.
   "scripts/schema-diagram.sh",
   "tests/test-schema-diagram.sh",

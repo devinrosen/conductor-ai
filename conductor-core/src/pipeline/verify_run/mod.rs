@@ -1,0 +1,1442 @@
+//! `conductor pipeline verify` (#4114): the checks that gate a PR, in stages, decided by exit
+//! codes. It took over verify.sh's whole job (#3065); verify.sh is now a short script that
+//! calls it, and a repo's override of that script is the unit a repo replaces.
+//!
+//! [`verify_plan`](crate::pipeline::verify_plan) decides which checks a change needs; this
+//! module runs them, grouped into four [`Stage`]s
+//! ([`stage_of`](crate::pipeline::verify_plan::stage_of)):
+//!
+//! | Stage    | Cargo mode | Command mode |
+//! |----------|------------|--------------|
+//! | `lint`   | `cargo fmt`, `cargo clippy -p <crate>` | each `lint` command |
+//! | `build`  | `cargo build`, `test targets compile`, `pending snapshots`, `conductor workflow validate` | `build`, validate |
+//! | `test`   | `cargo nextest -p <crate>`, `flaky tests`, `[[test_when]]`, `workflow smokes`, `pipeline script tests` | each `test` command, `[[test_when]]`, smokes, script tests |
+//! | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` |
+//!
+//! `--stage <s>` runs one stage; without it every stage runs in `[stages] order` and the run
+//! stops at the first that fails (its later stages are `not_run`). A stage with nothing to run
+//! passes at once. The schema tripwire ([`tripwire`]) reads the real database before and after
+//! each stage. Each stage's result is kept for the commit ([`store`]); `--summary` merges them.
+//!
+//! The commands run through [`exec`] (a clean environment, their own process group, a time
+//! limit, bounded output) and are read by [`readers`]. The result ([`result`]) keeps
+//! verify.sh's fields and formats and adds `stage` and `stages`.
+//!
+//! Across stages: a failed build skips the checks that need it. In a run without `--stage`
+//! they are in later stages, which don't run; `--stage test` (or `device`) on its own after a
+//! failed `build` record for the same commit records them as skipped,
+//! `not run: cargo build failed`, as verify.sh did.
+
+pub mod exec;
+pub mod flaky;
+pub mod readers;
+pub mod result;
+pub mod schema;
+pub mod store;
+pub mod tripwire;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde_json::value::RawValue;
+
+use self::exec::{Capture, Ended, Spec};
+use self::result::{Common, Recorder, StageStatus, VerifyResult};
+use self::store::{Got, Store};
+use crate::pipeline::verify_config::{
+    load_verify_config, ReaderKind, Stage, VerifyConfig,
+};
+use crate::pipeline::verify_plan::{
+    changed_paths, decide, resolve_crates, run_cargo_metadata, workflow_index, VerifyPlan,
+};
+
+/// What `conductor pipeline verify` was asked to do.
+#[derive(Debug, Clone)]
+pub struct VerifyOptions {
+    /// The repo or worktree root; every command runs from it.
+    pub repo: PathBuf,
+    /// The config file.
+    pub config: PathBuf,
+    /// The config file as named in errors and `config_file`.
+    pub config_display: String,
+    /// The base branch the change is diffed against.
+    pub base: String,
+    /// One stage, or every stage.
+    pub stage: Option<Stage>,
+    /// Merge the stages' kept results instead of running anything.
+    pub summary: bool,
+}
+
+/// How the command ends.
+#[derive(Debug)]
+pub enum VerifyOutcome {
+    /// A result to print (exit 0, whether or not it passed, as verify.sh).
+    Result(Box<VerifyResult>),
+    /// A cancel signal ended the run and its commands (exit 143); no stage was recorded.
+    Cancelled,
+    /// `--summary` read a stage result that doesn't fit the schema (exit 1).
+    Misfit(String),
+}
+
+/// The 1-minute load average when verify starts (#4166), found as verify.sh found it: the
+/// first number of `$VERIFY_LOADAVG_FILE` (else `/proc/loadavg`), else `sysctl -n vm.loadavg`
+/// (macOS: `{ 1.23 1.45 1.67 }`), else `uptime` (a decimal comma read as a point); "" when
+/// none gives a number (`^[0-9]+(\.[0-9]+)?$`).
+pub fn load_avg_1m() -> String {
+    fn num(s: &str) -> Option<String> {
+        let ok = !s.is_empty()
+            && s.split_once('.').map_or(s.chars().all(|c| c.is_ascii_digit()), |(a, b)| {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.chars().all(|c| c.is_ascii_digit())
+                    && b.chars().all(|c| c.is_ascii_digit())
+            });
+        ok.then(|| s.to_string())
+    }
+    fn stdout_of(program: &str, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    let file = std::env::var("VERIFY_LOADAVG_FILE").unwrap_or_else(|_| "/proc/loadavg".to_string());
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Some(v) = text.split_whitespace().next().and_then(num) {
+            return v;
+        }
+    }
+    // sysctl -n vm.loadavg | tr -d '{}' | awk '{ print $1; exit }'
+    if let Some(v) = stdout_of("sysctl", &["-n", "vm.loadavg"])
+        .and_then(|o| o.replace(['{', '}'], "").split_whitespace().next().map(str::to_string))
+        .and_then(|v| num(&v))
+    {
+        return v;
+    }
+    // uptime | sed -n -E 's/.*load averages?:[[:space:]]*([0-9]+([.,][0-9]+)?).*/\1/p' | head -n 1 | tr ',' '.'
+    let re = regex_lite::Regex::new(r"^.*load averages?:\s*([0-9]+([.,][0-9]+)?)").expect("a valid regex");
+    stdout_of("uptime", &[])
+        .and_then(|o| {
+            o.lines()
+                .find_map(|l| re.captures(l).map(|c| c[1].replace(',', ".")))
+        })
+        .and_then(|v| num(&v))
+        .unwrap_or_default()
+}
+
+fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// HEAD, "" outside git.
+fn head_sha(repo: &Path) -> String {
+    git_out(repo, &["rev-parse", "HEAD"]).unwrap_or_default()
+}
+
+/// The commit under test (#4022): HEAD at the start, and whether the tracked files were clean
+/// then (untracked files are ignored, as fmt-fix.sh does).
+struct Tested {
+    sha: String,
+    clean: bool,
+}
+
+impl Tested {
+    fn read(repo: &Path) -> Tested {
+        let sha = head_sha(repo);
+        let clean = !sha.is_empty()
+            && git_out(repo, &["status", "--porcelain", "--untracked-files=no"])
+                .is_some_and(|s| s.is_empty());
+        Tested { sha, clean }
+    }
+
+    /// The SHA verify may claim it tested: HEAD at the start, when the tree was clean and
+    /// HEAD hasn't moved since; else "".
+    fn now(&self, repo: &Path) -> String {
+        if self.clean && head_sha(repo) == self.sha {
+            self.sha.clone()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Run verify as `opts` asks.
+pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
+    let tested = Tested::read(&opts.repo);
+    let mut common = Common {
+        load_at_start: load_avg_1m(),
+        ..Common::default()
+    };
+    let stage_name = opts.stage.map_or("all", Stage::as_str);
+    let cfg = match load_verify_config(&opts.config, &opts.config_display) {
+        Ok(c) => c,
+        Err(e) => return config_error(opts, &tested, common, &e.to_string()),
+    };
+    common.output = cfg.output.clone();
+    common.fix_checks = cfg.fix_checks_markdown();
+    if opts.summary {
+        return summarize(opts, &cfg, &tested);
+    }
+    let plan = match make_plan(opts, &cfg) {
+        Ok(p) => p,
+        Err(e) => return config_error(opts, &tested, common, &e),
+    };
+    for w in &plan.warnings {
+        eprintln!("WARNING: {w}");
+    }
+    let logs = match tempfile::tempdir() {
+        Ok(d) => d,
+        Err(e) => {
+            return config_error(
+                opts,
+                &tested,
+                common,
+                &format!("could not create a temp dir for the logs: {e}"),
+            )
+        }
+    };
+    let mut run = Run {
+        opts,
+        cfg: &cfg,
+        plan: &plan,
+        env: exec::clean_env(),
+        logs: logs.path().to_path_buf(),
+        n: 0,
+        build_failed: false,
+        validate_status: None,
+        cancelled: false,
+    };
+    let store = Store::open(&opts.repo);
+    if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
+        if let Some(Ok(rec)) = store.as_ref().and_then(|s| s.read(&tested.sha, Stage::Build)) {
+            let build = rec
+                .result
+                .checks
+                .iter()
+                .find(|c| c.name == "cargo build" || c.name == "build");
+            run.build_failed = build.is_some_and(|c| c.status == "fail");
+            run.validate_status = rec
+                .result
+                .checks
+                .iter()
+                .find(|c| c.name == "conductor workflow validate")
+                .map(|c| c.status.clone());
+        }
+    }
+    let stages: Vec<Stage> = match opts.stage {
+        Some(s) => vec![s],
+        None => cfg.stages.order.clone(),
+    };
+    let skip = plan.skip.as_deref();
+    let mut all = Recorder::default();
+    let mut statuses: Vec<StageStatus> = Vec::new();
+    let mut stopped = false;
+    for stage in stages {
+        if stopped {
+            statuses.push(StageStatus {
+                stage,
+                status: "not_run".to_string(),
+                seconds: 0,
+                note: None,
+            });
+            continue;
+        }
+        let t0 = Instant::now();
+        let mut rec = Recorder::default();
+        if skip.is_some() {
+            // Nothing matched (a match clears the plan's skip), but the skips are reported.
+            run.test_when_skips(stage, &mut rec);
+        } else {
+            let before = match tripwire::real_schema_versions() {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!(
+                        "WARNING: could not read the schema versions of {} ({e}); the schema tripwire is off",
+                        tripwire::real_db_path().display()
+                    );
+                    None
+                }
+            };
+            run.stage(stage, &mut rec);
+            if run.cancelled {
+                return VerifyOutcome::Cancelled;
+            }
+            if let Some(before) = before {
+                if let Some((summary, detail)) =
+                    tripwire::compare(&before, tripwire::real_schema_versions())
+                {
+                    rec.fail(tripwire::CHECK_NAME, &summary, 0, &detail, &[]);
+                }
+            }
+        }
+        let status = StageStatus {
+            stage,
+            status: if rec.failed() { "fail" } else { "pass" }.to_string(),
+            seconds: t0.elapsed().as_secs(),
+            note: rec.checks.is_empty().then(|| "nothing to run".to_string()),
+        };
+        let stage_common = Common {
+            tested_sha: tested.now(&opts.repo),
+            ..common.clone()
+        };
+        let stage_result = rec.result(skip, &stage_common, stage.as_str(), vec![status.clone()]);
+        if let Some(store) = &store {
+            if let Err(e) = store.write(&tested.sha, stage, &stage_result, !stage_common.tested_sha.is_empty()) {
+                eprintln!("WARNING: could not keep the {stage} result: {e}");
+            }
+        }
+        stopped = rec.failed();
+        statuses.push(status);
+        all.extend(rec);
+    }
+    common.tested_sha = tested.now(&opts.repo);
+    VerifyOutcome::Result(Box::new(all.result(skip, &common, stage_name, statuses)))
+}
+
+/// A config or plan error: one failing `verify config` check, nothing else run. A `--stage`
+/// run keeps it as that stage's result.
+fn config_error(opts: &VerifyOptions, tested: &Tested, mut common: Common, message: &str) -> VerifyOutcome {
+    let mut rec = Recorder::default();
+    rec.fail("verify config", message, 0, message, &[]);
+    common.tested_sha = tested.now(&opts.repo);
+    let stages = opts
+        .stage
+        .map(|s| {
+            vec![StageStatus {
+                stage: s,
+                status: "fail".to_string(),
+                seconds: 0,
+                note: None,
+            }]
+        })
+        .unwrap_or_default();
+    let result = rec.result(None, &common, opts.stage.map_or("all", Stage::as_str), stages);
+    if let (Some(stage), false) = (opts.stage, opts.summary) {
+        if let Some(store) = Store::open(&opts.repo) {
+            let _ = store.write(&tested.sha, stage, &result, !common.tested_sha.is_empty());
+        }
+    }
+    VerifyOutcome::Result(Box::new(result))
+}
+
+/// The plan for this change, as `conductor pipeline verify-plan` makes it, with verify.sh's
+/// `VERIFY_CRATES` override (cargo mode): that crate list, no diff, no validate, smokes,
+/// script tests or `[[test_when]]`.
+fn make_plan(opts: &VerifyOptions, cfg: &VerifyConfig) -> Result<VerifyPlan, String> {
+    let repo = opts.repo.as_path();
+    let cmd_mode = cfg.commands.is_some();
+    let crates_override: Option<Vec<String>> = (!cmd_mode)
+        .then(|| std::env::var("VERIFY_CRATES").ok())
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.split_whitespace().map(str::to_string).collect());
+    let (wf, mut warnings) = workflow_index(repo);
+    let (changed, merge_base) = if crates_override.is_some() {
+        (Some(Vec::new()), None)
+    } else {
+        match changed_paths(repo, &opts.base) {
+            Ok((mb, list)) => (Some(list), Some(mb)),
+            Err(w) => {
+                warnings.push(w);
+                (None, None)
+            }
+        }
+    };
+    let (crates, crate_warnings) = resolve_crates(cfg, || run_cargo_metadata(repo))?;
+    warnings.extend(crate_warnings);
+    let mut plan = decide(changed.as_deref(), cfg, &crates, &wf);
+    plan.merge_base = merge_base;
+    plan.warnings = warnings;
+    if let Some(list) = crates_override {
+        plan.crates = list;
+        plan.skip = None;
+        plan.build = true;
+        plan.validate = false;
+        plan.script_tests = false;
+        plan.smoke = false;
+        plan.unknown_diff = false;
+        plan.changed.clear();
+        plan.merge_base = None;
+        // No diff was read, so no [[test_when]] entry can match: none is run or recorded.
+        plan.test_when.clear();
+    }
+    Ok(plan)
+}
+
+/// `--summary`: merge each stage's result for HEAD, from `PRIOR_CONTEXTS` when a
+/// `verify-<stage>` step left one there, else from the store.
+fn summarize(opts: &VerifyOptions, cfg: &VerifyConfig, tested: &Tested) -> VerifyOutcome {
+    let prior = std::env::var("PRIOR_CONTEXTS").unwrap_or_default();
+    let store = Store::open(&opts.repo);
+    let source = schema::find_script("verify", &opts.repo).unwrap_or_else(|_| schema::ScriptSource {
+        shown: ".conductor/scripts/verify".to_string(),
+        layer: "unknown".to_string(),
+        path: None,
+    });
+    let mut got: Vec<(Stage, Option<Got>)> = Vec::new();
+    for stage in &cfg.stages.order {
+        let step = format!("verify-{stage}");
+        let from_prior = match store::prior_result(&prior, *stage) {
+            Some(Ok(v)) => {
+                if let Err(m) = schema::check_result(&v, &source, &step, Some(*stage)) {
+                    return VerifyOutcome::Misfit(m);
+                }
+                match serde_json::from_value::<VerifyResult>(v) {
+                    Ok(r) => {
+                        let clean = !r.tested_sha.is_empty() && r.tested_sha == tested.sha;
+                        Some(Got { result: r, clean })
+                    }
+                    Err(e) => return VerifyOutcome::Misfit(format!("{step}: {e}")),
+                }
+            }
+            Some(Err(e)) => return VerifyOutcome::Misfit(e),
+            None => None,
+        };
+        let g = from_prior.or_else(|| {
+            let rec = store.as_ref()?.read(&tested.sha, *stage)?.ok()?;
+            Some(Got {
+                clean: rec.clean,
+                result: rec.result,
+            })
+        });
+        got.push((*stage, g));
+    }
+    let mut result = store::merge(&cfg.stages.order, &tested.sha, got, &cfg.output);
+    if result.tested_sha != tested.now(&opts.repo) {
+        result.tested_sha = String::new();
+    }
+    VerifyOutcome::Result(Box::new(result))
+}
+
+/// `KIND: CMD` with `CMD` cut to 60 characters (59 and `…`), as `vc_cmd_label`.
+fn cmd_label(kind: &str, cmd: &str) -> String {
+    if cmd.chars().count() <= 60 {
+        format!("{kind}: {cmd}")
+    } else {
+        format!("{kind}: {}…", cmd.chars().take(59).collect::<String>())
+    }
+}
+
+/// `(label, command, index)` per command of `list`, with ` (2)`, ` (3)`… on a label that
+/// repeats an earlier one, as `vc_cmd_checks`.
+fn cmd_checks(kind: &str, list: &[String]) -> Vec<(String, String, usize)> {
+    let mut used: Vec<String> = Vec::new();
+    list.iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(i, cmd)| {
+            let base = cmd_label(kind, cmd);
+            let mut label = base.clone();
+            let mut n = 2;
+            while used.contains(&label) {
+                label = format!("{base} ({n})");
+                n += 1;
+            }
+            used.push(label.clone());
+            (label, cmd.clone(), i)
+        })
+        .collect()
+}
+
+/// A Rust change for the precheck (`\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$|\.snap$`).
+fn is_precheck_file(p: &str) -> bool {
+    let base = p.rsplit('/').next().unwrap_or(p);
+    p.ends_with(".rs") || p.ends_with(".snap") || matches!(base, "Cargo.toml" | "Cargo.lock")
+}
+
+/// The `*.snap.new` files under `root`, outside `./target` and `.git`, sorted.
+fn snap_new_files(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, top: bool, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if name == ".git" || (top && name == "target") {
+                    continue;
+                }
+                walk(&path, false, out);
+            } else if name.ends_with(".snap.new") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, true, &mut out);
+    out.sort();
+    out
+}
+
+struct Run<'a> {
+    opts: &'a VerifyOptions,
+    cfg: &'a VerifyConfig,
+    plan: &'a VerifyPlan,
+    env: Vec<(OsString, OsString)>,
+    logs: PathBuf,
+    n: usize,
+    /// The build failed, in this run or (for `--stage test`/`device`) in the commit's record.
+    build_failed: bool,
+    /// The status of `conductor workflow validate`, when known.
+    validate_status: Option<String>,
+    cancelled: bool,
+}
+
+impl Run<'_> {
+    fn cmd_mode(&self) -> bool {
+        self.cfg.commands.is_some()
+    }
+
+    fn log(&mut self, what: &str) -> PathBuf {
+        self.n += 1;
+        self.logs.join(format!("{}-{what}.log", self.n))
+    }
+
+    fn timeout(&self, own: Option<u64>) -> Option<u64> {
+        own.or(self.cfg.stages.timeout)
+    }
+
+    /// Run `spec`; a cancel marks the run cancelled.
+    fn exec(&mut self, spec: &Spec) -> Ended {
+        let ended = exec::run(spec).unwrap_or_else(|e| {
+            if let Capture::Merged(p) | Capture::Split { err: p, .. } = &spec.capture {
+                let _ = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program));
+            }
+            Ended::NotStarted
+        });
+        if ended == Ended::Cancelled || exec::cancelled() {
+            self.cancelled = true;
+        }
+        ended
+    }
+
+    /// `cargo ARGS…` from the repo root, output merged into `log`.
+    fn cargo(&mut self, args: &[String], log: &Path, extra: &[(&str, &str)]) -> Ended {
+        let mut env = self.env.clone();
+        for (k, v) in extra {
+            env.retain(|(ek, _)| ek != k);
+            env.push(((*k).into(), (*v).into()));
+        }
+        let spec = Spec {
+            program: "cargo".to_string(),
+            args: args.to_vec(),
+            cwd: self.opts.repo.clone(),
+            env,
+            timeout: self.timeout(None).map(std::time::Duration::from_secs),
+            capture: Capture::Merged(log.to_path_buf()),
+        };
+        self.exec(&spec)
+    }
+
+    fn stage(&mut self, stage: Stage, rec: &mut Recorder) {
+        match stage {
+            Stage::Lint => self.lint(rec),
+            Stage::Build => self.build(rec),
+            Stage::Test => self.test(rec),
+            Stage::Device => self.device(rec),
+        }
+    }
+
+    // --- lint ---------------------------------------------------------------------------
+
+    fn lint(&mut self, rec: &mut Recorder) {
+        if let Some(c) = self.cfg.commands.clone() {
+            if self.plan.commands {
+                for (name, cmd, i) in cmd_checks("lint", &c.lint) {
+                    let (reader, timeout) = c.option("lint", i);
+                    self.cmd_check(rec, &name, &cmd, reader, timeout);
+                    if self.cancelled {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        // fmt-fix runs just before verify, so a failure here means rustfmt itself couldn't
+        // format the code, usually a parse error.
+        let log = self.log("fmt");
+        let t0 = Instant::now();
+        let ended = self.cargo(&args(&["fmt", "--all", "--check", "--", "--color", "never"]), &log, &[]);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass("cargo fmt", "ok", secs);
+        } else {
+            rec.fail(
+                "cargo fmt",
+                "cargo fmt --all --check failed after fmt-fix (rustfmt couldn't format the code, usually a parse error)",
+                secs,
+                &readers::join_trim(&readers::head(&log, 30)),
+                &[],
+            );
+        }
+        for krate in self.plan.crates.clone() {
+            let log = self.log("clippy");
+            let mut a = args(&["clippy", "-p", &krate, "--all-targets"]);
+            a.extend(self.cfg.clippy_args.iter().cloned());
+            a.extend(args(&["--", "-D", "warnings"]));
+            let t0 = Instant::now();
+            let ended = self.cargo(&a, &log, &[]);
+            if self.cancelled {
+                return;
+            }
+            let secs = t0.elapsed().as_secs();
+            let name = format!("cargo clippy -p {krate}");
+            if ended.success() {
+                rec.pass(&name, "no warnings", secs);
+            } else {
+                rec.fail(
+                    &name,
+                    &timed_out_or(&ended, "clippy reported errors"),
+                    secs,
+                    &readers::first_errors(&log),
+                    &readers::error_sig(&log),
+                );
+            }
+        }
+    }
+
+    // --- build --------------------------------------------------------------------------
+
+    fn build(&mut self, rec: &mut Recorder) {
+        if let Some(c) = self.cfg.commands.clone() {
+            if self.plan.commands && !c.build.is_empty() {
+                let (reader, timeout) = c.option("build", 0);
+                if !self.cmd_check(rec, "build", &c.build, reader, timeout) {
+                    self.build_failed = true;
+                }
+                if self.cancelled {
+                    return;
+                }
+            }
+            // In command mode the build is the repo's app, not conductor: validate doesn't
+            // wait on it.
+            self.validate(rec);
+            return;
+        }
+        let log = self.log("build");
+        let t0 = Instant::now();
+        let ended = self.cargo(&args(&["build"]), &log, &[]);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass("cargo build", "ok", secs);
+        } else {
+            self.build_failed = true;
+            rec.fail(
+                "cargo build",
+                &timed_out_or(&ended, "build failed"),
+                secs,
+                &readers::first_errors(&log),
+                &readers::error_sig(&log),
+            );
+        }
+        let rust_change = self.plan.unknown_diff || self.plan.changed.iter().any(|p| is_precheck_file(p));
+        if rust_change {
+            self.test_targets(rec);
+            if self.cancelled {
+                return;
+            }
+            self.snapshots(rec);
+            if self.cancelled {
+                return;
+            }
+        }
+        self.validate(rec);
+    }
+
+    /// precheck-tests.sh's first check (#3238): every test target in the workspace compiles.
+    fn test_targets(&mut self, rec: &mut Recorder) {
+        const NAME: &str = "test targets compile";
+        if self.build_failed {
+            rec.skip(NAME, "not run: cargo build failed");
+            return;
+        }
+        let log = self.log("no-run");
+        let t0 = Instant::now();
+        let ended = self.cargo(&args(&["test", "--workspace", "--no-run"]), &log, &[]);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass(NAME, "ok", secs);
+        } else {
+            rec.fail(
+                NAME,
+                &timed_out_or(&ended, "test targets don't compile (cargo test --workspace --no-run)"),
+                secs,
+                &format!(
+                    "Fix every error, including test code in other modules and crates that builds the types you changed:\n{}",
+                    readers::compile_errors(&log)
+                ),
+                &readers::error_sig(&log),
+            );
+        }
+    }
+
+    /// precheck-tests.sh's second check (#3238): no insta snapshot is pending. Recorded only
+    /// when the repo tracks snapshots (`<crate>/tests/snapshots/<test binary>__<name>.snap`).
+    fn snapshots(&mut self, rec: &mut Recorder) {
+        const NAME: &str = "pending snapshots";
+        let tracked = git_out(&self.opts.repo, &["ls-files", "*/tests/snapshots/*.snap"]).unwrap_or_default();
+        let mut targets: Vec<(String, String)> = tracked
+            .lines()
+            .filter_map(|l| {
+                let (krate, rest) = l.split_once("/tests/snapshots/")?;
+                if krate.contains('/') || rest.contains('/') {
+                    return None;
+                }
+                let (bin, _) = rest.split_once("__")?;
+                Some((krate.to_string(), bin.to_string()))
+            })
+            .collect();
+        targets.sort();
+        targets.dedup();
+        if targets.is_empty() {
+            return;
+        }
+        if self.build_failed {
+            rec.skip(NAME, "not run: cargo build failed");
+            return;
+        }
+        // Clear leftovers from earlier runs first, so only this change's are reported.
+        for f in snap_new_files(&self.opts.repo) {
+            let _ = std::fs::remove_file(f);
+        }
+        let t0 = Instant::now();
+        for (krate, bin) in targets {
+            let log = self.log("snap");
+            // A failing snapshot assertion fails the test; only the .snap.new files matter.
+            self.cargo(&args(&["test", "-p", &krate, "--test", &bin]), &log, &[("INSTA_UPDATE", "new")]);
+            if self.cancelled {
+                return;
+            }
+        }
+        let secs = t0.elapsed().as_secs();
+        let pending = snap_new_files(&self.opts.repo);
+        if pending.is_empty() {
+            rec.pass(NAME, "no pending snapshots", secs);
+            return;
+        }
+        let rel = |p: &Path| {
+            p.strip_prefix(&self.opts.repo)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+        };
+        let mut diffs = String::new();
+        let mut items = Vec::new();
+        for new in &pending {
+            let old = new.with_extension("");
+            items.push(rel(&old));
+            if old.is_file() {
+                let out = std::process::Command::new("diff")
+                    .arg("-u")
+                    .arg(&old)
+                    .arg(new)
+                    .output();
+                let text = match out {
+                    Ok(o) if o.status.code().is_some_and(|c| c <= 1) => String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .skip(2)
+                        .take(40)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => format!(
+                        "(diff failed; compare {} with {} directly)",
+                        rel(new),
+                        rel(&old)
+                    ),
+                };
+                diffs.push_str(&format!("\n--- {}\n{text}", rel(&old)));
+            } else {
+                diffs.push_str(&format!(
+                    "\n--- {} (new snapshot, no .snap yet)\n{}",
+                    rel(&old),
+                    readers::join_trim(&readers::head(new, 40))
+                ));
+            }
+        }
+        rec.fail(
+            NAME,
+            &format!("{} insta snapshot(s) changed", pending.len()),
+            secs,
+            &format!(
+                "For each, if the new rendering is what the change intends, replace the .snap with the .snap.new (mv); otherwise fix the code. Never commit a .snap.new file.{diffs}"
+            ),
+            &items,
+        );
+    }
+
+    /// `conductor workflow validate --all`, with the conductor the repo configures (#3290). Static
+    /// validate is read-only and never migrates the database (#3470).
+    fn validate(&mut self, rec: &mut Recorder) {
+        const NAME: &str = "conductor workflow validate";
+        if !self.plan.validate {
+            return;
+        }
+        if !self.cmd_mode() && self.build_failed {
+            rec.skip(NAME, "not run: cargo build failed");
+            self.validate_status = Some("skipped".to_string());
+            return;
+        }
+        let log = self.log("validate");
+        let mut conductor = self.cfg.conductor.clone();
+        let program = conductor.remove(0);
+        conductor.extend(args(&["workflow", "validate", "--all"]));
+        if !self.cfg.templates.is_empty() {
+            conductor.push("--templates".to_string());
+        }
+        conductor.extend(args(&["--path", "."]));
+        let spec = Spec {
+            program,
+            args: conductor,
+            cwd: self.opts.repo.clone(),
+            env: self.env.clone(),
+            timeout: self.timeout(None).map(std::time::Duration::from_secs),
+            capture: Capture::Merged(log.clone()),
+        };
+        let t0 = Instant::now();
+        let ended = self.exec(&spec);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass(NAME, &readers::join_trim(&readers::tail(&log, 1)), secs);
+            self.validate_status = Some("pass".to_string());
+        } else {
+            let shown: Vec<String> = readers::validate_failures(&log, 40)
+                .into_iter()
+                .filter(|l| !l.is_empty())
+                .collect();
+            let detail = if shown.is_empty() {
+                readers::join_trim(&readers::tail(&log, 5))
+            } else {
+                shown.join("\n")
+            };
+            let items = result::unique_sorted(
+                readers::validate_failures(&log, usize::MAX)
+                    .into_iter()
+                    .map(|l| l.trim_start().to_string()),
+            );
+            rec.fail(
+                NAME,
+                &timed_out_or(&ended, "workflow or template validation failed"),
+                secs,
+                &detail,
+                &items,
+            );
+            self.validate_status = Some("fail".to_string());
+        }
+    }
+
+    // --- test ---------------------------------------------------------------------------
+
+    fn test(&mut self, rec: &mut Recorder) {
+        if let Some(c) = self.cfg.commands.clone() {
+            if self.plan.commands {
+                for (name, cmd, i) in cmd_checks("test", &c.test) {
+                    if self.build_failed {
+                        rec.skip(&name, "not run: build failed");
+                        continue;
+                    }
+                    let (reader, timeout) = c.option("test", i);
+                    self.cmd_check(rec, &name, &cmd, reader, timeout);
+                    if self.cancelled {
+                        return;
+                    }
+                }
+            }
+        } else if self.build_failed {
+            for krate in &self.plan.crates {
+                rec.skip(&format!("cargo nextest -p {krate}"), "not run: cargo build failed");
+            }
+        } else {
+            let passed = self.nextest(rec);
+            if self.cancelled {
+                return;
+            }
+            self.flaky(rec, &passed);
+            if self.cancelled {
+                return;
+            }
+        }
+        self.test_when(Stage::Test, rec);
+        if self.cancelled {
+            return;
+        }
+        self.smokes(rec);
+        if self.cancelled {
+            return;
+        }
+        self.script_tests(rec);
+    }
+
+    /// `cargo nextest run` per crate; returns the crates whose run passed.
+    fn nextest(&mut self, rec: &mut Recorder) -> Vec<String> {
+        let mut passed = Vec::new();
+        for krate in self.plan.crates.clone() {
+            let log = self.log("nextest");
+            let mut a = args(&["nextest", "run", "-p", &krate, "--no-fail-fast", "--no-tests=pass"]);
+            a.extend(self.cfg.features_args(&krate));
+            let t0 = Instant::now();
+            let ended = self.cargo(&a, &log, &[]);
+            if self.cancelled {
+                return passed;
+            }
+            let secs = t0.elapsed().as_secs();
+            let name = format!("cargo nextest -p {krate}");
+            let mut summary = readers::nextest_summary(&log);
+            let leaks = readers::leaky_tests(&log);
+            if !leaks.is_empty() {
+                summary = readers::name_leaky(&summary, &leaks);
+                rec.leaky.extend(leaks.iter().map(|t| format!("{name}: {t}")));
+            }
+            if ended.success() {
+                let s = if summary.is_empty() { "passed" } else { summary.as_str() };
+                rec.pass(&name, s, secs);
+                passed.push(krate);
+                continue;
+            }
+            let all = readers::nextest_failing(&log);
+            let failing = readers::failing_for_detail(&all);
+            if !failing.is_empty() {
+                let panics = readers::panics(&log, 20);
+                let mut detail = format!("Failing tests:\n{}", failing.join("\n"));
+                if !panics.is_empty() {
+                    detail.push('\n');
+                    detail.push_str(&readers::join_trim(&panics));
+                }
+                let s = if summary.is_empty() { "tests failed".to_string() } else { summary };
+                rec.fail(&name, &s, secs, &detail, &all);
+            } else {
+                // No test failed, so it didn't compile or nextest couldn't run.
+                rec.fail(
+                    &name,
+                    &match ended {
+                        Ended::TimedOut { .. } => ended.describe(),
+                        _ => format!("nextest exited {} without a test result", ended.code()),
+                    },
+                    secs,
+                    &readers::first_errors(&log),
+                    &readers::error_sig(&log),
+                );
+            }
+        }
+        passed
+    }
+
+    /// The flaky-test rerun (#3485), for the crates whose main nextest run passed.
+    fn flaky(&mut self, rec: &mut Recorder, passed: &[String]) {
+        const NAME: &str = "flaky tests";
+        if !self.cfg.flaky.enabled {
+            return;
+        }
+        let (reruns, max_tests, budget) = flaky::settings(&self.cfg.flaky);
+        let Some(merge_base) = self.plan.merge_base.clone() else {
+            // Diffing against HEAD would list only uncommitted changes and select no tests.
+            if !passed.is_empty() {
+                eprintln!(
+                    "WARNING: no merge base with {}; changed tests can't be selected for the flaky rerun",
+                    self.opts.base
+                );
+                rec.skip(NAME, "not run: no merge base with the base branch; changed tests can't be selected");
+            }
+            return;
+        };
+        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut total = 0usize;
+        let mut diff_failed: Vec<String> = Vec::new();
+        for krate in passed {
+            let (names, failed) = flaky::changed_tests(&self.opts.repo, krate, &merge_base, &self.plan.changed);
+            diff_failed.extend(failed);
+            if names.is_empty() {
+                continue;
+            }
+            total += names.len();
+            targets.push((krate.clone(), flaky::filter_expr(&names)));
+        }
+        if !diff_failed.is_empty() {
+            rec.skip(
+                NAME,
+                &format!(
+                    "not run: git diff failed for {}; changed tests can't be selected",
+                    diff_failed.join(" ")
+                ),
+            );
+            return;
+        }
+        if total > max_tests as usize {
+            rec.skip(NAME, &format!("not run: {total} tests changed (limit {max_tests})"));
+            return;
+        }
+        if total == 0 {
+            return;
+        }
+        let start = Instant::now();
+        let mut done = 0u32;
+        let mut capped = false;
+        let mut fail_at = 0u32;
+        let mut fail_names: Vec<String> = Vec::new();
+        let mut fail_detail = String::new();
+        let mut i = 1u32;
+        while i <= reruns {
+            if i > 1 && start.elapsed().as_secs() >= budget {
+                capped = true;
+                break;
+            }
+            for (krate, expr) in &targets {
+                let log = self.log("rerun");
+                let mut a = args(&["nextest", "run", "-p", krate, "--no-fail-fast", "--retries", "0"]);
+                a.extend(self.cfg.features_args(krate));
+                a.extend(args(&["-E", expr]));
+                let ended = self.cargo(&a, &log, &[]);
+                if self.cancelled {
+                    return;
+                }
+                if ended.success() {
+                    continue;
+                }
+                fail_at = i;
+                let failing = readers::nextest_failing(&log);
+                if !failing.is_empty() {
+                    fail_names.extend(failing);
+                    fail_detail.push_str(&readers::join_trim(&readers::panics(&log, 10)));
+                } else if readers::lines(&log).any(|l| l.contains("no tests to run")) {
+                    // Without --no-tests=pass nextest fails an empty selection: the filter named
+                    // tests that were not built or not found, so nothing was rerun.
+                    fail_names.push(format!("{krate} (the rerun filter matched no tests)"));
+                    fail_detail.push_str(&readers::join_trim(&readers::tail(&log, 5)));
+                } else {
+                    fail_names.push(format!(
+                        "{krate} (nextest {} without a test result)",
+                        ended.describe()
+                    ));
+                    fail_detail.push_str(&readers::first_errors(&log));
+                }
+                fail_detail.push('\n');
+            }
+            if fail_at != 0 {
+                break;
+            }
+            done = i;
+            i += 1;
+        }
+        // The flaky check's time is the whole rerun loop.
+        let secs = start.elapsed().as_secs();
+        if fail_at == 0 {
+            let cap = if capped {
+                format!(" (stopped at the {budget}s time cap)")
+            } else {
+                String::new()
+            };
+            rec.pass(NAME, &format!("{total} changed tests passed {done} reruns{cap}"), secs);
+        } else {
+            let n = fail_names.iter().filter(|l| !l.is_empty()).count();
+            rec.fail(
+                NAME,
+                &format!("{n} of {total} changed tests failed rerun {fail_at} of {reruns}"),
+                secs,
+                &format!(
+                    "Flaky tests (passed the first run, failed a rerun):\n{}\n{fail_detail}",
+                    fail_names.join("\n")
+                ),
+                &fail_names,
+            );
+        }
+    }
+
+    /// The workflow smokes (#3453): CLAUDE.md's `validate --dry-run` of each changed workflow
+    /// and its callers, through smoke-workflows.
+    fn smokes(&mut self, rec: &mut Recorder) {
+        const NAME: &str = "workflow smokes";
+        if !(self.plan.smoke || (self.plan.unknown_diff && self.plan.validate)) {
+            return;
+        }
+        if !self.plan.smoke {
+            rec.skip(NAME, "not run: could not list the changed files");
+            return;
+        }
+        if !self.cmd_mode() && self.build_failed {
+            rec.skip(NAME, "not run: cargo build failed");
+            return;
+        }
+        if let Some(s) = &self.validate_status {
+            if s != "pass" {
+                rec.skip(NAME, "not run: conductor workflow validate failed");
+                return;
+            }
+        }
+        let script = match smoke_script(&self.opts.repo) {
+            Ok(p) => p,
+            Err(e) => {
+                rec.fail(NAME, "smoke-workflows could not be found", 0, &e, &[]);
+                return;
+            }
+        };
+        let plan_file = self.logs.join("plan.json");
+        if let Err(e) = std::fs::write(&plan_file, serde_json::to_string(self.plan).unwrap_or_default() + "\n") {
+            rec.fail(NAME, "could not write the smoke plan", 0, &e.to_string(), &[]);
+            return;
+        }
+        let out = self.log("smokes-out");
+        let err = self.log("smokes-err");
+        let mut env = self.env.clone();
+        // The layer variables go back for this one call: a repo's override needs them to find
+        // lib-path.sh and the base's libraries.
+        for k in ["CONDUCTOR_PIPELINE_REPO", "CONDUCTOR_PIPELINE_BASE", "SMOKE_PLAN"] {
+            env.retain(|(ek, _)| ek != k);
+        }
+        for k in ["CONDUCTOR_PIPELINE_REPO", "CONDUCTOR_PIPELINE_BASE"] {
+            env.push((k.into(), std::env::var_os(k).unwrap_or_default()));
+        }
+        env.push(("SMOKE_PLAN".into(), plan_file.into_os_string()));
+        let (program, a) = script_invocation(&script);
+        let spec = Spec {
+            program,
+            args: a,
+            cwd: self.opts.repo.clone(),
+            env,
+            timeout: self.timeout(None).map(std::time::Duration::from_secs),
+            capture: Capture::Split {
+                out: out.clone(),
+                err: err.clone(),
+            },
+        };
+        let t0 = Instant::now();
+        let ended = self.exec(&spec);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        let stdout = std::fs::read(&out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let Some(smokes) = smokes_of(&stdout) else {
+            rec.fail(
+                NAME,
+                &format!("smoke-workflows.sh {} without a result", ended.describe()),
+                secs,
+                &readers::join_trim(&readers::tail(&err, 20)),
+                &[],
+            );
+            return;
+        };
+        let entries: Vec<serde_json::Value> = smokes
+            .iter()
+            .map(|r| serde_json::from_str(r.get()).unwrap_or(serde_json::Value::Null))
+            .collect();
+        let count = |s: &str| entries.iter().filter(|e| e.get("status").and_then(|v| v.as_str()) == Some(s)).count();
+        let counts = format!(
+            "{} passed, {} skipped, {} failed",
+            count("pass"),
+            count("skip"),
+            count("fail")
+        );
+        rec.smokes = smokes;
+        if ended.success() {
+            rec.pass(NAME, &counts, secs);
+            return;
+        }
+        let failed: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e.get("status").and_then(|v| v.as_str()) == Some("fail"))
+            .collect();
+        let detail_text: String = failed
+            .iter()
+            .map(|e| {
+                let run = match e.get("run_id") {
+                    Some(serde_json::Value::String(s)) if s.is_empty() => String::new(),
+                    Some(v) => format!(" run {}", jq_text(v)),
+                    None => " run ".to_string(),
+                };
+                format!(
+                    "{} ({}){run}:\n{}",
+                    jq_text(e.get("workflow").unwrap_or(&serde_json::Value::Null)),
+                    jq_text(e.get("reason").unwrap_or(&serde_json::Value::Null)),
+                    jq_text(e.get("detail").unwrap_or(&serde_json::Value::Null)),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = detail_text.lines().take(40).collect::<Vec<_>>().join("\n");
+        let items: Vec<String> = failed
+            .iter()
+            .map(|e| jq_text(e.get("workflow").unwrap_or(&serde_json::Value::Null)))
+            .collect();
+        rec.fail(NAME, &counts, secs, &detail, &items);
+    }
+
+    /// `bash .conductor/tests/run.sh`, the pipeline script fixture tests (#3347).
+    fn script_tests(&mut self, rec: &mut Recorder) {
+        const NAME: &str = "pipeline script tests";
+        if !self.plan.script_tests {
+            return;
+        }
+        if !self.opts.repo.join(".conductor/tests/run.sh").is_file() {
+            rec.skip(NAME, "not run: no .conductor/tests/run.sh");
+            return;
+        }
+        let log = self.log("script-tests");
+        let spec = Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, self.env.clone(), log.clone())
+            .with_timeout(self.timeout(None));
+        let t0 = Instant::now();
+        let ended = self.exec(&spec);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        let summary = readers::script_summary(&log);
+        if ended.success() {
+            rec.pass(NAME, if summary.is_empty() { "passed" } else { &summary }, secs);
+        } else {
+            let s = if summary.is_empty() {
+                format!("run.sh {}", ended.describe())
+            } else {
+                summary
+            };
+            rec.fail(
+                NAME,
+                &s,
+                secs,
+                &format!("Failing cases:\n{}", readers::script_failures(&log)),
+                &readers::script_failure_names(&log),
+            );
+        }
+    }
+
+    // --- device -------------------------------------------------------------------------
+
+    fn device(&mut self, rec: &mut Recorder) {
+        if let Some(c) = self.cfg.commands.clone() {
+            if self.plan.commands {
+                for (name, cmd, i) in cmd_checks("device", &c.device) {
+                    if self.build_failed {
+                        rec.skip(&name, "not run: build failed");
+                        continue;
+                    }
+                    let (reader, timeout) = c.option("device", i);
+                    self.cmd_check(rec, &name, &cmd, reader, timeout);
+                    if self.cancelled {
+                        return;
+                    }
+                }
+            }
+        }
+        self.test_when(Stage::Device, rec);
+    }
+
+    // --- shared -------------------------------------------------------------------------
+
+    /// Record the unmatched `[[test_when]]` entries of `stage` as skipped.
+    fn test_when_skips(&self, stage: Stage, rec: &mut Recorder) {
+        for t in self.plan.test_when.iter().filter(|t| t.stage == stage) {
+            rec.skip(&t.name, &format!("skipped: no change under {}", t.paths.join(", ")));
+        }
+    }
+
+    /// The `[[test_when]]` suites of `stage` (#3785): each matched one runs up to `repeat`
+    /// times, stopping at the first failure; an unmatched one is recorded as skipped; a failed
+    /// build skips them.
+    fn test_when(&mut self, stage: Stage, rec: &mut Recorder) {
+        let entries: Vec<_> = self
+            .plan
+            .test_when
+            .iter()
+            .filter(|t| t.stage == stage)
+            .cloned()
+            .collect();
+        for t in entries {
+            if !t.matched {
+                rec.skip(&t.name, &format!("skipped: no change under {}", t.paths.join(", ")));
+                continue;
+            }
+            if self.build_failed {
+                let why = if self.cmd_mode() {
+                    "not run: build failed"
+                } else {
+                    "not run: cargo build failed"
+                };
+                rec.skip(&t.name, why);
+                continue;
+            }
+            let reader = t.reader.unwrap_or(ReaderKind::ExitCode);
+            let mut env = self.env.clone();
+            env.retain(|(k, _)| k != "FEATURE_BASE_BRANCH");
+            env.push(("FEATURE_BASE_BRANCH".into(), self.opts.base.clone().into()));
+            let t0 = Instant::now();
+            let mut failure: Option<(String, PathBuf)> = None;
+            for i in 1..=t.repeat {
+                let log = self.log("test-when");
+                let spec = Spec::bash(&t.run, &self.opts.repo, env.clone(), log.clone())
+                    .with_timeout(self.timeout(t.timeout));
+                let ended = self.exec(&spec);
+                if self.cancelled {
+                    return;
+                }
+                if !ended.success() {
+                    let summary = if t.repeat == 1 {
+                        ended.describe()
+                    } else {
+                        format!("failed run {i} of {} ({})", t.repeat, ended.describe())
+                    };
+                    failure = Some((summary, log));
+                    break;
+                }
+            }
+            let secs = t0.elapsed().as_secs();
+            match failure {
+                None => {
+                    let s = if t.repeat == 1 {
+                        "ok".to_string()
+                    } else {
+                        format!("passed {0} of {0} runs", t.repeat)
+                    };
+                    rec.pass(&t.name, &s, secs);
+                }
+                Some((summary, log)) => {
+                    let reading = readers::read_failure(reader, &log);
+                    let tests = if reading.tests.is_empty() {
+                        "not recognised in the output".to_string()
+                    } else {
+                        reading.tests.join(", ")
+                    };
+                    let mut detail = format!("Command: {}\nFailing tests: {tests}\n{}", t.run, reading.errors);
+                    if let Some(n) = &reading.note {
+                        detail.push('\n');
+                        detail.push_str(n);
+                    }
+                    let items = if reader == ReaderKind::ExitCode { Vec::new() } else { reading.items };
+                    rec.fail(&t.name, &summary, secs, &detail, &items);
+                }
+            }
+        }
+    }
+
+    /// A configured command (#3625) with `bash -c` from the repo root, recorded as check
+    /// `name`; a failure's signature entry is `name` alone when read by exit code. Returns
+    /// whether it passed.
+    fn cmd_check(
+        &mut self,
+        rec: &mut Recorder,
+        name: &str,
+        cmd: &str,
+        reader: Option<ReaderKind>,
+        timeout: Option<u64>,
+    ) -> bool {
+        let log = self.log("cmd");
+        let spec = Spec::bash(cmd, &self.opts.repo, self.env.clone(), log.clone())
+            .with_timeout(self.timeout(timeout));
+        let t0 = Instant::now();
+        let ended = self.exec(&spec);
+        if self.cancelled {
+            return false;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass(name, "ok", secs);
+            return true;
+        }
+        let reader = reader.unwrap_or(ReaderKind::ExitCode);
+        let reading = readers::read_failure(reader, &log);
+        let mut detail = format!("Command: {cmd}\n");
+        if reader != ReaderKind::ExitCode && !reading.tests.is_empty() {
+            detail.push_str(&format!("Failing tests: {}\n", reading.tests.join(", ")));
+        }
+        detail.push_str(&reading.errors);
+        if let Some(n) = &reading.note {
+            detail.push('\n');
+            detail.push_str(n);
+        }
+        let items = if reader == ReaderKind::ExitCode { Vec::new() } else { reading.items };
+        rec.fail(name, &ended.describe(), secs, &detail, &items);
+        false
+    }
+}
+
+fn args(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+/// `timed out after N s` for a command that ran out of time, else `what`.
+fn timed_out_or(ended: &Ended, what: &str) -> String {
+    match ended {
+        Ended::TimedOut { .. } => ended.describe(),
+        _ => what.to_string(),
+    }
+}
+
+/// jq's string interpolation of `v`: a string as it is, anything else as JSON (`null`).
+fn jq_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The `smokes` array of smoke-workflows' stdout (the last JSON value that has one), each
+/// entry compacted with its key order kept, as `jq -c '.smokes | arrays'` gave it.
+fn smokes_of(stdout: &str) -> Option<Vec<Box<RawValue>>> {
+    #[derive(serde::Deserialize)]
+    struct Out {
+        smokes: Option<Vec<Box<RawValue>>>,
+    }
+    let mut found = None;
+    for v in serde_json::Deserializer::from_str(stdout).into_iter::<Out>() {
+        match v {
+            Ok(Out { smokes: Some(s) }) => found = Some(s),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    found.map(|s| {
+        s.into_iter()
+            .filter_map(|r| RawValue::from_string(result::compact_json(r.get())).ok())
+            .collect()
+    })
+}
+
+/// smoke-workflows, found as verify.sh found it: `$VERIFY_SMOKE_SCRIPT` (verify.sh resolves it
+/// with `lib_path` before calling the runner), `$VERIFY_SMOKE_LOOKUP_ERROR` when that lookup
+/// failed, else the layers ([`schema::find_script`]).
+fn smoke_script(repo: &Path) -> Result<PathBuf, String> {
+    if let Some(e) = std::env::var("VERIFY_SMOKE_LOOKUP_ERROR").ok().filter(|e| !e.is_empty()) {
+        return Err(e);
+    }
+    if let Some(p) = std::env::var("VERIFY_SMOKE_SCRIPT").ok().filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    schema::find_script("smoke-workflows", repo)?
+        .path
+        .ok_or_else(|| "smoke-workflows not found".to_string())
+}
+
+/// How `lib_run` runs a script: a `.sh` file through bash (an override without +x keeps
+/// working), any other file directly, by its shebang.
+fn script_invocation(script: &Path) -> (String, Vec<String>) {
+    let s = script.display().to_string();
+    if s.ends_with(".sh") {
+        ("bash".to_string(), vec![s])
+    } else {
+        (s, Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests;

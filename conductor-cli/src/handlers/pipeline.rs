@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use crate::commands::{
     ChangedFormat, CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
     RemovedTestsFormat, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+    VerifyResultAction, VerifyStageArg,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.
@@ -59,6 +60,19 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             smokes_only,
             format,
         ),
+        PipelineCommands::Verify {
+            stage,
+            summary,
+            base,
+            repo,
+            config,
+        } => handle_verify(stage, summary, base, repo.as_deref(), config.as_deref()),
+        PipelineCommands::VerifyResult {
+            action,
+            stage,
+            step,
+            repo,
+        } => handle_verify_result(action, stage, step, repo.as_deref()),
         PipelineCommands::Changed {
             paths,
             glob,
@@ -869,6 +883,142 @@ pub fn handle_verify_plan(
     }
     println!("{}", serde_json::to_string(&plan)?);
     Ok(0)
+}
+
+/// A non-empty environment value.
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// `--repo`, else the current directory, made absolute.
+fn verify_root(repo: Option<&Path>) -> PathBuf {
+    let root = repo.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// Run verify's checks, one stage or all, or merge the kept stage results (#4114), and print
+/// the result as a FLOW_OUTPUT block. The config is `--config`, else `$VERIFY_CONFIG`, else
+/// `<repo>/.conductor/verify.toml`; the base is `--base`, else `$FEATURE_BASE_BRANCH`, else
+/// `main`. Exit 0 with a result, 1 when `--summary` reads a result that doesn't fit the
+/// schema, 143 when a signal cancelled the run.
+pub fn handle_verify(
+    stage: Option<VerifyStageArg>,
+    summary: bool,
+    base: Option<String>,
+    repo: Option<&Path>,
+    config: Option<&Path>,
+) -> Result<i32> {
+    pipeline::verify_run::exec::install_cancel_handlers();
+    let root = verify_root(repo);
+    let (config, config_display) = match (config, env_non_empty("VERIFY_CONFIG")) {
+        (Some(c), _) => (c.to_path_buf(), c.to_string_lossy().into_owned()),
+        (None, Some(v)) => (PathBuf::from(&v), v),
+        (None, None) => (
+            root.join(pipeline::VERIFY_CONFIG_PATH),
+            pipeline::VERIFY_CONFIG_PATH.to_string(),
+        ),
+    };
+    let base = base
+        .filter(|b| !b.is_empty())
+        .or_else(|| env_non_empty("FEATURE_BASE_BRANCH"))
+        .unwrap_or_else(|| "main".to_string());
+    let opts = pipeline::VerifyOptions {
+        repo: root,
+        config,
+        config_display,
+        base,
+        stage: stage.map(Into::into),
+        summary,
+    };
+    match pipeline::run_verify(&opts) {
+        pipeline::VerifyOutcome::Result(r) => {
+            print!("{}", r.flow_output());
+            Ok(0)
+        }
+        pipeline::VerifyOutcome::Cancelled => {
+            eprintln!("verify: cancelled; the commands it started were ended");
+            Ok(143)
+        }
+        pipeline::VerifyOutcome::Misfit(m) => {
+            eprintln!("{m}");
+            Ok(1)
+        }
+    }
+}
+
+/// Check a verify result on stdin against the schema, and with `record` keep it as the
+/// stage's result for HEAD and print it back (#4114). Exit 0, 1 when it doesn't fit, 2 for
+/// `record` without `--stage`.
+pub fn handle_verify_result(
+    action: VerifyResultAction,
+    stage: Option<VerifyStageArg>,
+    step: Option<String>,
+    repo: Option<&Path>,
+) -> Result<i32> {
+    use pipeline::verify_run::{result, schema, store};
+    let root = verify_root(repo);
+    let want: Option<pipeline::Stage> = stage.map(Into::into);
+    if action == VerifyResultAction::Record && want.is_none() {
+        eprintln!("`pipeline verify-result record` needs --stage: the stage the result is for");
+        return Ok(2);
+    }
+    let step = step.unwrap_or_else(|| want.map_or_else(|| "verify".to_string(), |s| format!("verify-{s}")));
+    let source = schema::find_script("verify", &root).unwrap_or_else(|_| schema::ScriptSource {
+        shown: ".conductor/scripts/verify".to_string(),
+        layer: "unknown".to_string(),
+        path: None,
+    });
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
+        .context("could not read the verify result from stdin")?;
+    let json = result::flow_output_json(&input);
+    let value: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "verify result from {} is not JSON (or a FLOW_OUTPUT block holding JSON): {e}",
+                source.describe()
+            );
+            return Ok(1);
+        }
+    };
+    if let Err(m) = schema::check_result(&value, &source, &step, want) {
+        eprintln!("{m}");
+        return Ok(1);
+    }
+    if let (VerifyResultAction::Record, Some(stage)) = (action, want) {
+        let r: result::VerifyResult = match serde_json::from_value(value) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("verify result from {}: {e}", source.describe());
+                return Ok(1);
+            }
+        };
+        let head = git_head_of(&root);
+        let clean = !r.tested_sha.is_empty() && r.tested_sha == head;
+        match store::Store::open(&root) {
+            Some(st) => {
+                if let Err(e) = st.write(&head, stage, &r, clean) {
+                    eprintln!("WARNING: could not keep the {stage} result: {e}");
+                }
+            }
+            None => eprintln!("WARNING: not in a git repo; the {stage} result is not kept"),
+        }
+        print!("{input}");
+    }
+    Ok(0)
+}
+
+/// HEAD of the repo at `root`, "" when git can't tell.
+fn git_head_of(root: &Path) -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 /// The prior_contexts text: `--input` (a file, or `-` for stdin), else $PRIOR_CONTEXTS
