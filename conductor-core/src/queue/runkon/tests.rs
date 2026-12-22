@@ -24,8 +24,8 @@ use crate::queue::check::{upsert_verdict, StoredVerdict};
 use crate::queue::readiness::{evaluate, item_facts, GateLookup, StoredLookup};
 use crate::queue::store::after_label;
 use crate::queue::{
-    self, AlreadyFixed, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold,
-    ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, SignOff, Verdict,
+    self, AlreadyFixed, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold, ParkedFrom,
+    QueueItem, QueueState, RetryAction, RetryAfter, SignOff, Verdict,
 };
 use crate::repo::RepoManager;
 use crate::test_helpers::{
@@ -281,7 +281,10 @@ fn fields(item: &QueueItem) -> BTreeMap<&'static str, String> {
         ("fix_from_note", format!("{fix_from_note:?}")),
     ]);
     if let Some(ItemBaseConflict { files, since }) = base_conflict {
-        out.insert("base_conflict", format!("{} {}", files.join(","), micros(since)));
+        out.insert(
+            "base_conflict",
+            format!("{} {}", files.join(","), micros(since)),
+        );
     }
     if let Some(AlreadyFixed {
         run_id,
@@ -1172,7 +1175,10 @@ fn a_base_conflict_round_trips_as_runkons_mark() {
             since: since.into(),
         });
     });
-    let mark = db.copied(&row.id).base_conflict.expect("the mark is stored");
+    let mark = db
+        .copied(&row.id)
+        .base_conflict
+        .expect("the mark is stored");
     assert_eq!(mark.files, vec!["a.rs".to_string(), "b.rs".to_string()]);
     assert_eq!(mark.since.to_rfc3339(), micros(since));
     assert_eq!(fields(&db.back(&row, false)), fields(&row));

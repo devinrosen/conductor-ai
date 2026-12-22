@@ -394,9 +394,9 @@ pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
     match merge_base_checked(dir, base)? {
         MergeTry::UpToDate => Ok(MergeOutcome::UpToDate),
         MergeTry::Merged => Ok(MergeOutcome::Merged),
-        MergeTry::Conflicts(files) => Err(ConductorError::InvalidInput(conflict_reason(
-            base, &files,
-        ))),
+        MergeTry::Conflicts(files) => {
+            Err(ConductorError::InvalidInput(conflict_reason(base, &files)))
+        }
     }
 }
 

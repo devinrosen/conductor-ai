@@ -334,7 +334,10 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         s.describe()
     } else if let Some(Wait::Resource(ResourceWait::BaseConflict { files })) = &e.wait {
         // A base check found it (#4143); its own merge run resolves it, not a person.
-        format!("base conflict in {}: resolved at its turn", files.join(", "))
+        format!(
+            "base conflict in {}: resolved at its turn",
+            files.join(", ")
+        )
     } else if let Some(Wait::Resource(ResourceWait::QueuePaused { .. })) = &e.wait {
         // An item the pause holds (#4040): ready, pending, or approved while merges wait.
         "the queue pause (`conductor queue resume`)".to_string()

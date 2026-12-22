@@ -1342,6 +1342,7 @@ impl FollowUpHost for StoreHost<'_> {
         files: &[String],
         reason: &str,
     ) -> std::result::Result<(), String> {
-        self.mark_conflict(item, files, reason).map_err(|e| e.to_string())
+        self.mark_conflict(item, files, reason)
+            .map_err(|e| e.to_string())
     }
 }
