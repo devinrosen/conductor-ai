@@ -37,6 +37,10 @@ source "$(dirname "$0")/lib.sh"
 #   issues/N.close_after  holds a number of views after which issue N reads as CLOSED
 #   no_default_branch  makes `gh repo view --json defaultBranchRef` fail (otherwise it is main)
 #   slept         written: the arguments of each `sleep` (a stub that logs, then sleeps)
+#   clock         the fake clock, in seconds, when FAKE_CLOCK names it (run_wait sets it, #4224):
+#                 the stub `sleep` adds its argument to it instead of sleeping (and fails after 500
+#                 sleeps, so a case whose time never advances can't hang), and the stub `date`
+#                 answers `date +%s` with it. Without FAKE_CLOCK both use the real commands.
 # Without --repo, a call from a deleted cwd fails like real gh does.
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
@@ -136,9 +140,25 @@ STUB
   cat > "$1/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${GH_STUB_DIR:?}/slept"
+if [ -n "${FAKE_CLOCK:-}" ]; then
+  if [ "$(wc -l < "${GH_STUB_DIR}/slept")" -gt 500 ]; then
+    echo "sleep stub: too many sleeps (fake clock)" >&2
+    exit 1
+  fi
+  echo $(( $(cat "${FAKE_CLOCK}") + $1 )) > "${FAKE_CLOCK}"
+  exit 0
+fi
 exec /bin/sleep "$@"
 STUB
-  chmod +x "$1/bin/gh" "$1/bin/sleep"
+  cat > "$1/bin/date" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${FAKE_CLOCK:-}" ] && [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
+  cat "${FAKE_CLOCK}"
+  exit 0
+fi
+exec /bin/date "$@"
+STUB
+  chmod +x "$1/bin/gh" "$1/bin/sleep" "$1/bin/date"
 }
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
@@ -2271,9 +2291,12 @@ done
 
 # --- wait-for-pr-checks.sh ---
 
+# On a fake clock (#4224): each poll's `sleep` moves it on by POLL_INTERVAL, so with the default of 1
+# poll k runs at second k, and EMPTY_GRACE and WAIT_TIMEOUT count polls, not real time.
 run_wait() { # [ENV=VAL...]
+  echo 0 > "$stub/clock"
   run_script wait-for-pr-checks.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
-    PR_NUMBER=7 POLL_INTERVAL=0 WAIT_TIMEOUT=5 EMPTY_GRACE=1 "$@"
+    FAKE_CLOCK="$stub/clock" PR_NUMBER=7 POLL_INTERVAL=1 WAIT_TIMEOUT=5 EMPTY_GRACE=1 "$@"
 }
 # seq N JSON [RC] — checks.seq/N
 seq() { mkdir -p "$stub/checks.seq"; echo "$2" > "$stub/checks.seq/$1"; [ -n "${3:-}" ] && echo "$3" > "$stub/checks.seq/$1.rc"; return 0; }
@@ -2571,20 +2594,22 @@ case_begin "wait: the no-CI setting only on the PR branch: waits out the grace (
 new_case
 pr_pipeline_toml "$NO_CI_TOML"
 no_checks "$NO_CI"
-run_wait POLL_INTERVAL=1
+run_wait
 assert_exit 0
 assert_marker checks_green
 assert_slept
+assert_eq "1" "$(wc -l < "$stub/slept" | tr -d ' ')" "sleeps"
 
 case_begin "wait: the base can't be fetched: one note, waits out the grace (#3812)"
 new_case
 base_pipeline_toml "$NO_CI_TOML"
 no_checks "$NO_CI"
 git remote set-url origin "$stub/no-such-repo"
-run_wait POLL_INTERVAL=1 EMPTY_GRACE=2
+run_wait EMPTY_GRACE=2
 assert_exit 0
 assert_marker checks_green
 assert_slept
+assert_eq "2" "$(wc -l < "$stub/slept" | tr -d ' ')" "sleeps"
 assert_eq "1" "$(printf '%s\n' "$STDERR" | grep -c "could not fetch origin/release/0.22.2")" "fetch notes"
 
 case_begin "wait: a non-numeric WAIT_TIMEOUT is refused, not an endless poll"
@@ -2711,7 +2736,7 @@ assert_slept
 case_begin "wait all: still pending at the time limit: passes and reports it as unfinished (#4105)"
 new_case
 all_checks "[$REQ,$(other Preview pending),$(other Schema fail)]" 8
-run_wait_all WAIT_TIMEOUT=2 POLL_INTERVAL=1
+run_wait_all WAIT_TIMEOUT=2
 assert_exit 0
 assert_marker checks_green
 assert_jq '.check_results.unfinished == [{name: "Preview", link: "https://ci/Preview"}]'
@@ -2795,10 +2820,11 @@ assert_no_sleep
 case_begin "wait all: no checks at all: passes after the grace (#4105)"
 new_case
 no_checks "$NO_CI"
-run_wait_all EMPTY_GRACE=1 POLL_INTERVAL=1
+run_wait_all EMPTY_GRACE=1
 assert_exit 0
 assert_jq '.check_results.total == 0'
 assert_slept
+assert_eq "1" "$(wc -l < "$stub/slept" | tr -d ' ')" "sleeps"
 assert_stderr_contains "Warning: no checks reported for PR #7; continuing."
 
 case_begin "wait all: the full list can't be read: fails, not a refusal (#4105)"
