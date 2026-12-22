@@ -51,6 +51,15 @@ workflow release {
     }
   }
 
+  // The origin tip the tests ran on, which push-release leases on (#4258). It comes after the
+  // tests, not before: a resume reruns the failed hook but not the steps before it, so after a fix
+  // merged into the release branch and the worktree fast-forwarded, only a step after the hook
+  // sees the tip the resumed tests ran on.
+  script record-release-tested {
+    run = ".conductor/scripts/record-release-tested"
+    env = { RELEASE_BRANCH = "{{release_branch}}" START_SHA = "{{release_start_sha}}" DRY_RUN = "{{dry_run}}" }
+  }
+
   // The version commit, made in the worktree and not pushed. It must skip when the commit is
   // already there, so that a resume or a second run makes no second commit.
   call workflow hook-release-version {
@@ -64,10 +73,10 @@ workflow release {
     }
   }
 
-  // HEAD to the release branch, fast-forward only, leased on the tested tip.
+  // HEAD to the release branch, fast-forward only, leased on the tip the tests ran on.
   script push-release {
     run = ".conductor/scripts/push-release"
-    env = { RELEASE_BRANCH = "{{release_branch}}" START_SHA = "{{release_start_sha}}" DRY_RUN = "{{dry_run}}" }
+    env = { RELEASE_BRANCH = "{{release_branch}}" TESTED_SHA = "{{release_tested_sha}}" START_SHA = "{{release_start_sha}}" DRY_RUN = "{{dry_run}}" }
   }
 
   // The notes, only for a PR not opened yet: a reused PR keeps its description.

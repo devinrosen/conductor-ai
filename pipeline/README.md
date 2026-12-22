@@ -2658,8 +2658,9 @@ stopped it.
 | `check-release-ready` | Refuses, with every reason it finds: a base branch that isn't `release/<version>`, a version input that doesn't match it, a milestone queue item of this repo on the release branch that isn't merged, closed or cancelled (other repos' and other bases' items don't stop it), a milestone that is missing or has open issues, a PR open against the release branch, a release branch that lacks the default branch, a failing check on the branch's head (running ones are waited for up to 10 minutes), uncommitted changes, or a worktree that diverged from the branch. Fast-forwards a worktree that is behind. Notes, but allows, a branch with no checks. Raises `release_pr_open` when a run already opened the release PR. |
 | `hook-release-check` | The repo's extra checks (optional). |
 | `hook-release-test` | The repo's tests (optional). A failure stops the run before anything is pushed. |
+| `record-release-tested` | Records the `origin/<release>` tip the tests ran on as `release_tested_sha`. Refuses when HEAD doesn't contain that tip: someone pushed during the tests, or the worktree wasn't fast-forwarded. It runs after the test hook, because a resume reruns the failed hook but not the steps before it. |
 | `hook-release-version` | The version commit, in the worktree (optional). |
-| `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on the tip the tests ran on. Nothing when the branch is HEAD already; refuses when the branch moved during the run. |
+| `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on `record-release-tested`'s tip, the one the tests ran on (`check-release-ready`'s for a run without it). Nothing when the branch is HEAD already; refuses when the branch moved after the tests, since a resume can't test the new tip. |
 | `fetch-release-changes`, `write-release-notes` | Skipped when the release PR is already open. The script gathers the merged PRs, the issues they close, the previous release's notes and the test results into one file in the git dir; the agent, the only model step the base adds, writes the notes in the previous release's format and lists the breaking changes (schema `release-notes`). |
 | `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD: the step waits up to about a minute for GitHub to show it, then refuses. Resume from this step if GitHub was only slow; run the release again if someone pushed to the branch. |
 | `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR, with `WAIT_ALL_CHECKS = "true"`: waits until every check on the head has finished, required or not, for up to 45 minutes. A required check that fails, or is still running then, stops the run. Any other check doesn't; the gate lists it ([below](#checks-at-the-release-gate)). |
@@ -2674,6 +2675,10 @@ stopped it.
 A resumed run skips what is done: the version hook must skip a commit that is already there,
 `push-release` pushes nothing twice, and `open-release-pr` reuses the PR. A second run after the
 PR was opened does the same.
+
+After a failed `hook-release-test`, fix the cause, merge the fix into the release branch,
+fast-forward the release worktree to it, and resume: the tests run again on the new tip, and
+`push-release` leases on it.
 
 ### Checks at the release gate
 
@@ -2695,8 +2700,9 @@ longer than it would for the required checks alone.
 ### Hooks
 
 Each is an optional `call workflow`, skipped when no layer has it, and gets the same inputs as
-strings: `version`, `release_branch`, `default_branch`, `start_sha` (the tip the tests run on) and
-`repo` (`owner/name`); `hook-release-after-merge` also gets `pr_number`, `pr_url`, `head_sha` (the
+strings: `version`, `release_branch`, `default_branch`, `start_sha` (the tip `check-release-ready`
+read at the start; after a resume the tests may have run on a later one) and `repo`
+(`owner/name`); `hook-release-after-merge` also gets `pr_number`, `pr_url`, `head_sha` (the
 approved head) and `merge_commit`. A hook declares the ones it reads with `default = ""`. In a
 dry-run smoke the scripts that set them are skipped, so a hook gets the literal `{{release_*}}`
 text there, as with the [caller values](#caller-values).
@@ -2721,7 +2727,8 @@ Conventions, read from the run's `prior_contexts` (a hook's steps reach the pare
 - **Idempotent.** A completed hook isn't run again on resume, and a failed one is. A version hook
   must make no second commit.
 - Don't export a field named like the workflow's own `release_*` values (`release_version`,
-  `release_pr_number`, …): a child step's exports reach the parent and would replace them.
+  `release_pr_number`, `release_tested_sha`, …): a child step's exports reach the parent and would
+  replace them.
 
 conductor-ai fills all four: `release-check-migration.sh` (no conductor migration and no raised
 runkon schema in a patch release, and the gate's migration note), `release-test-suite.sh` (build,
