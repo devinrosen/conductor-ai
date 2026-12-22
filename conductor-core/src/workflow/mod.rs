@@ -11,6 +11,7 @@ pub use runkon_flow_executors::ChannelEventSink;
 pub(crate) mod constants;
 pub(crate) mod coordinator;
 mod declared_reviewers;
+pub mod diagram;
 pub(crate) mod engine_error;
 pub(crate) mod engine_store;
 pub mod estimation;
@@ -69,6 +70,10 @@ pub use coordinator::{
     final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
     resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
+};
+pub use diagram::{
+    draw as draw_diagram, draw_for_config as draw_diagram_for_config, DiagramFormat,
+    DiagramOptions, DiagramSource,
 };
 pub use estimation::{
     CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,

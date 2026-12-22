@@ -929,6 +929,45 @@ pub enum WorkflowCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Draw a workflow as a Mermaid flowchart (or its graph as JSON)
+    ///
+    /// Resolves <NAME> as `workflow validate` and `workflow run` do: the worktree, the repo's
+    /// .conductor/workflows/, then the pinned pipeline base. It validates the workflow first
+    /// and marks the steps with errors. It exits 0 when it drew a diagram, errors included,
+    /// and non-zero when the workflow doesn't resolve or parse, or --focus names no step.
+    #[command(
+        after_help = "Examples:\n  conductor workflow diagram review-pr conductor-ai\n  conductor workflow diagram ticket-to-pr --depth 1\n  conductor workflow diagram review-pr --focus review-aggregator --format json\n  conductor workflow diagram --file .conductor/workflows/verify.wf\n  conductor workflow diagram --template-file conductor-core/templates/ticket-to-pr.wft"
+    )]
+    Diagram {
+        /// Workflow name (required unless --file or --template-file is set)
+        #[arg(required_unless_present_any = ["file", "template_file"], conflicts_with_all = ["file", "template_file"])]
+        name: Option<String>,
+        /// Repo slug (optional; auto-detected from CWD when omitted). Alone, it means the repo's main checkout
+        repo: Option<String>,
+        /// Worktree slug, branch or path (optional; auto-detected from CWD when omitted)
+        worktree: Option<String>,
+        /// Levels of `call workflow` to draw as the child's own graph; 0 draws each as one node
+        #[arg(long, default_value_t = 0)]
+        depth: u32,
+        /// Draw each plain `do { … }` block as one node
+        #[arg(long)]
+        collapse_do: bool,
+        /// Draw only this step and what it contains: a step name, or a block's id as the diagram shows it
+        #[arg(long, value_name = "STEP")]
+        focus: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = DiagramFormatArg::Mermaid)]
+        format: DiagramFormatArg,
+        /// Draw this .wf file instead of a workflow by name
+        #[arg(long, value_name = "PATH", conflicts_with = "template_file")]
+        file: Option<std::path::PathBuf>,
+        /// Draw the body of this .wft workflow template
+        #[arg(long, value_name = "PATH")]
+        template_file: Option<std::path::PathBuf>,
+        /// Don't validate first, so no step is marked with errors
+        #[arg(long)]
+        no_validate: bool,
+    },
     /// Validate a workflow definition (agents, schemas, scripts, gate types, variables)
     Validate {
         /// Workflow name (required unless --all is set)
@@ -2406,6 +2445,15 @@ pub enum PipelineCommands {
     ///
     /// Reads no database and no config, and creates nothing.
     SchemaVersions {},
+}
+
+/// The output of `workflow diagram`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum DiagramFormatArg {
+    /// A Mermaid flowchart
+    Mermaid,
+    /// The workflow graph as JSON
+    Json,
 }
 
 /// The output of `pipeline commit-message`.

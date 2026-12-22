@@ -31,6 +31,13 @@
 #                      A failing smoke is listed as FAIL, never dropped. Omitted when verify ran
 #                      no smokes (no .wf/.wft change). When the smokes ran against a copy of the
 #                      database (the branch adds a migration, #3469), a closing line says so
+#   ## Workflow diagrams  for the whole body only, from workflow-diagrams.sh (#4283): a Mermaid
+#                      diagram of each .wf workflow and .wft template the PR changes since
+#                      PR_BODY_BASE (push-and-pr.sh sets it to origin/<base>), spliced in
+#                      before ## Risks and open questions (else at the end). Left out when
+#                      PR_BODY_BASE is unset, `[pr_body] workflow_diagrams = false`, nothing
+#                      changed or the conductor has no `workflow diagram`; its failure never
+#                      fails this script
 #   ## Risks and open questions
 # PR_BODY_SECTION=smokes prints only the ## Smokes section (empty when there is none), for
 # update-pr-smokes.sh, and PR_BODY_SECTION=verification only the ## Verification section
@@ -70,9 +77,47 @@ source "$(lib_path lib-pipeline-conductor.sh)"
 PR_BODY_HEAD="${PR_BODY_HEAD:-$(git rev-parse HEAD 2>/dev/null)}"
 export PR_BODY_HEAD
 
+# GitHub refuses a PR description over 65,536 characters; keep some room for what
+# push-and-pr.sh appends.
+PR_BODY_LIMIT=65000
+
+# with_diagrams BODY — BODY with the ## Workflow diagrams section spliced in before
+# `## Risks and open questions` (else at the end). BODY unchanged when there is no section.
+with_diagrams() {
+  local body="$1" section room
+  room=$((PR_BODY_LIMIT - ${#body} - 2))
+  [ "${room}" -gt 0 ] || { printf '%s\n' "${body}"; return 0; }
+  section=$(PR_BODY_ROOM="${room}" lib_run "$(lib_path workflow-diagrams)") || section=""
+  if [ -z "${section}" ]; then
+    printf '%s\n' "${body}"
+    return 0
+  fi
+  if grep -q '^## Risks and open questions$' <<< "${body}"; then
+    local section_file
+    section_file=$(mktemp "${TMPDIR:-/tmp}/pr-body-diagrams.XXXXXX") || {
+      printf '%s\n' "${body}"
+      return 0
+    }
+    printf '%s\n\n' "${section}" > "${section_file}"
+    printf '%s\n' "${body}" | awk -v f="${section_file}" '
+      !done && $0 == "## Risks and open questions" {
+        while ((getline line < f) > 0) print line
+        done = 1
+      }
+      { print }'
+    rm -f "${section_file}"
+  else
+    printf '%s\n\n%s\n' "${body}" "${section}"
+  fi
+}
+
 if pipeline_conductor pipeline pr-body; then
   [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
-  [ -z "${PC_OUT}" ] || printf '%s\n' "${PC_OUT}"
+  if [ -n "${PC_OUT}" ] && [ -z "${PR_BODY_SECTION:-}" ] && [ -n "${PR_BODY_BASE:-}" ]; then
+    with_diagrams "${PC_OUT}"
+  elif [ -n "${PC_OUT}" ]; then
+    printf '%s\n' "${PC_OUT}"
+  fi
   exit 0
 fi
 if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then

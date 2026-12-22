@@ -23,7 +23,8 @@ Contents: [Workflow file](#workflow-file) · [Steps and names](#steps-and-names)
 [parallel](#parallel) · [foreach](#foreach) · [always](#always) ·
 [output and schemas](#output-and-schemas) · [Markers](#markers) ·
 [FLOW_OUTPUT](#flow_output) · [Template variables](#template-variables) ·
-[Stopping a run on purpose](#stopping-a-run-on-purpose) · [Resume](#resume) · [Dry run](#dry-run) · [Checklist](#checklist)
+[Stopping a run on purpose](#stopping-a-run-on-purpose) · [Resume](#resume) · [Dry run](#dry-run) ·
+[Drawing a workflow](#drawing-a-workflow) · [Checklist](#checklist)
 
 ---
 
@@ -440,6 +441,19 @@ if check-pr-ready.not_ready {
 - `always` runs normally.
 - `validate --dry-run` additionally cancels at the first agent step.
 - A passing `validate --dry-run` leaves no `failed` run row: the root and every descendant run that isn't `completed` end `cancelled`. Dry runs and their child runs are recorded with `dry_run = 1` and hidden from run lists (`conductor_list_runs`, `GET /api/workflows/runs`, the TUI); `include_dry_run` shows them. The agent runs that drive the root and every descendant run end `cancelled` with the smoke reason unless already `completed`, and are hidden from agent-run lists too (`conductor_list_agent_runs` takes `include_dry_run`), so a smoke fires no `agent_run.*` notification. That hiding rests on a `dry_run = 1` workflow run pointing at the driver, so a driver is briefly visible between its creation and its run row's insert. A smoke that fails before an agent or gate step still records its agent run as `failed`.
+
+## Drawing a workflow
+
+`conductor workflow diagram <name> [<repo>] [<worktree>]` prints the workflow as a Mermaid `flowchart TD`, which GitHub renders in a ```` ```mermaid ```` block (#4283). The graph and the renderer are runkon-flow's (`graph.rs`, `render.rs`).
+
+- `<name>` resolves like `workflow run` and `workflow validate`: the worktree, the repo's `.conductor/workflows/`, then the pinned pipeline base. `--file <path>` draws a `.wf` file instead, and `--template-file <path>` the body of a `.wft` template.
+- The workflow is validated first, and a step with an error is drawn in the `error` class (red); an error that names no drawn step goes in a note node at the top. `--no-validate` skips that. It exits 0 whenever it drew, errors included, and non-zero when the workflow doesn't resolve or parse, or `--focus` names no step.
+- `--depth N` draws `call workflow` children N levels deep as their own subgraphs, resolved like the parent (so a child from the pipeline base expands); the default 0 draws each as one node. A child that can't load is drawn as one node marked `(not found)` or `(can't load)`, and a cycle is drawn once, dashed.
+- `--collapse-do` draws each plain `do { … }` as one node. `--focus <step>` draws only that step or block and what it contains.
+- `--format json` prints the graph (nodes, edges, subgraphs) instead of Mermaid.
+- Shapes: an agent `call` is a rectangle, a `script` a subroutine box, a gate a hexagon, `if`, `unless` and the `while` test diamonds, `foreach` a stacked rectangle, `call workflow` a rounded rectangle and `stop` a double circle. Optional calls are dashed.
+- The MCP tool `conductor_workflow_diagram` takes the same options and returns the text.
+- A PR the pipeline opens gets a `## Workflow diagrams` section with the base's and the PR's diagram of each workflow and template it changes ([pipeline/README.md](../../pipeline/README.md#workflow-diagrams-in-the-pr-pr_body-workflow_diagrams)), unless the repo turns it off with `[pr_body] workflow_diagrams = false`.
 
 ## Checklist
 

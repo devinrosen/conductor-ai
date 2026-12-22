@@ -135,6 +135,52 @@ case "$STDOUT" in "## Verification"*) ;; *) fail "expected the section alone: $S
 assert_stdout_not_contains "## Summary"
 assert_stdout_contains '<!-- conductor:verified-passed ["cargo nextest -p conductor-core","cargo clippy"] -->'
 
+# --- ## Workflow diagrams (#4283) ---------------------------------------------------------
+# workflow-diagrams.sh's own cases are in test-workflow-diagrams.sh; here a stub draws, and the
+# section lands between the body's sections.
+DIAGRAM_STUB=$(scratch_dir)/draw
+printf '#!/bin/sh\nprintf "flowchart TD\\n  stub\\n"\n' > "$DIAGRAM_STUB"
+chmod +x "$DIAGRAM_STUB"
+WF_REPO=$(scratch_repo)
+commit_file "$WF_REPO" .conductor/workflows/one.wf "workflow one {}" "base"
+git -C "$WF_REPO" checkout -q -b feat
+commit_file "$WF_REPO" .conductor/workflows/two.wf "workflow two {}" "add"
+
+# body_in REPO ENV... — pr-body.sh run in REPO.
+body_in() {
+  local r=$1
+  shift
+  STDOUT=$(cd "$r" && env "$@" bash "$SCRIPTS/pr-body.sh" 2>"$TEST_TMP/body-err")
+  EXIT=$?
+  STDERR=$(cat "$TEST_TMP/body-err")
+}
+
+case_begin "the Workflow diagrams section goes before Risks, for the whole body only"
+body_in "$WF_REPO" "PRIOR_CONTEXTS=$FULL" PR_BODY_BASE=main "WORKFLOW_DIAGRAM_CONDUCTOR=$DIAGRAM_STUB"
+assert_exit 0
+assert_stdout_contains "<code>.conductor/workflows/two.wf</code> (added)"
+order=$(printf '%s\n' "$STDOUT" | grep -E '^## ' | tr '\n' '|')
+assert_eq "## Summary|## Implementation|## Verification|## Workflow diagrams|## Risks and open questions|" "$order" "section order"
+assert_stdout_contains "</details>
+
+## Risks and open questions"
+body_in "$WF_REPO" "PRIOR_CONTEXTS=$SHA_CTX" PR_BODY_BASE=main PR_BODY_SECTION=verification \
+  "WORKFLOW_DIAGRAM_CONDUCTOR=$DIAGRAM_STUB"
+assert_exit 0
+assert_stdout_not_contains "## Workflow diagrams"
+body_in "$WF_REPO" "PRIOR_CONTEXTS=$FULL" "WORKFLOW_DIAGRAM_CONDUCTOR=$DIAGRAM_STUB"
+assert_exit 0
+assert_stdout_not_contains "## Workflow diagrams"
+
+case_begin "workflow-diagrams.sh's skip note reaches the caller instead of being discarded"
+OLD_DRAW=$(scratch_dir)/old-draw
+printf '#!/bin/sh\necho "error: unrecognized subcommand diagram" >&2\nexit 2\n' > "$OLD_DRAW"
+chmod +x "$OLD_DRAW"
+body_in "$WF_REPO" "PRIOR_CONTEXTS=$FULL" PR_BODY_BASE=main "WORKFLOW_DIAGRAM_CONDUCTOR=$OLD_DRAW"
+assert_exit 0
+assert_stdout_not_contains "## Workflow diagrams"
+assert_stderr_contains "conductor older than 0.41.0"
+
 # A conductor that predates the subcommand, as clap reports it.
 OLD_DIR=$(scratch_dir)
 cat > "$OLD_DIR/conductor" <<'STUB'

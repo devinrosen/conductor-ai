@@ -72,6 +72,8 @@ const OTHER_TOOLS: &[&str] = &[
     // Reads the DB, but its stale-process warning spawns `<exe> --version` probes (up to 2s each).
     "conductor_get_run",
     "conductor_validate_workflow",
+    // Validates like `conductor_validate_workflow`, and may fetch the pinned base.
+    "conductor_workflow_diagram",
     "conductor_register_repo",
     "conductor_unregister_repo",
     // Shells out to git (`rev-parse`, `worktree repair`) when paths change.
@@ -1584,6 +1586,67 @@ fn all_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_workflow_diagram",
+            "Draw a workflow as a Mermaid flowchart (format mermaid, the default) or as its \
+             graph in JSON (format json), as `conductor workflow diagram` does. The workflow \
+             is resolved by name like a run (worktree, repo, then the pinned pipeline base), \
+             or read from a .wf `file` or a .wft `template_file`. It is validated first and \
+             the steps with errors are marked; errors never stop the drawing. An unknown \
+             workflow, a file that doesn't parse or a `focus` that names no step is an error.",
+            schema_typed(&[
+                (
+                    "repo",
+                    "string",
+                    "Repo slug (e.g. my-repo); optional with file or template_file",
+                    false,
+                ),
+                (
+                    "workflow",
+                    "string",
+                    "Workflow name (without .wf); required unless file or template_file is given",
+                    false,
+                ),
+                (
+                    "worktree",
+                    "string",
+                    "Worktree slug or branch name, to draw the workflow as that branch has it",
+                    false,
+                ),
+                (
+                    "depth",
+                    "integer",
+                    "Levels of `call workflow` to draw as the child's own graph (default 0: each is one node)",
+                    false,
+                ),
+                (
+                    "collapse_do",
+                    "boolean",
+                    "Draw each plain `do { … }` block as one node",
+                    false,
+                ),
+                (
+                    "focus",
+                    "string",
+                    "Draw only this step and what it contains",
+                    false,
+                ),
+                ("format", "string", "'mermaid' (default) or 'json'", false),
+                ("file", "string", "Path of a .wf file to draw instead of a workflow by name", false),
+                (
+                    "template_file",
+                    "string",
+                    "Path of a .wft workflow template whose body to draw",
+                    false,
+                ),
+                (
+                    "no_validate",
+                    "boolean",
+                    "Skip validation, so no step is marked with errors",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_pipeline_drift",
             "Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests) \
              with conductor-ai's pipeline: the git ref `base` when given, else the base pinned in the \
@@ -1871,6 +1934,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),
+        "conductor_workflow_diagram" => workflows::tool_workflow_diagram(conductor, args),
         "conductor_pipeline_drift" => pipeline::tool_pipeline_drift(conductor, args),
         "conductor_pipeline_bump" => pipeline::tool_pipeline_bump(conductor, args),
         "conductor_register_repo" => repos::tool_register_repo(conductor, args),
