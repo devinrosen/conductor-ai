@@ -1567,10 +1567,7 @@ impl Run<'_> {
             if t.matched {
                 rec.skip(&t.name, note);
             } else {
-                rec.skip(
-                    &t.name,
-                    &t.unmatched_note(),
-                );
+                rec.skip(&t.name, &t.unmatched_note());
             }
         }
     }
@@ -1580,10 +1577,7 @@ impl Run<'_> {
     /// Record the unmatched `[[test_when]]` entries of `stage` as skipped.
     fn test_when_skips(&self, stage: Stage, rec: &mut Recorder) {
         for t in self.plan.test_when.iter().filter(|t| t.stage == stage) {
-            rec.skip(
-                &t.name,
-                &t.unmatched_note(),
-            );
+            rec.skip(&t.name, &t.unmatched_note());
         }
     }
 
@@ -1600,10 +1594,7 @@ impl Run<'_> {
             .collect();
         for t in entries {
             if !t.matched {
-                rec.skip(
-                    &t.name,
-                    &t.unmatched_note(),
-                );
+                rec.skip(&t.name, &t.unmatched_note());
                 continue;
             }
             if self.build_failed {
