@@ -223,6 +223,54 @@ already fixed is `closed`: finished, with no PR merged.
   on runs outside the queue and agent questions (see
   [What needs you](user-guides/getting-started-cli.md#what-needs-you)).
 
+## Showing an item: stage and display
+
+Each item in `GET /api/queue`, `conductor queue status --json` and `conductor_queue_status` has
+four fields that let a client show it without knowing every queue state (#4264). The existing
+fields stay as they are. Conductor says what a state means; the client decides how to draw it.
+
+- **`stage`** places the item in a small set: `queued`, `checking`, `running`, `needs_you`,
+  `approved`, `merging`, `done`, `failed` and `cancelled`. **The set is closed**: adding a value
+  is a breaking API change, and every queue state, now and later, maps to one of these. A client
+  that knows the nine values can place a `state` it doesn't know.
+
+  | stage | items |
+  |---|---|
+  | `queued` | `pending` and `ready` (also one held by the pause, the usage limit or a blocker); parked `waiting` behind another item; parked `settling` before its re-check |
+  | `checking` | `pending` or `ready` while its check that the ticket is ready runs |
+  | `running` | `running`; `gated` at a gate conductor decides itself, or answered and waiting for a slot, in its ticket run |
+  | `needs_you` | anything with `needs_person` true that didn't fail: a person gate, a sign-off, already fixed, not ready |
+  | `approved` | `approved`, `preparing`, `prepared`; `gated` without a person need during prepare; parked `held` for a person to merge (it needs nothing from the queue) |
+  | `merging` | `merging` |
+  | `done` | `merged`, `closed` |
+  | `failed` | `failed`, or parked from its run or merge (not a hold), also while it is being fixed |
+  | `cancelled` | `cancelled` |
+
+- **`display`** is what a client shows for the item, in English for now:
+  - `label`: short text for the STATE word `queue status` prints, such as `Preparing to merge`,
+    `Ready to merge`, `Waiting on another item` or `Checking the ticket`.
+  - `detail`: the WAITS ON text of `queue status` for the same item, from the same function
+    (`queue::display::waits_on`); `null` where the table prints `-`.
+  - `tone`: `neutral` (queued, cancelled), `info` (checking, running, merging), `success`
+    (approved, done), `attention` (needs you) or `danger` (failed).
+  - `icon`: one token of `clock`, `check`, `run`, `merge`, `pool`, `gauge`, `link`, `alert` and
+    `cross`. What the item waits on picks it first: `pool` for a place in a pool, `gauge` for the
+    usage limit, `link` for a blocker or another item's merge. Otherwise the stage does: `clock`
+    (queued), `run` (checking, running), `alert` (needs you), `check` (approved, done), `merge`
+    (merging), `cross` (failed, cancelled). Each client maps a token to its own symbol, and shows
+    its default symbol for a token it doesn't know.
+- **`active_run_id`** is the item's live run, whichever phase it is in: the ticket run while
+  `running` or `gated` (the `prepare-merge` run for a gate during prepare), the `prepare-merge`
+  run while `preparing` and the merge run while `merging`. It is `null` when no run is live.
+- **`run_ids`** lists the runs the item records, oldest first: its ticket run, then its
+  `prepare-merge` and merge runs when it has them. A retry that starts over replaces the ticket
+  run. A client matches a run to its item through these two fields, without knowing the phase
+  fields.
+- **`item_id` on pool entries.** In `GET /api/pools`, each holder and waiter that belongs to a
+  queue item carries that item's `item_id`: a queue item holder (the merge lane's), or a run of
+  the item, or a run below one, such as a `prepare-merge` run waiting for an agent or the item's
+  check run. An entry that belongs to no item has no `item_id`.
+
 ## Pause and resume
 
 `conductor queue pause` holds the queue while the runner stays up (#4040). Runs in flight keep

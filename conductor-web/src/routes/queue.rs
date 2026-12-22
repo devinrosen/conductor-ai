@@ -16,7 +16,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. A client shows an item `state` it doesn't know as running. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. Each item has a `stage` from a closed set and a `display` (`label`, `detail`, `tone`, `icon`): a client shows an item whose `state` it doesn't know by those, and matches a run to its item through `active_run_id` and `run_ids`. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
