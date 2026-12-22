@@ -1588,12 +1588,23 @@ fn defer_leaves_a_changed_device_stage_for_the_end_of_the_review() {
         r.stages[0].note.as_deref(),
         Some("deferred: left for the end of the review; not passed yet on this branch")
     );
-    assert!(r.checks.iter().all(|c| c.status == "skipped"), "{:?}", r.checks);
-    assert!(r.context.starts_with("PASS: verify-device deferred"), "{}", r.context);
+    assert!(
+        r.checks.iter().all(|c| c.status == "skipped"),
+        "{:?}",
+        r.checks
+    );
+    assert!(
+        r.context.starts_with("PASS: verify-device deferred"),
+        "{}",
+        r.context
+    );
     let st = Store::open(&sc.repo).unwrap();
     assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
     let v = serde_json::to_value(&r).unwrap();
-    assert_eq!(schema::check_result(&v, &source(), "verify-device", Some(Stage::Device)), Ok(()));
+    assert_eq!(
+        schema::check_result(&v, &source(), "verify-device", Some(Stage::Device)),
+        Ok(())
+    );
 
     // The approval-time run (no defer) runs it and remembers the pass.
     let a = sc.head();
@@ -1610,7 +1621,13 @@ fn defer_leaves_a_changed_device_stage_for_the_end_of_the_review() {
     assert_eq!(passed_on(&r), Some(a.as_str()));
     assert_eq!(
         r.stages[0].note.as_deref(),
-        Some(format!("deferred: left for the end of the review; last passed at {}", &a[..12]).as_str())
+        Some(
+            format!(
+                "deferred: left for the end of the review; last passed at {}",
+                &a[..12]
+            )
+            .as_str()
+        )
     );
     assert!(st.read(&sc.head(), Stage::Device).is_none(), "no record");
     assert_eq!(memo::last_pass(&st, Stage::Device), Some(a.clone()));
@@ -1706,7 +1723,9 @@ fn the_merge_keeps_a_deferred_stage_as_a_pass() {
     assert_eq!(device.passed_on.as_deref(), Some("0123456789abcdef"));
     assert_eq!(device.note.as_deref(), Some(note.as_str()));
     assert!(
-        merged.context.ends_with(&format!("\nDEFERRED: verify-device {note}.")),
+        merged
+            .context
+            .ends_with(&format!("\nDEFERRED: verify-device {note}.")),
         "{}",
         merged.context
     );

@@ -315,8 +315,9 @@ pub fn defer_note(passed_on: Option<&str>) -> String {
             "deferred: left for the end of the review; last passed at {}",
             short(p)
         ),
-        None => "deferred: left for the end of the review; not passed yet on this branch"
-            .to_string(),
+        None => {
+            "deferred: left for the end of the review; not passed yet on this branch".to_string()
+        }
     }
 }
 

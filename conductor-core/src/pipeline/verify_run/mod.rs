@@ -1558,7 +1558,12 @@ impl Run<'_> {
                 rec.skip(&name, note);
             }
         }
-        for t in self.plan.test_when.iter().filter(|t| t.stage == Stage::Device) {
+        for t in self
+            .plan
+            .test_when
+            .iter()
+            .filter(|t| t.stage == Stage::Device)
+        {
             if t.matched {
                 rec.skip(&t.name, note);
             } else {

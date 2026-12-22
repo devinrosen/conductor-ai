@@ -90,7 +90,11 @@ fi
 
 /// A stub script that logs `name` and passes.
 fn logging(s: &Path, name: &str) -> String {
-    OK_SCRIPT.replacen("\n", &format!("\necho {name} >> '{}/log'\n", s.display()), 1)
+    OK_SCRIPT.replacen(
+        "\n",
+        &format!("\necho {name} >> '{}/log'\n", s.display()),
+        1,
+    )
 }
 
 /// The stub push (both the caller's and verify-at-approval's): pushes, logging `push` and
@@ -380,7 +384,10 @@ fn with_two_rounds_of_review_fixes_the_device_stage_runs_before_the_pr_and_once_
     let steps = d.completed(&run.id);
     assert!(steps.contains(&"device-pending".to_string()), "{steps:?}");
     assert!(steps.contains(&"workflow:verify".to_string()), "{steps:?}");
-    assert!(!steps.contains(&"push".to_string()), "nothing to push: {steps:?}");
+    assert!(
+        !steps.contains(&"push".to_string()),
+        "nothing to push: {steps:?}"
+    );
     // Nothing more is pending.
     let run = d.run("verify-at-approval", &[]);
     assert_completed(&d, &run);
@@ -507,9 +514,15 @@ fn iterate_pr_defers_in_its_rounds_and_runs_the_stage_when_a_cycle_pushes_nothin
         src.matches("call workflow verify-").count() + 1,
         "one call of verify.wf"
     );
-    assert!(src.contains(DEFERRED_VERIFY), "the review-round verify defers");
+    assert!(
+        src.contains(DEFERRED_VERIFY),
+        "the review-round verify defers"
+    );
     let smokes = pos(&src, "script update-pr-smokes {");
-    let unless = pos(&src, "unless push.pushed_new_commits { script hook-context-device {");
+    let unless = pos(
+        &src,
+        "unless push.pushed_new_commits { script hook-context-device {",
+    );
     let child = pos(&src, "call workflow verify-at-approval {");
     let end = pos(&src, "} while push.pushed_new_commits");
     assert!(smokes < unless && unless < child && child < end);
@@ -523,7 +536,10 @@ fn quick_fix_pr_defers_its_review_fix_verify_and_reviews_a_device_fix_itself() {
     // The pre-PR verify runs all four stages.
     assert!(src.contains("call workflow verify script fmt-fix {"));
     assert!(src.contains(DEFERRED_VERIFY));
-    let child = pos(&src, r#"call workflow verify-at-approval { inputs { review = "true""#);
+    let child = pos(
+        &src,
+        r#"call workflow verify-at-approval { inputs { review = "true""#,
+    );
     assert!(child < pos(&src, "call workflow hook-after-iterate"));
     assert!(child > pos(&src, DEFERRED_VERIFY));
 }
@@ -532,7 +548,10 @@ fn quick_fix_pr_defers_its_review_fix_verify_and_reviews_a_device_fix_itself() {
 fn ticket_to_pr_runs_every_stage_before_the_pr() {
     let src = real(".conductor/workflows/ticket-to-pr.wf");
     assert!(src.contains("call workflow verify"));
-    assert!(!src.contains("defer_device"), "ticket-to-pr's verify defers nothing");
+    assert!(
+        !src.contains("defer_device"),
+        "ticket-to-pr's verify defers nothing"
+    );
 }
 
 #[test]
@@ -566,5 +585,9 @@ fn verify_at_approval_pushes_from_a_step_named_push_and_verify_passes_the_defer_
     assert!(src.contains("script push { run = \".conductor/scripts/push\""));
     let verify = squash(&real(".conductor/workflows/verify.wf"));
     assert!(verify.contains(r#"VERIFY_STAGE = "device" VERIFY_DEFER = "{{defer_device}}""#));
-    assert_eq!(verify.matches("VERIFY_DEFER =").count(), 1, "only verify-device defers");
+    assert_eq!(
+        verify.matches("VERIFY_DEFER =").count(),
+        1,
+        "only verify-device defers"
+    );
 }
