@@ -11,6 +11,8 @@ Run every command in the foreground and wait for it to finish. Never end your tu
 
 Prior step context: {{prior_context}}
 
+The prior context is either a lint analysis or, inside verify, the result of verify's lint stage: its failing checks, then the commands that reproduce each kind of failure. Take each check's command from there.
+
 Guidelines:
 - Start by reproducing each failing check with the exact `Command:` the prior context gives for it. Don't substitute a broader or narrower command; the Developer context at the end of this prompt says under *Formatting and lint* what to watch for.
 - Fix formatting issues with the formatter command the Developer context's *Formatting and lint* names, or the one a failing check's `Command:` names

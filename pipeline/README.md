@@ -574,13 +574,22 @@ repo gives such a step a pool, and the milestone queue's runs take turns in it (
 ```toml
 # .conductor/pipeline.toml
 [resources]
-verify = "simulator"
+verify-device = "simulator"
 ```
 
 - **Matching.** The key is a step name. Every `script` step with that name, in any workflow the repo
   runs and in child workflows, takes a place in the pool. A `resource` written in a workflow file
-  wins. Only `script` steps count: a `call workflow verify` isn't one, but the `script verify` inside
-  that workflow is.
+  wins. Only `script` steps count: a `call workflow verify` isn't one, but the `script verify-device`
+  inside that workflow is.
+- **The device stage** (#4115). Since 0.39.0 the base `verify.wf` runs the checks in stage steps,
+  `verify-build`, `verify-lint`, `verify-test` and `verify-device`, and its `verify` step only adds
+  their results up. Give a simulator pool to `verify-device`, and name the checks that need it in
+  `.conductor/verify.toml`: `[commands] device`, or `stage = "device"` on a `[[test_when]]` entry.
+  Lint, the build and the other tests then hold no simulator. A pool on `verify` is held only while
+  the stages' results are added up in `verify.wf`; `merge-prepared`'s `verify`, which runs every
+  stage in one step, still holds it there. `conductor workflow validate` warns when `[resources]`
+  names `verify` and not `verify-device` while the `verify` workflow that applies has a
+  `verify-device` step.
 - **The pool** is any name without whitespace, `*` or `{{…}}`. `check` and `merge` are the queue's own
   and are refused. `agent` is allowed, for a script that must not run beside an agent. Its size is
   `[queue.pools]` in the user's `~/.conductor/config.toml`, one place by default
@@ -590,7 +599,7 @@ verify = "simulator"
   run's definition, so a resume of a run from before the change goes on without it.
 - **Checked by `conductor workflow validate`.** A name that an agent `call` has is an error, because
   that step would take no agent slot. A name that no `script` step of the repo's workflows has is a
-  warning.
+  warning, as is `verify` without `verify-device` (above).
 - **Runs outside the queue take no place here,** also when `conductor queue pool assign` gives them a
   pool: that one is for their agent steps
   ([docs/queue.md](../docs/queue.md#which-workflows-use-which-pool)). Neither does the
@@ -601,12 +610,13 @@ verify = "simulator"
 
 **The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
 take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
-otherwise: `verify`, `analyze-lint`, `reanalyze-lint`, `precheck-tests`, `merged-suites`,
+otherwise: `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-device`, `analyze-lint`,
+`reanalyze-lint`, `precheck-tests` (kept for runs started before 0.39.0), `merged-suites`,
 `synced-suites`, `fixed-suites` and `resolved-suites`
 ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
 - **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own
-  `resource` wins over both. A repo whose tests need the simulator keeps `verify = "simulator"`. To
+  `resource` wins over both. A repo whose tests need the simulator sets `verify-device = "simulator"`. To
   let a step run with no place at all, rename the step in an override; a step can't be given "no
   pool" in `[resources]`.
 - **Not in the base files.** The defaults live in conductor (0.37.3 or later), not in the `.wf`
@@ -947,7 +957,7 @@ validate` lists an unfilled hook as info.
 
 | Hook | Where it runs | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170) | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `verify` and `fmt-fix`, just before the push; `iterate-pr` also calls it after the `lint-fix` that follows a rebase that pulled commits, when that left commits unpushed, through `push-after-lint-fix`, before its `push-lint-fix` step (#4170) | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
@@ -1548,7 +1558,7 @@ from the repo root, so a report-only check is written `… || true`. Every key i
   `style: format`; a failing command follows `FMT_FIX_ALLOW_FAILURE` as a rustfmt failure does.
   Without `fix` it formats nothing. The uncommitted-changes check and the lockfile commit are
   unchanged.
-- **precheck-tests** skips itself.
+- **precheck-tests** (no longer called by the base workflows since 0.39.0) skips itself.
 
 `crates`, `clippy_args`, `[prebuild]`, `[features]`, `[path_crates]` and `[path_tests]` are cargo-only:
 combining one with `[commands]` is an error naming the key. `conductor`, `templates` and
@@ -1663,7 +1673,7 @@ can skip it when verify ran it on the very commit being merged (#4022).
   written as `\u003e` and `-\u002d`, which any JSON reader turns back). A skipped
   `[[test_when]]` entry is listed for people in the section but not here. A verify without a
   `tested_sha` (an older base, a dirty tree) writes the section as before, with no comments.
-- **Commits after verify.** lint-fix, fmt-fix and `hook-before-push` can commit after verify in
+- **Commits after verify.** fmt-fix and `hook-before-push` can commit after verify in
   the same run. The section is written for the head being pushed (`PR_BODY_HEAD`, which
   `pr-body.sh` sets from git), and when that isn't the tested commit it says so: ``Commits
   followed it: `<head>`, the head this section was written for, was not verified.`` The record
@@ -2055,8 +2065,8 @@ Verify's checks are grouped into four stages (#4114), and `conductor pipeline ve
 | `device` | `[[test_when]]` with `stage = "device"` | each `device` command, those `[[test_when]]` entries |
 
 `test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (each test
-binary with tracked insta snapshots, then a look for `*.snap.new`) are precheck-tests.sh's
-checks, run when the change touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot;
+binary with tracked insta snapshots, then a look for `*.snap.new`) are the checks
+precheck-tests.sh ran before verify until 0.39.0, run when the change touches a Rust file, a `Cargo.toml`, `Cargo.lock` or a snapshot;
 `pending snapshots` only in a repo that tracks snapshots. The schema tripwire (`conductor
 database schema`) reads the real database before and after each stage, and a `verify config`
 error belongs to no stage.
@@ -2071,6 +2081,13 @@ error belongs to no stage.
   merges them into one result, as a run of every stage gives it. It takes a stage's result from
   `PRIOR_CONTEXTS` when a step named `verify-<stage>` left one, else from the kept records; a
   stage without either fails the summary as `verify: stage <s> has no result for <sha>`.
+  In `verify.wf`'s stage loop (#4115) the entries after the last `verify` entry are the current
+  round: when that round has a `verify-<stage>` entry, only that round's entries count (no
+  record, no earlier round's entry), merged in the order they ran, so a stage the loop didn't
+  reach after a failure is `not_run` whatever `[stages] order` says.
+- **A `[stages] order` other than the default** is a warning of `conductor pipeline
+  verify-config` (#4115): `verify.wf`'s stage loop runs build, lint, test, device whatever it
+  says, and the order applies to a run without `--stage`, such as `merge-prepared`'s `verify`.
 - **`[flaky]`** sets the rerun of the tests a change adds or edits (#3485), which used to take
   only the `VERIFY_RERUN*` variables; they still win over the file.
 - **`[output]`** sets the size of the result: the FAIL part of the context and the `failures`
@@ -2399,8 +2416,8 @@ below. A child sees only the inputs it is passed and the host variables
 
 | Workflow | Called by | Inputs |
 |---|---|---|
-| `verify` | `ticket-to-pr` (after the precheck), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes) | none |
-| `lint-fix` | `verify`, before its checks; the same three after verify; `iterate-pr` also after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
+| `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes) | none |
+| `lint-fix` | `iterate-pr`, after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
 | `release-merge` | `release`, after its gate's approval and `check-release-head` | `pr_number`, `approved_head`, `release_branch`, `default_branch`, `merge_method`, `repo`, `version` |
@@ -2409,22 +2426,32 @@ below. A child sees only the inputs it is passed and the host variables
 
 - **`verify`.** Callers read no marker. Success means the checks pass and every fix is
   committed; unfixed failures must **fail** the workflow, which fails the caller's step and so
-  the run, before the callers' own `lint-fix` and the push. The base calls `lint-fix` first
-  (#4113), so a lint error is fixed before any build or test runs; clean lint calls no agent,
-  and a lint error that can't be fixed fails `verify` there. It passes `lint-fix` the input
-  `compile_errors = "defer"`: in cargo mode, when clippy fails on code that doesn't compile,
-  `analyze-lint.sh` reports no lint error and the loop below fixes it. When `lint-fix` emitted
-  `lint_fixed`, `fmt-fix` runs next. Then comes the loop: `verify.sh`, up to two `fix-verify`
-  attempts (the second only when `verify-progress.sh` sees the failures shrink) with `fmt-fix`
-  between them, then `fail-verify.sh`. Optionally a step named `verify` whose structured output
-  has verify.sh's shape (`passed`, `checks`, `smokes`) fills the PR body's `## Verification` and
+  the run, before the push. The base runs the checks in stages (#4115,
+  [design](../docs/design/verify-stages.md)): each round runs `verify-build`, `verify-lint`,
+  `verify-test` and `verify-device` (`verify.sh` with `VERIFY_STAGE`), each only when the one
+  before passed, then `verify` (`VERIFY_SUMMARY=1`), which adds up this round's stage results
+  and runs no check. When everything passes no agent runs. The order is fixed at build, lint,
+  test, device, the default `[stages] order`: a workflow can't take its step order from
+  `verify.toml`, so `conductor pipeline verify-config` warns when a repo's `[stages] order`
+  differs, and that order applies only to a run without `--stage`, such as `merge-prepared`'s
+  `verify`. Code that doesn't compile fails the build stage, so the lint stage sees only the
+  linters' findings. After a failed round `verify-next.sh` picks the fix: a lint failure goes to
+  `lint-fix-impl` (the cheap agent, at most 2 times), any other to `fix-verify` (at most 3
+  times), and there is no further fix when the same stage fails again without fewer failures
+  (a later or earlier stage counts as a change); then `fail-verify.sh` stops the run. `fmt-fix`
+  runs after each fix, and the next round starts again at build. The callers no longer run
+  `precheck-tests` (the build stage compiles every test target and finds pending snapshots) or
+  a `lint-fix` after `verify`; they keep `fmt-fix-pre-verify`. The step named `verify` has
+  verify.sh's shape (`passed`, `checks`, `smokes`) and fills the PR body's `## Verification` and
   `## Smokes`; without one those sections are left out. A passed check's `seconds`, how long
   it took (#4166), shows in that list; base `verify.sh` also records `load_at_start`, the
   1-minute load average when it started, empty when it can't be read. That step may also emit `fix_checks`, the
   commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
-  [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
-  commit conventional-commit subjects. `precheck-tests` stays in the callers. After a stop in
-  `verify` or its `lint-fix`, fix the cause (commit any change you make to tracked files in the
+  [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. `fix-verify`
+  runs `as = "developer"` and commits conventional-commit subjects; `lint-fix-impl` runs with
+  no `as`. `hook_verify_runs` counts the rounds, lint-fix rounds included. A stop in a stage (its
+  script exiting non-zero) resumes with a plain resume, which runs that stage again. After
+  `fail-verify`, fix the cause (commit any change you make to tracked files in the
   worktree: a later `fmt-fix.sh` step, such as ticket-to-pr's, stops the run on uncommitted
   ones, and a run that never reaches one leaves them uncommitted) and resume the root run with
   `--from-step` set to its own step that was running when it stopped,
@@ -2432,19 +2459,19 @@ below. A child sees only the inputs it is passed and the host variables
   verify, `workflow:iterate-pr` when the stop was inside iterate-pr. That step starts fresh,
   even when nothing in the worktree changed. Under `verify-and-merge`, push the fix and start a
   new run instead. A run of `verify` itself has no such call: use
-  `--from-step workflow:lint-fix`, its first step. A repo with its own `verify.wf` gets only the
-  lint step that file has.
-- **`lint-fix`.** The base `verify` reads one optional marker, `lint_fixed`, on the last step:
-  lint failed and now passes, so the formatter runs before the checks. A replacement that
-  doesn't emit it must leave its fixes formatted. A repo that replaces only `lint-fix` has its
-  version run before the checks too. It fails after `max_iterations` (3) rounds of
+  `--from-step verify-build`, its first step. A repo with its own `verify.wf` gets only the
+  steps that file has.
+- **`lint-fix`.** The base calls it only in `iterate-pr`, after a rebase that pulled commits.
+  A repo that replaced only `lint-fix` no longer has it run before or after `verify`: put the
+  lint commands in `verify.toml` (`[commands] lint`), which `verify-lint` runs. It fails after
+  `max_iterations` (3) rounds of
   `lint-fix-impl`, which runs with no `as` (the run's default identity). It fails earlier,
   at the first round where `lint-fix-impl` leaves the worktree unchanged (HEAD, uncommitted
   changes and untracked files, compared by `lint-fix-progress.sh`) while lint still fails,
   with the agent's explanation and the lint failure in the step error (#3667). Resume after
-  a stop as for `verify` above: `--from-step` names the root run's own step that was running
-  (`workflow:lint-fix` when that workflow called `lint-fix` itself). A run of `lint-fix` itself
-  uses `--from-step analyze-lint`, its first step.
+  a stop as for `verify` above: `--from-step` names the root run's own step that was running.
+  A run of `lint-fix` itself uses `--from-step analyze-lint`, its first step. Its last step's
+  `lint_fixed` marker is no longer read by the base.
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).

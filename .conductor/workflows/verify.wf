@@ -1,110 +1,141 @@
-// Verify: fix lint, run the checks, fix what fails, and stop the run when failures remain.
+// Verify: run the checks in stages, fix the first stage that fails, and stop the run when
+// failures remain.
 //
 // Contract (a repo replaces this whole workflow by shipping its own
 // .conductor/workflows/verify.wf; see pipeline/README.md, "Replaceable workflows"):
 //   - Success means the checks pass and every fix is committed.
 //   - Unfixed failures FAIL the workflow, which fails the caller's step and so the run.
 //     Callers read no marker, so a replacement needs no `has_failures` of its own.
-//   - lint-fix runs first (#4113), so a lint error is fixed by its cheap agent before any
-//     build or test. Clean lint calls no agent. When it fixed something, its last step
-//     emits `lint_fixed` and the formatter runs before the checks. A lint error it can't
-//     fix fails this workflow. To resume, fix the cause (commit any change to tracked
-//     files) and resume the root run with --from-step set to its own step that was running
-//     when it stopped, the outermost call that led there (e.g. workflow:verify, workflow:iterate-pr). A run of verify itself:
-//     workflow:lint-fix. Under verify-and-merge, push the fix and start a new run instead.
-//     Code that doesn't compile is not a lint error here (compile_errors = "defer"):
-//     it goes on to verify and fix-verify.
 //   - A step named `verify` whose structured output has verify.sh's shape (`passed`,
 //     `checks`, `smokes`) feeds the PR body's ## Verification and ## Smokes. Optional.
 //   - That step may also emit `fix_checks` (#3990), the Markdown list of build, lint and
 //     single-test commands fix-verify reads as its fix_checks variable and runs once after
 //     its edits. Optional: without it fix-verify runs no checks.
 //
-// The same-name `verify` retry is deliberate: a condition reads the latest result under
-// a name, and resume matches repeated names by occurrence order. fix-verify runs twice
-// for the same reason.
+// The stages (#4115, docs/design/verify-stages.md): each round runs verify-build,
+// verify-lint, verify-test and verify-device (verify.sh with VERIFY_STAGE), each only when
+// the one before passed, then `verify` (VERIFY_SUMMARY=1), which adds up this round's stage
+// results and runs no check. When everything passes no agent runs. The order is fixed at
+// build, lint, test, device, the default `[stages] order`: a workflow can't take its step
+// order from a config file, and `conductor pipeline verify-config` warns when a repo's
+// `[stages] order` differs. Code that doesn't compile fails the build stage, so the lint
+// stage only ever sees clippy and fmt findings.
+//
+// A failed round goes to verify-next, which picks one marker: `lint_failed` (lint-fix-impl,
+// the cheap agent, at most 2 times), `check_failed` (fix-verify, at most 3 times), or
+// `out_of_fixes` when the same stage failed again without fewer failures, or the fixes are
+// used up (fail-verify stops the run). The formatter runs after each fix, and the next round
+// starts again at build. max_iterations is only a backstop: 1 + 3 + 2 rounds, and one spare.
+//
+// Every condition reads a step that ran earlier in the same round on every path that
+// reaches it, so none reads a stage this round skipped. The summary reads only the stage
+// results after the previous round's `verify`.
+//
+// Resume: a stop in a stage (a script exiting non-zero) resumes with a plain resume, which
+// runs that stage again. After fail-verify, fix the cause (commit any change to tracked files)
+// and resume the root run with --from-step set to its own step that was running when it
+// stopped, the outermost call that led there (e.g. workflow:verify, workflow:iterate-pr). A
+// run of verify itself: --from-step verify-build, which restarts at its first occurrence, the
+// first round. Under verify-and-merge, push the fix and start a new run instead.
 workflow verify {
   meta {
     title       = "Verify"
-    description = "Fix lint errors, run the checks, fix failures with up to two fix-verify attempts, and fail the run when failures remain"
+    description = "Run the checks in stages (build, lint, test, device), fix the first stage that fails, and fail the run when failures remain"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
   }
 
-  call workflow lint-fix {
-    inputs { compile_errors = "defer" }
-  }
+  do {
+    max_iterations = 7
+    on_max_iter    = fail
 
-  if lint-fix.lint_fixed {
-    script fmt-fix-post-lint {
-      run = ".conductor/scripts/fmt-fix"
+    script verify-build {
+      run = ".conductor/scripts/verify"
       env = {
-        FMT_FIX_ALLOW_FAILURE = "1"
+        VERIFY_STAGE        = "build"
+        FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
       }
     }
-  }
 
-  script verify {
-    run = ".conductor/scripts/verify"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-  }
+    unless verify-build.has_failures {
+      script verify-lint {
+        run = ".conductor/scripts/verify"
+        env = {
+          VERIFY_STAGE        = "lint"
+          FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+        }
+      }
 
-  if verify.has_failures {
-    call fix-verify {
-      with = ["developer-context"]
-      retries = 1
-      as      = "developer"
-    }
-    script fmt-fix-pre-reverify {
-      run = ".conductor/scripts/fmt-fix"
-      env = {
-        FMT_FIX_ALLOW_FAILURE = "1"
+      unless verify-lint.has_failures {
+        script verify-test {
+          run = ".conductor/scripts/verify"
+          env = {
+            VERIFY_STAGE        = "test"
+            FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+          }
+        }
+
+        unless verify-test.has_failures {
+          script verify-device {
+            run = ".conductor/scripts/verify"
+            env = {
+              VERIFY_STAGE        = "device"
+              FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+            }
+          }
+        }
       }
     }
+
     script verify {
       run = ".conductor/scripts/verify"
-      env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+      env = {
+        VERIFY_SUMMARY      = "1"
+        FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+        PRIOR_CONTEXTS      = "{{prior_contexts}}"
+      }
     }
 
-    // Still failing after the first fix. verify-progress compares the last two
-    // verify signatures (#3486): when they differ and the failures shrank, the
-    // fix made progress, so one more attempt goes to fix-verify and a third,
-    // final verify. That caps the loop at two fix attempts. An unchanged or
-    // larger failure list stops below.
     if verify.has_failures {
-      script verify-progress {
-        run = ".conductor/scripts/verify-progress"
+      script verify-next {
+        run = ".conductor/scripts/verify-next"
         env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
       }
 
-      if verify-progress.failures_shrank {
-        call fix-verify {
-          with = ["developer-context"]
-          retries = 1
-          as      = "developer"
-        }
-        script fmt-fix-pre-final-verify {
-          run = ".conductor/scripts/fmt-fix"
-          env = {
-            FMT_FIX_ALLOW_FAILURE = "1"
-          }
-        }
-        script verify {
-          run = ".conductor/scripts/verify"
-          env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-        }
-      }
-
-      // Still failing: stop before lint-fix and push-and-pr can open a PR with
-      // failing checks (#3216). verify.has_failures reads the latest verify,
-      // the third if it ran, else the second.
-      if verify.has_failures {
+      // Stop before push-and-pr can open a PR with failing checks (#3216).
+      if verify-next.out_of_fixes {
         script fail-verify {
           run = ".conductor/scripts/fail-verify"
           env = { VERIFY_CONTEXT = "{{prior_context}}" }
         }
       }
+
+      if verify-next.lint_failed {
+        call lint-fix-impl {
+          with = ["developer-context"]
+        }
+        script fmt-fix-post-lint {
+          run = ".conductor/scripts/fmt-fix"
+          env = {
+            FMT_FIX_ALLOW_FAILURE = "1"
+          }
+        }
+      }
+
+      if verify-next.check_failed {
+        call fix-verify {
+          with = ["developer-context"]
+          retries = 1
+          as      = "developer"
+        }
+        script fmt-fix-pre-reverify {
+          run = ".conductor/scripts/fmt-fix"
+          env = {
+            FMT_FIX_ALLOW_FAILURE = "1"
+          }
+        }
+      }
     }
-  }
+  } while verify.has_failures
 }

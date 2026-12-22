@@ -8,7 +8,7 @@ workflow lint-fix {
   }
 
   // "defer": analyze-lint leaves code that doesn't compile to the caller's checks.
-  // verify.wf passes it (#4113); every other caller fixes all failures here.
+  // verify.wf passed it from #4113 until its stage loop (#4115); no base caller passes it now.
   inputs {
     compile_errors default = ""
   }

@@ -812,3 +812,33 @@ fn a_refresh_swaps_the_old_record_and_leaves_smokes_alone() {
     // An empty section never removes the record.
     assert_eq!(replace_verification_section(&updated, ""), updated);
 }
+
+/// verify.wf's stage loop (#4115): the stage entries before the `verify` summary don't change
+/// `## Verification`, which reads the summary as it read the single verify.
+#[test]
+fn a_staged_verify_gives_the_verification_of_one_verify_with_the_same_result() {
+    let p = plan(json!({"summary": "S."}));
+    let stage = |name: &str| {
+        entry(
+            &format!("verify-{name}"),
+            "PASS: stage",
+            Some(json!({"passed": true, "stage": name, "checks": [
+                {"name": format!("{name} check"), "status": "pass", "summary": "ok"}
+            ]})),
+        )
+    };
+    let legacy = full(&[p.clone(), verify_pass()], None);
+    let staged = full(
+        &[
+            p,
+            stage("build"),
+            stage("lint"),
+            stage("test"),
+            stage("device"),
+            verify_pass(),
+            entry("verify", "Sub-workflow 'verify' completed", None),
+        ],
+        None,
+    );
+    assert_eq!(staged, legacy);
+}
