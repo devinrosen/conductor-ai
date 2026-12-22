@@ -981,6 +981,16 @@ impl World {
             .after
     }
 
+    /// A person rejects the gate `step` of `run_id`, which starts another round.
+    fn reject(&self, run_id: &str, step: &str) -> AfterAnswer {
+        let answer = GateAnswer::Reject {
+            feedback: Some("another round"),
+        };
+        answer_gate(&self.conn, run_id, Some(step), "me", answer)
+            .unwrap()
+            .after
+    }
+
     /// The ticket run of `id` completes with an approved review.
     fn finish_run(&self, id: &str) {
         let item = self.item(id);
@@ -1413,7 +1423,7 @@ fn runs_take_turns_at_the_simulator_while_another_has_the_agent_place() {
     assert_eq!(w.status(&two), WorkflowRunStatus::Waiting);
     let says = waits_for(&w, &second);
     assert_eq!(says.as_deref(), Some("waiting for simulator (verify)"));
-    assert_eq!(w.entry(&second).shown_state(), "ready");
+    assert_eq!(w.entry(&second).shown_state(), "running");
 
     // The first one's tests failed: the simulator goes to the second, and the fix waits for the
     // third one's agent.
@@ -2000,7 +2010,7 @@ fn a_ticket_runs_second_gate_is_asked_and_its_slot_is_free() {
     assert!(!w.engines.enter(&child, "fix-again"));
     w.settle();
     let held = w.entry(&first);
-    assert_eq!(held.item.state, QueueState::Gated);
+    assert_eq!(held.item.state, QueueState::Running);
     assert!(held.waiting_for_slot.is_some() && held.waiting_gate.is_none());
     assert!(!held.needs_person());
     assert!(w.engines.resumes_of(&asks).is_empty());
@@ -2073,6 +2083,202 @@ fn a_merge_runs_second_gate_is_asked_and_lets_other_merges_pass() {
     w.merge_all(&[&first]);
     assert_eq!(w.engines.resumes_of(&asks).len(), 1);
     assert_eq!(w.engines.holders(&pool), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------------------
+// A gate answered (#4226)
+// ---------------------------------------------------------------------------------------
+
+/// The state of item `id` in `queue status --json`.
+fn json_state(w: &World, id: &str) -> serde_json::Value {
+    let status = crate::queue::QueueStatusItem::from(&w.entry(id));
+    serde_json::to_value(status).unwrap()["state"].clone()
+}
+
+/// An approved plan gate whose run goes on at once: running at the runner's next poll.
+#[test]
+fn an_approved_gate_is_running_at_the_next_poll() {
+    let w = World::new(1);
+    let first = w.add("1");
+    w.settle();
+    let asks = w.run_of(&first);
+    let plan = w.engines.open_gate(&asks, "plan-approval");
+    w.settle();
+    assert_eq!(w.item(&first).state, QueueState::Gated);
+    w.assert_asks(&first, &asks, &plan);
+
+    assert_eq!(w.answer(&asks, &plan), AfterAnswer::Continues);
+    w.engines.see_answer(&asks);
+    assert!(w.engines.enter(&asks, "implement"));
+    w.poll();
+
+    let entry = w.entry(&first);
+    assert_eq!(entry.item.state, QueueState::Running);
+    assert!(entry.waiting_gate.is_none());
+    assert!(!entry.needs_person());
+    assert_eq!(entry.shown_state(), "running");
+}
+
+/// An approved plan gate whose run then waits for the agent place another ticket has: running
+/// at the next poll, with the place it waits for, and no person asked.
+#[test]
+fn an_approved_gate_waiting_for_a_slot_is_running_at_the_next_poll() {
+    let w = World::new(1);
+    let (first, second) = (w.add("1"), w.add("2"));
+    w.settle();
+    let asks = w.run_of(&first);
+    let plan = w.engines.open_gate(&asks, "plan-approval");
+    w.settle();
+    w.assert_asks(&first, &asks, &plan);
+    let other = w.run_of(&second);
+    assert_eq!(w.engines.holders(&agent_pool()), [other.as_str()]);
+
+    assert_eq!(w.answer(&asks, &plan), AfterAnswer::WaitsForSlot);
+    w.engines.see_answer(&asks);
+    assert!(!w.engines.enter(&asks, "implement"));
+    w.poll();
+
+    let held = w.entry(&first);
+    assert_eq!(held.item.state, QueueState::Running);
+    assert!(held.waiting_gate.is_none());
+    let slot = held
+        .waiting_for_slot
+        .as_ref()
+        .expect("no slot wait is shown");
+    assert!(slot.answered_gate.is_some(), "{slot:?}");
+    assert!(!held.needs_person());
+    assert_eq!(held.shown_state(), "running");
+    assert_eq!(json_state(&w, &first), "running");
+
+    // The place comes free: the run goes on and the item stays running.
+    w.engines.leave(&other);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&asks), [granted(agent_pool())]);
+    assert_eq!(w.item(&first).state, QueueState::Running);
+    assert_eq!(w.entry(&first).waiting_for_slot, None);
+}
+
+/// A ticket run at its own gate, and an `iterate-pr` it called at the child's gate.
+fn at_child_gate(w: &World) -> (String, String, String) {
+    let first = w.add("1");
+    w.settle();
+    let parent = w.run_of(&first);
+    let child = w.start_child("1", &parent, "iterate-pr");
+    assert!(w.engines.enter(&child, "fix"));
+    let stop = w.engines.open_gate(&child, "review-stop");
+    w.poll();
+    assert_eq!(w.item(&first).state, QueueState::Gated);
+    w.assert_asks(&first, &child, &stop);
+    (first, child, stop)
+}
+
+/// The same of a gate in a called workflow, approved.
+#[test]
+fn an_approved_gate_in_a_called_workflow_is_running_at_the_next_poll() {
+    let w = World::new(1);
+    let (first, child, stop) = at_child_gate(&w);
+
+    assert_eq!(w.answer(&child, &stop), AfterAnswer::Continues);
+    w.engines.see_answer(&child);
+    assert!(w.engines.enter(&child, "fix-again"));
+    w.poll();
+
+    let entry = w.entry(&first);
+    assert_eq!(entry.item.state, QueueState::Running);
+    assert!(entry.waiting_gate.is_none());
+    assert!(!entry.needs_person());
+}
+
+/// A rejection that starts another round is an answer too.
+#[test]
+fn a_rejected_gate_that_starts_another_round_is_running_at_the_next_poll() {
+    let w = World::new(1);
+    let (first, child, stop) = at_child_gate(&w);
+
+    assert_eq!(w.reject(&child, &stop), AfterAnswer::Continues);
+    w.engines.see_answer(&child);
+    assert!(w.engines.enter(&child, "address-reviews"));
+    w.poll();
+
+    let entry = w.entry(&first);
+    assert_eq!(entry.item.state, QueueState::Running);
+    assert!(entry.waiting_gate.is_none());
+    assert!(!entry.needs_person());
+}
+
+/// A gate nobody answered keeps its item `gated`, its run's own and a called one's alike.
+#[test]
+fn an_unanswered_gate_stays_gated() {
+    let w = World::new(2);
+    let first = w.add("1");
+    w.settle();
+    let asks = w.run_of(&first);
+    let plan = w.engines.open_gate(&asks, "plan-approval");
+    w.settle();
+    w.settle();
+    assert_eq!(w.item(&first).state, QueueState::Gated);
+    w.assert_asks(&first, &asks, &plan);
+
+    let second = w.add("2");
+    w.settle();
+    let parent = w.run_of(&second);
+    let child = w.start_child("2", &parent, "iterate-pr");
+    assert!(w.engines.enter(&child, "fix"));
+    let stop = w.engines.open_gate(&child, "review-stop");
+    w.settle();
+    w.settle();
+    assert_eq!(w.item(&second).state, QueueState::Gated);
+    w.assert_asks(&second, &child, &stop);
+    assert_eq!(w.item(&first).state, QueueState::Gated);
+}
+
+/// The incident: a run that never had a gate waits for a place mid-run, for `compute` or for a
+/// full `agent` pool. Its item stays `running`, with the place it waits for, and asks nobody.
+#[test]
+fn a_slot_wait_mid_run_is_not_a_gate() {
+    let w = World::new(1);
+    let (compute, agent) = (compute(), agent_pool());
+    let ids = ["1", "2", "3", "4"].map(|n| w.add(n));
+    w.settle();
+    let one = w.run_of(&ids[0]);
+    assert!(w.engines.enter_pool(&one, "verify", Some(&compute)));
+    w.settle();
+    let two = w.run_of(&ids[1]);
+    assert!(w.engines.enter_pool(&two, "verify", Some(&compute)));
+    w.settle();
+    let three = w.run_of(&ids[2]);
+
+    // Both `compute` places are taken: its verify waits.
+    assert!(!w.engines.enter_pool(&three, "verify", Some(&compute)));
+    w.settle();
+    let waits = w.entry(&ids[2]);
+    assert_eq!(waits.item.state, QueueState::Running);
+    assert!(waits.waiting_gate.is_none());
+    assert!(waits.waiting_for_slot.is_some());
+    assert!(!waits.needs_person());
+    assert_eq!(json_state(&w, &ids[2]), "running");
+    let says = waits_for(&w, &ids[2]);
+    assert_eq!(says.as_deref(), Some("waiting for compute (verify)"));
+
+    // A verify ends: it gets `compute`, and its fix then waits for the agent place the fourth
+    // ticket's run has.
+    let four = w.run_of(&ids[3]);
+    assert_eq!(w.engines.holders(&agent), [four.as_str()]);
+    w.engines.leave(&one);
+    w.settle();
+    assert_eq!(w.engines.resumes_of(&three), [granted(compute.clone())]);
+    assert!(!w.engines.enter(&three, "fix-verify"));
+    w.settle();
+    let waits = w.entry(&ids[2]);
+    assert_eq!(waits.item.state, QueueState::Running);
+    assert!(waits.waiting_for_slot.is_some());
+    assert!(!waits.needs_person());
+    assert_eq!(json_state(&w, &ids[2]), "running");
+    let says = waits_for(&w, &ids[2]);
+    assert_eq!(
+        says.as_deref(),
+        Some("waiting for a free slot (fix-verify)")
+    );
 }
 
 // ---------------------------------------------------------------------------------------

@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `pending`/`ready` | `Pending`, or waiting in `run` once its check passed or it has a run to resume |
 //! | its check in flight | running in `check` |
-//! | `running`, `gated` | running or gated in `run`; running once the gate is answered |
+//! | `running`, `gated` | running or gated in `run`; `gated` only while the run, or a run it called, waits at a gate, and running again at the runner's next poll once the gate is answered, also when the run then waits for a free slot |
 //! | `approved`, `merging` | waiting, running or gated in `merge` |
 //! | `merged`, `closed` | `Done`, by itself or by a person |
 //! | failed in its run or merge, and a legacy `failed` row | parked as `Failed` |
@@ -214,7 +214,8 @@ fn place(item: &QueueItem, facts: &ItemFacts) -> Result<Place> {
                 PhaseStep::Running,
             )),
             QueueState::Gated => {
-                // Once a person answered, the run only waits for a slot.
+                // Once a person answered, the run only waits for a slot: it is running, which
+                // is what `state_of` maps back.
                 let step = if facts.waiting_gate.is_none() && facts.waiting_for_slot.is_some() {
                     PhaseStep::Running
                 } else {
@@ -623,8 +624,6 @@ pub struct RowFacts {
     pub names: TicketNames,
     /// A ticket that blocks it isn't done: it is `pending` and not `ready`.
     pub blocked: bool,
-    /// Its ticket run stopped until its pool has a free place: it is `gated`.
-    pub waiting_for_slot: bool,
     /// `<repo>#<n>` of the ticket that a failed `queue retry --after` waited for.
     pub after_label: Option<String>,
     /// The remembered answer of its ticket's check ([`from_remembered`]).
@@ -736,7 +735,6 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
         (CHECK_PHASE, PhaseStep::Done) => awaits_start,
         (CHECK_PHASE, _) => QueueState::Pending,
         (RUN_PHASE, PhaseStep::Waiting) => awaits_start,
-        (RUN_PHASE, PhaseStep::Running) if facts.waiting_for_slot => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
         (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
