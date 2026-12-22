@@ -160,6 +160,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         max_attempts: MAX_ATTEMPTS,
         claim_generation: 0,
         revision: 0,
+        base_conflict: None,
         unique_key: Some(item.ticket_id.clone()),
         created_at: time(&item.id, "created_at", &item.created_at)?,
         updated_at: time(&item.id, "updated_at", &item.updated_at)?,
