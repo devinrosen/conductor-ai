@@ -58,7 +58,8 @@ pr_title=$(git log --reverse --no-merges --format=%s "origin/$base..HEAD" | sed 
 # pr-body.sh builds it from PRIOR_CONTEXTS; without usable contexts, fall back to
 # --fill (the commits' bodies), as before.
 build_pr_body() {
-  lib_run "$(lib_path pr-body)"
+  # PR_BODY_BASE: the ## Workflow diagrams section draws the workflows changed since it (#4283).
+  PR_BODY_BASE="origin/$base" lib_run "$(lib_path pr-body)"
 }
 
 # Warn (never fail) when the contexts can't be read, separately from the

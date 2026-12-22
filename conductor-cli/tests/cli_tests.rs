@@ -602,6 +602,69 @@ fn workflow_validate_static_leaves_database_untouched() {
 }
 
 #[test]
+fn workflow_diagram_draws_a_file_as_mermaid_and_json() {
+    let fixture = setup_valid_workflow_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let file = fixture.path().join(".conductor/workflows/hello.wf");
+    conductor_cmd(home.path())
+        .current_dir(fixture.path())
+        .args(["workflow", "diagram", "--file"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("flowchart TD"))
+        .stdout(predicate::str::contains("greet"));
+    let out = conductor_cmd(home.path())
+        .current_dir(fixture.path())
+        .args(["workflow", "diagram", "--format", "json", "--file"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let graph: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(graph["name"], "hello");
+    // It only reads: no database is created.
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn workflow_diagram_fails_on_a_file_that_does_not_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let file = dir.path().join("broken.wf");
+    std::fs::write(&file, "workflow broken { not valid").unwrap();
+    conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["workflow", "diagram", "--file"])
+        .arg(&file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("broken"));
+}
+
+#[test]
+fn workflow_diagram_by_name_and_an_unknown_name() {
+    let fixture = setup_valid_workflow_fixture();
+    let home = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .arg("--local-path")
+        .arg(fixture.path())
+        .assert()
+        .success();
+    conductor_cmd(home.path())
+        .args(["workflow", "diagram", "hello", "myrepo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("flowchart TD"));
+    conductor_cmd(home.path())
+        .args(["workflow", "diagram", "no-such-workflow", "myrepo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no-such-workflow"));
+}
+
+#[test]
 fn workflow_validate_single_pass() {
     let dir = setup_valid_workflow_fixture();
     conductor_cmd(dir.path())

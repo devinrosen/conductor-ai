@@ -71,6 +71,21 @@ fn main() -> Result<()> {
         return handlers::workflow::handle_static_validate(command);
     }
 
+    // `workflow diagram` only reads: dispatch it like a static validate, so a branch build
+    // never migrates the real database. It opens the database read-only.
+    if matches!(
+        cli.command,
+        Commands::Workflow {
+            command: WorkflowCommands::Diagram { .. }
+        }
+    ) {
+        init_tracing();
+        let Commands::Workflow { command } = cli.command else {
+            unreachable!()
+        };
+        return handlers::workflow::handle_static_diagram(command);
+    }
+
     // `pipeline drift` needs no database unless `--repo` names a slug, and `pipeline
     // verify-config`, `verify-plan`, `changed`, `review-state`, `hook-context`,
     // `commit-message` and `pr-body` never do (the pipeline scripts call them on every vc_load,

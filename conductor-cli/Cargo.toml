@@ -20,6 +20,11 @@ path = "src/bin/gen_cli_docs.rs"
 # Its #[path] modules include commands.rs, whose tests already run in the conductor binary.
 test = false
 
+[[bin]]
+name = "gen-workflow-diagrams"
+path = "src/bin/gen_workflow_diagrams.rs"
+test = false
+
 [dependencies]
 conductor-core = { path = "../conductor-core" }
 clap = { version = "4", features = ["derive"] }

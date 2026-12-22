@@ -58,8 +58,8 @@ pub use models::{
 pub use pin::{
     compare_versions, parse_pipeline_toml, pin_path, read_agents_config, read_cache_ttl_config,
     read_model_overrides, read_pin, read_pin_at_ref, read_pipeline_toml, rewrite_pin,
-    validate_version, AgentsConfig, CiConfig, PipelineToml, ReleaseConfig, ReleaseMergeMethod,
-    ReviewConfig, ReviewDelivery,
+    validate_version, AgentsConfig, CiConfig, PipelineToml, PrBodyConfig, ReleaseConfig,
+    ReleaseMergeMethod, ReviewConfig, ReviewDelivery,
 };
 pub use pr_body::{
     pr_body, pr_body_at, replace_section, replace_smokes_section, replace_verification_section,

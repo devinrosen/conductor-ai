@@ -504,6 +504,44 @@ pr_checks = false   # true (the default): wait for checks to register
 - It needs base 0.30.0 or later and the binary from the same release: older binaries refuse a
   `pipeline.toml` with a `[ci]` table, so upgrade every installed binary before committing one.
 
+## Workflow diagrams in the PR: `[pr_body] workflow_diagrams`
+
+A PR the pipeline opens (`push-and-pr.sh`) gets a `## Workflow diagrams` section, after
+`## Smokes` and before `## Risks and open questions`, when it changes a workflow
+(`.conductor/workflows/*.wf`) or a workflow template (`conductor-core/templates/*.wft`) (#4283).
+`pr-body.sh` adds it from `workflow-diagrams.sh`, which draws each file with
+`conductor workflow diagram` ([language.md](../docs/workflow/language.md#drawing-a-workflow)):
+
+- **Changed:** a collapsed `<details>` with the base branch's diagram and this PR's, each in a
+  ```` ```mermaid ```` block GitHub renders. When both draw the same, one diagram and a line saying
+  so. The PR's side is validated, so a step with an error is marked; the base's side isn't, since
+  checking it against the PR's files would mark false errors.
+- **Added:** this PR's diagram only. **Deleted:** one line. A rename is a delete and an add.
+- **Not drawn:** a template whose body doesn't parse is listed as `template, not drawn`; a `.wf`
+  that doesn't draw is listed with the first line of the error.
+- **Size:** at most 5 diagrams and 60,000 characters, lowered to what GitHub's 65,536-character
+  limit leaves after the rest of the body. The files past the cap are listed with the command that
+  draws them.
+- **When:** only when the PR is opened. iterate-pr's `update-pr-smokes.sh` doesn't refresh it, so a
+  later change to a workflow leaves the first diagrams in the description.
+
+A repo can turn it off:
+
+```toml
+# .conductor/pipeline.toml
+[pr_body]
+workflow_diagrams = false   # true (the default): add the section
+```
+
+- **Read from the working tree** of the PR's branch. `workflow_diagrams` takes a bare TOML bool;
+  any other value leaves the section on, and conductor refuses a `pipeline.toml` with a non-bool
+  value or an unknown `[pr_body]` key. A `pipeline.toml` with only a `[pr_body]` table is allowed.
+- **An older conductor** without `workflow diagram` (before 0.41.0) leaves the section out, with a
+  note on stderr, and never fails the PR. An older conductor also refuses a `pipeline.toml` with a
+  `[pr_body]` table, so upgrade every installed binary before committing one.
+- The fixture tests (`test-workflow-diagrams.sh`) draw with a stub set in
+  `WORKFLOW_DIAGRAM_CONDUCTOR`, so they run on any conductor.
+
 ## PRs a person merges: `[queue] hold_merge`
 
 Some PRs only a person merges: a release branch's user-facing PRs, say, that QA merges after testing
@@ -1115,6 +1153,11 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
   failure warns and leaves the PR alone, as before; a failed verification splice (a conductor
   older than 0.34.1) still lets the smokes through. See [The verified
   SHA](#skipping-a-repeated-suite-at-merge-the-verified-sha).
+- `pr-body.sh` also adds the `## Workflow diagrams` section for the whole body when
+  `PR_BODY_BASE` is set (`push-and-pr.sh` sets it to `origin/<base>`): `workflow-diagrams.sh`
+  draws the workflows and templates the PR changes with `conductor workflow diagram`, and
+  `pr-body.sh` splices its output in before `## Risks and open questions`. See [Workflow diagrams
+  in the PR](#workflow-diagrams-in-the-pr-pr_body-workflow_diagrams).
 - `squash-merge.sh` (verify-and-merge) reads the PR, then gets the subject and body from
   `conductor pipeline commit-message --pr-json <file> --pr-number N --issues "…"`
   (`pipeline::commit_message`) as one line of JSON. When the command can't build it (an older
@@ -2679,6 +2722,227 @@ below. A child sees only the inputs it is passed and the host variables
 A downstream iOS repo replaces `lint-fix` and `verify` with an agent-driven loop. How
 `call workflow` passes markers, context and failure to its caller is in
 [language.md](../docs/workflow/language.md#call-workflow).
+
+## Diagrams of the main workflows
+
+The two workflows most runs start from, drawn by `conductor workflow diagram` at depth 0 without
+validation (each `call workflow` is one node; draw a child with `conductor workflow diagram
+<name>`). The blocks are generated from `.conductor/workflows/`: after changing `ticket-to-pr.wf`
+or `review-pr.wf`, run `cargo run --bin gen-workflow-diagrams` and commit this file. A test
+(`committed_readme_diagrams_are_current` in conductor-core) fails when they are stale.
+
+### ticket-to-pr
+
+<!-- generated: workflow-diagram ticket-to-pr -->
+<!-- Generated from .conductor/workflows/ticket-to-pr.wf by `cargo run --bin gen-workflow-diagrams`; don't edit. -->
+```mermaid
+flowchart TD
+  classDef optional stroke-dasharray: 5 5
+  classDef cycle stroke-dasharray: 5 5
+  classDef error fill:#fde2e2,stroke:#c0392b,color:#000
+  start(("start"))
+  if_qualify{"if qualify"}
+  qualify_ticket("qualify-ticket")
+  hook_context_start[["hook-context-start"]]
+  hook_at_start("hook-at-start")
+  class hook_at_start optional
+  plan["plan"]
+  if_plan_already_fixed{"if plan.already_fixed"}
+  report_already_fixed[["report-already-fixed"]]
+  unless_plan_already_fixed{"unless plan.already_fixed"}
+  if_plan_needs_decision{"if plan.needs_decision"}
+  show_plan_decisions[["show-plan-decisions"]]
+  human_review{{"human_review"}}
+  implement["implement"]
+  check_plan["check-plan"]
+  if_check_plan_plan_incomplete{"if check-plan.plan_incomplete"}
+  complete_plan["complete-plan"]
+  if_merge_base_before_verify{"if merge_base_before_verify"}
+  merge_base_before_verify[["merge-base-before-verify"]]
+  fmt_fix_pre_verify[["fmt-fix-pre-verify"]]
+  verify("verify")
+  fmt_fix[["fmt-fix"]]
+  hook_context[["hook-context"]]
+  hook_before_push("hook-before-push")
+  class hook_before_push optional
+  push_and_pr[["push-and-pr"]]
+  unless_push_and_pr_no_changes{"unless push-and-pr.no_changes"}
+  hook_context_2[["hook-context"]]
+  hook_after_pr_opened("hook-after-pr-opened")
+  class hook_after_pr_opened optional
+  iterate_pr("iterate-pr")
+  if_auto_merge{"if auto_merge"}
+  pr_checks{{"pr_checks"}}
+  pr_approval{{"pr_approval"}}
+  rebase_worktree("rebase-worktree")
+  if_rebase_worktree_pulled_new_commits{"if rebase-worktree.pulled_new_commits"}
+  iterate_pr_2("iterate-pr")
+  pr_checks_2{{"pr_checks"}}
+  merge_and_close[["merge-and-close"]]
+  hook_context_3[["hook-context"]]
+  hook_after_pr("hook-after-pr")
+  class hook_after_pr optional
+  done(("end"))
+  start --> if_qualify
+  if_qualify -->|"qualify"| qualify_ticket
+  qualify_ticket --> hook_context_start
+  if_qualify -->|"else"| hook_context_start
+  hook_context_start --> hook_at_start
+  hook_at_start --> plan
+  plan --> if_plan_already_fixed
+  if_plan_already_fixed -->|"plan.already_fixed"| report_already_fixed
+  report_already_fixed --> unless_plan_already_fixed
+  if_plan_already_fixed -->|"else"| unless_plan_already_fixed
+  unless_plan_already_fixed -->|"not plan.already_fixed"| if_plan_needs_decision
+  if_plan_needs_decision -->|"plan.needs_decision"| show_plan_decisions
+  show_plan_decisions --> human_review
+  human_review --> implement
+  if_plan_needs_decision -->|"else"| implement
+  implement --> check_plan
+  check_plan --> if_check_plan_plan_incomplete
+  if_check_plan_plan_incomplete -->|"check-plan.plan_incomplete"| complete_plan
+  complete_plan --> if_merge_base_before_verify
+  if_check_plan_plan_incomplete -->|"else"| if_merge_base_before_verify
+  if_merge_base_before_verify -->|"merge_base_before_verify"| merge_base_before_verify
+  merge_base_before_verify --> fmt_fix_pre_verify
+  if_merge_base_before_verify -->|"else"| fmt_fix_pre_verify
+  fmt_fix_pre_verify --> verify
+  verify --> fmt_fix
+  fmt_fix --> hook_context
+  hook_context --> hook_before_push
+  hook_before_push --> push_and_pr
+  push_and_pr --> unless_push_and_pr_no_changes
+  unless_push_and_pr_no_changes -->|"not push-and-pr.no_changes"| hook_context_2
+  hook_context_2 --> hook_after_pr_opened
+  hook_after_pr_opened --> iterate_pr
+  iterate_pr --> if_auto_merge
+  if_auto_merge -->|"auto_merge"| pr_checks
+  pr_checks --> pr_approval
+  pr_approval --> rebase_worktree
+  rebase_worktree --> if_rebase_worktree_pulled_new_commits
+  if_rebase_worktree_pulled_new_commits -->|"rebase-worktree.pulled_new_commits"| iterate_pr_2
+  iterate_pr_2 --> pr_checks_2
+  if_rebase_worktree_pulled_new_commits -->|"else"| pr_checks_2
+  pr_checks_2 --> merge_and_close
+  merge_and_close --> hook_context_3
+  if_auto_merge -->|"else"| hook_context_3
+  hook_context_3 --> hook_after_pr
+  hook_after_pr --> done
+  unless_push_and_pr_no_changes -->|"push-and-pr.no_changes"| done
+  unless_plan_already_fixed -->|"plan.already_fixed"| done
+```
+<!-- end generated -->
+
+### review-pr
+
+<!-- generated: workflow-diagram review-pr -->
+<!-- Generated from .conductor/workflows/review-pr.wf by `cargo run --bin gen-workflow-diagrams`; don't edit. -->
+```mermaid
+flowchart TD
+  classDef optional stroke-dasharray: 5 5
+  classDef cycle stroke-dasharray: 5 5
+  classDef error fill:#fde2e2,stroke:#c0392b,color:#000
+  start(("start"))
+  resolve_pr_base[["resolve-pr-base"]]
+  resolve_scope[["resolve-scope"]]
+  fetch_previous_round[["fetch-previous-round"]]
+  fetch_plan_decisions[["fetch-plan-decisions"]]
+  pipeline_notice[["pipeline-notice"]]
+  detect_file_types[["detect-file-types"]]
+  detect_workflow_changes[["detect-workflow-changes"]]
+  detect_removed_tests[["detect-removed-tests"]]
+  select_reviewers[["select-reviewers"]]
+  if_detect_workflow_changes_has_workflow_changes{"if detect-workflow-changes.has_workflow_changes"}
+  unless_select_reviewers_skip_validate_workflows{"unless select-reviewers.skip_validate_workflows"}
+  validate_workflows[["validate-workflows"]]
+  hook_before_review("hook-before-review")
+  class hook_before_review optional
+  unless_select_reviewers_subset{"unless select-reviewers.subset"}
+  subgraph par_review_architecture["parallel"]
+    review_architecture["review-architecture"]
+    review_dry_abstraction["review-dry-abstraction"]
+    review_security["review-security"]
+    review_performance["review-performance"]
+    review_error_handling["review-error-handling"]
+    review_test_coverage["review-test-coverage"]
+    review_workflow_semantics["review-workflow-semantics"]
+  end
+  if_select_reviewers_subset{"if select-reviewers.subset"}
+  subgraph par_review_architecture_2["parallel"]
+    review_architecture_2["review-architecture"]
+    review_dry_abstraction_2["review-dry-abstraction"]
+    review_security_2["review-security"]
+    review_performance_2["review-performance"]
+    review_error_handling_2["review-error-handling"]
+    review_test_coverage_2["review-test-coverage"]
+    review_workflow_semantics_2["review-workflow-semantics"]
+  end
+  unless_select_reviewers_skip_hooks{"unless select-reviewers.skip_hooks"}
+  hook_reviewers("hook-reviewers")
+  class hook_reviewers optional
+  fetch_pr_replies[["fetch-pr-replies"]]
+  if_fetch_pr_replies_needs_reply_check{"if fetch-pr-replies.needs_reply_check"}
+  review_reply_check["review-reply-check"]
+  review_aggregator[["review-aggregator"]]
+  submit_review[["submit-review"]]
+  done(("end"))
+  start --> resolve_pr_base
+  resolve_pr_base --> resolve_scope
+  resolve_scope --> fetch_previous_round
+  fetch_previous_round --> fetch_plan_decisions
+  fetch_plan_decisions --> pipeline_notice
+  pipeline_notice --> detect_file_types
+  detect_file_types --> detect_workflow_changes
+  detect_workflow_changes --> detect_removed_tests
+  detect_removed_tests --> select_reviewers
+  select_reviewers --> if_detect_workflow_changes_has_workflow_changes
+  if_detect_workflow_changes_has_workflow_changes -->|"detect-workflow-changes.has_workflow_changes"| unless_select_reviewers_skip_validate_workflows
+  unless_select_reviewers_skip_validate_workflows -->|"not select-reviewers.skip_validate_workflows"| validate_workflows
+  validate_workflows --> hook_before_review
+  unless_select_reviewers_skip_validate_workflows -->|"select-reviewers.skip_validate_workflows"| hook_before_review
+  if_detect_workflow_changes_has_workflow_changes -->|"else"| hook_before_review
+  hook_before_review --> unless_select_reviewers_subset
+  unless_select_reviewers_subset -->|"not select-reviewers.subset"| review_architecture
+  unless_select_reviewers_subset -->|"not select-reviewers.subset"| review_dry_abstraction
+  unless_select_reviewers_subset -->|"not select-reviewers.subset, if detect-file-types.has_security_changes"| review_security
+  unless_select_reviewers_subset -->|"not select-reviewers.subset, if detect-file-types.has_code_changes"| review_performance
+  unless_select_reviewers_subset -->|"not select-reviewers.subset, if detect-file-types.has_code_changes"| review_error_handling
+  unless_select_reviewers_subset -->|"not select-reviewers.subset, if detect-file-types.has_code_changes"| review_test_coverage
+  unless_select_reviewers_subset -->|"not select-reviewers.subset, if detect-workflow-changes.has_workflow_changes"| review_workflow_semantics
+  review_architecture --> if_select_reviewers_subset
+  review_dry_abstraction --> if_select_reviewers_subset
+  review_security --> if_select_reviewers_subset
+  review_performance --> if_select_reviewers_subset
+  review_error_handling --> if_select_reviewers_subset
+  review_test_coverage --> if_select_reviewers_subset
+  review_workflow_semantics --> if_select_reviewers_subset
+  unless_select_reviewers_subset -->|"select-reviewers.subset"| if_select_reviewers_subset
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_architecture"| review_architecture_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_dry_abstraction"| review_dry_abstraction_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_security"| review_security_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_performance"| review_performance_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_error_handling"| review_error_handling_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_test_coverage"| review_test_coverage_2
+  if_select_reviewers_subset -->|"select-reviewers.subset, if select-reviewers.run_review_workflow_semantics"| review_workflow_semantics_2
+  review_architecture_2 --> unless_select_reviewers_skip_hooks
+  review_dry_abstraction_2 --> unless_select_reviewers_skip_hooks
+  review_security_2 --> unless_select_reviewers_skip_hooks
+  review_performance_2 --> unless_select_reviewers_skip_hooks
+  review_error_handling_2 --> unless_select_reviewers_skip_hooks
+  review_test_coverage_2 --> unless_select_reviewers_skip_hooks
+  review_workflow_semantics_2 --> unless_select_reviewers_skip_hooks
+  if_select_reviewers_subset -->|"else"| unless_select_reviewers_skip_hooks
+  unless_select_reviewers_skip_hooks -->|"not select-reviewers.skip_hooks"| hook_reviewers
+  hook_reviewers --> fetch_pr_replies
+  unless_select_reviewers_skip_hooks -->|"select-reviewers.skip_hooks"| fetch_pr_replies
+  fetch_pr_replies --> if_fetch_pr_replies_needs_reply_check
+  if_fetch_pr_replies_needs_reply_check -->|"fetch-pr-replies.needs_reply_check"| review_reply_check
+  review_reply_check --> review_aggregator
+  if_fetch_pr_replies_needs_reply_check -->|"else"| review_aggregator
+  review_aggregator --> submit_review
+  submit_review --> done
+```
+<!-- end generated -->
 
 ## Release workflow
 

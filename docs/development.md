@@ -154,6 +154,10 @@ cargo run --bin gen-cli-docs
 - **A release doesn't change them:** the pages don't contain the version.
 - **Hidden commands and options** (`session hook`, `workflow launch-detached` and the like) are left out, as `--help` leaves them out.
 
+## Generated workflow diagrams
+
+`pipeline/README.md` has Mermaid diagrams of `ticket-to-pr` and `review-pr`, between `<!-- generated: workflow-diagram <name> -->` and `<!-- end generated -->` lines. Regenerate and commit them after changing either workflow with `cargo run --bin gen-workflow-diagrams`; conductor-core's `committed_readme_diagrams_are_current` test fails when they are stale.
+
 ## Queue contract goldens
 
 The milestone queue's outward shapes are a contract: the iPhone app, scripts, notification hooks and MCP clients read them. Golden files store each one in full, taken from one fixture database with an item in every state, so a changed field name, type or value fails a test ([#4017](https://github.com/devinrosen/conductor-ai/issues/4017)).

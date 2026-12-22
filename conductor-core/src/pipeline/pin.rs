@@ -33,6 +33,8 @@ struct PipelineConfig {
     cache_ttl: BTreeMap<String, CacheTtl>,
     /// `[ci]`: whether the repo's PRs run any CI (#3812).
     ci: Option<CiConfig>,
+    /// `[pr_body]`: what the PR description the pipeline writes has.
+    pr_body: Option<PrBodyConfig>,
     /// `[release]`: the `release` workflow's settings (#3842).
     release: Option<ReleaseConfig>,
     /// `[queue]`: the milestone queue's settings, such as merges a person makes (#3920).
@@ -52,6 +54,7 @@ impl PipelineConfig {
             || self.review.is_some()
             || self.agents.is_some()
             || self.ci.is_some()
+            || self.pr_body.is_some()
             || self.release.is_some()
             || self.queue.is_some()
             || !self.resources.is_empty()
@@ -108,6 +111,27 @@ pub struct CiConfig {
 impl Default for CiConfig {
     fn default() -> Self {
         Self { pr_checks: true }
+    }
+}
+
+/// `[pr_body]` in `pipeline.toml`: the PR description the pipeline writes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrBodyConfig {
+    /// `[pr_body] workflow_diagrams`: whether the PR description gets a `## Workflow
+    /// diagrams` section for the workflows and templates the PR changes. `true`, the default,
+    /// adds it; `false` leaves it out. `workflow-diagrams.sh` reads it from the working tree.
+    /// A TOML bool only.
+    #[serde(default = "default_true")]
+    pub workflow_diagrams: bool,
+}
+
+/// Written by hand: a derived `Default` would set `workflow_diagrams` to `false`.
+impl Default for PrBodyConfig {
+    fn default() -> Self {
+        Self {
+            workflow_diagrams: true,
+        }
     }
 }
 
@@ -219,6 +243,8 @@ pub struct PipelineToml {
     pub cache_ttl: BTreeMap<String, CacheTtl>,
     /// `[ci]`, when the file has one.
     pub ci: Option<CiConfig>,
+    /// `[pr_body]`, when the file has one.
+    pub pr_body: Option<PrBodyConfig>,
     /// `[release]`, when the file has one.
     pub release: Option<ReleaseConfig>,
     /// `[queue]`, when the file has one.
@@ -305,6 +331,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         agents: config.agents,
         cache_ttl: config.cache_ttl,
         ci: config.ci,
+        pr_body: config.pr_body,
         release: config.release,
         queue: config.queue,
         resources: config.resources,
@@ -778,6 +805,32 @@ mod tests {
         assert_eq!(pr_checks_of("base = \"0.30.0\"\n[ci]\n"), Some(true));
         assert_eq!(pr_checks_of("base = \"0.30.0\"\n"), None);
         assert!(CiConfig::default().pr_checks);
+    }
+
+    #[test]
+    fn pr_body_workflow_diagrams_parses_and_defaults_to_true() {
+        let diagrams_of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .pr_body
+                .map(|c| c.workflow_diagrams)
+        };
+        assert_eq!(
+            diagrams_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagrams = false\n"),
+            Some(false)
+        );
+        assert_eq!(diagrams_of("base = \"0.41.0\"\n[pr_body]\n"), Some(true));
+        assert_eq!(diagrams_of("base = \"0.41.0\"\n"), None);
+        assert!(PrBodyConfig::default().workflow_diagrams);
+        // A settings table alone lets the file omit `base`.
+        assert_eq!(
+            diagrams_of("[pr_body]\nworkflow_diagrams = false\n"),
+            Some(false)
+        );
+        let msg = err_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagram = false\n");
+        assert!(msg.contains("unknown field `workflow_diagram`"), "{msg}");
+        let msg = err_of("base = \"0.41.0\"\n[pr_body]\nworkflow_diagrams = \"no\"\n");
+        assert!(msg.contains("workflow_diagrams"), "{msg}");
     }
 
     #[test]

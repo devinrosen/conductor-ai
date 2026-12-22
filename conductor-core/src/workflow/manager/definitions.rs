@@ -178,10 +178,9 @@ pub fn validate_single(
     result.entries.into_iter().next().unwrap_or_else(|| {
         crate::workflow::batch_validate::WorkflowValidationEntry {
             name: workflow.name.clone(),
-            errors: vec![runkon_flow::dsl::ValidationError {
-                message: "internal error: batch validation returned no entries".to_string(),
-                hint: None,
-            }],
+            errors: vec![runkon_flow::dsl::ValidationError::new(
+                "internal error: batch validation returned no entries",
+            )],
             warnings: vec![],
             info: vec![],
         }

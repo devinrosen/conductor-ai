@@ -93,21 +93,19 @@ where
         })
         .filter_map(|node| {
             let (path, contents) = read_script_text(&node.run, resolver)?;
-            contents
-                .contains(LEGACY_OUTPUT_MARKER)
-                .then(|| ValidationError {
-                    message: format!(
-                        "Script step '{}': {} prints the legacy <<<CONDUCTOR_OUTPUT>>> block, \
+            contents.contains(LEGACY_OUTPUT_MARKER).then(|| {
+                ValidationError::new(format!(
+                    "Script step '{}': {} prints the legacy <<<CONDUCTOR_OUTPUT>>> block, \
                          which is no longer parsed; the step will fail at runtime",
-                        node.name,
-                        path.display()
-                    ),
-                    hint: Some(
-                        "rename <<<CONDUCTOR_OUTPUT>>> to <<<FLOW_OUTPUT>>> and \
-                         <<<END_CONDUCTOR_OUTPUT>>> to <<<END_FLOW_OUTPUT>>>"
-                            .to_string(),
-                    ),
-                })
+                    node.name,
+                    path.display()
+                ))
+                .with_hint(
+                    "rename <<<CONDUCTOR_OUTPUT>>> to <<<FLOW_OUTPUT>>> and \
+                         <<<END_CONDUCTOR_OUTPUT>>> to <<<END_FLOW_OUTPUT>>>",
+                )
+                .at_step(node.name.clone())
+            })
         })
         .collect()
 }
@@ -137,10 +135,9 @@ fn registry_errors(
     workflow: &WorkflowDef,
 ) -> Vec<ValidationError> {
     match engine {
-        Err(e) => vec![ValidationError {
-            message: format!("internal: could not build validation engine: {e}"),
-            hint: None,
-        }],
+        Err(e) => vec![ValidationError::new(format!(
+            "internal: could not build validation engine: {e}"
+        ))],
         Ok(engine) => match engine.validate(workflow) {
             Ok(()) => Vec::new(),
             Err(errs) => errs
@@ -507,7 +504,11 @@ where
     let script_resolver = validation_script_resolver(wt_path, repo_path, &fallback);
 
     let make_error = |message: String, hint: Option<String>| -> ValidationError {
-        ValidationError { message, hint }
+        let error = ValidationError::new(message);
+        match hint {
+            Some(hint) => error.with_hint(hint),
+            None => error,
+        }
     };
 
     // Pre-collect unique refs across all workflows and batch-check
@@ -647,7 +648,9 @@ where
                 )
                 .is_empty()
             {
-                wf_errors.push(make_error(format!("missing agent: {}", r.label()), None));
+                wf_errors.push(
+                    make_error(format!("missing agent: {}", r.label()), None).at_step(r.step_key()),
+                );
             }
         }
 
@@ -854,10 +857,7 @@ pub fn validate_template_sources(
         .map(|(name, body, def)| {
             let mut errors = Vec::new();
             if let Err(cycle) = detect_workflow_cycles(&def.name, &loader) {
-                errors.push(ValidationError {
-                    message: format!("cycle detected: {cycle}"),
-                    hint: None,
-                });
+                errors.push(ValidationError::new(format!("cycle detected: {cycle}")));
             }
             let report = validate_workflow_semantics(def, &loader, &ctx);
             // A template may call sub-workflows that live in the repo it is
