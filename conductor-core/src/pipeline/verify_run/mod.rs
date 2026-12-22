@@ -392,9 +392,8 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
                 stage_result.passed
                     && (passed_on.is_some()
                         || (!stage_common.tested_sha.is_empty()
-                            && memo::untracked(&opts.repo).is_some_and(|u| {
-                                !u.iter().any(|p| memo::covers(stage, p, &cfg))
-                            })))
+                            && memo::untracked(&opts.repo)
+                                .is_some_and(|u| !u.iter().any(|p| memo::covers(stage, p, &cfg)))))
             });
             let stage_memo = remember.map(|d| memo::Memo {
                 passed_on: passed_on.clone().unwrap_or_else(|| tested.sha.clone()),

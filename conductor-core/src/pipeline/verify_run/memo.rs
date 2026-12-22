@@ -133,7 +133,11 @@ pub fn deciders(inputs: &DeciderInputs) -> String {
     file_part(&mut h, "config", &inputs.config);
     for (i, dir) in inputs.script_dirs.iter().enumerate() {
         let files = files_under(dir);
-        part(&mut h, &format!("scripts {i}"), files.len().to_string().as_bytes());
+        part(
+            &mut h,
+            &format!("scripts {i}"),
+            files.len().to_string().as_bytes(),
+        );
         for (rel, path) in files {
             file_part(&mut h, &format!("scripts {i}: {rel}"), &path);
         }

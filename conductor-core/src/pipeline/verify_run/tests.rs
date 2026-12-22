@@ -1217,7 +1217,11 @@ fn the_merge_carries_a_skipped_stages_commit() {
         })
         .collect();
     let merged = store::merge(&DEFAULT_ORDER, sha, got, &out());
-    let device = merged.stages.iter().find(|s| s.stage == Stage::Device).unwrap();
+    let device = merged
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::Device)
+        .unwrap();
     assert_eq!(device.passed_on.as_deref(), Some("0123456789abcdef"));
     assert_eq!(
         device.note.as_deref(),
@@ -1226,10 +1230,7 @@ fn the_merge_carries_a_skipped_stages_commit() {
     assert!(merged.stages[0].passed_on.is_none());
     // It fits the schema.
     let v = serde_json::to_value(&merged).unwrap();
-    assert_eq!(
-        schema::check_result(&v, &source(), "verify", None),
-        Ok(())
-    );
+    assert_eq!(schema::check_result(&v, &source(), "verify", None), Ok(()));
     let mut bad = v.clone();
     bad["stages"][3]["passed_on"] = json!(3);
     assert!(schema::check_result(&bad, &source(), "verify", None).is_err());
@@ -1548,7 +1549,13 @@ fn a_different_plan_key_or_deciders_finds_no_pass() {
     };
     let d2 = tempfile::tempdir().unwrap();
     let st2 = Store::at(d2.path().to_path_buf());
-    st2.write(&"1".repeat(40), Stage::Device, &rec.result, true, Some(&gone))
-        .unwrap();
+    st2.write(
+        &"1".repeat(40),
+        Stage::Device,
+        &rec.result,
+        true,
+        Some(&gone),
+    )
+    .unwrap();
     assert!(memo::find_skip(&st2, Stage::Device, &deciders, &plan_key, &cfg, &sc.repo).is_none());
 }
