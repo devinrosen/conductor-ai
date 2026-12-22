@@ -160,8 +160,15 @@ mod tests {
     async fn an_unreadable_refusal_gets_a_short_json_body_and_no_stale_length() {
         let resp = forbidden_with("x".repeat(REFUSAL_LIMIT + 1)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        // The router may set a length for the new body, but never keep the old one.
+        let length = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .map(|value| value.to_str().unwrap().parse::<usize>().unwrap());
         let bytes = to_bytes(resp.into_body(), REFUSAL_LIMIT).await.unwrap();
+        if let Some(length) = length {
+            assert_eq!(length, bytes.len());
+        }
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "forbidden");
     }
