@@ -65,6 +65,13 @@ workflow iterate-pr {
     }
   }
 
+  // The device stage (#4117, decision 9 of docs/design/verify-stages.md): the verify after a
+  // round of review fixes leaves verify-device for the end of the review (defer_device), and
+  // the PR body names the commit it last passed on. A cycle that pushes nothing is the review's
+  // approval (a clean review, findings accepted at a gate, or a pushback round with nothing to
+  // push), and verify-at-approval runs the stage there, once, when a file it covers changed
+  // since it passed. A device fix it pushes, from a step named push, makes the loop go round
+  // again, and that cycle reviews the fix incrementally.
   do {
     // A backstop only: review-stop's round cap (max_review_rounds) normally ends the loop
     // at the human_approval gate well before this (#3721).
@@ -283,8 +290,13 @@ workflow iterate-pr {
         }
 
         // verify.wf's lint stage fixes lint, so no lint-fix follows it (#4115). The
-        // lint-fix after a rebase above stays.
-        call workflow verify
+        // lint-fix after a rebase above stays. verify-device is left for the end of the
+        // review (#4117): verify-at-approval below runs it.
+        call workflow verify {
+          inputs {
+            defer_device = "true"
+          }
+        }
 
         script fmt-fix {
           run = ".conductor/scripts/fmt-fix"
@@ -394,6 +406,38 @@ workflow iterate-pr {
       env = {
         PR_NUMBER      = "{{pr_number}}"
         PRIOR_CONTEXTS = "{{prior_contexts}}"
+      }
+    }
+
+    // Nothing pushed: the review approved. Run the device stage when it is pending (#4117).
+    // The child's push step is named push, so a device fix it pushes repeats the loop and is
+    // reviewed in the next cycle; when it pushes nothing the latest push is the one above and
+    // the loop ends. hook-context-device is named apart from hook-context, as
+    // hook-context-lint-fix is, so it doesn't shift resume's occurrence matching of the
+    // hook-context steps.
+    unless push.pushed_new_commits {
+      script hook-context-device {
+        run = ".conductor/scripts/hook-context"
+        env = {
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+          PR_NUMBER      = "{{pr_number}}"
+          PR_URL         = "{{pr_url}}"
+        }
+      }
+      call workflow verify-at-approval {
+        inputs {
+            hook_pr_number       = "{{hook_pr_number}}"
+            hook_pr_url          = "{{hook_pr_url}}"
+            hook_head_sha        = "{{hook_head_sha}}"
+            hook_verify_result   = "{{hook_verify_result}}"
+            hook_verify_failures = "{{hook_verify_failures}}"
+            hook_verify_runs     = "{{hook_verify_runs}}"
+            hook_review_verdict  = "{{hook_review_verdict}}"
+            hook_review_rounds   = "{{hook_review_rounds}}"
+            hook_review_blocking = "{{hook_review_blocking}}"
+            hook_review_summary  = "{{hook_review_summary}}"
+            hook_pr_created      = "{{hook_pr_created}}"
+        }
       }
     }
   } while push.pushed_new_commits

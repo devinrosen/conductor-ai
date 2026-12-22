@@ -5170,8 +5170,9 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   done
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
-# 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0.
-for tv in verify-and-merge:2.0.0 prepare-merge:1.0.0 merge-prepared:1.0.0; do
+# 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
+# prepare-merge is 1.1.0 since #4117 (the device stage before the gate).
+for tv in verify-and-merge:2.0.0 prepare-merge:1.1.0 merge-prepared:1.0.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5286,7 +5287,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.0.0 prepare-merge:1.0.0 merge-prepared:1.0.0; do
+for tv in verify-and-merge:2.0.0 prepare-merge:1.1.0 merge-prepared:1.0.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

@@ -10,6 +10,11 @@
 # Inputs (environment):
 #   VERIFY_STAGE         lint, build, test or device: run only that stage (`--stage`)
 #   VERIFY_SUMMARY=1     merge the stages' kept results instead (`--summary`)
+#   VERIFY_DEFER=true    with VERIFY_STAGE=device: leave the stage for the end of the review
+#                        when a file it covers changed since it last passed (`--defer`,
+#                        conductor 0.39.0 or later, #4117): nothing runs, the stage is
+#                        `deferred` and the result carries the device_pending marker. "1" too.
+#                        A runner without `--defer` runs the stage instead, with a warning.
 #   FEATURE_BASE_BRANCH  the base branch the change is diffed against (default main)
 #   VERIFY_CONFIG, VERIFY_CRATES, VERIFY_RERUNS, VERIFY_RERUN_MAX_TESTS, VERIFY_RERUN_BUDGET,
 #   VERIFY_LOADAVG_FILE  read by the command, as before
@@ -31,9 +36,11 @@
 #
 # Call sites: verify.wf runs it once per stage (verify-build, verify-lint, verify-test and
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
-# (#4115); merge-prepared.wf runs it as `script verify` without either, which runs every stage;
-# the quick-fix-pr.wft template runs it as `script verify` too. Each passes FEATURE_BASE_BRANCH
-# = {{feature_base_branch}}. A change to the path or env must be made in every one.
+# (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117); device-pending.sh runs
+# it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
+# verify` without either, which runs every stage; the quick-fix-pr.wft template runs it as
+# `script verify` too. Each passes FEATURE_BASE_BRANCH = {{feature_base_branch}}. A change to
+# the path or env must be made in every one.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -50,6 +57,8 @@ fi
 args=()
 [ -z "${VERIFY_STAGE:-}" ] || args+=(--stage "${VERIFY_STAGE}")
 [ "${VERIFY_SUMMARY:-}" != 1 ] || args+=(--summary)
+defer=0
+case "${VERIFY_DEFER:-}" in true | 1) defer=1 ;; esac
 
 cmd=()
 [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] || read -ra cmd <<< "${VERIFY_CONFIG_CONDUCTOR}"
@@ -71,6 +80,7 @@ runner_fail() {
 # unknown (conductor older than 0.38.0); 2 for any other failure (a missing binary, a schema
 # refusal, a crash), with the captured output in PROBE_ERR.
 PROBE_ERR=""
+PROBE_OUT=""
 has_verify() {
   if ! command -v "$1" > /dev/null 2>&1; then
     PROBE_ERR="\`$1\` was not found; install conductor (./install-cli.sh) or point VERIFY_CONFIG_CONDUCTOR at one"
@@ -78,6 +88,7 @@ has_verify() {
   fi
   local out rc=0
   out=$("$@" pipeline verify --help 2>&1) || rc=$?
+  PROBE_OUT="${out}"
   [ "${rc}" -ne 0 ] || return 0
   case "${out}" in
     *"unrecognized subcommand"*) return 1 ;;
@@ -107,6 +118,15 @@ elif [ "${probe}" -eq 1 ]; then
     exit 1
   fi
   cmd=("${found}")
+fi
+
+# VERIFY_DEFER needs `--defer` (conductor 0.39.0, #4117). An older runner runs the device stage
+# instead, as before #4117, so a machine not yet upgraded keeps verifying.
+if [ "${defer}" -eq 1 ]; then
+  case "${PROBE_OUT}" in
+    *--defer*) args+=(--defer) ;;
+    *) echo "verify: \`${cmd[*]}\` has no \`pipeline verify --defer\` (conductor older than 0.39.0); running the device stage instead of deferring it" >&2 ;;
+  esac
 fi
 
 exec "${cmd[@]}" pipeline verify ${args[@]+"${args[@]}"} "$@"

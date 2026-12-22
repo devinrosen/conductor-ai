@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.0.0
+// Generated from template: prepare-merge v1.1.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -111,6 +111,40 @@ workflow prepare-merge {
     script recheck-after-start-conflicts {
       run = ".conductor/scripts/check-pr-ready"
       env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "false" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" POST_CONFLICT = "true" }
+    }
+  }
+
+  // The device stage (#4117, decision 9 of docs/design/verify-stages.md): no PR merges without a
+  // pass of verify-device for the files it covers. iterate-pr's and quick-fix-pr's review rounds
+  // leave the stage for the end of the review, and a commit a person pushed by hand has had no
+  // device run at all. device-pending, which only plans and holds no pool, asks whether a file
+  // the stage covers changed since it last passed. When one did, verify-at-approval-review runs the whole
+  // verify (stages whose files haven't changed skip themselves), fixes a device failure through
+  // verify's own loop, pushes the fix and reviews it incrementally. Then the run waits for the
+  // checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the fix refuses, and
+  // DEFER_BASE on, so a base that moved is left to merge-prepared. It does so whether or not a
+  // fix was pushed: the child's push step is not one a condition here can name. This runs the stage
+  // instead of refusing the PR: refusing would stop it for a person over work the pipeline can do
+  // itself, here, before the gate and off the merge lane, while verify-device holds the repo's
+  // simulator pool. merge-prepared's verify runs the stage again only when the base merge changed
+  // files it covers. A repo without device checks runs only the device-pending step.
+  script device-pending {
+    run = ".conductor/scripts/device-pending"
+    env = { FEATURE_BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  if device-pending.device_pending {
+    call workflow verify-at-approval-review
+
+    script wait-for-device-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-device {
+      run = ".conductor/scripts/check-pr-ready"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 

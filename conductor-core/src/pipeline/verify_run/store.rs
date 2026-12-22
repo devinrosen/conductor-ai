@@ -21,6 +21,10 @@
 //! record: a stage the round didn't reach can't count with an old result. It merges them in the
 //! order they ran, so a stage the loop didn't reach after a failure is `not_run`, whatever
 //! `[stages] order` says.
+//!
+//! A device stage `--defer` left for the end of the review (#4117) keeps its `deferred`
+//! status, note and `passed_on` in the merge. It counts as a pass, and the context ends with a
+//! `DEFERRED:` line naming the commit it last passed on.
 
 use std::path::{Path, PathBuf};
 
@@ -296,6 +300,7 @@ pub fn merge(
     let mut stages: Vec<StageStatus> = Vec::new();
     let mut contexts: Vec<String> = Vec::new();
     let mut first: Option<(String, String)> = None;
+    let mut deferred: Vec<String> = Vec::new();
     let mut all_clean = true;
     let mut stopped = false;
     for stage in order {
@@ -348,6 +353,13 @@ pub fn merge(
         let own = r.stages.iter().find(|s| s.stage == *stage);
         let note = own.and_then(|s| s.note.clone());
         let passed_on = own.and_then(|s| s.passed_on.clone());
+        let is_deferred = r.passed && own.is_some_and(|s| s.status == "deferred");
+        if is_deferred {
+            let why = note
+                .clone()
+                .unwrap_or_else(|| "deferred: left for the end of the review".to_string());
+            deferred.push(format!("verify-{stage} {why}"));
+        }
         if !r.passed {
             fail_text.push_str(&fail_part(&r));
             stopped = true;
@@ -361,7 +373,14 @@ pub fn merge(
         }
         stages.push(StageStatus {
             stage: *stage,
-            status: if r.passed { "pass" } else { "fail" }.to_string(),
+            status: if is_deferred {
+                "deferred"
+            } else if r.passed {
+                "pass"
+            } else {
+                "fail"
+            }
+            .to_string(),
             seconds: secs,
             note,
             passed_on,
@@ -379,7 +398,12 @@ pub fn merge(
     } else {
         None
     };
-    let context = context_from(&checks, &fail_text, skip.as_deref(), output);
+    let mut context = context_from(&checks, &fail_text, skip.as_deref(), output);
+    if passed {
+        for d in &deferred {
+            context.push_str(&format!("\nDEFERRED: {d}."));
+        }
+    }
     let (failures, failure_count) = signature(failures.into_iter(), output.max_failures);
     let (fix_checks, load_at_start) = first.unwrap_or_default();
     VerifyResult {

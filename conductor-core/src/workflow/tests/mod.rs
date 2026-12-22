@@ -2,6 +2,8 @@
 
 mod brief_prior_contexts;
 pub(super) mod common;
+#[cfg(unix)]
+mod device_at_approval;
 mod gates;
 #[cfg(unix)]
 mod hooks;

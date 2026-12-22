@@ -1423,7 +1423,7 @@ fn build_rk_engine_components(
             Arc::clone(shared_conn),
             db,
             runtime_override,
-            agent_bin,
+            agent_bin.clone(),
         ),
     });
     let child_runner: Arc<dyn runkon_flow::engine::ChildWorkflowRunner> = Arc::new(
@@ -1437,7 +1437,8 @@ fn build_rk_engine_components(
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
         .with_pin_follower(Some(follower))
-        .with_pools(pools.store.clone(), pools.outside),
+        .with_pools(pools.store.clone(), pools.outside)
+        .with_agent_bin(agent_bin),
     );
     RkEngineComponents {
         persistence,

@@ -172,6 +172,33 @@ verify VERIFY_STAGE=test
 assert_jq '[.checks[].name] == ["test: sh t1.sh", "test_when: sh unit.sh"]'
 cd / || exit 1
 
+case_begin "device: VERIFY_DEFER leaves a changed device stage for the end of the review (#4117)"
+runs=$(scratch_dir)/runs
+cmd_repo "[commands]
+device = [\"sh dev.sh\"]"
+add_script dev.sh "echo ran >> $runs"
+change
+verify VERIFY_STAGE=device VERIFY_DEFER=true
+assert_jq '.passed and .markers == ["device_pending"] and .stages[0].status == "deferred" and (.stages[0] | has("passed_on") | not)'
+assert_jq '[.checks[].status] == ["skipped"]'
+[ ! -f "$runs" ] || fail "the device check ran while deferred"
+verify VERIFY_STAGE=device VERIFY_DEFER=false
+assert_jq '.passed and .markers == [] and .stages[0].status == "pass"'
+[ -f "$runs" ] || fail "the device check didn't run without VERIFY_DEFER"
+# Its files haven't changed since: skipped as before, not deferred.
+verify VERIFY_STAGE=device VERIFY_DEFER=1
+assert_jq '.markers == [] and .stages[0].status == "pass" and (.stages[0].passed_on | length) == 40'
+cd / || exit 1
+
+case_begin "device: --defer is refused without --stage device"
+cmd_repo '[commands]
+test = ["true"]'
+change
+verify VERIFY_STAGE=test VERIFY_DEFER=true
+assert_exit_nonzero
+assert_stderr_contains "needs --stage device"
+cd / || exit 1
+
 # --- the new keys -----------------------------------------------------------------------
 
 case_begin "config: an unknown stage is a config error naming the line"

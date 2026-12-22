@@ -329,6 +329,40 @@ assert_stderr_contains "older than 0.38.0"
 assert_stderr_contains "install conductor 0.38.0 or later"
 assert_stdout_not_contains "<<<FLOW_OUTPUT>>>"
 
+# A shim that logs the arguments verify.sh passes and answers with a passing device result;
+# NO_DEFER_HELP drops `--defer` from its help, as a conductor older than 0.39.0 (#4117).
+ARGS_CONDUCTOR=$(scratch_dir)
+cat > "$ARGS_CONDUCTOR/conductor" <<'SHIM'
+#!/usr/bin/env bash
+if [ "$3" = "--help" ]; then
+  if [ -n "${NO_DEFER_HELP:-}" ]; then echo "Usage: conductor pipeline verify [--stage <STAGE>]"; else echo "Usage: conductor pipeline verify [--stage <STAGE>] [--defer]"; fi
+  exit 0
+fi
+echo "$*" > "$ARGS_LOG"
+echo '<<<FLOW_OUTPUT>>>'
+echo '{"markers": [], "context": "PASS", "passed": true, "checks": [], "failures": [], "failure_count": 0, "stage": "device"}'
+echo '<<<END_FLOW_OUTPUT>>>'
+SHIM
+chmod +x "$ARGS_CONDUCTOR/conductor"
+
+case_begin "VERIFY_DEFER passes --defer to the command (#4117)"
+new_repo "$PASSING"
+for v in true 1; do
+  run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_DEFER=$v
+  assert_exit 0
+  assert_eq "pipeline verify --stage device --defer" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEFER=$v)"
+done
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" VERIFY_STAGE=device VERIFY_DEFER=false
+assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments (VERIFY_DEFER=false)"
+
+case_begin "VERIFY_DEFER with a conductor older than 0.39.0 runs the stage, with a warning (#4117)"
+new_repo "$PASSING"
+run_script verify.sh VERIFY_CONFIG_CONDUCTOR="$ARGS_CONDUCTOR/conductor" ARGS_LOG="$TEST_TMP/args" NO_DEFER_HELP=1 VERIFY_STAGE=device VERIFY_DEFER=true
+assert_exit 0
+assert_eq "pipeline verify --stage device" "$(cat "$TEST_TMP/args")" "the arguments"
+assert_stderr_contains "older than 0.39.0"
+assert_jq '.passed'
+
 case_begin "a conductor that fails the probe for another reason reports that error, not 'too old'"
 new_repo "$PASSING"
 BROKEN_CONDUCTOR=$(scratch_dir)

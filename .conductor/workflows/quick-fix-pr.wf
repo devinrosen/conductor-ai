@@ -31,7 +31,8 @@ workflow quick-fix-pr {
   }
 
   // verify.wf runs the checks in stages and fixes the first stage that fails; its build
-  // stage compiles every test target and its lint stage fixes lint (#4115).
+  // stage compiles every test target and its lint stage fixes lint (#4115). Before the PR
+  // opens all four stages run, verify-device included.
   call workflow verify
 
   script fmt-fix {
@@ -166,7 +167,13 @@ workflow quick-fix-pr {
           }
         }
 
-        call workflow verify
+        // verify-device is left for the end of the review (#4117): verify-at-approval below
+        // runs it.
+        call workflow verify {
+          inputs {
+            defer_device = "true"
+          }
+        }
 
         script fmt-fix-review {
           run = ".conductor/scripts/fmt-fix"
@@ -298,6 +305,36 @@ workflow quick-fix-pr {
             }
           }
         }
+      }
+    }
+
+    // The review has settled: run the device stage when the review fixes left it pending
+    // (#4117, decision 9 of docs/design/verify-stages.md). It runs once, and only when a file
+    // it covers changed since it passed. A device fix is pushed and reviewed there,
+    // incrementally : this workflow has no loop to review it in. Nothing in this
+    // workflow reads the child's push step. hook-context-device is named apart from
+    // hook-context so it doesn't shift resume's occurrence matching of the hook-context steps.
+    script hook-context-device {
+      run = ".conductor/scripts/hook-context"
+      env = {
+        PRIOR_CONTEXTS = "{{prior_contexts}}"
+        PR_NUMBER      = "{{pr_number}}"
+        PR_URL         = "{{pr_url}}"
+      }
+    }
+    call workflow verify-at-approval-review {
+      inputs {
+        hook_pr_number       = "{{hook_pr_number}}"
+        hook_pr_url          = "{{hook_pr_url}}"
+        hook_head_sha        = "{{hook_head_sha}}"
+        hook_verify_result   = "{{hook_verify_result}}"
+        hook_verify_failures = "{{hook_verify_failures}}"
+        hook_verify_runs     = "{{hook_verify_runs}}"
+        hook_review_verdict  = "{{hook_review_verdict}}"
+        hook_review_rounds   = "{{hook_review_rounds}}"
+        hook_review_blocking = "{{hook_review_blocking}}"
+        hook_review_summary  = "{{hook_review_summary}}"
+        hook_pr_created      = "{{hook_pr_created}}"
       }
     }
 
