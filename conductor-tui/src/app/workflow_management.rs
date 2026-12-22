@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use conductor_core::queue::{answer_gate, GateAnswer};
@@ -8,6 +7,7 @@ use conductor_core::worktree::WorktreeManager;
 type WorktreeLabelParts = (Option<String>, Option<String>);
 
 use crate::action::Action;
+use crate::background::{PollRequest, WorkflowPollScope};
 use crate::state::{ConfirmAction, Modal, View, WorkflowPickerItem, WorkflowRunDetailFocus};
 
 /// Build the flat item list for the workflow picker, inserting non-selectable
@@ -119,41 +119,50 @@ fn gate_feedback(text: &str) -> Option<String> {
 }
 
 impl App {
-    /// Dispatch workflow data loading to a background thread. The result
-    /// arrives as a `WorkflowDataRefreshed` action, avoiding synchronous
-    /// FS + DB I/O on the main loop tick.
-    /// When no worktree is selected (global mode), loads all runs across worktrees.
-    pub(super) fn poll_workflow_data_async(&self) {
-        let Some(ref tx) = self.bg_tx else { return };
-
-        // Skip if a poll is already in flight to avoid thread pile-up.
-        if self
-            .workflow_poll_in_flight
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-
-        let wt_id = self.state.selected_worktree_id.clone();
+    /// What a workflow poll would read for the current state.
+    /// When no worktree is selected (global mode), the poll loads all runs across worktrees.
+    pub(super) fn workflow_poll_scope(&self) -> WorkflowPollScope {
+        let worktree_id = self.state.selected_worktree_id.clone();
         // In RepoDetail with no worktree selected, scope to the selected repo.
-        let repo_id = if wt_id.is_none() && self.state.view == View::RepoDetail {
+        let repo_id = if worktree_id.is_none() && self.state.view == View::RepoDetail {
             self.state.selected_repo_id.clone()
         } else {
             None
         };
-        let selected_run_id = self.state.selected_workflow_run_id.clone();
-        let selected_step_child_run_id = self.selected_step_child_run_id();
-
-        let in_flight = Arc::clone(&self.workflow_poll_in_flight);
-        crate::background::spawn_workflow_poll_once_guarded(
-            tx.clone(),
-            wt_id,
+        // The runs list is drawn by WorkflowRunDetail, and by the workflow column
+        // beside the dashboard, repo and worktree views while it is visible.
+        let runs_list_visible = self.state.view == View::WorkflowRunDetail
+            || (self.state.workflow_column_visible
+                && matches!(
+                    self.state.view,
+                    View::Dashboard | View::RepoDetail | View::WorktreeDetail
+                ));
+        WorkflowPollScope {
+            worktree_id,
             repo_id,
-            selected_run_id,
-            selected_step_child_run_id,
-            in_flight,
-        );
+            selected_run_id: self.state.selected_workflow_run_id.clone(),
+            selected_step_child_run_id: self.selected_step_child_run_id(),
+            runs_list_visible,
+        }
+    }
+
+    /// Ask the workflow poller thread to load now, when `force` is set or the poll scope
+    /// changed since the last request. The result arrives as a `WorkflowDataRefreshed`
+    /// action; no database work happens on the main thread.
+    pub(super) fn request_workflow_poll(&mut self, force: bool) {
+        let Some(ref poll_tx) = self.workflow_poll_tx else {
+            return;
+        };
+        let scope = self.workflow_poll_scope();
+        if !force && self.last_poll_scope.as_ref() == Some(&scope) {
+            return;
+        }
+        self.last_poll_scope = Some(scope.clone());
+        // A send error means the poller thread is gone; there is nothing to do about it here.
+        let _ = poll_tx.send(PollRequest {
+            scope,
+            immediate: true,
+        });
     }
 
     pub(super) fn reload_workflow_data(&mut self) {
