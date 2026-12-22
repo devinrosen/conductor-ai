@@ -20,23 +20,21 @@
 // reach its parent, so iterate-pr's `while push.pushed_new_commits` loops again after a device
 // fix, and that cycle's review-scope gives the new commit an incremental review. When nothing was
 // pushed, the parent's latest push is its own end-of-cycle push, which pushed nothing, and the
-// loop ends. With review = "true" (quick-fix-pr and prepare-merge, which have no such loop) this
-// workflow reviews the fix itself, incrementally from the head before it. A blocking finding on
-// it leaves the PR with changes requested: prepare-merge's recheck refuses it, and iterate-pr
-// stays the tool for fixing it.
+// loop ends. The fix is not reviewed here: iterate-pr's next cycle does it. Callers with no such
+// loop (quick-fix-pr, prepare-merge) call verify-at-approval-review.wf, which reviews the fix
+// itself; it is a separate workflow because calling review-pr from this one would nest past the
+// depth cap of 5 under iterate-pr (iterate-feature -> ticket-to-pr -> iterate-pr -> here ->
+// review-pr -> its reviewers).
 workflow verify-at-approval {
   meta {
     title       = "Verify at Approval"
-    description = "Run the device stage once at the end of a review when review rounds left it pending: verify, fix, push and review the fix"
+    description = "Run the device stage once at the end of a review when review rounds left it pending: verify, fix, push the fix"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
   }
 
   inputs {
-    // "true" reviews a pushed device fix here (quick-fix-pr, prepare-merge). iterate-pr leaves
-    // it "false": its next cycle reviews the fix.
-    review boolean
     // The hook's caller values (pipeline/README.md, Hooks), computed by the caller's own
     // hook-context step, because a child starts with no prior contexts.
     hook_pr_number       default = ""
@@ -99,15 +97,6 @@ workflow verify-at-approval {
         env = {
           PR_NUMBER      = "{{pr_number}}"
           PRIOR_CONTEXTS = "{{prior_contexts}}"
-        }
-      }
-
-      if review {
-        call workflow review-pr {
-          inputs {
-            scope = "incremental"
-            since = "{{device_pending_head}}"
-          }
         }
       }
     }

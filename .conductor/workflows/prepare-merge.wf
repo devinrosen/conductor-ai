@@ -118,7 +118,7 @@ workflow prepare-merge {
   // pass of verify-device for the files it covers. iterate-pr's and quick-fix-pr's review rounds
   // leave the stage for the end of the review, and a commit a person pushed by hand has had no
   // device run at all. device-pending, which only plans and holds no pool, asks whether a file
-  // the stage covers changed since it last passed. When one did, verify-at-approval runs the whole
+  // the stage covers changed since it last passed. When one did, verify-at-approval-review runs the whole
   // verify (stages whose files haven't changed skip themselves), fixes a device failure through
   // verify's own loop, pushes the fix and reviews it incrementally. Then the run waits for the
   // checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the fix refuses, and
@@ -134,11 +134,7 @@ workflow prepare-merge {
   }
 
   if device-pending.device_pending {
-    call workflow verify-at-approval {
-      inputs {
-        review = "true"
-      }
-    }
+    call workflow verify-at-approval-review
 
     script wait-for-device-checks {
       run     = ".conductor/scripts/wait-for-pr-checks"

@@ -197,6 +197,11 @@ fn device(version: &str) -> Device {
         .filter(|l| !l.trim_start().starts_with("as "))
         .map(|l| format!("{l}\n"))
         .collect();
+    let at_approval_review_wf: String = real(".conductor/workflows/verify-at-approval-review.wf")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("as "))
+        .map(|l| format!("{l}\n"))
+        .collect();
     let device_pending = real(".conductor/scripts/device-pending.sh");
     let lib_path = real(".conductor/scripts/lib-path.sh");
     let verify_next = real(".conductor/scripts/verify-next.sh");
@@ -215,6 +220,10 @@ fn device(version: &str) -> Device {
         &[
             ("workflows/verify.wf", verify_wf.as_str()),
             ("workflows/verify-at-approval.wf", at_approval_wf.as_str()),
+            (
+                "workflows/verify-at-approval-review.wf",
+                at_approval_review_wf.as_str(),
+            ),
             ("workflows/review-pr.wf", STUB_REVIEW_PR),
             ("prompts/developer-context.md", developer_context.as_str()),
             ("scripts/verify.sh", verify.as_str()),
@@ -465,7 +474,7 @@ fn a_device_fix_at_approval_is_reviewed_when_review_is_on() {
     let d = device("7.6.4");
     d.cover();
     d.touch("fail-device-0");
-    let run = d.run("verify-at-approval", &[("review", "true")]);
+    let run = d.run("verify-at-approval-review", &[]);
     assert_completed(&d, &run);
     let log = d.log();
     let push = log.iter().position(|l| l == "push").expect("pushed");
@@ -526,8 +535,9 @@ fn iterate_pr_defers_in_its_rounds_and_runs_the_stage_when_a_cycle_pushes_nothin
     let child = pos(&src, "call workflow verify-at-approval {");
     let end = pos(&src, "} while push.pushed_new_commits");
     assert!(smokes < unless && unless < child && child < end);
-    // iterate-pr reviews the fix in its next cycle, so the child doesn't.
-    assert!(!src[child..end].contains("review ="), "no review input");
+    // iterate-pr reviews the fix in its next cycle, so the child doesn't (and calling review-pr
+    // from it nests past the depth cap).
+    assert!(!real(".conductor/workflows/verify-at-approval.wf").contains("review-pr"));
 }
 
 #[test]
@@ -538,7 +548,7 @@ fn quick_fix_pr_defers_its_review_fix_verify_and_reviews_a_device_fix_itself() {
     assert!(src.contains(DEFERRED_VERIFY));
     let child = pos(
         &src,
-        r#"call workflow verify-at-approval { inputs { review = "true""#,
+        "call workflow verify-at-approval-review {",
     );
     assert!(child < pos(&src, "call workflow hook-after-iterate"));
     assert!(child > pos(&src, DEFERRED_VERIFY));
@@ -564,7 +574,7 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
         let pending = pos(&src, "script device-pending {");
         let child = pos(
             &src,
-            r#"if device-pending.device_pending { call workflow verify-at-approval { inputs { review = "true" } }"#,
+            "if device-pending.device_pending { call workflow verify-at-approval-review script wait-for-device-checks {",
         );
         let recheck = pos(&src, "script recheck-after-device {");
         let suites = pos(&src, "script merged-suites {");

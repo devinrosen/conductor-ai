@@ -311,7 +311,7 @@ workflow quick-fix-pr {
     // The review has settled: run the device stage when the review fixes left it pending
     // (#4117, decision 9 of docs/design/verify-stages.md). It runs once, and only when a file
     // it covers changed since it passed. A device fix is pushed and reviewed there,
-    // incrementally (review = "true"): this workflow has no loop to review it in. Nothing in this
+    // incrementally : this workflow has no loop to review it in. Nothing in this
     // workflow reads the child's push step. hook-context-device is named apart from
     // hook-context so it doesn't shift resume's occurrence matching of the hook-context steps.
     script hook-context-device {
@@ -322,9 +322,8 @@ workflow quick-fix-pr {
         PR_URL         = "{{pr_url}}"
       }
     }
-    call workflow verify-at-approval {
+    call workflow verify-at-approval-review {
       inputs {
-        review               = "true"
         hook_pr_number       = "{{hook_pr_number}}"
         hook_pr_url          = "{{hook_pr_url}}"
         hook_head_sha        = "{{hook_head_sha}}"

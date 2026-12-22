@@ -1334,7 +1334,7 @@ HEAD, and the call passes the same fixed set of values as inputs:
   values and the run's inputs ([Hooks](#hooks)). Before `iterate-pr`'s call of
   `push-after-lint-fix`, which passes the values on to `hook-before-push`, it is named
   `hook-context-lint-fix` for the same reason (#4170), and before `iterate-pr`'s and
-  `quick-fix-pr`'s call of `verify-at-approval` it is named `hook-context-device` (#4117).
+  `quick-fix-pr`'s call of `verify-at-approval-review` it is named `hook-context-device` (#4117).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
@@ -2181,8 +2181,8 @@ quick-fix-pr call `verify` with `defer_device = "true"`, and its `verify-device`
   runs as without `--defer`: it is never deferred.
 - `device-pending.sh` asks the same question (it runs the verify script with `VERIFY_STAGE=device`
   and `VERIFY_DEFER=true`) and emits `device_pending`. `verify-at-approval.wf` runs it when the
-  review approves, in iterate-pr at the end of a cycle that pushed nothing and in quick-fix-pr
-  after its review, and runs the whole `verify` when it is pending: the stages whose files haven't
+  review approves, in iterate-pr at the end of a cycle that pushed nothing, and
+  `verify-at-approval-review.wf` in quick-fix-pr after its review and in prepare-merge, and runs the whole `verify` when it is pending: the stages whose files haven't
   changed skip themselves, a device failure is fixed through verify's loop, and a fix is pushed and
   reviewed. prepare-merge runs it before the acceptance verification, so no PR merges without a
   device pass for its covered files, also after a commit a person pushed by hand.
@@ -2477,7 +2477,8 @@ below. A child sees only the inputs it is passed and the host variables
 | Workflow | Called by | Inputs |
 |---|---|---|
 | `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117) |
-| `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing), `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`) | `review` (boolean), the `hook_*` caller values |
+| `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
+| `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |
 | `lint-fix` | `iterate-pr`, after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
