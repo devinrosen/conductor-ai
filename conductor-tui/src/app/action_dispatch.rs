@@ -42,10 +42,6 @@ impl App {
                 // stale handles across the session. Only in-flight threads remain,
                 // making the quit-time join fast in the common case.
                 self.workflow_threads.retain(|h| !h.is_finished());
-                // Poll workflow data asynchronously on every tick so the global
-                // status bar (and workflow views) stay current regardless of which
-                // view is active.
-                self.poll_workflow_data_async();
                 // Periodically refresh the PR list when the RepoDetail or WorktreeDetail view is active.
                 if self.state.view == View::RepoDetail || self.state.view == View::WorktreeDetail {
                     let needs_refresh = self
@@ -799,7 +795,9 @@ impl App {
                 self.state.data.workflow_step_attempts = payload.workflow_step_attempts;
                 self.state.data.step_agent_events = payload.step_agent_events;
                 self.state.data.step_agent_run = payload.step_agent_run;
-                self.state.data.workflow_run_steps = payload.all_run_steps;
+                if let Some(all_run_steps) = payload.all_run_steps {
+                    self.state.data.workflow_run_steps = all_run_steps;
+                }
                 self.state.data.fan_out_items = payload.fan_out_items;
                 self.state.init_collapse_state();
                 self.state.rebuild_workflow_run_rows();
@@ -1332,7 +1330,7 @@ impl App {
             let step_after = self.state.selected_workflow_step().map(|s| s.id.clone());
             if step_after != step_before {
                 self.state.step_agent_event_index = 0;
-                self.poll_workflow_data_async();
+                self.request_workflow_poll(true);
             }
         }
     }
