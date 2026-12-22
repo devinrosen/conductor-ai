@@ -5212,12 +5212,17 @@ grep -qE '^    rereview_since default = ""$' "$child" || fail "resolve-base-conf
 review=$(awk '/^  call workflow review-pr \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
 grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_scope"
 grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
-fix=$(awk '/^  if review-aggregator\.has_blocking_findings \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$child")
-[ -n "$fix" ] || fail "resolve-base-conflict.wf has no if review-aggregator.has_blocking_findings block"
-grep -q 'call workflow iterate-pr' <<< "$fix" || fail "resolve-base-conflict.wf: the fix round doesn't call iterate-pr"
-grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "resolve-base-conflict.wf: the fix round runs hook-at-start"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  fix=$(awk '/^    if review-aggregator\.has_blocking_findings \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  [ -n "$fix" ] || fail "$wf has no if review-aggregator.has_blocking_findings block"
+  grep -q 'call workflow iterate-pr' <<< "$fix" || fail "$wf: the fix round doesn't call iterate-pr"
+  grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
+done
+# The fix round is in prepare-merge, not here: iterate-pr under resolve-base-conflict is past the depth limit of 5.
+! grep -q 'call workflow iterate-pr' "$child" || fail "resolve-base-conflict.wf calls iterate-pr: past the workflow depth limit"
 order=$(grep -oE '^  (call workflow [a-z-]+|call [a-z-]+|script [a-z-]+|if [a-z_.-]+)' "$child" | awk '{ print $NF }' | paste -sd ' ' -)
-assert_eq "resolve-base-merge push-base-merge review-pr review-aggregator.has_blocking_findings" "$order" "resolve-base-conflict.wf's steps"
+assert_eq "resolve-base-merge push-base-merge review-pr" "$order" "resolve-base-conflict.wf's steps"
 
 case_begin "prepare-merge: one fix after a failed verification, in its own block (#3876)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do

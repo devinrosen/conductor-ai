@@ -1,6 +1,6 @@
 workflow resolve-base-conflict {
   meta {
-    description = "verify-and-merge: resolve a base conflict found at the start, push the merge, review what changed since the last review and fix a blocking finding once"
+    description = "verify-and-merge: resolve a base conflict found at the start, push the merge and review what changed since the last review"
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Development"
@@ -40,19 +40,6 @@ workflow resolve-base-conflict {
     inputs {
       scope = "{{rereview_scope}}"
       since = "{{rereview_since}}"
-    }
-  }
-
-  // One fix round for a blocking finding of that review (#4211): iterate-pr reuses the review
-  // just posted (HEAD is its commit), fixes the findings and reviews the fix. The caller's
-  // recheck then needs an All Clear review on the new head; anything else still refuses.
-  // review-aggregator is review-pr's own step; none of that name runs earlier here.
-  if review-aggregator.has_blocking_findings {
-    // A fix round, not a restart: don't run the repo's hook-at-start (#3879).
-    call workflow iterate-pr {
-      inputs {
-        skip_start_hook = "true"
-      }
     }
   }
 }

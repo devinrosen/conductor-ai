@@ -756,8 +756,9 @@ rereview_after_conflict = "full"   # "resolution" (the default): only what chang
 - **`full`** reviews the whole PR, the resolution and everything the base brought in, as before
   0.40.0. The re-review after a sign-off reply (#4141) is always full.
 
-**One fix round.** When that review has a blocking finding, `resolve-base-conflict` calls
-`iterate-pr` once (`skip_start_hook = "true"`). It reuses the review just posted, fixes the
+**One fix round.** When that review has a blocking finding, `prepare-merge` calls
+`iterate-pr` once, right after `resolve-base-conflict` (inside it the call would pass the
+workflow depth limit of 5) (`skip_start_hook = "true"`). It reuses the review just posted, fixes the
 findings and reviews the fix; its re-reviews keep the file limit through `review-scope.sh`'s
 `review_paths`. The run then waits for the checks and rechecks: an All Clear review on the new
 head goes on to merge, and anything else (iterate-pr's round cap, a finding accepted at its review
