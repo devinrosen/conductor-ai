@@ -42,4 +42,12 @@ workflow resolve-base-conflict {
       since = "{{rereview_since}}"
     }
   }
+
+  // The last step, so its marker is this workflow's own (#4211): rereview_blocking when the
+  // review has a blocking finding. A caller can't read review-pr's review-aggregator through
+  // this workflow, only this workflow's markers; prepare-merge's fix round reads this one.
+  script rereview-outcome {
+    run = ".conductor/scripts/rereview-outcome"
+    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
+  }
 }

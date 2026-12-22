@@ -5214,15 +5214,17 @@ grep -qF 'scope = "{{rereview_scope}}"' <<< "$review" || fail "resolve-base-conf
 grep -qF 'since = "{{rereview_since}}"' <<< "$review" || fail "resolve-base-conflict.wf: review-pr doesn't take rereview_since"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
-  fix=$(awk '/^    if review-aggregator\.has_blocking_findings \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
-  [ -n "$fix" ] || fail "$wf has no if review-aggregator.has_blocking_findings block"
+  # resolve-base-conflict's own marker: review-aggregator is two levels down, which a caller can't read.
+  fix=$(awk '/^    if resolve-base-conflict\.rereview_blocking \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
+  [ -n "$fix" ] || fail "$wf has no if resolve-base-conflict.rereview_blocking block"
   grep -q 'call workflow iterate-pr' <<< "$fix" || fail "$wf: the fix round doesn't call iterate-pr"
   grep -qF 'skip_start_hook = "true"' <<< "$fix" || fail "$wf: the fix round runs hook-at-start"
 done
 # The fix round is in prepare-merge, not here: iterate-pr under resolve-base-conflict is past the depth limit of 5.
 ! grep -q 'call workflow iterate-pr' "$child" || fail "resolve-base-conflict.wf calls iterate-pr: past the workflow depth limit"
 order=$(grep -oE '^  (call workflow [a-z-]+|call [a-z-]+|script [a-z-]+|if [a-z_.-]+)' "$child" | awk '{ print $NF }' | paste -sd ' ' -)
-assert_eq "resolve-base-merge push-base-merge review-pr" "$order" "resolve-base-conflict.wf's steps"
+# rereview-outcome last, so its rereview_blocking marker is the workflow's own.
+assert_eq "resolve-base-merge push-base-merge review-pr rereview-outcome" "$order" "resolve-base-conflict.wf's steps"
 
 case_begin "prepare-merge: one fix after a failed verification, in its own block (#3876)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do

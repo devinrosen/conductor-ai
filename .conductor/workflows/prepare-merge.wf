@@ -111,8 +111,9 @@ workflow prepare-merge {
     // here and not in resolve-base-conflict, which would put iterate-pr's push-after-lint-fix
     // and hook-before-push past the depth limit of 5. check-pr-ready.base_merged and
     // base_conflicts exclude each other, so this call and the one above never both run.
-    // review-aggregator is review-pr's own step, read through resolve-base-conflict.
-    if review-aggregator.has_blocking_findings {
+    // resolve-base-conflict's own marker, from its last step: review-pr's review-aggregator
+    // is two levels down, which a caller can't read (#4211).
+    if resolve-base-conflict.rereview_blocking {
       // A fix round, not a restart: don't run the repo's hook-at-start (#3879).
       call workflow iterate-pr {
         inputs {
