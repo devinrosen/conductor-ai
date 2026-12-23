@@ -1,364 +1,525 @@
 {
+  "busy": true,
   "in_flight": true,
   "items": [
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": {
-        "checked_at": null,
-        "fingerprint": null,
-        "note": null,
-        "questions": null,
-        "run_id": null,
-        "settling_until": null,
-        "state": "due",
-        "verdict": null
-      },
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "its check that the ticket is ready",
-        "icon": "clock",
-        "label": "Queued",
-        "tone": "neutral"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#1>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": {
+          "checked_at": null,
+          "fingerprint": null,
+          "note": null,
+          "questions": null,
+          "run_id": null,
+          "settling_until": null,
+          "state": "due",
+          "verdict": null
+        },
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "its check that the ticket is ready",
+          "icon": "clock",
+          "label": "Queued",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#1>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 0,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "pending",
+        "ticket": "1",
+        "ticket_id": "<ticket alpha#1>",
+        "title": "alpha ticket 1",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/1",
+        "wait": null,
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item alpha#1>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
+      "label": "alpha#1",
+      "link": "https://example.test/alpha/issues/1",
+      "max_attempts": 3,
+      "next_phase": "check",
+      "park": null,
+      "phase": {
+        "state": "pending"
+      },
+      "phases": [
+        "check",
+        "run",
+        "merge"
+      ],
       "position": 0,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "pending",
-      "ticket": "1",
-      "ticket_id": "<ticket alpha#1>",
-      "title": "alpha ticket 1",
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/1",
-      "wait": null,
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "wait": {
+        "place_in_line": null,
+        "pool": "check",
+        "wait": "slot"
+      }
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": {
-        "checked_at": null,
-        "fingerprint": null,
-        "note": null,
-        "questions": null,
-        "run_id": "<check run alpha#2>",
-        "settling_until": null,
-        "state": "passed",
-        "verdict": null
-      },
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "alpha#PROJ-7 (main)",
-        "icon": "link",
-        "label": "Queued",
-        "tone": "neutral"
-      },
-      "id": "<item alpha#2>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 1,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "pending",
-      "ticket": "2",
-      "ticket_id": "<ticket alpha#2>",
-      "title": "alpha ticket 2",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/2",
-      "wait": {
-        "resource": {
-          "kind": "blocker",
-          "tickets": [
-            "alpha#PROJ-7"
-          ]
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [
+      "depends_on": [
         {
-          "base_branch": "main",
-          "origin": "declared",
-          "reason": "not_merged",
-          "repo": "alpha",
-          "ticket": "PROJ-7",
-          "ticket_id": "<ticket alpha#PROJ-7>",
-          "title": "alpha ticket PROJ-7"
+          "external": {
+            "id": "<ticket alpha#2>",
+            "kind": "ticket_blockers"
+          }
         }
       ],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "waiting for #10 to merge",
-        "icon": "link",
-        "label": "Ready to start",
-        "tone": "neutral"
-      },
-      "id": "<item alpha#3>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 2,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "ready",
-      "ticket": "3",
-      "ticket_id": "<ticket alpha#3>",
-      "title": "alpha ticket 3",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/3",
-      "wait": {
-        "resource": {
-          "kind": "merge",
-          "pr": 110,
-          "ticket": "alpha#10"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": {
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
         "base_branch": "main",
-        "pr_number": 110,
+        "being_fixed": null,
+        "check": {
+          "checked_at": null,
+          "fingerprint": null,
+          "note": null,
+          "questions": null,
+          "run_id": "<check run alpha#2>",
+          "settling_until": null,
+          "state": "passed",
+          "verdict": null
+        },
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "alpha#PROJ-7 (main)",
+          "icon": "link",
+          "label": "Queued",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#2>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 1,
+        "pr_number": null,
+        "prepare_run_id": null,
         "repo": "alpha",
-        "state": "merging",
-        "ticket": "10"
-      },
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "release/9.9",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": null,
-        "icon": "gauge",
-        "label": "Ready to start",
-        "tone": "neutral"
-      },
-      "id": "<item alpha#4>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 3,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "ready",
-      "ticket": "4",
-      "ticket_id": "<ticket alpha#4>",
-      "title": "alpha ticket 4",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/4",
-      "wait": {
-        "resource": {
-          "kind": "usage",
-          "resets_at": "<time>"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": "<run alpha#5>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": null,
-        "icon": "run",
-        "label": "Running",
-        "tone": "info"
-      },
-      "id": "<item alpha#5>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 4,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<run alpha#5>"
-      ],
-      "run_status": "running",
-      "sign_off": null,
-      "stage": "running",
-      "state": "running",
-      "ticket": "5",
-      "ticket_id": "<ticket alpha#5>",
-      "title": "alpha ticket 5",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/5",
-      "wait": null,
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#5>",
-      "worktree_id": "<worktree alpha#5>"
-    },
-    {
-      "active_run_id": "<run alpha#6>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "a person, at gate human_review (conductor workflow gate-approve <run alpha#6> --step-id <gate alpha#6>)",
-        "icon": "alert",
-        "label": "Waiting at a gate",
-        "tone": "attention"
-      },
-      "id": "<item alpha#6>",
-      "merge_run_id": null,
-      "needs_person": true,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": {
-        "actions": [
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "pending",
+        "ticket": "2",
+        "ticket_id": "<ticket alpha#2>",
+        "title": "alpha ticket 2",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/2",
+        "wait": {
+          "resource": {
+            "kind": "blocker",
+            "tickets": [
+              "alpha#PROJ-7"
+            ]
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [
           {
-            "action": "approve",
-            "does": "Approves the gate, so the run goes on: `conductor workflow gate-approve <run alpha#6> --step-id <gate alpha#6>`."
-          },
-          {
-            "action": "reject",
-            "does": "Rejects the gate, which fails the run unless the gate continues on a rejection: `conductor workflow gate-reject <run alpha#6> --step-id <gate alpha#6>`."
+            "base_branch": "main",
+            "origin": "declared",
+            "reason": "not_merged",
+            "repo": "alpha",
+            "ticket": "PROJ-7",
+            "ticket_id": "<ticket alpha#PROJ-7>",
+            "title": "alpha ticket PROJ-7"
           }
         ],
-        "asker": {
-          "id": "<run alpha#6>",
-          "type": "run"
-        },
-        "asks": "Answer the plan's open decisions, or approve it with the defaults.",
-        "claim": null,
-        "gate": {
-          "run_id": "<run alpha#6>",
-          "step_id": "<gate alpha#6>"
-        },
-        "kind": "plan_decisions",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#6>",
-          "type": "queue_item"
-        },
-        "who": "person"
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
-      "position": 5,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<run alpha#6>"
+      "id": "<item alpha#2>",
+      "label": "alpha#2",
+      "link": "https://example.test/alpha/issues/2",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
+        }
+      },
+      "phases": [
+        "check",
+        "run",
+        "merge"
       ],
-      "run_status": "waiting",
-      "sign_off": null,
-      "stage": "needs_you",
-      "state": "gated",
-      "ticket": "6",
-      "ticket_id": "<ticket alpha#6>",
-      "title": "alpha ticket 6",
+      "position": 1,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/6",
       "wait": {
-        "person": {
+        "blockers": [
+          {
+            "item": {
+              "external": {
+                "id": "<ticket alpha#2>",
+                "kind": "ticket_blockers"
+              }
+            },
+            "label": "alpha#PROJ-7"
+          }
+        ],
+        "wait": "blocker"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#3>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "waiting for #10 to merge",
+          "icon": "link",
+          "label": "Ready to start",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#3>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 2,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "ready",
+        "ticket": "3",
+        "ticket_id": "<ticket alpha#3>",
+        "title": "alpha ticket 3",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/3",
+        "wait": {
+          "resource": {
+            "kind": "merge",
+            "pr": 110,
+            "ticket": "alpha#10"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": {
+          "base_branch": "main",
+          "pr_number": 110,
+          "repo": "alpha",
+          "state": "merging",
+          "ticket": "10"
+        },
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
+      },
+      "id": "<item alpha#3>",
+      "label": "alpha#3",
+      "link": "https://example.test/alpha/issues/3",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "state": "pending"
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 2,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "agent",
+        "wait": "slot"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#4>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "release/9.9",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": null,
+          "icon": "gauge",
+          "label": "Ready to start",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#4>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 3,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "ready",
+        "ticket": "4",
+        "ticket_id": "<ticket alpha#4>",
+        "title": "alpha ticket 4",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/4",
+        "wait": {
+          "resource": {
+            "kind": "usage",
+            "resets_at": "<time>"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
+      },
+      "id": "<item alpha#4>",
+      "label": "alpha#4",
+      "link": "https://example.test/alpha/issues/4",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "state": "pending"
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 3,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "agent",
+        "wait": "slot"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#5>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<run alpha#5>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": null,
+          "icon": "run",
+          "label": "Running",
+          "tone": "info"
+        },
+        "id": "<item alpha#5>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 4,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<run alpha#5>"
+        ],
+        "run_status": "running",
+        "sign_off": null,
+        "stage": "running",
+        "state": "running",
+        "ticket": "5",
+        "ticket_id": "<ticket alpha#5>",
+        "title": "alpha ticket 5",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/5",
+        "wait": null,
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#5>",
+        "worktree_id": "<worktree alpha#5>"
+      },
+      "id": "<item alpha#5>",
+      "label": "alpha#5",
+      "link": "https://example.test/alpha/issues/5",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#5>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 4,
+      "updated_at": "<time>",
+      "wait": null
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#6>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<run alpha#6>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "a person, at gate human_review (conductor workflow gate-approve <run alpha#6> --step-id <gate alpha#6>)",
+          "icon": "alert",
+          "label": "Waiting at a gate",
+          "tone": "attention"
+        },
+        "id": "<item alpha#6>",
+        "merge_run_id": null,
+        "needs_person": true,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": {
           "actions": [
             {
               "action": "approve",
@@ -375,10 +536,6 @@
           },
           "asks": "Answer the plan's open decisions, or approve it with the defaults.",
           "claim": null,
-          "gate": {
-            "run_id": "<run alpha#6>",
-            "step_id": "<gate alpha#6>"
-          },
           "kind": "plan_decisions",
           "since": "<time>",
           "subject": {
@@ -386,321 +543,533 @@
             "type": "queue_item"
           },
           "who": "person"
+        },
+        "position": 5,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<run alpha#6>"
+        ],
+        "run_status": "waiting",
+        "sign_off": null,
+        "stage": "needs_you",
+        "state": "gated",
+        "ticket": "6",
+        "ticket_id": "<ticket alpha#6>",
+        "title": "alpha ticket 6",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/6",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "approve",
+                "does": "Approves the gate, so the run goes on: `conductor workflow gate-approve <run alpha#6> --step-id <gate alpha#6>`."
+              },
+              {
+                "action": "reject",
+                "does": "Rejects the gate, which fails the run unless the gate continues on a rejection: `conductor workflow gate-reject <run alpha#6> --step-id <gate alpha#6>`."
+              }
+            ],
+            "asker": {
+              "id": "<run alpha#6>",
+              "type": "run"
+            },
+            "asks": "Answer the plan's open decisions, or approve it with the defaults.",
+            "claim": null,
+            "kind": "plan_decisions",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#6>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": {
+          "gate_type": "human_review",
+          "prompt": "Check it, then approve.",
+          "run_id": "<run alpha#6>",
+          "step_id": "<gate alpha#6>",
+          "step_name": "human_review",
+          "waiting_since": "<time>"
+        },
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#6>",
+        "worktree_id": "<worktree alpha#6>"
+      },
+      "id": "<item alpha#6>",
+      "label": "alpha#6",
+      "link": "https://example.test/alpha/issues/6",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#6>",
+        "state": "in_phase",
+        "step": {
+          "gate": {
+            "approvals_needed": null,
+            "gate_name": "human_review",
+            "kind": "human_review",
+            "options": [],
+            "prompt": "Check it, then approve.",
+            "run_id": "<run alpha#6>",
+            "since": "<time>",
+            "step_id": "<gate alpha#6>"
+          },
+          "kind": "gated"
         }
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": {
-        "gate_type": "human_review",
-        "prompt": "Check it, then approve.",
-        "run_id": "<run alpha#6>",
-        "step_id": "<gate alpha#6>",
-        "step_name": "human_review",
-        "waiting_since": "<time>"
-      },
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#6>",
-      "worktree_id": "<worktree alpha#6>"
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 5,
+      "updated_at": "<time>",
+      "wait": {
+        "gate": {
+          "approvals_needed": null,
+          "gate_name": "human_review",
+          "kind": "human_review",
+          "options": [],
+          "prompt": "Check it, then approve.",
+          "run_id": "<run alpha#6>",
+          "since": "<time>",
+          "step_id": "<gate alpha#6>"
+        },
+        "phase": "run",
+        "request": "gate",
+        "wait": "person"
+      }
     },
     {
-      "active_run_id": "<run alpha#7>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "answered at gate human_review; waiting for a free slot",
-        "icon": "pool",
-        "label": "Running",
-        "tone": "info"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#7>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<run alpha#7>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "answered at gate human_review; waiting for a free slot",
+          "icon": "pool",
+          "label": "Running",
+          "tone": "info"
+        },
+        "id": "<item alpha#7>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 6,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<run alpha#7>"
+        ],
+        "run_status": "waiting",
+        "sign_off": null,
+        "stage": "running",
+        "state": "running",
+        "ticket": "7",
+        "ticket_id": "<ticket alpha#7>",
+        "title": "alpha ticket 7",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/7",
+        "wait": {
+          "resource": {
+            "after_step": "human_review",
+            "answered_gate": "human_review",
+            "kind": "slot",
+            "pool": "agent",
+            "step": "implement"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": {
+          "answered_at": "<time>",
+          "answered_gate": "human_review",
+          "pool": "agent",
+          "run_id": "<run alpha#7>",
+          "step": "implement",
+          "step_name": "human_review"
+        },
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#7>",
+        "worktree_id": "<worktree alpha#7>"
       },
       "id": "<item alpha#7>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 6,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<run alpha#7>"
-      ],
-      "run_status": "waiting",
-      "sign_off": null,
-      "stage": "running",
-      "state": "running",
-      "ticket": "7",
-      "ticket_id": "<ticket alpha#7>",
-      "title": "alpha ticket 7",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/7",
-      "wait": {
-        "resource": {
-          "after_step": "human_review",
-          "answered_gate": "human_review",
-          "kind": "slot",
-          "pool": "agent",
-          "step": "implement"
+      "label": "alpha#7",
+      "link": "https://example.test/alpha/issues/7",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#7>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
         }
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": {
-        "answered_at": "<time>",
-        "answered_gate": "human_review",
-        "pool": "agent",
-        "run_id": "<run alpha#7>",
-        "step": "implement",
-        "step_name": "human_review"
-      },
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#7>",
-      "worktree_id": "<worktree alpha#7>"
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 6,
+      "updated_at": "<time>",
+      "wait": null
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "alpha#10 is merging",
-        "icon": "check",
-        "label": "Approved",
-        "tone": "success"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#8>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "alpha#10 is merging",
+          "icon": "check",
+          "label": "Approved",
+          "tone": "success"
+        },
+        "id": "<item alpha#8>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 7,
+        "pr_number": 108,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "approved",
+        "state": "approved",
+        "ticket": "8",
+        "ticket_id": "<ticket alpha#8>",
+        "title": "alpha ticket 8",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/8",
+        "wait": {
+          "resource": {
+            "kind": "start_held",
+            "reason": "alpha#10 is merging"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item alpha#8>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 7,
-      "pr_number": 108,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "approved",
-      "state": "approved",
-      "ticket": "8",
-      "ticket_id": "<ticket alpha#8>",
-      "title": "alpha ticket 8",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/8",
-      "wait": {
-        "resource": {
-          "kind": "start_held",
-          "reason": "alpha#10 is merging"
+      "label": "alpha#8",
+      "link": "https://example.test/alpha/issues/8",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": null,
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
         }
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 7,
+      "updated_at": "<time>",
+      "wait": {
+        "reason": "alpha#10 is merging",
+        "wait": "host"
+      }
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "merge held until alpha#8 merges",
-        "icon": "link",
-        "label": "Approved",
-        "tone": "success"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#9>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "merge held until alpha#8 merges",
+          "icon": "link",
+          "label": "Approved",
+          "tone": "success"
+        },
+        "id": "<item alpha#9>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 8,
+        "pr_number": 109,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": "given",
+        "stage": "approved",
+        "state": "approved",
+        "ticket": "9",
+        "ticket_id": "<ticket alpha#9>",
+        "title": "alpha ticket 9",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/9",
+        "wait": {
+          "resource": {
+            "kind": "merge",
+            "pr": 108,
+            "ticket": "alpha#8"
+          }
+        },
+        "waiting_after": {
+          "action": "merge_again",
+          "from_step": null,
+          "hold": true,
+          "item_id": "<item alpha#8>",
+          "repo": "alpha",
+          "state": "approved",
+          "ticket": "8"
+        },
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item alpha#9>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 8,
-      "pr_number": 109,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": "given",
-      "stage": "approved",
-      "state": "approved",
-      "ticket": "9",
-      "ticket_id": "<ticket alpha#9>",
-      "title": "alpha ticket 9",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/9",
-      "wait": {
-        "resource": {
-          "kind": "merge",
-          "pr": 108,
-          "ticket": "alpha#8"
+      "label": "alpha#9",
+      "link": "https://example.test/alpha/issues/9",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": null,
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
         }
       },
-      "waiting_after": {
-        "action": "merge_again",
-        "from_step": null,
-        "hold": true,
-        "item_id": "<item alpha#8>",
-        "repo": "alpha",
-        "state": "approved",
-        "ticket": "8"
-      },
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 8,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "merge:alpha/main",
+        "wait": "slot"
+      }
     },
     {
-      "active_run_id": "<merge run alpha#10>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": null,
-        "icon": "merge",
-        "label": "Merging",
-        "tone": "info"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#10>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<merge run alpha#10>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": null,
+          "icon": "merge",
+          "label": "Merging",
+          "tone": "info"
+        },
+        "id": "<item alpha#10>",
+        "merge_run_id": "<merge run alpha#10>",
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 9,
+        "pr_number": 110,
+        "prepare_run_id": "<prepare run alpha#10>",
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<prepare run alpha#10>",
+          "<merge run alpha#10>"
+        ],
+        "run_status": "running",
+        "sign_off": null,
+        "stage": "merging",
+        "state": "merging",
+        "ticket": "10",
+        "ticket_id": "<ticket alpha#10>",
+        "title": "alpha ticket 10",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/10",
+        "wait": null,
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item alpha#10>",
-      "merge_run_id": "<merge run alpha#10>",
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 9,
-      "pr_number": 110,
-      "prepare_run_id": "<prepare run alpha#10>",
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<prepare run alpha#10>",
-        "<merge run alpha#10>"
+      "label": "alpha#10",
+      "link": "https://example.test/alpha/issues/10",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": null,
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": "<merge run alpha#10>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "prepare",
+        "merge"
       ],
-      "run_status": "running",
-      "sign_off": null,
-      "stage": "merging",
-      "state": "merging",
-      "ticket": "10",
-      "ticket_id": "<ticket alpha#10>",
-      "title": "alpha ticket 10",
+      "position": 9,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/10",
-      "wait": null,
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "wait": null
     },
     {
-      "active_run_id": "<merge run alpha#11>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "a person, at gate human_review (conductor workflow gate-approve <merge run alpha#11> --step-id <gate alpha#11>)",
-        "icon": "alert",
-        "label": "Merging",
-        "tone": "attention"
-      },
-      "id": "<item alpha#11>",
-      "merge_run_id": "<merge run alpha#11>",
-      "needs_person": true,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": {
-        "actions": [
-          {
-            "action": "approve",
-            "does": "Approves the gate, so the run goes on: `conductor workflow gate-approve <merge run alpha#11> --step-id <gate alpha#11>`."
-          },
-          {
-            "action": "reject",
-            "does": "Rejects the gate, which fails the run unless the gate continues on a rejection: `conductor workflow gate-reject <merge run alpha#11> --step-id <gate alpha#11>`."
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#11>",
+            "kind": "ticket_blockers"
           }
-        ],
-        "asker": {
-          "id": "<merge run alpha#11>",
-          "type": "run"
-        },
-        "asks": "The PR changes the review pipeline: check its changes by hand, check the 2 acceptance criteria and approve.",
-        "claim": null,
-        "criteria_count": 2,
-        "gate": {
-          "run_id": "<merge run alpha#11>",
-          "step_id": "<gate alpha#11>"
-        },
-        "kind": "merge_sign_off",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#11>",
-          "type": "queue_item"
-        },
-        "who": "person"
-      },
-      "position": 10,
-      "pr_number": 111,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<merge run alpha#11>"
+        }
       ],
-      "run_status": "waiting",
-      "sign_off": null,
-      "stage": "needs_you",
-      "state": "merging",
-      "ticket": "11",
-      "ticket_id": "<ticket alpha#11>",
-      "title": "alpha ticket 11",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/11",
-      "wait": {
-        "person": {
+      "detail": {
+        "active_run_id": "<merge run alpha#11>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "a person, at gate human_review (conductor workflow gate-approve <merge run alpha#11> --step-id <gate alpha#11>)",
+          "icon": "alert",
+          "label": "Merging",
+          "tone": "attention"
+        },
+        "id": "<item alpha#11>",
+        "merge_run_id": "<merge run alpha#11>",
+        "needs_person": true,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": {
           "actions": [
             {
               "action": "approve",
@@ -718,10 +1087,6 @@
           "asks": "The PR changes the review pipeline: check its changes by hand, check the 2 acceptance criteria and approve.",
           "claim": null,
           "criteria_count": 2,
-          "gate": {
-            "run_id": "<merge run alpha#11>",
-            "step_id": "<gate alpha#11>"
-          },
           "kind": "merge_sign_off",
           "since": "<time>",
           "subject": {
@@ -729,100 +1094,151 @@
             "type": "queue_item"
           },
           "who": "person"
+        },
+        "position": 10,
+        "pr_number": 111,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<merge run alpha#11>"
+        ],
+        "run_status": "waiting",
+        "sign_off": null,
+        "stage": "needs_you",
+        "state": "merging",
+        "ticket": "11",
+        "ticket_id": "<ticket alpha#11>",
+        "title": "alpha ticket 11",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/11",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "approve",
+                "does": "Approves the gate, so the run goes on: `conductor workflow gate-approve <merge run alpha#11> --step-id <gate alpha#11>`."
+              },
+              {
+                "action": "reject",
+                "does": "Rejects the gate, which fails the run unless the gate continues on a rejection: `conductor workflow gate-reject <merge run alpha#11> --step-id <gate alpha#11>`."
+              }
+            ],
+            "asker": {
+              "id": "<merge run alpha#11>",
+              "type": "run"
+            },
+            "asks": "The PR changes the review pipeline: check its changes by hand, check the 2 acceptance criteria and approve.",
+            "claim": null,
+            "criteria_count": 2,
+            "kind": "merge_sign_off",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#11>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": {
+          "gate_type": "human_review",
+          "prompt": "Check it, then approve.",
+          "run_id": "<merge run alpha#11>",
+          "step_id": "<gate alpha#11>",
+          "step_name": "human_review",
+          "waiting_since": "<time>"
+        },
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
+      },
+      "id": "<item alpha#11>",
+      "label": "alpha#11",
+      "link": "https://example.test/alpha/issues/11",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": null,
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": "<merge run alpha#11>",
+        "state": "in_phase",
+        "step": {
+          "gate": {
+            "approvals_needed": null,
+            "gate_name": "human_review",
+            "kind": "human_review",
+            "options": [],
+            "prompt": "Check it, then approve.",
+            "run_id": "<merge run alpha#11>",
+            "since": "<time>",
+            "step_id": "<gate alpha#11>"
+          },
+          "kind": "gated"
         }
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": {
-        "gate_type": "human_review",
-        "prompt": "Check it, then approve.",
-        "run_id": "<merge run alpha#11>",
-        "step_id": "<gate alpha#11>",
-        "step_name": "human_review",
-        "waiting_since": "<time>"
-      },
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 10,
+      "updated_at": "<time>",
+      "wait": {
+        "gate": {
+          "approvals_needed": null,
+          "gate_name": "human_review",
+          "kind": "human_review",
+          "options": [],
+          "prompt": "Check it, then approve.",
+          "run_id": "<merge run alpha#11>",
+          "since": "<time>",
+          "step_id": "<gate alpha#11>"
+        },
+        "phase": "merge",
+        "request": "gate",
+        "wait": "person"
+      }
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "failed at verify: boom; retry: conductor queue retry alpha#14 --from-step verify",
-        "icon": "cross",
-        "label": "Failed",
-        "tone": "danger"
-      },
-      "id": "<item alpha#14>",
-      "merge_run_id": null,
-      "needs_person": true,
-      "parked_from": "run",
-      "parked_on": null,
-      "parked_reason": "failed at verify: boom",
-      "person_request": {
-        "actions": [
-          {
-            "action": "retry",
-            "does": "Resumes the run from step verify. Earlier finished steps are kept.",
-            "options": [
-              "resume",
-              "start_over"
-            ]
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#14>",
+            "kind": "ticket_blockers"
           }
-        ],
-        "asker": null,
-        "asks": "The work failed: retry it, or decide what to do.",
-        "claim": null,
-        "gate": null,
-        "kind": "failed",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#14>",
-          "type": "queue_item"
-        },
-        "who": "person"
-      },
-      "position": 13,
-      "pr_number": 114,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": {
-        "options": [
-          {
-            "action": "resume",
-            "description": "Resumes the run from step verify. Earlier finished steps are kept.",
-            "from_step": "verify"
-          },
-          {
-            "action": "start_over",
-            "description": "Starts the ticket over with a new run in the same worktree.",
-            "from_step": null
-          }
-        ]
-      },
-      "run_ids": [
-        "<run alpha#14>"
+        }
       ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "failed",
-      "state": "parked",
-      "ticket": "14",
-      "ticket_id": "<ticket alpha#14>",
-      "title": "alpha ticket 14",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/14",
-      "wait": {
-        "person": {
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "failed at verify: boom; retry: conductor queue retry alpha#14 --from-step verify",
+          "icon": "cross",
+          "label": "Failed",
+          "tone": "danger"
+        },
+        "id": "<item alpha#14>",
+        "merge_run_id": null,
+        "needs_person": true,
+        "parked_from": "run",
+        "parked_on": null,
+        "parked_reason": "failed at verify: boom",
+        "person_request": {
           "actions": [
             {
               "action": "retry",
@@ -836,7 +1252,6 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
-          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -844,88 +1259,167 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#14>",
-      "worktree_id": "<worktree alpha#14>"
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "not merged: a check failed; retry: conductor queue retry alpha#15",
-        "icon": "cross",
-        "label": "Failed",
-        "tone": "danger"
-      },
-      "id": "<item alpha#15>",
-      "merge_run_id": "<merge run alpha#15>",
-      "needs_person": true,
-      "parked_from": "merge",
-      "parked_on": null,
-      "parked_reason": "not merged: a check failed",
-      "person_request": {
-        "actions": [
-          {
-            "action": "retry",
-            "does": "Runs the merge checks again and merges the PR if they pass.",
-            "options": [
-              "merge_again"
-            ]
-          }
-        ],
-        "asker": null,
-        "asks": "The work failed: retry it, or decide what to do.",
-        "claim": null,
-        "gate": null,
-        "kind": "failed",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#15>",
-          "type": "queue_item"
         },
-        "who": "person"
+        "position": 13,
+        "pr_number": 114,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "resume",
+              "description": "Resumes the run from step verify. Earlier finished steps are kept.",
+              "from_step": "verify"
+            },
+            {
+              "action": "start_over",
+              "description": "Starts the ticket over with a new run in the same worktree.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [
+          "<run alpha#14>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "failed",
+        "state": "parked",
+        "ticket": "14",
+        "ticket_id": "<ticket alpha#14>",
+        "title": "alpha ticket 14",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/14",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "retry",
+                "does": "Resumes the run from step verify. Earlier finished steps are kept.",
+                "options": [
+                  "resume",
+                  "start_over"
+                ]
+              }
+            ],
+            "asker": null,
+            "asks": "The work failed: retry it, or decide what to do.",
+            "claim": null,
+            "kind": "failed",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#14>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#14>",
+        "worktree_id": "<worktree alpha#14>"
       },
-      "position": 14,
-      "pr_number": 115,
-      "prepare_run_id": "<prepare run alpha#15>",
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": {
+      "id": "<item alpha#14>",
+      "label": "alpha#14",
+      "link": "https://example.test/alpha/issues/14",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": {
+        "being_fixed": null,
         "options": [
           {
-            "action": "merge_again",
-            "description": "Runs the merge checks again and merges the PR if they pass.",
-            "from_step": null
+            "option": "resume_from",
+            "run_id": "<run alpha#14>",
+            "step": "verify"
+          },
+          {
+            "option": "run_phase_again"
           }
-        ]
+        ],
+        "reason": {
+          "error": "failed at verify: boom",
+          "phase": "run",
+          "reason": "failed",
+          "run_id": "<run alpha#14>"
+        },
+        "since": "<time>"
       },
-      "run_ids": [
-        "<prepare run alpha#15>",
-        "<merge run alpha#15>"
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#14>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
       ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "failed",
-      "state": "parked",
-      "ticket": "15",
-      "ticket_id": "<ticket alpha#15>",
-      "title": "alpha ticket 15",
+      "position": 13,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/15",
       "wait": {
-        "person": {
+        "options": [
+          {
+            "option": "resume_from",
+            "run_id": "<run alpha#14>",
+            "step": "verify"
+          },
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "error": "failed at verify: boom",
+          "phase": "run",
+          "reason": "failed",
+          "run_id": "<run alpha#14>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#15>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "not merged: a check failed; retry: conductor queue retry alpha#15",
+          "icon": "cross",
+          "label": "Failed",
+          "tone": "danger"
+        },
+        "id": "<item alpha#15>",
+        "merge_run_id": "<merge run alpha#15>",
+        "needs_person": true,
+        "parked_from": "merge",
+        "parked_on": null,
+        "parked_reason": "not merged: a check failed",
+        "person_request": {
           "actions": [
             {
               "action": "retry",
@@ -938,7 +1432,6 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
-          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -946,78 +1439,153 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
+        },
+        "position": 14,
+        "pr_number": 115,
+        "prepare_run_id": "<prepare run alpha#15>",
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "merge_again",
+              "description": "Runs the merge checks again and merges the PR if they pass.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [
+          "<prepare run alpha#15>",
+          "<merge run alpha#15>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "failed",
+        "state": "parked",
+        "ticket": "15",
+        "ticket_id": "<ticket alpha#15>",
+        "title": "alpha ticket 15",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/15",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "retry",
+                "does": "Runs the merge checks again and merges the PR if they pass.",
+                "options": [
+                  "merge_again"
+                ]
+              }
+            ],
+            "asker": null,
+            "asks": "The work failed: retry it, or decide what to do.",
+            "claim": null,
+            "kind": "failed",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#15>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": "<worktree alpha#15>"
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": "<worktree alpha#15>"
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "not merged: the review was a comment",
-        "icon": "alert",
-        "label": "Needs sign-off",
-        "tone": "attention"
-      },
-      "id": "<item alpha#16>",
-      "merge_run_id": "<merge run alpha#16>",
-      "needs_person": true,
-      "parked_from": "merge",
-      "parked_on": null,
-      "parked_reason": "not merged: the review was a comment",
-      "person_request": {
-        "actions": [
+      "id": "<item alpha#15>",
+      "label": "alpha#15",
+      "link": "https://example.test/alpha/issues/15",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": {
+        "being_fixed": null,
+        "options": [
           {
-            "action": "approve",
-            "does": "Signs off the PR, so the queue merges it: `conductor queue approve alpha#16`."
+            "option": "run_phase_again"
           }
         ],
-        "asker": null,
-        "asks": "The PR changes the review pipeline: check its changes by hand and approve.",
-        "claim": null,
-        "criteria_count": 0,
-        "gate": null,
-        "kind": "merge_sign_off",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#16>",
-          "type": "queue_item"
+        "reason": {
+          "error": "not merged: a check failed",
+          "phase": "merge",
+          "reason": "failed",
+          "run_id": "<merge run alpha#15>"
         },
-        "who": "person"
+        "since": "<time>"
       },
-      "position": 15,
-      "pr_number": 116,
-      "prepare_run_id": "<prepare run alpha#16>",
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<prepare run alpha#16>",
-        "<merge run alpha#16>"
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": "<merge run alpha#15>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "prepare",
+        "merge"
       ],
-      "run_status": null,
-      "sign_off": "needed",
-      "stage": "needs_you",
-      "state": "parked",
-      "ticket": "16",
-      "ticket_id": "<ticket alpha#16>",
-      "title": "alpha ticket 16",
+      "position": 14,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/16",
       "wait": {
-        "person": {
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "error": "not merged: a check failed",
+          "phase": "merge",
+          "reason": "failed",
+          "run_id": "<merge run alpha#15>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#16>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "not merged: the review was a comment",
+          "icon": "alert",
+          "label": "Needs sign-off",
+          "tone": "attention"
+        },
+        "id": "<item alpha#16>",
+        "merge_run_id": "<merge run alpha#16>",
+        "needs_person": true,
+        "parked_from": "merge",
+        "parked_on": null,
+        "parked_reason": "not merged: the review was a comment",
+        "person_request": {
           "actions": [
             {
               "action": "approve",
@@ -1028,7 +1596,6 @@
           "asks": "The PR changes the review pipeline: check its changes by hand and approve.",
           "claim": null,
           "criteria_count": 0,
-          "gate": null,
           "kind": "merge_sign_off",
           "since": "<time>",
           "subject": {
@@ -1036,155 +1603,239 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": "<worktree alpha#16>"
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "waiting on alpha#14",
-        "icon": "link",
-        "label": "Waiting on another item",
-        "tone": "neutral"
-      },
-      "id": "<item alpha#17>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": "dependency",
-      "parked_on": "<item alpha#14>",
-      "parked_reason": "waiting on alpha#14",
-      "person_request": null,
-      "position": 16,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "parked",
-      "ticket": "17",
-      "ticket_id": "<ticket alpha#17>",
-      "title": "alpha ticket 17",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/17",
-      "wait": {
-        "resource": {
-          "kind": "blocker",
-          "tickets": [
-            "alpha#14"
-          ]
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": {
-        "base": "main",
-        "comment_url": "https://example.test/alpha/issues/13#comment-1",
-        "fixed_by": "abc1234",
-        "run_id": "<run alpha#18>"
-      },
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "already fixed on main by abc1234; retry: conductor queue retry alpha#18 --close-as-fixed",
-        "icon": "alert",
-        "label": "Found already fixed",
-        "tone": "attention"
-      },
-      "id": "<item alpha#18>",
-      "merge_run_id": null,
-      "needs_person": true,
-      "parked_from": "run",
-      "parked_on": null,
-      "parked_reason": "already fixed on main by abc1234",
-      "person_request": {
-        "actions": [
-          {
-            "action": "close_as_fixed",
-            "does": "Closes the ticket as already fixed: `conductor queue retry alpha#18 --close-as-fixed`."
-          },
-          {
-            "action": "retry",
-            "does": "Starts the ticket over: `conductor queue retry alpha#18`.",
-            "options": [
-              "start_over"
-            ]
-          }
-        ],
-        "asker": null,
-        "asks": "The ticket looks already fixed: close it as fixed, or start it anyway.",
-        "claim": null,
-        "gate": null,
-        "kind": "already_fixed",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#18>",
-          "type": "queue_item"
         },
-        "who": "person"
+        "position": 15,
+        "pr_number": 116,
+        "prepare_run_id": "<prepare run alpha#16>",
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<prepare run alpha#16>",
+          "<merge run alpha#16>"
+        ],
+        "run_status": null,
+        "sign_off": "needed",
+        "stage": "needs_you",
+        "state": "parked",
+        "ticket": "16",
+        "ticket_id": "<ticket alpha#16>",
+        "title": "alpha ticket 16",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/16",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "approve",
+                "does": "Signs off the PR, so the queue merges it: `conductor queue approve alpha#16`."
+              }
+            ],
+            "asker": null,
+            "asks": "The PR changes the review pipeline: check its changes by hand and approve.",
+            "claim": null,
+            "criteria_count": 0,
+            "kind": "merge_sign_off",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#16>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": "<worktree alpha#16>"
       },
-      "position": 17,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": {
+      "id": "<item alpha#16>",
+      "label": "alpha#16",
+      "link": "https://example.test/alpha/issues/16",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": {
+        "being_fixed": null,
         "options": [
           {
-            "action": "close_as_fixed",
-            "description": "Closes the issue as completed with a link to the evidence, and finishes the item; the items waiting on it become ready.",
-            "from_step": null
-          },
-          {
-            "action": "start_over",
-            "description": "Starts the ticket over with a new run, for when it isn't fixed.",
-            "from_step": null
+            "option": "run_phase_again"
           }
-        ]
+        ],
+        "reason": {
+          "kind": "sign_off",
+          "message": "not merged: the review was a comment",
+          "phase": "merge",
+          "reason": "needs_person",
+          "run_id": "<merge run alpha#16>"
+        },
+        "since": "<time>"
       },
-      "run_ids": [
-        "<run alpha#18>"
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": "<merge run alpha#16>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "prepare",
+        "merge"
       ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "needs_you",
-      "state": "parked",
-      "ticket": "18",
-      "ticket_id": "<ticket alpha#18>",
-      "title": "alpha ticket 18",
+      "position": 15,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/18",
       "wait": {
-        "person": {
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "kind": "sign_off",
+          "message": "not merged: the review was a comment",
+          "phase": "merge",
+          "reason": "needs_person",
+          "run_id": "<merge run alpha#16>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#17>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "waiting on alpha#14",
+          "icon": "link",
+          "label": "Waiting on another item",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#17>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": "dependency",
+        "parked_on": "<item alpha#14>",
+        "parked_reason": "waiting on alpha#14",
+        "person_request": null,
+        "position": 16,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "parked",
+        "ticket": "17",
+        "ticket_id": "<ticket alpha#17>",
+        "title": "alpha ticket 17",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/17",
+        "wait": {
+          "resource": {
+            "kind": "blocker",
+            "tickets": [
+              "alpha#14"
+            ]
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
+      },
+      "id": "<item alpha#17>",
+      "label": "alpha#17",
+      "link": "https://example.test/alpha/issues/17",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "state": "pending"
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 16,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "agent",
+        "wait": "slot"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#18>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": {
+          "base": "main",
+          "comment_url": "https://example.test/alpha/issues/13#comment-1",
+          "fixed_by": "abc1234",
+          "run_id": "<run alpha#18>"
+        },
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "already fixed on main by abc1234; retry: conductor queue retry alpha#18 --close-as-fixed",
+          "icon": "alert",
+          "label": "Found already fixed",
+          "tone": "attention"
+        },
+        "id": "<item alpha#18>",
+        "merge_run_id": null,
+        "needs_person": true,
+        "parked_from": "run",
+        "parked_on": null,
+        "parked_reason": "already fixed on main by abc1234",
+        "person_request": {
           "actions": [
             {
               "action": "close_as_fixed",
@@ -1201,7 +1852,6 @@
           "asker": null,
           "asks": "The ticket looks already fixed: close it as fixed, or start it anyway.",
           "claim": null,
-          "gate": null,
           "kind": "already_fixed",
           "since": "<time>",
           "subject": {
@@ -1209,96 +1859,177 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#18>",
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": {
-        "checked_at": "<time>",
-        "fingerprint": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
-        "note": "the ticket couldn't be read again",
-        "questions": "Which repos does this cover?\nIs a migration allowed?",
-        "run_id": "<check run alpha#19>",
-        "settling_until": null,
-        "state": "held",
-        "verdict": "not_ready"
-      },
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "not ready: Which repos does this cover?; answer on the ticket, or `conductor queue approve alpha#19` to start it anyway",
-        "icon": "alert",
-        "label": "Not ready",
-        "tone": "attention"
-      },
-      "id": "<item alpha#19>",
-      "merge_run_id": null,
-      "needs_person": true,
-      "parked_from": "run",
-      "parked_on": null,
-      "parked_reason": "not ready: Which repos does this cover?",
-      "person_request": {
-        "actions": [
-          {
-            "action": "answer_on_ticket",
-            "does": "Answer the check's questions on the ticket; an edit or comment checks it again.",
-            "url": "https://example.test/alpha/issues/19"
-          },
-          {
-            "action": "start_anyway",
-            "does": "Starts the ticket without the check: `conductor queue approve alpha#19`."
-          }
-        ],
-        "asker": null,
-        "asks": "The ticket isn't ready: fix it, or start it anyway.",
-        "claim": null,
-        "gate": null,
-        "kind": "not_ready",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#19>",
-          "type": "queue_item"
         },
-        "who": "person"
+        "position": 17,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "close_as_fixed",
+              "description": "Closes the issue as completed with a link to the evidence, and finishes the item; the items waiting on it become ready.",
+              "from_step": null
+            },
+            {
+              "action": "start_over",
+              "description": "Starts the ticket over with a new run, for when it isn't fixed.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [
+          "<run alpha#18>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "needs_you",
+        "state": "parked",
+        "ticket": "18",
+        "ticket_id": "<ticket alpha#18>",
+        "title": "alpha ticket 18",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/18",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "close_as_fixed",
+                "does": "Closes the ticket as already fixed: `conductor queue retry alpha#18 --close-as-fixed`."
+              },
+              {
+                "action": "retry",
+                "does": "Starts the ticket over: `conductor queue retry alpha#18`.",
+                "options": [
+                  "start_over"
+                ]
+              }
+            ],
+            "asker": null,
+            "asks": "The ticket looks already fixed: close it as fixed, or start it anyway.",
+            "claim": null,
+            "kind": "already_fixed",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#18>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#18>",
+        "worktree_id": null
       },
-      "position": 18,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": {
+      "id": "<item alpha#18>",
+      "label": "alpha#18",
+      "link": "https://example.test/alpha/issues/18",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": {
+        "being_fixed": null,
         "options": [
           {
-            "action": "check_again",
-            "description": "Checks the ticket again, even if it didn't change. Editing or commenting on the ticket checks it again too, and `conductor queue approve` starts it anyway.",
-            "from_step": null
+            "option": "close_as_done"
+          },
+          {
+            "option": "run_phase_again"
           }
-        ]
+        ],
+        "reason": {
+          "kind": "already_fixed",
+          "message": "already fixed on main by abc1234",
+          "phase": "run",
+          "reason": "needs_person",
+          "run_id": "<run alpha#18>"
+        },
+        "since": "<time>"
       },
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "needs_you",
-      "state": "parked",
-      "ticket": "19",
-      "ticket_id": "<ticket alpha#19>",
-      "title": "alpha ticket 19",
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#18>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 17,
       "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/19",
       "wait": {
-        "person": {
+        "options": [
+          {
+            "option": "close_as_done"
+          },
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "kind": "already_fixed",
+          "message": "already fixed on main by abc1234",
+          "phase": "run",
+          "reason": "needs_person",
+          "run_id": "<run alpha#18>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#19>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": {
+          "checked_at": "<time>",
+          "fingerprint": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+          "note": "the ticket couldn't be read again",
+          "questions": "Which repos does this cover?\nIs a migration allowed?",
+          "run_id": "<check run alpha#19>",
+          "settling_until": null,
+          "state": "held",
+          "verdict": "not_ready"
+        },
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "not ready: Which repos does this cover?; answer on the ticket, or `conductor queue approve alpha#19` to start it anyway",
+          "icon": "alert",
+          "label": "Not ready",
+          "tone": "attention"
+        },
+        "id": "<item alpha#19>",
+        "merge_run_id": null,
+        "needs_person": true,
+        "parked_from": "run",
+        "parked_on": null,
+        "parked_reason": "not ready: Which repos does this cover?",
+        "person_request": {
           "actions": [
             {
               "action": "answer_on_ticket",
@@ -1313,7 +2044,6 @@
           "asker": null,
           "asks": "The ticket isn't ready: fix it, or start it anyway.",
           "claim": null,
-          "gate": null,
           "kind": "not_ready",
           "since": "<time>",
           "subject": {
@@ -1321,152 +2051,257 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
+        },
+        "position": 18,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "check_again",
+              "description": "Checks the ticket again, even if it didn't change. Editing or commenting on the ticket checks it again too, and `conductor queue approve` starts it anyway.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "needs_you",
+        "state": "parked",
+        "ticket": "19",
+        "ticket_id": "<ticket alpha#19>",
+        "title": "alpha ticket 19",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/19",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "answer_on_ticket",
+                "does": "Answer the check's questions on the ticket; an edit or comment checks it again.",
+                "url": "https://example.test/alpha/issues/19"
+              },
+              {
+                "action": "start_anyway",
+                "does": "Starts the ticket without the check: `conductor queue approve alpha#19`."
+              }
+            ],
+            "asker": null,
+            "asks": "The ticket isn't ready: fix it, or start it anyway.",
+            "claim": null,
+            "kind": "not_ready",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#19>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "held for a person to merge: QA merges this PR",
-        "icon": "link",
-        "label": "Held for a person to merge",
-        "tone": "success"
-      },
-      "id": "<item alpha#20>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": "merge",
-      "parked_on": null,
-      "parked_reason": "held for a person to merge: QA merges this PR",
-      "person_request": null,
-      "position": 19,
-      "pr_number": 120,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "approved",
-      "state": "parked",
-      "ticket": "20",
-      "ticket_id": "<ticket alpha#20>",
-      "title": "alpha ticket 20",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/20",
-      "wait": {
-        "resource": {
-          "kind": "merge",
-          "pr": 120,
-          "ticket": "alpha#20"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": {
-        "note": "fixing the build by hand",
-        "since": "<time>",
-        "until": "<time>"
-      },
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "being fixed: fixing the build by hand (until <time>)",
-        "icon": "cross",
-        "label": "Being fixed",
-        "tone": "danger"
-      },
-      "id": "<item alpha#21>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": "run",
-      "parked_on": null,
-      "parked_reason": "failed at build: boom",
-      "person_request": {
-        "actions": [
+      "id": "<item alpha#19>",
+      "label": "alpha#19",
+      "link": "https://example.test/alpha/issues/19",
+      "max_attempts": 3,
+      "next_phase": "check",
+      "park": {
+        "being_fixed": null,
+        "options": [
           {
-            "action": "retry",
-            "does": "Starts the ticket over with a new run.",
-            "options": [
-              "start_over"
-            ]
+            "option": "run_phase_again"
           }
         ],
-        "asker": null,
-        "asks": "The work failed: retry it, or decide what to do.",
-        "claim": {
-          "by": {
-            "name": null,
-            "type": "person"
-          },
+        "reason": {
+          "kind": "not_ready",
+          "message": "not ready: Which repos does this cover?",
+          "phase": "check",
+          "reason": "needs_person",
+          "run_id": "<check run alpha#19>"
+        },
+        "since": "<time>"
+      },
+      "phase": {
+        "memo": {
+          "fingerprint": "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+          "forced": false,
+          "parked": true
+        },
+        "name": "check",
+        "resume": null,
+        "run_id": "<check run alpha#19>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "check",
+        "run",
+        "merge"
+      ],
+      "position": 18,
+      "updated_at": "<time>",
+      "wait": {
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "kind": "not_ready",
+          "message": "not ready: Which repos does this cover?",
+          "phase": "check",
+          "reason": "needs_person",
+          "run_id": "<check run alpha#19>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#20>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "held for a person to merge: QA merges this PR",
+          "icon": "link",
+          "label": "Held for a person to merge",
+          "tone": "success"
+        },
+        "id": "<item alpha#20>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": "merge",
+        "parked_on": null,
+        "parked_reason": "held for a person to merge: QA merges this PR",
+        "person_request": null,
+        "position": 19,
+        "pr_number": 120,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "approved",
+        "state": "parked",
+        "ticket": "20",
+        "ticket_id": "<ticket alpha#20>",
+        "title": "alpha ticket 20",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/20",
+        "wait": {
+          "resource": {
+            "kind": "merge",
+            "pr": 120,
+            "ticket": "alpha#20"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
+      },
+      "id": "<item alpha#20>",
+      "label": "alpha#20",
+      "link": "https://example.test/alpha/issues/20",
+      "max_attempts": 3,
+      "next_phase": "merge",
+      "park": null,
+      "phase": {
+        "name": "merge",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 19,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "merge:alpha/main",
+        "wait": "slot"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#21>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": {
           "note": "fixing the build by hand",
           "since": "<time>",
           "until": "<time>"
         },
-        "gate": null,
-        "kind": "failed",
-        "since": "<time>",
-        "subject": {
-          "id": "<item alpha#21>",
-          "type": "queue_item"
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "being fixed: fixing the build by hand (until <time>)",
+          "icon": "cross",
+          "label": "Being fixed",
+          "tone": "danger"
         },
-        "who": "person"
-      },
-      "position": 20,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": null,
-      "retry": {
-        "options": [
-          {
-            "action": "start_over",
-            "description": "Starts the ticket over with a new run.",
-            "from_step": null
-          }
-        ]
-      },
-      "run_ids": [
-        "<run alpha#21>"
-      ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "failed",
-      "state": "parked",
-      "ticket": "21",
-      "ticket_id": "<ticket alpha#21>",
-      "title": "alpha ticket 21",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/21",
-      "wait": {
-        "person": {
+        "id": "<item alpha#21>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": "run",
+        "parked_on": null,
+        "parked_reason": "failed at build: boom",
+        "person_request": {
           "actions": [
             {
               "action": "retry",
@@ -1487,7 +2322,6 @@
             "since": "<time>",
             "until": "<time>"
           },
-          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -1495,150 +2329,267 @@
             "type": "queue_item"
           },
           "who": "person"
-        }
-      },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#21>",
-      "worktree_id": null
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "waiting on alpha#10 to merge, then resume from step verify",
-        "icon": "link",
-        "label": "Queued",
-        "tone": "neutral"
-      },
-      "id": "<item alpha#22>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 21,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "alpha",
-      "resume_from_step": "verify",
-      "retry": null,
-      "run_ids": [
-        "<run alpha#22>"
-      ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "pending",
-      "ticket": "22",
-      "ticket_id": "<ticket alpha#22>",
-      "title": "alpha ticket 22",
-      "updated_at": "<time>",
-      "url": "https://example.test/alpha/issues/22",
-      "wait": {
-        "resource": {
-          "kind": "merge",
-          "pr": 110,
-          "ticket": "alpha#10"
-        }
-      },
-      "waiting_after": {
-        "action": "resume",
-        "from_step": "verify",
-        "hold": false,
-        "item_id": "<item alpha#10>",
-        "repo": "alpha",
-        "state": "merging",
-        "ticket": "10"
-      },
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run alpha#22>",
-      "worktree_id": "<worktree alpha#22>"
-    },
-    {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
-      "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "failed at plan: boom; retry: conductor queue retry beta#1",
-        "icon": "cross",
-        "label": "Failed",
-        "tone": "danger"
-      },
-      "id": "<item beta#1>",
-      "merge_run_id": null,
-      "needs_person": true,
-      "parked_from": "run",
-      "parked_on": null,
-      "parked_reason": "failed at plan: boom",
-      "person_request": {
-        "actions": [
-          {
-            "action": "retry",
-            "does": "Starts the ticket over with a new run.",
-            "options": [
-              "start_over"
-            ]
-          }
-        ],
-        "asker": null,
-        "asks": "The work failed: retry it, or decide what to do.",
-        "claim": null,
-        "gate": null,
-        "kind": "failed",
-        "since": "<time>",
-        "subject": {
-          "id": "<item beta#1>",
-          "type": "queue_item"
         },
-        "who": "person"
+        "position": 20,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "start_over",
+              "description": "Starts the ticket over with a new run.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [
+          "<run alpha#21>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "failed",
+        "state": "parked",
+        "ticket": "21",
+        "ticket_id": "<ticket alpha#21>",
+        "title": "alpha ticket 21",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/21",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "retry",
+                "does": "Starts the ticket over with a new run.",
+                "options": [
+                  "start_over"
+                ]
+              }
+            ],
+            "asker": null,
+            "asks": "The work failed: retry it, or decide what to do.",
+            "claim": {
+              "by": {
+                "name": null,
+                "type": "person"
+              },
+              "note": "fixing the build by hand",
+              "since": "<time>",
+              "until": "<time>"
+            },
+            "kind": "failed",
+            "since": "<time>",
+            "subject": {
+              "id": "<item alpha#21>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#21>",
+        "worktree_id": null
       },
-      "position": 22,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "beta",
-      "resume_from_step": null,
-      "retry": {
+      "id": "<item alpha#21>",
+      "label": "alpha#21",
+      "link": "https://example.test/alpha/issues/21",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": {
+        "being_fixed": {
+          "by": null,
+          "note": "fixing the build by hand",
+          "since": "<time>",
+          "until": "<time>"
+        },
         "options": [
           {
-            "action": "start_over",
-            "description": "Starts the ticket over with a new run.",
-            "from_step": null
+            "option": "run_phase_again"
           }
-        ]
+        ],
+        "reason": {
+          "error": "failed at build: boom",
+          "phase": "run",
+          "reason": "failed",
+          "run_id": "<run alpha#21>"
+        },
+        "since": "<time>"
       },
-      "run_ids": [
-        "<run beta#1>"
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run alpha#21>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
       ],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "failed",
-      "state": "parked",
-      "ticket": "1",
-      "ticket_id": "<ticket beta#1>",
-      "title": "beta ticket 1",
+      "position": 20,
       "updated_at": "<time>",
-      "url": "https://example.test/beta/issues/1",
       "wait": {
-        "person": {
+        "by": null,
+        "note": "fixing the build by hand",
+        "since": "<time>",
+        "until": "<time>",
+        "wait": "being_fixed"
+      }
+    },
+    {
+      "after": {
+        "item": "<item alpha#10>",
+        "since": "<time>",
+        "then": {
+          "option": "resume_from",
+          "run_id": "<run alpha#22>",
+          "step": "verify"
+        }
+      },
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket alpha#22>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "waiting on alpha#10 to merge, then resume from step verify",
+          "icon": "link",
+          "label": "Queued",
+          "tone": "neutral"
+        },
+        "id": "<item alpha#22>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 21,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "alpha",
+        "resume_from_step": "verify",
+        "retry": null,
+        "run_ids": [
+          "<run alpha#22>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "pending",
+        "ticket": "22",
+        "ticket_id": "<ticket alpha#22>",
+        "title": "alpha ticket 22",
+        "updated_at": "<time>",
+        "url": "https://example.test/alpha/issues/22",
+        "wait": {
+          "resource": {
+            "kind": "merge",
+            "pr": 110,
+            "ticket": "alpha#10"
+          }
+        },
+        "waiting_after": {
+          "action": "resume",
+          "from_step": "verify",
+          "hold": false,
+          "item_id": "<item alpha#10>",
+          "repo": "alpha",
+          "state": "merging",
+          "ticket": "10"
+        },
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run alpha#22>",
+        "worktree_id": "<worktree alpha#22>"
+      },
+      "id": "<item alpha#22>",
+      "label": "alpha#22",
+      "link": "https://example.test/alpha/issues/22",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 21,
+      "updated_at": "<time>",
+      "wait": {
+        "item": "<item alpha#10>",
+        "wait": "after"
+      }
+    },
+    {
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
+      "created_at": "<time>",
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket beta#1>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "failed at plan: boom; retry: conductor queue retry beta#1",
+          "icon": "cross",
+          "label": "Failed",
+          "tone": "danger"
+        },
+        "id": "<item beta#1>",
+        "merge_run_id": null,
+        "needs_person": true,
+        "parked_from": "run",
+        "parked_on": null,
+        "parked_reason": "failed at plan: boom",
+        "person_request": {
           "actions": [
             {
               "action": "retry",
@@ -1651,7 +2602,6 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
-          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -1659,247 +2609,522 @@
             "type": "queue_item"
           },
           "who": "person"
+        },
+        "position": 22,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "beta",
+        "resume_from_step": null,
+        "retry": {
+          "options": [
+            {
+              "action": "start_over",
+              "description": "Starts the ticket over with a new run.",
+              "from_step": null
+            }
+          ]
+        },
+        "run_ids": [
+          "<run beta#1>"
+        ],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "failed",
+        "state": "parked",
+        "ticket": "1",
+        "ticket_id": "<ticket beta#1>",
+        "title": "beta ticket 1",
+        "updated_at": "<time>",
+        "url": "https://example.test/beta/issues/1",
+        "wait": {
+          "person": {
+            "actions": [
+              {
+                "action": "retry",
+                "does": "Starts the ticket over with a new run.",
+                "options": [
+                  "start_over"
+                ]
+              }
+            ],
+            "asker": null,
+            "asks": "The work failed: retry it, or decide what to do.",
+            "claim": null,
+            "kind": "failed",
+            "since": "<time>",
+            "subject": {
+              "id": "<item beta#1>",
+              "type": "queue_item"
+            },
+            "who": "person"
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run beta#1>",
+        "worktree_id": null
+      },
+      "id": "<item beta#1>",
+      "label": "beta#1",
+      "link": "https://example.test/beta/issues/1",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": {
+        "being_fixed": null,
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "error": "failed at plan: boom",
+          "phase": "run",
+          "reason": "failed",
+          "run_id": "<run beta#1>"
+        },
+        "since": "<time>"
+      },
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run beta#1>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
         }
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run beta#1>",
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 22,
+      "updated_at": "<time>",
+      "wait": {
+        "options": [
+          {
+            "option": "run_phase_again"
+          }
+        ],
+        "reason": {
+          "error": "failed at plan: boom",
+          "phase": "run",
+          "reason": "failed",
+          "run_id": "<run beta#1>"
+        },
+        "request": "parked",
+        "wait": "person"
+      }
     },
     {
-      "active_run_id": "<run gamma#1>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": null,
-        "icon": "run",
-        "label": "Running",
-        "tone": "info"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket gamma#1>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<run gamma#1>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": null,
+          "icon": "run",
+          "label": "Running",
+          "tone": "info"
+        },
+        "id": "<item gamma#1>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 23,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "gamma",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<run gamma#1>"
+        ],
+        "run_status": "running",
+        "sign_off": null,
+        "stage": "running",
+        "state": "running",
+        "ticket": "1",
+        "ticket_id": "<ticket gamma#1>",
+        "title": "gamma ticket 1",
+        "updated_at": "<time>",
+        "url": "https://example.test/gamma/issues/1",
+        "wait": null,
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run gamma#1>",
+        "worktree_id": null
       },
       "id": "<item gamma#1>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 23,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "gamma",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<run gamma#1>"
+      "label": "gamma#1",
+      "link": "https://example.test/gamma/issues/1",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run gamma#1>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
       ],
-      "run_status": "running",
-      "sign_off": null,
-      "stage": "running",
-      "state": "running",
-      "ticket": "1",
-      "ticket_id": "<ticket gamma#1>",
-      "title": "gamma ticket 1",
+      "position": 23,
       "updated_at": "<time>",
-      "url": "https://example.test/gamma/issues/1",
-      "wait": null,
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run gamma#1>",
-      "worktree_id": null
+      "wait": null
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": {
+        "item": "<item gamma#1>",
+        "since": "<time>",
+        "then": {
+          "option": "run_phase_again"
+        }
+      },
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "waiting on gamma#1 to merge, then start over",
-        "icon": "link",
-        "label": "Queued",
-        "tone": "neutral"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket gamma#2>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "waiting on gamma#1 to merge, then start over",
+          "icon": "link",
+          "label": "Queued",
+          "tone": "neutral"
+        },
+        "id": "<item gamma#2>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 24,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "gamma",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "pending",
+        "ticket": "2",
+        "ticket_id": "<ticket gamma#2>",
+        "title": "gamma ticket 2",
+        "updated_at": "<time>",
+        "url": "https://example.test/gamma/issues/2",
+        "wait": {
+          "resource": {
+            "kind": "merge",
+            "pr": null,
+            "ticket": "gamma#1"
+          }
+        },
+        "waiting_after": {
+          "action": "start_over",
+          "from_step": null,
+          "hold": false,
+          "item_id": "<item gamma#1>",
+          "repo": "gamma",
+          "state": "running",
+          "ticket": "1"
+        },
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item gamma#2>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 24,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "gamma",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "pending",
-      "ticket": "2",
-      "ticket_id": "<ticket gamma#2>",
-      "title": "gamma ticket 2",
-      "updated_at": "<time>",
-      "url": "https://example.test/gamma/issues/2",
-      "wait": {
-        "resource": {
-          "kind": "merge",
-          "pr": null,
-          "ticket": "gamma#1"
+      "label": "gamma#2",
+      "link": "https://example.test/gamma/issues/2",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": null,
+        "state": "in_phase",
+        "step": {
+          "kind": "waiting"
         }
       },
-      "waiting_after": {
-        "action": "start_over",
-        "from_step": null,
-        "hold": false,
-        "item_id": "<item gamma#1>",
-        "repo": "gamma",
-        "state": "running",
-        "ticket": "1"
-      },
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 24,
+      "updated_at": "<time>",
+      "wait": {
+        "item": "<item gamma#1>",
+        "wait": "after"
+      }
     },
     {
-      "active_run_id": null,
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": null,
-      "display": {
-        "detail": "waiting on alpha#14",
-        "icon": "link",
-        "label": "Waiting on another item",
-        "tone": "neutral"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket delta#1>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": null,
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": null,
+        "display": {
+          "detail": "waiting on alpha#14",
+          "icon": "link",
+          "label": "Waiting on another item",
+          "tone": "neutral"
+        },
+        "id": "<item delta#1>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": "dependency",
+        "parked_on": "<item alpha#14>",
+        "parked_reason": "waiting on alpha#14",
+        "person_request": null,
+        "position": 25,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "delta",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [],
+        "run_status": null,
+        "sign_off": null,
+        "stage": "queued",
+        "state": "parked",
+        "ticket": "1",
+        "ticket_id": "<ticket delta#1>",
+        "title": "delta ticket 1",
+        "updated_at": "<time>",
+        "url": "https://example.test/delta/issues/1",
+        "wait": {
+          "resource": {
+            "kind": "blocker",
+            "tickets": [
+              "alpha#14"
+            ]
+          }
+        },
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": null,
+        "worktree_id": null
       },
       "id": "<item delta#1>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": "dependency",
-      "parked_on": "<item alpha#14>",
-      "parked_reason": "waiting on alpha#14",
-      "person_request": null,
-      "position": 25,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "delta",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [],
-      "run_status": null,
-      "sign_off": null,
-      "stage": "queued",
-      "state": "parked",
-      "ticket": "1",
-      "ticket_id": "<ticket delta#1>",
-      "title": "delta ticket 1",
-      "updated_at": "<time>",
-      "url": "https://example.test/delta/issues/1",
-      "wait": {
-        "resource": {
-          "kind": "blocker",
-          "tickets": [
-            "alpha#14"
-          ]
-        }
+      "label": "delta#1",
+      "link": "https://example.test/delta/issues/1",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "state": "pending"
       },
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": null,
-      "worktree_id": null
+      "phases": [
+        "run",
+        "merge"
+      ],
+      "position": 25,
+      "updated_at": "<time>",
+      "wait": {
+        "place_in_line": null,
+        "pool": "agent",
+        "wait": "slot"
+      }
     },
     {
-      "active_run_id": "<run epsilon#1>",
-      "already_fixed": null,
-      "base_branch": "main",
-      "being_fixed": null,
-      "check": null,
+      "after": null,
+      "attempts": [],
+      "base_conflict": null,
+      "claim": null,
       "created_at": "<time>",
-      "delayed_step": {
-        "description": "verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
-        "elapsed_secs": 0,
-        "last_change_at": null,
-        "last_change_secs": null,
-        "level": "slow",
-        "limit_secs": 2700,
-        "limit_source": "default",
-        "p95_secs": null,
-        "run_id": "<run epsilon#1>",
-        "samples": 0,
-        "started_at": "<time>",
-        "step_id": "<slow step epsilon#1>",
-        "step_name": "verify",
-        "workflow": "ticket-to-pr"
-      },
-      "display": {
-        "detail": "slow: verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
-        "icon": "run",
-        "label": "Running",
-        "tone": "info"
+      "depends_on": [
+        {
+          "external": {
+            "id": "<ticket epsilon#1>",
+            "kind": "ticket_blockers"
+          }
+        }
+      ],
+      "detail": {
+        "active_run_id": "<run epsilon#1>",
+        "already_fixed": null,
+        "base_branch": "main",
+        "being_fixed": null,
+        "check": null,
+        "created_at": "<time>",
+        "delayed_step": {
+          "description": "verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
+          "elapsed_secs": 0,
+          "last_change_at": null,
+          "last_change_secs": null,
+          "level": "slow",
+          "limit_secs": 2700,
+          "limit_source": "default",
+          "p95_secs": null,
+          "run_id": "<run epsilon#1>",
+          "samples": 0,
+          "started_at": "<time>",
+          "step_id": "<slow step epsilon#1>",
+          "step_name": "verify",
+          "workflow": "ticket-to-pr"
+        },
+        "display": {
+          "detail": "slow: verify <n> min, limit 45 min (the default; 0 runs in all repos, under 20)",
+          "icon": "run",
+          "label": "Running",
+          "tone": "info"
+        },
+        "id": "<item epsilon#1>",
+        "merge_run_id": null,
+        "needs_person": false,
+        "parked_from": null,
+        "parked_on": null,
+        "parked_reason": null,
+        "person_request": null,
+        "position": 26,
+        "pr_number": null,
+        "prepare_run_id": null,
+        "repo": "epsilon",
+        "resume_from_step": null,
+        "retry": null,
+        "run_ids": [
+          "<run epsilon#1>"
+        ],
+        "run_status": "running",
+        "sign_off": null,
+        "stage": "running",
+        "state": "running",
+        "ticket": "1",
+        "ticket_id": "<ticket epsilon#1>",
+        "title": "epsilon ticket 1",
+        "updated_at": "<time>",
+        "url": "https://example.test/epsilon/issues/1",
+        "wait": null,
+        "waiting_after": null,
+        "waiting_for_merge": null,
+        "waiting_for_slot": null,
+        "waiting_gate": null,
+        "waiting_on": [],
+        "workflow": "ticket-to-pr",
+        "workflow_run_id": "<run epsilon#1>",
+        "worktree_id": null
       },
       "id": "<item epsilon#1>",
-      "merge_run_id": null,
-      "needs_person": false,
-      "parked_from": null,
-      "parked_on": null,
-      "parked_reason": null,
-      "person_request": null,
-      "position": 26,
-      "pr_number": null,
-      "prepare_run_id": null,
-      "repo": "epsilon",
-      "resume_from_step": null,
-      "retry": null,
-      "run_ids": [
-        "<run epsilon#1>"
+      "label": "epsilon#1",
+      "link": "https://example.test/epsilon/issues/1",
+      "max_attempts": 3,
+      "next_phase": "run",
+      "park": null,
+      "phase": {
+        "name": "run",
+        "resume": null,
+        "run_id": "<run epsilon#1>",
+        "state": "in_phase",
+        "step": {
+          "kind": "running"
+        }
+      },
+      "phases": [
+        "run",
+        "merge"
       ],
-      "run_status": "running",
-      "sign_off": null,
-      "stage": "running",
-      "state": "running",
-      "ticket": "1",
-      "ticket_id": "<ticket epsilon#1>",
-      "title": "epsilon ticket 1",
+      "position": 26,
       "updated_at": "<time>",
-      "url": "https://example.test/epsilon/issues/1",
-      "wait": null,
-      "waiting_after": null,
-      "waiting_for_merge": null,
-      "waiting_for_slot": null,
-      "waiting_gate": null,
-      "waiting_on": [],
-      "workflow": "ticket-to-pr",
-      "workflow_run_id": "<run epsilon#1>",
-      "worktree_id": null
+      "wait": null
     }
   ],
+  "pause": null,
   "runner": {
+    "drop_holds_requested": false,
+    "heartbeat_at": "<time>",
+    "holds": [],
+    "id": "<ulid>",
+    "label": "1 test-build",
+    "lease_until": "<time>",
+    "live": true,
+    "start_holds": [
+      {
+        "item": "<item alpha#8>",
+        "phase": "merge",
+        "reason": "alpha#10 is merging"
+      }
+    ],
+    "started_at": "<time>",
+    "stop_delivered": false,
+    "stop_requested": false,
+    "stopped_at": null
+  },
+  "runner_status": {
     "admission_hold_until": "<time>",
     "admission_message": "the 5-hour window is at 93%",
     "build": "test-build",
