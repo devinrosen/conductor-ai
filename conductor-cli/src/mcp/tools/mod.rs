@@ -386,6 +386,8 @@ fn all_tools() -> Vec<Tool> {
              pass include_inactive=true to include them (repo-level runs with no worktree are always included). \
              Each row also shows, when known: ended_at, worktree_slug and worktree_branch, child: true with \
              parent_run_id for child runs, the ticket (source id), the pr number and the target label. \
+             An `active_step` line names each running or waiting step with its pool, and the progress a \
+             script step reports. \
              Pass top_level_only=true to hide child runs. \
              Dry runs (`conductor workflow validate --dry-run` smokes and runs started with dry_run) and their \
              child runs are hidden unless include_dry_run=true; each dry-run row shows dry_run: true. \
@@ -493,7 +495,8 @@ fn all_tools() -> Vec<Tool> {
             "Get the status and step details of a workflow run. \
              A running agent step also shows the command it is running and for how long, its \
              latest text update, the elapsed time with the share spent in commands, and, when the \
-             agent echoes `[PROGRESS]` lines, a provisional count. \
+             agent echoes `[PROGRESS]` lines, a provisional count. A running script step that reports \
+             progress shows it, with the time of its last output. \
              For richer detail including the conversation log tail (last 20 messages from \
              the Claude Code session), read the `conductor://run/{run_id}` resource — \
              this context is not available from this tool. \
@@ -748,8 +751,12 @@ fn all_tools() -> Vec<Tool> {
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
              (any repo; for an item held as not ready, the ones it will wait for once started). Finished (merged, closed and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
+             `running_step` is the step at work in the item's run, or null, with the `progress` a \
+             script reports (`doing`, and maybe `done` of `total`) and its `last_output_at`; both \
+             are for display only. \
              `delayed_step` is a step of the item's run that takes longer than usual (`level` \
-             `slow`) or also makes no progress (`stalled`), with the reason in `description`. \
+             `slow`) or also makes no progress (`stalled`: an agent, or a script that reported \
+             progress and then went silent), with the reason in `description`. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
              to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
              false otherwise: an answered gate \
@@ -846,8 +853,9 @@ fn all_tools() -> Vec<Tool> {
              stalled steps it has reported. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
              waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
              ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
-             another doesn't count), nothing_to_run, stalled (an agent step is past its usual time \
-             and makes no progress), slow (a step takes longer than usual for its repo), runner_gone (items are left but no runner is \
+             another doesn't count), nothing_to_run, stalled (a step is past its usual time \
+             and makes no progress: an agent, or a script that reported progress and then went \
+             silent), slow (a step takes longer than usual for its repo), runner_gone (items are left but no runner is \
              running: conductor_queue_run) or timeout (call again). `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \

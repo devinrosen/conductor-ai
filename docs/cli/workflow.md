@@ -196,13 +196,16 @@ Interrupting --wait leaves the run going.
 ```text
 Show details of a workflow run
 
-Usage: conductor workflow run-show <ID>
+Usage: conductor workflow run-show [OPTIONS] <ID>
 
 Arguments:
   <ID>
           Workflow run ID
 
 Options:
+      --json
+          Print the run as JSON, with its `steps`; each running or waiting one has its `pool`
+
   -h, --help
           Print help
 ```

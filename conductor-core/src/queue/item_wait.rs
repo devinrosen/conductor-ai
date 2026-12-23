@@ -397,6 +397,7 @@ mod tests {
             wait: None,
             run_status: None,
             delayed_step: None,
+            running_step: None,
             waiting_external: None,
         }
     }

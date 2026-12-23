@@ -887,11 +887,30 @@ async fn contract_feedback_without_options() {
     assert_eq!(list[0]["feedback_type"], "text");
 }
 
+/// Give the running script step `id` progress and a last output (#4123), as runkon stores them.
+fn report_progress(conn: &Connection, id: &str) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET last_output_at = '2026-12-23T12:00:00Z', \
+         progress = '{\"doing\":\"UI tests\",\"done\":43,\"total\":74}' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+}
+
+/// Assert that `step` shows what [`report_progress`] stored.
+#[track_caller]
+fn assert_progress(step: &Value) {
+    let progress = json!({"doing": "UI tests", "done": 43, "total": 74});
+    assert_eq!(step["progress"], progress, "{step}");
+    assert_eq!(step["last_output_at"], "2026-12-23T12:00:00Z", "{step}");
+}
+
 #[tokio::test]
 async fn contract_workflow_run_list() {
     let server = TestServer::spawn(|conn| {
         let run_id = seed_check_run(conn, "running");
         seed_check_step(conn, &run_id, "running");
+        report_progress(conn, "s1");
     })
     .await;
     let url = format!("{}/api/workflows/runs", server.base);
@@ -933,6 +952,7 @@ async fn contract_workflow_run_list() {
     // Each active step says its pool (#4189); this one is in none.
     assert_keys(&run["active_steps"][0], &[STEP_KEYS, &["pool"]]);
     assert!(run["active_steps"][0]["pool"].is_null(), "{run}");
+    assert_progress(&run["active_steps"][0]);
 
     let (status, completed) = get_json(format!("{url}?status=completed")).await;
     assert_eq!((status, completed), (200, json!([])));
@@ -943,6 +963,7 @@ async fn contract_workflow_run_detail_and_steps() {
     let server = TestServer::spawn(|conn| {
         let run_id = seed_check_run(conn, "running");
         seed_check_step(conn, &run_id, "running");
+        report_progress(conn, "s1");
         // Not in the definition, so it gets no attempt label.
         conn.execute(
             "INSERT INTO workflow_run_steps \
@@ -969,6 +990,7 @@ async fn contract_workflow_run_detail_and_steps() {
     assert!(run["person_request"].is_null(), "{run}");
     assert_eq!(run["active_steps"].as_array().unwrap().len(), 1, "{run}");
     assert_keys(&run["active_steps"][0], &[STEP_KEYS, &["pool"]]);
+    assert_progress(&run["active_steps"][0]);
     assert_eq!(run["id"], run_id);
     assert_eq!(run["workflow_name"], "check-wf");
     assert_eq!(run["worktree_id"], "w1");
@@ -986,7 +1008,11 @@ async fn contract_workflow_run_detail_and_steps() {
     assert_eq!(steps[0]["status"], "running");
     assert_eq!(steps[0]["attempt"], 1);
     assert_eq!(steps[0]["max_attempts"], 2);
+    assert_progress(&steps[0]);
     assert_keys(&steps[1], &[STEP_KEYS]);
+    // One that reports nothing has both, as `null`.
+    assert!(steps[1]["progress"].is_null(), "{steps}");
+    assert!(steps[1]["last_output_at"].is_null(), "{steps}");
 }
 
 /// Cancelling answers, stores the status and announces it on the event stream.

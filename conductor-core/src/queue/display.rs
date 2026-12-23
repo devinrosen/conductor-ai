@@ -12,6 +12,7 @@ use super::readiness::{StatusEntry, ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use super::{NeedsPerson, QueueItem, QueueState};
 use crate::pipeline::resources::BASE_EXTERNAL_STEPS;
 use crate::waits::{ResourceWait, Wait};
+use crate::workflow::progress_line_with_clock;
 
 /// Where an item is, in a small set that every [`QueueState`] (and every way an item is parked)
 /// maps into. The set is closed: adding a value is a breaking API change. A new queue state maps
@@ -329,8 +330,27 @@ pub fn external_wait_text(step: &str) -> String {
     format!("waiting on {source}: {step}")
 }
 
+/// The running step's name and what its script reported, with the time of its last output (#4123).
+/// `None` when no step runs, or when it reported nothing.
+fn step_progress(e: &StatusEntry) -> Option<(&str, String)> {
+    let step = e.running_step.as_ref()?;
+    let line = progress_line_with_clock(step.progress.as_ref()?, step.last_output_at.as_deref())?;
+    Some((&step.name, line))
+}
+
+/// `text`, which names `step`, and what the running step reported. That step is named too when it
+/// is another one.
+fn with_step_progress(text: String, step: &str, e: &StatusEntry) -> String {
+    match step_progress(e) {
+        Some((name, line)) if name == step => format!("{text}; {line}"),
+        Some((name, line)) => format!("{text}; {name}: {line}"),
+        None => text,
+    }
+}
+
 /// What the item waits on, in the words of the `WAITS ON` column of `conductor queue status`;
-/// `None` where that column shows `-`.
+/// `None` where that column shows `-`. An item that waits on nothing, or whose step waits on
+/// something outside or is delayed, also says what its running script reported.
 pub fn waits_on(e: &StatusEntry) -> Option<String> {
     let i = &e.item;
     // What the run did that the stored state doesn't show yet goes first (#3951).
@@ -419,9 +439,10 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
             _ => "its check that the ticket is ready".to_string(),
         }
     } else if let Some(d) = &e.delayed_step {
-        format!("{}: {}", d.level.as_str(), d.describe())
+        let notice = format!("{}: {}", d.level.as_str(), d.describe());
+        with_step_progress(notice, &d.step_name, e)
     } else if let Some(step) = &e.waiting_external {
-        external_wait_text(step)
+        with_step_progress(external_wait_text(step), step, e)
     } else if e.waiting_on.is_empty() {
         match (
             i.state,
@@ -451,7 +472,7 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
                 Some(c) if c.state == CheckState::Failed => {
                     c.note.clone().unwrap_or_else(|| "not checked".to_string())
                 }
-                _ => return None,
+                _ => return step_progress(e).map(|(name, line)| format!("{name}: {line}")),
             },
         }
     } else {
@@ -487,7 +508,10 @@ mod tests {
     use crate::queue::person::person_request;
     use crate::queue::{AlreadyFixed, BeingFixed, ParkedFrom, SignOff, MERGE_HOLD_PREFIX};
     use crate::test_helpers::queue_fixture::check;
-    use crate::workflow::WaitGateSummary;
+    use crate::workflow::step_delay::RunningStep;
+    use crate::workflow::{
+        DelayLevel, LimitSource, StepDelay, StepLimit, StepProgress, WaitGateSummary,
+    };
 
     fn item(state: QueueState) -> QueueItem {
         QueueItem {
@@ -541,6 +565,7 @@ mod tests {
             wait: None,
             run_status: None,
             delayed_step: None,
+            running_step: None,
             waiting_external: None,
         }
     }
@@ -888,10 +913,32 @@ mod tests {
         );
     }
 
+    /// A notice that step `name` is stalled.
+    fn stalled(name: &str) -> StepDelay {
+        StepDelay {
+            level: DelayLevel::Stalled,
+            run_id: "RUN".into(),
+            workflow: "ticket-to-pr".into(),
+            step_id: "s".into(),
+            step_name: name.into(),
+            started_at: "2026-12-16T11:00:00Z".into(),
+            elapsed_ms: 41 * 60_000,
+            limit: StepLimit {
+                limit_ms: 2_184_000,
+                source: LimitSource::Repo,
+                p95_ms: Some(1_092_000),
+                samples: 46,
+                repo: Some(("alpha".into(), 46)),
+                min_samples: 20,
+                margin: 2.0,
+                floored: false,
+            },
+            last_change: None,
+        }
+    }
+
     #[test]
     fn a_step_with_an_external_place_says_what_it_waits_on() {
-        use crate::workflow::{DelayLevel, LimitSource, StepDelay, StepLimit};
-
         for state in [QueueState::Preparing, QueueState::Merging] {
             let plain = entry(item(state));
             let mut e = plain.clone();
@@ -911,28 +958,84 @@ mod tests {
         assert_eq!(display(&e).detail.as_deref(), Some(own));
 
         // A stalled step still shows its notice.
-        e.delayed_step = Some(StepDelay {
-            level: DelayLevel::Stalled,
-            run_id: "RUN".into(),
-            workflow: "ticket-to-pr".into(),
-            step_id: "s".into(),
-            step_name: "my-deploy-wait".into(),
-            started_at: "2026-12-16T11:00:00Z".into(),
-            elapsed_ms: 41 * 60_000,
-            limit: StepLimit {
-                limit_ms: 2_184_000,
-                source: LimitSource::Repo,
-                p95_ms: Some(1_092_000),
-                samples: 46,
-                repo: Some(("alpha".into(), 46)),
-                min_samples: 20,
-                margin: 2.0,
-                floored: false,
-            },
-            last_change: None,
-        });
+        e.delayed_step = Some(stalled("my-deploy-wait"));
         let detail = display(&e).detail.unwrap();
         assert!(detail.starts_with("stalled: "), "{detail}");
+    }
+
+    /// Step `name` at work, with progress and its last output when `reported`, and how that shows.
+    fn at_work(name: &str, reported: bool) -> (RunningStep, String) {
+        let at = "2026-12-23T11:59:48Z";
+        let local = crate::usage::parse_time(at)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S");
+        let step = RunningStep {
+            id: "s".into(),
+            run_id: "RUN".into(),
+            workflow: "ticket-to-pr".into(),
+            repo: None,
+            name: name.into(),
+            role: "script".into(),
+            started_at: "2026-12-23T11:00:00Z".into(),
+            child_run_id: None,
+            progress: reported.then(|| StepProgress {
+                doing: "UI tests".into(),
+                done: Some(43),
+                total: Some(74),
+            }),
+            last_output_at: Some(at.into()),
+        };
+        (step, format!("UI tests · 43 of 74 (last output {local})"))
+    }
+
+    #[test]
+    fn a_running_scripts_progress_shows_where_the_item_waits_on_nothing() {
+        let mut e = entry(item(QueueState::Running));
+        let (step, line) = at_work("verify", true);
+        e.running_step = Some(step);
+        assert_eq!(display(&e).detail, Some(format!("verify: {line}")));
+        assert_eq!(shown(&e), shown(&entry(item(QueueState::Running))));
+
+        // A script that reports nothing shows as before.
+        e.running_step = Some(at_work("verify", false).0);
+        assert_eq!(display(&e).detail, None);
+    }
+
+    #[test]
+    fn progress_follows_an_external_wait_and_a_delay() {
+        let mut e = entry(item(QueueState::Merging));
+        let (step, line) = at_work("wait-for-pr-checks", true);
+        e.running_step = Some(step);
+        e.waiting_external = Some("wait-for-pr-checks".into());
+        let external = "waiting on GitHub: wait-for-pr-checks";
+        assert_eq!(display(&e).detail, Some(format!("{external}; {line}")));
+        // Another step reports the progress: it is named.
+        e.running_step = Some(at_work("verify", true).0);
+        assert_eq!(
+            display(&e).detail,
+            Some(format!("{external}; verify: {line}"))
+        );
+
+        e.delayed_step = Some(stalled("verify"));
+        let notice = format!("stalled: {}", stalled("verify").describe());
+        assert_eq!(display(&e).detail, Some(format!("{notice}; {line}")));
+        e.delayed_step = Some(stalled("lint"));
+        let notice = format!("stalled: {}", stalled("lint").describe());
+        assert_eq!(
+            display(&e).detail,
+            Some(format!("{notice}; verify: {line}"))
+        );
+    }
+
+    #[test]
+    fn a_gate_does_not_show_the_progress_of_a_step_beside_it() {
+        let mut i = item(QueueState::Gated);
+        i.workflow_run_id = Some("RUN".into());
+        let mut e = entry_with_gate(i, Some(gate("RUN")));
+        let before = display(&e);
+        e.running_step = Some(at_work("verify", true).0);
+        assert_eq!(display(&e), before);
     }
 
     #[test]

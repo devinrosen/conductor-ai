@@ -213,7 +213,17 @@ impl QueueWatcher {
     /// The event to emit when the queue changed, whatever changed and however often. The first
     /// poll only records the queue, and a failed one keeps the last record. Nothing is stored.
     pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
-        let read = queue::read_queue(conn, config, ItemFilter::Open, &mut self.limits)?;
+        let mut read = queue::read_queue(conn, config, ItemFilter::Open, &mut self.limits)?;
+        // What a script reports has an event of its own (#4123). Cleared before the status is made,
+        // whose `display.detail` repeats it. Another running step is a change.
+        for step in read
+            .entries
+            .iter_mut()
+            .filter_map(|e| e.running_step.as_mut())
+        {
+            step.progress = None;
+            step.last_output_at = None;
+        }
         let mut status = QueueStatus::new(&read.entries, &read.runner?);
         // It moves on every poll of a live runner; `running` says when it gets too old.
         status.runner.heartbeat_at = None;
@@ -737,6 +747,47 @@ mod tests {
         conn.execute("UPDATE workflow_run_steps SET status = 'completed'", [])
             .unwrap();
         assert!(watcher.poll(&conn, &cfg).unwrap().is_some(), "it ended");
+    }
+
+    #[test]
+    fn queue_watcher_reports_another_running_step_but_not_its_progress() {
+        use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        let started = Utc::now().to_rfc3339();
+        let step = |id: &str, name: &str| {
+            insert_test_wf_step(
+                &conn, id, "run1", name, "script", "running", 0, &started, None, None,
+            );
+        };
+        step("step1", "verify");
+        queue::set_run(&conn, &item, "run1").unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Running, None).unwrap();
+
+        let cfg = Config::default();
+        let mut watcher = QueueWatcher::default();
+        let mut changed = || watcher.poll(&conn, &cfg).unwrap().is_some();
+        assert!(!changed(), "the first poll is the baseline");
+        for done in [1, 2] {
+            conn.execute(
+                "UPDATE workflow_run_steps SET last_output_at = ?1, progress = ?2",
+                [
+                    format!("2026-12-23T12:00:0{done}Z"),
+                    format!(r#"{{"doing":"UI tests","done":{done},"total":74}}"#),
+                ],
+            )
+            .unwrap();
+            let entries = queue::snapshot(&conn, &cfg).unwrap();
+            let running = entries[0].running_step.as_ref().unwrap();
+            assert_eq!(running.progress.as_ref().unwrap().done, Some(done));
+            assert!(!changed(), "progress alone");
+        }
+        conn.execute("UPDATE workflow_run_steps SET status = 'completed'", [])
+            .unwrap();
+        step("step2", "lint");
+        assert!(changed(), "another step runs");
+        assert!(!changed());
     }
 
     #[test]

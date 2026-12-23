@@ -11,6 +11,7 @@ pub mod fallback;
 pub mod notify;
 pub mod openapi;
 pub mod origin;
+pub mod own_conn;
 pub mod pool_assignments;
 pub mod pools;
 pub mod queue_routes;
@@ -18,6 +19,7 @@ pub mod reaper;
 pub mod routes;
 pub mod server;
 pub mod state;
+pub mod step_progress;
 pub mod tailscale;
 
 #[cfg(test)]

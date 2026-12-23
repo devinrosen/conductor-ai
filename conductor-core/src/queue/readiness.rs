@@ -35,8 +35,10 @@ use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
 };
-use crate::workflow::step_delay::{StepDelay, StepDelays, StepLimits};
-use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRunStatus};
+use crate::workflow::step_delay::{running_steps, RunningStep, StepDelay, StepDelays, StepLimits};
+use crate::workflow::{
+    waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRun, WorkflowRunStatus,
+};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
 pub trait MergeLookup {
@@ -404,6 +406,10 @@ pub struct StatusEntry {
     /// The item's worst step past its usual time, in its own run or one below it (#4003). Worked
     /// out each time, whether or not `queue wait` reported it; the item's state doesn't change.
     pub delayed_step: Option<StepDelay>,
+    /// The step at work in the item's own run or one below it, with what a script reports about
+    /// itself (#4123). Of several at once, see [`shown_step`]. Read from the run each time, never
+    /// stored.
+    pub running_step: Option<RunningStep>,
     /// The step of the item's run, or of one below it, that has a place in an external pool: it
     /// waits on something outside, such as GitHub's CI (#4274). Only for an item whose run is
     /// under way. Read from the pools each time, never stored.
@@ -802,6 +808,29 @@ pub(super) fn delayed_steps(
     delays.of_run(conn, run_id, now, awake).unwrap_or_else(|e| {
         tracing::warn!(run_id, "lookup of slow and stalled steps failed: {e}");
         Vec::new()
+    })
+}
+
+/// The step at work in [`own_run_id`]'s run and the runs below it (#4123): the one to show, when
+/// there are several ([`shown_step`]). A failed lookup is logged and gives `None`.
+pub(super) fn running_step(conn: &Connection, item: &QueueItem) -> Option<RunningStep> {
+    let run_id = own_run_id(item)?;
+    let steps = running_steps(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!(run_id, "lookup of the running step failed: {e}");
+        Vec::new()
+    });
+    shown_step(steps)
+}
+
+/// Of steps that run in parallel, the one to show: one that reported progress before one that
+/// didn't, then the latest started, then the highest ID.
+fn shown_step(steps: Vec<RunningStep>) -> Option<RunningStep> {
+    steps.into_iter().max_by_key(|step| {
+        (
+            step.progress.is_some(),
+            WorkflowRun::parse_stored_time(&step.started_at),
+            step.id.clone(),
+        )
     })
 }
 

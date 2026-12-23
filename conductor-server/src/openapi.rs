@@ -259,7 +259,8 @@ fn queue_operations() -> runkon_http::Ops {
 const LIST_DESCRIPTION: &str = "\
 The queue's items in order, without the finished ones unless `items=all`, read from the database \
 alone: a request never asks GitHub and changes nothing. The `queue_changed` event on \
-`/api/events` says when to fetch it again.
+`/api/events` says when to fetch it again. It isn't sent when only the progress of a \
+`running_step` changed: `workflow_step_progress` has that.
 
 Each item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status \
 --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, \
@@ -934,7 +935,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 17] = [
+        let expected: [(&str, &[&str]); 18] = [
             (
                 "QueueView",
                 &[
@@ -1003,7 +1004,21 @@ mod tests {
                     "being_fixed",
                     "check",
                     "run_status",
+                    "running_step",
                     "delayed_step",
+                ],
+            ),
+            (
+                "QueueStatusRunningStep",
+                &[
+                    "run_id",
+                    "workflow",
+                    "step_id",
+                    "step_name",
+                    "role",
+                    "started_at",
+                    "progress",
+                    "last_output_at",
                 ],
             ),
             (

@@ -32,4 +32,4 @@ pub(crate) mod wait;
 mod tests;
 
 #[allow(unused_imports)]
-pub(super) use helpers::{row_to_workflow_run, row_to_workflow_step};
+pub(super) use helpers::{parse_step_progress, row_to_workflow_run, row_to_workflow_step};

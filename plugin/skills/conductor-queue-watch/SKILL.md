@@ -102,10 +102,10 @@ The run found the ticket already fixed (the text says `already fixed:`; `retry.o
 
 ### `stalled`
 
-An agent step is past its usual time and makes no progress. Nothing was stopped.
+A step is past its usual time and makes no progress: an agent, or a script that reported progress and then went silent. Nothing was stopped.
 
 1. Read `delayed_step` (`run_id`, `step_name`, `elapsed_secs`, `limit_secs`, `last_change_secs`, `description`).
-2. Look at the step's log timeline before doing anything: `conductor_get_step_log` with `run_id`, `step_name` and `mode: "timeline"`. It shows the agent's text updates and the commands between them, with their durations: a long build or test is not a hang.
+2. Look at the step's log timeline before doing anything: `conductor_get_step_log` with `run_id`, `step_name` and `mode: "timeline"`. It shows the agent's text updates and the commands between them, with their durations: a long build or test is not a hang. For a script, leave `mode` out to read its log; the item's `running_step` in `conductor_queue_status` usually has the last progress it reported.
 3. Usually leave it. A stalled step is reported again every `[queue] stall_repeat_minutes` (default 30), or after it made progress. Tell the owner what it is doing. Cancel it only with the owner's say.
 
 ### `slow` (only when asked for with `--exit-on`)

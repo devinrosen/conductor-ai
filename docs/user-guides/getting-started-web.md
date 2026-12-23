@@ -161,6 +161,14 @@ To decide whether an item needs a person, read its `needs_person` boolean rather
 
 Each `running`, `merging` and `gated` item also has a `run_status`, the status of its own run (its `verify-and-merge` run while `merging`); it is `null` for other states. Only the queue runner changes `state`, so with the runner stopped an item can stay `running` or `merging` after its run ended. A terminal `run_status` (`completed`, `failed`, `cancelled`, `stopped`) on such an item, or `running` on a `gated` one, means the runner hasn't recorded it yet: show that, and check `runner_status.running`.
 
+An item's `running_step` is the step at work in its run or a run below it, or `null` when none is. For a script that [reports progress](../workflow/language.md#script) it has `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`. The steps of `/api/workflows/runs/{id}/steps` have the same two fields. When a running script reports other progress, `/api/events` sends `workflow_step_progress`:
+
+```json
+{"event":"workflow_step_progress","data":{"run_id":"01KKFYDVE7F0X5KPR9Q7CX6SJ3","step_id":"01KKFYE0B2M7T4W8ZC5N9HQJRD","step_name":"verify","progress":{"doing":"UI tests","done":43,"total":74},"last_output_at":"2026-12-23T12:00:00Z"}}
+```
+
+A step sends at most one every 2 seconds, with the newest progress, so the last one before the step ends may be missing. New output without new progress sends none, and progress alone doesn't send `queue_changed`: update the shown step from the event.
+
 #### Retrying a failed item
 
 Each failed item has a `retry` object whose `options` say what a retry can do, the recommended one first. `description` is the sentence to show before a person presses Retry:
