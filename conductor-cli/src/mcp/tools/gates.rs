@@ -149,7 +149,10 @@ mod tests {
             .as_text()
             .map(|t| t.text.as_str())
             .unwrap_or("");
-        assert!(text.contains("exactly one of run_id and ticket"), "got: {text}");
+        assert!(
+            text.contains("exactly one of run_id and ticket"),
+            "got: {text}"
+        );
     }
 
     #[test]
@@ -161,7 +164,10 @@ mod tests {
             .as_text()
             .map(|t| t.text.as_str())
             .unwrap_or("");
-        assert!(text.contains("exactly one of run_id and ticket"), "got: {text}");
+        assert!(
+            text.contains("exactly one of run_id and ticket"),
+            "got: {text}"
+        );
     }
 
     #[test]
