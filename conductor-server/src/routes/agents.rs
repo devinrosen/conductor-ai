@@ -271,7 +271,7 @@ pub async fn get_agent_run_timeline(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
 ) -> Result<Json<AgentRunTimeline>, ApiError> {
-    // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    // Its own connection, opened on the blocking thread: it never waits for the shared one.
     let db_path = state.db_path.clone();
     let timelines = state.timelines.clone();
     let timeline = tokio::task::spawn_blocking(move || -> CoreResult<AgentRunTimeline> {
