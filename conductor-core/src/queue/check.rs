@@ -498,6 +498,12 @@ pub fn not_ready_reason(questions: &str) -> String {
     format!("{NOT_READY_PREFIX}{}", first_line(questions))
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const RUN_VERDICT_SQL: &str = "SELECT markers_out, context_out FROM workflow_run_steps \
+     WHERE workflow_run_id = :run AND step_name = :step AND +status = 'completed' \
+     ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1";
+
 /// What the completed check run `run_id` decided, from the markers of its last completed
 /// [`ASSESS_STEP`], with the precedence of `apply-qualification-label.sh`: `should_close`, then
 /// `has_open_questions`, then `ticket_ready`. `None` when no step says.
@@ -507,9 +513,7 @@ pub(super) fn run_verdict(
 ) -> Result<Option<(Verdict, Option<String>)>> {
     let row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT markers_out, context_out FROM workflow_run_steps \
-             WHERE workflow_run_id = :run AND step_name = :step AND status = 'completed' \
-             ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1",
+            RUN_VERDICT_SQL,
             named_params! { ":run": run_id, ":step": ASSESS_STEP },
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1259,5 +1263,11 @@ mod tests {
         }
         assert!("nope".parse::<CheckState>().is_err());
         assert_eq!("not_ready".parse::<Verdict>(), Ok(Verdict::NotReady));
+    }
+
+    #[test]
+    fn the_verdict_step_is_looked_up_by_run() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::assert_steps_looked_up_by_run(&conn, RUN_VERDICT_SQL);
     }
 }
