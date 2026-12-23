@@ -825,6 +825,19 @@ fn render_error_pane(frame: &mut Frame, area: Rect, state: &AppState, error_text
     frame.render_widget(paragraph, area);
 }
 
+/// The most characters of a script's progress that a row of the step list shows.
+const PROGRESS_MAX_CHARS: usize = 60;
+
+/// What a running script step reported about itself (#4123), and how long ago it last printed.
+fn script_progress_text(step: &WorkflowRunStep) -> Option<String> {
+    let progress = conductor_core::workflow::script_progress(step, chrono::Utc::now())?;
+    let text = truncate(&progress.text, PROGRESS_MAX_CHARS);
+    Some(match progress.last_output {
+        Some(at) => format!("{text} ({at})"),
+        None => text,
+    })
+}
+
 fn render_step_list(
     frame: &mut Frame,
     area: Rect,
@@ -902,6 +915,12 @@ fn render_step_list(
                 Style::default().fg(state.theme.label_accent),
             ),
         ];
+        if let Some(progress) = script_progress_text(step) {
+            spans.push(Span::styled(
+                format!("  {progress}"),
+                Style::default().fg(state.theme.label_primary),
+            ));
+        }
 
         if let Some(attempt) = state.data.workflow_step_attempts.get(&step.id) {
             // "attempt x/y" supersedes the raw (iter N) / retries:N spans.

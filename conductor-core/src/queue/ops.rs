@@ -35,8 +35,8 @@ use super::item_wait::{item_waits, ticket_label};
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
-    delayed_steps, evaluate_stored, item_facts, own_run_usage_limit, start_held_by_merge,
-    Evaluated, GateLookup, ItemFacts, StatusEntry, WaitingForMerge, WaitingOn,
+    delayed_steps, evaluate_stored, item_facts, own_run_usage_limit, running_step,
+    start_held_by_merge, Evaluated, GateLookup, ItemFacts, StatusEntry, WaitingForMerge, WaitingOn,
 };
 use super::runkon::host::phase_pool;
 use super::runkon::item::{phases, run_kind, unassigned_pool, ConductorItem, TICKET_BLOCKERS};
@@ -448,6 +448,7 @@ impl State<'_> {
             wait: None,
             run_status,
             delayed_step,
+            running_step: running_step(conn, &item),
             item,
         }))
     }

@@ -212,8 +212,10 @@ conductor workflow runs my-repo
 conductor workflow runs my-repo fix-login-bug
 
 # Show step-by-step detail for a run:
-conductor workflow run-show <run-id>
+conductor workflow run-show <run-id>          # --json prints the run with its steps
 ```
+
+A running script step that [reports its progress](../workflow/language.md#script) shows it in `run-show`, such as `UI tests · 43 of 74 (last output 12s ago)`.
 
 To block until a run (and its child runs) finishes, use `wait`:
 

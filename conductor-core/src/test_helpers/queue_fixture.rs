@@ -93,11 +93,13 @@ const AHEAD_HOURS: i64 = 4;
 /// The fields of a queue status that are null in every golden, for
 /// [`assert_every_field_seen`](super::golden::assert_every_field_seen). Nobody can set them:
 /// `queue fixing` doesn't record who set the mark, and the seeded queue has no item settling
-/// (#4220; [`mark_settling`] seeds one for the tests of that hold). [`UNSET_IN_DELAY`] is the
-/// rest.
+/// (#4220; [`mark_settling`] seeds one for the tests of that hold). Its running step reports no
+/// progress (#4123), which would make it a stalled one. [`UNSET_IN_DELAY`] is the rest.
 pub const UNSET_IN_STATUS: &[&str] = &[
     "items[].check.settling_until",
     "items[].person_request.claim.by.name",
+    "items[].running_step.last_output_at",
+    "items[].running_step.progress",
     "items[].wait.person.claim.by.name",
     UNSET_IN_DELAY[0],
     UNSET_IN_DELAY[1],
@@ -115,6 +117,8 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "items[].detail.delayed_step.last_change_secs",
     "items[].detail.delayed_step.p95_secs",
     "items[].detail.person_request.claim.by.name",
+    "items[].detail.running_step.last_output_at",
+    "items[].detail.running_step.progress",
     "items[].detail.wait.person.claim.by.name",
     "items[].park.being_fixed.by",
     "items[].phase.resume",

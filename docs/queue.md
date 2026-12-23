@@ -102,6 +102,14 @@ already fixed is `closed`: finished, with no PR merged.
     item when it next runs. With no runner, the runner line says `Queue runner: not running
     (start it with `conductor queue run`); states shown may lag behind their runs until it
     runs`.
+  - **`running_step`.** The same three also have the step at work in the item's own run or a run
+    below it (#4123): `run_id`, `workflow`, `step_id`, `step_name`, `role`, `started_at`, and for a
+    script `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`. It is `null` when
+    no step is at work, such as at a gate or while the run waits for a place in a pool. Of several
+    steps at once, one that reported progress goes first, then the latest started. WAITS ON shows
+    the progress of a script that [reports it](workflow/language.md#script), with the local time of
+    its last output: `verify: UI tests · 43 of 74 (last output 14:03:12)`. It shows where the column
+    would be `-`, and after an outside wait or a slow or stalled notice.
   - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
     a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
     has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, and when its
@@ -497,7 +505,7 @@ reported. It returns `gate_waiting` or `parked` for exactly the items whose
 |---|---|---|
 | 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person. Items held by the queue pause don't count as left to run (see [Pause and resume](#pause-and-resume)) |
 | 2 | `timeout` | `--timeout` seconds passed |
-| 3 | `stalled` | an agent step is past its usual time and makes no progress (see [Slow and stalled steps](#slow-and-stalled-steps)) |
+| 3 | `stalled` | a step is past its usual time and makes no progress: an agent, or a script that reported progress and went silent (see [Slow and stalled steps](#slow-and-stalled-steps)) |
 | 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
 | 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
@@ -578,12 +586,15 @@ that never comes. So each running step is compared with how long it usually take
   limit, are left out.
 - **With little history,** under `stall_min_samples` runs in the repo, the step's runs in all repos
   count. With too few there too, the limit is `stall_default_minutes`.
-- **`slow`** is a step past its limit. **`stalled`** is an agent step past its limit that has also
-  made no progress for `stall_floor_minutes`: no agent event, and nothing written to its log. A
-  script's output shows only when it ends, so a script is only ever `slow`.
+- **`slow`** is a step past its limit. **`stalled`** is one past its limit that has also made no
+  progress for `stall_floor_minutes`. For an agent that is no event, and nothing written to its log.
+  For a script it is no output, and it counts only for a script that has
+  [reported progress](workflow/language.md#script) in this attempt (#4123). Any other script may just
+  be quiet, so it is only ever `slow`.
 - **Waiting doesn't count.** Time spent waiting for a place in a pool, an outside source, a usage
   limit or a person is in neither the step's time nor its history, and a step that waits for a person
-  isn't reported.
+  isn't reported. So a script that holds a place in [the external pool](#the-external-pool) isn't
+  reported as stalled for that time, however quiet it is.
 - **One hang gives one report.** A `call workflow` step isn't checked itself, only the steps of the
   child run, and the report names the inner step and its run.
 - **The machine's sleep** is never taken for a stall. It does count in a step's time so far, so a
@@ -608,8 +619,9 @@ slow: my-repo#41 (running): implement 41 min, limit 36.4 min (p95 18.2 × 2 from
 `queue status` shows the delay of each item in the WAITS ON column, reported or not, and in the
 JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `step_id`, `step_name`,
 `started_at`, `elapsed_secs`, `limit_secs`, `limit_source` (`repo`, `all_repos` or `default`),
-`p95_secs`, `samples`, `last_change_at`, `last_change_secs` and `description`. The item's `state` and
-`needs_person` don't change.
+`p95_secs`, `samples`, `last_change_at`, `last_change_secs` and `description`. The two `last_change_*`
+fields are `null` for a script that reported no progress. The item's `state` and `needs_person` don't
+change.
 
 ## How long a milestone took
 
@@ -1075,7 +1087,8 @@ a place at once, and nobody waits for one. It only shows who waits on what.
   pool with `external: true`, `unlimited: true` and `capacity: null`, and each holder with its step
   and since when it holds. The queue item reads `waiting on GitHub: <step>` in `queue status` and in
   `display.detail`, or `waiting on an outside source: <step>` for a repo's own step. A step past its
-  usual time shows its [slow or stalled](#slow-and-stalled-steps) notice instead.
+  usual time shows its [slow or stalled](#slow-and-stalled-steps) notice instead. Either is followed by
+  the progress the script reported, if any.
 - **No size, and no workflow.** `queue pool set`, `queue pool reset`, `[queue.pools]` and
   `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
 - **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's

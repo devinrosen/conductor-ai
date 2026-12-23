@@ -544,7 +544,7 @@ fn progress_lines(timeline: &StepTimeline, waiting: bool, now: DateTime<Utc>) ->
 }
 
 /// `1h02m05s`, `17m45s`, `42s`, or `0.4s` below one second.
-fn fmt_ms(ms: i64) -> String {
+pub(super) fn fmt_ms(ms: i64) -> String {
     if ms > 0 && ms < 1000 {
         return format!("{:.1}s", ms as f64 / 1000.0);
     }

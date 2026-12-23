@@ -134,7 +134,7 @@ Options:
 Exit codes:
   0  nothing left to run
   2  timeout
-  3  stalled: an agent step is past its usual time and makes no progress
+  3  stalled: a step is past its usual time and makes no progress (an agent, or a script that reported progress and went silent)
   4  an item's run or merge waits at a gate for a person
   5  an item failed or needs a sign-off (items that only wait behind it don't count)
   6  items are left to run, but the queue runner is not running

@@ -49,6 +49,7 @@ mod step_attempts;
 pub mod step_delay;
 pub mod step_env;
 pub(crate) mod step_log;
+mod step_progress;
 pub(crate) mod types;
 pub(crate) mod working_time;
 
@@ -186,11 +187,15 @@ pub use step_attempts::{
     step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
     step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
-pub use step_delay::{DelayLevel, LimitSource, StepDelay, StepLimit, StepLimits};
+pub use step_delay::{
+    running_scripts, DelayLevel, LimitSource, RunningStep, StepDelay, StepLimit, StepLimits,
+};
 pub use step_log::{
     render_step_log, resolve_step_log_target, running_step_progress, StepLogMode, StepLogSource,
     StepLogTarget,
 };
+pub(crate) use step_progress::progress_line_with_clock;
+pub use step_progress::{progress_text, script_progress, script_progress_line, ScriptProgress};
 pub use types::FailedOrStopped;
 pub use types::UsageAdmission;
 pub use types::{
@@ -216,7 +221,7 @@ pub use runkon_flow::dsl::{
 pub use runkon_flow::extensions::LlmRunMetrics;
 pub use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 pub use runkon_flow::types::{
-    extract_workflow_title, ContextEntry, GateWait, PoolKey, StepResult, WaitingOn,
+    extract_workflow_title, ContextEntry, GateWait, PoolKey, StepProgress, StepResult, WaitingOn,
     WorkflowExecConfig, WorkflowResult, WorkflowRun, WorkflowRunStep, WorkflowStepSummary,
 };
 

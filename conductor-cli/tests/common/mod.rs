@@ -168,3 +168,260 @@ pub mod mcp {
         }
     }
 }
+
+/// Runs driven by the real detached engine, in a checkout with workflows and scripts of the test.
+#[cfg(unix)]
+pub mod engine {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    use conductor_core::config::Config;
+    use conductor_core::queue::assignments::Runs;
+    use conductor_core::repo::RepoManager;
+    use conductor_core::workflow::{
+        create_pending_run, load_def_for_run, WorkflowExecConfig, WorkflowExecStandalone,
+    };
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::conductor_cmd;
+
+    /// How long a script may take to start.
+    pub const START_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// Poll `done` until it gives a value; fail the test with `what` after `timeout`.
+    pub fn wait_for<T>(what: &str, timeout: Duration, mut done: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(value) = done() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not within {}s: {what}",
+                timeout.as_secs()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The PID the script wrote to `file`, once its line is complete.
+    pub fn read_pid(file: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.strip_suffix('\n')?.trim().parse().ok()
+    }
+
+    /// Write the workflow `name` to `checkout`.
+    pub fn put_workflow(checkout: &Path, name: &str, body: &str) {
+        let dir = checkout.join(".conductor/workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.wf")), body).unwrap();
+    }
+
+    /// Write the executable script `name` to `checkout`.
+    pub fn put_script(checkout: &Path, name: &str, body: &str) {
+        let dir = checkout.join(".conductor/scripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join(name);
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Register `checkout` as a repo with a worktree, and create a run of its `workflow` as the
+    /// queue does: only a run the queue started takes the places its steps name.
+    pub fn create_queue_run(
+        conn: &Connection,
+        db: &Path,
+        checkout: &Path,
+        workflow: &str,
+    ) -> String {
+        let config = Config::default();
+        let path = checkout.to_str().unwrap();
+        // Not a GitHub remote, so nothing calls `gh`.
+        let repo = RepoManager::new(conn, &config)
+            .register("r", path, "/tmp/not-github.git", None)
+            .unwrap();
+        let worktree_id = conductor_core::new_id();
+        conn.execute(
+            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+             VALUES (?1, ?2, 'wt', 'feat/wt', ?3, 'active', '2026-01-01T00:00:00Z')",
+            rusqlite::params![worktree_id, repo.id, path],
+        )
+        .unwrap();
+        let def = load_def_for_run(path, path, workflow).unwrap();
+        create_pending_run(&WorkflowExecStandalone {
+            worktree_id: Some(worktree_id),
+            repo_id: Some(repo.id),
+            db_path: Some(db.to_path_buf()),
+            started_by: Runs::Queue,
+            ..WorkflowExecStandalone::new(
+                config,
+                def,
+                path.to_string(),
+                path.to_string(),
+                WorkflowExecConfig::default(),
+            )
+        })
+        .unwrap()
+    }
+
+    /// A detached engine and the script it runs. Dropped, it leaves neither behind, also when the
+    /// test fails.
+    pub struct Engine {
+        pub child: Child,
+        /// The script's process group, once [`Self::guard_script`] was told of it.
+        pub group: Option<libc::pid_t>,
+    }
+
+    impl Engine {
+        /// Start the detached engine of `run_id`, a run of `workflow`, as the queue's runner does.
+        /// The agent pool makes the run open the pool store.
+        pub fn start(home: &Path, db: &Path, run_id: &str, workflow: &str) -> Self {
+            let spec = json!({
+                "kind": "start",
+                "run_id": run_id,
+                "start": {
+                    "launch": {"workflow": workflow, "inputs": {}},
+                    "start_place": null,
+                    "agent_pool": "agent",
+                    "pool_priority": 0,
+                },
+                "db_path": db,
+            });
+            let mut child = conductor_cmd(home)
+                .args(["workflow", "launch-detached", "--notify-fd", "2"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            // Dropping the pipe is the engine's end of input.
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(spec.to_string().as_bytes()).unwrap();
+            Engine { child, group: None }
+        }
+
+        /// Kill the process group of `script`, which the engine started, with the engine.
+        pub fn guard_script(&mut self, script: libc::pid_t) {
+            // `sh -c` may or may not exec the script, so its PID isn't always the group's.
+            // SAFETY: `getpgid` only reads.
+            let group = unsafe { libc::getpgid(script) };
+            assert!(group > 1, "no process group for the script {script}");
+            // SAFETY: `getpgrp` only reads.
+            let own = unsafe { libc::getpgrp() };
+            assert!(
+                group != own && group != self.child.id() as libc::pid_t,
+                "the script has no process group of its own"
+            );
+            self.group = Some(group);
+        }
+    }
+
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            if let Some(group) = self.group {
+                // SAFETY: a plain signal to the script's own group, checked in `guard_script`.
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A real `conductor server run`, and requests to it.
+pub mod server {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::conductor_cmd;
+
+    /// How long a server may take to refuse a start, or to answer after one.
+    pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// A started process, killed when the test is done with it, however it ends.
+    pub struct Running(pub Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Start `conductor server run` in `home`, with a config that doesn't ask Tailscale for host
+    /// names. Returns it and its port, once it listens.
+    pub fn start_server(home: &Path) -> (Running, u16) {
+        std::fs::write(
+            home.join("config.toml"),
+            "[server]\ntailscale_hosts = false\n",
+        )
+        .unwrap();
+        // Free when asked; the server binds it a moment later.
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = conductor_cmd(home)
+            .args(["server", "run"])
+            .env("CONDUCTOR_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start conductor server run");
+        let mut running = Running(child);
+        let deadline = Instant::now() + TIMEOUT;
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if let Some(status) = running.0.try_wait().unwrap() {
+                panic!("conductor server run exited: {status}");
+            }
+            assert!(Instant::now() < deadline, "the server doesn't listen");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        (running, port)
+    }
+
+    /// `GET path` with `token`: a reader of the response's status line and what follows it.
+    pub fn get(
+        port: u16,
+        path: &str,
+        token: Option<&str>,
+    ) -> std::io::Result<BufReader<TcpStream>> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
+        )?;
+        Ok(BufReader::new(stream))
+    }
+
+    /// The status code of `GET path`, and everything after the status line.
+    pub fn fetch(port: u16, path: &str, token: Option<&str>) -> (String, String) {
+        let mut reader = get(port, path, token).unwrap();
+        let status = status_of(&mut reader);
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        (status, rest)
+    }
+
+    /// The status code on the response's first line.
+    pub fn status_of(reader: &mut impl BufRead) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.split(' ').nth(1).unwrap_or_default().to_string()
+    }
+}

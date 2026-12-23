@@ -7,9 +7,12 @@
 //!   below `stall_floor_minutes`. Its runs are the completed steps of the same name in completed
 //!   runs of the same workflow: in the same repo, or in all repos when there are fewer than
 //!   `stall_min_samples`. With fewer there too it is `stall_default_minutes`.
-//! - **`slow`** is a step past its limit. **`stalled`** is an agent step past its limit with no
-//!   sign of progress for the floor time: no agent event and no growth of its log. A script's
-//!   output reaches the log only when it ends, so a script is only ever `slow`.
+//! - **`slow`** is a step past its limit. **`stalled`** is one past its limit with no sign of
+//!   progress for the floor time. For an agent that is no event and no growth of its log. For a
+//!   script it is no output, and it counts only for one that has reported progress in this attempt
+//!   ([`super::step_progress`], #4123): any other script may just be quiet, so it is only ever
+//!   `slow`. A retry has a row of its own and a resume clears the row, so a row's progress is
+//!   always of this attempt.
 //! - **Waits don't count**, for a pool place, an outside source, a usage limit or a person: neither
 //!   in a step's time so far nor in the runs it is compared with. A step that waits for a person
 //!   isn't looked at.
@@ -29,8 +32,9 @@ use runkon_stats::{percentile, Interval};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::manager::parse_step_progress;
 use super::working_time::working_ms;
-use super::{WorkflowRun, ANCESTORS_CTE, RUN_TREE_CTE};
+use super::{StepProgress, WorkflowRun, ANCESTORS_CTE, RUN_TREE_CTE};
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
 use crate::db::query_collect;
@@ -52,7 +56,8 @@ const MAX_WINDOW_DAYS: u32 = 36_500;
 pub enum DelayLevel {
     /// Past its limit.
     Slow,
-    /// Past its limit, with no progress for `[queue] stall_floor_minutes`. Agent steps only.
+    /// Past its limit, with no progress for `[queue] stall_floor_minutes`: an agent step without
+    /// an event, or a script step that reported progress and then printed nothing.
     Stalled,
 }
 
@@ -96,9 +101,19 @@ pub struct StepLimit {
     pub floored: bool,
 }
 
-/// When an agent step last made progress.
+/// What a [`LastChange`] is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// An agent's events and its log.
+    Agent,
+    /// A script's output.
+    Output,
+}
+
+/// When a step last made progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastChange {
+    pub kind: ChangeKind,
     pub at: DateTime<Utc>,
     /// How long ago, in time the machine was awake since it last woke.
     pub age_ms: i64,
@@ -117,7 +132,7 @@ pub struct StepDelay {
     /// The step's time so far, without its waits.
     pub elapsed_ms: i64,
     pub limit: StepLimit,
-    /// `None` for a script.
+    /// `None` for a script that reported no progress.
     pub last_change: Option<LastChange>,
 }
 
@@ -132,7 +147,11 @@ impl StepDelay {
             self.limit.describe()
         );
         if let (DelayLevel::Stalled, Some(change)) = (self.level, self.last_change) {
-            text.push_str(&format!(", no change for {} min", minutes(change.age_ms)));
+            let what = match change.kind {
+                ChangeKind::Agent => "change",
+                ChangeKind::Output => "output",
+            };
+            text.push_str(&format!(", no {what} for {} min", minutes(change.age_ms)));
         }
         text
     }
@@ -254,17 +273,22 @@ impl<'a> StepDelays<'a> {
             if time.working_ms <= limit.limit_ms {
                 continue;
             }
-            let last_change = if step.is_script() {
-                None
-            } else {
-                let since = time.last_wait_end.map_or(start, |end| end.max(start));
+            let since = time.last_wait_end.map_or(start, |end| end.max(start));
+            let changed = if !step.is_script() {
                 let at = last_change(conn, step.agent_run_id(), since)?;
+                Some((ChangeKind::Agent, at))
+            } else if step.progress.is_some() {
+                Some((ChangeKind::Output, step.last_output(since)))
+            } else {
+                None
+            };
+            let last_change = changed.map(|(kind, at)| {
                 let awake_ms = awake.map_or(i64::MAX, |a| {
                     i64::try_from(a.as_millis()).unwrap_or(i64::MAX)
                 });
                 let age_ms = (now - at).num_milliseconds().clamp(0, awake_ms);
-                Some(LastChange { at, age_ms })
-            };
+                LastChange { kind, at, age_ms }
+            });
             let level = match last_change {
                 Some(change) if change.age_ms >= floor_ms => DelayLevel::Stalled,
                 _ => DelayLevel::Slow,
@@ -309,16 +333,21 @@ impl<'a> StepDelays<'a> {
 }
 
 /// A step that is working now.
-struct RunningStep {
-    id: String,
-    run_id: String,
-    workflow: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningStep {
+    pub id: String,
+    /// The run that has the step: the one asked about, or one below it.
+    pub run_id: String,
+    pub workflow: String,
     /// The ID and slug of the run's repo.
-    repo: Option<(String, String)>,
-    name: String,
-    role: String,
-    started_at: String,
-    child_run_id: Option<String>,
+    pub repo: Option<(String, String)>,
+    pub name: String,
+    pub role: String,
+    pub started_at: String,
+    pub child_run_id: Option<String>,
+    /// What a script reported in this attempt, and when it last printed anything.
+    pub progress: Option<StepProgress>,
+    pub last_output_at: Option<String>,
 }
 
 impl RunningStep {
@@ -329,6 +358,14 @@ impl RunningStep {
     fn agent_run_id(&self) -> Option<&str> {
         agent_run_of(&self.role, self.child_run_id.as_deref())
     }
+
+    /// When a script last printed, but not before `since`: its start, or the end of its last wait.
+    fn last_output(&self, since: DateTime<Utc>) -> DateTime<Utc> {
+        self.last_output_at
+            .as_deref()
+            .and_then(WorkflowRun::parse_stored_time)
+            .map_or(since, |at| at.max(since))
+    }
 }
 
 /// The agent run of a step with `role`: its `child_run_id`, unless it is a script.
@@ -338,17 +375,13 @@ fn agent_run_of<'a>(role: &str, child_run_id: Option<&'a str>) -> Option<&'a str
 
 /// The steps at work in `root` and the runs below it. One whose agent waits for a person is left
 /// out. A step that needs a pool place gets its row only once it has one.
-fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
+pub(crate) fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
     // `+s.status`: look the steps up by run, not by status (#4339).
-    query_collect(
+    select_running_steps(
         conn,
         &format!(
             "{RUN_TREE_CTE}
-             SELECT s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, s.step_name, s.role, \
-                    s.started_at, s.child_run_id \
-             FROM workflow_run_steps s \
-             JOIN workflow_runs r ON r.id = s.workflow_run_id \
-             LEFT JOIN repos p ON p.id = r.repo_id \
+             {RUNNING_STEP_SELECT}
              WHERE r.id IN (SELECT id FROM tree) AND r.status = 'running' \
                AND +s.status = 'running' AND s.role IN ({WORKING_ROLES_SQL}) \
                AND s.started_at IS NOT NULL \
@@ -357,21 +390,50 @@ fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
              ORDER BY s.id"
         ),
         named_params! { ":root": root },
-        |r| {
-            let repo_id: Option<String> = r.get(3)?;
-            let slug: Option<String> = r.get(4)?;
-            Ok(RunningStep {
-                id: r.get(0)?,
-                run_id: r.get(1)?,
-                workflow: r.get(2)?,
-                repo: repo_id.zip(slug),
-                name: r.get(5)?,
-                role: r.get(6)?,
-                started_at: r.get(7)?,
-                child_run_id: r.get(8)?,
-            })
-        },
     )
+}
+
+/// Every running script step, of any run (#4123).
+pub fn running_scripts(conn: &Connection) -> Result<Vec<RunningStep>> {
+    select_running_steps(
+        conn,
+        &format!(
+            "{RUNNING_STEP_SELECT}
+             WHERE s.status = 'running' AND s.role = '{ROLE_SCRIPT}' ORDER BY s.id"
+        ),
+        [],
+    )
+}
+
+const RUNNING_STEP_SELECT: &str = "SELECT s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, \
+            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at \
+     FROM workflow_run_steps s \
+     JOIN workflow_runs r ON r.id = s.workflow_run_id \
+     LEFT JOIN repos p ON p.id = r.repo_id";
+
+fn select_running_steps(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<RunningStep>> {
+    query_collect(conn, sql, params, |r| {
+        let repo_id: Option<String> = r.get(3)?;
+        let slug: Option<String> = r.get(4)?;
+        let id: String = r.get(0)?;
+        let progress: Option<String> = r.get(9)?;
+        Ok(RunningStep {
+            progress: parse_step_progress(progress.as_deref(), &id),
+            last_output_at: r.get(10)?,
+            id,
+            run_id: r.get(1)?,
+            workflow: r.get(2)?,
+            repo: repo_id.zip(slug),
+            name: r.get(5)?,
+            role: r.get(6)?,
+            started_at: r.get(7)?,
+            child_run_id: r.get(8)?,
+        })
+    })
 }
 
 /// How long a step worked, and when its last wait ended.
@@ -805,6 +867,15 @@ mod tests {
             self.step("s", "live", name, "script", "running", minutes, None);
         }
 
+        /// Script step `s` last printed `minutes` ago, and `reported` progress or didn't.
+        fn output(&self, minutes: f64, reported: bool) {
+            let progress = reported.then_some(r#"{"doing":"UI tests","done":43,"total":74}"#);
+            self.exec(
+                "UPDATE workflow_run_steps SET last_output_at = ?1, progress = ?2 WHERE id = 's'",
+                params![self.ago(minutes), progress],
+            );
+        }
+
         /// Agent step `s` of the live run, started `minutes` ago, with [`AGENT`] at work.
         fn agent(&self, minutes: f64) {
             self.step("s", "live", "implement", "actor", "running", minutes, None);
@@ -887,6 +958,8 @@ mod tests {
                 role: "script".into(),
                 started_at: String::new(),
                 child_run_id: None,
+                progress: None,
+                last_output_at: None,
             };
             step_limit(&self.conn, &step, &self.config, self.now).unwrap()
         }
@@ -1240,6 +1313,67 @@ mod tests {
     }
 
     #[test]
+    fn a_script_that_reported_progress_and_went_silent_is_stalled() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(14.0, true);
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Stalled);
+        let change = delay.last_change.unwrap();
+        assert_eq!(
+            (change.kind, change.age_ms),
+            (ChangeKind::Output, min(14.0))
+        );
+        assert_eq!(
+            delay.describe(),
+            "verify 60 min, limit 45 min (the default; 0 runs in all repos, under 20), no output \
+             for 14 min"
+        );
+        // Not when the machine slept since.
+        let awake = Some(StdDuration::from_secs(120));
+        assert_eq!(f.delays_when(f.now, awake)[0].level, DelayLevel::Slow);
+    }
+
+    #[test]
+    fn a_script_that_keeps_printing_is_only_slow() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(3.0, true);
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Slow);
+        assert_eq!(delay.last_change.unwrap().age_ms, min(3.0));
+        assert!(!delay.describe().contains("no output"));
+    }
+
+    #[test]
+    fn a_silent_script_that_never_reported_progress_is_only_slow() {
+        let f = Fixture::new();
+        f.script("verify", 60.0);
+        f.output(50.0, false);
+        let delay = f.delay();
+        assert_eq!((delay.level, delay.last_change), (DelayLevel::Slow, None));
+    }
+
+    #[test]
+    fn a_silent_script_within_its_limit_is_no_delay() {
+        let f = Fixture::new();
+        f.script("verify", 44.0);
+        f.output(40.0, true);
+        assert!(f.delays().is_empty());
+    }
+
+    #[test]
+    fn a_scripts_silence_counts_from_the_end_of_its_last_wait() {
+        let f = Fixture::new();
+        f.script("verify", 200.0);
+        f.output(120.0, true);
+        f.wait("live", "pool", 119.0, Some(5.0));
+        let delay = f.delay();
+        assert_eq!(delay.level, DelayLevel::Slow);
+        assert_eq!(delay.last_change.unwrap().age_ms, min(5.0));
+    }
+
+    #[test]
     fn time_asleep_is_not_a_stall() {
         let f = Fixture::new();
         f.agent(600.0);
@@ -1327,6 +1461,7 @@ mod tests {
         // It went on after the report, and stopped again.
         let again = StepDelay {
             last_change: Some(LastChange {
+                kind: ChangeKind::Agent,
                 at: f.now + Duration::minutes(31),
                 age_ms: min(10.0),
             }),

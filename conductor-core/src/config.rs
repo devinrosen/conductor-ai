@@ -715,7 +715,8 @@ pub struct QueueConfig {
     #[serde(default = "default_stall_margin")]
     pub stall_margin: f64,
     /// A step's limit is never below this. An agent step past its limit that made no progress for
-    /// this long is `stalled`.
+    /// this long is `stalled`, and so is a script step that reported progress and then printed
+    /// nothing for this long (#4123).
     #[serde(default = "default_stall_floor_minutes")]
     pub stall_floor_minutes: u32,
     /// Only runs that started in this many days count toward a step's usual time.

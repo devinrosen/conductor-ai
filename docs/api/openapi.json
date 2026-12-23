@@ -3799,7 +3799,7 @@
             "type": "integer"
           },
           "last_change_at": {
-            "description": "When the agent last made progress: an event or a line in its log. `null` for a script,\nwhose output shows only when it ends.",
+            "description": "When the step last made progress: an agent's event or a line in its log, or the last output\nof a script that reported progress. `null` for any other script.",
             "type": [
               "string",
               "null"
@@ -3815,7 +3815,7 @@
           },
           "level": {
             "$ref": "#/components/schemas/DelayLevel",
-            "description": "`slow` is past its limit. `stalled` is an agent step that has also made no progress for\n`[queue] stall_floor_minutes`; a script step is never `stalled`."
+            "description": "`slow` is past its limit. `stalled` is a step that has also made no progress for\n`[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script\nthat reported progress and printed nothing since. A script that never reported progress is\nonly ever `slow`."
           },
           "limit_secs": {
             "description": "The time from which it counts as slow.",
@@ -4080,6 +4080,17 @@
               }
             ]
           },
+          "running_step": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusRunningStep",
+                "description": "The step at work in the item's own run (`active_run_id`) or a run below it (#4123); `null`\nwhen none is, such as at a gate or while the run waits for a place in a pool. Of several at\nonce, one that reported progress goes first, then the latest started."
+              }
+            ]
+          },
           "sign_off": {
             "oneOf": [
               {
@@ -4242,6 +4253,59 @@
           "ticket",
           "base_branch",
           "state"
+        ],
+        "type": "object"
+      },
+      "QueueStatusRunningStep": {
+        "description": "The step that an item's run is at (#4123).",
+        "properties": {
+          "last_output_at": {
+            "description": "When a script last printed something; `null` for an agent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "progress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StepProgress",
+                "description": "What a script says it is doing, such as `UI tests`, 43 of 74. `null` for an agent, and for\na script that reports nothing. For display only."
+              }
+            ]
+          },
+          "role": {
+            "description": "`script`, or `actor` or `reviewer` for an agent.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that has the step (a child's, maybe).",
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "workflow": {
+            "description": "That run's workflow.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "workflow",
+          "step_id",
+          "step_name",
+          "role",
+          "started_at"
         ],
         "type": "object"
       },
@@ -7092,7 +7156,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step`, `queue_changed` and\n`pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed` and `pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -7881,7 +7945,7 @@
     },
     "/api/queue": {
       "get": {
-        "description": "The queue's items in order, without the finished ones unless `items=all`, read from the database alone: a request never asks GitHub and changes nothing. The `queue_changed` event on `/api/events` says when to fetch it again.\n\nEach item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is always `not_merged`, and readiness is what the queue runner or `conductor queue status` last stored.\n\nAn item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the runner as there. `detail.wait` and `runner_status.running` check its process.",
+        "description": "The queue's items in order, without the finished ones unless `items=all`, read from the database alone: a request never asks GitHub and changes nothing. The `queue_changed` event on `/api/events` says when to fetch it again. It isn't sent when only the progress of a `running_step` changed: `workflow_step_progress` has that.\n\nEach item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is always `not_merged`, and readiness is what the queue runner or `conductor queue status` last stored.\n\nAn item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the runner as there. `detail.wait` and `runner_status.running` check its process.",
         "operationId": "queue.list",
         "parameters": [
           {
