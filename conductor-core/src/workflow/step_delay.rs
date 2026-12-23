@@ -10,8 +10,9 @@
 //! - **`slow`** is a step past its limit. **`stalled`** is an agent step past its limit with no
 //!   sign of progress for the floor time: no agent event and no growth of its log. A script's
 //!   output reaches the log only when it ends, so a script is only ever `slow`.
-//! - **Waits don't count**, for a pool place, a usage limit or a person: neither in a step's time
-//!   so far nor in the runs it is compared with. A step that waits for a person isn't looked at.
+//! - **Waits don't count**, for a pool place, an outside source, a usage limit or a person: neither
+//!   in a step's time so far nor in the runs it is compared with. A step that waits for a person
+//!   isn't looked at.
 //! - A `call workflow` step isn't looked at either, only the steps of the child run, so one hang
 //!   is one delay.
 //!
@@ -24,10 +25,11 @@ use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use runkon_stats::{percentile, Interval};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::run_figures::time_covered;
+use super::working_time::working_ms;
 use super::{WorkflowRun, ANCESTORS_CTE, RUN_TREE_CTE};
 use crate::agent::AgentManager;
 use crate::config::QueueConfig;
@@ -418,11 +420,10 @@ fn working_time(
             }
             None => end,
         };
-        waits.push((from, to));
+        waits.push(Interval::new(from, to));
     }
-    let working = (end - start) - time_covered(waits, start, end);
     Ok(Some(WorkingTime {
-        working_ms: working.num_milliseconds().max(0),
+        working_ms: working_ms(Interval::new(start, end), &waits),
         last_wait_end,
     }))
 }
@@ -470,7 +471,11 @@ fn step_limit(
     let floor_ms = minutes_ms(config.stall_floor_minutes);
     let limit = |source, samples: &[i64], repo| {
         let p95_ms = (source != LimitSource::Default)
-            .then(|| p95(samples))
+            .then(|| {
+                let mut sorted = samples.to_vec();
+                sorted.sort_unstable();
+                percentile(&sorted, 95)
+            })
             .flatten();
         let wanted = match p95_ms {
             Some(p95) => (p95 as f64 * config.stall_margin).round() as i64,
@@ -502,14 +507,6 @@ fn step_limit(
         LimitSource::Default
     };
     Ok(limit(source, &samples, repo))
-}
-
-/// The nearest-rank 95th percentile.
-fn p95(samples: &[i64]) -> Option<i64> {
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let rank = (sorted.len() * 95).div_ceil(100);
-    sorted.get(rank.checked_sub(1)?).copied()
 }
 
 /// How long the latest runs of `step` took, in ms, newest first: its completed rows in completed
@@ -899,17 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn p95_is_the_nearest_rank() {
-        assert_eq!(p95(&[]), None);
-        assert_eq!(p95(&[7]), Some(7));
-        let to = |n: i64| (1..=n).rev().collect::<Vec<_>>();
-        assert_eq!(p95(&to(20)), Some(19));
-        assert_eq!(p95(&to(21)), Some(20));
-        assert_eq!(p95(&to(50)), Some(48));
-        assert_eq!(p95(&to(100)), Some(95));
-    }
-
-    #[test]
     fn the_limit_is_the_p95_times_the_margin() {
         let f = Fixture::new();
         f.history("ticket-to-pr", "r1", "verify", 20, |i| i as f64);
@@ -1156,6 +1142,26 @@ mod tests {
         assert_eq!(f.delay().elapsed_ms, min(25.0));
         f.question("dismissed", 12.0, Some(2.0));
         assert!(f.delays().is_empty(), "15 minutes of work are in its limit");
+    }
+
+    #[test]
+    fn a_wait_for_an_outside_source_counts_neither_in_the_time_so_far_nor_in_the_samples() {
+        let f = Fixture::new();
+        f.history("ticket-to-pr", "r1", "verify", 20, |_| 100.0);
+        for i in 1..=20 {
+            let from = 1440.0 + i as f64;
+            let run = format!("ticket-to-pr-r1-verify-{i}");
+            f.wait(&run, "external", from - 5.0, Some(from - 95.0));
+        }
+        assert_eq!(f.limit("verify").p95_ms, Some(min(10.0)));
+
+        // 21 of its 60 minutes were work, a minute over the limit.
+        f.script("verify", 60.0);
+        f.wait("live", "external", 50.0, Some(11.0));
+        assert_eq!(f.delay().elapsed_ms, min(21.0));
+        // It waits again, since 5 minutes ago.
+        f.wait("live", "external", 5.0, None);
+        assert!(f.delays().is_empty(), "16 minutes of work are in its limit");
     }
 
     #[test]

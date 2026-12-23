@@ -5068,10 +5068,11 @@ mod tests {
             )
             .unwrap()
         };
-        // It cost more than all twenty. Nine of them took less than its 10 working minutes.
+        // It cost more than all twenty. Nine of them took less than its 10 working minutes, and
+        // the one that took as long counts half: 47.5, rounded.
         assert_eq!(
             figures("recent"),
-            (Some(70.0), Some(10 * 60_000), Some(100.0), Some(45.0))
+            (Some(70.0), Some(10 * 60_000), Some(100.0), Some(48.0))
         );
         assert_eq!(figures("old3"), (Some(3.0), Some(3 * 60_000), None, None));
         assert_eq!(figures("ancient"), (None, None, None, None));

@@ -2,7 +2,7 @@ use crate::agent::AgentManager;
 use crate::db::sql_placeholders;
 use crate::workflow::types::ConductorWorkflowRun;
 use crate::workflow::GateType;
-use crate::workflow::{WorkflowRunStatus, WorkflowStepStatus};
+use crate::workflow::{WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
 
 fn setup_db() -> rusqlite::Connection {
     let conn = crate::test_helpers::setup_db();
@@ -4148,14 +4148,99 @@ fn test_load_workflow_history_counts_only_completed_runs() {
     seed_estimation_history(&conn);
 
     let history = crate::workflow::load_workflow_history(&conn, "est-wf").unwrap();
-    let est = history.estimate_run(&[], None, "2024-01-03T00:00:00Z");
-    // The median of the 10- and 20-minute runs.
-    assert_eq!(est.whole_run.unwrap().point_ms, 900_000);
+    let est = history.estimate_run(&[], None, "2024-01-03T00:00:00Z", &[]);
+    // The median of the 10- and 20-minute runs is the lower one.
+    assert_eq!(est.whole_run.unwrap().point_ms, 600_000);
     assert!(
         history.step_estimates().is_empty(),
         "got {:?}",
         history.step_estimates()
     );
+}
+
+/// A completed run of `workflow` that started at midnight, with `(name, start, end)` steps in
+/// minutes since then. It ends with its last step.
+fn seed_past_run(
+    conn: &rusqlite::Connection,
+    workflow: &str,
+    steps: &[(&str, i64, i64)],
+) -> String {
+    let id = create_named_worktree_run(conn, "w1", workflow).id.clone();
+    let end = steps.last().unwrap().2;
+    set_run_times(conn, &id, "completed", &minute(0), Some(&minute(end)));
+    for (position, (name, from, to)) in steps.iter().enumerate() {
+        insert_timed_step(
+            conn,
+            &id,
+            name,
+            position as i64,
+            "completed",
+            Some(&minute(*from)),
+            Some(&minute(*to)),
+        );
+    }
+    id
+}
+
+/// `min` minutes after midnight.
+fn minute(min: i64) -> String {
+    format!("2024-01-01T{:02}:{:02}:00Z", min / 60, min % 60)
+}
+
+/// The time left, in minutes, in a run of `workflow` that has just finished `plan`.
+fn minutes_left_after_plan(conn: &rusqlite::Connection, workflow: &str) -> i64 {
+    let plan = WorkflowRunStep {
+        step_name: "plan".into(),
+        status: WorkflowStepStatus::Completed,
+        started_at: Some(minute(0)),
+        ..Default::default()
+    };
+    let history = crate::workflow::load_workflow_history(conn, workflow).unwrap();
+    let est = history.estimate_run(&[plan], None, &minute(0), &[]);
+    est.remaining.unwrap().remaining_ms / 60_000
+}
+
+#[test]
+fn an_external_wait_is_left_out_of_the_usual_times_and_the_time_left() {
+    let conn = setup_db();
+    let run = seed_past_run(&conn, "ext-wf", &[("plan", 0, 5), ("verify", 5, 45)]);
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+         VALUES ('w', ?1, 'external', 'ci', ?2, ?3)",
+        rusqlite::params![run, minute(10), minute(40)],
+    )
+    .unwrap();
+
+    let history = crate::workflow::load_workflow_history(&conn, "ext-wf").unwrap();
+    assert_eq!(history.step_estimates()["verify"].point_ms, 10 * 60_000);
+    assert_eq!(history.step_estimates()["plan"].point_ms, 5 * 60_000);
+    let est = history.estimate_run(&[], None, &minute(0), &[]);
+    assert_eq!(est.whole_run.unwrap().point_ms, 15 * 60_000);
+    assert_eq!(minutes_left_after_plan(&conn, "ext-wf"), 10);
+}
+
+#[test]
+fn an_hour_at_a_person_gate_does_not_change_the_time_left() {
+    let conn = setup_db();
+    seed_past_run(&conn, "plain-wf", &[("plan", 0, 5), ("implement", 5, 15)]);
+    let gated = seed_past_run(
+        &conn,
+        "gated-wf",
+        &[("plan", 0, 5), ("approve", 5, 65), ("implement", 65, 75)],
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET role = 'gate', gate_type = 'human_approval' \
+         WHERE workflow_run_id = ?1 AND step_name = 'approve'",
+        [&gated],
+    )
+    .unwrap();
+
+    assert_eq!(minutes_left_after_plan(&conn, "plain-wf"), 10);
+    assert_eq!(minutes_left_after_plan(&conn, "gated-wf"), 10);
+    let history = crate::workflow::load_workflow_history(&conn, "gated-wf").unwrap();
+    let mut names: Vec<&String> = history.step_estimates().keys().collect();
+    names.sort();
+    assert_eq!(names, ["implement", "plan"], "a gate has no working time");
 }
 
 #[test]

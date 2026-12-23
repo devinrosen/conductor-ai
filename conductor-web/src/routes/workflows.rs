@@ -166,12 +166,13 @@ pub struct WorkflowRunResponse {
     /// Max iterations configured for the active do-while loop, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_iterations: Option<i64>,
-    /// Estimated total workflow duration in milliseconds (hybrid: LLM + historical).
+    /// Estimated working time of the whole run in milliseconds (hybrid: LLM + historical). Like
+    /// `active_duration_ms`, it leaves out the time a run waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_duration_ms: Option<i64>,
-    /// Estimated milliseconds left in the whole run, for in-progress runs. Includes the steps
-    /// that haven't started. For the time left in the current step, use `step_estimates` and
-    /// the active step's `started_at`.
+    /// Estimated working time left in the whole run in milliseconds, for in-progress runs.
+    /// Includes the steps that haven't started. It stands still while the run waits. For the time
+    /// left in the current step, use `step_estimates` and the active step's `started_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_ms: Option<i64>,
     /// Confidence level for the remaining-time estimate.
@@ -183,9 +184,10 @@ pub struct WorkflowRunResponse {
     /// Upper bound (p75) of `estimated_remaining_ms`, covering the same steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_high_ms: Option<i64>,
-    /// Per-step time estimates for active runs (step_name → estimate), set whenever the
-    /// workflow has step history. A step's estimate less the time since its `started_at` is
-    /// the time left in that step.
+    /// Per-step estimates of the working time for active runs (step_name → estimate), set whenever
+    /// the workflow has step history. A step's estimate less the time since its `started_at`,
+    /// without the time the run waited since, is the time left in that step. A step that only
+    /// waits, such as a gate for a person, has no estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_estimates: Option<HashMap<String, conductor_core::workflow::Estimate>>,
     /// What a person is asked to answer about the run, as on `GET /api/workflows/runs/{id}`.
@@ -567,6 +569,14 @@ pub async fn list_all_workflow_runs_handler(
         )
         .collect();
     let no_history = WorkflowHistory::default();
+    // The waits don't count in the time a run has spent so far. The estimates do without them
+    // rather than fail the list.
+    let waits_by_run =
+        conductor_core::workflow::load_run_waits(&db, &active_run_ids, chrono::Utc::now())
+            .unwrap_or_else(|e| {
+                tracing::warn!("load_run_waits failed: {e}");
+                HashMap::new()
+            });
 
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
@@ -638,6 +648,10 @@ pub async fn list_all_workflow_runs_handler(
                     &run_steps,
                     plan_estimates.get(&run.id).copied(),
                     &run.started_at,
+                    waits_by_run
+                        .get(&run.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                 );
                 let step_ests = history.step_estimates();
                 (

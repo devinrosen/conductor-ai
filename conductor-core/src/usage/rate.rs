@@ -137,16 +137,6 @@ pub fn cost_between(runs: &[RunCost], t1: DateTime<Utc>, t2: DateTime<Utc>) -> f
         .sum()
 }
 
-fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = values.len();
-    if n % 2 == 1 {
-        values[n / 2]
-    } else {
-        (values[n / 2 - 1] + values[n / 2]) / 2.0
-    }
-}
-
 struct Point {
     at: DateTime<Utc>,
     pct: f64,
@@ -202,9 +192,9 @@ pub fn rate_from_spans(spans: &[f64], kind: WindowKind) -> RateEstimate {
         };
     }
     let start = spans.len().saturating_sub(MAX_PAIRS);
-    let mut recent = spans[start..].to_vec();
+    let recent = &spans[start..];
     RateEstimate {
-        k: median(&mut recent),
+        k: super::middle_value(recent.to_vec()).unwrap_or_else(|| kind.fallback_k()),
         pairs: recent.len(),
         source: RateSource::Measured,
     }
@@ -357,8 +347,8 @@ mod tests {
         let rate = rate_from_spans(&spans, WindowKind::FiveHour);
         assert_eq!(rate.source, RateSource::Measured);
         assert_eq!(rate.pairs, 4);
-        // spans 2.5, 5.0, 2.0, 3.0 → median (2.5 + 3.0) / 2
-        assert!((rate.k - 2.75).abs() < 1e-9, "{}", rate.k);
+        // spans 2.5, 5.0, 2.0, 3.0 → the lower middle one
+        assert!((rate.k - 2.5).abs() < 1e-9, "{}", rate.k);
     }
 
     #[test]

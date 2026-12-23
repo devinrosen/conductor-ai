@@ -45,6 +45,15 @@ pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
+/// The value at the position of the shared median ([`runkon_stats::median`], which takes whole
+/// numbers): the lower middle one for an even count. `None` when there are no values.
+fn middle_value(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let positions: Vec<i64> = (0..).take(values.len()).collect();
+    let middle = usize::try_from(runkon_stats::median(&positions)?).ok()?;
+    values.get(middle).copied()
+}
+
 /// A reading less than this many seconds after a run's newest row updates that
 /// row instead of adding one.
 const THROTTLE_SECS: i64 = 60;

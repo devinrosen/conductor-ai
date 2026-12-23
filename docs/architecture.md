@@ -35,6 +35,7 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
    │  runkon-notify           │    │      <worktree>/          │
    │  runkon-pool             │    │                           │
    │  runkon-queue            │    │                           │
+   │  runkon-stats            │    │                           │
    └────────────┬─────────────┘    └───────────────────────────┘
                 ▼
    ┌──────────────────────────┐
@@ -71,6 +72,25 @@ The runkon crates, all versioned together:
 | `runkon-ops` | What a person can do with the pools (list them, set a size live, reset it), with refusals by code, and a watcher that finds changes. `conductor-core/src/queue/pools.rs` opens it for the CLI, the MCP tools and the web routes |
 | `runkon-http` | Those operations as axum routes. `conductor-web/src/pools.rs` mounts them under `/api/pools` |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
+| `runkon-stats` | Figures from run history, and the arithmetic they are built from. Conductor uses the arithmetic ([below](#usual-times-ranks-and-slow-steps)) |
+
+### Usual times, ranks and slow steps
+
+These come from `runkon-stats`, and conductor has no copy of them:
+
+- the percentile (nearest rank) and the median (the lower middle value for an even count)
+- the rank of a value among others, in whole percent, where a tie counts half
+- the trust level that a number of samples gives
+- the time intervals that working time is computed with
+
+The rest stays in `conductor-core/src/workflow/`, because the crate's whole answers follow other rules or don't know conductor's tables:
+
+- `estimation.rs`: usual step times, the blend with a plan's `estimated_minutes`, and the time left. A step that overruns uses up only its own time, and a loop round is compared with the same round.
+- `run_figures.rs`: which waits a run had, the runs it is ranked among, and the stored columns.
+- `step_delay.rs`: the limits of `queue wait` with their fallback to all repos, the `[queue] stall_*` keys, the texts and `step_delay_reports`.
+- `run_stats.rs`: the sums of a run tree, whose cost is in `agent_runs`.
+
+`usage/rate.rs` and `usage/admission.rs` take the shared median too.
 
 ### Why the engine is a separate project
 

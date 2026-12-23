@@ -56,11 +56,13 @@ pub struct RunFigures {
     /// and for runs resumed before 0.42.0 the time before the resume isn't, because those waits
     /// weren't recorded.
     pub active_duration_ms: Option<i64>,
-    /// How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, so a run
-    /// that cost more than all of them has 100. It is compared with the completed, failed and
-    /// stopped runs of the same workflow that started in the 30 days before it. Child runs and
-    /// top-level runs are compared separately, and dry runs are left out. `null` with fewer than
-    /// 20 such runs, without a cost, and for cancelled runs and dry runs.
+    /// How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, in whole
+    /// percent, so a run that cost more than all of them has 100. A run that cost the same counts
+    /// half. For runs that ended before conductor 0.42.0, it counts as not cheaper and the share
+    /// isn't rounded. It is compared with the completed, failed and stopped runs of the same
+    /// workflow that started in the 30 days before it. Child runs and top-level runs are compared
+    /// separately, and dry runs are left out. `null` with fewer than 20 such runs, without a cost,
+    /// and for cancelled runs and dry runs.
     pub cost_percentile: Option<f64>,
     /// How the run's `active_duration_ms` ranks, by the same rule as `cost_percentile`.
     pub duration_percentile: Option<f64>,

@@ -53,10 +53,12 @@ When a filter is applied, the response has an `X-Conductor-Filters` header that 
 |---|---|
 | `total_cost_usd` | The recorded cost, child runs included, as `conductor workflow run-stats` shows it |
 | `active_duration_ms` | The time from start to end, less the waits for a person at a gate, for a place in a pool (such as a free queue slot), for an outside source and for a usage limit to reset, and less the time between a failure or stop and the resume |
-| `cost_percentile` | The share of comparison runs that cost less, 0 to 100 |
-| `duration_percentile` | The share of comparison runs with a shorter `active_duration_ms`, 0 to 100 |
+| `cost_percentile` | The share of comparison runs that cost less, 0 to 100 in whole percent. A run that cost the same counts half |
+| `duration_percentile` | The share of comparison runs with a shorter `active_duration_ms`, by the same rule |
 
 A run is compared with the completed, failed and stopped runs of the same workflow that started in the 30 days before it. Child runs and top-level runs are compared separately, and dry runs don't count. The percentiles are `null` with fewer than 20 such runs, and for cancelled runs and dry runs.
+
+**Percentiles of runs that ended before 0.42.0** keep the older rule: the share isn't rounded, and a tie counts as not lower.
 
 **Runs from before 0.35.0:** the upgrade fills in the figures for finished runs of the last 30 days. Waits for a slot or a usage limit weren't recorded then, so `active_duration_ms` of those runs still includes them. Only the time at gates is left out.
 

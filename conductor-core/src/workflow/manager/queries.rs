@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
+use runkon_stats::Interval;
 use rusqlite::{named_params, OptionalExtension};
 
 use crate::config::Config;
@@ -17,13 +19,11 @@ use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
-use crate::workflow::run_figures::{current_figures_sql, fill_waits_so_far, RANKED_RUN_STATUSES};
+use crate::workflow::run_figures::{
+    current_figures_sql, fill_waits_so_far, load_run_waits, RANKED_RUN_STATUSES,
+};
+use crate::workflow::working_time::working_ms;
 use rusqlite::Connection;
-
-/// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
-fn ms_between_sql(from: &str, to: &str) -> String {
-    format!("CAST(ROUND((julianday({to}) - julianday({from})) * 86400000) AS INTEGER)")
-}
 
 type WorkflowRunQueryResult = (String, String, String, String, Option<String>);
 
@@ -1556,16 +1556,22 @@ pub fn load_workflow_history(conn: &Connection, workflow_name: &str) -> Result<W
         .map(WorkflowHistory::from_timelines)
 }
 
-/// The newest completed runs of a workflow as `(run_id, duration_ms)`, without dry runs and
-/// runs whose timestamps don't give a positive duration.
+/// A completed run and the times it started and ended.
+struct CompletedRun {
+    id: String,
+    started: DateTime<Utc>,
+    ended: DateTime<Utc>,
+}
+
+/// The newest completed runs of a workflow, without dry runs and runs whose timestamps don't
+/// give a positive duration.
 fn recent_completed_runs(
     conn: &Connection,
     workflow_name: &str,
     limit: usize,
-) -> Result<Vec<(String, i64)>> {
-    let duration_ms = ms_between_sql("started_at", "ended_at");
+) -> Result<Vec<CompletedRun>> {
     let sql = format!(
-        "SELECT id, {duration_ms} AS duration_ms \
+        "SELECT id, started_at, ended_at \
          FROM workflow_runs \
          WHERE workflow_name = :workflow_name \
            AND status = 'completed' \
@@ -1574,18 +1580,29 @@ fn recent_completed_runs(
          ORDER BY ended_at DESC \
          LIMIT :limit"
     );
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(
+    let rows: Vec<(String, String, String)> = query_collect(
+        conn,
+        &sql,
         named_params! { ":workflow_name": workflow_name, ":limit": limit as i64 },
-        |row| Ok((row.get("id")?, row.get("duration_ms")?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, started, ended)| {
+            Some(CompletedRun {
+                started: WorkflowRun::parse_stored_time(&started)?,
+                ended: WorkflowRun::parse_stored_time(&ended)?,
+                id,
+            })
+        })
+        .collect())
 }
 
 /// Return when each completed step ran in the most recent completed runs of a workflow,
 /// newest run first, with steps ordered by start. Dry runs are excluded.
 ///
-/// Offsets are milliseconds since the run's `started_at`.
+/// Offsets are milliseconds of working time since the run's `started_at`: the run's waits
+/// ([`load_run_waits`]) are left out.
 pub fn get_completed_run_timelines(
     conn: &Connection,
     workflow_name: &str,
@@ -1595,45 +1612,60 @@ pub fn get_completed_run_timelines(
     if runs.is_empty() {
         return Ok(Vec::new());
     }
+    let run_ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
+    let waits = load_run_waits(conn, &run_ids, Utc::now())?;
 
+    // By the stored start, because steps around a wait can have the same offset.
     let placeholders = sql_placeholders(runs.len());
-    let started_ms = ms_between_sql("r.started_at", "s.started_at");
-    let ended_ms = ms_between_sql("r.started_at", "s.ended_at");
     let step_sql = format!(
-        "SELECT s.workflow_run_id, s.step_name, \
-                {started_ms} AS started_ms, \
-                {ended_ms} AS ended_ms \
+        "SELECT s.workflow_run_id, s.step_name, s.started_at, s.ended_at \
          FROM workflow_run_steps s \
-         JOIN workflow_runs r ON r.id = s.workflow_run_id \
          WHERE s.workflow_run_id IN ({placeholders}) \
            AND s.status = 'completed' \
            AND julianday(s.ended_at) >= julianday(s.started_at) \
-         ORDER BY started_ms, s.position"
+         ORDER BY julianday(s.started_at), s.position"
     );
     let mut stmt = conn.prepare(&step_sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(runs.iter().map(|(id, _)| id)),
-        |row| {
-            let run_id: String = row.get("workflow_run_id")?;
-            let step = TimelineStep {
-                step_name: row.get("step_name")?,
-                started_ms: row.get("started_ms")?,
-                ended_ms: row.get("ended_ms")?,
-            };
-            Ok((run_id, step))
-        },
-    )?;
-    let mut steps_by_run: HashMap<String, Vec<TimelineStep>> = HashMap::new();
+    let rows = stmt.query_map(rusqlite::params_from_iter(&run_ids), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut steps_by_run: HashMap<String, Vec<(String, DateTime<Utc>, DateTime<Utc>)>> =
+        HashMap::new();
     for row in rows {
-        let (run_id, step) = row?;
-        steps_by_run.entry(run_id).or_default().push(step);
+        let (run_id, step_name, started, ended) = row?;
+        let times = WorkflowRun::parse_stored_time(&started)
+            .zip(WorkflowRun::parse_stored_time(&ended));
+        if let Some((started, ended)) = times {
+            steps_by_run
+                .entry(run_id)
+                .or_default()
+                .push((step_name, started, ended));
+        }
     }
 
     Ok(runs
-        .into_iter()
-        .map(|(id, ended_ms)| CompletedRunTimeline {
-            ended_ms,
-            steps: steps_by_run.remove(&id).unwrap_or_default(),
+        .iter()
+        .map(|run| {
+            let waits = waits.get(&run.id).map(Vec::as_slice).unwrap_or_default();
+            let offset_ms = |to| working_ms(Interval::new(run.started, to), waits);
+            CompletedRunTimeline {
+                ended_ms: offset_ms(run.ended),
+                steps: steps_by_run
+                    .remove(&run.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(step_name, started, ended)| TimelineStep {
+                        step_name,
+                        started_ms: offset_ms(started),
+                        ended_ms: offset_ms(ended),
+                    })
+                    .collect(),
+            }
         })
         .collect())
 }

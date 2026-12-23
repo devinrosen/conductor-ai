@@ -3640,7 +3640,7 @@
             ]
           },
           "cost_percentile": {
-            "description": "How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, so a run\nthat cost more than all of them has 100. It is compared with the completed, failed and\nstopped runs of the same workflow that started in the 30 days before it. Child runs and\ntop-level runs are compared separately, and dry runs are left out. `null` with fewer than\n20 such runs, without a cost, and for cancelled runs and dry runs.",
+            "description": "How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, in whole\npercent, so a run that cost more than all of them has 100. A run that cost the same counts\nhalf. For runs that ended before conductor 0.42.0, it counts as not cheaper and the share\nisn't rounded. It is compared with the completed, failed and stopped runs of the same\nworkflow that started in the 30 days before it. Child runs and top-level runs are compared\nseparately, and dry runs are left out. `null` with fewer than 20 such runs, without a cost,\nand for cancelled runs and dry runs.",
             "format": "double",
             "type": [
               "number",
@@ -4442,7 +4442,7 @@
                 ]
               },
               "estimated_duration_ms": {
-                "description": "Estimated total workflow duration in milliseconds (hybrid: LLM + historical).",
+                "description": "Estimated working time of the whole run in milliseconds (hybrid: LLM + historical). Like\n`active_duration_ms`, it leaves out the time a run waits.",
                 "format": "int64",
                 "type": [
                   "integer",
@@ -4466,7 +4466,7 @@
                 ]
               },
               "estimated_remaining_ms": {
-                "description": "Estimated milliseconds left in the whole run, for in-progress runs. Includes the steps\nthat haven't started. For the time left in the current step, use `step_estimates` and\nthe active step's `started_at`.",
+                "description": "Estimated working time left in the whole run in milliseconds, for in-progress runs.\nIncludes the steps that haven't started. It stands still while the run waits. For the time\nleft in the current step, use `step_estimates` and the active step's `started_at`.",
                 "format": "int64",
                 "type": [
                   "integer",
@@ -4502,7 +4502,7 @@
                 "additionalProperties": {
                   "$ref": "#/components/schemas/Estimate"
                 },
-                "description": "Per-step time estimates for active runs (step_name → estimate), set whenever the\nworkflow has step history. A step's estimate less the time since its `started_at` is\nthe time left in that step.",
+                "description": "Per-step estimates of the working time for active runs (step_name → estimate), set whenever\nthe workflow has step history. A step's estimate less the time since its `started_at`,\nwithout the time the run waited since, is the time left in that step. A step that only\nwaits, such as a gate for a person, has no estimate.",
                 "propertyNames": {
                   "type": "string"
                 },

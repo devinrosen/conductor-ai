@@ -7,13 +7,19 @@
 //! The time left in a run comes from how long past completed runs took from the same step to
 //! their end ([`run_remaining_estimate`]), so it covers steps that haven't started yet.
 //!
+//! Every time is working time: the waits that `run_figures` leaves out of a run's working time
+//! (for a person, a pool place, an outside source, a usage limit or a resume) don't count, neither
+//! in the past runs nor in the time the live run has spent so far.
+//!
 //! All functions are pure (no DB, no async) — callers fetch data and pass it in.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use runkon_stats::{median, percentile, Interval, Trust};
 use serde::Serialize;
 
+use super::working_time::working_ms;
 use super::WorkflowRunStep;
 use super::WorkflowStepStatus;
 
@@ -108,12 +114,14 @@ impl WorkflowHistory {
         &self.step_estimates
     }
 
-    /// Estimate the whole duration and the time left of a run that has recorded `steps`.
+    /// Estimate the whole duration and the time left of a run that has recorded `steps` and waited
+    /// during `waits` ([`load_run_waits`](super::load_run_waits)).
     pub fn estimate_run(
         &self,
         steps: &[WorkflowRunStep],
         llm_estimate_ms: Option<i64>,
         started_at: &str,
+        waits: &[Interval],
     ) -> RunEstimate {
         let whole_run = estimate_with_confidence(llm_estimate_ms, &self.run_durations_ms);
         let remaining = run_remaining_estimate(
@@ -122,6 +130,7 @@ impl WorkflowHistory {
             &self.step_estimates,
             whole_run.as_ref(),
             started_at,
+            waits,
         );
         RunEstimate {
             whole_run,
@@ -130,8 +139,8 @@ impl WorkflowHistory {
     }
 }
 
-/// When each step of one past completed run ran. Offsets are milliseconds since the run's
-/// `started_at`.
+/// When each step of one past completed run ran. Offsets are milliseconds of working time since
+/// the run's `started_at`: a wait moves nothing forward, so steps on both sides of one touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedRunTimeline {
     /// When the run ended.
@@ -140,7 +149,8 @@ pub struct CompletedRunTimeline {
     pub steps: Vec<TimelineStep>,
 }
 
-/// One completed step of a [`CompletedRunTimeline`].
+/// One completed step of a [`CompletedRunTimeline`], with its offsets in working time. A step that
+/// only waited, such as a gate for a person, starts and ends at the same one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineStep {
     pub step_name: String,
@@ -163,7 +173,7 @@ pub fn estimate_duration_ms(
     llm_estimate_ms: Option<i64>,
     historical_durations_ms: &[i64],
 ) -> Option<i64> {
-    let historical_median = median(historical_durations_ms);
+    let historical_median = median(&sorted(historical_durations_ms));
     let n = historical_durations_ms.len();
 
     match n {
@@ -199,10 +209,9 @@ pub fn estimate_with_confidence(
         });
     }
 
-    let mut sorted = historical_durations_ms.to_vec();
-    sorted.sort_unstable();
-    let p25 = percentile(&sorted, 0.25);
-    let p75 = percentile(&sorted, 0.75);
+    let sorted = sorted(historical_durations_ms);
+    let p25 = percentile(&sorted, 25)?;
+    let p75 = percentile(&sorted, 75)?;
     let confidence = compute_confidence(n, historical_durations_ms);
 
     Some(Estimate {
@@ -213,16 +222,25 @@ pub fn estimate_with_confidence(
     })
 }
 
-/// Compute estimated remaining milliseconds for an in-progress run.
+/// Compute estimated remaining milliseconds for an in-progress run that waited during `waits`.
 ///
-/// Returns 0 when elapsed time already exceeds the estimate.
-pub fn estimated_remaining_ms(estimated_total_ms: i64, started_at: &str) -> i64 {
-    estimated_remaining_ms_at(estimated_total_ms, started_at, Utc::now())
+/// Returns 0 when its working time already exceeds the estimate.
+pub fn estimated_remaining_ms(
+    estimated_total_ms: i64,
+    started_at: &str,
+    waits: &[Interval],
+) -> i64 {
+    estimated_remaining_ms_at(estimated_total_ms, started_at, waits, Utc::now())
 }
 
-fn estimated_remaining_ms_at(estimated_total_ms: i64, started_at: &str, now: DateTime<Utc>) -> i64 {
+fn estimated_remaining_ms_at(
+    estimated_total_ms: i64,
+    started_at: &str,
+    waits: &[Interval],
+    now: DateTime<Utc>,
+) -> i64 {
     match parse_timestamp(started_at) {
-        Some(start) => (estimated_total_ms - elapsed_ms(start, now)).max(0),
+        Some(start) => (estimated_total_ms - elapsed_ms(start, waits, now)).max(0),
         None => 0,
     }
 }
@@ -265,20 +283,22 @@ pub fn estimate_all_steps(step_histories: &HashMap<String, Vec<i64>>) -> StepEst
 /// it adds nothing. Use [`run_remaining_estimate`] for the whole run.
 ///
 /// - **Completed/Skipped/Failed** steps contribute 0 (already done).
-/// - **Running** steps contribute `max(0, estimate - elapsed)`.
+/// - **Running** steps contribute `max(0, estimate - elapsed)`, without the time in `waits`.
 /// - **Pending/Waiting** steps contribute the full estimate.
 ///
 /// Returns `None` when no step has an estimate.
 pub fn live_remaining_estimate(
     steps: &[WorkflowRunStep],
     step_estimates: &StepEstimates,
+    waits: &[Interval],
 ) -> Option<LiveEstimate> {
-    live_remaining_estimate_at(steps, step_estimates, Utc::now())
+    live_remaining_estimate_at(steps, step_estimates, waits, Utc::now())
 }
 
 fn live_remaining_estimate_at(
     steps: &[WorkflowRunStep],
     step_estimates: &StepEstimates,
+    waits: &[Interval],
     now: DateTime<Utc>,
 ) -> Option<LiveEstimate> {
     let mut remaining_point: i64 = 0;
@@ -301,7 +321,7 @@ fn live_remaining_estimate_at(
                         .started_at
                         .as_deref()
                         .and_then(parse_timestamp)
-                        .map_or(0, |start| elapsed_ms(start, now));
+                        .map_or(0, |start| elapsed_ms(start, waits, now));
                     remaining_point += (est.point_ms - elapsed).max(0);
                     remaining_low += (est.low_ms - elapsed).max(0);
                     remaining_high += (est.high_ms - elapsed).max(0);
@@ -352,7 +372,7 @@ fn live_remaining_estimate_at(
 /// Prefers how long past completed runs (`timelines`) took from the run's current step to their
 /// end. Without that history (no step has started, or the step is new or renamed), it returns the
 /// larger of:
-/// - `whole_run` less the time since `started_at`;
+/// - `whole_run` less the time since `started_at`, without the time in `waits`;
 /// - the recorded steps' estimate ([`live_remaining_estimate`]), with `Low` confidence because it
 ///   misses the steps that haven't started.
 ///
@@ -364,6 +384,7 @@ pub fn run_remaining_estimate(
     step_estimates: &StepEstimates,
     whole_run: Option<&Estimate>,
     started_at: &str,
+    waits: &[Interval],
 ) -> Option<LiveEstimate> {
     run_remaining_estimate_at(
         steps,
@@ -371,6 +392,7 @@ pub fn run_remaining_estimate(
         step_estimates,
         whole_run,
         started_at,
+        waits,
         Utc::now(),
     )
 }
@@ -381,27 +403,26 @@ fn run_remaining_estimate_at(
     step_estimates: &StepEstimates,
     whole_run: Option<&Estimate>,
     started_at: &str,
+    waits: &[Interval],
     now: DateTime<Utc>,
 ) -> Option<LiveEstimate> {
-    if let Some(est) = remaining_from_history(steps, timelines, now) {
+    if let Some(est) = remaining_from_history(steps, timelines, waits, now) {
         return Some(est);
     }
 
+    let left_of = |total_ms| estimated_remaining_ms_at(total_ms, started_at, waits, now);
     let whole = whole_run.map(|est| LiveEstimate {
-        remaining_ms: estimated_remaining_ms_at(est.point_ms, started_at, now),
+        remaining_ms: left_of(est.point_ms),
         // A point blended with the LLM estimate can fall outside the historical p25-p75.
-        low_remaining_ms: estimated_remaining_ms_at(est.low_ms.min(est.point_ms), started_at, now),
-        high_remaining_ms: estimated_remaining_ms_at(
-            est.high_ms.max(est.point_ms),
-            started_at,
-            now,
-        ),
+        low_remaining_ms: left_of(est.low_ms.min(est.point_ms)),
+        high_remaining_ms: left_of(est.high_ms.max(est.point_ms)),
         confidence: est.confidence,
     });
-    let recorded = live_remaining_estimate_at(steps, step_estimates, now).map(|est| LiveEstimate {
-        confidence: Confidence::Low,
-        ..est
-    });
+    let recorded =
+        live_remaining_estimate_at(steps, step_estimates, waits, now).map(|est| LiveEstimate {
+            confidence: Confidence::Low,
+            ..est
+        });
 
     match (whole, recorded) {
         (Some(whole), Some(recorded)) if recorded.remaining_ms > whole.remaining_ms => {
@@ -419,6 +440,7 @@ fn run_remaining_estimate_at(
 fn remaining_from_history(
     steps: &[WorkflowRunStep],
     timelines: &[CompletedRunTimeline],
+    waits: &[Interval],
     now: DateTime<Utc>,
 ) -> Option<LiveEstimate> {
     // Skipped and pending steps have no `started_at`.
@@ -442,7 +464,7 @@ fn remaining_from_history(
     // `None` once the step has finished: only what follows it is left.
     let elapsed_in_step = match anchor.status {
         WorkflowStepStatus::Running | WorkflowStepStatus::Waiting | WorkflowStepStatus::Pending => {
-            Some(elapsed_ms(anchor_start, now))
+            Some(elapsed_ms(anchor_start, waits, now))
         }
         WorkflowStepStatus::Completed
         | WorkflowStepStatus::Skipped
@@ -486,42 +508,28 @@ fn parse_timestamp(s: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// Milliseconds from `start` to `now`, or 0 when `start` is in the future.
-fn elapsed_ms(start: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
-    (now - start).num_milliseconds().max(0)
+/// Milliseconds from `start` to `now` without the time in `waits`, or 0 when `start` is in the
+/// future.
+fn elapsed_ms(start: DateTime<Utc>, waits: &[Interval], now: DateTime<Utc>) -> i64 {
+    working_ms(Interval::new(start, now), waits)
 }
 
-/// Compute the median of a slice of durations.
-fn median(values: &[i64]) -> Option<i64> {
-    if values.is_empty() {
-        return None;
-    }
+fn sorted(values: &[i64]) -> Vec<i64> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
-    let mid = sorted.len() / 2;
-    if sorted.len().is_multiple_of(2) {
-        Some((sorted[mid - 1] + sorted[mid]) / 2)
-    } else {
-        Some(sorted[mid])
-    }
+    sorted
 }
 
-/// Compute the value at a given percentile (0.0–1.0) from a pre-sorted slice.
-fn percentile(sorted: &[i64], p: f64) -> i64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let idx = (p * (sorted.len() - 1) as f64).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
+/// The sample counts from which an estimate has medium and high confidence.
+const CONFIDENCE_BANDS: (usize, usize) = (3, 10);
 
-/// Determine confidence from sample count and coefficient of variation.
+/// Determine confidence from the sample count, and from the coefficient of variation: a wide
+/// spread never gives high confidence.
 fn compute_confidence(n: usize, values: &[i64]) -> Confidence {
-    if n < 3 {
-        return Confidence::Low;
-    }
-    if n < 10 {
-        return Confidence::Medium;
+    match Trust::from_samples(n, CONFIDENCE_BANDS, true) {
+        Trust::Low => return Confidence::Low,
+        Trust::Medium => return Confidence::Medium,
+        Trust::High => {}
     }
     let mean = values.iter().sum::<i64>() as f64 / n as f64;
     if mean <= 0.0 {
@@ -548,26 +556,6 @@ mod tests {
     use super::*;
 
     // ── v1 tests ─────────────────────────────────────────────────────
-
-    #[test]
-    fn test_median_odd() {
-        assert_eq!(median(&[100, 300, 200]), Some(200));
-    }
-
-    #[test]
-    fn test_median_even() {
-        assert_eq!(median(&[100, 200, 300, 400]), Some(250));
-    }
-
-    #[test]
-    fn test_median_single() {
-        assert_eq!(median(&[42]), Some(42));
-    }
-
-    #[test]
-    fn test_median_empty() {
-        assert_eq!(median(&[]), None);
-    }
 
     #[test]
     fn test_estimate_no_data() {
@@ -613,7 +601,7 @@ mod tests {
     #[test]
     fn test_estimate_historical_only_10_plus() {
         // 10+ runs: historical median, LLM ignored
-        let hist: Vec<i64> = (1..=12).map(|i| i * 100_000).collect(); // median ~650_000
+        let hist: Vec<i64> = (1..=12).map(|i| i * 100_000).collect(); // median 600_000
         let result = estimate_duration_ms(Some(1), &hist);
         assert_eq!(result, median(&hist));
     }
@@ -622,7 +610,7 @@ mod tests {
     fn test_remaining_basic() {
         // Use a start time 5 minutes ago
         let start = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-        let remaining = estimated_remaining_ms(600_000, &start); // 10 min total
+        let remaining = estimated_remaining_ms(600_000, &start, &[]); // 10 min total
                                                                  // Should be roughly 5 minutes remaining (300_000 ms), allow 2s tolerance
         assert!(
             remaining > 298_000 && remaining < 302_000,
@@ -633,12 +621,12 @@ mod tests {
     #[test]
     fn test_remaining_exceeded() {
         let start = (Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
-        assert_eq!(estimated_remaining_ms(600_000, &start), 0);
+        assert_eq!(estimated_remaining_ms(600_000, &start, &[]), 0);
     }
 
     #[test]
     fn test_remaining_bad_timestamp() {
-        assert_eq!(estimated_remaining_ms(600_000, "not-a-date"), 0);
+        assert_eq!(estimated_remaining_ms(600_000, "not-a-date", &[]), 0);
     }
 
     #[test]
@@ -668,19 +656,6 @@ mod tests {
     }
 
     // ── v2 tests ─────────────────────────────────────────────────────
-
-    #[test]
-    fn test_percentile_basic() {
-        let sorted = vec![100, 200, 300, 400, 500];
-        assert_eq!(percentile(&sorted, 0.0), 100);
-        assert_eq!(percentile(&sorted, 0.5), 300);
-        assert_eq!(percentile(&sorted, 1.0), 500);
-    }
-
-    #[test]
-    fn test_percentile_empty() {
-        assert_eq!(percentile(&[], 0.5), 0);
-    }
 
     #[test]
     fn test_confidence_low_sample() {
@@ -751,7 +726,7 @@ mod tests {
             make_named_step("plan", WorkflowStepStatus::Completed, None),
             make_named_step("implement", WorkflowStepStatus::Pending, None),
         ];
-        let live = live_remaining_estimate(&steps, &step_ests).unwrap();
+        let live = live_remaining_estimate(&steps, &step_ests, &[]).unwrap();
         // Only "implement" should contribute (plan is completed)
         assert_eq!(live.remaining_ms, step_ests["implement"].point_ms);
     }
@@ -768,7 +743,7 @@ mod tests {
             WorkflowStepStatus::Running,
             Some(&started_2m_ago),
         )];
-        let live = live_remaining_estimate(&steps, &step_ests).unwrap();
+        let live = live_remaining_estimate(&steps, &step_ests, &[]).unwrap();
         // 120s estimate - ~60s elapsed ≈ 60s remaining (allow 2s tolerance)
         assert!(live.remaining_ms > 58_000 && live.remaining_ms < 62_000);
     }
@@ -800,7 +775,7 @@ mod tests {
             make_named_step("completed_step", WorkflowStepStatus::Completed, None),
             make_named_step("pending_step", WorkflowStepStatus::Pending, None),
         ];
-        let live = live_remaining_estimate(&steps, &step_ests).unwrap();
+        let live = live_remaining_estimate(&steps, &step_ests, &[]).unwrap();
         // Only "pending_step" contributes — confidence should be High, not Low.
         assert_eq!(live.confidence, Confidence::High);
     }
@@ -813,7 +788,7 @@ mod tests {
             WorkflowStepStatus::Pending,
             None,
         )];
-        assert!(live_remaining_estimate(&steps, &step_ests).is_none());
+        assert!(live_remaining_estimate(&steps, &step_ests, &[]).is_none());
     }
 
     // ── v3 tests ─────────────────────────────────────────────────────
@@ -895,6 +870,7 @@ mod tests {
             &step_ests,
             Some(&minutes(25, 20, 30, Confidence::Medium)),
             &ago(7),
+            &[],
             fixed_now(),
         )
         .unwrap();
@@ -917,7 +893,7 @@ mod tests {
             Some(&ago(90)),
         )];
         let timelines = vec![timeline(30, &[("implement", 0, 10)]); 3];
-        let est = remaining_from_history(&steps, &timelines, fixed_now()).unwrap();
+        let est = remaining_from_history(&steps, &timelines, &[], fixed_now()).unwrap();
         assert_eq!(as_minutes(&est), (20, 20, 20));
     }
 
@@ -928,7 +904,7 @@ mod tests {
         let first = make_named_step("check", WorkflowStepStatus::Completed, Some(&ago(20)));
         let second = make_named_step("check", WorkflowStepStatus::Running, Some(&ago(0)));
         let remaining = |steps: &[WorkflowRunStep], run: &CompletedRunTimeline| {
-            remaining_from_history(steps, std::slice::from_ref(run), fixed_now())
+            remaining_from_history(steps, std::slice::from_ref(run), &[], fixed_now())
                 .unwrap()
                 .remaining_ms
                 / MIN
@@ -951,7 +927,7 @@ mod tests {
             make_named_step("b", WorkflowStepStatus::Completed, Some(&ago(5))),
         ];
         let timelines = vec![timeline(30, &[("a", 0, 20), ("b", 5, 8)]); 3];
-        let est = remaining_from_history(&steps, &timelines, fixed_now()).unwrap();
+        let est = remaining_from_history(&steps, &timelines, &[], fixed_now()).unwrap();
         // 10 minutes left in `a`, then its 10-minute tail. Anchoring on `b` would give 22.
         assert_eq!(as_minutes(&est), (20, 20, 20));
     }
@@ -966,7 +942,7 @@ mod tests {
         assert_eq!(history.step_estimates()["plan"].point_ms, 4 * MIN);
         assert!(!history.step_estimates().contains_key("instant"));
 
-        let est = history.estimate_run(&[], None, "not-a-timestamp");
+        let est = history.estimate_run(&[], None, "not-a-timestamp", &[]);
         let whole = est.whole_run.unwrap();
         assert_eq!((whole.point_ms, whole.high_ms), (10 * MIN, 10 * MIN));
         assert_eq!(est.remaining.unwrap().remaining_ms, 0);
@@ -974,7 +950,8 @@ mod tests {
 
     #[test]
     fn test_history_empty_uses_llm_estimate() {
-        let est = WorkflowHistory::default().estimate_run(&[], Some(5 * MIN), "not-a-timestamp");
+        let est =
+            WorkflowHistory::default().estimate_run(&[], Some(5 * MIN), "not-a-timestamp", &[]);
         assert_eq!(est.whole_run.unwrap().point_ms, 5 * MIN);
     }
 
@@ -985,7 +962,7 @@ mod tests {
             make_named_step("optional", WorkflowStepStatus::Skipped, None),
         ];
         let timelines = vec![timeline(30, &[("plan", 0, 10), ("implement", 10, 30)]); 3];
-        let est = remaining_from_history(&steps, &timelines, fixed_now()).unwrap();
+        let est = remaining_from_history(&steps, &timelines, &[], fixed_now()).unwrap();
         assert_eq!(as_minutes(&est), (20, 20, 20));
     }
 
@@ -998,6 +975,7 @@ mod tests {
             &HashMap::new(),
             Some(&minutes(25, 20, 30, Confidence::Medium)),
             &ago(5),
+            &[],
             fixed_now(),
         )
         .unwrap();
@@ -1024,6 +1002,7 @@ mod tests {
                 &step_ests,
                 whole,
                 started_at,
+                &[],
                 fixed_now(),
             )
             .unwrap()
@@ -1052,6 +1031,7 @@ mod tests {
                 &HashMap::new(),
                 Some(&whole),
                 &ago(5),
+                &[],
                 fixed_now(),
             )
             .unwrap();
@@ -1074,7 +1054,45 @@ mod tests {
             WorkflowStepStatus::Running,
             Some(&ago(1)),
         )];
-        assert!(run_remaining_estimate(&steps, &[], &HashMap::new(), None, &ago(1)).is_none());
+        assert!(run_remaining_estimate(&steps, &[], &HashMap::new(), None, &ago(1), &[]).is_none());
+    }
+
+    /// A wait from `from` to `to` minutes before [`fixed_now`].
+    fn wait(from: i64, to: i64) -> Interval {
+        let at = |min| fixed_now() - chrono::Duration::minutes(min);
+        Interval::new(at(from), at(to))
+    }
+
+    #[test]
+    fn test_run_remaining_stands_still_while_the_run_waits() {
+        // 10 minutes into the run, the step had worked 4 of its 10 when an open wait began.
+        let steps_at = |waited: i64| {
+            vec![make_named_step(
+                "implement",
+                WorkflowStepStatus::Running,
+                Some(&ago(4 + waited)),
+            )]
+        };
+        let timelines = vec![timeline(30, &[("plan", 0, 6), ("implement", 6, 16)]); 3];
+        for waited in [0, 1, 45] {
+            let waits = [wait(waited, 0)];
+            let est =
+                remaining_from_history(&steps_at(waited), &timelines, &waits, fixed_now()).unwrap();
+            assert_eq!(as_minutes(&est), (20, 20, 20), "{waited}");
+
+            // Without a past run that has the step: the whole run less its working time.
+            let est = run_remaining_estimate_at(
+                &steps_at(waited),
+                &[],
+                &HashMap::new(),
+                Some(&minutes(25, 20, 30, Confidence::Medium)),
+                &ago(10 + waited),
+                &waits,
+                fixed_now(),
+            )
+            .unwrap();
+            assert_eq!(as_minutes(&est), (15, 10, 20), "{waited}");
+        }
     }
 
     // ── Test helpers ─────────────────────────────────────────────────
