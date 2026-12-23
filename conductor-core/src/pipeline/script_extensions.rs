@@ -31,8 +31,7 @@ pub(super) fn parse_script_extensions(
              list, each written without its dot, for example \"kts\""
         )
     };
-    let extensions = ScriptExtensions::with_extras(extras)
-        .map_err(|e| explain(e.to_string()))?;
+    let extensions = ScriptExtensions::with_extras(extras).map_err(|e| explain(e.to_string()))?;
     let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     if let Some(bad) = extras.iter().find(|e| !e.chars().all(allowed)) {
         return Err(explain(format!(
