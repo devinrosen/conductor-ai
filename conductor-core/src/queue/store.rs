@@ -439,12 +439,11 @@ pub(super) fn ticket_facts(
         _ if !uses_answer(item) => None,
         AnswerFrom::Unused => None,
         AnswerFrom::List(answers) => answers.get(ticket)?,
-        AnswerFrom::Store => store
-            .remembered(ticket, &CHECK_PHASE.into())
-            .map_err(|e| ReadError::Failed(e.into()))?
-            .map(|r| from_remembered(&r))
-            .transpose()
-            .map_err(ReadError::Unreadable)?,
+        // Read as a list of one, so that an answer that can't be read is the item's own error
+        // and not a failure of the store.
+        AnswerFrom::Store => Answers::read_all(store, std::iter::once(item))
+            .map_err(ReadError::Failed)?
+            .get(ticket)?,
     };
     Ok(RowFacts {
         names,
