@@ -2955,8 +2955,12 @@ conductor workflow run release <repo> chore-release-X.Y.Z --wait --json
 ```
 
 (A worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it.) The
-optional `version` input must match the branch; by default it is the branch's suffix, `X.Y.Z` or
-`X.Y`. The run's base branch, `{{feature_base_branch}}`, is the release branch. The worktree's own
+optional `version` input must match the branch; by default it is the branch's suffix, `X.Y.Z`,
+`X.Y` or a SemVer pre-release `X.Y.Z-<pre>` such as `0.24.0-alpha` or `1.2.3-rc.1` (dot-separated
+`[0-9A-Za-z-]` identifiers, no leading zeros in numeric ones; build metadata, `+…`, is refused).
+The suffix is kept as it is in the milestone, the notes and the PR title, never cut to `X.Y.Z`;
+`lib-version.sh` holds the check and a SemVer comparison (`0.24.0-alpha` < `0.24.0`) for hooks
+that need one (#4294). The run's base branch, `{{feature_base_branch}}`, is the release branch. The worktree's own
 branch is never pushed: the release commit goes to `release/X.Y.Z` as a fast-forward.
 
 ### Steps

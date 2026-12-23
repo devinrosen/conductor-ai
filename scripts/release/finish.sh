@@ -305,6 +305,10 @@ else
   fi
 fi
 
+# Sourced after the pull and re-exec, so the release's own copy is the one used.
+# shellcheck source=../../.conductor/scripts/lib-version.sh
+source "$(dirname "$self")/../../.conductor/scripts/lib-version.sh"
+
 # --- 1. Verify the release -------------------------------------------------
 say "Step 1: verify release $tag"
 # awk reads to the end instead of exiting on the first match: an early exit closes the
@@ -410,7 +414,9 @@ main_sha=$(git rev-parse origin/main)
 found_any=0
 for b in $(git for-each-ref --format='%(refname:strip=4)' 'refs/remotes/origin/release/*'); do
   [[ $b != "$v" ]] || continue
-  [[ $(printf '%s\n%s\n' "$v" "$b" | sort -V | tail -n1) == "$b" ]] || continue
+  # SemVer order (lib-version.sh, #4294), not sort -V: GNU sort -V puts 0.24.0 before
+  # 0.24.0-alpha. A branch whose suffix isn't a version is skipped.
+  release_version_valid "$b" && version_lt "$v" "$b" || continue
   if git rev-parse -q --verify "refs/tags/v$b" >/dev/null; then continue; fi
   found_any=1
   ref=origin/release/$b
