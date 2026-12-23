@@ -49,14 +49,8 @@ fn create_file(dir: &Path) -> std::io::Result<std::fs::File> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(dir.join(format!("{}-{nanos}.jsonl", std::process::id())))
+    let name = format!("{}-{nanos}.jsonl", std::process::id());
+    super::open_owner_only(&dir.join(name), true)
 }
 
 impl Recorder {

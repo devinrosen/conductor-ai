@@ -47,14 +47,40 @@ pub fn connection_db_path(conn: &Connection) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Open `path` for append with owner-only permissions, refusing symlinks. Shared by the trace log
+/// and the query plan recorder.
+pub(crate) fn open_owner_only(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Install the SQL profile hooks (the slow-statement trace and the query plan recorder) on `conn`.
+/// rusqlite has one profile slot per connection, so the recorder, installed last, chains to the
+/// trace's callback. Every open path calls this once, after its migrations, so that their SQL
+/// isn't recorded.
+pub(crate) fn install_profilers(conn: &mut Connection) {
+    trace::install(conn);
+    record::install(conn);
+}
+
 /// Open (or create) the SQLite database with WAL mode enabled and a 5 s busy
 /// timeout.
 pub fn open_database(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
-    trace::install(&mut conn);
     configure_connection(&conn, BUSY_TIMEOUT)?;
     migrations::run(&conn)?;
-    record::install(&mut conn);
+    install_profilers(&mut conn);
     Ok(conn)
 }
 
@@ -101,13 +127,12 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    trace::install(&mut conn);
     conn.busy_timeout(busy_timeout)?;
     conn.pragma_update(None, "query_only", "1")?;
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
     migrations::check_runkon_not_newer(&conn)?;
-    record::install(&mut conn);
+    install_profilers(&mut conn);
     Ok((conn, version))
 }
 
@@ -146,13 +171,12 @@ fn open_compat(
     skip_close_checkpoint: bool,
 ) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
-    trace::install(&mut conn);
     if skip_close_checkpoint {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     configure_connection(&conn, busy_timeout)?;
     migrations::run_compat(&conn)?;
-    record::install(&mut conn);
+    install_profilers(&mut conn);
     Ok(conn)
 }
 
