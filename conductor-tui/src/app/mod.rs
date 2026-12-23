@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -56,6 +56,8 @@ pub struct App {
     workflow_shutdown: Arc<AtomicBool>,
     /// Shared selection state written by navigation, read by background poller to scope event queries.
     selected_worktree_id_shared: Arc<Mutex<Option<String>>>,
+    /// When an action last asked for a redraw. A tick measures the age of clock text from it.
+    last_redraw_at: Instant,
 }
 
 impl App {
@@ -73,6 +75,7 @@ impl App {
             workflow_threads: Vec::new(),
             workflow_shutdown: Arc::new(AtomicBool::new(false)),
             selected_worktree_id_shared: Arc::new(Mutex::new(None)),
+            last_redraw_at: Instant::now(),
         }
     }
 
@@ -180,7 +183,8 @@ impl App {
     /// Handle an action by mutating state. Returns true if the UI needs a redraw.
     ///
     /// This thin wrapper delegates to `handle_action` and updates
-    /// `status_message_at` whenever the status message presence changes.
+    /// `status_message_at` whenever the status message presence changes, and
+    /// `last_redraw_at` whenever a redraw is needed.
     pub(crate) fn update(&mut self, action: Action) -> bool {
         let had_message = self.state.status_message.is_some();
         // The tick no longer polls: the poller thread times its own polls. Any other
@@ -191,6 +195,10 @@ impl App {
         self.state.track_status_message_change(had_message);
         if check_poll_scope {
             self.request_workflow_poll(false);
+        }
+        if dirty {
+            // Any redraw also refreshes the text that follows the clock.
+            self.last_redraw_at = Instant::now();
         }
         dirty
     }

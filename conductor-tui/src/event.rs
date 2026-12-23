@@ -6,6 +6,9 @@ use crossterm::event::{self, Event as CrosstermEvent, KeyEvent, KeyEventKind};
 
 use crate::action::Action;
 
+/// How long the input thread waits after a failed read before it tries again.
+const READ_ERROR_PAUSE: Duration = Duration::from_secs(1);
+
 /// Notification sent to wake the main loop.
 enum Wake {
     Input,
@@ -41,13 +44,34 @@ impl BackgroundSender {
     }
 }
 
+/// Pass one terminal event on: a key press to the input channel, a resize to the background
+/// channel as `Action::Resize`. Every other event is dropped.
+/// Returns false when the receiving channel is closed.
+fn forward_event(
+    event: CrosstermEvent,
+    input_tx: &mpsc::Sender<KeyEvent>,
+    bg_tx: &BackgroundSender,
+) -> bool {
+    match event {
+        CrosstermEvent::Key(key) if key.kind == KeyEventKind::Press => {
+            if input_tx.send(key).is_err() {
+                return false;
+            }
+            let _ = bg_tx.wake_tx.send(Wake::Input);
+            true
+        }
+        CrosstermEvent::Resize(..) => bg_tx.send(Action::Resize),
+        _ => true,
+    }
+}
+
 /// The event loop with priority channels: input events are always processed
 /// before background events, ensuring key presses are never blocked by
 /// agent output, DB polls, or other background work.
 ///
 /// Architecture:
 ///   - `input_rx`: key events from crossterm (high priority)
-///   - `bg_rx`: background actions from agent threads, DB poller, ticks (low priority)
+///   - `bg_rx`: background actions from agent threads, DB poller, ticks, resizes (low priority)
 ///   - `wake_rx`: notification channel to unblock the main loop
 ///
 /// The main loop blocks on `wake_rx`, then drains `input_rx` first (always),
@@ -66,31 +90,23 @@ impl EventLoop {
         let (action_tx, bg_rx) = mpsc::channel();
         let (wake_tx, wake_rx) = mpsc::channel();
 
-        let bg_tx = BackgroundSender {
-            action_tx,
-            wake_tx: wake_tx.clone(),
-        };
+        let bg_tx = BackgroundSender { action_tx, wake_tx };
 
-        // Crossterm input reader thread — polls at 10ms for snappy key response
-        let input_wake_tx = wake_tx.clone();
-        let input_poll = Duration::from_millis(10);
+        // Crossterm input reader thread: blocks until the terminal has an event, so it
+        // doesn't wake while nothing happens. It holds crossterm's reader lock while it
+        // waits, so don't call `crossterm::cursor::position()` while it runs: that needs
+        // the same lock and would time out. `crossterm::terminal::size()` doesn't.
+        let input_bg_tx = bg_tx.clone();
         thread::spawn(move || loop {
-            if event::poll(input_poll).unwrap_or(false) {
-                loop {
-                    match event::read() {
-                        Ok(CrosstermEvent::Key(key)) if key.kind == KeyEventKind::Press => {
-                            if input_tx.send(key).is_err() {
-                                return;
-                            }
-                            let _ = input_wake_tx.send(Wake::Input);
-                        }
-                        Ok(_) => {}
-                        Err(_) => break,
-                    }
-                    if !event::poll(Duration::ZERO).unwrap_or(false) {
+            match event::read() {
+                Ok(event) => {
+                    if !forward_event(event, &input_tx, &input_bg_tx) {
                         break;
                     }
                 }
+                // A reader that can't start or read fails at once: without a pause this
+                // loop would use a whole core.
+                Err(_) => thread::sleep(READ_ERROR_PAUSE),
             }
         });
 
@@ -139,5 +155,95 @@ impl EventLoop {
     /// Get a background sender for worker threads.
     pub fn bg_sender(&self) -> BackgroundSender {
         self.bg_tx.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    struct Channels {
+        input_tx: mpsc::Sender<KeyEvent>,
+        input_rx: mpsc::Receiver<KeyEvent>,
+        bg_tx: BackgroundSender,
+        bg_rx: mpsc::Receiver<Action>,
+        wake_rx: mpsc::Receiver<Wake>,
+    }
+
+    fn channels() -> Channels {
+        let (input_tx, input_rx) = mpsc::channel();
+        let (action_tx, bg_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        Channels {
+            input_tx,
+            input_rx,
+            bg_tx: BackgroundSender { action_tx, wake_tx },
+            bg_rx,
+            wake_rx,
+        }
+    }
+
+    #[test]
+    fn resize_becomes_a_background_action_and_wakes_the_loop() {
+        let c = channels();
+        assert!(forward_event(
+            CrosstermEvent::Resize(120, 40),
+            &c.input_tx,
+            &c.bg_tx
+        ));
+        assert!(matches!(c.bg_rx.try_recv(), Ok(Action::Resize)));
+        assert!(matches!(c.wake_rx.try_recv(), Ok(Wake::Background)));
+        assert!(c.input_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn key_press_goes_to_the_input_channel_and_wakes_the_loop() {
+        let c = channels();
+        let key = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(forward_event(
+            CrosstermEvent::Key(key),
+            &c.input_tx,
+            &c.bg_tx
+        ));
+        assert_eq!(c.input_rx.try_recv(), Ok(key));
+        assert!(matches!(c.wake_rx.try_recv(), Ok(Wake::Input)));
+        assert!(c.bg_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn key_release_and_focus_are_dropped_without_a_wake() {
+        let c = channels();
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        for event in [CrosstermEvent::Key(release), CrosstermEvent::FocusGained] {
+            assert!(forward_event(event, &c.input_tx, &c.bg_tx));
+        }
+        assert!(c.input_rx.try_recv().is_err());
+        assert!(c.bg_rx.try_recv().is_err());
+        assert!(c.wake_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_channels_end_the_input_thread() {
+        let Channels {
+            input_tx,
+            input_rx,
+            bg_tx,
+            bg_rx,
+            wake_rx: _wake_rx,
+        } = channels();
+        drop(input_rx);
+        drop(bg_rx);
+        let key = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(!forward_event(CrosstermEvent::Key(key), &input_tx, &bg_tx));
+        assert!(!forward_event(
+            CrosstermEvent::Resize(120, 40),
+            &input_tx,
+            &bg_tx
+        ));
     }
 }
