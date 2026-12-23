@@ -40,8 +40,8 @@ use crate::new_id;
 const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Once a tick has read this many bytes, remaining runs wait for the next tick.
 const TICK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
-/// Smaller budget for the web poller, which holds the shared database mutex while a tick
-/// runs: bounds how long other request handlers can be stalled during catch-up.
+/// Smaller budget for the API server's 2-second poller, which also announces questions, gates and
+/// queue changes: bounds how long a tick can hold those up during catch-up.
 pub const WEB_TICK_BYTE_BUDGET: usize = 1024 * 1024;
 /// Completed or failed runs are read for this long after they end.
 const RECENT_END_HOURS: i64 = 24;

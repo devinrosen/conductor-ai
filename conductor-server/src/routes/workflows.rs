@@ -36,12 +36,23 @@ fn emit_status_for(res: &conductor_core::workflow::WorkflowResult) -> &'static s
     }
 }
 
-/// Acquire state locks, build a [`NotificationCtx`], and call
-/// [`fire_workflow_notification`]. Locks are released when this function
-/// returns, before the caller emits any downstream events.
+/// Build a [`NotificationCtx`] and call [`fire_workflow_notification`], on a connection of its
+/// own: a hook of a trusted repo runs `git`, and the API must not wait for that on the shared
+/// one (#4305). Blocks, so call it from a blocking thread.
 fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs<'_>) {
-    let conn = state.db.blocking_lock();
-    let cfg = state.config.blocking_read();
+    let conn = match conductor_core::db::open_database(&state.db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!(
+                run_id = args.run_id,
+                "no notification for the ended run: can't open the database: {e}"
+            );
+            return;
+        }
+    };
+    // Clone the config and drop the guard: the hooks run `git`, and a held read guard would
+    // make a queued config writer, and every read after it, wait for them.
+    let cfg = state.config.blocking_read().clone();
     let ctx = NotificationCtx {
         conn: &conn,
         config: &cfg.notifications,
@@ -905,19 +916,25 @@ pub async fn cancel_workflow(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<RunActionResponse>, ApiError> {
-    let db = state.db.lock().await;
+    // Its own connection: cancelling waits up to 5 seconds for each agent to exit.
+    let run_id = id.clone();
+    tokio::task::spawn_blocking(move || -> conductor_core::error::Result<()> {
+        let conn = conductor_core::db::open_database(&state.db_path)?;
+        let run = conductor_core::workflow::get_workflow_run(&conn, &run_id)?
+            .ok_or_else(|| ConductorError::WorkflowRunNotFound { id: run_id.clone() })?;
 
-    // Verify run exists
-    let run = conductor_core::workflow::get_workflow_run(&db, &id)?
-        .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
+        conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")?;
 
-    conductor_core::workflow::cancel_run(&db, &id, "Cancelled by user")?;
-
-    state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
-        run_id: id.clone(),
-        worktree_id: run.worktree_id.clone(),
-        status: "cancelled".to_string(),
-    });
+        // Announced from here, not after the await: when the client has gone, the cancel still
+        // ends but the handler doesn't go on.
+        state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
+            run_id,
+            worktree_id: run.worktree_id.clone(),
+            status: "cancelled".to_string(),
+        });
+        Ok(())
+    })
+    .await??;
 
     Ok(Json(RunActionResponse {
         status: "cancelled",
@@ -2426,6 +2443,135 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resumed_runs_notification_does_not_need_the_shared_connection() {
+        let (state, _db_file) = th::seeded_state();
+        state.config.write().await.notifications = test_notification_config();
+        let shared = state.db.lock().await;
+
+        let notifier = state.clone();
+        let fired = tokio::task::spawn_blocking(move || {
+            fire_notification_via_state(
+                &notifier,
+                &WorkflowNotificationArgs {
+                    run_id: "run-notify-2",
+                    workflow_name: "my-workflow",
+                    target_label: None,
+                    succeeded: true,
+                    parent_workflow_run_id: None,
+                    repo_slug: "",
+                    branch: "",
+                    duration_ms: None,
+                    ticket_url: None,
+                    error: None,
+                    repo_id: None,
+                    worktree_id: None,
+                },
+            );
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), fired)
+            .await
+            .expect("it doesn't wait for the shared connection")
+            .unwrap();
+
+        let claimed: i64 = shared
+            .query_row(
+                "SELECT COUNT(*) FROM notification_log WHERE entity_id = 'run-notify-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claimed, 1, "the notification was fired");
+    }
+
+    /// Cancelling waits for the run's agent to exit; other routes answer meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_api_answers_while_a_cancel_waits_for_an_agent() {
+        use conductor_core::agent::{AgentManager, AgentRunStatus};
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        use std::time::Duration;
+
+        // The agent ignores SIGTERM. It has its own process group, because a cancel signals the
+        // whole group.
+        let mut agent = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(agent.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+
+        let (state, _db_file) = th::seeded_state_with_agent_run();
+        let run_id = {
+            let db = state.db.lock().await;
+            AgentManager::new(&db)
+                .update_run_subprocess_pid("ar1", agent.id())
+                .unwrap();
+            let run_id = conductor_core::test_helpers::seed_workflow_run_on_worktree(
+                &db,
+                "w1",
+                "wf",
+                WorkflowRunStatus::Running,
+                None,
+                None,
+            );
+            let step =
+                conductor_core::workflow::insert_step(&db, &run_id, "build", "actor", false, 0, 0)
+                    .unwrap();
+            conductor_core::workflow::update_step_status(
+                &db,
+                &step,
+                WorkflowStepStatus::Running,
+                Some("ar1"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            run_id
+        };
+
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workflows/runs/{run_id}/cancel"))
+            .body(Body::empty())
+            .unwrap();
+        let cancel = tokio::spawn(api_router().with_state(state.clone()).oneshot(request));
+
+        // The agent's run is stored as cancelled just before the agent is signalled.
+        let own = conductor_core::db::open_database(&state.db_path).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let run = AgentManager::new(&own).get_run("ar1").unwrap().unwrap();
+                if run.status == AgentRunStatus::Cancelled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancel reaches the agent");
+
+        let (status, _) =
+            tokio::time::timeout(Duration::from_secs(1), get_response("/api/repos", state))
+                .await
+                .expect("GET /api/repos answers in under 1 second");
+        assert_eq!(status, StatusCode::OK);
+        assert!(!cancel.is_finished(), "the cancel still waits");
+
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        let response = cancel.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     // --- get_workflow_step_log tests ---
