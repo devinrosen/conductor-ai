@@ -173,7 +173,13 @@ fn seed_runs_of_two_repos(conn: &rusqlite::Connection) {
         ("e-other", None, Some("r2"), "pending", "2026-01-05"),
         ("d-repo", None, Some("r1"), "stopped", "2026-01-02"),
         ("c-worktree", Some("w1"), None, "needs_resume", "2026-01-02"),
-        ("b-crossed", Some("w3"), Some("r1"), "cancelling", "2026-01-03"),
+        (
+            "b-crossed",
+            Some("w3"),
+            Some("r1"),
+            "cancelling",
+            "2026-01-03",
+        ),
         ("dry", Some("w1"), Some("r1"), "completed", "2026-01-06"),
         ("a-none", None, None, "pending", "2026-01-03"),
     ] {
