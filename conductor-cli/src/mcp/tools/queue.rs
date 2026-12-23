@@ -153,6 +153,21 @@ fn json_reply(value: conductor_core::error::Result<impl serde::Serialize>) -> Ca
     }
 }
 
+/// How long a milestone took and where the time went (#4250). Same JSON as `conductor queue report
+/// --json`.
+pub(super) fn tool_queue_report(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let milestone = require_arg!(args, "milestone");
+    let repo = require_arg!(args, "repo");
+    let now = chrono::Utc::now();
+    match queue::milestone_report(&conductor.conn, &conductor.config, repo, milestone, now) {
+        Ok(None) => tool_err(queue::nothing_to_report(repo, milestone)),
+        report => json_reply(report),
+    }
+}
+
 /// The queue's pools and which workflows use them (#4038, #4086). Same JSON as `conductor queue pool list --json`.
 pub(super) fn tool_queue_pool_list(conductor: &Conductor) -> CallToolResult {
     let now = chrono::Utc::now();
@@ -560,6 +575,27 @@ mod tests {
             .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("2", "two")])
             .unwrap();
         (file, c)
+    }
+
+    #[test]
+    fn the_report_is_cores_and_a_milestone_with_nothing_is_an_error() {
+        let (_f, c) = seeded();
+        let queued = "2026-01-10T10:00:00Z".parse().unwrap();
+        queue::insert_merged_ticket(&c.conn, "r1", "7", "release/1.2.0", queued);
+        let report = |milestone: &str, repo: &str| {
+            tool_queue_report(&c, &args(json!({"milestone": milestone, "repo": repo})))
+        };
+
+        let shown: Value = serde_json::from_str(&text(&report("1.2.0", "alpha"))).unwrap();
+        // It is merged, so the time of the call changes nothing.
+        let now = chrono::Utc::now();
+        let core = queue::milestone_report(&c.conn, &c.config, "alpha", "1.2.0", now).unwrap();
+        assert_eq!(shown, serde_json::to_value(core.unwrap()).unwrap());
+        assert_eq!(shown["wall_ms"], 50 * 60_000);
+
+        let nothing = err_text(&report("9.9.9", "alpha"));
+        assert!(nothing.contains("release/9.9.9 in alpha"), "{nothing}");
+        assert!(err_text(&report("1.2.0", "nope")).contains("nope"));
     }
 
     #[test]

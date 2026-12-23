@@ -276,6 +276,73 @@ pub fn list_runs_by_status(
     )
 }
 
+/// A top-level run that the queue started for a ticket, as [`queue_root_runs`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueRootRun {
+    pub id: String,
+    /// The run's ticket, with its source ID; `None` when the run has none, or the ticket was
+    /// deleted.
+    pub ticket: Option<(String, String)>,
+    pub status: WorkflowRunStatus,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+/// The top-level runs of the queue's tickets on `base` in the repo `repo_id`, oldest first: the
+/// runs `item_runs`, which the queue's items record, and those the queue started on a worktree
+/// with that base. The latter include runs that a retry replaced and runs of items that left the
+/// queue. A run from before conductor kept who started it counts only for the tickets
+/// `item_tickets`. Dry runs and runs of the workflow `except` are left out, unless an item records
+/// them.
+pub(crate) fn queue_root_runs(
+    conn: &Connection,
+    repo_id: &str,
+    base: &str,
+    item_runs: &[String],
+    item_tickets: &[String],
+    except: &str,
+) -> Result<Vec<QueueRootRun>> {
+    query_collect(
+        conn,
+        &format!(
+            "WITH roots(id) AS (
+               SELECT value FROM json_each(:item_runs)
+               UNION
+               SELECT workflow_runs.id FROM worktrees w
+               JOIN workflow_runs ON workflow_runs.worktree_id = w.id
+               WHERE w.repo_id = :repo AND w.base_branch = :base
+                 AND {root} AND {NOT_DRY_RUN} AND workflow_runs.workflow_name != :except
+                 AND (workflow_runs.started_by = 'queue'
+                   OR (workflow_runs.started_by IS NULL
+                     AND workflow_runs.ticket_id IN (SELECT value FROM json_each(:item_tickets))))
+             )
+             SELECT r.id, t.id AS ticket_id, t.source_id, r.status, r.started_at, r.ended_at
+             FROM roots JOIN workflow_runs r ON r.id = roots.id
+             LEFT JOIN tickets t ON t.id = r.ticket_id
+             ORDER BY datetime(r.started_at), r.id",
+            root = top_level_predicate!(),
+        ),
+        named_params! {
+            ":item_runs": serde_json::json!(item_runs).to_string(),
+            ":repo": repo_id,
+            ":base": base,
+            ":except": except,
+            ":item_tickets": serde_json::json!(item_tickets).to_string(),
+        },
+        |row| {
+            let ticket_id: Option<String> = row.get("ticket_id")?;
+            let source_id: Option<String> = row.get("source_id")?;
+            Ok(QueueRootRun {
+                id: row.get("id")?,
+                ticket: ticket_id.zip(source_id),
+                status: row.get("status")?,
+                started_at: row.get("started_at")?,
+                ended_at: row.get("ended_at")?,
+            })
+        },
+    )
+}
+
 /// List child workflow runs for a given parent run, ordered by start time.
 pub fn list_child_workflow_runs(
     conn: &Connection,

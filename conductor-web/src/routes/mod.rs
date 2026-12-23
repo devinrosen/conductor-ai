@@ -64,6 +64,7 @@ pub fn api_router() -> Router<AppState> {
         )
         // Milestone queue
         .route("/api/queue", get(queue::get_queue))
+        .route("/api/queue/report", get(queue::get_queue_report))
         .route("/api/queue/{item_id}/retry", post(queue::retry_queue_item))
         .route("/api/queue/{item_id}/move", post(queue::move_queue_item))
         .route("/api/queue/pause", post(queue::pause_queue))

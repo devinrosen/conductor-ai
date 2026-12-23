@@ -75,6 +75,7 @@ an `ErrorBody` instead: decide by its `code`, show its `message`, and find what 
         crate::routes::agents::submit_feedback,
         // Milestone queue
         crate::routes::queue::get_queue,
+        crate::routes::queue::get_queue_report,
         crate::routes::queue::retry_queue_item,
         crate::routes::queue::move_queue_item,
         crate::routes::queue::pause_queue,
@@ -664,6 +665,62 @@ mod tests {
                 assert!(properties.get(field).is_some(), "{schema}.{field}");
             }
         }
+    }
+
+    #[test]
+    fn queue_report_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let get = &doc["paths"]["/api/queue/report"]["get"];
+        let body = &get["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/QueueReport");
+        for param in ["milestone", "repo"] {
+            let documented = get["parameters"].as_array().unwrap().iter();
+            let mut required = documented.filter(|p| p["name"] == param && p["required"] == true);
+            assert!(required.next().is_some(), "{param}: {get}");
+        }
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 4] = [
+            (
+                "QueueReport",
+                &[
+                    "milestone",
+                    "repo",
+                    "wall_ms",
+                    "running_ms",
+                    "waits_ms",
+                    "pool_waits_recorded",
+                    "active_ms",
+                    "idle",
+                    "tickets",
+                    "chain",
+                ],
+            ),
+            (
+                "ReportWaits",
+                &["gate", "pool", "external", "usage", "stopped"],
+            ),
+            ("IdleStretch", &["from", "to", "label", "item"]),
+            (
+                "TicketTimes",
+                &[
+                    "ticket",
+                    "queued_at",
+                    "started_at",
+                    "merged_at",
+                    "working_ms",
+                ],
+            ),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
+        assert_eq!(
+            schemas["PoolWaitsRecorded"]["enum"],
+            serde_json::json!(["all", "some", "none"])
+        );
     }
 
     #[test]

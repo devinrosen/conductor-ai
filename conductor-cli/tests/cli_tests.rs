@@ -5268,6 +5268,53 @@ fn queue_status_color_and_finished_items() {
     assert_eq!(failed["retry"]["options"][0]["action"], "start_over");
 }
 
+/// `queue report --json` prints what core returns, for `--repo` or the repo of the current
+/// directory (#4250).
+#[test]
+fn queue_report_prints_the_milestones_report() {
+    use conductor_core::{queue, test_helpers as th};
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path().canonicalize().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", path.to_str().unwrap());
+    let queued = "2026-01-10T10:00:00Z".parse().unwrap();
+    queue::insert_merged_ticket(&conn, "r1", "7", "release/1.2.0", queued);
+    let report = |dir: &std::path::Path, args: &[&str]| {
+        conductor_cmd(home.path())
+            .current_dir(dir)
+            .args(["queue", "report", "--milestone"])
+            .args(args)
+            .assert()
+    };
+
+    // It is merged, so the time of the call changes nothing.
+    let (config, now) = (
+        conductor_core::config::Config::default(),
+        chrono::Utc::now(),
+    );
+    let core = queue::milestone_report(&conn, &config, "alpha", "1.2.0", now).unwrap();
+    let core = serde_json::to_value(core.unwrap()).unwrap();
+    for (dir, args) in [
+        (home.path(), &["1.2.0", "--repo", "alpha", "--json"][..]),
+        (path.as_path(), &["1.2.0", "--json"][..]),
+    ] {
+        let out = report(dir, args).success().get_output().stdout.clone();
+        let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(shown, core, "{args:?}");
+    }
+    report(&path, &["1.2.0"])
+        .success()
+        .stdout(predicate::str::starts_with("alpha 1.2.0: 50m00s from "));
+
+    report(home.path(), &["1.2.0"])
+        .failure()
+        .stderr(predicate::str::contains("--repo <slug>"));
+    report(&path, &["9.9.9"])
+        .failure()
+        .stderr(predicate::str::contains("release/9.9.9 in alpha"));
+}
+
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
 /// behind it (#3794).
 #[test]
