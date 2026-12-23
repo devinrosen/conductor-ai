@@ -4,7 +4,8 @@
 #
 # read_required_checks PR_NUMBER [REPO]
 #   REPO (owner/name), when given, is passed as --repo (squash-merge passes it on every
-#   gh call, #3414). Sets CHECKS to a JSON array of {name, bucket} and returns 0. gh pr checks exits 1
+#   gh call, #3414). Sets CHECKS to a JSON array of {name, bucket, link} and returns 0 (link is what
+#   lib-ci-rerun.sh finds a failing check's Actions job by, #4304). gh pr checks exits 1
 #   for a failing check and 8 for a pending one, still printing the JSON: that JSON is
 #   used whatever the exit code. Only gh's own "no required checks reported" message, or
 #   "no checks reported" (a repo with no CI, or a push whose checks aren't registered yet,
@@ -82,7 +83,7 @@ _read_pr_checks() {
 
 read_required_checks() {
   local rc=0
-  _read_pr_checks "$1" "${2:-}" "required checks" --required --json name,bucket || rc=$?
+  _read_pr_checks "$1" "${2:-}" "required checks" --required --json name,bucket,link || rc=$?
   CHECKS="${_PR_CHECKS}"
   CHECKS_ERROR="${_PR_CHECKS_ERROR}"
   CHECKS_EMPTY_REASON="no required checks reported"

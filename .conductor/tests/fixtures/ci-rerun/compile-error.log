@@ -1,0 +1,31 @@
+﻿2026-12-23T05:23:31.4039295Z Current runner version: '2.338.2'
+2026-12-23T05:24:33.9484722Z [1m[92m   Compiling[0m axum-core v0.5.6
+2026-12-23T05:24:35.2652908Z [1m[92m   Compiling[0m hyper-util v0.1.20
+2026-12-23T05:24:35.6067839Z [1m[92m   Compiling[0m ref-cast-impl v1.0.25
+2026-12-23T05:24:35.7441726Z [1m[92m   Compiling[0m zip v3.0.0
+2026-12-23T05:24:35.9535363Z [1m[92m   Compiling[0m serde_derive_internals v0.29.1
+2026-12-23T05:24:36.5360261Z [1m[92m   Compiling[0m foreign-types v0.3.2
+2026-12-23T05:24:36.5585536Z [1m[92m   Compiling[0m openssl v0.10.78
+2026-12-23T05:24:36.5653011Z [1m[92m   Compiling[0m schemars_derive v1.2.1
+2026-12-23T05:24:36.5698182Z [1m[91merror[E0599][0m[1m: no method named `pre_exec` found for mutable reference `&mut Command` in the current scope[0m
+2026-12-23T05:24:36.5717806Z   [1m[94m--> [0mconductor-core/src/process_group.rs:49:13
+2026-12-23T05:24:36.5727701Z    [1m[94m|[0m
+2026-12-23T05:24:48.3833267Z [1m[92m   Compiling[0m linux-raw-sys v0.4.15
+2026-12-23T05:24:48.7103834Z [1m[92m   Compiling[0m rustix v0.38.44
+2026-12-23T05:24:49.4967983Z [1m[92m   Compiling[0m predicates v3.1.4
+2026-12-23T05:24:50.2827898Z [1m[92m   Compiling[0m hashbrown v0.15.5
+2026-12-23T05:24:50.6428193Z [1mFor more information about this error, try `rustc --explain E0599`.[0m
+2026-12-23T05:24:50.7830626Z [1m[91merror[0m: could not compile `conductor-core` (lib) due to 1 previous error
+2026-12-23T05:24:50.7834358Z [1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+2026-12-23T05:24:51.7315712Z [1m[33mwarning[0m[1m: unused dependency `notify`[0m
+2026-12-23T05:24:51.7316603Z   [1m[94m--> [0mconductor-core/Cargo.toml:35:1
+2026-12-23T05:24:51.7317142Z    [1m[94m|[0m
+2026-12-23T05:24:51.7317567Z [1m[94m35[0m [1m[94m|[0m notify = "6"
+2026-12-23T05:24:51.7318078Z    [1m[94m|[0m [1m[33m^^^^^^^^^^^^[0m
+2026-12-23T05:24:51.7318541Z    [1m[94m|[0m
+2026-12-23T05:24:51.7319864Z    [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+2026-12-23T05:24:51.7320693Z [1m[96mhelp[0m: consider removing the dependency on `notify`
+2026-12-23T05:24:51.7321436Z [1m[33mwarning[0m: `conductor-core` (manifest) generated 1 warning
+2026-12-23T05:24:51.7645901Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-tui' '--package=conductor-web'[0m` exited with code [1m101[0m
+2026-12-23T05:24:51.7670772Z ##[error]Process completed with exit code 101.
+2026-12-23T05:24:51.7802647Z Post job cleanup.
