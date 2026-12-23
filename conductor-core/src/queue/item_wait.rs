@@ -1745,7 +1745,7 @@ mod tests {
         assert_eq!(r.asker, Some(Subject::Run { id: "run1".into() }));
         assert!(one.needs_person());
 
-        let got = item_waits(&entries, Some(&running()), &[], &[], Utc::now());
+        let got = item_waits(&entries, &[], Some(&running()), &[], Utc::now());
         let two = crate::queue::resolve_item(&conn, "alpha#2").unwrap();
         assert_eq!(got.len(), 2);
         assert!(is_plan(got[0].as_ref().unwrap()));
