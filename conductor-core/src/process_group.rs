@@ -2,7 +2,6 @@
 //!
 //! The command runs in a process group of its own (`process_group(0)`), so its pgid is its pid.
 
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -78,6 +77,7 @@ pub fn install_handlers(handler: extern "C" fn(libc::c_int), keep_ignored_hup: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
 
     #[test]
     fn a_group_that_ignores_the_signal_is_killed_after_the_grace() {
