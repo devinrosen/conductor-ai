@@ -23,14 +23,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use runkon_flow::dsl::{AgentRef, ValidationError, WorkflowDef, WorkflowNode};
-use runkon_pool::PoolKey;
 
 use super::pin::{read_pipeline_toml, PIN_FILE};
 use super::resolve::layered_pipeline_setting;
 use crate::error::Result;
-use crate::queue::runkon::item::{
-    is_reserved_pool, pool_name_problem, AGENT_POOL, COMPUTE_POOL, EXTERNAL_POOL,
-};
+use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL};
 
 /// The pipeline base's CPU-heavy script steps: builds, lints and test suites. Each takes a place
 /// in the `compute` pool unless the repo's `[resources]` or the workflow file names another
@@ -86,16 +83,7 @@ pub(super) fn validate_resources(
         if step.trim().is_empty() {
             return Err("`[resources]` has an empty step name".to_string());
         }
-        let problem = if pool.contains("{{") {
-            Some("has a `{{variable}}`: name one pool")
-        } else if ![AGENT_POOL, EXTERNAL_POOL].contains(&pool.as_str())
-            && is_reserved_pool(&PoolKey::new(pool.as_str()))
-        {
-            Some("is the queue's own pool, which a step can't take a place in")
-        } else {
-            pool_name_problem(pool)
-        };
-        if let Some(problem) = problem {
+        if let Some(problem) = step_pool_problem(pool, true) {
             return Err(format!(
                 "`[resources] {step}`: the pool \"{pool}\" {problem}"
             ));

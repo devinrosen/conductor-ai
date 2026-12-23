@@ -43,6 +43,9 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue pool assign <workflow> <pool>` and `conductor queue pool unassign <workflow>`
   choose the pool that a workflow's runs use (see
   [Which workflows use which pool](#which-workflows-use-which-pool)).
+- `conductor queue pool run <pool> [--max-wait <duration>] -- <command…>` runs a command with a place
+  in a pool, from a step, an agent's tool call, a merge or a terminal (see
+  [A pool place around a command](#a-pool-place-around-a-command)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
   admission hold, the last error) above the items. A refused merge's hold shows on the
@@ -367,11 +370,15 @@ conductor queue pool reset agent               # back to the config's size
   `usage`. Nothing is refused for it. Each ticket run still goes through the
   [usage admission check](#admission-holds).
 - **Names.** Holders and waiters are shown by their ticket (`alpha#41`), a run with its workflow
-  (`alpha#41 (ticket-to-pr)`), and a run without a ticket by its workflow and repo.
+  (`alpha#41 (ticket-to-pr)`), and a run without a ticket by its workflow and repo. A command run with
+  [`queue pool run`](#a-pool-place-around-a-command) is shown by itself; its `holder` has the kind
+  `process`.
 - **Where a live size shows.** `queue status` prints a line for each, such as ``Pool agent: 2 places,
   set live until <time>; config: 1 (`conductor queue pool reset agent`)``. The JSON (`--json`,
   `conductor_queue_status`, `GET /api/queue`) has them in `runner.pools_set_live` (`pool`,
   `capacity`, `default_capacity`, `until`), empty when there are none.
+- **`capacity` can be `null`** in the pool list, for a pool with `unlimited` or `external` set. No pool
+  is either yet.
 - **MCP and web.** `conductor_queue_pool_list`, `conductor_queue_pool_set` and
   `conductor_queue_pool_reset`; `GET /api/pools`, `GET /api/pools/{pool}`, and `PUT` and `DELETE
   /api/pools/{pool}/capacity`, with the event `pools_changed` (see the
@@ -929,8 +936,69 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
   the holder until then. Two things aren't stopped: a process that left the group (`setsid`,
   `launchd`), and the script of a run whose engine process has died. That run's place stays held
   until its lease runs out.
-- **The repo still needs a lock of its own** for what takes no place: runs started outside the queue,
-  and the suites that the `verify-acceptance` agent of a merge runs itself.
+- **Only the queue's own runs take these places.** A script that also runs elsewhere, in a run started
+  outside the queue, in an agent's tool call (such as the suites that the `verify-acceptance` agent of
+  a merge runs) or in a terminal, takes the place itself, with the next section's command. Then the
+  repo needs no lock of its own.
+
+### A pool place around a command
+
+`conductor queue pool run` runs any command with a place in a pool (#4153), whoever starts it:
+
+```bash
+conductor queue pool run simulator -- .conductor/scripts/ui-test.sh --fast
+```
+
+It waits in line, runs the command, gives the place back and exits with the command's exit code.
+
+- **When it has to wait** it says on stderr who has the place and who is ahead in line, and again when
+  that changes. It asks every 5 s. When the pool has room, nothing is printed.
+- **A place its run has already counts.** When its run, a run above it or the queue item it works for
+  has the pool's place, the command starts at once and takes none. So a script can always use the
+  command, also as a step that `[resources]` gives a place, and one wrapped command can run another. It
+  knows its run from `CONDUCTOR_WORKFLOW_RUN_ID`, which every script and agent step gets.
+- **Which pool.** Any pool a step can name, except `agent`; `check` and `merge` are refused too. One
+  without a size has one place.
+- **Where it stands in line.** In a run of a queue item, with that item, by its
+  [stage and position](#who-gets-the-next-place) when it starts to wait. Otherwise ahead of the queue,
+  as a [run started outside it](#runs-outside-the-queue-in-a-pool).
+- **`--max-wait 10m`** gives up after that time: the command doesn't run. Without it, it waits as long
+  as it takes.
+
+| Exit code | Meaning |
+|---|---|
+| the command's | it ran; 128 + the signal when a signal ended it |
+| 75 | `--max-wait` ran out, and the command didn't run |
+| 127, 126 | there is no such command, or it can't be executed |
+| 1 | conductor refused or failed before the start, with the reason on stderr |
+
+- **Signals.** SIGINT, SIGTERM and SIGHUP go to the command and everything in its process group. What
+  is left after 10 s is killed. Then the place is given back, and the exit code is 128 + the signal.
+  While the command still waits, a signal takes it out of line. Under `nohup`, SIGHUP does nothing.
+- **Input and output.** stdout and stderr are the command's own. stdin is passed on, except a terminal:
+  then the command reads an empty one.
+- **A lease of 60 s,** renewed every 20 s. When the wrapper is killed with SIGKILL, its place ends
+  within about a minute, also when no queue runner is there.
+- **A lost place.** When the machine slept for longer than the lease, somebody else may have got the
+  place. The command goes on, a warning says so on stderr, and it stands in line for a place again.
+- **Who sees it.** `queue pool list` and `/api/pools` list the command as a holder or waiter:
+  `ui-test.sh --fast (alpha#41, ticket-to-pr at implement)`, or `ui-test.sh --fast (pid 4242)` outside
+  a run. `queue status` prints a line for each, and its JSON has them in `runner.pool_processes`
+  (`pool`, `label`, `has_place`, `since`). **So put no secret in the arguments.**
+
+Know these limits:
+
+- **From an agent's tool call, start it in the background and follow its output.** The wait can last
+  longer than the tool's time limit, which would end the command.
+- **With the queue stopped,** a run suspended for the same pool stays in line, and a command behind it
+  waits until the queue runs again. Use `--max-wait` where that matters.
+- **A parent that kills sooner than 10 s.** `conductor pipeline verify` gives its commands 5 s after a
+  SIGTERM. A command that ignores the signal can then outlive its wrapper on macOS and overlap with the
+  next one, once the lease has run out. On Linux it ends with its wrapper.
+- **`give_back_slot_after`.** When a workflow's agent steps are
+  [assigned](#which-workflows-use-which-pool) to the pool that a command names, the command counts on
+  the agent step's place, and [that setting](#giving-the-agent-slot-back-during-long-tool-calls) gives
+  it back during a long tool call. Give such commands a pool of their own.
 
 ### The compute pool
 
@@ -953,8 +1021,8 @@ suspended until one of the first two ends its step.
 - **Runs started outside the queue** take no `compute` place, as they take no `[resources]` place.
 - **A run created before the upgrade** keeps the definition it stored, and its resumes take no
   `compute` place.
-- **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take no place yet: #4153
-  adds `conductor queue pool run` for them.
+- **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take a place only when
+  they run with [`conductor queue pool run compute --`](#a-pool-place-around-a-command).
 
 ### The external pool
 
@@ -1008,7 +1076,8 @@ that is starting. Each waiter has the rank of its item's stage, lower first:
   names that step otherwise ranks its ticket runs as `implement` until they end.
 - **Re-ranked on each poll.** The runner asks again for each waiter at every poll, and changes its
   priority only when the answer changed. So a run whose PR opens while it waits moves up, and a
-  `queue move` counts.
+  `queue move` counts. A command that waits with
+  [`queue pool run`](#a-pool-place-around-a-command) keeps the priority it started with.
 - **A long wait moves up one rank.** A waiter that has waited longer than `max_wait` (30 minutes by
   default) gets the rank one lower than its stage's, never below 0. It moves up once, however long it
   waits. `max_wait = "0"` turns that off.

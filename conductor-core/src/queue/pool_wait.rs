@@ -235,6 +235,7 @@ pub(crate) fn merge_ahead_in_pool<'a>(
         Holder::Run { run_id, .. } => items
             .iter()
             .find(|i| i.merge_run_id.as_deref() == Some(run_id.as_str())),
+        Holder::Process { .. } => None,
     };
     pool.holders
         .iter()

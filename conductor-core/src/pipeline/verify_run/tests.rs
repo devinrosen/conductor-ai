@@ -238,15 +238,25 @@ fn endless_output_is_cut_at_the_cap_with_a_marker() {
 
 #[test]
 fn the_clean_environment_drops_the_engines_variables() {
+    const KEPT: [&str; 5] = [
+        "CONDUCTOR_HOME",
+        "CONDUCTOR_DB_PATH",
+        "CONDUCTOR_WORKFLOW_RUN_ID",
+        "CONDUCTOR_STEP",
+        "CONDUCTOR_POOL_HOLDER",
+    ];
     for (k, _) in exec::clean_env() {
         let k = k.to_string_lossy();
         assert!(
-            !(k.starts_with("FLOW_")
-                || (k.starts_with("CONDUCTOR_")
-                    && k != "CONDUCTOR_HOME"
-                    && k != "CONDUCTOR_DB_PATH")),
+            !(k.starts_with("FLOW_") || (k.starts_with("CONDUCTOR_") && !KEPT.contains(&&*k))),
             "{k} kept"
         );
+    }
+    for k in KEPT.into_iter().chain(["PATH", "HOME"]) {
+        assert!(exec::keeps_env(k), "{k} dropped");
+    }
+    for k in ["CONDUCTOR_BASE_BRANCH", "CONDUCTOR_STEP_ID", "FLOW_STEP"] {
+        assert!(!exec::keeps_env(k), "{k} kept");
     }
 }
 

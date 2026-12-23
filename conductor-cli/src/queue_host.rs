@@ -21,7 +21,7 @@ use conductor_core::queue::assignments::{
 };
 use conductor_core::queue::display::external_wait_text;
 use conductor_core::queue::pools::{
-    self, HolderView, LivePoolSize, PoolOverview, PoolView, WaiterRank,
+    self, describe_holder, HolderView, LivePoolSize, PoolOverview, PoolView, WaiterRank,
 };
 use conductor_core::queue::priority::WaiterKey;
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
@@ -529,15 +529,6 @@ fn set_live(until: Option<&str>, from: &str, config: Option<u32>) -> String {
         .unwrap_or_default();
     let config = config.map(|n| format!("; config: {n}")).unwrap_or_default();
     format!("set live{until}{from}{config}")
-}
-
-fn describe_holder(view: &HolderView) -> String {
-    format!(
-        "{} at {} since {}",
-        view.label,
-        view.holder.part(),
-        view.since.to_rfc3339()
-    )
 }
 
 /// A holder of the `external` pool, with what its step waits on (#4274), as its queue item says it.

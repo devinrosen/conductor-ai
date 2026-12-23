@@ -45,6 +45,7 @@ mod smoke;
 pub(crate) mod stats_history;
 mod step_attempts;
 pub mod step_delay;
+pub mod step_env;
 pub(crate) mod step_log;
 pub(crate) mod types;
 

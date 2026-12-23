@@ -208,6 +208,7 @@ fn is_full(pool: &PoolView, item: Option<&QueueItem>, tree: &HashSet<String>) ->
     let own = |holder: &Holder| match holder {
         Holder::Run { run_id, .. } => tree.contains(run_id),
         Holder::QueueItem { item_id, .. } => item.is_some_and(|item| *item_id == item.id),
+        Holder::Process { .. } => false,
     };
     if pool.holders.iter().any(|held| own(&held.holder)) {
         return false;

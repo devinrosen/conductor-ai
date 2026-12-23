@@ -25,7 +25,7 @@ use super::already_fixed::AlreadyFixed;
 use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
-use super::pools::{live_sizes, LivePoolSize};
+use super::pools::{live_sizes, pool_processes, LivePoolSize, PoolProcess};
 use super::store::Stores;
 use super::{readiness, MergeLookup, ParkKind, QueueItem, QueueState, SignOff};
 use crate::config::Config;
@@ -167,6 +167,9 @@ pub struct RunnerStatus {
     /// of each: empty when every pool has its size from the config. Such a size also holds with
     /// no runner running, and outlasts `queue stop` + `queue run`.
     pub pools_set_live: Vec<LivePoolSize>,
+    /// The commands started with `conductor queue pool run` (#4153) that have a pool place or
+    /// wait for one, by pool, those with a place first. Empty when there are none.
+    pub pool_processes: Vec<PoolProcess>,
     /// When `conductor queue stop` was given (RFC 3339), until `conductor queue run`: no queued
     /// ticket is checked, started or merged. `null` when the queue wasn't stopped on purpose.
     pub queue_stopped_at: Option<String>,
@@ -252,12 +255,14 @@ pub(super) fn runner_and_start_holds(
     let stores = Stores::on(conn)?;
     let record = stores.queue.runner()?;
     let notes = read_notes(conn)?;
+    let views = stores.pool_views(now)?;
     let mut status = RunnerStatus {
         admission_hold_until: notes.hold_until,
         admission_message: notes.hold_message,
         last_error: notes.last_error,
         pause: read_pause_at(conn, now)?,
-        pools_set_live: live_sizes(&stores.pool_views(now)?),
+        pools_set_live: live_sizes(&views),
+        pool_processes: pool_processes(&views),
         queue_stopped_at: read_stopped(conn)?,
         outside_runner: outside_runner_with(conn, now, alive)?,
         ..RunnerStatus::default()

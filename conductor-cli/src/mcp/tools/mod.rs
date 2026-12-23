@@ -812,6 +812,8 @@ fn all_tools() -> Vec<Tool> {
              `runner.pools_set_live` has each pool whose size was set live (`pool`, `capacity`, \
              `default_capacity`, the config's, and `until`; conductor_queue_pool_set), empty when \
              all have the config's. \
+             `runner.pool_processes` has each command run with `conductor queue pool run` that has \
+             a pool place or waits for one (`pool`, `label`, `has_place`, `since`). \
              `in_flight` is \
              true while an item is running, preparing or merging, a ticket check is running, or \
              an approved or prepared one can still merge; wait \
@@ -1351,7 +1353,9 @@ fn all_tools() -> Vec<Tool> {
              config's), `override_capacity` and `override_until` (a size set live, null when there \
              is none), `sized_by` (the key or pattern the size comes from), and `holders` and \
              `waiters` (the next one first), each with `label` (its ticket or workflow), `holder` \
-             and `since`. There can be more holders than places after a size was lowered. \
+             and `since`. A `holder` of kind `process` is a command run with `conductor queue pool \
+             run`; its `label` is the command, with the run and step or the process ID it belongs \
+             to. There can be more holders than places after a size was lowered. \
              `assignments` says which runs use which pool: `workflow` (`*` for every workflow \
              without an assignment of its own), `repo` (null for all), `runs` (`queue`: the runs \
              the queue starts; `outside`: all others), `pool` (null: they take no place), `source` \

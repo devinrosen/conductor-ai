@@ -1997,6 +1997,14 @@
       "until": "<time>"
     },
     "pid": 1,
+    "pool_processes": [
+      {
+        "has_place": true,
+        "label": "ui-test.sh --fast (pid 4242)",
+        "pool": "simulator",
+        "since": "<time>"
+      }
+    ],
     "pools_set_live": [
       {
         "capacity": 1,

@@ -117,6 +117,7 @@ pub const UNSET_IN_DELAY: [&str; 3] = [
 pub const UNSET_WITHOUT_PAUSE: &[&str] = &[
     "runner.outside_runner",
     "runner.pause",
+    "runner.pool_processes",
     "runner.pools_set_live",
     "runner.queue_stopped_at",
     "runner.stop_requested_at",
@@ -765,7 +766,7 @@ pub fn pools(conn: &Connection, fixture: &QueueFixture) {
         let place = store.acquire(pool, &holder, 0, lease, now).unwrap();
         assert!(place.is_some(), "the pool {pool} is full");
     }
-    assert!(store.join(&agent, &run(ANSWERED), 0, now).unwrap());
+    assert!(store.join(&agent, &run(ANSWERED), 0, None, now).unwrap());
 }
 
 /// [`APPROVED`] prepares its PR (#4217), and its `prepare-merge` run waits in the agents' line,
@@ -778,7 +779,7 @@ pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, Str
     queue::set_prepare_run(conn, &item, Some(&run)).unwrap();
     let agent = PoolKey::new(AGENT_POOL);
     let waiter = Holder::run(&run, "rebase");
-    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, Utc::now());
+    let joined = queue::pool_store(conn, &[]).join(&agent, &waiter, 0, None, Utc::now());
     assert!(
         joined.unwrap(),
         "the prepare run didn't join the agents' line"
@@ -787,7 +788,8 @@ pub fn prepare_waiter(conn: &Connection, fixture: &QueueFixture) -> (String, Str
 }
 
 /// The fixture's paused variant: a queue pause with a reason and an end, a pool size set live,
-/// a runner asked to stop, and a process that serves the runs started outside the queue.
+/// a command with a pool place (`queue pool run`), a runner asked to stop, and a process that
+/// serves the runs started outside the queue.
 pub fn pause(conn: &Connection) {
     let request = queue::PauseRequest {
         reason: Some("cutting a release".into()),
@@ -796,6 +798,9 @@ pub fn pause(conn: &Connection) {
     };
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
     size_pools(conn);
+    let simulator = PoolKey::new("simulator");
+    let process = Holder::process("01PROCESS", "ui-test.sh --fast (pid 4242)");
+    queue::fill_pool(conn, &simulator, &process);
     queue::runner::request_stop(conn).unwrap();
     queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));
 }

@@ -26,6 +26,8 @@ mod smoke;
 #[cfg(unix)]
 mod staged_verify;
 #[cfg(unix)]
+mod step_env;
+#[cfg(unix)]
 mod stop;
 mod types;
 

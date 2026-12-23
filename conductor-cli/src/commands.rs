@@ -650,6 +650,25 @@ pub enum PoolCommands {
         #[arg(long, value_enum, default_value_t = conductor_core::queue::assignments::RunsChoice::UNASSIGN_DEFAULT.into())]
         runs: RunsArg,
     },
+    /// Run a command with a place in a pool, so that it takes turns with the steps and the other
+    /// commands that use the pool, whoever starts it: an agent, a merge or a person. It waits in
+    /// line and says on stderr who has the place, runs the command and gives the place back. In a
+    /// run whose tree or queue item has the pool's place already, the command starts at once.
+    /// Exits with the command's exit code (128 + the signal when one ended it, 127 when there is
+    /// no such command), or 75 when `--max-wait` runs out
+    Run {
+        /// The pool, as `[resources]` names one, such as `simulator`. One without a size has one
+        /// place. Not `agent`, `check` or `merge`, which are the queue's own
+        pool: String,
+        /// Give up after waiting this long: 30s, 10m, 2h, 1d (at most 30 days). The command then
+        /// doesn't run, and the exit code is 75. Without it, it waits as long as it takes
+        #[arg(long, value_name = "DURATION")]
+        max_wait: Option<String>,
+        /// The command and its arguments, after `--`. The pool list shows them, so pass no
+        /// secrets in them
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
 }
 
 /// `--runs` of the pool assignments.
@@ -1891,6 +1910,43 @@ mod tests {
     }
 
     #[test]
+    fn test_queue_pool_run_takes_the_command_after_the_dashes() {
+        let argv = [
+            "pool",
+            "run",
+            "simulator",
+            "--max-wait",
+            "10m",
+            "--",
+            "sh",
+            "--max-wait",
+        ];
+        match queue_command(&argv) {
+            QueueCommands::Pool {
+                command:
+                    PoolCommands::Run {
+                        pool,
+                        max_wait,
+                        command,
+                    },
+            } => {
+                assert_eq!(pool, "simulator");
+                assert_eq!(max_wait.as_deref(), Some("10m"));
+                assert_eq!(command, ["sh", "--max-wait"]);
+            }
+            _ => panic!("expected pool run"),
+        }
+        for wrong in [
+            &["simulator"][..],
+            &["simulator", "sh"],
+            &["simulator", "--"],
+        ] {
+            let argv = [&["conductor", "queue", "pool", "run"][..], wrong].concat();
+            assert!(Cli::try_parse_from(argv).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
     fn test_queue_pool_parses() {
         let pool_command = |argv: &[&str]| {
             let argv = [&["pool"][..], argv].concat();
@@ -2156,8 +2212,9 @@ pub enum PipelineCommands {
     /// and the run stops at the first that fails. Each stage's result is kept in the worktree's
     /// git directory for the commit, and `--summary` merges the kept results (or the
     /// `verify-<stage>` steps' results in $PRIOR_CONTEXTS) into one, as a run without `--stage`
-    /// gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed, stdin
-    /// closed, in their own process group, with `[stages] timeout` or their own time limit.
+    /// gives it. Commands run with the engine's CONDUCTOR_* and FLOW_* variables removed (except
+    /// those that `queue pool run` finds its run's places with), stdin closed, in their own
+    /// process group, with `[stages] timeout` or their own time limit.
     /// SIGTERM, SIGINT and SIGHUP end the running command's process group and exit 143.
     ///
     /// Reads verify.toml and git; never opens the conductor database except read-only, for the

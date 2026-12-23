@@ -359,7 +359,7 @@ impl RkActionExecutorAdapter {
                 .agent_bin
                 .clone()
                 .unwrap_or_else(|| crate::agent_runtime::resolve_conductor_bin().into()),
-            env: cache_env,
+            env: crate::workflow::step_env::agent_step_env(cache_env, ctx.run_id(), &params.name),
             log_path_for_run: std::sync::Arc::new(|run_id: &str| {
                 crate::config::agent_log_path(run_id)
                     .unwrap_or_else(|_| std::env::temp_dir().join(format!("{run_id}.log")))

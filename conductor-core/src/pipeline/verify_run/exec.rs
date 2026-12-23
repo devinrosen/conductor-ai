@@ -5,7 +5,9 @@
 //!   `CONDUCTOR_*` and `FLOW_*` variables; a test that reads the environment would behave
 //!   differently inside a run than locally or in CI (#3311). [`clean_env`] drops them, keeping
 //!   `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH`, which whoever runs verify sets (validate must not
-//!   fall back to the real `~/.conductor` when verify runs against a scratch home).
+//!   fall back to the real `~/.conductor` when verify runs against a scratch home), and the three
+//!   that `conductor queue pool run` finds the places it already has with (#4153): without them, a
+//!   command it wraps would wait for the place of its own `verify` step.
 //! - **Process group.** Each command leads its own group, so a time limit or a cancel ends
 //!   everything it started (`kill(-pgid)`). On Linux the child also gets `PR_SET_PDEATHSIG`, so
 //!   a SIGKILL of the runner ends it too; macOS has no equivalent.
@@ -68,17 +70,25 @@ pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
 }
 
-/// The parent environment without the engine's `CONDUCTOR_*` and `FLOW_*` variables, keeping
-/// `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH`.
+/// The engine's variables that [`clean_env`] keeps.
+const KEPT_ENV: &[&str] = &[
+    "CONDUCTOR_HOME",
+    "CONDUCTOR_DB_PATH",
+    crate::workflow::step_env::RUN_ID_ENV,
+    crate::workflow::step_env::STEP_ENV,
+    crate::queue::pool_run::HOLDER_ENV,
+];
+
+/// Whether a command of verify gets the variable `name`.
+pub(super) fn keeps_env(name: &str) -> bool {
+    KEPT_ENV.contains(&name) || !(name.starts_with("CONDUCTOR_") || name.starts_with("FLOW_"))
+}
+
+/// The parent environment without the engine's `CONDUCTOR_*` and `FLOW_*` variables, except
+/// [`KEPT_ENV`].
 pub fn clean_env() -> Vec<(OsString, OsString)> {
     std::env::vars_os()
-        .filter(|(k, _)| {
-            let k = k.to_string_lossy();
-            let engine = (k.starts_with("CONDUCTOR_") || k.starts_with("FLOW_"))
-                && k != "CONDUCTOR_HOME"
-                && k != "CONDUCTOR_DB_PATH";
-            !engine
-        })
+        .filter(|(k, _)| keeps_env(&k.to_string_lossy()))
         .collect()
 }
 

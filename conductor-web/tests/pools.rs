@@ -126,6 +126,24 @@ async fn a_size_is_set_and_reset_from_this_machine() {
     assert_eq!(db.agent_places(), 2);
 }
 
+/// A command run with `conductor queue pool run` (#4153) has its own label.
+#[tokio::test]
+async fn a_command_with_a_place_is_listed_with_its_label() {
+    let db = Db::new();
+    let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+    // Its paused variant has such a command.
+    fx::pause(&conn);
+    let addr = db.serve(&[], None).await;
+    let url = format!("http://{addr}/api/pools");
+    let list: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+    let pools = list["pools"].as_array().unwrap();
+    let pool = pools.iter().find(|p| p["key"] == "simulator").unwrap();
+    let holder = &pool["holders"][0];
+    assert_eq!(holder["holder"]["kind"], "process");
+    assert_eq!(holder["label"], "ui-test.sh --fast (pid 4242)");
+    assert_eq!(pool["capacity"], 1);
+}
+
 #[tokio::test]
 async fn a_change_from_another_machine_is_refused() {
     let db = Db::new();

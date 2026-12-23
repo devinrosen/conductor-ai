@@ -651,10 +651,31 @@ verify-device = "simulator"
 - **Runs outside the queue take no place here,** also when `conductor queue pool assign` gives them a
   pool: that one is for their agent steps
   ([docs/queue.md](../docs/queue.md#which-workflows-use-which-pool)). Neither does the
-  `verify-acceptance` agent of a merge, which runs suites itself. Keep a lock in the script for those.
+  `verify-acceptance` agent of a merge, which runs suites itself. For those, let the script take the
+  place itself (below).
 - A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
 - It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
   table, so upgrade every installed binary before committing one. No base script reads it.
+
+**A place around a command** (#4153). A script that also runs outside a named step wraps the part that
+needs the pool in `conductor queue pool run`. It then takes turns wherever it runs: in a step, in an
+agent's tool call, in a merge or in a terminal. In a step that has the place already it starts at once.
+
+```bash
+#!/usr/bin/env bash
+# .conductor/scripts/ui-test.sh: the UI tests, one at a time on this machine.
+set -euo pipefail
+exec conductor queue pool run simulator -- xcodebuild test -scheme App "$@"
+```
+
+- **The exit code is the command's own,** and so are its stdout and stderr. While it waits, stderr says
+  who has the place. `--max-wait 10m` gives up with exit code 75.
+- **Tell agents to start such a script in the background and to follow its output.** The wait can last
+  longer than a tool call may, and the call's end would end the command.
+- **The arguments show** in `conductor queue pool list`, so pass no secrets in them.
+- It needs **conductor 0.42.0** or later. No base script calls it.
+- More, with every exit code and limit:
+  [docs/queue.md](../docs/queue.md#a-pool-place-around-a-command).
 
 **The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
 take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
@@ -1478,10 +1499,12 @@ HEAD, and the call passes the same fixed set of values as inputs:
 
 ### Scripts and libraries in overrides
 
-Every script step gets two variables: `CONDUCTOR_PIPELINE_REPO`, the repo's `.conductor`
-folder (the worktree's when it has its own), and `CONDUCTOR_PIPELINE_BASE`, the pinned base
+Every script step gets four variables. `CONDUCTOR_PIPELINE_REPO` is the repo's `.conductor`
+folder (the worktree's when it has its own), and `CONDUCTOR_PIPELINE_BASE` the pinned base
 cache's `.conductor` folder (set only when the repo pins a base). They come from the run, so
-a resume or child run gets the base version recorded on the run.
+a resume or child run gets the base version recorded on the run. `CONDUCTOR_WORKFLOW_RUN_ID`
+and `CONDUCTOR_STEP` name the run and the step (conductor 0.42.0 or later, #4153); agent steps
+get these two as well.
 
 `lib-path.sh` defines `lib_path NAME`, which prints the first existing file among the
 calling file's own folder, `$CONDUCTOR_PIPELINE_REPO/scripts` and
@@ -2276,7 +2299,10 @@ error belongs to no stage.
   naming the line.
 
 Every command runs in its own process group, with the engine's `CONDUCTOR_*` and `FLOW_*`
-variables removed (`CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` stay). Its output is kept up to 64
+variables removed. `CONDUCTOR_HOME` and `CONDUCTOR_DB_PATH` stay, and so do
+`CONDUCTOR_WORKFLOW_RUN_ID`, `CONDUCTOR_STEP` and `CONDUCTOR_POOL_HOLDER`, which
+[`conductor queue pool run`](../docs/queue.md#a-pool-place-around-a-command) finds the places it
+already has with. Its output is kept up to 64
 MiB (then `[output truncated after 64 MiB]`), read line by line with ANSI escapes removed and
 invalid UTF-8 replaced. A SIGTERM, SIGINT or SIGHUP to verify ends the running command's
 process group and exits 143 without a result. On Linux a command also dies when verify is

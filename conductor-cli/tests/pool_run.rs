@@ -1,0 +1,451 @@
+//! `conductor queue pool run` (#4153): the real binary around real commands. Which place counts as
+//! a command's own, and what happens to one that ran out, are tested in conductor-core.
+#![cfg(unix)]
+
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use conductor_core::queue::{self, QueueState};
+use conductor_core::test_helpers::{insert_test_wf_run, open_test_db_file};
+use conductor_core::workflow::step_env::{RUN_ID_ENV, STEP_ENV};
+use rusqlite::Connection;
+use serde_json::Value;
+
+mod common;
+
+use common::conductor_cmd;
+
+conductor_core::isolate_test_home!();
+
+/// How long anything here may take: a waiting command asks for its place every 5 s, and an ended
+/// one has 10 s.
+const TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Poll `done` until it gives a value; fail the test with `what` after [`TIMEOUT`].
+fn wait_for<T>(what: &str, mut done: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = done() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether the process `pid` is gone.
+fn gone(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let ret = unsafe { libc::kill(pid, 0) };
+    ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn send(pid: u32, signal: libc::c_int) {
+    // SAFETY: a plain signal to a child this test started and hasn't waited for.
+    let ret = unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), signal) };
+    assert_eq!(ret, 0, "signal {signal} to {pid}");
+}
+
+/// A wrapper that runs in the background. Dropped, it is ended with its command.
+struct Running(Option<Child>);
+
+impl Running {
+    fn pid(&self) -> u32 {
+        self.0.as_ref().unwrap().id()
+    }
+
+    /// Wait for it to end.
+    fn output(mut self) -> Output {
+        wait_for("the wrapper ends", || {
+            self.0.as_mut().unwrap().try_wait().unwrap()
+        });
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if matches!(child.try_wait(), Ok(None)) {
+                send(child.id(), libc::SIGTERM);
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+struct Home {
+    dir: tempfile::TempDir,
+    conn: Connection,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_test_db_file(&dir.path().join("conductor.db"));
+        Home { dir, conn }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// `conductor queue pool run simulator <args>`.
+    fn pool_run(&self, args: &[&str]) -> Command {
+        let mut cmd = conductor_cmd(self.dir.path());
+        cmd.args(["queue", "pool", "run", "simulator"]).args(args);
+        cmd
+    }
+
+    /// The script `script` with a place in the pool.
+    fn wrapped(&self, script: &str) -> Command {
+        self.pool_run(&["--", "/bin/sh", "-c", script])
+    }
+
+    /// Run `cmd` in the background.
+    fn start(&self, mut cmd: Command) -> Running {
+        let cmd = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Running(Some(cmd.spawn().unwrap()))
+    }
+
+    /// Start a command that has the place until the file `go` exists.
+    fn hold_until(&self, go: &str) -> Running {
+        let held = self.path("held");
+        let script = format!(
+            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.1; done",
+            held.display(),
+            self.path(go).display()
+        );
+        let running = self.start(self.wrapped(&script));
+        wait_for("the first command starts", || held.exists().then_some(()));
+        running
+    }
+
+    /// `queue pool list --json`'s view of the pool.
+    fn pool(&self) -> Value {
+        let out = conductor_cmd(self.dir.path())
+            .args(["queue", "pool", "list", "--json"])
+            .output()
+            .unwrap();
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let pools = list["pools"].as_array().unwrap();
+        pools
+            .iter()
+            .find(|pool| pool["key"] == "simulator")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn count(&self, entries: &str) -> usize {
+        self.pool()[entries].as_array().map_or(0, Vec::len)
+    }
+
+    /// A run of the queue item for ticket `label`, in the item's phase `state`.
+    fn item_run(&self, label: &str, state: QueueState, run: &str) {
+        let workflow = match state {
+            QueueState::Merging => "verify-and-merge",
+            _ => "ticket-to-pr",
+        };
+        insert_test_wf_run(&self.conn, run, workflow, "running", None);
+        let item = queue::insert_item(&self.conn, "r1", label);
+        queue::edit_item(&self.conn, &item, |item| {
+            item.state = state;
+            match state {
+                QueueState::Merging => item.merge_run_id = Some(run.to_string()),
+                _ => item.workflow_run_id = Some(run.to_string()),
+            }
+        })
+        .unwrap();
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The PID that a script wrote to `file`, once its line is complete.
+fn read_pid(file: &Path) -> libc::pid_t {
+    wait_for("the script writes its PID", || {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.strip_suffix('\n')?.trim().parse().ok()
+    })
+}
+
+/// Three commands at once: outside a run, in an agent step and in a merge's acceptance check.
+/// Each fails when it finds another one running.
+#[test]
+fn commands_take_turns_in_a_run_and_outside() {
+    let home = Home::new();
+    home.item_run("41", QueueState::Running, "ticket-run");
+    home.item_run("42", QueueState::Merging, "merge-run");
+    let script = format!(
+        "mkdir '{0}' || exit 9; sleep 0.5; rmdir '{0}'",
+        home.path("busy").display()
+    );
+    let in_step = |run: Option<(&str, &str)>| {
+        let mut cmd = home.wrapped(&script);
+        if let Some((run, step)) = run {
+            cmd.env(RUN_ID_ENV, run).env(STEP_ENV, step);
+        }
+        home.start(cmd)
+    };
+    let running = [
+        in_step(None),
+        in_step(Some(("ticket-run", "implement"))),
+        in_step(Some(("merge-run", "verify-acceptance"))),
+    ];
+    for running in running {
+        let out = running.output();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert_eq!(home.count("holders"), 0);
+}
+
+#[test]
+fn a_command_starts_at_once_when_its_run_has_the_place() {
+    let home = Home::new();
+    insert_test_wf_run(&home.conn, "root", "ticket-to-pr", "running", None);
+    queue::give_step_a_place(&home.conn, "simulator", "root", "suite");
+
+    let mut own = home.pool_run(&["--max-wait", "1s", "--", "echo", "ran"]);
+    let out = own.env(RUN_ID_ENV, "root").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "ran\n");
+    assert_eq!(home.count("holders"), 1, "the run keeps its place");
+
+    let mut other = home.pool_run(&["--max-wait", "1s", "--", "echo", "ran"]);
+    let out = other.env(RUN_ID_ENV, "another").output().unwrap();
+    assert_eq!(out.status.code(), Some(75));
+}
+
+#[test]
+fn input_output_and_exit_code_are_the_commands_own() {
+    let home = Home::new();
+    let mut cmd = home.wrapped("cat; echo problem >&2; exit 3");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"passed on\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(text(&out.stdout), "passed on\n");
+    assert_eq!(text(&out.stderr), "problem\n");
+
+    // One that a signal ends has the shell's exit code for it.
+    let out = home.wrapped("kill -KILL $$").output().unwrap();
+    assert_eq!(out.status.code(), Some(137));
+    assert_eq!(home.count("holders"), 0);
+}
+
+#[test]
+fn a_command_that_cannot_start_exits_as_in_a_shell() {
+    let home = Home::new();
+    let missing = home.path("missing").display().to_string();
+    let out = home.pool_run(&["--", &missing]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(text(&out.stderr).contains(&missing));
+
+    std::fs::write(home.path("plain.txt"), "no program").unwrap();
+    let plain = home.path("plain.txt").display().to_string();
+    let out = home.pool_run(&["--", &plain]).output().unwrap();
+    assert_eq!(out.status.code(), Some(126));
+    assert_eq!(home.count("holders"), 0);
+}
+
+#[test]
+fn a_wrong_pool_or_wait_is_refused() {
+    let home = Home::new();
+    let ran = home.path("ran").display().to_string();
+    for pool in ["agent", "check", "merge:alpha/main", "sim*"] {
+        let out = conductor_cmd(home.dir.path())
+            .args(["queue", "pool", "run", pool, "--", "touch", &ran])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{pool}");
+        assert!(text(&out.stderr).contains(pool), "{}", text(&out.stderr));
+    }
+    let mut cmd = home.pool_run(&["--max-wait", "soon", "--", "touch", &ran]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("--max-wait"));
+    assert!(!home.path("ran").exists());
+}
+
+/// The script and the process it left in the background both end, and the next command can start.
+#[test]
+fn a_signal_ends_the_command_and_frees_the_place() {
+    let home = Home::new();
+    let (script_pid, background_pid) = (home.path("script.pid"), home.path("background.pid"));
+    let running = home.start(home.wrapped(&format!(
+        "sleep 600 & echo $! > '{}'; echo $$ > '{}'; wait",
+        background_pid.display(),
+        script_pid.display()
+    )));
+    let (script, background) = (read_pid(&script_pid), read_pid(&background_pid));
+    assert_eq!(home.count("holders"), 1);
+
+    send(running.pid(), libc::SIGTERM);
+    let out = running.output();
+    assert_eq!(out.status.code(), Some(143), "{}", text(&out.stderr));
+    wait_for("the command's processes end", || {
+        (gone(script) && gone(background)).then_some(())
+    });
+    assert_eq!(home.count("holders"), 0);
+}
+
+#[test]
+fn a_signal_while_waiting_runs_nothing_and_leaves_the_line() {
+    let home = Home::new();
+    let first = home.hold_until("go");
+    let ran = home.path("ran");
+    let waiting = home.start(home.wrapped(&format!(": > '{}'", ran.display())));
+    wait_for("the second command waits", || {
+        (home.count("waiters") == 1).then_some(())
+    });
+
+    send(waiting.pid(), libc::SIGINT);
+    let out = waiting.output();
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert_eq!(home.count("waiters"), 0);
+    assert!(!ran.exists());
+
+    std::fs::write(home.path("go"), "").unwrap();
+    assert_eq!(first.output().status.code(), Some(0));
+}
+
+/// Nothing gives back the place of a wrapper that is killed. Its lease ends soon, and then the
+/// next command takes it, with no queue runner there.
+#[test]
+fn the_place_of_a_killed_wrapper_runs_out() {
+    let home = Home::new();
+    // It ends by itself, for macOS, where nothing ends it with its wrapper.
+    let killed = home.hold_until("go");
+    send(killed.pid(), libc::SIGKILL);
+    let status = {
+        let mut killed = killed;
+        let mut child = killed.0.take().unwrap();
+        child.wait().unwrap()
+    };
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    std::fs::write(home.path("go"), "").unwrap();
+    assert_eq!(home.count("holders"), 1);
+
+    let lease: String = home
+        .conn
+        .query_row(
+            "SELECT lease_until FROM runkon_pool_places WHERE pool = 'simulator'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let lease = chrono::DateTime::parse_from_rfc3339(&lease).unwrap();
+    let left = lease.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    assert!(left <= chrono::Duration::seconds(60), "{left}");
+
+    home.conn
+        .execute(
+            "UPDATE runkon_pool_places SET lease_until = '2026-01-01T00:00:00.000Z' \
+             WHERE pool = 'simulator'",
+            [],
+        )
+        .unwrap();
+    let out = home.start(home.wrapped("echo ran")).output();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "ran\n");
+}
+
+#[test]
+fn a_full_pool_gives_up_after_max_wait() {
+    let home = Home::new();
+    let first = home.hold_until("go");
+    let ran = home.path("ran").display().to_string();
+    let mut cmd = home.pool_run(&["--max-wait", "1s", "--", "touch", &ran]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(75));
+    let said = text(&out.stderr);
+    // Who has the place, and that the command didn't run.
+    assert!(said.contains("sh -c"), "{said}");
+    assert!(said.contains("--max-wait"), "{said}");
+    assert_eq!(text(&out.stdout), "");
+    assert!(!home.path("ran").exists());
+    assert_eq!((home.count("holders"), home.count("waiters")), (1, 0));
+
+    std::fs::write(home.path("go"), "").unwrap();
+    assert_eq!(first.output().status.code(), Some(0));
+}
+
+#[test]
+fn a_wrapper_in_a_wrapped_command_does_not_wait_for_it() {
+    let home = Home::new();
+    let conductor = conductor_cmd(home.dir.path());
+    let script = format!(
+        "'{}' queue pool run simulator --max-wait 1s -- echo inner",
+        Path::new(conductor.get_program()).display()
+    );
+    let out = home.wrapped(&script).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "inner\n");
+}
+
+#[test]
+fn the_pool_list_and_the_status_show_who_has_the_place_and_who_waits() {
+    let home = Home::new();
+    let first = home.hold_until("go");
+    home.item_run("41", QueueState::Running, "ticket-run");
+    let mut cmd = home.pool_run(&["--", "echo", "second"]);
+    cmd.env(RUN_ID_ENV, "ticket-run").env(STEP_ENV, "implement");
+    let second = home.start(cmd);
+    wait_for("the second command waits", || {
+        (home.count("waiters") == 1).then_some(())
+    });
+
+    let pool = home.pool();
+    let holder = &pool["holders"][0];
+    assert_eq!(holder["holder"]["kind"], "process");
+    let label = holder["label"].as_str().unwrap();
+    assert!(label.starts_with("sh -c"), "{label}");
+    assert!(
+        label.ends_with(&format!("(pid {})", first.pid())),
+        "{label}"
+    );
+    let waiter = pool["waiters"][0]["label"].as_str().unwrap();
+    assert_eq!(waiter, "echo second (ticket-to-pr at implement)");
+
+    let status = |args: &[&str]| {
+        let mut cmd = conductor_cmd(home.dir.path());
+        let out = cmd.args(["queue", "status"]).args(args).output().unwrap();
+        text(&out.stdout)
+    };
+    let shown = status(&[]);
+    assert!(shown.contains("Pool simulator: has a place: sh"), "{shown}");
+    assert!(
+        shown.contains("Pool simulator: waits: echo second"),
+        "{shown}"
+    );
+    let json: Value = serde_json::from_str(&status(&["--json"])).unwrap();
+    let processes = json["runner"]["pool_processes"].as_array().unwrap();
+    let has_place: Vec<_> = processes.iter().map(|p| p["has_place"].clone()).collect();
+    assert_eq!(has_place, [true, false]);
+
+    std::fs::write(home.path("go"), "").unwrap();
+    assert_eq!(first.output().status.code(), Some(0));
+    let out = second.output();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(text(&out.stdout), "second\n");
+    let said = text(&out.stderr);
+    assert!(said.contains("waiting for a place in the pool simulator"));
+}

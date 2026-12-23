@@ -181,7 +181,7 @@ impl ConductorQueueHost {
                 pool_name = pool.to_string();
                 let (run_id, step) = match holder {
                     Holder::Run { run_id, step } => (run_id.as_str(), step.as_str()),
-                    Holder::QueueItem { .. } => ("", ""),
+                    Holder::QueueItem { .. } | Holder::Process { .. } => ("", ""),
                 };
                 (pool_name.as_str(), run_id, step, "")
             }
