@@ -135,8 +135,10 @@ fn pool_assignments() {
     let mut overview = serde_json::to_value(&overview).unwrap();
     assert!(overview["pools"].is_array(), "the pools are beside them");
     assert!(overview["unpooled"].is_array(), "and the steps in no pool");
+    assert!(overview["waiter_ranks"].is_array(), "and where each waiter stands");
     overview.as_object_mut().unwrap().remove("pools");
     overview.as_object_mut().unwrap().remove("unpooled");
+    overview.as_object_mut().unwrap().remove("waiter_ranks");
     goldens.check("pool-assignments", "the pools' workflows", &overview);
     goldens.finish();
     assert_every_field_seen("the pools' workflows", &[&overview], &[]);

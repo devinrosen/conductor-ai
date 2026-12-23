@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::{Holder, PoolError, PoolKey, SqlitePoolStore};
+use runkon_pool::{Holder, PoolError, PoolKey, PoolStore as _, SqlitePoolStore};
+use runkon_queue::{QueueStore as _, HOST_PRIORITY_MIN};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,10 +23,13 @@ pub use runkon_ops::{
 };
 
 use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs};
+use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
-use super::runkon::item::AGENT_POOL;
+use super::priority::{decode, stage_of, WaiterKey};
+use super::runkon::item::{ConductorItem, AGENT_POOL};
+use super::runkon::mapping::RunkonItem;
 use super::step_pools::{unpooled_steps, UnpooledStep};
-use super::store::list_live_items;
+use super::store::{list_live_items, Stores};
 use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
@@ -50,6 +54,25 @@ pub struct PoolOverview {
     pub pools: PoolList,
     /// The assignments in force, as [`list_assignments`] has them.
     pub assignments: Vec<Assignment>,
+    /// Where each waiter of each pool stands in line (#4227), in the pools' order and each
+    /// pool's waiters' order.
+    pub waiter_ranks: Vec<WaiterRank>,
+}
+
+/// Where a pool waiter stands in line (#4227): its priority, lower first, with the rank in it and
+/// why it has that rank.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaiterRank {
+    /// The pool's key.
+    pub pool: String,
+    pub holder: Holder,
+    pub priority: i64,
+    /// The rank the priority gives, after any move-up of a long wait. `None` for an outside run
+    /// and an answered gate, which go ahead of every rank.
+    pub rank: Option<u8>,
+    /// The waiter's stage (`merge`, `prepare`, `review` or `implement`), or `outside` or `gate`.
+    /// `None` when it can't be told.
+    pub key: Option<WaiterKey>,
 }
 
 /// A pool whose size was set live, for `queue status`.
@@ -178,7 +201,66 @@ pub fn pool_overview(
     Ok(PoolOverview {
         pools: list_pools_with_steps(conn, &open_pools_of(conn)?, now)?,
         assignments: list_assignments(conn, config, now)?,
+        waiter_ranks: waiter_ranks(conn, now)?,
     })
+}
+
+/// Where each pool waiter on `conn`'s database stands at `now` ([`WaiterRank`]). A waiter below
+/// runkon's lowest host priority is an answered gate when it belongs to a queue item, else an
+/// outside run. Any other has the rank its priority gives, and its item's stage.
+pub fn waiter_ranks(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<WaiterRank>> {
+    let db = connection_db_path(conn)
+        .ok_or_else(|| ConductorError::InvalidInput("the pools need a database file".into()))?;
+    // No sizes, so that opening the store records none as the config's.
+    let statuses = SqlitePoolStore::open(&db, Vec::new())?.status(now)?;
+    if statuses.iter().all(|status| status.waiters.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let runs = queue_items_of_runs(conn)?;
+    let stores = Stores::on(conn)?;
+    let mut items: HashMap<String, RunkonItem> = HashMap::new();
+    for stored in stores.queue.list_open()? {
+        match stored.decode::<ConductorItem>() {
+            Ok(item) => {
+                items.insert(item.id.to_string(), item);
+            }
+            Err(e) => tracing::warn!("pools: leaving out item {}: {e}", stored.id),
+        }
+    }
+    let mut seen = HashMap::new();
+    let mut ranks = Vec::new();
+    for status in &statuses {
+        for waiter in &status.waiters {
+            let item = item_of_holder(conn, &runs, &mut seen, &waiter.holder);
+            let (rank, key) = if waiter.priority < HOST_PRIORITY_MIN {
+                let key = match item {
+                    Some(_) => Some(WaiterKey::Gate),
+                    None if waiter.priority == OUTSIDE_PRIORITY => Some(WaiterKey::Outside),
+                    None => None,
+                };
+                (None, key)
+            } else {
+                let item = item.as_ref().and_then(|id| items.get(id));
+                let stage = item.and_then(|item| {
+                    stage_of(conn, item)
+                        .inspect_err(|e| {
+                            tracing::warn!("pools: reading the stage of item {}: {e}", item.id)
+                        })
+                        .ok()
+                        .flatten()
+                });
+                (decode(waiter.priority), stage.map(WaiterKey::Rank))
+            };
+            ranks.push(WaiterRank {
+                pool: status.pool.as_str().to_string(),
+                holder: waiter.holder.clone(),
+                priority: waiter.priority,
+                rank,
+                key,
+            });
+        }
+    }
+    Ok(ranks)
 }
 
 /// What to tell a person who starts a run of `workflow` outside the queue at `now` when its pool

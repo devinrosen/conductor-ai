@@ -48,6 +48,10 @@ use crate::queue::check::{
     CHECK_WORKFLOW, MAX_REREADS_PER_TICK, ONLY_GITHUB, RULES_FILE,
 };
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
+use crate::queue::priority::{
+    combine, effective_rank, pr_opened, rank_key, ticket_run, PoolRanking, TableRanking, Waiting,
+    MAX_RANK,
+};
 use crate::queue::readiness::{evaluate_with, start_held_by_merge};
 use crate::queue::runner::{
     finish_workflow, held_until, merge_end, merge_hold, merge_inputs, note_fix_inputs, run_end,
@@ -166,6 +170,8 @@ pub struct ConductorQueueHost {
     pub(super) launcher: Arc<dyn QueueLauncher>,
     lookup: Mutex<Box<dyn MergeLookup + Send>>,
     phases: Phases,
+    /// Which rank each stage has among a pool's waiters (#4227).
+    ranking: Arc<dyn PoolRanking>,
     state: Mutex<HostState>,
 }
 
@@ -274,6 +280,14 @@ pub(super) struct HostState {
     /// Whether each item's repo has `merge-prepared` (#4217), and when that was read: it is read
     /// again every [`READINESS_EVERY`].
     split: HashMap<ItemId, (bool, DateTime<Utc>)>,
+    /// The items whose ticket run opened its PR, as this poll found (#4227): their waiters rank
+    /// as `review`. Read in [`ConductorQueueHost::begin_poll`], as
+    /// [`QueueHost::pool_priority`] may not read anything itself.
+    pr_open: HashSet<ItemId>,
+    /// The ticket runs seen with their PR open, which aren't asked again.
+    pr_runs: HashSet<String>,
+    /// Each item's repo slug, which picks its `[repos.<slug>.queue.priority]`.
+    repo_slugs: HashMap<ItemId, String>,
 }
 
 /// The shortest time between two forgets of the GitHub lookups after an item moved: the default
@@ -436,6 +450,7 @@ impl ConductorQueueHost {
         launcher: Arc<dyn QueueLauncher>,
         lookup: Box<dyn MergeLookup + Send>,
     ) -> Self {
+        let ranking = Arc::new(TableRanking::from_config(&config));
         Self {
             db,
             idle: Mutex::default(),
@@ -444,8 +459,15 @@ impl ConductorQueueHost {
             launcher,
             lookup: Mutex::new(lookup),
             phases: phases(),
+            ranking,
             state: Mutex::default(),
         }
+    }
+
+    /// The host with another ranking of pool waiters than the config's.
+    pub fn with_ranking(mut self, ranking: Arc<dyn PoolRanking>) -> Self {
+        self.ranking = ranking;
+        self
     }
 
     pub(super) fn state(&self) -> MutexGuard<'_, HostState> {
@@ -514,6 +536,7 @@ impl ConductorQueueHost {
             self.with_lookup(|l| l.forget());
         }
         let snapshot = self.snapshot(conn)?;
+        self.read_stages(conn, &snapshot);
         let labels = snapshot
             .pairs()
             .map(|(item, view)| {
@@ -532,6 +555,40 @@ impl ConductorQueueHost {
         state.failed_steps.retain(|id, _| known.contains(id));
         state.split.retain(|id, _| known.contains(id));
         Ok(())
+    }
+
+    /// Read what [`QueueHost::pool_priority`] needs about the items of `snapshot`: whose ticket
+    /// run opened its PR (a completed `push-and-pr` step), and each item's repo slug. A run seen
+    /// with its PR open isn't asked again. A read that fails is logged, and the item ranks as
+    /// before its PR until a later poll reads it.
+    fn read_stages(&self, conn: &Connection, snapshot: &Snapshot) {
+        let mut seen = std::mem::take(&mut self.state().pr_runs);
+        let mut pr_open = HashSet::new();
+        let mut runs = HashSet::new();
+        for item in &snapshot.items {
+            let Some(run) = ticket_run(item) else {
+                continue;
+            };
+            runs.insert(run);
+            let opened = seen.contains(run)
+                || pr_opened(conn, run).unwrap_or_else(|e| {
+                    tracing::warn!("queue: reading whether run {run} opened its PR: {e}");
+                    false
+                });
+            if opened {
+                seen.insert(run.to_string());
+                pr_open.insert(item.id);
+            }
+        }
+        seen.retain(|run| runs.contains(run.as_str()));
+        let slugs = snapshot
+            .pairs()
+            .map(|(item, view)| (item.id, view.repo_slug.clone()))
+            .collect();
+        let mut state = self.state();
+        state.pr_runs = seen;
+        state.pr_open = pr_open;
+        state.repo_slugs = slugs;
     }
 
     /// The whole queue, read once and again after a change the host makes or hears of. An item
@@ -1930,6 +1987,36 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
             Some(reason) => StartGate::NotYet { reason },
             None => StartGate::Go,
         })
+    }
+
+    /// The item's stage ranks it (#4227): `rank << 32 | position`, so that a merge goes before a
+    /// preparation, a review before an implementation, and the queue's order within a rank. A
+    /// waiter older than the ranking's `max_wait` moves up one rank. runkon never asks about
+    /// runs started outside the queue or runs answered at a gate, which go first.
+    fn pool_priority(
+        &self,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        waiting_since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        let (pr_open, slug) = {
+            let state = self.state();
+            let slug = state.repo_slugs.get(&item.id).cloned();
+            (state.pr_open.contains(&item.id), slug)
+        };
+        let waiting = Waiting {
+            item: &item.payload,
+            repo_slug: slug.as_deref(),
+            phase,
+            key: rank_key(&phase.name, &item.payload, pr_open),
+        };
+        let rank = self.ranking.rank(&waiting).min(MAX_RANK);
+        let max_wait = self.ranking.max_wait(&waiting);
+        combine(
+            effective_rank(rank, waiting_since, now, max_wait),
+            item.position,
+        )
     }
 
     fn subject(&self, item: &RunkonItem) -> String {
