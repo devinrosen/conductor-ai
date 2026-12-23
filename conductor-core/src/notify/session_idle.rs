@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use runkon_notify::{DedupStore, Event, Severity};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::agent::status::ACTIVE_STATUSES_SQL;
 use crate::config::NotificationConfig;
 use crate::error::Result;
 use crate::session::hook::{stop_turn_details, PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
@@ -201,16 +202,20 @@ fn load_idle_session_or_skip(
 /// The delay is compared in Rust: hook timestamps are RFC 3339 with an explicit offset,
 /// and string comparison in SQL is fragile across formats. Rows with an unparseable
 /// `idle_since` are skipped (never fail open, or they would fire on every tick).
+///
+/// The list of active statuses changes no result: SQLite uses the partial index
+/// `idx_agent_runs_active` only for a statement that repeats its predicate.
 fn due_idle_candidates(
     conn: &Connection,
     delay_secs: u64,
     now: DateTime<Utc>,
 ) -> Result<Vec<IdleCandidate>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, idle_since FROM agent_runs \
-         WHERE runtime = ?1 AND status = 'idle' AND idle_since IS NOT NULL \
-         ORDER BY idle_since, id",
-    )?;
+         WHERE runtime = ?1 AND status = 'idle' AND status IN {ACTIVE_STATUSES_SQL} \
+           AND idle_since IS NOT NULL \
+         ORDER BY idle_since, id"
+    ))?;
     let rows = stmt.query_map(params![RUNTIME_INTERACTIVE], |row| {
         Ok(IdleCandidate {
             run_id: row.get(0)?,

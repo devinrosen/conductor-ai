@@ -156,6 +156,100 @@ fn test_list_workflow_runs_for_repo_empty() {
     assert!(runs.is_empty());
 }
 
+/// Runs of `r1` and `r2` in every status, several of them started at the same time, inserted in an
+/// order that isn't that of their ids. A run belongs to `r1` only through its worktree, only by
+/// its `repo_id`, or both ways. `w2` is merged, and `dry` is a dry run.
+fn seed_runs_of_two_repos(conn: &rusqlite::Connection) {
+    let parent = make_parent_id(conn, "w1");
+    conn.execute("UPDATE worktrees SET status = 'merged' WHERE id = 'w2'", [])
+        .unwrap();
+    for (id, worktree_id, repo_id, status, started_at) in [
+        ("k-worktree", Some("w1"), None, "completed", "2026-01-03"),
+        ("j-both", Some("w1"), Some("r1"), "failed", "2026-01-03"),
+        ("i-repo", None, Some("r1"), "running", "2026-01-03"),
+        ("h-merged", Some("w2"), None, "cancelled", "2026-01-04"),
+        ("g-both", Some("w1"), Some("r1"), "waiting", "2026-01-01"),
+        ("f-other", Some("w3"), None, "completed", "2026-01-03"),
+        ("e-other", None, Some("r2"), "pending", "2026-01-05"),
+        ("d-repo", None, Some("r1"), "stopped", "2026-01-02"),
+        ("c-worktree", Some("w1"), None, "needs_resume", "2026-01-02"),
+        (
+            "b-crossed",
+            Some("w3"),
+            Some("r1"),
+            "cancelling",
+            "2026-01-03",
+        ),
+        ("dry", Some("w1"), Some("r1"), "completed", "2026-01-06"),
+        ("a-none", None, None, "pending", "2026-01-03"),
+    ] {
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, worktree_id, repo_id, parent_run_id, status, dry_run, started_at) \
+             VALUES (?1, 'wf', ?2, ?3, ?4, ?5, ?1 = 'dry', ?6)",
+            rusqlite::params![id, worktree_id, repo_id, parent, status, started_at],
+        )
+        .unwrap();
+    }
+}
+
+/// The ids that `sql`, a statement from before #4348, gives. Drop the
+/// index of migration 112 first: without a tie-break, it changes the order of equal times.
+fn ids_before_4348(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[(&str, &dyn rusqlite::ToSql)],
+) -> Vec<String> {
+    crate::db::query_collect(conn, sql, params, |r| r.get("id")).unwrap()
+}
+
+const RUN_LIST_LIMITS: [usize; 5] = [0, 1, 3, 5, 50];
+
+#[test]
+fn list_workflow_runs_for_repo_gives_what_it_gave_before() {
+    let conn = setup_db();
+    seed_runs_of_two_repos(&conn);
+    let list = |repo: &str, limit: usize| {
+        ids_of(&crate::workflow::list_workflow_runs_for_repo(&conn, repo, limit).unwrap())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        list("r1", 50),
+        [
+            "h-merged",
+            "k-worktree",
+            "j-both",
+            "i-repo",
+            "b-crossed",
+            "d-repo",
+            "c-worktree",
+            "g-both"
+        ]
+    );
+    let cases: Vec<(&str, usize)> = ["r1", "r2", "none"]
+        .into_iter()
+        .flat_map(|repo| RUN_LIST_LIMITS.map(|limit| (repo, limit)))
+        .collect();
+    let now: Vec<_> = cases.iter().map(|(r, l)| list(r, *l)).collect();
+    conn.execute_batch("DROP INDEX idx_workflow_runs_started;")
+        .unwrap();
+    for ((repo, limit), now) in cases.into_iter().zip(now) {
+        let before = ids_before_4348(
+            &conn,
+            "SELECT DISTINCT workflow_runs.* \
+             FROM workflow_runs \
+             LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
+             WHERE (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id) \
+               AND workflow_runs.dry_run = 0 \
+             ORDER BY workflow_runs.started_at DESC LIMIT :limit",
+            rusqlite::named_params! { ":repo_id": repo, ":limit": limit as i64 },
+        );
+        assert_eq!(now, before, "{repo}, limit {limit}");
+    }
+}
+
 // ── list_active_workflow_runs ────────────────────────────────────────────
 
 #[test]
@@ -1463,6 +1557,49 @@ fn test_list_all_workflow_runs_excludes_inactive_worktrees() {
         !ids.contains(&inactive_run.id.as_str()),
         "merged worktree run must not appear"
     );
+}
+
+#[test]
+fn list_all_workflow_runs_gives_what_it_gave_before() {
+    let conn = setup_db();
+    seed_runs_of_two_repos(&conn);
+    let list = |limit: usize| {
+        ids_of(&crate::workflow::list_all_workflow_runs(&conn, limit).unwrap())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        list(50),
+        [
+            "e-other",
+            "k-worktree",
+            "j-both",
+            "i-repo",
+            "f-other",
+            "b-crossed",
+            "a-none",
+            "d-repo",
+            "c-worktree",
+            "g-both"
+        ]
+    );
+    let now = RUN_LIST_LIMITS.map(list);
+    conn.execute_batch("DROP INDEX idx_workflow_runs_started;")
+        .unwrap();
+    for (limit, now) in RUN_LIST_LIMITS.into_iter().zip(now) {
+        let before = ids_before_4348(
+            &conn,
+            "SELECT workflow_runs.* \
+             FROM workflow_runs \
+             LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
+             WHERE (workflow_runs.worktree_id IS NULL OR worktrees.status = 'active') \
+               AND workflow_runs.dry_run = 0 \
+             ORDER BY workflow_runs.started_at DESC LIMIT :limit",
+            rusqlite::named_params! { ":limit": limit as i64 },
+        );
+        assert_eq!(now, before, "limit {limit}");
+    }
 }
 
 #[test]

@@ -244,6 +244,11 @@ It also fails when a statement names a big table and SQLite can't explain it. Th
 - **Add an index.** That is a migration, so it gets a ticket of its own, and the statement an exception until then.
 - **Add an exception.** Paste the entry the report prints into `conductor-core/query-plan-exceptions.toml` and fill in the reason: why the plan is acceptable, or what a fix needs.
 
+Two kinds of statement need a word in them before SQLite uses their index:
+
+- **A newest-first list** (`ORDER BY started_at DESC LIMIT …`) walks an index on `started_at` and stops at the limit, but SQLite calls that walk a `SCAN`, and the check can't tell it from a full read. Add `started_at >= ''`, which every row meets: the plan becomes a `SEARCH` of the same index. End the order with `rowid` if rows with equal times must stay in the order of insertion, because the walk goes backwards.
+- **A partial index** is used only when the statement repeats the index's predicate, with literals and not parameters. For example, `idx_agent_runs_active` needs `status IN ('running', 'waiting_for_feedback', 'idle')` (`ACTIVE_STATUSES_SQL`) even beside `status = ?`.
+
 Statements that differ only in whitespace, values, placeholders or the length of an `IN` list count as one. An `IN` list of placeholders is also explained with 1 and 25 entries, because the number can change the plan.
 
 **Full and partial runs.** When all four crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The last line of the report gives the counts. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
