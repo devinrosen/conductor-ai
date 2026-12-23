@@ -3632,7 +3632,7 @@
         "description": "What a finished run cost and took, and how that ranks among the recent runs of its workflow.\nComputed when the run ends. Every field is `null` while the run is in progress.",
         "properties": {
           "active_duration_ms": {
-            "description": "The time the run worked, in milliseconds: from its start to its end, less the time it\nwaited for a person at a gate, for a free queue slot, or for a usage limit to reset. Waits\nin child runs count too. For runs that ended before conductor 0.35.0, only the time at\ngates is left out, because the other waits weren't recorded.",
+            "description": "The time the run worked, in milliseconds: from its start to its end, less the time it\nwaited for a person at a gate, for a place in a pool (such as a free queue slot), for an\noutside source, or for a usage limit to reset. Waits in child runs count too. The time\nbetween the run's failure or stop and its resume is left out as well, but not that of a\nchild run. For runs that ended before conductor 0.35.0, only the time at gates is left out,\nand for runs resumed before 0.42.0 the time before the resume isn't, because those waits\nweren't recorded.",
             "format": "int64",
             "type": [
               "integer",
@@ -3701,7 +3701,7 @@
         "type": "string"
       },
       "RunWaitsSoFar": {
-        "description": "How long a run in progress has waited so far, by the same rules as `active_duration_ms`: for a\nperson at a gate, for a free queue slot, or for a usage limit to reset, child runs included.\nThe time it has worked so far is `(waiting_since ?? now) - started_at - waited_ms`, which\nstands still while the run waits. Both fields are `null` once the run has ended.",
+        "description": "How long a run in progress has waited so far, by the same rules as `active_duration_ms`: for a\nperson at a gate, for a place in a pool (such as a free queue slot), for an outside source, or\nfor a usage limit to reset, child runs included, and between a failure or stop and the resume.\nThe time it has worked so far is `(waiting_since ?? now) - started_at - waited_ms`, which\nstands still while the run waits. Both fields are `null` once the run has ended.",
         "properties": {
           "waited_ms": {
             "description": "The time the run has waited, in milliseconds, up to `waiting_since`, or up to now when it\nisn't waiting. Overlapping waits count once. 0 for a run that hasn't waited, `null` for a\nrun that has ended or when a time can't be read.",

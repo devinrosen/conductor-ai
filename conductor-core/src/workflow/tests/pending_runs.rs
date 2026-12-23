@@ -399,9 +399,13 @@ pub(super) fn verifies_started(e: &Env) -> usize {
 }
 
 fn resume_with_a_simulator(e: &Env, run_id: &str) -> bool {
+    resume_with_a_place(e, run_id, "simulator")
+}
+
+fn resume_with_a_place(e: &Env, run_id: &str, pool: &str) -> bool {
     let pools = RunResume {
         reason: ResumeReason::Granted {
-            pool: PoolKey::new("simulator"),
+            pool: PoolKey::new(pool),
         },
         pool_priority: 0,
         agent_pool: Some(PoolKey::new("agent")),
@@ -500,6 +504,64 @@ fn a_child_runs_step_waits_for_the_pool_the_repo_gave_it() {
     assert!(store.release(&taken).unwrap().is_applied());
     assert!(resume_with_a_simulator(&e, &run_id));
     assert_eq!(verifies_started(&e), 1);
+}
+
+/// The waits of `run_id` in runkon's table, as `(kind, detail, whether it ended)`.
+fn waits_of(e: &Env, run_id: &str) -> Vec<(String, String, bool)> {
+    crate::db::query_collect(
+        &conn(e),
+        "SELECT kind, detail, ended_at IS NOT NULL FROM workflow_run_waits WHERE run_id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// runkon's store records a run's wait for a place, and conductor doesn't record it again (#4286).
+#[test]
+fn a_wait_for_an_agent_place_is_one_pool_wait_and_not_working_time() {
+    let e = env();
+    verify_in_a_pool(&e, e.ws.path());
+    std::fs::write(
+        e.ws.path().join(crate::pipeline::pin::PIN_FILE),
+        "[resources]\nverify = \"agent\"\n",
+    )
+    .unwrap();
+    std::fs::write(e.ws.path().join("go"), "").unwrap();
+    let run_id = create_pending_run(&params(&e, VERIFY_STEP)).unwrap();
+    let agent = PoolKey::new("agent");
+    let store = SqlitePoolStore::open(&e.db_path, vec![PoolSpec::new("agent", 1)]).unwrap();
+    store.migrate().unwrap();
+    let holder = Holder::run("other", "implement");
+    let day = chrono::Duration::days(1);
+    let taken = store
+        .acquire(&agent, &holder, 0, day, Utc::now())
+        .unwrap()
+        .expect("the only place");
+
+    let waits = drive_pending_run(&pending(&e, &run_id, Some(agent))).unwrap();
+    let suspended = waits.expect("the run is driven").suspended;
+    assert_eq!(suspended.expect("it waits").pool.as_str(), "agent");
+    let pool_wait = |ended| ("pool".to_string(), "agent".to_string(), ended);
+    assert_eq!(waits_of(&e, &run_id), [pool_wait(false)]);
+
+    // It started 61 minutes ago and has waited for 60 of them.
+    let ago = |minutes| (Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let c = conn(&e);
+    c.execute("UPDATE workflow_runs SET started_at = ?1", [ago(61)])
+        .unwrap();
+    c.execute("UPDATE workflow_run_waits SET started_at = ?1", [ago(60)])
+        .unwrap();
+
+    assert!(store.release(&taken).unwrap().is_applied());
+    assert!(resume_with_a_place(&e, &run_id, "agent"));
+    assert_eq!(waits_of(&e, &run_id), [pool_wait(true)]);
+    let run = crate::workflow::get_workflow_run(&c, &run_id)
+        .unwrap()
+        .unwrap();
+    let active = run.figures.active_duration_ms.expect("the run has ended");
+    let minute = 60_000;
+    assert!((minute..30 * minute).contains(&active), "{active} ms");
 }
 
 /// The snapshot of a run has the pool, and is the definition as it is without `[resources]`.
