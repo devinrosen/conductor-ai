@@ -1,6 +1,7 @@
 //! `conductor server`: what a start refuses (a server token on a non-loopback plain-HTTP bind, a
 //! `[server] hosts` entry that can't be a host, the names of 0.42 and older), a server that
-//! answers, and the token file of an older conductor moving over.
+//! answers, the token file of an older conductor moving over, the rotation of the service's log, and
+//! the service commands against a fake `launchctl`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,7 +10,7 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::conductor_cmd;
+use common::{apply_fixed_env, conductor_cmd};
 
 conductor_core::isolate_test_home!();
 
@@ -284,4 +285,200 @@ fn server_run_answers_with_the_token_of_an_older_conductor() {
     let processes: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(processes[0]["kind"], "server", "{processes}");
     assert_eq!(processes[0]["pid"], running.0.id(), "{processes}");
+}
+
+/// Started with its output appended to the service's log, as launchd does, and refused after a
+/// line of its own.
+#[cfg(unix)]
+#[test]
+fn a_full_service_log_is_moved_aside_at_the_start() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[server]\ntailscale_hosts = false\nhosts = [\"https://mac.example.ts.net\"]\n";
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let log = home.path().join("logs/conductor-server.log");
+    let old = home.path().join("logs/conductor-server.log.1");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let full = 10 * 1024 * 1024 + 1;
+    std::fs::File::create(&log).unwrap().set_len(full).unwrap();
+
+    let open = || std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let child = conductor_cmd(home.path())
+        .args(["server", "run", "--host", "0.0.0.0", "--port", "0"])
+        // The flags win, so these aren't even read.
+        .env("CONDUCTOR_HOST", "not an address")
+        .env("CONDUCTOR_PORT", "not a port")
+        .stdin(Stdio::null())
+        .stdout(open())
+        .stderr(open())
+        .spawn()
+        .expect("start conductor server run");
+    let mut running = Running(child);
+    let deadline = Instant::now() + TIMEOUT;
+    while running.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the server started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(std::fs::metadata(&old).unwrap().len(), full);
+    let text = std::fs::read_to_string(&log).unwrap();
+    // The first line is from stdout, the error from stderr.
+    assert!(text.contains("non-loopback address"), "{text}");
+    assert!(text.contains("`[server] hosts`"), "{text}");
+    assert!(!text.contains('\u{1b}'), "colour codes in the log: {text}");
+}
+
+/// `conductor server <args>` with the folder `bin` first on `PATH`. Every test of the service
+/// commands goes through this, with a fake `launchctl` in `bin`: the agent's label is fixed, and a
+/// scratch home alone would still reach the real launchd and the developer's own server.
+fn service_cmd(home: &Path, bin: &Path, args: &[&str]) -> std::process::Output {
+    assert!(bin.join("launchctl").exists(), "no fake launchctl");
+    let mut cmd = conductor_cmd(home);
+    apply_fixed_env(&mut cmd, home, &[bin]);
+    cmd.arg("server").args(args).output().unwrap()
+}
+
+/// Put the fake `launchctl` with the content `script` into a new folder `bin` in `dir`. Another
+/// process writes it: a test thread that forks while this one has the file open for writing would
+/// make running it fail with "text file busy".
+fn fake_launchctl(dir: &Path, script: &str) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let mut sh = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(bin.join("launchctl"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = sh.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(sh.wait().unwrap().success());
+    bin
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn without_launchd_the_service_commands_say_so() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_launchctl(dir.path(), "#!/bin/sh\nexit 1\n");
+    for name in ["install", "uninstall", "status", "restart"] {
+        let out = service_cmd(home.path(), &bin, &[name]);
+        assert!(!out.status.success(), "{name} succeeded");
+        assert!(out.stdout.is_empty(), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("`conductor server {name}` needs launchd, which only macOS has");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+/// A `launchctl` with its state in the folder `@S@`, which really runs the agent's program, in the
+/// environment of its caller.
+#[cfg(target_os = "macos")]
+const LAUNCHCTL: &str = r#"#!/bin/sh
+S='@S@'
+start() {
+  plist=$(cat "$S/loaded")
+  set --
+  while arg=$(plutil -extract "ProgramArguments.$#" raw -o - "$plist" 2>/dev/null); do
+    set -- "$@" "$arg"
+  done
+  log=$(plutil -extract StandardOutPath raw -o - "$plist")
+  "$@" >> "$log" 2>&1 < /dev/null &
+  echo $! > "$S/pid"
+}
+stop() { kill "$(cat "$S/pid")" 2>/dev/null; }
+case "$1" in
+  print)
+    [ -f "$S/loaded" ] || exit 113
+    printf 'x = {\n\tpath = %s\n' "$(cat "$S/loaded")"
+    if kill -0 "$(cat "$S/pid")" 2>/dev/null; then printf '\tpid = %s\n' "$(cat "$S/pid")"; fi
+    echo '}' ;;
+  bootstrap) echo "$3" > "$S/loaded"; start ;;
+  bootout) stop; rm "$S/loaded" ;;
+  kickstart)
+    stop
+    while kill -0 "$(cat "$S/pid")" 2>/dev/null; do sleep 0.05; done
+    start ;;
+  enable | list) ;;
+  *) exit 64 ;;
+esac
+"#;
+
+/// Kills the agent a failed test leaves running.
+#[cfg(target_os = "macos")]
+struct Agent(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.trim())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// The whole of it on a Mac, but for launchd: the agent's own program answers.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_service_is_installed_restarted_and_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[server]\ntailscale_hosts = false\n";
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let script = LAUNCHCTL.replace("@S@", dir.path().to_str().unwrap());
+    let bin = fake_launchctl(dir.path(), &script);
+    let _agent = Agent(dir.path().join("pid"));
+    let run = |args: &[&str]| {
+        let out = service_cmd(home.path(), &bin, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let status =
+        || -> serde_json::Value { serde_json::from_str(&run(&["status", "--json"])).unwrap() };
+
+    assert_eq!(status()["installed"], false);
+    assert!(run(&["uninstall"]).contains("isn't installed"));
+
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let said = run(&["install", "--port", &port.to_string()]);
+    assert!(
+        said.contains(&format!("http://127.0.0.1:{port} (pid ")),
+        "{said}"
+    );
+    let installed = status();
+    for (key, expected) in [
+        ("installed", true),
+        ("running", true),
+        ("stale", false),
+        ("runs_conductor_web", false),
+    ] {
+        assert_eq!(installed[key], expected, "{key}: {installed}");
+    }
+    assert_eq!(installed["port"], port, "{installed}");
+    assert!(installed["build"]["git_sha"].is_string(), "{installed}");
+    let plist = home
+        .path()
+        .join("Library/LaunchAgents/com.devinrosen.conductor-server.plist");
+    assert!(plist.exists());
+
+    run(&["restart"]);
+    let restarted = status();
+    assert_eq!(restarted["running"], true, "{restarted}");
+    assert_ne!(restarted["pid"], installed["pid"], "{restarted}");
+    assert!(run(&["status"]).starts_with("Running (pid "));
+
+    assert!(run(&["uninstall"]).contains("removed"));
+    assert!(!plist.exists());
+    assert_eq!(status()["loaded"], false);
+    let log = std::fs::read_to_string(home.path().join("logs/conductor-server.log")).unwrap();
+    assert!(!log.contains('\u{1b}'), "colour codes in the log: {log}");
 }

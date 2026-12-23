@@ -36,7 +36,12 @@
 #      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
 #      exit. Then `./install-cli.sh`, which installs the CLI with the MCP and API servers and
-#      uninstalls conductor-web, the separate server of 0.42 and older. Then each running server
+#      uninstalls conductor-web, the separate server of 0.42 and older. Then the launchd agent
+#      com.devinrosen.conductor-server, when `conductor server status --json` says it is
+#      installed: `conductor server restart`, or `conductor server install` with the host, port
+#      and --allow-plain-http it had when it still runs conductor-web. Its server must then run
+#      the new build; a failure is left over with the command to run, and doesn't keep the queue
+#      paused. Then each running server outside that agent
 #      that predates the install (`conductor dev processes --json`, kind server or web, stale)
 #      is reported as a manual restart step with its PID, where it runs (launchd job, tmux pane
 #      or tty, when known) and why it's stale; nothing is signalled and no job is changed. For an
@@ -203,15 +208,18 @@ report_stale_servers() {
   done 3<<<"$records"
 }
 
-# Dry run of the above: every running server is one the install would make stale.
+# Dry run of the above: every running server is one the install would make stale, but for the
+# launchd agent's own (agent_pid, from dry_run_agent), which is restarted.
 dry_run_stale_servers() {
   local records kind pid reason step
-  if ! command -v conductor >/dev/null || ! records=$(server_records true); then
+  local filter=true
+  [[ -z $agent_pid ]] || filter=".pid != $agent_pid"
+  if ! command -v conductor >/dev/null || ! records=$(server_records "$filter"); then
     echo "[dry-run] would check for a stale server after the install"
     return 0
   fi
   if [[ -z $records ]]; then
-    echo "no server is running"
+    echo "no ${agent_pid:+other }server is running"
     return 0
   fi
   while IFS=$fs read -r -u 3 kind pid reason; do
@@ -219,6 +227,67 @@ dry_run_stale_servers() {
     restart_step "$kind" "$pid" "$reason"
     echo "[dry-run] would report: $step"
   done 3<<<"$records"
+}
+
+# --- The server's launchd agent (step 4) ------------------------------------
+# read_agent — sets agent to `conductor server status --json`. Returns 1 when it can't be read:
+# no launchd (Linux), or a conductor from before the command.
+read_agent() {
+  agent=$(conductor server status --json 2>/dev/null) || return 1
+  jq -e 'type == "object" and has("installed")' >/dev/null 2>&1 <<<"$agent"
+}
+
+# agent_is FILTER — whether the jq FILTER is true of the last status read.
+agent_is() { jq -e "$1" >/dev/null 2>&1 <<<"$agent"; }
+
+# Sets agent_cmd to the arguments of `conductor` that bring the installed agent to the new build:
+# a restart, or, for one that still runs conductor-web, an install that keeps its address.
+set_agent_cmd() {
+  agent_cmd=(server restart)
+  agent_is .runs_conductor_web || return 0
+  agent_cmd=(server install)
+  local host port
+  host=$(jq -r '.host // empty' <<<"$agent")
+  port=$(jq -r '.port // empty' <<<"$agent")
+  [[ -z $host ]] || agent_cmd+=(--host "$host")
+  [[ -z $port ]] || agent_cmd+=(--port "$port")
+  if agent_is .allow_plain_http; then agent_cmd+=(--allow-plain-http); fi
+}
+
+# Bring the agent, when there is one, to the build just installed, and check it.
+update_agent() {
+  local why
+  read_agent && agent_is .installed || return 0
+  set_agent_cmd
+  echo "the conductor server is a launchd agent; running: conductor ${agent_cmd[*]}"
+  if ! conductor "${agent_cmd[@]}"; then
+    why="conductor ${agent_cmd[*]} failed"
+  elif ! read_agent; then
+    why="its status can't be read"
+  elif ! agent_is .running; then
+    why="it isn't running"
+  elif agent_is .stale; then
+    why="it still runs an old build ($(jq -r '.stale_reason // "no reason given"' <<<"$agent"))"
+  elif ! agent_is '.build != null'; then
+    why="its build is unknown"
+  else
+    echo "the server agent runs $(jq -r '"build \(.build.git_sha) (\(.build.version)), pid \(.pid)"' <<<"$agent")"
+    return 0
+  fi
+  echo "warning: the server agent isn't on the new build: $why"
+  leftover "update the server agent ($why): conductor ${agent_cmd[*]}; then check: conductor server status"
+}
+
+# Dry run of the above. Sets agent_pid, the agent's process, empty without one.
+dry_run_agent() {
+  agent_pid=
+  if ! read_agent; then
+    echo "[dry-run] would restart the server's launchd agent, if installed"
+  elif agent_is .installed; then
+    set_agent_cmd
+    agent_pid=$(jq -r '.pid // empty' <<<"$agent")
+    echo "[dry-run] would run: conductor ${agent_cmd[*]}, and check the server's build"
+  fi
 }
 
 # --- The queue hold (step 4) -------------------------------------------------
@@ -497,6 +566,7 @@ if [[ $dry == 1 ]]; then
     echo "[dry-run] could not read the queue status; would pause the queue (conductor queue pause --let-merges-finish --reason \"installing $v\") and wait for nothing in flight"
   fi
   echo "[dry-run] would run: ./install-cli.sh"
+  dry_run_agent
   dry_run_stale_servers
   [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue run"
   if [[ $base_ok == 1 ]]; then
@@ -558,6 +628,7 @@ else
   fi
 
   ./install-cli.sh
+  update_agent
   report_stale_servers
   if [[ $runner_stopped == 1 ]]; then
     if conductor queue run; then

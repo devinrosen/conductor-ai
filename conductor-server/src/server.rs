@@ -1,11 +1,15 @@
 //! Running the API server: `conductor server run`.
 
+use std::io::IsTerminal;
+use std::net::IpAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::Result;
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::queue::pools::{open_pools, ChangeWatcher};
+use conductor_core::server_service::{DEFAULT_HOST, DEFAULT_PORT};
 use conductor_core::server_token;
 use conductor_core::Conductor;
 use runkon_http::LiveUpdates;
@@ -20,6 +24,10 @@ use crate::{pool_assignments, pools, reaper, tailscale};
 /// The options of `conductor server run`.
 #[derive(Debug, Default)]
 pub struct Options {
+    /// The address to bind; else `CONDUCTOR_HOST`, else [`DEFAULT_HOST`].
+    pub host: Option<IpAddr>,
+    /// The port to listen on; else `CONDUCTOR_PORT`, else [`DEFAULT_PORT`].
+    pub port: Option<u16>,
     /// Start with a server token on a non-loopback address without a TLS terminator.
     pub allow_plain_http: bool,
 }
@@ -30,11 +38,14 @@ pub struct Options {
 /// runtime starts its worker threads, and only this command starts a runtime for the server. It
 /// installs the server's log subscriber, so the caller must not have installed one.
 pub fn run(options: Options) -> Result<()> {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        // Colour codes only clutter a file, such as the log of the launchd agent.
+        .with_ansi(std::io::stdout().is_terminal() && !no_color)
         .init();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -42,17 +53,27 @@ pub fn run(options: Options) -> Result<()> {
         .block_on(serve(options))
 }
 
+/// `flag`, else the value of the environment variable `name`, else `default`.
+fn setting<T: FromStr>(flag: Option<T>, name: &str, default: T) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    if let Some(value) = flag {
+        return Ok(value);
+    }
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid {name}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
 async fn serve(options: Options) -> Result<()> {
     // Check the bind address against the token before opening the database, so a refused
     // start leaves no database behind.
-    let host: std::net::IpAddr = std::env::var("CONDUCTOR_HOST")
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_HOST: {e}"))?;
-    let port: u16 = std::env::var("CONDUCTOR_PORT")
-        .unwrap_or_else(|_| "3000".to_string())
-        .parse()
-        .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_PORT: {e}"))?;
+    let host = setting(options.host, "CONDUCTOR_HOST", DEFAULT_HOST)?;
+    let port = setting(options.port, "CONDUCTOR_PORT", DEFAULT_PORT)?;
     server_token::refuse_old_env(std::env::var_os(server_token::OLD_ENV_VAR))?;
     let token_file = server_token::resolve_file(conductor_core::config::conductor_dir())?;
     if let Some(warning) = &token_file.warning {

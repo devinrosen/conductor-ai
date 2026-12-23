@@ -18,8 +18,8 @@ mod queue_launcher;
 mod setup;
 
 use commands::{
-    AgentCommands, Cli, Commands, PipelineCommands, PoolCommands, QueueCommands, SessionCommands,
-    UsageCommands, WorkflowCommands,
+    AgentCommands, Cli, Commands, PipelineCommands, PoolCommands, QueueCommands, ServerCommands,
+    SessionCommands, UsageCommands, WorkflowCommands,
 };
 
 fn main() -> Result<()> {
@@ -113,10 +113,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // `server run` installs its own tracing subscriber and starts the async runtime, and `server
-    // token` reads and writes only the token file: dispatch both before tracing and the database.
-    // No other command reaches any server code.
+    // No `server` command but `run` opens the database: `token` reads and writes only the token
+    // file, and the others only the launchd agent. `run` installs its own tracing subscriber and
+    // starts the async runtime. So dispatch them all before tracing and the database. No other
+    // command reaches any server code.
     if let Commands::Server { command } = cli.command {
+        if !matches!(command, ServerCommands::Run { .. }) {
+            init_tracing_at("warn");
+        }
         return handlers::server::handle_server(command);
     }
 

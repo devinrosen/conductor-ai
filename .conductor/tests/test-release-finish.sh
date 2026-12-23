@@ -117,7 +117,10 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # exists, else $PROCESSES_JSON, default []), `queue status --json` (prints, in turn, the files
 # 1.json, 2.json, ... of $QUEUE_SEQ_DIR and then its last one again, else $QUEUE_JSON, default
 # an idle, unpaused queue with no runner) and `workflow active --json` (prints $ACTIVE_JSON,
-# default no runs), which log to $CALLS.probe. The other `queue` calls log to $CALLS and exit
+# default no runs), which log to $CALLS.probe. So does `server status --json`: it prints
+# $AGENT_JSON (default: not installed), or $AGENT_AFTER, when set, once another `server` command
+# ran, and exits AGENT_STATUS_RC; the other `server` calls log to $CALLS and exit AGENT_RC. The
+# other `queue` calls log to $CALLS and exit
 # PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. ps answers
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
@@ -173,6 +176,19 @@ case "$*" in
       echo '{"in_flight":false,"runner":{"pause":null,"running":false},"items":[]}'
     fi
     exit 0 ;;
+  "server status --json")
+    echo "conductor $*" >> "$CALLS.probe"
+    if [ -n "${AGENT_AFTER:-}" ] && grep -q "^conductor server " "$CALLS" 2>/dev/null; then
+      echo "$AGENT_AFTER"
+    elif [ -n "${AGENT_JSON:-}" ]; then
+      echo "$AGENT_JSON"
+    else
+      echo '{"installed":false}'
+    fi
+    exit "${AGENT_STATUS_RC:-0}" ;;
+  "server "*)
+    echo "conductor $*" >> "$CALLS"
+    exit "${AGENT_RC:-0}" ;;
   "workflow active --json")
     echo "conductor $*" >> "$CALLS.probe"
     if [ -n "${ACTIVE_JSON:-}" ]; then
@@ -477,6 +493,127 @@ assert_exit 0
 assert_stdout_contains "would report: restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_web_fixture
+
+# --- The server's launchd agent (#4325) ---------------------------------------------------------
+# agent_json RUNS_CONDUCTOR_WEB STALE [HOST PORT PLAIN] — an installed, running agent, pid $WEB_PID.
+agent_json() {
+  printf '{"installed":true,"loaded":true,"running":true,"pid":%s,"runs_conductor_web":%s,"stale":%s,"stale_reason":"another build","host":%s,"port":%s,"allow_plain_http":%s,"build":{"version":"0.9.9","git_sha":"abc1234"}}' \
+    "$WEB_PID" "$1" "$2" "${3:-null}" "${4:-null}" "${5:-false}"
+}
+end_agent_case() { unset AGENT_JSON AGENT_AFTER AGENT_RC AGENT_STATUS_RC; end_web_fixture; }
+
+case_begin "server agent: an installed one is restarted after the install, and its build checked"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+AGENT_JSON=$(agent_json false true)
+AGENT_AFTER=$(agent_json false false)
+export AGENT_JSON AGENT_AFTER
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
+install-cli
+conductor server restart
+conductor pipeline fetch 0.9.9
+conductor queue resume" "$(cat "$CALLS")" "calls"
+assert_stdout_contains "the server agent runs build abc1234 (0.9.9), pid $WEB_PID"
+assert_stdout_contains "no running server predates the install"
+end_agent_case
+
+case_begin "server agent: one that runs conductor-web is replaced and keeps its address"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+AGENT_JSON=$(agent_json true true '"0.0.0.0"' 4000 true)
+AGENT_AFTER=$(agent_json false false)
+export AGENT_JSON AGENT_AFTER
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "conductor server install --host 0.0.0.0 --port 4000 --allow-plain-http" "$CALLS" \
+  || fail "the agent was not replaced with its address: $(cat "$CALLS")"
+# Without an address of its own it gets the defaults.
+rm "$CALLS"
+AGENT_JSON=$(agent_json true true)
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "conductor server install" "$CALLS" || fail "the agent was not replaced: $(cat "$CALLS")"
+end_agent_case
+
+case_begin "server agent: without one, or without a readable status, the manual step stays"
+for rc in 0 1; do
+  new_release_clone
+  CALLS=$(scratch_dir)/calls
+  export CALLS
+  new_web_fixture
+  write_web true server
+  AGENT_STATUS_RC=$rc
+  export AGENT_STATUS_RC
+  GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+  assert_exit 0
+  grep -qF "restart the conductor server pid $WEB_PID" <<<"$(manual_section)" \
+    || fail "the stale server is not under the manual steps (status exit $rc): $STDOUT"
+  if grep -q "conductor server" "$CALLS"; then fail "touched an agent: $(cat "$CALLS")"; fi
+  end_agent_case
+done
+
+case_begin "server agent: a failed restart is left over with the command, and the queue resumes"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+AGENT_JSON=$(agent_json false true)
+export AGENT_JSON AGENT_RC=1
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+grep -qF "(conductor server restart failed): conductor server restart; then check: conductor server status" <<<"$(leftover_section)" \
+  || fail "the failed restart is not left over: $STDOUT"
+grep -qxF "conductor queue resume" "$CALLS" || fail "the queue was not resumed: $(cat "$CALLS")"
+end_agent_case
+
+case_begin "server agent: one still on the old build, or not running, after the restart is left over"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+AGENT_JSON=$(agent_json false true)
+export AGENT_JSON
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+grep -qF "it still runs an old build (another build)" <<<"$(leftover_section)" \
+  || fail "the old build is not left over: $STDOUT"
+AGENT_AFTER='{"installed":true,"running":false,"pid":null,"stale":false,"build":null}'
+export AGENT_AFTER
+rm "$CALLS"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+grep -qF "it isn't running" <<<"$(leftover_section)" \
+  || fail "the stopped agent is not left over: $STDOUT"
+end_agent_case
+
+case_begin "server agent: --dry-run names the command, leaves its pid out and runs nothing"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true
+AGENT_JSON=$(agent_json true true null 4000)
+export AGENT_JSON
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "would run: conductor server install --port 4000, and check the server's build"
+assert_stdout_contains "no other server is running"
+assert_stdout_not_contains "would report"
+AGENT_JSON=$(agent_json false false)
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_stdout_contains "would run: conductor server restart, and check the server's build"
+export AGENT_STATUS_RC=2
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_stdout_contains "would restart the server's launchd agent, if installed"
+assert_stdout_contains "would report: restart conductor-web pid $WEB_PID"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+end_agent_case
 
 # --- The queue hold around the install (#4232) -----------------------------------------------
 # queue_seq STATUS... — `queue status --json` answers these in turn, then the last one again.

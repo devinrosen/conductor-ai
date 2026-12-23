@@ -19,6 +19,44 @@ conductor server run
 
 The server starts at **http://localhost:3000**. Check it with `curl http://localhost:3000/health`. The API reference is at http://localhost:3000/api/docs, and the OpenAPI document at `/api/openapi.json`.
 
+Started like this, the server stops when its terminal closes. On a Mac, [run it as a service](#run-it-as-a-service) instead.
+
+## Run it as a service
+
+On macOS, conductor can run the server as a launchd user agent named `com.devinrosen.conductor-server`:
+
+```bash
+conductor server install
+```
+
+This starts the server and waits until it answers. From then on launchd starts it when you log in, and again whenever it exits.
+
+| Command | What it does |
+|---|---|
+| `conductor server install` | Installs the agent and starts it. Run again, it replaces the installed one |
+| `conductor server status` | Shows whether it is installed and running, its PID, address, build and log, and whether the build is older than the installed `conductor`. `--json` for scripts |
+| `conductor server restart` | Restarts it and waits until the new process answers `/health`. After 30 seconds without an answer it fails with the end of the log |
+| `conductor server uninstall` | Stops it and removes the agent. The log and the token stay |
+
+**It runs only while you are logged in.** The server needs your keychain (for `gh`), your home folder and Tailscale, so it is an agent of your login session, not a system daemon. After a reboot it starts when someone logs in to your account on the Mac, not before.
+
+**The address** is `127.0.0.1:3000` unless you pass `--host`, `--port` or `--allow-plain-http` to `install`. The agent stores them, so pass them again when you install again: without them it goes back to the defaults. `CONDUCTOR_HOST` and `CONDUCTOR_PORT` in your shell don't reach it.
+
+**What else is stored.** launchd doesn't read your shell's setup, so `install` stores two variables in `~/Library/LaunchAgents/com.devinrosen.conductor-server.plist`, and nothing else from your environment:
+
+- `PATH`, with the folders in which it found `gh`, `git`, `claude` and `tmux`. It warns about each one it can't find. After installing or moving one of them, run `conductor server install` again.
+- `CONDUCTOR_HOME`, when it is set.
+
+The token is never stored there, since the file is a plain one. The service uses the token file ([below](#a-shared-network-or-work-vpn)), also when `CONDUCTOR_SERVER_TOKEN` is set in your shell.
+
+**The log** is `~/.conductor/logs/conductor-server.log`. When the server starts and the log is over 10 MB, it moves to `conductor-server.log.1`, replacing the one before.
+
+**Another server in the way.** `install` and `restart` refuse while another conductor server runs, and name its PID and where it runs. Stop that one first.
+
+**An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held a server token and there is no token file yet, the token moves to the token file, so paired phones stay signed in.
+
+On other systems these commands fail. Run `conductor server run` under your own service manager there.
+
 ## Routes
 
 The server has only the routes for the iPhone app, plus `/health` and the API reference. Two files in git describe them, both generated from the code:
@@ -176,7 +214,7 @@ Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it 
 - **The token moves by itself.** The first `conductor server run` or `conductor server token` renames the file, so paired phones stay signed in. If both files exist, `server-token` is used and a warning names the other, which you can delete.
 - **The config section you rename yourself.** With a setting in `[web]`, every command that reads the config stops with an error that names the file and the line. An empty `[web]`, which older versions wrote when they saved the config, still loads with a warning; delete it.
 - **Other old names fail** with an error that names the new one.
-- **The install removes the old binary.** A `conductor-web` that is still running keeps running, and `conductor dev processes` lists it as stale with its PID. Stop it and start `conductor server run`. For a launchd job, run `scripts/release/move-server.sh plist <label>` from a checkout ([details](../releasing.md#moving-a-launchd-job-from-conductor-web)).
+- **The install removes the old binary.** A `conductor-web` that is still running keeps running, and `conductor dev processes` lists it as stale with its PID. Stop it and start `conductor server run`, or [install the service](#run-it-as-a-service). `conductor server install` also replaces a launchd job named `com.devinrosen.conductor-server` that still runs `conductor-web`; pass it the job's `--host` and `--port`. For a launchd job with another name, run `scripts/release/move-server.sh plist <label>` from a checkout ([details](../releasing.md#moving-a-launchd-job-from-conductor-web)).
 
 ## Upgrading to 0.30.0
 
@@ -185,7 +223,7 @@ Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it 
 
 ## Custom Bind Address
 
-By default, the server binds to `127.0.0.1:3000` (localhost only). You can override the host and port with environment variables:
+By default, the server binds to `127.0.0.1:3000` (localhost only). You can override the host and port with the flags of `conductor server run`, or with environment variables. A flag wins:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -195,6 +233,8 @@ By default, the server binds to `127.0.0.1:3000` (localhost only). You can overr
 
 | Flag | Description |
 |---|---|
+| `--host <IP>` | IP address to bind to |
+| `--port <PORT>` | Port to listen on |
 | `--allow-plain-http` | Start with a token on a non-loopback address even though the server speaks plain HTTP. See [below](#plain-http-is-refused-with-a-token) |
 
 To allow access from other devices on your network without a proxy (prefer the setups in [Reaching the server from another network](#reaching-the-server-from-another-network)):
@@ -233,7 +273,7 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 <a id="host-names-for-the-pool-routes"></a>
 <a id="allow-the-tailscale-name-for-the-pool-routes"></a>
 
-Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
+Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address it binds (`--host` or `CONDUCTOR_HOST`), this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
 **Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, the server starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
 
@@ -246,7 +286,7 @@ Every route, `/health` included, answers only under names it knows: `localhost`,
 hosts = ["proxy.example.com"]
 ```
 
-An entry that can't be a host name stops the server at its start. With `CONDUCTOR_HOST=0.0.0.0`, list any other names and addresses your devices use.
+An entry that can't be a host name stops the server at its start. When it binds `0.0.0.0`, list any other names and addresses your devices use.
 
 **To turn the Tailscale lookup off,** set `tailscale_hosts = false` and restart the server:
 
@@ -309,7 +349,7 @@ The proxy connects from localhost, so the `x-localhost-only` routes (the ones th
 
 ### Plain HTTP is refused with a token
 
-The server refuses to start when a token is configured and `CONDUCTOR_HOST` is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
+The server refuses to start when a token is configured and the address it binds is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
 
 ```bash
 CONDUCTOR_HOST=0.0.0.0 conductor server run --allow-plain-http
@@ -323,4 +363,4 @@ It then logs a warning that the token travels in plain text. A non-loopback bind
 conductor server token --rotate
 ```
 
-This writes a new token and prints it. The server reads the token once at startup, so restart it, then update each client.
+This writes a new token and prints it. The server reads the token once at startup, so restart it (`conductor server restart` for [the service](#run-it-as-a-service)), then update each client.
