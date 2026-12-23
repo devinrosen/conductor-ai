@@ -9,8 +9,8 @@ use crate::workflow::placeholder_scan::placeholder_names;
 use crate::workflow::reviewer_convention::reviewer_naming_issues;
 use runkon_flow::dsl::{
     check_script_steps, detect_workflow_cycles, make_layered_script_lookup,
-    validate_workflow_semantics, AgentRef, ResolvedScript, ScriptLookupError, ScriptNode,
-    ValidationContext, ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
+    validate_workflow_semantics, AgentRef, ResolvedScript, ScriptExtensions, ScriptLookupError,
+    ScriptNode, ValidationContext, ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
 };
 use runkon_flow::lookup::FallbackRoots;
 
@@ -461,17 +461,38 @@ fn validation_engine(
 
 /// Script lookup over the worktree, the repo and the fallback roots (each with its
 /// `.conductor/scripts`). It searches the run's layers with the run's rules, so it
-/// doesn't search the skills dir and leaves a shell command alone.
+/// doesn't search the skills dir and leaves a shell command alone. `extensions` are the repo's
+/// script endings ([`validation_script_extensions`]).
 fn validation_script_lookup(
     wt_path: &str,
     repo_path: &str,
     fallback: &FallbackRoots,
+    extensions: &ScriptExtensions,
 ) -> impl Fn(&str) -> ScriptLookupResult {
     let (wt, repo) = crate::pipeline::lookup_paths(
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     );
-    make_layered_script_lookup(wt, repo, fallback, std::path::Path::new(".conductor"))
+    make_layered_script_lookup(
+        wt,
+        repo,
+        fallback,
+        std::path::Path::new(".conductor"),
+        extensions,
+    )
+}
+
+/// The script endings a run in this worktree and repo uses. A `pipeline.toml` that can't be read
+/// gives the default list: the caller's `RunPipeline::resolve` has refused it before this.
+fn validation_script_extensions(wt_path: &str, repo_path: &str) -> ScriptExtensions {
+    crate::pipeline::script_extensions(
+        std::path::Path::new(wt_path),
+        std::path::Path::new(repo_path),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("warning: using the default script endings: {e}");
+        ScriptExtensions::default()
+    })
 }
 
 /// Validate a batch of workflows against agents, snippets, schemas, cycles,
@@ -502,7 +523,8 @@ where
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     );
-    let script_lookup = validation_script_lookup(wt_path, repo_path, &fallback);
+    let extensions = validation_script_extensions(wt_path, repo_path);
+    let script_lookup = validation_script_lookup(wt_path, repo_path, &fallback, &extensions);
 
     let make_error = |message: String, hint: Option<String>| -> ValidationError {
         let error = ValidationError::new(message);
@@ -751,6 +773,7 @@ where
                 workflow,
                 declared,
                 &cached_loader,
+                &extensions,
             ));
         }
 
@@ -848,7 +871,12 @@ pub fn validate_template_sources(
     let registry = super::runkon_bridge::build_rk_validation_registry();
     let ctx = validation_context(&registry, None);
     let engine = validation_engine(None);
-    let script_lookup = validation_script_lookup(wt_path, repo_path, &FallbackRoots::default());
+    let script_lookup = validation_script_lookup(
+        wt_path,
+        repo_path,
+        &FallbackRoots::default(),
+        &validation_script_extensions(wt_path, repo_path),
+    );
 
     let entries = defs
         .iter()
@@ -1548,6 +1576,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_script_with_an_added_extension_is_found_only_with_the_key() {
+        let src = r#"workflow script-test {
+            meta { trigger = "manual" targets = ["worktree"] }
+            script detect { run = ".conductor/scripts/detect" }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_script(dir.path(), "detect.kts", "#!/bin/sh\necho hi\n");
+        let entry = run_batch(dir.path(), parse_wf(src));
+        assert!(!entry.errors.is_empty(), "detect.kts was found");
+
+        write_file(
+            dir.path(),
+            ".conductor/pipeline.toml",
+            "[scripts]\nextensions = [\"kts\"]\n",
+        );
+        let entry = run_batch(dir.path(), parse_wf(src));
+        assert!(entry.errors.is_empty(), "got: {:?}", entry.errors);
+    }
+
+    #[test]
     fn batch_shell_command_is_not_a_missing_script() {
         let dir = tempfile::tempdir().unwrap();
         let wf = parse_wf(
@@ -1853,6 +1901,30 @@ mod tests {
             worktree.path().to_str().unwrap(),
             main.path().to_str().unwrap(),
         );
+        assert!(!new_key_warns(&result), "got: {:?}", result.entries);
+    }
+
+    #[test]
+    fn template_script_with_an_added_extension_is_read_only_with_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        write_script(
+            dir.path(),
+            "emit.kts",
+            "#!/bin/sh\necho '{\"new_key\": \"v\"}'\n",
+        );
+        let sources: Vec<(String, String)> = new_key_template()
+            .into_iter()
+            .map(|(file, text)| (file, text.replace("scripts/emit.sh", "scripts/emit")))
+            .collect();
+        let path = dir.path().to_str().unwrap();
+        let result = validate_template_sources(&sources, path, path);
+        assert!(new_key_warns(&result), "got: {:?}", result.entries);
+        write_file(
+            dir.path(),
+            ".conductor/pipeline.toml",
+            "[scripts]\nextensions = [\"kts\"]\n",
+        );
+        let result = validate_template_sources(&sources, path, path);
         assert!(!new_key_warns(&result), "got: {:?}", result.entries);
     }
 

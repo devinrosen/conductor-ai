@@ -20,6 +20,7 @@ pub mod resolve;
 pub mod resources;
 pub mod review_reviewers;
 pub mod review_state;
+pub mod script_extensions;
 pub mod smoke;
 pub mod text_scrub;
 pub mod verify_config;
@@ -83,6 +84,7 @@ pub use review_state::{
     aggregate_text, review_state_json, Aggregate, AggregateError, GitHead, HeadFiles,
     ReviewStateFailure,
 };
+pub use script_extensions::script_extensions;
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
     load_verify_config, parse_verify_config, ReaderKind, Stage, TestPattern, VerifyConfig,
@@ -99,6 +101,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use runkon_flow::dsl::ScriptExtensions;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -459,16 +462,11 @@ fn read_blobs(
     Ok(())
 }
 
-/// Whether `ending` is one of runkon's script endings, compared case-insensitively.
-fn is_script_ending(ending: &str) -> bool {
-    runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str())
-}
-
 /// The name without the ending of a base script a repo may override in any language (#4127):
 /// a key `scripts/<stem>.<ending>` directly under `scripts/`, whose ending is one segment in
-/// [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS) and whose stem has no `.` and isn't
-/// a library's (`lib-*`): libraries are sourced by their full name. `None` for any other key.
-fn overridable_script_stem(key: &str) -> Option<&str> {
+/// `extensions` and whose stem has no `.` and isn't a library's (`lib-*`): libraries are sourced
+/// by their full name. `None` for any other key.
+fn overridable_script_stem<'a>(key: &'a str, extensions: &ScriptExtensions) -> Option<&'a str> {
     let name = key.strip_prefix("scripts/")?;
     if name.contains('/') {
         return None;
@@ -477,21 +475,23 @@ fn overridable_script_stem(key: &str) -> Option<&str> {
     if stem.is_empty() || stem.starts_with("lib-") || ending.contains('.') {
         return None;
     }
-    is_script_ending(ending).then_some(stem)
+    extensions.contains(ending).then_some(stem)
 }
 
 /// The repo files (keys of `repo`) that override the base's file `key`, the way a run finds a
 /// script named without its ending (#4127). A base script `scripts/<stem>.<ending>` (see
 /// [`overridable_script_stem`]) is overridden by the repo's `scripts/<stem>` when it has one,
-/// else by each `scripts/<stem>.<e>` with `e` a script ending, leaving out another file of the
-/// base's own (`base` holds the base's keys). Any other key is overridden only by itself.
-/// More than one result means the repo has two overrides of one script.
+/// else by each `scripts/<stem>.<e>` with `e` in `extensions` (the repo's effective list, see
+/// [`script_extensions()`]), leaving out another file of the base's own (`base` holds the base's
+/// keys). Any other key is overridden only by itself. More than one result means the repo has two
+/// overrides of one script.
 pub fn script_override_candidates(
     key: &str,
     base: &BTreeSet<String>,
     repo: &BTreeSet<String>,
+    extensions: &ScriptExtensions,
 ) -> Vec<String> {
-    let Some(stem) = overridable_script_stem(key) else {
+    let Some(stem) = overridable_script_stem(key, extensions) else {
         return repo.get(key).cloned().into_iter().collect();
     };
     let exact = format!("scripts/{stem}");
@@ -503,7 +503,7 @@ pub fn script_override_candidates(
         .take_while(|k| k.starts_with(&prefix))
         .filter(|k| {
             let ending = &k[prefix.len()..];
-            !ending.contains(['.', '/']) && is_script_ending(ending)
+            !ending.contains(['.', '/']) && extensions.contains(ending)
         })
         .filter(|k| k.as_str() == key || !base.contains(k.as_str()))
         .cloned()
@@ -528,8 +528,13 @@ pub type Comparison = (Vec<String>, Vec<Override>, Vec<String>, Vec<String>);
 /// A base script is matched to the repo's file of the same name with any one script ending
 /// (see [`script_override_candidates`]): the repo's `scripts/verify.py` is an override of the
 /// base's `scripts/verify.sh`, with [`Override::base_path`] set, and `unchanged` lists the
-/// repo's file. Two repo files for one base script are an error that names both.
-pub fn compare(reference: &FileTree, repo: &FileTree) -> Result<Comparison> {
+/// repo's file. Two repo files for one base script are an error that names both. `extensions` is
+/// the repo's effective list of script endings.
+pub fn compare(
+    reference: &FileTree,
+    repo: &FileTree,
+    extensions: &ScriptExtensions,
+) -> Result<Comparison> {
     let base_keys: BTreeSet<String> = reference.keys().cloned().collect();
     let repo_keys: BTreeSet<String> = repo.keys().cloned().collect();
     let mut unchanged = Vec::new();
@@ -537,7 +542,7 @@ pub fn compare(reference: &FileTree, repo: &FileTree) -> Result<Comparison> {
     let mut missing = Vec::new();
     let mut used = BTreeSet::new();
     for (path, base) in reference {
-        let candidates = script_override_candidates(path, &base_keys, &repo_keys);
+        let candidates = script_override_candidates(path, &base_keys, &repo_keys, extensions);
         let mine_path = match candidates.as_slice() {
             [] => {
                 missing.push(path.clone());
@@ -872,6 +877,11 @@ fn drift_files_for_repo(
     )
 }
 
+/// The script endings `repo_root`'s own `pipeline.toml` gives.
+fn own_script_extensions(repo_root: &Path) -> Result<ScriptExtensions> {
+    script_extensions(repo_root, repo_root)
+}
+
 /// Compare `repo_root`'s pipeline files with a fetched pipeline base, returning the base's
 /// tree with the report.
 pub fn drift_against_base(
@@ -880,7 +890,7 @@ pub fn drift_against_base(
 ) -> Result<(DriftReport, FileTree)> {
     let repo_tree = read_repo_tree(repo_root)?;
     let base_tree = read_repo_tree(&fetched.path)?;
-    let comparison = compare(&base_tree, &repo_tree)?;
+    let comparison = compare(&base_tree, &repo_tree, &own_script_extensions(repo_root)?)?;
     let report = DriftReport::from_comparison(
         repo_root,
         fetched.version.clone(),
@@ -904,7 +914,7 @@ pub fn drift(
     let repo_tree = read_repo_tree(repo_root)?;
     let (git_dir, source) = resolve_base_source(source_checkout, base_ref, cache_dir, clone_url)?;
     let (commit, ref_tree) = read_ref_tree(&git_dir, base_ref)?;
-    let comparison = compare(&ref_tree, &repo_tree)?;
+    let comparison = compare(&ref_tree, &repo_tree, &own_script_extensions(repo_root)?)?;
     let report = DriftReport::from_comparison(
         repo_root,
         base_ref.to_string(),
@@ -926,6 +936,11 @@ mod tests {
             .iter()
             .map(|(p, c)| (p.to_string(), c.to_vec()))
             .collect()
+    }
+
+    /// [`compare`] with the default script endings.
+    fn compare_std(reference: &FileTree, repo: &FileTree) -> Result<Comparison> {
+        compare(reference, repo, &ScriptExtensions::default())
     }
 
     /// A fixture "conductor-ai" repo tagged v9.9.9.
@@ -969,7 +984,7 @@ mod tests {
             ("d", &[0xfe]),
             ("z", b""),
         ]);
-        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
+        let (unchanged, overrides, missing, repo_only) = compare_std(&reference, &repo).unwrap();
         assert_eq!(unchanged, ["a"]);
         assert_eq!(missing, ["c"]);
         assert_eq!(repo_only, ["z"]);
@@ -1006,7 +1021,7 @@ mod tests {
             ("scripts/same.rb", b"same\n"),
             ("workflows/t.py", b"not a script override\n"),
         ]);
-        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
+        let (unchanged, overrides, missing, repo_only) = compare_std(&reference, &repo).unwrap();
         assert_eq!(unchanged, ["scripts/same.rb"]);
         assert_eq!(missing, ["workflows/t.wf"]);
         assert_eq!(repo_only, ["workflows/t.py"]);
@@ -1020,7 +1035,7 @@ mod tests {
         );
         // The exact name leaves base_path out of the JSON.
         let (_, exact, _, _) =
-            compare(&reference, &tree(&[("scripts/verify.sh", b"mine\n")])).unwrap();
+            compare_std(&reference, &tree(&[("scripts/verify.sh", b"mine\n")])).unwrap();
         assert_eq!(exact[0].base_path, None);
         let json = serde_json::to_value(&exact[0]).unwrap();
         assert!(json.get("base_path").is_none(), "{json}");
@@ -1030,10 +1045,73 @@ mod tests {
     fn compare_two_overrides_of_one_script_is_an_error_naming_both() {
         let reference = tree(&[("scripts/verify.sh", b"base\n")]);
         let repo = tree(&[("scripts/verify.sh", b"a\n"), ("scripts/verify.py", b"b\n")]);
-        let err = compare(&reference, &repo).unwrap_err().to_string();
+        let err = compare_std(&reference, &repo).unwrap_err().to_string();
         assert!(err.contains("`.conductor/scripts/verify.py`"), "{err}");
         assert!(err.contains("`.conductor/scripts/verify.sh`"), "{err}");
         assert!(err.contains("scripts/verify.sh; keep one"), "{err}");
+    }
+
+    #[test]
+    fn compare_matches_an_added_extension_only_with_the_key() {
+        let kts = ScriptExtensions::with_extras(["kts"]).unwrap();
+        let reference = tree(&[("scripts/x.sh", b"base\n")]);
+        let repo = tree(&[("scripts/x.kts", b"mine\n")]);
+        let (_, overrides, missing, repo_only) = compare(&reference, &repo, &kts).unwrap();
+        assert_eq!(overrides[0].path, "scripts/x.kts");
+        assert_eq!(overrides[0].base_path.as_deref(), Some("scripts/x.sh"));
+        assert!(missing.is_empty() && repo_only.is_empty());
+
+        let (_, overrides, missing, repo_only) = compare_std(&reference, &repo).unwrap();
+        assert!(overrides.is_empty(), "{overrides:?}");
+        assert_eq!(missing, ["scripts/x.sh"]);
+        assert_eq!(repo_only, ["scripts/x.kts"]);
+
+        // Both files are two overrides of one script with the key.
+        let both = tree(&[("scripts/x.sh", b"a\n"), ("scripts/x.kts", b"b\n")]);
+        let err = compare(&reference, &both, &kts).unwrap_err().to_string();
+        assert!(err.contains("x.kts") && err.contains("keep one"), "{err}");
+        assert!(compare_std(&reference, &both).is_ok());
+    }
+
+    #[test]
+    fn drift_reads_the_repos_own_script_extensions() {
+        let base = fixture_base();
+        let repo = tempfile::tempdir().unwrap();
+        write_fixture(repo.path(), ".conductor/scripts/same.kts", b"mine\n");
+        let run = || {
+            let cache = tempfile::tempdir().unwrap();
+            drift(
+                repo.path(),
+                "v9.9.9",
+                Some(base.path()),
+                cache.path(),
+                "http://unused",
+            )
+            .unwrap()
+            .0
+        };
+        assert!(run().overrides.is_empty());
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            "[scripts]\nextensions = [\"kts\"]\n",
+        );
+        let report = run();
+        assert_eq!(report.overrides.len(), 1, "{:?}", report.overrides);
+        assert_eq!(report.overrides[0].path, "scripts/same.kts");
+    }
+
+    /// lib-path.sh's fallback list, used when the engine doesn't set
+    /// `RUNKON_SCRIPT_EXTENSIONS`, is a copy of runkon's.
+    #[test]
+    fn lib_path_fallback_list_equals_the_default_script_endings() {
+        let lib = include_str!("../../../.conductor/scripts/lib-path.sh");
+        let list = lib
+            .lines()
+            .find_map(|l| l.strip_prefix("LIB_PATH_SCRIPT_ENDINGS=\""))
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("lib-path.sh sets LIB_PATH_SCRIPT_ENDINGS");
+        assert_eq!(list, ScriptExtensions::default().to_string());
     }
 
     #[test]
@@ -1050,7 +1128,7 @@ mod tests {
             ("scripts/run.md", b"run\n"),
             ("agents/a.txt", b"a\n"),
         ]);
-        let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo).unwrap();
+        let (unchanged, overrides, missing, repo_only) = compare_std(&reference, &repo).unwrap();
         assert!(
             unchanged.is_empty() && overrides.is_empty(),
             "{unchanged:?} {overrides:?}"
@@ -1066,7 +1144,7 @@ mod tests {
     fn compare_prefers_the_name_without_an_ending() {
         let reference = tree(&[("scripts/run.sh", b"run\n")]);
         let repo = tree(&[("scripts/run", b"mine\n"), ("scripts/run.py", b"other\n")]);
-        let (_, overrides, _, repo_only) = compare(&reference, &repo).unwrap();
+        let (_, overrides, _, repo_only) = compare_std(&reference, &repo).unwrap();
         assert_eq!(overrides[0].path, "scripts/run");
         assert_eq!(repo_only, ["scripts/run.py"]);
     }

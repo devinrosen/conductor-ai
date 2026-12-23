@@ -334,6 +334,10 @@
         },
         "asks": "Answer the plan's open decisions, or approve it with the defaults.",
         "claim": null,
+        "gate": {
+          "run_id": "<run alpha#6>",
+          "step_id": "<gate alpha#6>"
+        },
         "kind": "plan_decisions",
         "since": "<time>",
         "subject": {
@@ -378,6 +382,10 @@
           },
           "asks": "Answer the plan's open decisions, or approve it with the defaults.",
           "claim": null,
+          "gate": {
+            "run_id": "<run alpha#6>",
+            "step_id": "<gate alpha#6>"
+          },
           "kind": "plan_decisions",
           "since": "<time>",
           "subject": {
@@ -669,6 +677,10 @@
         "asks": "The PR changes the review pipeline: check its changes by hand, check the 2 acceptance criteria and approve.",
         "claim": null,
         "criteria_count": 2,
+        "gate": {
+          "run_id": "<merge run alpha#11>",
+          "step_id": "<gate alpha#11>"
+        },
         "kind": "merge_sign_off",
         "since": "<time>",
         "subject": {
@@ -714,6 +726,10 @@
           "asks": "The PR changes the review pipeline: check its changes by hand, check the 2 acceptance criteria and approve.",
           "claim": null,
           "criteria_count": 2,
+          "gate": {
+            "run_id": "<merge run alpha#11>",
+            "step_id": "<gate alpha#11>"
+          },
           "kind": "merge_sign_off",
           "since": "<time>",
           "subject": {
@@ -874,6 +890,7 @@
         "asker": null,
         "asks": "The work failed: retry it, or decide what to do.",
         "claim": null,
+        "gate": null,
         "kind": "failed",
         "since": "<time>",
         "subject": {
@@ -928,6 +945,7 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
+          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -979,6 +997,7 @@
         "asker": null,
         "asks": "The work failed: retry it, or decide what to do.",
         "claim": null,
+        "gate": null,
         "kind": "failed",
         "since": "<time>",
         "subject": {
@@ -1028,6 +1047,7 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
+          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -1077,6 +1097,7 @@
         "asks": "The PR changes the review pipeline: check its changes by hand and approve.",
         "claim": null,
         "criteria_count": 0,
+        "gate": null,
         "kind": "merge_sign_off",
         "since": "<time>",
         "subject": {
@@ -1116,6 +1137,7 @@
           "asks": "The PR changes the review pipeline: check its changes by hand and approve.",
           "claim": null,
           "criteria_count": 0,
+          "gate": null,
           "kind": "merge_sign_off",
           "since": "<time>",
           "subject": {
@@ -1230,6 +1252,7 @@
         "asker": null,
         "asks": "The ticket looks already fixed: close it as fixed, or start it anyway.",
         "claim": null,
+        "gate": null,
         "kind": "already_fixed",
         "since": "<time>",
         "subject": {
@@ -1287,6 +1310,7 @@
           "asker": null,
           "asks": "The ticket looks already fixed: close it as fixed, or start it anyway.",
           "claim": null,
+          "gate": null,
           "kind": "already_fixed",
           "since": "<time>",
           "subject": {
@@ -1349,6 +1373,7 @@
         "asker": null,
         "asks": "The ticket isn't ready: fix it, or start it anyway.",
         "claim": null,
+        "gate": null,
         "kind": "not_ready",
         "since": "<time>",
         "subject": {
@@ -1397,6 +1422,7 @@
           "asker": null,
           "asks": "The ticket isn't ready: fix it, or start it anyway.",
           "claim": null,
+          "gate": null,
           "kind": "not_ready",
           "since": "<time>",
           "subject": {
@@ -1513,6 +1539,7 @@
           "since": "<time>",
           "until": "<time>"
         },
+        "gate": null,
         "kind": "failed",
         "since": "<time>",
         "subject": {
@@ -1569,6 +1596,7 @@
             "since": "<time>",
             "until": "<time>"
           },
+          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {
@@ -1683,6 +1711,7 @@
         "asker": null,
         "asks": "The work failed: retry it, or decide what to do.",
         "claim": null,
+        "gate": null,
         "kind": "failed",
         "since": "<time>",
         "subject": {
@@ -1731,6 +1760,7 @@
           "asker": null,
           "asks": "The work failed: retry it, or decide what to do.",
           "claim": null,
+          "gate": null,
           "kind": "failed",
           "since": "<time>",
           "subject": {

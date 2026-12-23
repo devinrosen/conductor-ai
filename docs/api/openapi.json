@@ -1926,6 +1926,17 @@
                   }
                 ]
               },
+              "gate": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RequestGate",
+                    "description": "The gate that asks, with the IDs an answer names. `None` when no gate asks."
+                  }
+                ]
+              },
               "since": {
                 "description": "When the wait began, RFC 3339 or `YYYY-MM-DD HH:MM:SS` UTC.",
                 "type": "string"
@@ -3494,6 +3505,24 @@
           }
         ],
         "description": "One answer a person can give, and what it does."
+      },
+      "RequestGate": {
+        "description": "The gate behind a person request. Both IDs are what `gate-approve` and `gate-reject` take.",
+        "properties": {
+          "run_id": {
+            "description": "The run that holds the gate: a child run, maybe, not always the subject.",
+            "type": "string"
+          },
+          "step_id": {
+            "description": "The gate's step.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "step_id"
+        ],
+        "type": "object"
       },
       "ResourceWait": {
         "description": "Something the work waits on that frees up without a person.",
@@ -7797,7 +7826,7 @@
                 }
               }
             },
-            "description": "Workflow run not found"
+            "description": "Workflow run not found, or the log recorded for an ended script step is gone"
           },
           "500": {
             "content": {

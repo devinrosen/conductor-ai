@@ -2,6 +2,11 @@ use clap::{Parser, Subcommand};
 
 use crate::color::ColorWhen;
 
+/// Help for the `ticket` of a gate answer, shared by the CLI's `--ticket` and the MCP tools.
+pub const GATE_TICKET_HELP: &str = "Queued ticket whose gate to answer, instead of the run ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up";
+/// Help for the run ID of a gate answer, shared by the CLI and the MCP tools.
+pub const GATE_RUN_ID_HELP: &str = "Workflow run ID: the run that owns the gate. Not with ticket";
+
 /// Environment variable name used to pass the current agent run ID to subprocesses.
 pub const CONDUCTOR_RUN_ID_ENV: &str = "CONDUCTOR_RUN_ID";
 
@@ -1139,24 +1144,36 @@ pub enum WorkflowCommands {
     },
     /// Approve a pending human gate
     #[command(
-        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nFind the RUN_ID with: conductor workflow runs <repo>\nFind the step ID with: conductor workflow run-show <RUN_ID>\nThe answer is refused if that gate was already answered, even when a later gate is waiting."
+        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nFind the RUN_ID with: conductor workflow runs <repo>\nFind the step ID with: conductor workflow run-show <RUN_ID>\nFor a queued ticket, give --ticket instead of RUN_ID; the step ID is `step_id` of `waiting_gate` in: conductor queue status --json\nThe answer is refused if that gate was already answered, even when a later gate is waiting."
     )]
     GateApprove {
         /// Workflow run ID — find it with: conductor workflow runs <repo>
-        #[arg(value_name = "RUN_ID")]
-        run_id: String,
+        #[arg(
+            value_name = "RUN_ID",
+            required_unless_present = "ticket",
+            conflicts_with = "ticket"
+        )]
+        run_id: Option<String>,
+        #[arg(long, value_name = "TICKET", help = GATE_TICKET_HELP)]
+        ticket: Option<String>,
         /// Step ID of the gate to approve (required)
         #[arg(long, value_name = "STEP_ID")]
         step_id: Option<String>,
     },
     /// Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
     #[command(
-        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nA rejection fails the run, unless the gate has `on_reject = continue`: then the run goes on, and the feedback reaches its next steps (iterate-pr's review stop runs another round with it).\nFind the RUN_ID with: conductor workflow runs <repo>\nFind the step ID with: conductor workflow run-show <RUN_ID>\nThe answer is refused if that gate was already answered, even when a later gate is waiting."
+        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nA rejection fails the run, unless the gate has `on_reject = continue`: then the run goes on, and the feedback reaches its next steps (iterate-pr's review stop runs another round with it).\nFind the RUN_ID with: conductor workflow runs <repo>\nFind the step ID with: conductor workflow run-show <RUN_ID>\nFor a queued ticket, give --ticket instead of RUN_ID; the step ID is `step_id` of `waiting_gate` in: conductor queue status --json\nThe answer is refused if that gate was already answered, even when a later gate is waiting."
     )]
     GateReject {
         /// Workflow run ID — find it with: conductor workflow runs <repo>
-        #[arg(value_name = "RUN_ID")]
-        run_id: String,
+        #[arg(
+            value_name = "RUN_ID",
+            required_unless_present = "ticket",
+            conflicts_with = "ticket"
+        )]
+        run_id: Option<String>,
+        #[arg(long, value_name = "TICKET", help = GATE_TICKET_HELP)]
+        ticket: Option<String>,
         /// Step ID of the gate to reject (required)
         #[arg(long, value_name = "STEP_ID")]
         step_id: Option<String>,

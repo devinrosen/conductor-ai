@@ -202,6 +202,18 @@ pub struct PersonRequest {
     pub actions: Vec<RequestAction>,
     /// Someone has taken the request on.
     pub claim: Option<Claim>,
+    /// The gate that asks, with the IDs an answer names. `None` when no gate asks.
+    pub gate: Option<RequestGate>,
+}
+
+/// The gate behind a person request. Both IDs are what `gate-approve` and `gate-reject` take.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestGate {
+    /// The run that holds the gate: a child run, maybe, not always the subject.
+    pub run_id: String,
+    /// The gate's step.
+    pub step_id: String,
 }
 
 impl PersonRequest {
@@ -224,7 +236,17 @@ impl PersonRequest {
             since,
             actions,
             claim,
+            gate: None,
         }
+    }
+
+    /// The request, asked by the gate `step_id` of run `run_id`.
+    pub fn with_gate(mut self, run_id: &str, step_id: &str) -> Self {
+        self.gate = Some(RequestGate {
+            run_id: run_id.to_string(),
+            step_id: step_id.to_string(),
+        });
+        self
     }
 
     /// Who may act on the request.
@@ -554,6 +576,7 @@ mod tests {
         assert_eq!(v["subject"], json!({"type": "run", "id": "r1"}));
         assert_eq!(v["asker"], json!(null));
         assert_eq!(v["claim"], json!(null));
+        assert_eq!(v["gate"], json!(null));
         assert_eq!(v["who"], "person");
         assert_eq!(
             v["actions"],
@@ -561,6 +584,9 @@ mod tests {
         );
         let back: PersonRequest = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+
+        let v = serde_json::to_value(r.with_gate("child", "s1")).unwrap();
+        assert_eq!(v["gate"], json!({"run_id": "child", "step_id": "s1"}));
     }
 
     #[test]

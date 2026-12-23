@@ -99,6 +99,10 @@ pub enum ConductorError {
     #[error("workflow error: {0}")]
     Workflow(String),
 
+    /// The log recorded for an ended script step no longer exists (#4306).
+    #[error("workflow error: {0}")]
+    ScriptLogGone(String),
+
     #[error("workflow cancelled")]
     WorkflowCancelled,
 
@@ -253,6 +257,7 @@ impl ConductorError {
             Self::Notification(_) => 70,
             Self::UsageAdmissionRefused(_) => 71,
             Self::RunNotDismissable(_) => 72,
+            Self::ScriptLogGone(_) => 73,
         }
     }
 }
@@ -299,6 +304,7 @@ mod tests {
                 status: "done".into(),
             },
             ConductorError::Workflow("wf".into()),
+            ConductorError::ScriptLogGone("gone".into()),
             ConductorError::WorkflowCancelled,
             ConductorError::WorkflowLeaseLost,
             ConductorError::WorkflowRunAlreadyActive { name: "wf".into() },
