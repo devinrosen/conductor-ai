@@ -5,6 +5,7 @@ use std::sync::Arc;
 use conductor_core::agent_config::{AgentDef, AgentRole};
 use conductor_core::runtime::adapter::SqliteHostAdapter;
 use conductor_core::runtime::RuntimeRequest;
+use conductor_core::test_helpers::TestDb;
 
 pub fn make_agent_def(runtime: &str) -> AgentDef {
     AgentDef {
@@ -17,8 +18,8 @@ pub fn make_agent_def(runtime: &str) -> AgentDef {
     }
 }
 
-pub fn setup_test_db(run_id: &str, runtime: &str) -> tempfile::NamedTempFile {
-    let tmp = tempfile::NamedTempFile::new().expect("temp db file");
+pub fn setup_test_db(run_id: &str, runtime: &str) -> TestDb {
+    let tmp = TestDb::new();
 
     let conn = conductor_core::test_helpers::open_test_db_file(tmp.path());
     conn.execute(

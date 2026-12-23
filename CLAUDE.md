@@ -72,7 +72,7 @@ Do all work there: edits, builds, tests, commits, the push and the PR.
 
 - A **new test binary** (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature, or it fails CI.
 - Code that **spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Otherwise `cargo test` can migrate the developer's real database.
-- **Test databases** come from `test_helpers::create_test_conn()` (in-memory) or `test_helpers::open_test_db_file(path)`. Only a test of the migrations themselves calls `migrations::run`.
+- **Test databases** come from `test_helpers::create_test_conn()` (in-memory) or, in a file, `test_helpers::TestDb`, never a `NamedTempFile`. A helper that returns a `TestDb` puts it first in the tuple. Only a test of the migrations themselves calls `migrations::run`.
 - Tests that **spawn the `conductor` binary** use `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`, which clears the environment, and set any variable they need explicitly.
 
 Background: [Test isolation](docs/development.md#test-isolation).

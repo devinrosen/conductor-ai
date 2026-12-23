@@ -365,6 +365,7 @@ pub(super) fn tool_take_over_session(
 mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
+    use conductor_core::test_helpers::TestDb;
     use serde_json::Value;
 
     #[test]
@@ -798,8 +799,8 @@ mod tests {
     }
 
     /// Set up a test DB with one registered repo and 2 inserted worktrees.
-    /// Returns the tempfile guard (keep alive) and the conductor.
-    fn make_pagination_test_conductor() -> (tempfile::NamedTempFile, Conductor) {
+    /// Returns the database guard (keep alive) and the conductor.
+    fn make_pagination_test_conductor() -> (TestDb, Conductor) {
         use conductor_core::config::Config;
         use conductor_core::db::open_database;
         use conductor_core::repo::RepoManager;
@@ -990,7 +991,7 @@ mod tests {
 
     /// Register a real git repo (bare remote + clone) whose tracked README is dirty,
     /// with a newer commit on the remote. Returns guards plus a conductor wired to it.
-    fn dirty_repo_conductor() -> (tempfile::TempDir, tempfile::NamedTempFile, Conductor) {
+    fn dirty_repo_conductor() -> (tempfile::TempDir, TestDb, Conductor) {
         use conductor_core::config::Config;
         use conductor_core::db::open_database;
         use conductor_core::repo::RepoManager;
@@ -1027,7 +1028,7 @@ mod tests {
         git(&["push", "-u", "origin", "main"], &local);
         std::fs::write(local.join("README.md"), "modified").unwrap();
 
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = TestDb::new();
         let conn = open_database(file.path()).expect("open db");
         let mut config = Config::default();
         config.general.workspace_root = tmp.path().to_path_buf();

@@ -51,6 +51,7 @@ jobs:
               - '.claude-plugin/**'
               - 'docs/api/**'
               - '.conductor/scripts/check-release-ready.sh'
+              - 'scripts/check-test-leftovers.sh'
               - '.github/workflows/ci.yml'
             # .config/nextest.toml sets every test's time limit, so each crate filter has .config/.
             core:
@@ -96,6 +97,7 @@ jobs:
               - 'scripts/release/**'
               - 'scripts/prune-cargo-target.sh'
               - 'scripts/check-private-names.sh'
+              - 'scripts/check-test-leftovers.sh'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
               - 'conductor-core/src/pipeline/verify_config.rs'
@@ -234,8 +236,14 @@ jobs:
         run: |
           export CONDUCTOR_SQL_RECORD_DIR="$RUNNER_TEMP/sql-records"
           mkdir -p "$CONDUCTOR_SQL_RECORD_DIR"
+          # An empty temp folder, so that the next step counts only what the tests left.
+          export TMPDIR="$RUNNER_TEMP/test-tmp"
+          mkdir "$TMPDIR"
           cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . \
             --partition hash:${{ matrix.partition }}/2
+      # Fails when a test left its database's -wal or -shm file behind (#4357).
+      - name: Check the temp folder for leftover database files
+        run: scripts/check-test-leftovers.sh --scan "$RUNNER_TEMP/test-tmp"
       # Each test process wrote a file of its own, so there are thousands.
       - name: Join the recorded SQL
         run: |

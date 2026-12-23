@@ -98,7 +98,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_worktree_returns_200_with_worktree() {
-        let (state, _tmp) = seeded_state();
+        let (_tmp, state) = seeded_state();
         let (status, body) = send_get("/api/worktrees/w1", state).await;
         assert_eq!(status, StatusCode::OK);
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -109,7 +109,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_worktree_returns_404_when_not_found() {
-        let (state, _tmp) = seeded_state();
+        let (_tmp, state) = seeded_state();
         let (status, _) = send_get("/api/worktrees/nonexistent", state).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }

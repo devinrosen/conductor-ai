@@ -7,6 +7,7 @@ use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams,
 use conductor_core::config::Config;
 use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, QueueState};
+use conductor_core::test_helpers::TestDb;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{collect_waits, AgentQuestionSource, GateSource, Wait};
 use rusqlite::Connection;
@@ -79,7 +80,7 @@ impl TestServer {
         token: Option<String>,
         hosts: &[&str],
     ) -> Self {
-        let tmp = tempfile::NamedTempFile::new().expect("create temp db");
+        let tmp = TestDb::new();
         let db_path = tmp.path().to_path_buf();
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
         setup(&conn);
@@ -102,7 +103,7 @@ impl TestServer {
         .with_state(state);
 
         tokio::spawn(async move {
-            // Keep `tmp` alive for the lifetime of the server so the temp file is not
+            // Keep `tmp` alive for the lifetime of the server so its folder is not
             // deleted while the server is running.
             let _tmp = tmp;
             // Connect info as in `main.rs`: the localhost-only routes read the peer address.
@@ -2043,7 +2044,7 @@ async fn status_for_another_machine(
 /// Like a gate answer, a retry from another machine is refused, the queue's with a 403.
 #[tokio::test]
 async fn contract_queue_retry_from_another_machine_changes_nothing() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let (item, _) = seed_failed_item(&conn);
     let before = whole_row(&conn, &item);
@@ -2271,7 +2272,7 @@ async fn contract_queue_move_two_placements_is_refused() {
 /// Like a retry, a move from another machine is refused with a 403.
 #[tokio::test]
 async fn contract_queue_move_from_another_machine_changes_nothing() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let ids = seed_three_queued(&conn);
     let app = app_over(tmp.path(), conn);
@@ -2421,7 +2422,7 @@ async fn contract_queue_pause_bad_body_is_refused() {
 /// Like a move, a pause or resume from another machine is refused with a 403.
 #[tokio::test]
 async fn contract_queue_pause_from_another_machine_changes_nothing() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     seed_three_queued(&conn);
     let held = queue::pause_queue(
@@ -2590,7 +2591,7 @@ async fn localhost_only_marks_match_the_server() {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
     let app = app_router()

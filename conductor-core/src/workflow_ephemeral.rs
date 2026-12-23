@@ -342,7 +342,7 @@ mod tests {
         use crate::config::Config;
         use crate::workflow::{resume_workflow, WorkflowResumeInput};
 
-        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let tmp = crate::test_helpers::TestDb::new();
         let db_path = tmp.path().to_path_buf();
         let conn = crate::test_helpers::open_test_db_file(&db_path);
         crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp/repo");

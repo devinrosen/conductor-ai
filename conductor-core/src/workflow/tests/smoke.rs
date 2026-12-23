@@ -9,7 +9,7 @@ use super::*;
 use crate::workflow::{smoke_run_workflow, SmokeResult, SmokeStopKind};
 
 struct Fixture {
-    _tmp: tempfile::NamedTempFile,
+    _tmp: TestDb,
     db_path: std::path::PathBuf,
     ws: tempfile::TempDir,
 }

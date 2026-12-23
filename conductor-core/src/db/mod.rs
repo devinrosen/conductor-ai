@@ -308,12 +308,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use crate::test_helpers::TestDb;
 
     /// Hold an exclusive lock on a non-WAL database for ~300 ms from another
     /// connection, and check that `open` waits for it rather than failing.
     fn assert_open_waits_for_lock(open: fn(&Path) -> Result<Connection>) {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let holder = Connection::open(tmp.path()).unwrap();
         holder
             .execute_batch("BEGIN EXCLUSIVE; CREATE TABLE lock_probe (id INTEGER);")
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn open_database_success() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let conn = open_database(tmp.path()).expect("open_database should succeed");
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn open_database_compat_success() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let conn = open_database_compat(tmp.path()).expect("open_database_compat should succeed");
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn connection_db_path_some_for_file_backed() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let conn = Connection::open(tmp.path()).unwrap();
         let got = connection_db_path(&conn).expect("file-backed connection has a path");
         assert_eq!(

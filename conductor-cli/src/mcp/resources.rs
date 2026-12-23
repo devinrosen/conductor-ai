@@ -886,10 +886,10 @@ mod tests {
         assert_eq!(format_run_extra_lines(&run, None), "");
     }
 
-    fn make_test_conductor() -> (tempfile::NamedTempFile, Conductor) {
+    fn make_test_conductor() -> (TestDb, Conductor) {
         use conductor_core::config::Config;
         use conductor_core::db::open_database;
-        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let file = TestDb::new();
         let path = file.path().to_path_buf();
         let conn = open_database(&path).expect("open_database");
         let config = Config::default();
@@ -898,7 +898,7 @@ mod tests {
 
     // -- format_run_detail ----------------------------------------------------
 
-    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step, TestDb};
 
     fn run_detail(conn: &rusqlite::Connection, run_id: &str) -> String {
         let run = conductor_core::workflow::get_workflow_run(conn, run_id)
