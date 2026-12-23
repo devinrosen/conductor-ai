@@ -112,8 +112,8 @@ pub(super) fn mark(log: &Path) -> Mark {
 }
 
 /// The last `lines` lines of `log` written after `since`; when nothing was, or the file is
-/// another one by now, its last lines. Empty when it can't be read.
-pub(super) fn tail(log: &Path, since: Mark, lines: usize) -> String {
+/// another one by now, its last lines. An error when the log can't be read.
+pub(super) fn tail(log: &Path, since: Mark, lines: usize) -> std::io::Result<String> {
     let read = || -> std::io::Result<String> {
         let mut file = std::fs::File::open(log)?;
         let meta = file.metadata()?;
@@ -130,9 +130,9 @@ pub(super) fn tail(log: &Path, since: Mark, lines: usize) -> String {
         file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     };
-    let text = read().unwrap_or_default();
+    let text = read()?;
     let all: Vec<&str> = text.trim_end().lines().collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
+    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
 }
 
 #[cfg(all(test, unix))]
@@ -206,19 +206,22 @@ mod tests {
     fn the_tail_shows_what_came_after_the_mark() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
-        assert_eq!(tail(&log, mark(&log), 20), "");
+        // A log that can't be read is an error, not an empty log.
+        assert!(tail(&log, mark(&log), 20).is_err());
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(tail(&log, mark(&log), 20).unwrap(), "");
         std::fs::write(&log, "old 1\nold 2\n").unwrap();
         let before = mark(&log);
         // Nothing new: the end of what there is.
-        assert_eq!(tail(&log, before, 1), "old 2");
+        assert_eq!(tail(&log, before, 1).unwrap(), "old 2");
         write!(append(&log), "new 1\nnew 2\nnew 3\n").unwrap();
-        assert_eq!(tail(&log, before, 20), "new 1\nnew 2\nnew 3");
-        assert_eq!(tail(&log, before, 2), "new 2\nnew 3");
+        assert_eq!(tail(&log, before, 20).unwrap(), "new 1\nnew 2\nnew 3");
+        assert_eq!(tail(&log, before, 2).unwrap(), "new 2\nnew 3");
         // Another file under the name.
         std::fs::rename(&log, dir.path().join("log.1")).unwrap();
         std::fs::write(&log, "a rotated log is longer than the mark was\n").unwrap();
         assert_eq!(
-            tail(&log, before, 20),
+            tail(&log, before, 20).unwrap(),
             "a rotated log is longer than the mark was"
         );
     }

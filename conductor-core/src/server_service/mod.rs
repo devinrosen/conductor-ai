@@ -280,7 +280,9 @@ impl Service {
             ));
         }
         if let Some(dir) = plan.spec.log.parent() {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|e| {
+                service_error(format!("can't create the log folder {}: {e}", dir.display()))
+            })?;
         }
         let before = log::mark(&plan.spec.log);
         if let Some(kept) = self.manager.install(&plan.spec, plan.keep_old)? {
@@ -485,11 +487,10 @@ impl Service {
             }
             std::thread::sleep(self.poll);
         }
-        let tail = log::tail(log, before, TAIL_LINES);
-        let end = if tail.is_empty() {
-            format!("Its log {} is empty", log.display())
-        } else {
-            format!("The end of its log {}:\n{tail}", log.display())
+        let end = match log::tail(log, before, TAIL_LINES) {
+            Err(e) => format!("Can't read its log {}: {e}", log.display()),
+            Ok(tail) if tail.is_empty() => format!("Its log {} is empty", log.display()),
+            Ok(tail) => format!("The end of its log {}:\n{tail}", log.display()),
         };
         Err(service_error(format!(
             "the server didn't answer {url} within {} seconds. {end}",

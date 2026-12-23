@@ -136,16 +136,25 @@ impl ServiceManager for Launchd {
     fn install(&self, spec: &ServiceSpec, keep_old: bool) -> Result<Option<PathBuf>> {
         let path = self.definition_path();
         // Everything that can fail on the disk comes before the old agent stops.
-        std::fs::create_dir_all(&self.agents_dir)?;
-        let mut new = tempfile::NamedTempFile::new_in(&self.agents_dir)?;
-        new.write_all(&plist::to_xml(spec)?)?;
-        new.as_file().sync_all()?;
+        let io = |what: &str, at: &Path| {
+            let (what, at) = (what.to_string(), at.display().to_string());
+            move |e: std::io::Error| service_error(format!("can't {what} {at}: {e}"))
+        };
+        std::fs::create_dir_all(&self.agents_dir)
+            .map_err(io("create the agents folder", &self.agents_dir))?;
+        let mut new = tempfile::NamedTempFile::new_in(&self.agents_dir)
+            .map_err(io("create a temporary file in", &self.agents_dir))?;
+        let temp = new.path().to_path_buf();
+        new.write_all(&plist::to_xml(spec)?)
+            .map_err(io("write", &temp))?;
+        new.as_file().sync_all().map_err(io("sync", &temp))?;
         let kept = if keep_old { Some(keep(&path)?) } else { None };
 
         if self.state()?.loaded {
             self.unload()?;
         }
-        new.persist(&path).map_err(|e| e.error)?;
+        new.persist(&path)
+            .map_err(|e| service_error(format!("can't write {}: {}", path.display(), e.error)))?;
         self.load()?;
         Ok(kept)
     }
@@ -155,7 +164,10 @@ impl ServiceManager for Launchd {
             self.unload()?;
         }
         match std::fs::remove_file(self.definition_path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(service_error(format!(
+                "can't remove {}: {e}",
+                self.definition_path().display()
+            ))),
             _ => Ok(()),
         }
     }
@@ -203,8 +215,15 @@ fn keep(path: &Path) -> Result<PathBuf> {
     while name(n).symlink_metadata().is_ok() {
         n += 1;
     }
-    std::fs::copy(path, name(n))?;
-    Ok(name(n))
+    let copy = name(n);
+    std::fs::copy(path, &copy).map_err(|e| {
+        service_error(format!(
+            "can't copy {} to {}: {e}",
+            path.display(),
+            copy.display()
+        ))
+    })?;
+    Ok(copy)
 }
 
 /// What a failed launchctl said.

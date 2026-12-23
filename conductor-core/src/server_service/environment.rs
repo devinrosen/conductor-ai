@@ -78,7 +78,9 @@ impl Caller {
             .collect();
         warnings.extend(self.warnings_for_unstored_variables());
         let conductor_home = match self.var("CONDUCTOR_HOME") {
-            Some(home) => Some(std::path::absolute(home)?),
+            Some(home) => Some(std::path::absolute(&home).map_err(|e| {
+                service_error(format!("can't resolve CONDUCTOR_HOME {home:?}: {e}"))
+            })?),
             None => None,
         };
         let spec = ServiceSpec {
@@ -88,7 +90,12 @@ impl Caller {
             allow_plain_http: options.allow_plain_http,
             path,
             conductor_home,
-            log: log::path(&std::path::absolute(&self.conductor_dir)?),
+            log: log::path(&std::path::absolute(&self.conductor_dir).map_err(|e| {
+                service_error(format!(
+                    "can't resolve the conductor folder {}: {e}",
+                    self.conductor_dir.display()
+                ))
+            })?),
             working_dir: self.home.clone(),
         };
         Ok((spec, warnings))
