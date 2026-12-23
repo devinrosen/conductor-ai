@@ -9,6 +9,7 @@ use serde_json::Value;
 use utoipa::OpenApi;
 
 use crate::openapi::ApiDoc;
+use crate::queue_routes;
 
 /// The command that writes both files.
 pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
@@ -83,6 +84,8 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
          - **Localhost only:** the route refuses a request whose connection comes from another \
          machine. A proxy on the same machine, such as `tailscale serve`, connects from \
          localhost, so the requests it forwards are accepted.\n\
+         - **Localhost only without a token:** the same while the server has no token. With one \
+         (`conductor server token`), a request that brings it may come from any machine.\n\
          \n\
          | Method | Path | What it does | Effect | Who may call it |\n\
          |---|---|---|---|---|\n"
@@ -95,10 +98,12 @@ fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
         } else {
             "**changes**"
         };
-        let callers = if op.value[LOCALHOST_ONLY] == true {
-            "**localhost only**"
-        } else {
+        let callers = if op.value[LOCALHOST_ONLY] != true {
             "anyone who can reach the server"
+        } else if op.path.starts_with(queue_routes::LIST) {
+            "**localhost only** without a token"
+        } else {
+            "**localhost only**"
         };
         writeln!(
             out,
@@ -187,6 +192,11 @@ mod tests {
         assert!(
             local.ends_with("| **changes** | **localhost only** |"),
             "{local}"
+        );
+        let queue = row("| PUT | `/api/queue/pause` |");
+        assert!(
+            queue.ends_with("| **changes** | **localhost only** without a token |"),
+            "{queue}"
         );
     }
 }

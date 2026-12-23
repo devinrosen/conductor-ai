@@ -1,6 +1,13 @@
 {
   "body": {
-    "error": "invalid request body: from_step applies only to the action resume, not to start_over"
+    "code": "not_allowed",
+    "ids": [
+      {
+        "id": "<item alpha#14>",
+        "kind": "item"
+      }
+    ],
+    "message": "step 'nope' not found in alpha#14's run <run alpha#14>"
   },
-  "status": 422
+  "status": 409
 }

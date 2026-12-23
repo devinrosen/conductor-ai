@@ -436,11 +436,13 @@ mod tests {
                     action: RetryAction::Resume,
                     from_step: Some("verify".into()),
                     description: "Resume from verify.".into(),
+                    option: None,
                 },
                 RetryOption {
                     action: RetryAction::StartOver,
                     from_step: None,
                     description: "Start over.".into(),
+                    option: None,
                 },
             ],
         }

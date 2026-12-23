@@ -14,7 +14,7 @@ pub mod origin;
 pub mod own_conn;
 pub mod pool_assignments;
 pub mod pools;
-pub mod queue_reads;
+pub mod queue_routes;
 pub mod reaper;
 pub mod routes;
 pub mod server;

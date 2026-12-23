@@ -17,7 +17,10 @@
           {
             "action": "start_over",
             "description": "Starts the ticket over with a new run.",
-            "from_step": null
+            "from_step": null,
+            "option": {
+              "option": "run_phase_again"
+            }
           }
         ]
       },

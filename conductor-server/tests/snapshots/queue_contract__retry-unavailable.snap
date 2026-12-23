@@ -1,7 +1,13 @@
 {
   "body": {
-    "code": "queue_retry_unavailable",
-    "error": "alpha#14 didn't fail in its merge, so there is no merge to run again"
+    "code": "option_not_offered",
+    "ids": [
+      {
+        "id": "<item alpha#14>",
+        "kind": "item"
+      }
+    ],
+    "message": "item <item alpha#14> can't be retried with close_as_done; its park offers: resume_from (run <run alpha#14>), run_phase_again"
   },
   "status": 409
 }

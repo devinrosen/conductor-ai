@@ -1,7 +1,13 @@
 {
   "body": {
-    "code": "queue_item_not_failed",
-    "error": "alpha#5 is running, not failed; only a failed item can be retried"
+    "code": "item_not_parked",
+    "ids": [
+      {
+        "id": "<item alpha#5>",
+        "kind": "item"
+      }
+    ],
+    "message": "item <item alpha#5> is not parked, so it has nothing to retry or mark"
   },
   "status": 409
 }

@@ -10,19 +10,25 @@
 //! host asked about one item can't give. So the API server's routes show the items through a
 //! second host, [`SettledQueue`], which answers from a finished read.
 //!
-//! Nothing here asks GitHub, and nothing is written.
+//! The reads ask GitHub nothing and write nothing.
+//!
+//! The changes (#4148) go through the same operations, over a store that adds conductor's part of
+//! a retry ([`super::ops_store`]). What conductor refuses beyond runkon is in [`may_change`], and
+//! the item an add makes in [`queue_item`]. [`SettledQueue`] serves the changes to the API server,
+//! and [`command`] to the CLI and MCP ([`super::change`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use runkon_ops::{ItemText, NoAdd, OpsHost, QueueOps};
+use runkon_ops::{IdKind, ItemAction, ItemText, NoAdd, OpsHost, QueueOps, Refusal, RefusalCode};
 use runkon_pool::SqlitePoolStore;
 use runkon_queue::{
-    BlockerStatus, ItemId, ItemRef, PhaseDef, PoolKey, QueueItem as StoredQueueItem, RunnerStores,
-    SqliteQueueStore, Wait as RunkonWait,
+    BlockerStatus, ItemId, ItemRef, NewItem, PhaseDef, PoolKey, QueueItem as StoredQueueItem,
+    QueueStore as _, RunnerStores, SqliteQueueStore, Wait as RunkonWait,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize, Serializer};
@@ -30,23 +36,35 @@ use serde_json::Value;
 
 pub use runkon_ops::ItemFilter;
 
-use super::after::waiting_after;
+use super::after::{check_action, check_target, waiting_after};
+use super::check::{self, CheckState};
+use super::commands::check_removal;
 use super::item_wait::{item_waits, ticket_label};
+use super::ops_store::{lock, OpsStore};
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
     delayed_steps, evaluate_stored, item_facts, own_run_usage_limit, running_step,
     start_held_by_merge, Evaluated, GateLookup, ItemFacts, StatusEntry, WaitingForMerge, WaitingOn,
 };
+use super::retry::{check_resumable, RetryAction};
 use super::runkon::host::phase_pool;
-use super::runkon::item::{phases, run_kind, unassigned_pool, ConductorItem, TICKET_BLOCKERS};
-use super::runkon::mapping::RunkonItem;
+use super::runkon::item::{
+    phases, plan, run_kind, ticket_blockers, unassigned_pool, CheckRecord, ConductorItem,
+    MAX_ATTEMPTS, TICKET_BLOCKERS,
+};
+use super::runkon::mapping::{retry_action, RunkonItem};
 use super::runner::{runner_status_with, RunnerStatus};
 use super::store::{ReadError, Row, Stores};
-use super::{QueueItem, QueueState, QueueStatus, QueueStatusItem};
+use super::{
+    find_repo, get_item, merged_reason, milestone_base_on_origin, refuse_umbrellas, resolve_ticket,
+    GhMergeLookup, MergeLookup, QueueItem, QueueState, QueueStatus, QueueStatusItem,
+    DEFAULT_WORKFLOW,
+};
 use crate::config::Config;
 use crate::db;
 use crate::error::{ConductorError, Result};
+use crate::tickets::{umbrella_parts, TicketSyncer};
 use crate::workflow::engine_store::ConductorPersistence;
 use crate::workflow::step_delay::{StepDelays, StepLimits};
 
@@ -88,7 +106,7 @@ impl Serialize for ItemDetail {
 }
 
 /// The schema of [`QueueStatusItem`], by its name. The schemas it refers to aren't collected:
-/// the API's document has them already, from the routes that answer with a [`QueueStatus`].
+/// the API's document lists [`QueueStatusItem`] itself, and has them from there.
 #[cfg(feature = "openapi")]
 impl utoipa::PartialSchema for ItemDetail {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
@@ -159,10 +177,6 @@ pub(super) fn shown_pool(
 // The host
 // ---------------------------------------------------------------------------------------
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The stores a [`QueueOps`] reads, all on `conn`.
 fn runner_stores(conn: &Arc<Mutex<Connection>>) -> Result<RunnerStores> {
     let queue = Arc::new(SqliteQueueStore::open_checked(Arc::clone(conn))?);
@@ -173,6 +187,21 @@ fn runner_stores(conn: &Arc<Mutex<Connection>>) -> Result<RunnerStores> {
         runner: queue,
         pools: Arc::new(pools),
         runs: Arc::new(ConductorPersistence::new(Arc::clone(conn))),
+    })
+}
+
+/// [`runner_stores`], with conductor's part of a change ([`OpsStore`]). With `fix_from_note`, the
+/// retry of a merge first has an agent fix the PR from the gate's note.
+pub(super) fn changing_stores(
+    conn: &Arc<Mutex<Connection>>,
+    fix_from_note: bool,
+) -> Result<RunnerStores> {
+    let inner = Arc::new(SqliteQueueStore::open_checked(Arc::clone(conn))?);
+    let store = Arc::new(OpsStore::new(inner, Arc::clone(conn), fix_from_note));
+    Ok(RunnerStores {
+        queue: store.clone(),
+        runner: store,
+        ..runner_stores(conn)?
     })
 }
 
@@ -241,7 +270,6 @@ impl OpsHost<StoredPayload> for ConductorOpsHost<'_> {
     }
 
     // `may` stays the default, which refuses nothing: these operations only read the queue.
-    // Conductor's own refusals come with the changes (#4148).
 }
 
 /// What the entries of one read have in common.
@@ -583,10 +611,9 @@ impl SettledQueue {
         }
     }
 
-    /// runkon's operations on the queue. Only their reads may be used: the host has none of
-    /// conductor's refusals of a change yet.
+    /// runkon's operations on the queue.
     pub fn ops(&self) -> Result<QueueOps<StoredPayload, Self>> {
-        let stores = runner_stores(&self.conn)?;
+        let stores = changing_stores(&self.conn, false)?;
         Ok(QueueOps::new(stores, phases(), self.clone()))
     }
 
@@ -632,7 +659,7 @@ fn settle(conn: &Connection, config: &Config, filter: ItemFilter) -> Result<Sett
 
 impl OpsHost<StoredPayload> for SettledQueue {
     type ItemDetail = ItemDetail;
-    type AddRequest = NoAdd;
+    type AddRequest = AddRequest;
 
     fn item(&self, item: &OpsItem) -> ItemText<ItemDetail> {
         item_text(&item.id, self.entry(item).cloned())
@@ -647,6 +674,332 @@ impl OpsHost<StoredPayload> for SettledQueue {
         let conn = lock(&self.conn);
         shown_pool(&conn, &self.config, item, phase, Utc::now())
     }
+
+    fn new_item(
+        &self,
+        request: AddRequest,
+    ) -> std::result::Result<NewItem<StoredPayload>, Refusal> {
+        let conn = lock(&self.conn);
+        let add = resolve_add(&conn, &self.config, request, &GhMergeLookup::new())?;
+        queue_item(&conn, &add).map_err(|e| Refusal::new(RefusalCode::NotAllowed, in_words(e)))
+    }
+
+    fn may(&self, item: &OpsItem, action: &ItemAction) -> std::result::Result<(), Refusal> {
+        if matches!(action, ItemAction::Remove) {
+            // Read now: the answer shows the item as it was, and it is gone by then.
+            let _ = self.settled();
+        }
+        may_change(&lock(&self.conn), item, action, &Caller::Web)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Changes
+// ---------------------------------------------------------------------------------------
+
+/// Who asks for a change.
+enum Caller {
+    /// The API server, with nothing checked yet.
+    Web,
+    /// [`super::change`], which checked the item itself and says in its own words what it refuses.
+    /// With the `updated_at` of the item it checked, a change of any newer state is refused.
+    Command { seen: Option<String> },
+}
+
+/// The words of `error` for a person, without the kind of error.
+fn in_words(error: ConductorError) -> String {
+    match error {
+        ConductorError::QueueRetryRefused(refusal) => refusal.message,
+        ConductorError::InvalidInput(message) => message,
+        error => error.to_string(),
+    }
+}
+
+/// Refuse `action` on `item` for conductor's own reasons, which runkon doesn't know.
+fn may_change(
+    conn: &Connection,
+    item: &OpsItem,
+    action: &ItemAction,
+    caller: &Caller,
+) -> std::result::Result<(), Refusal> {
+    let refused =
+        |code, why: String| Refusal::new(code, why).about(IdKind::Item, item.id.to_string());
+    if let Caller::Command { seen: Some(seen) } = caller {
+        if item.updated_at.to_rfc3339() != *seen {
+            let why = format!("item {} changed since it was read", item.id);
+            return Err(refused(RefusalCode::ChangedMeanwhile, why));
+        }
+    }
+    check_change(conn, item, action, caller)
+        .map_err(|e| refused(RefusalCode::NotAllowed, in_words(e)))
+}
+
+fn check_change(
+    conn: &Connection,
+    item: &OpsItem,
+    action: &ItemAction,
+    caller: &Caller,
+) -> Result<()> {
+    let removes = matches!(action, ItemAction::Remove);
+    // Order is no matter of the item's own.
+    if matches!(action, ItemAction::Move) {
+        return Ok(());
+    }
+    // A retry or a mark that a command makes was checked there.
+    if !removes && matches!(caller, Caller::Command { .. }) {
+        return Ok(());
+    }
+    let row = match readable(item) {
+        None => None,
+        Some(item) => match Stores::on(conn)?.read(conn, item) {
+            Ok(row) => Some(row),
+            Err(ReadError::Unreadable(_)) => None,
+            Err(ReadError::Failed(e)) => return Err(e),
+        },
+    };
+    let refuse = |why: &str| Err(ConductorError::InvalidInput(why.to_string()));
+    let Some(Row { item, view }) = row else {
+        if removes {
+            return Ok(());
+        }
+        return refuse("the item's stored data can't be read, so it can only be moved or removed");
+    };
+    match action {
+        ItemAction::Remove => check_removal(conn, &view),
+        ItemAction::Retry { option } => {
+            let (action, step) = retry_action(option, &item.phase);
+            check_retry(conn, &view, action, step.as_deref())
+        }
+        ItemAction::SetAfter {
+            other,
+            then: Some(option),
+        } => {
+            let (action, step) = retry_action(option, &item.phase);
+            check_action(&view, action)?;
+            check_retry(conn, &view, action, step.as_deref())?;
+            check_target(conn, &view, &get_item(conn, &other.to_string())?)
+        }
+        ItemAction::SetAfter { then: None, .. } | ItemAction::ReleaseAfter => refuse(
+            "only a retry of a failed item can wait for another item; hold an item's merge with \
+             `conductor queue hold`",
+        ),
+        // `may` isn't told the note or the time, so conductor's limits on them can't be applied.
+        ItemAction::MarkBeingFixed => refuse(
+            "mark the item with `conductor queue fixing`, which limits the note and the time",
+        ),
+        ItemAction::ClearBeingFixed => Ok(()),
+        _ => refuse("conductor doesn't know this change"),
+    }
+}
+
+/// Refuse the retry of `item` with `action`, which its park offers: a close has a route of its own,
+/// and a resume needs a run that has `step`.
+fn check_retry(
+    conn: &Connection,
+    item: &QueueItem,
+    action: RetryAction,
+    step: Option<&str>,
+) -> Result<()> {
+    match (action, step) {
+        (RetryAction::CloseAsFixed, _) => Err(ConductorError::InvalidInput(format!(
+            "closing {} as already fixed also closes its issue: use POST \
+             /api/queue/{{item_id}}/close-as-fixed",
+            item.label()
+        ))),
+        (RetryAction::Resume, Some(step)) => check_resumable(conn, item, step),
+        _ => Ok(()),
+    }
+}
+
+/// A ticket to add to the queue: what `POST /api/queue` takes for each item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AddRequest {
+    /// The slug of the ticket's repo.
+    pub repo: String,
+    /// The ticket's number, or its ID in conductor.
+    pub ticket: String,
+    /// The branch the PR targets. Without it, the milestone's release branch when `milestone` is
+    /// given, else the repo's default branch.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// The workflow that works on the ticket. Without it, `ticket-to-pr`.
+    #[serde(default)]
+    pub workflow: Option<String>,
+    /// The ticket's milestone (`X.Y.Z`), which chooses the base: its branch `release/X.Y.Z`. The
+    /// ticket is refused when origin has no such branch and no `base` is given, and when `base` is
+    /// the default branch although it has one.
+    #[serde(default)]
+    pub milestone: Option<String>,
+    /// Queue the ticket even if other tickets name it as their umbrella.
+    #[serde(default)]
+    pub force: bool,
+    /// Target the default branch even if the milestone has a release branch.
+    #[serde(default)]
+    pub force_base: bool,
+    /// Check that the ticket is ready before it starts: `true` when left out. A repo whose
+    /// `queue_check` setting is off never checks.
+    #[serde(default)]
+    pub check: Option<bool>,
+}
+
+/// A ticket to add, found and allowed. The API server gets one from an [`AddRequest`]
+/// ([`resolve_add`]); [`enqueue`](super::enqueue) resolves its tickets itself, and skips one where
+/// the server refuses.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct ResolvedAdd {
+    pub(super) repo_id: String,
+    pub(super) ticket_id: String,
+    pub(super) base_branch: String,
+    pub(super) workflow: String,
+    pub(super) check: bool,
+}
+
+/// The ticket that `request` names and what to run it with, by the rules of `queue add`: an umbrella
+/// is refused, and so is a ticket whose PR already merged, or whose finished item is still queued.
+fn resolve_add(
+    conn: &Connection,
+    config: &Config,
+    request: AddRequest,
+    lookup: &dyn MergeLookup,
+) -> std::result::Result<ResolvedAdd, Refusal> {
+    let invalid = |e| Refusal::new(RefusalCode::InvalidRequest, in_words(e));
+    let refused = |e| Refusal::new(RefusalCode::NotAllowed, in_words(e));
+    let repo = find_repo(conn, config, &request.repo).map_err(invalid)?;
+    let ticket =
+        resolve_ticket(&TicketSyncer::new(conn), &repo, &request.ticket).map_err(invalid)?;
+    let label = format!("{}#{}", repo.slug, ticket.source_id);
+    let one = std::slice::from_ref(&ticket);
+    if !request.force {
+        let umbrellas = umbrella_parts(conn, &repo, one).map_err(refused)?;
+        refuse_umbrellas(&repo, one, &umbrellas).map_err(refused)?;
+    }
+    let base = request.base.as_deref();
+    let base = match request.milestone.as_deref() {
+        Some(milestone) => {
+            milestone_base_on_origin(&repo, milestone, base, request.force_base)
+                .map_err(refused)?
+                .branch
+        }
+        None => base.unwrap_or(&repo.default_branch).to_string(),
+    };
+    // Its key keeps only an unfinished item from being added twice.
+    if finished_item(conn, &ticket.id).map_err(refused)? {
+        return Err(Refusal::new(
+            RefusalCode::NotAllowed,
+            format!(
+                "{label} has a finished item in the queue; remove it to queue the ticket again"
+            ),
+        ));
+    }
+    // A failed lookup is logged and doesn't block the add: the item is only queued, not run.
+    if let Ok(Some(reason)) = merged_reason(&repo, &ticket, &base, lookup) {
+        let why = format!("{label} isn't queued: {reason}");
+        return Err(Refusal::new(RefusalCode::NotAllowed, why));
+    }
+    Ok(ResolvedAdd {
+        check: request.check.unwrap_or(true) && config.queue_check_enabled(&repo.slug),
+        repo_id: repo.id,
+        ticket_id: ticket.id,
+        base_branch: base,
+        workflow: request
+            .workflow
+            .unwrap_or_else(|| DEFAULT_WORKFLOW.to_string()),
+    })
+}
+
+/// Whether the ticket has an item in the queue that is done.
+fn finished_item(conn: &Connection, ticket_id: &str) -> Result<bool> {
+    let items = Stores::on(conn)?.queue.list()?;
+    Ok(items
+        .iter()
+        .any(|item| item.is_done() && item.payload["ticket_id"].as_str() == Some(ticket_id)))
+}
+
+/// The queue item for `add`. The ticket is its key, so it has one unfinished item at most.
+fn queue_item(conn: &Connection, add: &ResolvedAdd) -> Result<NewItem<StoredPayload>> {
+    let check_state = check::initial_state(conn, &add.ticket_id, add.check)?;
+    let mut payload = ConductorItem::new(
+        &add.repo_id,
+        &add.ticket_id,
+        &add.base_branch,
+        &add.workflow,
+    );
+    // `due` follows from the item's first phase.
+    payload.check = check_state
+        .filter(|state| *state != CheckState::Due)
+        .map(|state| CheckRecord {
+            state: Some(state),
+            ..CheckRecord::default()
+        });
+    let payload = StoredPayload::Item(Box::new(payload));
+    Ok(NewItem::new(payload, plan(check_state))
+        .depending_on(vec![ticket_blockers(&add.ticket_id)])
+        .with_max_attempts(MAX_ATTEMPTS)
+        .with_unique_key(&add.ticket_id))
+}
+
+/// Conductor as the host of the CLI's and MCP's changes. They read the queue again to show it, so
+/// the items have no detail here.
+pub(super) struct CommandHost {
+    conn: Arc<Mutex<Connection>>,
+    caller: Caller,
+}
+
+impl OpsHost<StoredPayload> for CommandHost {
+    type ItemDetail = ();
+    type AddRequest = ResolvedAdd;
+
+    fn item(&self, item: &OpsItem) -> ItemText<()> {
+        ItemText::new(format!("item {}", item.id), ())
+    }
+
+    fn new_item(&self, add: ResolvedAdd) -> std::result::Result<NewItem<StoredPayload>, Refusal> {
+        queue_item(&lock(&self.conn), &add)
+            .map_err(|e| Refusal::new(RefusalCode::NotAllowed, in_words(e)))
+    }
+
+    fn may(&self, item: &OpsItem, action: &ItemAction) -> std::result::Result<(), Refusal> {
+        may_change(&lock(&self.conn), item, action, &self.caller)
+    }
+}
+
+/// runkon's operations for a command, on the caller's connection.
+pub(super) struct CommandOps<'c> {
+    // Dropped before the stores, whose connection it uses.
+    ops: QueueOps<StoredPayload, CommandHost>,
+    _stores: Stores<'c>,
+}
+
+impl Deref for CommandOps<'_> {
+    type Target = QueueOps<StoredPayload, CommandHost>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ops
+    }
+}
+
+/// The operations for one change on `conn`. A change of the item `seen` is refused as
+/// `changed_meanwhile` when it isn't any more as it was read. `retry` is the action of a retry.
+pub(super) fn command<'c>(
+    conn: &'c Connection,
+    seen: Option<&QueueItem>,
+    retry: Option<RetryAction>,
+) -> Result<CommandOps<'c>> {
+    let stores = Stores::on(conn)?;
+    let shared = stores.shared();
+    let changing = changing_stores(&shared, retry == Some(RetryAction::FixFromNote))?;
+    let host = CommandHost {
+        conn: shared,
+        caller: Caller::Command {
+            seen: seen.map(|item| item.updated_at.clone()),
+        },
+    };
+    Ok(CommandOps {
+        ops: QueueOps::new(changing, phases(), host),
+        _stores: stores,
+    })
 }
 
 /// The queue's operations over an empty database in memory, to describe the queue's routes with:
@@ -659,8 +1012,9 @@ pub fn queue_to_describe() -> Result<QueueOps<StoredPayload, SettledQueue>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::test_setters::{edit_item, insert_item, seed_runner, set_state};
-    use crate::queue::{get_item, snapshot, CheckState};
+    use crate::queue::test_setters::{edit_item, insert_item, park_item, seed_runner, set_state};
+    use crate::queue::{snapshot, AlreadyFixed, ItemHold, ParkedFrom, SignOff};
+    use crate::repo::Repo;
     use crate::test_helpers::queue_fixture::check;
     use crate::test_helpers::{create_test_conn, insert_blocks_edge};
 
@@ -791,5 +1145,338 @@ mod tests {
             .map(|item| serde_json::to_value(&item.detail).unwrap())
             .collect();
         assert_eq!(shown, expected);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Changes
+    // -----------------------------------------------------------------------------------
+
+    /// The queue's operations as the API server has them, on `conn`.
+    fn served(conn: Connection) -> (SettledQueue, QueueOps<StoredPayload, SettledQueue>) {
+        let queue = SettledQueue::on(conn, Config::default(), ItemFilter::All);
+        let ops = queue.ops().unwrap();
+        (queue, ops)
+    }
+
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(
+        result: std::result::Result<T, runkon_ops::OpError>,
+        code: RefusalCode,
+        why: &str,
+    ) {
+        let error = result.unwrap_err();
+        let refusal = error.refusal().unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(refusal.code, code, "{refusal}");
+        assert!(refusal.message.contains(why), "{refusal}");
+    }
+
+    fn fail(conn: &Connection, id: &str, sign_off: Option<SignOff>) {
+        let from = ParkedFrom::Run;
+        park_item(conn, id, "boom", from, None, sign_off, None).unwrap();
+    }
+
+    #[test]
+    fn a_removal_is_refused_while_the_merge_may_start_or_a_resume_is_due() {
+        let now = Utc::now();
+        let conn = create_test_conn();
+        let id = insert_item(&conn, "r1", "1");
+        set_state(&conn, &id, QueueState::Approved, None).unwrap();
+        let (queue, ops) = served(conn);
+        let why = "is approved; cancel its run";
+        refused(ops.remove(&[&id], now), RefusalCode::NotAllowed, why);
+
+        edit_item(&lock(&queue.conn), &id, |item| {
+            item.hold = Some(ItemHold {
+                item_id: "other".into(),
+                ticket_id: "other".into(),
+            });
+        })
+        .unwrap();
+        let removed = ops.remove(&[&id], now).unwrap();
+        assert!(removed.items[0].detail.0.is_some(), "shown as it was");
+
+        // The run ended, but the runner resumes it once the usage limit resets.
+        let conn = create_test_conn();
+        let id = insert_item(&conn, "r1", "1");
+        crate::test_helpers::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "failed", None);
+        let resets = "2099-01-01T00:00:00Z";
+        crate::workflow::manager::usage_resume::record_usage_limit(&conn, "run1", resets).unwrap();
+        edit_item(&conn, &id, |item| {
+            item.state = QueueState::Running;
+            item.workflow_run_id = Some("run1".into());
+        })
+        .unwrap();
+        let (_queue, ops) = served(conn);
+        refused(
+            ops.remove(&[&id], now),
+            RefusalCode::NotAllowed,
+            "is running",
+        );
+    }
+
+    #[test]
+    fn the_web_refuses_what_only_a_command_does() {
+        let now = Utc::now();
+        let (conn, first, second) = blocked_queue();
+        fail(&conn, &first, None);
+        let (_queue, ops) = served(conn);
+        let not_allowed = RefusalCode::NotAllowed;
+
+        let mark = runkon_ops::MarkBeingFixed {
+            note: "on it".into(),
+            until: now + chrono::Duration::hours(1),
+        };
+        let why = "conductor queue fixing";
+        refused(
+            ops.mark_being_fixed(&first, &mark, None, now),
+            not_allowed,
+            why,
+        );
+        assert!(!ops.clear_being_fixed(&first, now).unwrap().cleared);
+
+        let why = "conductor queue hold";
+        refused(ops.set_after(&second, &first, None, now), not_allowed, why);
+        ops.move_items(&[&second], runkon_queue::Placement::First, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_retry_that_waits_keeps_the_rules_of_the_command() {
+        let now = Utc::now();
+        let (conn, first, second) = blocked_queue();
+        let third = insert_item(&conn, "r1", "3");
+        let done = insert_item(&conn, "r1", "4");
+        fail(&conn, &first, None);
+        fail(&conn, &third, Some(SignOff::Needed));
+        set_state(&conn, &done, QueueState::Merged, None).unwrap();
+        let (queue, ops) = served(conn);
+        let again = || Some(runkon_queue::RetryOption::RunPhaseAgain);
+        let not_allowed = RefusalCode::NotAllowed;
+
+        let to = |other: &str| ops.set_after(&first, other, again(), now);
+        // `second` is blocked by `first`, which runkon doesn't know.
+        refused(to(&second), not_allowed, "can't merge before");
+        refused(to(&third), not_allowed, "needs a sign-off");
+        refused(to(&done), RefusalCode::InvalidAfter, "");
+
+        edit_item(&lock(&queue.conn), &first, |item| {
+            item.check = Some(check(CheckState::Held));
+        })
+        .unwrap();
+        refused(to(&third), not_allowed, "found not ready");
+        ops.retry(&first, None, now).unwrap();
+        let first = get_item(&lock(&queue.conn), &first).unwrap();
+        assert_eq!(first.check_state(), Some(CheckState::Due));
+    }
+
+    #[test]
+    fn a_retry_waits_for_an_item_and_remembers_its_ticket() {
+        let now = Utc::now();
+        let (conn, first, _) = blocked_queue();
+        let other = insert_item(&conn, "r1", "3");
+        fail(&conn, &first, None);
+        let (queue, ops) = served(conn);
+        ops.set_after(&first, &other, None, now).unwrap();
+        let conn = lock(&queue.conn);
+        let after = get_item(&conn, &first).unwrap().after.unwrap();
+        assert_eq!(after.item_id, other);
+        assert_eq!(after.ticket_id, get_item(&conn, &other).unwrap().ticket_id);
+        assert_eq!(after.action, RetryAction::StartOver);
+    }
+
+    #[test]
+    fn a_resume_needs_a_step_of_the_run_and_a_close_has_its_own_route() {
+        let now = Utc::now();
+        let conn = create_test_conn();
+        let id = insert_item(&conn, "r1", "1");
+        let found = AlreadyFixed {
+            run_id: "run1".into(),
+            base: "main".into(),
+            fixed_by: None,
+            comment_url: None,
+        };
+        let from = ParkedFrom::Run;
+        park_item(&conn, &id, "fixed", from, None, None, Some(&found)).unwrap();
+        let (queue, ops) = served(conn);
+        let close = Some(runkon_queue::RetryOption::CloseAsDone);
+        let why = "/close-as-fixed";
+        refused(ops.retry(&id, close, now), RefusalCode::NotAllowed, why);
+
+        {
+            let conn = lock(&queue.conn);
+            crate::test_helpers::insert_test_worktree(&conn, "w1", "r1", "one", "/tmp/one");
+            crate::test_helpers::insert_test_wf_run(&conn, "run1", "wf", "failed", None);
+            let at = "2026-01-01T00:00:01Z";
+            crate::test_helpers::insert_test_wf_step(
+                &conn, "s1", "run1", "verify", "actor", "failed", 0, at, None, None,
+            );
+            edit_item(&conn, &id, |item| {
+                item.already_fixed = None;
+                item.workflow_run_id = Some("run1".into());
+                item.worktree_id = Some("w1".into());
+            })
+            .unwrap();
+        }
+        let resume = |step: &str| {
+            Some(runkon_queue::RetryOption::ResumeFrom {
+                run_id: "run1".into(),
+                step: Some(step.into()),
+            })
+        };
+        let why = "step 'nope' not found";
+        refused(
+            ops.retry(&id, resume("nope"), now),
+            RefusalCode::NotAllowed,
+            why,
+        );
+        ops.retry(&id, resume("verify"), now).unwrap();
+        let item = get_item(&lock(&queue.conn), &id).unwrap();
+        assert_eq!(item.resume_from_step.as_deref(), Some("verify"));
+    }
+
+    #[test]
+    fn an_unreadable_item_can_only_be_moved_and_removed() {
+        let now = Utc::now();
+        let (conn, first, _) = blocked_queue();
+        fail(&conn, &first, None);
+        conn.execute(
+            "UPDATE runkon_queue_items SET payload = '{\"from\": \"elsewhere\"}' WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+        let (_queue, ops) = served(conn);
+        let cleared = ops.clear_being_fixed(&first, now);
+        refused(cleared, RefusalCode::NotAllowed, "can't be read");
+        ops.move_items(&[&first], runkon_queue::Placement::Last, now)
+            .unwrap();
+        ops.remove(&[&first], now).unwrap();
+    }
+
+    /// Answers that a PR of ticket 9 merged, and no other.
+    struct NineMerged;
+
+    impl MergeLookup for NineMerged {
+        fn merged_pr_into(&self, _: &Repo, ticket: &str, _: &str) -> Result<Option<i64>> {
+            Ok((ticket == "9").then_some(90))
+        }
+
+        fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn merged_pr_of(
+            &self,
+            _: &Repo,
+            _: Option<i64>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<Option<i64>> {
+            Ok(None)
+        }
+    }
+
+    /// A repo `alpha` with tickets 1, 2 and 9, cloned from an origin that has `release/1.0.0`.
+    fn repo_with_a_release(dir: &Path) -> Connection {
+        use crate::test_helpers::{bare_remote_with_commit, git_fixture};
+        let bare = bare_remote_with_commit(dir, "origin");
+        git_fixture(dir, &["clone", "-q", &bare, "work"]);
+        let work = dir.join("work");
+        git_fixture(
+            &work,
+            &["push", "-q", "origin", "HEAD:refs/heads/release/1.0.0"],
+        );
+        let conn = create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", &work.to_string_lossy());
+        let tickets = ["1", "2", "9"].map(|n| crate::test_helpers::make_ticket(n, n));
+        TicketSyncer::new(&conn)
+            .upsert_tickets("r1", &tickets)
+            .unwrap();
+        conn
+    }
+
+    fn request(ticket: &str) -> AddRequest {
+        AddRequest {
+            repo: "alpha".into(),
+            ticket: ticket.into(),
+            ..AddRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_milestone_chooses_the_base_of_an_added_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = repo_with_a_release(dir.path());
+        let base = |milestone: Option<&str>, base: Option<&str>, force_base: bool| {
+            let request = AddRequest {
+                milestone: milestone.map(str::to_string),
+                base: base.map(str::to_string),
+                force_base,
+                ..request("1")
+            };
+            resolve_add(&conn, &Config::default(), request, &NineMerged)
+                .map(|add| add.base_branch)
+                .map_err(|refusal| {
+                    assert_eq!(refusal.code, RefusalCode::NotAllowed);
+                    refusal.message
+                })
+        };
+        assert_eq!(base(None, None, false).unwrap(), "main");
+        assert_eq!(base(Some("1.0.0"), None, false).unwrap(), "release/1.0.0");
+        let why = base(Some("2.0.0"), None, false).unwrap_err();
+        assert!(why.contains("has no release branch"), "{why}");
+        let why = base(Some("1.0.0"), Some("main"), false).unwrap_err();
+        assert!(why.contains("release/1.0.0 exists"), "{why}");
+        assert_eq!(base(Some("1.0.0"), Some("main"), true).unwrap(), "main");
+        assert_eq!(base(Some("2.0.0"), Some("dev"), false).unwrap(), "dev");
+    }
+
+    #[test]
+    fn an_added_ticket_gets_the_defaults_and_a_merged_or_finished_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = repo_with_a_release(dir.path());
+        let config = Config::default();
+        let add = |request| resolve_add(&conn, &config, request, &NineMerged);
+
+        let resolved = add(request("1")).unwrap();
+        assert!(resolved.check);
+        assert_eq!(resolved.workflow, DEFAULT_WORKFLOW);
+        let unchecked = AddRequest {
+            check: Some(false),
+            ..request("1")
+        };
+        assert!(!add(unchecked).unwrap().check);
+
+        let merged = add(request("9")).unwrap_err();
+        assert_eq!(merged.code, RefusalCode::NotAllowed);
+        assert!(merged.message.contains("merged PR #90"), "{merged}");
+
+        let done = insert_item(&conn, "r1", "2");
+        // An unfinished one is the add's own to report, as already queued.
+        add(request("2")).unwrap();
+        set_state(&conn, &done, QueueState::Merged, None).unwrap();
+        let finished = add(request("2")).unwrap_err();
+        assert!(finished.message.contains("remove it"), "{finished}");
+
+        for unknown in [
+            request("77"),
+            AddRequest {
+                repo: "nope".into(),
+                ..request("1")
+            },
+        ] {
+            let refusal = add(unknown).unwrap_err();
+            assert_eq!(refusal.code, RefusalCode::InvalidRequest);
+        }
+    }
+
+    #[test]
+    fn an_add_request_refuses_a_field_it_does_not_know() {
+        let read = |json: &str| serde_json::from_str::<AddRequest>(json);
+        assert_eq!(
+            read(r#"{"repo": "alpha", "ticket": "1"}"#).unwrap(),
+            request("1")
+        );
+        assert!(read(r#"{"repo": "alpha", "ticket": "1", "ticket_id": "x"}"#).is_err());
+        assert!(read(r#"{"ticket": "1"}"#).is_err());
     }
 }

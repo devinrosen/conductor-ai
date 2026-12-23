@@ -9,7 +9,9 @@
 //! lease are runkon's. This module says what each of them means for a ticket, and shows the items
 //! as conductor's [`QueueItem`]s.
 //!
-//! - [`commands`]: add, remove, clear, move and approve. [`store`] reads and writes the items.
+//! - [`change`]: add, remove, clear, move, retry, pause and stop, through runkon-ops (#4148).
+//!   [`commands`]: approve, and which items may not be removed. [`store`] reads and writes the
+//!   items.
 //! - [`readiness`]: whether a ticket's blockers are done, for the commands and the runner alike.
 //! - [`runkon`]: the payload, the phases and pools, the mapping to a [`QueueItem`] and back, the
 //!   host that answers the runner's questions and the passes around each of its polls.
@@ -57,8 +59,9 @@
 //!
 //! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
 //!
-//! [`ops`] lists the queue: it is runkon-ops' host for the reads (#4147), and has the one reader,
-//! [`read_queue`], behind `queue status`, the MCP tools and the API server.
+//! [`ops`] lists the queue: it is runkon-ops' host (#4147), and has the one reader,
+//! [`read_queue`], behind `queue status`, the MCP tools and the API server. The changes of all
+//! three go through the same operations (#4148), over the store in [`ops_store`].
 //!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
@@ -89,6 +92,7 @@ pub mod after;
 pub mod already_fixed;
 pub mod assignments;
 pub mod base_check;
+mod change;
 pub mod check;
 mod commands;
 pub mod display;
@@ -97,6 +101,7 @@ pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
 pub mod ops;
+mod ops_store;
 pub mod outside;
 pub mod parking;
 pub mod pause;
@@ -122,15 +127,16 @@ pub mod wait;
 mod tests;
 
 pub use after::{
-    clear_fixing, mark_fixing, BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS,
-    FIXING_NOTE_MAX_CHARS,
+    BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
-pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
-pub use commands::{
-    add_items, add_items_at, add_items_checked, approve_item, clear, move_items_to, remove_item,
-    remove_items, ClearReport,
+pub use change::{
+    add_items, add_items_at, add_items_checked, clear, clear_fixing, mark_fixing, move_items_to,
+    pause_queue, remove_item, remove_items, resume_queue, retry_item, retry_item_after,
+    retry_item_by_id, ClearReport,
 };
+pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
+pub use commands::approve_item;
 pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
 pub use gate_answer::{
     answer_gate, answer_held_gate, answer_item_gate, AfterAnswer, AnsweredGate, GateAnswer,
@@ -140,10 +146,7 @@ pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use ops::{read_queue, ItemFilter, QueueRead};
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
-pub use pause::{
-    pause_queue, read_pause, read_pause_at, resume_queue, PauseRequest, QueuePause,
-    PAUSE_REASON_MAX_CHARS,
-};
+pub use pause::{read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
@@ -158,9 +161,8 @@ pub use report::{
     QueueReport, ReportWaits, TicketTimes,
 };
 pub use retry::{
-    retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,
-    RetryAction, RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason,
-    RetryRequest,
+    retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption, RetryOutcome, RetryPlan,
+    RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use run_wait::{run_wait_for, RunWaits};
 pub use runner::RunnerStatus;
@@ -1107,10 +1109,9 @@ pub fn enqueue_listing(
 ) -> Result<AddReport> {
     // A milestone's base is chosen first, so a refusal lists and writes nothing.
     let chosen = match source {
-        AddSource::Milestone(title) => Some(milestone_base(repo, title, base, force_base, &|b| {
-            crate::worktree::remote_branch_exists(std::path::Path::new(&repo.local_path), b)
-                .map_err(|e| release_probe_error(e, repo, b, base))
-        })?),
+        AddSource::Milestone(title) => {
+            Some(milestone_base_on_origin(repo, title, base, force_base)?)
+        }
         AddSource::Tickets(_) => None,
     };
     let base = match &chosen {
@@ -1144,6 +1145,19 @@ pub fn enqueue_listing(
     )?;
     report.base_note = chosen.and_then(|c| c.note);
     Ok(report)
+}
+
+/// [`milestone_base`], asking origin whether the release branch exists.
+fn milestone_base_on_origin(
+    repo: &Repo,
+    milestone: &str,
+    base: Option<&str>,
+    force_base: bool,
+) -> Result<ChosenBase> {
+    milestone_base(repo, milestone, base, force_base, &|b| {
+        crate::worktree::remote_branch_exists(std::path::Path::new(&repo.local_path), b)
+            .map_err(|e| release_probe_error(e, repo, b, base))
+    })
 }
 
 /// A failed release branch lookup, with what was being checked and how to add without it.
@@ -1190,6 +1204,53 @@ fn umbrella_reason(parts: &[String]) -> String {
     format!("umbrella of {}", parts.join(", "))
 }
 
+/// Refuse those `tickets` of `repo` that are umbrellas, given the parts of each
+/// ([`umbrella_parts`](crate::tickets::umbrella_parts)).
+fn refuse_umbrellas(
+    repo: &Repo,
+    tickets: &[Ticket],
+    umbrellas: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    let refused: Vec<String> = tickets
+        .iter()
+        .filter_map(|t| {
+            umbrellas.get(&t.id).map(|parts| {
+                format!(
+                    "{}#{} is the {}; queue its parts, or pass --force (MCP: force: true) to queue it anyway",
+                    repo.slug,
+                    t.source_id,
+                    umbrella_reason(parts)
+                )
+            })
+        })
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(refused.join("; ")))
+    }
+}
+
+/// `merged PR #n into <base>` when a PR that closes `ticket` already merged, so it isn't queued.
+/// `None` for a ticket of another tracker than GitHub. A failed lookup is logged.
+fn merged_reason(
+    repo: &Repo,
+    ticket: &Ticket,
+    base: &str,
+    lookup: &dyn MergeLookup,
+) -> Result<Option<String>> {
+    if ticket.source_type != "github" {
+        return Ok(None);
+    }
+    let merged = lookup
+        .merged_pr_into(repo, &ticket.source_id, base)
+        .inspect_err(|e| {
+            let label = format!("{}#{}", repo.slug, ticket.source_id);
+            tracing::warn!("merged-PR check for {label} failed: {e}");
+        })?;
+    Ok(merged.map(|pr| format!("merged PR #{pr} into {base}")))
+}
+
 /// The part of [`enqueue`] after the tickets are known: no GitHub listing, only `lookup`.
 #[allow(clippy::too_many_arguments)]
 pub fn add_resolved(
@@ -1226,22 +1287,7 @@ pub fn add_resolved_placed(
         crate::tickets::umbrella_parts(conn, repo, tickets)?
     };
     if umbrellas == UmbrellaRule::Refuse {
-        let refused: Vec<String> = tickets
-            .iter()
-            .filter_map(|t| {
-                umbrella_map.get(&t.id).map(|parts| {
-                    format!(
-                        "{}#{} is the {}; queue its parts, or pass --force (MCP: force: true) to queue it anyway",
-                        repo.slug,
-                        t.source_id,
-                        umbrella_reason(parts)
-                    )
-                })
-            })
-            .collect();
-        if !refused.is_empty() {
-            return Err(ConductorError::InvalidInput(refused.join("; ")));
-        }
+        refuse_umbrellas(repo, tickets, &umbrella_map)?;
     }
     let base = base.unwrap_or(&repo.default_branch);
     let workflow = workflow.unwrap_or(DEFAULT_WORKFLOW);
@@ -1249,36 +1295,30 @@ pub fn add_resolved_placed(
     let mut lookup_failed = Vec::new();
     let mut to_add = Vec::new();
     for ticket in tickets {
-        if ticket.source_type == "github" {
-            let label = format!("{}#{}", repo.slug, ticket.source_id);
-            if let Some(parts) = umbrella_map.get(&ticket.id) {
-                if umbrellas == UmbrellaRule::Skip {
-                    skipped.push(Skipped {
-                        ticket: label,
-                        reason: umbrella_reason(parts),
-                    });
-                    continue;
-                }
+        let label = format!("{}#{}", repo.slug, ticket.source_id);
+        // Only GitHub tickets are in the map.
+        if let Some(parts) = umbrella_map.get(&ticket.id) {
+            skipped.push(Skipped {
+                ticket: label,
+                reason: umbrella_reason(parts),
+            });
+            continue;
+        }
+        // A failed lookup doesn't block the add (the item is only queued, not run), but
+        // it is reported: the merged-PR check never ran for this ticket.
+        match merged_reason(repo, ticket, base, lookup) {
+            Ok(Some(reason)) => {
+                skipped.push(Skipped {
+                    ticket: label,
+                    reason,
+                });
+                continue;
             }
-            // A failed lookup doesn't block the add (the item is only queued, not run), but
-            // it is reported: the merged-PR check never ran for this ticket.
-            match lookup.merged_pr_into(repo, &ticket.source_id, base) {
-                Ok(Some(pr)) => {
-                    skipped.push(Skipped {
-                        ticket: label,
-                        reason: format!("merged PR #{pr} into {base}"),
-                    });
-                    continue;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!("merged-PR check for {label} failed: {e}");
-                    lookup_failed.push(Skipped {
-                        ticket: label,
-                        reason: format!("merged-PR check failed: {e}"),
-                    });
-                }
-            }
+            Ok(None) => {}
+            Err(e) => lookup_failed.push(Skipped {
+                ticket: label,
+                reason: format!("merged-PR check failed: {e}"),
+            }),
         }
         to_add.push(ticket.clone());
     }

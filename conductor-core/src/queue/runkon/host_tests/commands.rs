@@ -3,6 +3,7 @@
 
 use super::retries::{already_fixed_with_a_dependent, first_run_failed, parked_chain};
 use super::*;
+use crate::queue::change::retry_loaded;
 use crate::queue::runner::{
     clear_holds, empty_summary, request_stop, runner_status, start_failure_is_transient,
     withdraw_stop, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
@@ -10,8 +11,8 @@ use crate::queue::runner::{
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
     mark_fixing, needs_person, park_item, parking, recommended_command, refresh, remove_item,
-    retry, retry_item, retry_item_after, retry_item_by_id, retry_plan, set_sign_off, set_state,
-    snapshot, status_json, AlreadyFixed, IssueCloser, QueueStatusItem, RetryAction, RetryOutcome,
+    retry_item, retry_item_after, retry_item_by_id, retry_plan, set_sign_off, set_state, snapshot,
+    status_json, AlreadyFixed, IssueCloser, QueueStatusItem, RetryAction, RetryOutcome,
     RetryRequest, RunnerStatus, StatusEntry,
 };
 use crate::waits::{PersonRequestKind, ResourceWait, Wait};
@@ -502,7 +503,7 @@ fn a_retry_of_an_item_that_failed_again_since_is_refused() {
     retry_spec(&f, "alpha#1", None).unwrap();
     fail(&f, 1);
     let before = shown(&f, 1);
-    let err = retry::retry_loaded(&f.conn, &seen, &RetryRequest::Default, &NoClose).unwrap_err();
+    let err = retry_loaded(&f.conn, &seen, &RetryRequest::Default, &NoClose, None).unwrap_err();
     assert_eq!(refusal_code(err), "queue_item_changed");
     assert_eq!(shown(&f, 1), before);
 }
@@ -546,18 +547,21 @@ fn two_retries_at_once_start_one_run() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn retry_after_an_item_that_already_merged_retries_at_the_next_poll() {
+fn retry_after_an_item_that_already_merged_is_refused() {
     let f = first_run_failed();
     f.to_merging(2);
     f.finish_merge(2);
-    let outcome = retry_spec_after(&f, "alpha#1", "alpha#2").unwrap();
-    assert!(outcome.after_done);
-    let message = outcome.message(true);
-    assert!(message.contains("alpha#2 already merged"), "{message}");
+    let before = shown(&f, 1);
+    let message = retry_spec_after(&f, "alpha#1", "alpha#2")
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("alpha#2 is already done"), "{message}");
+    assert!(message.contains("without --after"), "{message}");
+    assert_eq!(shown(&f, 1), before);
+
+    retry_spec(&f, "alpha#1", None).unwrap();
     f.settle();
-    let one = f.item(1);
-    assert_eq!(one.state, QueueState::Running);
-    assert_eq!(f.fake().base_merges, [one.id]);
+    assert_eq!(f.state(1), QueueState::Running);
 }
 
 #[test]

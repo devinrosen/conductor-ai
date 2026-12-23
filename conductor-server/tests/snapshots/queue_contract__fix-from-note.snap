@@ -1,0 +1,12 @@
+{
+  "body": {
+    "action": "fix_from_note",
+    "issue_closed": false,
+    "item_id": "<item alpha#15>",
+    "message": "Retrying alpha#15: prepare-merge runs again and first has an agent make the change the person's note asks for. The queue runner picks it up at its next poll.",
+    "runner_running": true,
+    "status": "retrying",
+    "unparked": []
+  },
+  "status": 200
+}

@@ -1,7 +1,13 @@
 {
   "body": {
-    "code": "queue_item_not_found",
-    "error": "queue item <ulid> not found; it may have been removed from the queue"
+    "code": "item_not_found",
+    "ids": [
+      {
+        "id": "<ulid>",
+        "kind": "item"
+      }
+    ],
+    "message": "no queue item has the id <ulid>"
   },
   "status": 404
 }

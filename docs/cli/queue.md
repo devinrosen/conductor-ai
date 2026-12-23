@@ -12,8 +12,8 @@ Commands:
   status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
   wait     Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps it has reported
   report   Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
-  remove   Remove tickets from the queue (refused while a run, gate or merge is in flight)
-  clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
+  remove   Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
+  clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate, merge or ticket check is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
   move     Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated, preparing or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
   approve  Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns it with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again
   retry    Retry a failed item: a failed ticket run starts over with a new run, or with --from-step resumes from that step; an item that failed in its merge (prepare-merge, merge-prepared or verify-and-merge) prepares and merges again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway). An item whose merge stopped at a human_review gate a person rejected with a note is fixed from that note with --fix-from-note
@@ -182,7 +182,7 @@ JSON (--json), with every length in milliseconds and null for an absent value:
 ## conductor queue remove
 
 ```text
-Remove tickets from the queue (refused while a run, gate or merge is in flight)
+Remove tickets from the queue (refused while a run, gate, merge or ticket check is in flight)
 
 Usage: conductor queue remove <TICKETS>...
 
@@ -198,7 +198,7 @@ Options:
 ## conductor queue clear
 
 ```text
-Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
+Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate, merge or ticket check is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
 
 Usage: conductor queue clear [OPTIONS]
 
@@ -285,7 +285,7 @@ Options:
           For an item whose merge stopped at the human_review gate a person rejected with a note: have an agent make the change the note asks for (one fix round: build, test, push and review), then run the merge again and ask at the gate again if needed
 
       --after <TICKET>
-          Wait for this queued ticket to merge (or be closed as fixed) first: the item is pending until then, and needs a person again if that ticket fails or leaves the queue
+          Wait for this queued ticket to merge (or be closed as fixed) first: the item is pending until then, and needs a person again if that ticket fails or leaves the queue. Refused when that ticket already merged: retry without it
 
   -h, --help
           Print help

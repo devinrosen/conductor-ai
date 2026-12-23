@@ -322,7 +322,7 @@ const SCENARIOS: &[(Fate, &[&str])] = &[
         &["two_retries_at_once_start_one_run"],
     ),
     (
-        Ported("retry_after_an_item_that_already_merged_retries_at_the_next_poll"),
+        Ported("retry_after_an_item_that_already_merged_is_refused"),
         &["retry_after_an_item_that_already_merged_retries_at_the_next_poll"],
     ),
     (
