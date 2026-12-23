@@ -50,7 +50,9 @@ fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs
             return;
         }
     };
-    let cfg = state.config.blocking_read();
+    // Clone the config and drop the guard: the hooks run `git`, and a held read guard would
+    // make a queued config writer, and every read after it, wait for them.
+    let cfg = state.config.blocking_read().clone();
     let ctx = NotificationCtx {
         conn: &conn,
         config: &cfg.notifications,
