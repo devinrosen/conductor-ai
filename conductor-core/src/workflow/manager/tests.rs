@@ -1563,11 +1563,12 @@ fn test_list_all_workflow_runs_excludes_inactive_worktrees() {
 fn list_all_workflow_runs_gives_what_it_gave_before() {
     let conn = setup_db();
     seed_runs_of_two_repos(&conn);
-    let list =
-        |limit: usize| ids_of(&crate::workflow::list_all_workflow_runs(&conn, limit).unwrap())
+    let list = |limit: usize| {
+        ids_of(&crate::workflow::list_all_workflow_runs(&conn, limit).unwrap())
             .into_iter()
             .map(String::from)
-            .collect::<Vec<String>>();
+            .collect::<Vec<String>>()
+    };
     assert_eq!(
         list(50),
         [
