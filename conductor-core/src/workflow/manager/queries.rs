@@ -464,13 +464,47 @@ pub fn get_active_steps_for_runs(
     fetch_steps_for_runs_filtered(conn, run_ids, Some(&["running", "waiting"]))
 }
 
+/// The step statuses [`get_progress_steps_for_runs`] reads.
+const PROGRESS_STATUSES: &[&str] = &["running", "waiting", "failed"];
+
 /// Batch-fetch running, waiting, and failed steps for multiple runs.
 /// Used by the API to compute progress for both active and failed workflows.
 pub fn get_progress_steps_for_runs(
     conn: &Connection,
     run_ids: &[&str],
 ) -> Result<HashMap<String, Vec<WorkflowRunStep>>> {
-    fetch_steps_for_runs_filtered(conn, run_ids, Some(&["running", "waiting", "failed"]))
+    fetch_steps_for_runs_filtered(conn, run_ids, Some(PROGRESS_STATUSES))
+}
+
+/// The steps of `run_count` runs, optionally of `status_filter` only. Binds the run ids, then
+/// the statuses.
+///
+/// Few steps are active, so a filter of only active statuses may use the status index. Any other
+/// status matches much of the table: the unary `+` keeps SQLite, which has no statistics here,
+/// off that index, so it looks the steps up by run (#4339).
+fn steps_for_runs_sql(run_count: usize, status_filter: Option<&[&str]>) -> String {
+    let placeholders = sql_placeholders(run_count);
+    // Status placeholders must be offset so their ?N indices don't collide
+    // with the run_id placeholders (which use ?1..?run_count).
+    let status_clause = if let Some(statuses) = status_filter {
+        let status_placeholders = (1..=statuses.len())
+            .map(|i| format!("?{}", run_count + i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let only_active = statuses
+            .iter()
+            .all(|s| matches!(*s, "pending" | "running" | "waiting"));
+        let plus = if only_active { "" } else { "+" };
+        format!(" AND {plus}s.status IN ({status_placeholders})")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} \
+             WHERE s.workflow_run_id IN ({placeholders}){status_clause} \
+             ORDER BY s.workflow_run_id, s.position, s.id",
+        *STEP_SELECT_EXPANDED
+    )
 }
 
 fn fetch_steps_for_runs_filtered(
@@ -481,25 +515,7 @@ fn fetch_steps_for_runs_filtered(
     if run_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = sql_placeholders(run_ids.len());
-    // Status placeholders must be offset so their ?N indices don't collide
-    // with the run_id placeholders (which use ?1..?run_ids.len()).
-    let status_clause = if let Some(statuses) = status_filter {
-        let offset = run_ids.len();
-        let status_placeholders = (1..=statuses.len())
-            .map(|i| format!("?{}", offset + i))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(" AND s.status IN ({status_placeholders})")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        "{} \
-             WHERE s.workflow_run_id IN ({placeholders}){status_clause} \
-             ORDER BY s.workflow_run_id, s.position, s.id",
-        *STEP_SELECT_EXPANDED
-    );
+    let sql = steps_for_runs_sql(run_ids.len(), status_filter);
     let combined = run_ids
         .iter()
         .copied()
@@ -630,11 +646,12 @@ pub fn list_workflow_runs_filtered(
 ) -> Result<Vec<ConductorWorkflowRun>> {
     if let Some(s) = status {
         let status_str = s.to_string();
+        // `+status`: look the runs up by worktree, not by status (#4339).
         query_runs(
             conn,
             &format!(
                 "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
-                     WHERE worktree_id = :worktree_id AND status = :status \
+                     WHERE worktree_id = :worktree_id AND +status = :status \
                        AND {DRY_RUN_FILTER} \
                      ORDER BY started_at DESC"
             ),
@@ -1667,6 +1684,23 @@ fn recent_completed_runs(
         .collect())
 }
 
+/// When each completed step of `run_count` runs ran. Binds the run ids.
+///
+/// The unary `+` keeps SQLite off the status index, which would read every completed step in the
+/// database (#4339).
+fn completed_steps_sql(run_count: usize) -> String {
+    let placeholders = sql_placeholders(run_count);
+    // By the stored start, because steps around a wait can have the same offset.
+    format!(
+        "SELECT s.workflow_run_id, s.step_name, s.started_at, s.ended_at \
+         FROM workflow_run_steps s \
+         WHERE s.workflow_run_id IN ({placeholders}) \
+           AND +s.status = 'completed' \
+           AND julianday(s.ended_at) >= julianday(s.started_at) \
+         ORDER BY julianday(s.started_at), s.position"
+    )
+}
+
 /// Return when each completed step ran in the most recent completed runs of a workflow,
 /// newest run first, with steps ordered by start. Dry runs are excluded.
 ///
@@ -1684,17 +1718,7 @@ pub fn get_completed_run_timelines(
     let run_ids: Vec<&str> = runs.iter().map(|run| run.id.as_str()).collect();
     let waits = load_run_waits(conn, &run_ids, Utc::now())?;
 
-    // By the stored start, because steps around a wait can have the same offset.
-    let placeholders = sql_placeholders(runs.len());
-    let step_sql = format!(
-        "SELECT s.workflow_run_id, s.step_name, s.started_at, s.ended_at \
-         FROM workflow_run_steps s \
-         WHERE s.workflow_run_id IN ({placeholders}) \
-           AND s.status = 'completed' \
-           AND julianday(s.ended_at) >= julianday(s.started_at) \
-         ORDER BY julianday(s.started_at), s.position"
-    );
-    let mut stmt = conn.prepare(&step_sql)?;
+    let mut stmt = conn.prepare(&completed_steps_sql(run_ids.len()))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(&run_ids), |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1738,6 +1762,19 @@ pub fn get_completed_run_timelines(
         .collect())
 }
 
+/// The structured outputs of the completed steps of `run_count` runs. Binds the run ids. `+status`
+/// for the same reason as in [`completed_steps_sql`].
+fn plan_estimates_sql(run_count: usize) -> String {
+    let placeholders = sql_placeholders(run_count);
+    format!(
+        "SELECT workflow_run_id, structured_output FROM workflow_run_steps \
+             WHERE workflow_run_id IN ({placeholders}) \
+               AND +status = 'completed' \
+               AND structured_output IS NOT NULL \
+             ORDER BY position ASC"
+    )
+}
+
 /// Batch-fetch the LLM `estimated_minutes` from plan-step structured output
 /// for the given run IDs. Returns a map of `run_id → estimate_ms`.
 ///
@@ -1751,15 +1788,7 @@ pub fn get_plan_estimates_for_runs(
     if run_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = sql_placeholders(run_ids.len());
-    let sql = format!(
-        "SELECT workflow_run_id, structured_output FROM workflow_run_steps \
-             WHERE workflow_run_id IN ({placeholders}) \
-               AND status = 'completed' \
-               AND structured_output IS NOT NULL \
-             ORDER BY position ASC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&plan_estimates_sql(run_ids.len()))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |row| {
         let run_id: String = row.get(0)?;
         let json_str: String = row.get(1)?;
@@ -2385,5 +2414,20 @@ mod tests {
             None,
         );
         assert_eq!(failed_step_id(&conn, "r1").as_deref(), Some("bad"));
+    }
+
+    /// SQLite's choice can change with the number of ids, so several are checked.
+    #[test]
+    fn steps_of_a_list_of_runs_are_looked_up_by_run() {
+        let conn = setup_db();
+        for n in [1, 2, 20] {
+            for sql in [
+                super::completed_steps_sql(n),
+                super::plan_estimates_sql(n),
+                super::steps_for_runs_sql(n, Some(super::PROGRESS_STATUSES)),
+            ] {
+                crate::test_helpers::assert_steps_looked_up_by_run(&conn, &sql);
+            }
+        }
     }
 }
