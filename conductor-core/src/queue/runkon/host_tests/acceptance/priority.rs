@@ -275,38 +275,36 @@ fn a_run_outside_the_queue_goes_ahead_of_a_waiting_merge() {
     assert!(w.engines.resumes_of(&merge).is_empty());
 }
 
-/// A run answered at its gate, waiting for the place it gave back there, goes ahead of a
-/// waiting review queued before it.
+/// A merge answered at its gate, waiting for the place it gave back there, goes ahead of a
+/// merge queued before it that waits for the same place.
 #[test]
-fn a_run_answered_at_its_gate_goes_ahead_of_a_waiting_review() {
-    let w = World::new(1);
-    let agent = agent_pool();
-    let [reviews, asks, holds] = ["1", "2", "3"].map(|n| w.add(n));
+fn a_run_answered_at_its_gate_goes_ahead_of_a_waiting_merge() {
+    let w = World::new(3);
+    let pool = merge_pool("alpha", "main");
+    let [early, asks, holds] = ["1", "2", "3"].map(|n| w.add(n));
     w.settle();
-    let review = w.run_of(&reviews);
-    // A script step: the next ticket's run takes the place, and gives it back at its gate.
-    w.engines.leave(&review);
+    w.finish_run(&asks);
+    w.finish_run(&holds);
     w.settle();
-    let gated = w.run_of(&asks);
-    let plan = w.engines.open_gate(&gated, "plan-approval");
+    assert_eq!(w.item(&asks).state, QueueState::Merging);
+    let gated = w.merge_run_of(&asks);
+    let sign_off = w.engines.open_gate(&gated, "sign-off");
     w.settle();
-    let holder = w.run_of(&holds);
-    assert_eq!(w.engines.holders(&agent), [holder.as_str()]);
+    // The other merge passes it at its gate.
+    let holder = w.merge_run_of(&holds);
+    assert_eq!(w.engines.holders(&pool), [holds.as_str()]);
 
-    assert_eq!(w.answer(&gated, &plan), AfterAnswer::WaitsForSlot);
+    assert_eq!(w.answer(&gated, &sign_off), AfterAnswer::WaitsForMerge);
     w.engines.see_answer(&gated);
-    assert!(!w.engines.enter(&gated, "implement"));
-    w.open_pr(&review);
-    assert!(!w.engines.enter(&review, "review"));
+    assert!(!w.engines.enter(&gated, "sync-base"));
+    w.finish_run(&early);
     w.settle();
-    assert!(w.position_of(&reviews) < w.position_of(&asks));
-    let review_rank = combine(RankKey::Review.default_rank(), w.position_of(&reviews));
-    assert_eq!(w.waiter_priority(&agent, &review), review_rank);
-    assert_eq!(w.line_for(&agent), [asks.as_str(), review.as_str()]);
-    assert!(w.waiter_priority(&agent, &asks) < runkon_queue::HOST_PRIORITY_MIN);
+    assert!(w.position_of(&early) < w.position_of(&asks));
+    assert_eq!(w.item(&early).state, QueueState::Approved);
+    assert!(w.waiter_priority(&pool, &asks) < runkon_queue::HOST_PRIORITY_MIN);
 
-    w.engines.leave(&holder);
+    w.engines.finish(&holder);
     w.settle();
-    assert_eq!(w.engines.resumes_of(&gated), [granted(agent.clone())]);
-    assert!(w.engines.resumes_of(&review).is_empty());
+    assert_eq!(w.engines.resumes_of(&gated), [granted(pool.clone())]);
+    assert_eq!(w.item(&early).state, QueueState::Approved);
 }
