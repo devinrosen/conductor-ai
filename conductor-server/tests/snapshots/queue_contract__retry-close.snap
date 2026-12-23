@@ -1,0 +1,13 @@
+{
+  "body": {
+    "code": "not_allowed",
+    "ids": [
+      {
+        "id": "<item alpha#18>",
+        "kind": "item"
+      }
+    ],
+    "message": "closing alpha#18 as already fixed also closes its issue: use POST /api/queue/{item_id}/close-as-fixed"
+  },
+  "status": 409
+}

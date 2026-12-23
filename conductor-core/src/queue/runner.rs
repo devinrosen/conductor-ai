@@ -22,6 +22,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::already_fixed::AlreadyFixed;
+pub use super::change::{clear_holds, request_stop, withdraw_stop, StopWithdrawn};
 use super::outside::{outside_runner_with, OutsideRunner};
 use super::pause::{read_pause_at, QueuePause};
 use super::person::person_request;
@@ -308,67 +309,23 @@ pub fn clear_stopped(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Ask the live runner to stop starting items and exit, and keep that the queue is stopped.
-/// Returns its PID, or `None` when no runner is live (then no stop is pending for the next one).
-pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
+/// Keep that the queue was stopped on purpose, at `now` unless it was already.
+pub(super) fn note_stopped(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO _conductor_meta (key, value) VALUES (:key, :now)",
-        named_params! { ":key": STOPPED_KEY, ":now": Utc::now().to_rfc3339() },
+        named_params! { ":key": STOPPED_KEY, ":now": now.to_rfc3339() },
     )?;
-    let status = runner_status(conn)?;
-    let Some(pid) = status.pid.filter(|_| status.running) else {
-        return Ok(None);
-    };
-    let asked = Stores::on(conn)?.queue.request_stop(Utc::now())?;
-    if asked {
-        // runkon's store doesn't wake the runner for a stop; without this, it would exit only
-        // after the longest wait between polls (#4130).
-        // The stop is stored already, so a failed raise is no error: the next poll sees it.
-        if let Err(e) = crate::db::raise_wake(conn) {
-            tracing::warn!("queue: waking the runner (PID {pid}) to stop: {e}");
-        }
-    }
-    Ok(asked.then_some(pid))
+    Ok(())
 }
 
-/// What `conductor queue run` did about a live runner's pending stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopWithdrawn {
-    /// None was pending, or it was withdrawn: the runner goes on.
-    GoesOn,
-    /// The runner was told already and is exiting.
-    Exiting,
-}
-
-/// Withdraw a stop the live runner hasn't been told of yet (`queue run` on a live runner does
-/// this).
-pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
-    clear_stopped(conn)?;
-    let stores = Stores::on(conn)?;
-    let now = Utc::now();
-    stores.queue.cancel_stop(now)?;
-    let exiting = match stores.queue.runner()? {
-        Some(record) => !record.is_live(now) || record.stop_delivered,
-        None => true,
-    };
-    Ok(if exiting {
-        StopWithdrawn::Exiting
-    } else {
-        StopWithdrawn::GoesOn
-    })
-}
-
-/// Clear the usage hold, so the next launch of either kind is checked again (`queue run` does
-/// this). It forces nothing: the check still decides. Returns whether a hold was set. A live
-/// runner forgets its own holds when it sees the noted one gone.
-pub fn clear_holds(conn: &Connection) -> Result<bool> {
+/// Clear the noted usage hold. Returns whether one was set.
+pub(super) fn clear_noted_hold(conn: &Connection) -> Result<bool> {
     let mut notes = read_notes(conn)?;
     let held = notes.hold_until.take().is_some();
     notes.hold_message = None;
     if held {
         write_notes(conn, &notes)?;
     }
-    Stores::on(conn)?.queue.drop_holds(Utc::now())?;
     Ok(held)
 }
 

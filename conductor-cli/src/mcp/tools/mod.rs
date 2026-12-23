@@ -1020,7 +1020,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_remove",
             "Remove tickets from the queue. Each is `<repo>#<n>`, a bare number, a ticket ULID \
-             or a queue item id. Refused while the item's run, gate or merge is in flight; an \
+             or a queue item id. Refused while the item's run, gate, merge or ticket check is in \
+             flight; an \
              item whose run has ended (cancelled, failed with no resume coming, completed, \
              stopped) can be removed even before the runner notices. A run whose engine died \
              hasn't ended: the runner resumes it.",
@@ -1034,7 +1035,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_clear",
             "Remove every pending, ready, failed or waiting item (optionally only one repo's). \
-             Items whose run, gate or merge is in flight are kept and listed in `in_flight`; an \
+             Items whose run, gate, merge or ticket check is in flight are kept and listed in \
+             `in_flight`; an \
              item whose own run has ended is removed, as with `conductor_queue_remove`; \
              finished items are kept. Returns `removed`, `in_flight` and `dry_run`. Same as \
              `conductor queue clear --yes`.",
@@ -1183,7 +1185,8 @@ fn all_tools() -> Vec<Tool> {
                     "after",
                     "string",
                     "Wait for this queued ticket (`<repo>#<n>`, a bare number, a ticket ULID or a \
-                     queue item id) to merge first, then do the retry",
+                     queue item id) to merge first, then do the retry. Refused when it already \
+                     merged: leave it out",
                     false,
                 ),
             ]),

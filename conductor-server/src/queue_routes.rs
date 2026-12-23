@@ -1,18 +1,19 @@
-//! `GET /api/queue` and `GET /api/queue/{item_id}` (#4147): the milestone queue, read only.
+//! The milestone queue under `/api/queue`: the reads (#4147) and the changes (#4148).
 //!
 //! The routes are runkon's ([`runkon_http::with_changes`]), as the pools' are ([`crate::pools`]):
-//! runkon says how the queue and each item stand, and conductor's own fields are each item's
-//! `detail` ([`SettledQueue`]). Beside runkon's list go `runner_status` and `in_flight`, which
-//! `conductor queue status --json` has too.
+//! runkon says how the queue and each item stand and makes the changes, conductor's own fields are
+//! each item's `detail`, and what conductor refuses is the host's to say ([`SettledQueue`]). Beside
+//! runkon's list go `runner_status` and `in_flight`, which `conductor queue status --json` has too.
 //!
-//! runkon's routes can also change the queue. Those aren't reachable here: [`router`] forwards
-//! `GET` only. Conductor's own changes ([`crate::routes::queue`]) have rules runkon doesn't know.
+//! Two retries have a route of conductor's ([`crate::routes::queue`]), because runkon has no option
+//! for them: closing an item as already fixed, which closes its issue too, and fixing the PR from a
+//! gate's note.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::any;
 use axum::{Json, Router};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::ops::{QueueSummary, SettledQueue};
@@ -24,12 +25,17 @@ use tower::ServiceExt;
 
 use crate::fallback::not_found;
 use crate::pools::{WebAccess, LIST_LIMIT};
+use crate::routes::queue;
 use crate::state::AppState;
 
 /// The list. `?items=all` also lists the finished items.
 pub(crate) const LIST: &str = "/api/queue";
-/// One item, open or finished. `/api/queue/report` is another route, which wins over this one.
+/// One item, open or finished. runkon's own routes of this length (`/api/queue/move`, `/remove` and
+/// `/pause`) are reached through it too. `/api/queue/report` is another route, which wins over it.
 pub(crate) const ITEM: &str = "/api/queue/{item_id}";
+/// A change of one item, or of the runner (`/api/queue/runner/stop`). Conductor's two routes of
+/// this length win over it.
+const CHANGE: &str = "/api/queue/{item_id}/{change}";
 
 /// What a request is answered with, beside the queue.
 #[derive(Clone)]
@@ -39,20 +45,23 @@ struct Parts {
     access: WebAccess,
 }
 
-/// The routes, which need `token` when there is one. `pools` are the ones [`crate::pools::router`]
-/// serves; runkon's routes are made with them, but only the queue's are reachable here.
+/// The routes, which need `token` when there is one. Without one, only this machine may change the
+/// queue. `pools` are the ones [`crate::pools::router`] serves; runkon's routes are made with them,
+/// but only the queue's are reachable here.
 pub fn router(pools: PoolOps, config: HttpConfig, token: Option<&str>) -> Router<AppState> {
     let parts = Parts {
         pools,
         config,
-        access: WebAccess::new(token),
+        access: WebAccess::to_queue(token),
     };
     let forward = move |State(state): State<AppState>, request: Request| {
         forward(parts.clone(), state, request)
     };
     Router::new()
-        .route(LIST, get(forward.clone()))
-        .route(ITEM, get(forward))
+        .route(LIST, any(forward.clone()))
+        .route(ITEM, any(forward.clone()))
+        .route(CHANGE, any(forward))
+        .merge(queue::router(token))
 }
 
 /// The query of the list, read as runkon reads it.
@@ -64,9 +73,10 @@ struct ListQuery {
 
 /// Answer `request` with runkon's route for it, over a queue opened for this request.
 async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
-    // `get` routes also take HEAD, whose answer has no body to add to.
-    let has_body = request.method() == Method::GET;
-    let lists = request.uri().path() == LIST;
+    // HEAD's answer has no body to add to. A change that was made is answered as runkon answers
+    // it: a detail that couldn't be read is null then, and must not report the change as failed.
+    let reads = request.method() == Method::GET;
+    let lists = reads && request.uri().path() == LIST;
     let filter = if lists {
         // runkon refuses a query it can't read.
         Query::<ListQuery>::try_from_uri(request.uri())
@@ -98,7 +108,7 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         Ok(response) => response,
         Err(never) => match never {},
     };
-    if !has_body || response.status() != StatusCode::OK {
+    if !reads || response.status() != StatusCode::OK {
         return response;
     }
     // Also for one item: an answer made after a failed read has no details.
@@ -146,7 +156,7 @@ async fn with_summary(list: Response, summary: QueueSummary) -> Response {
 /// A queue that can't be shown: runkon's own answer to a failure, an `ErrorBody` whose code is
 /// `failed`. What went wrong is logged.
 fn failed(what: &str, e: impl std::fmt::Display) -> Response {
-    tracing::warn!("GET /api/queue: {what}: {e}");
+    tracing::warn!("/api/queue: {what}: {e}");
     let body = serde_json::json!({
         "code": "failed",
         "message": "something went wrong on the server; its log says what",

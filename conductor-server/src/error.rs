@@ -219,7 +219,7 @@ mod tests {
     async fn every_retry_refusal_answers_as_documented() {
         let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
         let guide = include_str!("../../docs/user-guides/getting-started-web.md");
-        let responses = &doc["paths"]["/api/queue/{item_id}/retry"]["post"]["responses"];
+        let responses = &doc["paths"]["/api/queue/{item_id}/fix-from-note"]["post"]["responses"];
         let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
 
         for &reason in RetryRefusalReason::ALL {
