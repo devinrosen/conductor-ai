@@ -283,109 +283,72 @@ async fn serve(options: Options) -> Result<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         let mut own_conn: Option<rusqlite::Connection> = None;
-        let mut detector = crate::db_events::DbEventDetector::default();
-        let mut queue_watcher = crate::db_events::QueueWatcher::default();
-        let mut pool_keeper = crate::db_events::PoolKeeper::default();
-        // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
-        let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
-        // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
-        let mut idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
-        // Reads interactive session transcripts (cost/token metrics, denied permissions).
-        let mut transcript_ingester = conductor_core::session::TranscriptIngester::with_tick_budget(
-            conductor_core::session::WEB_TICK_BYTE_BUDGET,
-        );
+        // The detectors and notifiers; `None` until the first tick, and after a tick that
+        // panicked. notification_log dedup prevents duplicates with fresh ones.
+        let mut watchers: Option<DbEventState> = None;
         loop {
             interval.tick().await;
             let db_path = db_event_state.db_path.clone();
-            // `None` on the first tick, and after a tick that panicked. A failed open skips the
-            // tick and keeps what the detectors have seen.
-            let Some(conn) =
-                crate::own_conn::take_or_open(&mut own_conn, &db_path, "db event detector").await
+            let work_db_path = db_path.clone();
+            let events_bus = db_event_state.events.clone();
+            let cfg = db_event_state.config.clone();
+            // A failed open skips the tick and keeps what the detectors have seen.
+            let Some((res, queue_res, pool_res)) = crate::own_conn::tick(
+                &mut own_conn,
+                &mut watchers,
+                &db_path,
+                "db event detector",
+                DbEventState::new,
+                move |conn, w| {
+                    let db_path = work_db_path;
+                    // Apply hook events that were spooled while the database was busy,
+                    // so a drained PermissionRequest notifies on this same tick.
+                    conductor_core::session::spool::drain_for_db(conn, &db_path);
+                    let now = chrono::Utc::now();
+                    // Bounded by the small server per-tick byte budget, so the events below aren't late.
+                    w.transcript_ingester.poll(conn, now);
+                    let cfg = cfg.blocking_read();
+                    w.idle_notifier.poll(
+                        conn,
+                        &cfg.notifications,
+                        cfg.notify_hooks(),
+                        Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
+                        now,
+                    );
+                    let res = crate::db_events::poll_pending(
+                        &mut w.detector,
+                        &mut w.pending_notifier,
+                        conn,
+                        &cfg.notifications,
+                        cfg.notify_hooks(),
+                        now,
+                    );
+                    let queue_res = w.queue_watcher.poll(conn, &cfg);
+                    let pool_res = w.pool_keeper.poll(conn, &cfg, now);
+                    (res, queue_res, pool_res)
+                },
+            )
+            .await
             else {
                 continue;
             };
-            let events_bus = db_event_state.events.clone();
-            let cfg = db_event_state.config.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                // Apply hook events that were spooled while the database was busy,
-                // so a drained PermissionRequest notifies on this same tick.
-                conductor_core::session::spool::drain_for_db(&conn, &db_path);
-                let now = chrono::Utc::now();
-                // Bounded by the small server per-tick byte budget, so the events below aren't late.
-                transcript_ingester.poll(&conn, now);
-                let cfg = cfg.blocking_read();
-                idle_notifier.poll(
-                    &conn,
-                    &cfg.notifications,
-                    cfg.notify_hooks(),
-                    Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
-                    now,
-                );
-                let res = crate::db_events::poll_pending(
-                    &mut detector,
-                    &mut pending_notifier,
-                    &conn,
-                    &cfg.notifications,
-                    cfg.notify_hooks(),
-                    now,
-                );
-                let queue_res = queue_watcher.poll(&conn, &cfg);
-                let pool_res = pool_keeper.poll(&conn, &cfg, now);
-                (
-                    conn,
-                    detector,
-                    queue_watcher,
-                    pool_keeper,
-                    pending_notifier,
-                    idle_notifier,
-                    transcript_ingester,
-                    res,
-                    queue_res,
-                    pool_res,
-                )
-            })
-            .await;
-            match result {
-                Ok((c, d, q, k, p, n, t, res, queue_res, pool_res)) => {
-                    own_conn = Some(c);
-                    detector = d;
-                    queue_watcher = q;
-                    pool_keeper = k;
-                    pending_notifier = p;
-                    idle_notifier = n;
-                    transcript_ingester = t;
-                    match res {
-                        Ok(events) => {
-                            for ev in events {
-                                events_bus.emit(ev);
-                            }
-                        }
-                        Err(e) => tracing::warn!("db event detector failed: {e}"),
-                    }
-                    match queue_res {
-                        Ok(Some(ev)) => events_bus.emit(ev),
-                        Ok(None) => {}
-                        Err(e) => tracing::warn!("queue watcher failed: {e}"),
-                    }
-                    match pool_res {
-                        Ok(Some(ev)) => events_bus.emit(ev),
-                        Ok(None) => {}
-                        Err(e) => tracing::warn!("pool assignment watcher failed: {e}"),
+            match res {
+                Ok(events) => {
+                    for ev in events {
+                        events_bus.emit(ev);
                     }
                 }
-                Err(e) => {
-                    // notification_log dedup prevents duplicates with a fresh detector.
-                    tracing::warn!("db event detector panicked: {e}");
-                    detector = crate::db_events::DbEventDetector::default();
-                    queue_watcher = crate::db_events::QueueWatcher::default();
-                    pool_keeper = crate::db_events::PoolKeeper::default();
-                    pending_notifier = conductor_core::notify::PendingNotifier::new();
-                    idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
-                    transcript_ingester =
-                        conductor_core::session::TranscriptIngester::with_tick_budget(
-                            conductor_core::session::WEB_TICK_BYTE_BUDGET,
-                        );
-                }
+                Err(e) => tracing::warn!("db event detector failed: {e}"),
+            }
+            match queue_res {
+                Ok(Some(ev)) => events_bus.emit(ev),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("queue watcher failed: {e}"),
+            }
+            match pool_res {
+                Ok(Some(ev)) => events_bus.emit(ev),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("pool assignment watcher failed: {e}"),
             }
         }
     });
@@ -432,6 +395,34 @@ async fn serve(options: Options) -> Result<()> {
     .await?;
 
     Ok(())
+}
+
+/// What the db-event task keeps between its ticks.
+struct DbEventState {
+    detector: crate::db_events::DbEventDetector,
+    queue_watcher: crate::db_events::QueueWatcher,
+    pool_keeper: crate::db_events::PoolKeeper,
+    // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
+    pending_notifier: conductor_core::notify::PendingNotifier,
+    // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
+    idle_notifier: conductor_core::notify::SessionIdleNotifier,
+    // Reads interactive session transcripts (cost/token metrics, denied permissions).
+    transcript_ingester: conductor_core::session::TranscriptIngester,
+}
+
+impl DbEventState {
+    fn new() -> Self {
+        Self {
+            detector: Default::default(),
+            queue_watcher: Default::default(),
+            pool_keeper: Default::default(),
+            pending_notifier: conductor_core::notify::PendingNotifier::new(),
+            idle_notifier: conductor_core::notify::SessionIdleNotifier::new(),
+            transcript_ingester: conductor_core::session::TranscriptIngester::with_tick_budget(
+                conductor_core::session::WEB_TICK_BYTE_BUDGET,
+            ),
+        }
+    }
 }
 
 /// Tracks the last-seen event ID and step count per active run.

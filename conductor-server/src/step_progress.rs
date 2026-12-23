@@ -87,32 +87,22 @@ pub async fn forward_step_progress(db_path: PathBuf, events: EventBus) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut own_conn: Option<Connection> = None;
-    let mut watcher = StepProgressWatcher::default();
+    let mut watcher: Option<StepProgressWatcher> = None;
     loop {
         interval.tick().await;
-        let Some(conn) =
-            crate::own_conn::take_or_open(&mut own_conn, &db_path, "step progress watcher").await
-        else {
-            continue;
-        };
-        let polled = tokio::task::spawn_blocking(move || {
-            let found = watcher.poll(&conn, Instant::now());
-            (conn, watcher, found)
-        })
+        let found = crate::own_conn::tick(
+            &mut own_conn,
+            &mut watcher,
+            &db_path,
+            "step progress watcher",
+            StepProgressWatcher::default,
+            |conn, watcher| watcher.poll(conn, Instant::now()),
+        )
         .await;
-        match polled {
-            Ok((conn, kept, found)) => {
-                own_conn = Some(conn);
-                watcher = kept;
-                match found {
-                    Ok(found) => found.into_iter().for_each(|event| events.emit(event)),
-                    Err(e) => tracing::warn!("step progress watcher failed: {e}"),
-                }
-            }
-            Err(e) => {
-                tracing::warn!("step progress watcher panicked: {e}");
-                watcher = StepProgressWatcher::default();
-            }
+        match found {
+            Some(Ok(found)) => found.into_iter().for_each(|event| events.emit(event)),
+            Some(Err(e)) => tracing::warn!("step progress watcher failed: {e}"),
+            None => {}
         }
     }
 }
