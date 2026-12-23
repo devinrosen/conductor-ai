@@ -1,8 +1,12 @@
 //! The ready check before a ticket's run (#3872), and its stored answer.
 
 use super::*;
+use crate::queue::pools;
+use crate::queue::runkon::item::CHECK_POOL;
 use crate::queue::runkon::mapping::keep_edited_during_check;
+use crate::queue::snapshot;
 use crate::queue::store::Stores;
+use crate::waits::{ResourceWait, Wait};
 
 impl Fixture {
     fn newest_check(&self) -> Launch {
@@ -15,7 +19,11 @@ impl Fixture {
 
     /// End the newest check run as completed, its assess step with `markers` and `context`.
     fn finish_check(&self, markers: &[&str], context: &str) {
-        let run = self.newest_check().run;
+        self.finish_check_run(&self.newest_check().run, markers, context);
+    }
+
+    /// End check run `run` as completed, its assess step with `markers` and `context`.
+    fn finish_check_run(&self, run: &str, markers: &[&str], context: &str) {
         self.conn
             .execute(
                 "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
@@ -30,8 +38,32 @@ impl Fixture {
                 ],
             )
             .unwrap();
-        self.set_run_status(&run, "completed");
+        self.set_run_status(run, "completed");
         self.settle();
+    }
+
+    /// Item `n`'s check run, in flight, finds its ticket ready.
+    fn passes_check_of(&self, n: usize) {
+        let run = self.item(n).check.and_then(|c| c.run_id).unwrap();
+        self.finish_check_run(&run, &["ticket_ready"], "Ready.");
+    }
+
+    /// `conductor queue pool set check <capacity>`.
+    fn set_check_pool(&self, capacity: u32) {
+        let ops = pools::open_pools_of(&self.conn).unwrap();
+        pools::set_pool_size(&ops, CHECK_POOL, capacity, None, self.now.get()).unwrap();
+    }
+
+    /// The items whose check was launched, in the order they were.
+    fn checked_items(&self) -> Vec<String> {
+        self.check_launches().into_iter().map(|l| l.item).collect()
+    }
+
+    /// What `queue status` says item `n` waits on. It reads another connection than the runner's.
+    fn shown_wait(&self, n: usize) -> Option<Wait> {
+        let id = self.item(n).id;
+        let entries = snapshot(&self.conn, &self.config).unwrap();
+        entries.into_iter().find(|e| e.item.id == id).unwrap().wait
     }
 
     pub(super) fn passes_check(&self) {
@@ -126,6 +158,70 @@ fn checks_run_one_at_a_time_before_their_tickets_start() {
     assert_eq!(f.check_state(2), Some(CheckState::Passed));
     assert_eq!(f.runs(), 1);
     assert_eq!(f.notices(NOT_READY), 0);
+}
+
+/// The held start that `queue status` shows for a check waiting for a place in `check`.
+fn waits_for_check_place() -> Option<Wait> {
+    Some(Wait::Resource(ResourceWait::StartHeld {
+        reason: "waiting for a place in check".into(),
+    }))
+}
+
+/// Five due tickets and a check pool of three: three checks start, in queue order, and only
+/// their tickets are read and admitted.
+#[test]
+fn a_check_pool_of_three_checks_three_tickets_at_once_in_queue_order() {
+    let f = Fixture::checked(&["1", "2", "3", "4", "5"]);
+    f.set_check_pool(3);
+    f.settle();
+    let ids: Vec<String> = (1..=3).map(|n| f.item(n).id).collect();
+    assert_eq!(f.checked_items(), ids);
+    for n in 1..=3 {
+        assert_eq!(f.check_state(n), Some(CheckState::Checking), "item {n}");
+    }
+    for n in 4..=5 {
+        assert_eq!(f.check_state(n), Some(CheckState::Due), "item {n}");
+        assert_eq!(f.shown_wait(n), waits_for_check_place(), "item {n}");
+    }
+    assert_eq!(f.fake().reads, 3, "only the tickets that start are read");
+    // Twice per check, as for one: when it gets in line and when it starts.
+    assert_eq!(f.asked_about(CHECK_WORKFLOW), 6);
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn a_live_check_pool_size_applies_at_the_next_poll() {
+    let f = Fixture::checked(&["1", "2", "3"]);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+    assert_eq!(f.shown_wait(2), waits_for_check_place());
+
+    // Set on the running runner, without a restart.
+    f.set_check_pool(4);
+    f.settle();
+    assert_eq!(f.check_launches().len(), 3);
+    for n in 1..=3 {
+        assert_eq!(f.check_state(n), Some(CheckState::Checking), "item {n}");
+    }
+}
+
+#[test]
+fn a_due_check_doesnt_jump_ahead_of_an_earlier_one_waiting_for_a_place() {
+    let f = Fixture::checked(&["1", "2", "3", "4"]);
+    f.set_check_pool(2);
+    f.settle();
+    let ids: Vec<String> = (1..=2).map(|n| f.item(n).id).collect();
+    assert_eq!(f.checked_items(), ids);
+    assert_eq!(f.shown_wait(3), waits_for_check_place());
+    assert_eq!(f.shown_wait(4), waits_for_check_place());
+
+    f.passes_check_of(2);
+    assert_eq!(f.check_state(2), Some(CheckState::Passed));
+    let ids: Vec<String> = [1, 2, 3].map(|n| f.item(n).id).into();
+    assert_eq!(f.checked_items(), ids);
+    assert_eq!(f.check_state(3), Some(CheckState::Checking));
+    assert_eq!(f.check_state(4), Some(CheckState::Due));
+    assert_eq!(f.shown_wait(4), waits_for_check_place());
 }
 
 /// A check has a place of its own, so unlike the live queue's it doesn't wait for the ticket

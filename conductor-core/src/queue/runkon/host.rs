@@ -30,7 +30,7 @@ use runkon_queue::{
 use rusqlite::{Connection, ErrorCode};
 
 use super::item::{
-    phases, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
+    phases, pool_of, run_kind, unassigned_pool, CheckRecord, ConductorItem, RunKind, CHECK_PHASE,
     MERGE_PHASE, PREPARE_PHASE, RUN_PHASE, TICKET_BLOCKERS,
 };
 use super::launcher::{QueueLauncher, RunRequest};
@@ -1595,19 +1595,88 @@ impl ConductorQueueHost {
     // May a phase start
     // -----------------------------------------------------------------------------------
 
-    /// One check is considered at a time, the first in queue order, so only its ticket is read.
-    fn check_waits(&self, snapshot: &Snapshot, item: &QueueItem) -> Option<String> {
-        for other in &snapshot.views {
-            if other.id != item.id && check::is_checking(other) {
-                return Some(format!("{} is being checked", other.label()));
-            }
+    /// The `check` pool's size is how many checks run at once (one unless it is set live, read
+    /// each poll). A due item may start its check while the checks in flight in its check pool,
+    /// plus the earlier due items still waiting for a place there, are fewer than the pool's
+    /// places. So checks start in queue order, and a later due item doesn't jump ahead of an
+    /// earlier one waiting. Only the items that may start are let through, so only their tickets
+    /// are read and admitted. The in-flight checks are counted from the items, not from the
+    /// pool's holders: a check gives its place back between agent steps.
+    fn check_waits(
+        &self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        item: &RunkonItem,
+        phase: &PhaseDef,
+        view: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> HostResult<Option<String>> {
+        let pool = self.phase_pool(conn, item, phase).map_err(host_error)?;
+        let pools = Stores::on(conn)
+            .and_then(|stores| stores.pool_views(now))
+            .map_err(host_error)?;
+        let id = view.id.as_str();
+        let holds_place = pools
+            .iter()
+            .filter(|p| p.key == pool)
+            .flat_map(|p| &p.holders)
+            .any(|held| {
+                matches!(&held.holder, Holder::QueueItem { item_id, phase: held_phase }
+                    if item_id == id && *held_phase == phase.name.as_str())
+            });
+        if holds_place {
+            return Ok(None);
         }
-        snapshot
+        let capacity = pools
+            .iter()
+            .find(|p| p.key == pool)
+            .map_or(1, |p| p.capacity) as usize;
+        let position = snapshot
             .views
             .iter()
-            .take_while(|other| other.id != item.id)
-            .find(|other| check::is_due(other) && other.after.is_none())
-            .map(|other| format!("{} is checked first", other.label()))
+            .position(|other| other.id == view.id)
+            .unwrap_or(snapshot.views.len());
+        let mut taken = 0;
+        for (n, other) in snapshot.views.iter().enumerate() {
+            if other.id == view.id {
+                continue;
+            }
+            let ahead = n < position && check::is_due(other) && other.after.is_none();
+            if !(check::is_checking(other) || ahead) {
+                continue;
+            }
+            if self.check_pool_of(conn, other).map_err(host_error)? == pool {
+                taken += 1;
+            }
+        }
+        Ok((taken >= capacity).then(|| format!("waiting for a place in {pool}")))
+    }
+
+    /// The pool the check of `view`, another item, is in or would take its place in: its check
+    /// run's recorded pool while it is checking, else the pool [`Self::phase_pool`] gives a new
+    /// check.
+    fn check_pool_of(&self, conn: &Connection, view: &QueueItem) -> Result<PoolKey> {
+        let unassigned = || PoolKey::new(pool_of(RunKind::Check).name);
+        if check::is_checking(view) {
+            if let Some(run_id) = view.check.as_ref().and_then(|c| c.run_id.as_deref()) {
+                if let Some(pool) = get_run_place(conn, run_id)?.pool {
+                    return Ok(pool);
+                }
+            }
+        }
+        let queue = &self.config.queue;
+        let assigned = resolve(
+            conn,
+            queue,
+            CHECK_WORKFLOW,
+            Some(view.repo_id.as_str()),
+            Runs::Queue,
+            self.now(),
+        )?;
+        let slug = slug_by_id(conn, &view.repo_id)?;
+        Ok(assigned
+            .key_for_item(&slug, &view.base_branch)
+            .unwrap_or_else(unassigned))
     }
 
     /// Another item on `item`'s base whose ticket run completed, which the runner records only
@@ -1897,7 +1966,7 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
         let snapshot = self.snapshot(&conn)?;
         let view = self.view(&conn, item)?;
         let wait = match phase.name.as_str() {
-            CHECK_PHASE => match self.check_waits(&snapshot, &view) {
+            CHECK_PHASE => match self.check_waits(&conn, &snapshot, item, phase, &view, now)? {
                 None => self.check_refused(&conn, item, &view, now)?,
                 waits => waits,
             },

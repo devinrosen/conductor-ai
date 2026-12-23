@@ -73,7 +73,7 @@ already fixed is `closed`: finished, with no PR merged.
   HH:MM)`, and the JSON has a `being_fixed` object (`note`, `since`, `until`) while the mark
   counts; both are `null` otherwise.
   - **Held starts** (#4098). The runner can hold the next start of an item, its ticket check, run
-    or merge, for a reason of its own: `alpha#3 is checked first`, `alpha#5's run just ended`,
+    or merge, for a reason of its own: `waiting for a place in check`, `alpha#5's run just ended`,
     `the new main is being brought into the approved PRs`, or what the usage check said. WAITS ON
     shows the reason (after `its check that the ticket is ready:` for a check, and before `, then
     resume from step <step>` for a resume), and the item's `wait` in `--json`,
@@ -323,7 +323,7 @@ The pause holds the queue, not its runs: a run in flight goes on to its end.
 ## Changing a pool's size live
 
 A pool is a number of places that runs and items take turns in: `agent` (the agent steps of ticket
-runs), `check` (ticket checks), one `merge:<repo>/<base>` for each repo and base, `compute` (builds
+runs), `check` (ticket checks: its size is how many run at once), one `merge:<repo>/<base>` for each repo and base, `compute` (builds
 and test suites, [below](#the-compute-pool)) and the pools of the repos' own steps
 ([How it is built](#how-it-is-built)). Their sizes come from the config. They can also be changed
 while the runner goes on (#4038):
@@ -333,6 +333,7 @@ conductor queue pool list                      # every pool: its size, who has a
 conductor queue pool set agent 2 --for 1h      # two agent steps at once, for an hour
 conductor queue pool set 'merge:*' 0           # start no merge, in any repo
 conductor queue pool set compute 3             # three builds or test suites at once
+conductor queue pool set check 3               # three ticket checks at once
 conductor queue pool reset agent               # back to the config's size
 ```
 
@@ -1600,8 +1601,11 @@ verdict.
   after it. Checks run beside ticket runs and merges, so the queue goes on with the tickets that are
   ready while later ones are checked. A ticket is checked before its blockers are done, so its
   questions come early. Items added before this existed aren't checked.
-- **One at a time,** in queue order. A check has a pool of its own and takes none of the
-  `max_concurrent` slots, so one check's agent can work beside them.
+- **As many at once as the `check` pool has places,** one by default (`conductor queue pool set
+  check <n>` changes it live), in queue order. A due ticket waits while earlier ones take the free
+  places, and shows `waiting for a place in check`. Only the tickets about to start their check
+  are read from GitHub. A check has a pool of its own and takes none of the `max_concurrent`
+  slots, so a check's agent can work beside them.
 - **Usage.** A check goes through the usage admission check like any ticket run, and a refusal
   holds it, and ticket runs, until the window resets (see [Admission holds](#admission-holds)). A
   check run that hits the usage limit isn't a failure: its waiter resumes it, or, when no resume
