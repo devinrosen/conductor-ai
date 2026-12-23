@@ -4,7 +4,6 @@
 //! the service commands against a fake `launchctl`.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -377,7 +376,7 @@ fn the_service_is_installed_restarted_and_removed() {
     assert_eq!(status()["installed"], false);
     assert!(run(&["uninstall"]).contains("isn't installed"));
 
-    let port = TcpListener::bind(("127.0.0.1", 0))
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
         .unwrap()
