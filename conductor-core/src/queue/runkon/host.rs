@@ -1617,13 +1617,10 @@ impl ConductorQueueHost {
             .map_err(host_error)?;
         let id = view.id.as_str();
         let this_pool = pools.iter().find(|p| p.key == pool);
-        let holds_place = this_pool
-            .into_iter()
-            .flat_map(|p| &p.holders)
-            .any(|held| {
-                matches!(&held.holder, Holder::QueueItem { item_id, phase: held_phase }
+        let holds_place = this_pool.into_iter().flat_map(|p| &p.holders).any(|held| {
+            matches!(&held.holder, Holder::QueueItem { item_id, phase: held_phase }
                     if item_id == id && *held_phase == phase.name.as_str())
-            });
+        });
         if holds_place {
             return Ok(None);
         }
@@ -1781,9 +1778,13 @@ impl ConductorQueueHost {
             RunKind::Merge => merge_workflow(item),
             RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
         };
-        self.assigned_pool(conn, workflow, &payload.repo_id, &payload.base_branch, || {
-            unassigned_pool(conn, payload, kind)
-        })
+        self.assigned_pool(
+            conn,
+            workflow,
+            &payload.repo_id,
+            &payload.base_branch,
+            || unassigned_pool(conn, payload, kind),
+        )
     }
 
     /// Store on the new run `run_id` the pool that `item` has its place in now. An assignment may
