@@ -9,7 +9,9 @@ use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
 
-use crate::workflow::run_figures::{close_waits, record_best_effort};
+use crate::workflow::run_figures::{
+    close_pool_waits, close_usage_waits, record_best_effort, record_stopped_gap,
+};
 use crate::workflow::types::ConductorWorkflowRun;
 use crate::workflow::{extract_workflow_title, WorkflowRun};
 use crate::workflow::{WorkflowRunStatus, WorkflowStepStatus};
@@ -269,8 +271,15 @@ pub(crate) const RESUME_GRACE_LEASE_SECS: i64 = 60;
 /// `validate_resume_preconditions` and just before `FlowEngine::resume`, which takes the
 /// `running` run over (runkon's own reopen is `reopen_ended_run`). It never reopens a
 /// `completed` or `cancelled` run, which runkon 0.16+ treats as final (#3982).
+///
+/// Because the engine then finds nothing to reopen, what `reopen_ended_run_at` writes about waits
+/// is written here, in the same transaction: the gap since a `failed` or `stopped` run ended, and
+/// the end of the waits that are still open.
 pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let now = Utc::now().to_rfc3339();
+    // First, while the row still has the status and the end the run ended with.
+    record_stopped_gap(&tx, workflow_run_id, &now)?;
     let changed = tx.execute(
         "UPDATE workflow_runs SET status = :status, result_summary = NULL, ended_at = NULL, \
              blocked_on = CASE WHEN json_valid(blocked_on) \
@@ -298,8 +307,10 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
         ),
         named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
     )?;
-    // The pause for a usage limit ends here, and so does a slot wait whose engine died.
-    close_waits(&tx, workflow_run_id, None, Utc::now())?;
+    // The pause for a usage limit ends here, and so does the wait of a run that was suspended for
+    // a pool place, or whose engine died in one.
+    close_usage_waits(&tx, workflow_run_id, &now)?;
+    close_pool_waits(&tx, workflow_run_id, &now)?;
     tx.commit()?;
     Ok(())
 }
@@ -370,9 +381,12 @@ fn write_status(
                 ":only_from": only_from,
             ],
         )?;
-        // A run's end can let its queue item move on (#4130).
-        if changed > 0 && status.is_terminal() {
-            crate::db::raise_wake(conn)?;
+        if changed > 0 {
+            close_pool_waits(conn, workflow_run_id, &now)?;
+            // A run's end can let its queue item move on (#4130).
+            if status.is_terminal() {
+                crate::db::raise_wake(conn)?;
+            }
         }
         Ok(changed)
     })?;
@@ -477,6 +491,7 @@ fn cancel_pending_usage_resume(
         )?;
         // The end of a usage hold can let its queue item move on (#4130).
         if changed > 0 {
+            close_pool_waits(conn, run_id, &now)?;
             crate::db::raise_wake(conn)?;
         }
         Ok(())

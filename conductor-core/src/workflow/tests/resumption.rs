@@ -1524,6 +1524,52 @@ mod child_resume {
         assert!(f.ws.path().join("after-ran").exists());
     }
 
+    /// The gap is recorded once: conductor reopens the run, and the engine finds it running (#4286).
+    #[test]
+    fn a_resume_after_a_failure_records_the_gap_and_leaves_it_out_of_the_working_time() {
+        let f = step_fail_fixture();
+        assert!(!run_parent(&f).all_succeeded, "first run must fail");
+        let conn = crate::db::open_database(&f.db_path).unwrap();
+        // Both runs failed an hour ago, after a minute.
+        let ago = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        let ended_at = ago(60);
+        conn.execute(
+            "UPDATE workflow_runs SET started_at = ?1, ended_at = ?2",
+            [&ago(61), &ended_at],
+        )
+        .unwrap();
+        std::fs::remove_file(f.ws.path().join("broken")).unwrap();
+
+        let config = make_resume_config();
+        let parent_id = parent_run_id(&conn);
+        let input = make_resume_input(config, &parent_id, &f.db_path, None, false);
+        assert!(resume_workflow(&input).unwrap().all_succeeded);
+
+        for run_id in [&parent_id, &child_runs(&conn)[0].0] {
+            let waits: Vec<(String, String, String, bool)> = crate::db::query_collect(
+                &conn,
+                "SELECT kind, detail, started_at, ended_at IS NOT NULL \
+                 FROM workflow_run_waits WHERE run_id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+            let gap = (
+                "stopped".to_string(),
+                "failed".to_string(),
+                ended_at.clone(),
+                true,
+            );
+            assert_eq!(waits, [gap]);
+            let run = crate::workflow::get_workflow_run(&conn, run_id)
+                .unwrap()
+                .unwrap();
+            let active = run.figures.active_duration_ms.expect("the run has ended");
+            let minute = 60_000;
+            assert!((minute..30 * minute).contains(&active), "{active} ms");
+        }
+    }
+
     #[test]
     fn restart_starts_fresh_child() {
         let f = step_fail_fixture();

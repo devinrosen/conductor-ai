@@ -6,8 +6,14 @@
 //! `figures_ended_at = ended_at` (see [`current_figures_sql`]): a run that was resumed shows none
 //! until it ends again, and [`record_missing`] finds a run that ended without being recorded.
 //!
-//! Working time leaves out the waits for a person, a queue slot and a usage limit. Gate steps
-//! give the first. The other two are in `workflow_run_waits`, see [`open_wait`].
+//! Working time leaves out these waits:
+//!
+//! - for a person: the gate steps give them;
+//! - for a pool place (such as a queue slot), for an outside source, and the gap between a failed
+//!   or stopped run's end and its resume: `workflow_run_waits`, runkon's table (#4286). Its store
+//!   writes the first two. Conductor reopens a run before runkon's engine starts, so the gap
+//!   comes from [`record_stopped_gap`];
+//! - for a usage limit: conductor's own `conductor_usage_waits`, see [`open_usage_wait`].
 //!
 //! The same update stores the run's total cost and wall time in `total_cost_usd` and
 //! `total_duration_ms` (#4057), which the API, the run-end notifications and the spike baseline
@@ -61,59 +67,48 @@ pub(crate) fn current_figures_sql() -> String {
     )
 }
 
-/// A wait that no step row shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaitKind {
-    /// For a place in a pool: a free `[queue] max_concurrent` slot, or the merge lane.
-    Slot,
-    /// From the moment a usage limit ended the run until its resume.
-    UsageLimit,
-}
-
-impl WaitKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            WaitKind::Slot => "slot",
-            WaitKind::UsageLimit => "usage_limit",
-        }
-    }
-}
-
-/// Record that `run_id` waits since `started_at`. A wait of that kind that is still open stays.
-pub(crate) fn open_wait(
-    conn: &Connection,
-    run_id: &str,
-    kind: WaitKind,
-    started_at: &str,
-) -> Result<()> {
+/// Record that a usage limit has paused `run_id` since `started_at`. A pause that is still open
+/// stays. It has a table of its own, because runkon's store refuses to read a run's
+/// `workflow_run_waits` when one has a kind it doesn't know.
+pub(crate) fn open_usage_wait(conn: &Connection, run_id: &str, started_at: &str) -> Result<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO workflow_run_waits (id, workflow_run_id, kind, started_at) \
-         VALUES (:id, :run, :kind, :started_at)",
-        named_params! {
-            ":id": crate::new_id(),
-            ":run": run_id,
-            ":kind": kind.as_str(),
-            ":started_at": started_at,
-        },
+        "INSERT OR IGNORE INTO conductor_usage_waits (id, run_id, started_at) \
+         VALUES (:id, :run, :started_at)",
+        named_params! { ":id": crate::new_id(), ":run": run_id, ":started_at": started_at },
     )?;
     Ok(())
 }
 
-/// End the open waits of `run_id`, of one `kind` or of all.
-pub(crate) fn close_waits(
-    conn: &Connection,
-    run_id: &str,
-    kind: Option<WaitKind>,
-    now: DateTime<Utc>,
-) -> Result<()> {
+/// End the open usage-limit pause of `run_id`.
+pub(crate) fn close_usage_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE conductor_usage_waits SET ended_at = :now \
+         WHERE run_id = :run AND ended_at IS NULL",
+        named_params! { ":now": now, ":run": run_id },
+    )?;
+    Ok(())
+}
+
+/// End the open waits of `run_id` for a pool place, as runkon's store does in each of its own
+/// run-status writes. Only that store opens them.
+pub(crate) fn close_pool_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
     conn.execute(
         "UPDATE workflow_run_waits SET ended_at = :now \
-         WHERE workflow_run_id = :run AND ended_at IS NULL AND (:kind IS NULL OR kind = :kind)",
-        named_params! {
-            ":now": now.to_rfc3339(),
-            ":run": run_id,
-            ":kind": kind.map(WaitKind::as_str),
-        },
+         WHERE run_id = :run AND kind = 'pool' AND ended_at IS NULL",
+        named_params! { ":now": now, ":run": run_id },
+    )?;
+    Ok(())
+}
+
+/// Record the gap from the end of `run_id` to `now`, as runkon's `reopen_ended_run_at` does. For
+/// a run that is about to be resumed and still has the status and end it ended with. One that
+/// isn't `failed` or `stopped` has no gap, and gets no row.
+pub(crate) fn record_stopped_gap(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+         SELECT :id, id, 'stopped', status, ended_at, :now FROM workflow_runs \
+         WHERE id = :run AND status IN ('failed', 'stopped') AND ended_at IS NOT NULL",
+        named_params! { ":id": crate::new_id(), ":now": now, ":run": run_id },
     )?;
     Ok(())
 }
@@ -163,7 +158,7 @@ pub(crate) fn record(conn: &Connection, run_id: &str) -> Result<()> {
         let Some(run) = load_ended(conn, id)? else {
             continue;
         };
-        let measures = measure(conn, &run)?;
+        let measures = measure(conn, &run, WaitSources::All)?;
         let percentiles = rank(conn, &run, measures)?;
         store(conn, &run, measures, percentiles)?;
     }
@@ -199,7 +194,7 @@ pub(crate) fn record_missing(conn: &Connection) -> Result<usize> {
     // One transaction, so that no run is left with its cost but without its percentiles. The
     // caller may have one open already.
     let tx = conn.is_autocommit().then(|| immediate(conn)).transpose()?;
-    record_all(conn, &ids, |_| true);
+    record_all(conn, &ids, WaitSources::All, |_| true);
     if let Some(tx) = tx {
         tx.commit()?;
     }
@@ -221,7 +216,8 @@ pub(crate) fn record_missing_best_effort(conn: &Connection) {
 /// bad row doesn't lock anyone out of the database.
 ///
 /// Only gate time comes out of these runs' working time: nothing recorded their waits for a slot
-/// or a usage limit.
+/// or a usage limit. The tables of the other waits aren't read, because at 104 they don't have
+/// the shape that later migrations give them.
 pub(crate) fn backfill(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
     let ended = format!("status IN ({TERMINAL_RUN_STATUSES_SQL}) AND ended_at IS NOT NULL");
     let recent = format!(
@@ -247,14 +243,21 @@ pub(crate) fn backfill(conn: &Connection, now: DateTime<Utc>) -> Result<()> {
         named_params! { ":now": now },
         |r| r.get(0),
     )?;
-    record_all(conn, &with_comparison_runs, |id| targets.contains(id));
+    record_all(conn, &with_comparison_runs, WaitSources::Gates, |id| {
+        targets.contains(id)
+    });
     Ok(())
 }
 
 /// Store the cost and working time of every run in `ids` first, then the percentiles of those
 /// `is_target` names, so runs recorded together are compared with each other. A run that can't be
 /// ranked is left without current figures, so that [`record_missing`] tries it again.
-fn record_all(conn: &Connection, ids: &[String], is_target: impl Fn(&str) -> bool) {
+fn record_all(
+    conn: &Connection,
+    ids: &[String],
+    sources: WaitSources,
+    is_target: impl Fn(&str) -> bool,
+) {
     let skip = |id: &str, e: ConductorError| {
         tracing::warn!("run {id}: cost and working time not recorded: {e}")
     };
@@ -262,7 +265,7 @@ fn record_all(conn: &Connection, ids: &[String], is_target: impl Fn(&str) -> boo
         let Some(run) = load_ended(conn, id)? else {
             return Ok(None);
         };
-        let measures = measure(conn, &run)?;
+        let measures = measure(conn, &run, sources)?;
         store(conn, &run, measures, Percentiles::default())?;
         Ok(Some((run, measures)))
     };
@@ -321,10 +324,10 @@ fn load_ended(conn: &Connection, run_id: &str) -> Result<Option<EndedRun>> {
         .optional()?)
 }
 
-fn measure(conn: &Connection, run: &EndedRun) -> Result<Measures> {
+fn measure(conn: &Connection, run: &EndedRun, sources: WaitSources) -> Result<Measures> {
     Ok(Measures {
         cost_usd: tree_cost(conn, &run.id)?,
-        active_ms: active_ms(conn, run)?,
+        active_ms: active_ms(conn, run, sources)?,
         wall_ms: wall_ms(run),
     })
 }
@@ -365,16 +368,30 @@ fn store(conn: &Connection, run: &EndedRun, m: Measures, p: Percentiles) -> Resu
 /// A wait as it is stored: its start, and its end unless it is still open.
 type StoredWait = (String, Option<String>);
 
-/// The waits of each run in `run_ids`, by run ID: at a gate for a person, or for a slot, in the
-/// run or any run below it, and for a usage limit, which can also have paused a run above it. A
-/// run that never waited has no entry.
+/// Where the waits of a run are read from.
+#[derive(Clone, Copy)]
+enum WaitSources {
+    /// Gate steps and the two tables of waits.
+    All,
+    /// Gate steps only, for the backfill of migration 104.
+    Gates,
+}
+
+/// The waits of each run in `run_ids`, by run ID: at a gate for a person, for a pool place or for
+/// an outside source, in the run or any run below it, and for a usage limit, which can also have
+/// paused a run above it. The gap before a resume counts for the resumed run only: a run above it
+/// can work on after its child failed. A run that never waited has no entry.
 ///
 /// An open wait in a run that has ended ended with that run. A run above that a usage limit
 /// paused ended when its wait began, so that wait stays open until the resume.
-fn load_waits(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, Vec<StoredWait>>> {
+fn load_waits(
+    conn: &Connection,
+    run_ids: &[&str],
+    sources: WaitSources,
+) -> Result<HashMap<String, Vec<StoredWait>>> {
     let rows: Vec<(String, StoredWait)> = query_collect(
         conn,
-        &waits_sql(),
+        &waits_sql(sources),
         named_params! { ":runs": serde_json::json!(run_ids).to_string() },
         |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
     )?;
@@ -388,7 +405,11 @@ fn load_waits(conn: &Connection, run_ids: &[&str]) -> Result<HashMap<String, Vec
 /// The query of [`load_waits`], for the JSON array of run IDs `:runs`. `CROSS JOIN` makes SQLite
 /// keep the order of the tables: with plain joins it reads all steps and waits, and a run list
 /// runs this on every poll.
-fn waits_sql() -> String {
+fn waits_sql(sources: WaitSources) -> String {
+    let recorded = match sources {
+        WaitSources::All => RECORDED_WAITS_SQL,
+        WaitSources::Gates => "",
+    };
     format!(
         "WITH RECURSIVE tree(root, id) AS (
            SELECT j.value, j.value FROM json_each(:runs) j
@@ -409,17 +430,24 @@ fn waits_sql() -> String {
            FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
            CROSS JOIN workflow_run_steps s ON s.workflow_run_id = r.id
            WHERE s.started_at IS NOT NULL AND {person_gate}
-         UNION ALL
-         SELECT tree.root, w.started_at, COALESCE(w.ended_at, r.ended_at)
-           FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
-           CROSS JOIN workflow_run_waits w ON w.workflow_run_id = r.id
-         UNION ALL
-         SELECT up.root, w.started_at, w.ended_at
-           FROM up CROSS JOIN workflow_run_waits w ON w.workflow_run_id = up.id
-           WHERE w.kind = 'usage_limit'",
+         {recorded}",
         person_gate = person_gate_sql("s"),
     )
 }
+
+/// The part of [`waits_sql`] that reads the waits no step row shows.
+const RECORDED_WAITS_SQL: &str = "UNION ALL
+         SELECT tree.root, w.started_at, COALESCE(w.ended_at, r.ended_at)
+           FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
+           CROSS JOIN workflow_run_waits w ON w.run_id = r.id
+           WHERE w.kind != 'stopped' OR tree.id = tree.root
+         UNION ALL
+         SELECT tree.root, u.started_at, COALESCE(u.ended_at, r.ended_at)
+           FROM tree CROSS JOIN workflow_runs r ON r.id = tree.id
+           CROSS JOIN conductor_usage_waits u ON u.run_id = r.id
+         UNION ALL
+         SELECT up.root, u.started_at, u.ended_at
+           FROM up CROSS JOIN conductor_usage_waits u ON u.run_id = up.id";
 
 /// The stored time of run `run_id`, or `None` with a warning when it can't be read.
 fn read_time(run_id: &str, stored: &str) -> Option<DateTime<Utc>> {
@@ -450,12 +478,12 @@ fn read_waits(run_id: &str, stored: &[StoredWait]) -> Option<Vec<Wait>> {
 
 /// The run's wall time less the time it waited (see [`load_waits`]). A wait that is still open
 /// counts up to the run's end. `None` when a time can't be read.
-fn active_ms(conn: &Connection, run: &EndedRun) -> Result<Option<i64>> {
+fn active_ms(conn: &Connection, run: &EndedRun, sources: WaitSources) -> Result<Option<i64>> {
     let read = |time: &str| read_time(&run.id, time);
     let (Some(start), Some(end)) = (read(&run.started_at), read(&run.ended_at)) else {
         return Ok(None);
     };
-    let stored = load_waits(conn, &[&run.id])?
+    let stored = load_waits(conn, &[&run.id], sources)?
         .remove(&run.id)
         .unwrap_or_default();
     let Some(waits) = read_waits(&run.id, &stored) else {
@@ -480,7 +508,7 @@ pub(super) fn fill_waits_so_far(conn: &Connection, runs: &mut [ConductorWorkflow
     if in_progress.is_empty() {
         return;
     }
-    let waits = match load_waits(conn, &in_progress) {
+    let waits = match load_waits(conn, &in_progress, WaitSources::All) {
         Ok(waits) => waits,
         Err(e) => {
             tracing::warn!("could not read how long the runs in progress have waited: {e}");
@@ -654,12 +682,26 @@ mod tests {
         .unwrap();
     }
 
-    fn wait(conn: &Connection, run: &str, kind: WaitKind, from: i64, to: Option<i64>) {
-        open_wait(conn, run, kind, &at(from)).unwrap();
-        if let Some(to) = to {
-            let to = WorkflowRun::parse_stored_time(&at(to)).unwrap();
-            close_waits(conn, run, Some(kind), to).unwrap();
+    /// A wait of `kind`: one of runkon's, or `usage_limit`.
+    fn wait(conn: &Connection, run: &str, kind: &str, from: i64, to: Option<i64>) {
+        if kind == "usage_limit" {
+            open_usage_wait(conn, run, &at(from)).unwrap();
+            if let Some(to) = to {
+                close_usage_waits(conn, run, &at(to)).unwrap();
+            }
+            return;
         }
+        wait_since(conn, run, kind, &at(from), to.map(at).as_deref());
+    }
+
+    /// A row of `workflow_run_waits`, as runkon's store writes one.
+    fn wait_since(conn: &Connection, run: &str, kind: &str, from: &str, to: Option<&str>) {
+        conn.execute(
+            "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+             VALUES (?1, ?2, ?3, 'agent', ?4, ?5)",
+            params![crate::new_id(), run, kind, from, to],
+        )
+        .unwrap();
     }
 
     fn figures(conn: &Connection, id: &str) -> RunFigures {
@@ -711,7 +753,7 @@ mod tests {
         ended_run(&conn, "r", 0, 100, None);
         gate(&conn, "r", "human_approval", 10, Some(50));
         gate(&conn, "r", "human_review", 20, Some(40));
-        wait(&conn, "r", WaitKind::Slot, 45, Some(60));
+        wait(&conn, "r", "pool", 45, Some(60));
         // Still open when the run ended.
         gate(&conn, "r", "human_approval", 90, None);
         // Before the run and after it.
@@ -733,8 +775,32 @@ mod tests {
     fn a_slot_wait_comes_out() {
         let conn = setup_db();
         ended_run(&conn, "r", 0, 60, None);
-        wait(&conn, "r", WaitKind::Slot, 10, Some(40));
+        wait(&conn, "r", "pool", 10, Some(40));
         assert_eq!(active_minutes(&conn, "r"), 30);
+    }
+
+    #[test]
+    fn an_external_wait_comes_out_of_the_run_and_the_run_above_it() {
+        let conn = setup_db();
+        ended_run(&conn, "r", 0, 60, None);
+        ended_run(&conn, "c", 5, 55, Some("r"));
+        wait(&conn, "c", "external", 10, Some(40));
+        assert_eq!(active_minutes(&conn, "c"), 20);
+        assert_eq!(active_minutes(&conn, "r"), 30);
+    }
+
+    #[test]
+    fn the_gap_before_a_resume_comes_out_of_the_resumed_run_only() {
+        let conn = setup_db();
+        ended_run(&conn, "r", 0, 100, None);
+        ended_run(&conn, "c", 10, 90, Some("r"));
+        // The parent worked on while its child was failed.
+        wait(&conn, "c", "stopped", 20, Some(70));
+        assert_eq!(active_minutes(&conn, "c"), 30);
+        assert_eq!(active_minutes(&conn, "r"), 100);
+        wait(&conn, "r", "stopped", 30, Some(60));
+        assert_eq!(active_minutes(&conn, "r"), 70);
+        assert_eq!(active_minutes(&conn, "c"), 30);
     }
 
     #[test]
@@ -742,12 +808,12 @@ mod tests {
         let conn = setup_db();
         ended_run(&conn, "r", 0, 300, None);
         ended_run(&conn, "c", 10, 290, Some("r"));
-        wait(&conn, "r", WaitKind::UsageLimit, 20, Some(260));
+        wait(&conn, "r", "usage_limit", 20, Some(260));
         assert_eq!(active_minutes(&conn, "r"), 60);
         assert_eq!(active_minutes(&conn, "c"), 40);
         // Another child's slot wait is not this child's.
         ended_run(&conn, "d", 265, 295, Some("r"));
-        wait(&conn, "d", WaitKind::Slot, 270, Some(280));
+        wait(&conn, "d", "pool", 270, Some(280));
         assert_eq!(active_minutes(&conn, "c"), 40);
     }
 
@@ -828,11 +894,11 @@ mod tests {
         let conn = setup_db();
         run_in_progress(&conn, "r", 0, None);
         // Only the part inside the run counts.
-        wait(&conn, "r", WaitKind::Slot, -10, Some(5));
-        wait(&conn, "r", WaitKind::UsageLimit, 20, Some(50));
+        wait(&conn, "r", "pool", -10, Some(5));
+        wait(&conn, "r", "usage_limit", 20, Some(50));
         gate(&conn, "r", "human_approval", 40, Some(60));
         assert_eq!(so_far(&conn, "r"), waited(45, None));
-        wait(&conn, "r", WaitKind::Slot, 70, None);
+        wait(&conn, "r", "pool", 70, None);
         assert_eq!(so_far(&conn, "r"), waited(45, Some(70)));
     }
 
@@ -841,8 +907,8 @@ mod tests {
         let conn = setup_db();
         run_in_progress(&conn, "r", 0, None);
         run_in_progress(&conn, "c", 10, Some("r"));
-        wait(&conn, "r", WaitKind::UsageLimit, 20, Some(50));
-        wait(&conn, "r", WaitKind::Slot, 60, Some(70));
+        wait(&conn, "r", "usage_limit", 20, Some(50));
+        wait(&conn, "r", "pool", 60, Some(70));
         assert_eq!(so_far(&conn, "c"), waited(30, None));
     }
 
@@ -851,10 +917,10 @@ mod tests {
         let conn = setup_db();
         run_in_progress(&conn, "r", 0, None);
         gate(&conn, "r", "human_approval", 10, None);
-        wait(&conn, "r", WaitKind::Slot, 20, Some(30));
+        wait(&conn, "r", "pool", 20, Some(30));
         assert_eq!(so_far(&conn, "r"), waited(0, Some(10)));
         // The part of a wait before the open one counts.
-        wait(&conn, "r", WaitKind::UsageLimit, 5, Some(15));
+        wait(&conn, "r", "usage_limit", 5, Some(15));
         let shown = so_far(&conn, "r");
         assert_eq!(shown, waited(5, Some(10)));
         assert_eq!(clock_ms(&shown, 40), 5 * 60_000);
@@ -879,7 +945,7 @@ mod tests {
                 gate(&conn, "c", "human_approval", *from, *to);
             }
             for (from, to) in slots {
-                wait(&conn, "r", WaitKind::Slot, *from, *to);
+                wait(&conn, "r", "pool", *from, *to);
             }
             let shown = clock_ms(&so_far(&conn, "r"), 100);
             let ended = format!("status = 'completed', ended_at = '{}'", at(100));
@@ -977,13 +1043,17 @@ mod tests {
     #[test]
     fn the_waits_are_read_through_indexes() {
         let conn = setup_db();
-        let sql = format!("EXPLAIN QUERY PLAN {}", waits_sql());
+        let sql = format!("EXPLAIN QUERY PLAN {}", waits_sql(WaitSources::All));
         let plan: Vec<String> =
             query_collect(&conn, &sql, named_params! { ":runs": "[]" }, |r| r.get(3)).unwrap();
-        for index in ["idx_workflow_run_steps_run", "idx_workflow_run_waits_run"] {
+        for index in [
+            "idx_workflow_run_steps_run",
+            "idx_workflow_run_waits_run",
+            "idx_conductor_usage_waits_run",
+        ] {
             assert!(plan.iter().any(|l| l.contains(index)), "{index}: {plan:?}");
         }
-        for table in ["r", "s", "w"] {
+        for table in ["r", "s", "w", "u"] {
             let scan = format!("SCAN {table}");
             let scanned = |l: &String| *l == scan || l.starts_with(&format!("{scan} "));
             assert!(!plan.iter().any(scanned), "{scan}: {plan:?}");
@@ -1245,22 +1315,63 @@ mod tests {
         let conn = setup_db();
         running_run(&conn, "r", 60);
         let since = |min| (Utc::now() - Duration::minutes(min)).to_rfc3339();
-        open_wait(&conn, "r", WaitKind::Slot, &since(50)).unwrap();
-        open_wait(&conn, "r", WaitKind::UsageLimit, &since(40)).unwrap();
-        // A second open wait of the same kind is the same wait.
-        open_wait(&conn, "r", WaitKind::Slot, &since(10)).unwrap();
-        update_workflow_status(&conn, "r", WorkflowRunStatus::Failed, None, None).unwrap();
+        wait_since(&conn, "r", "pool", &since(50), None);
+        open_usage_wait(&conn, "r", &since(40)).unwrap();
+        // A second open pause is the same one.
+        open_usage_wait(&conn, "r", &since(10)).unwrap();
+        // The engine died, so the run never ended and has no gap.
         mark_run_resuming(&conn, "r").unwrap();
-        let (rows, open): (i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), SUM(ended_at IS NULL) FROM workflow_run_waits",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((rows, open), (2, 0));
+        assert_eq!(rows_and_open(&conn, "workflow_run_waits"), (1, 0));
+        assert_eq!(rows_and_open(&conn, "conductor_usage_waits"), (1, 0));
         update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
         assert_eq!(figures(&conn, "r").active_duration_ms.unwrap() / 60_000, 10);
+    }
+
+    /// How many rows a table of waits has, and how many of them are open.
+    fn rows_and_open(conn: &Connection, table: &str) -> (i64, i64) {
+        let sql = format!("SELECT COUNT(*), TOTAL(ended_at IS NULL) FROM {table}");
+        conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get::<_, f64>(1)? as i64)))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_resume_records_the_gap_since_the_run_ended() {
+        for ended in [WorkflowRunStatus::Failed, WorkflowRunStatus::Stopped] {
+            let conn = setup_db();
+            running_run(&conn, "r", 60);
+            update_workflow_status(&conn, "r", ended.clone(), None, None).unwrap();
+            let ended_at = (Utc::now() - Duration::minutes(45)).to_rfc3339();
+            set(&conn, "r", &format!("ended_at = '{ended_at}'"));
+            mark_run_resuming(&conn, "r").unwrap();
+            // Resuming a run that is running again records nothing more.
+            mark_run_resuming(&conn, "r").unwrap();
+
+            let gaps: Vec<(String, String, String, bool)> = query_collect(
+                &conn,
+                "SELECT kind, detail, started_at, ended_at IS NOT NULL FROM workflow_run_waits",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+            let gap = ("stopped".to_string(), ended.to_string(), ended_at, true);
+            assert_eq!(gaps, [gap], "{ended}");
+            update_workflow_status(&conn, "r", WorkflowRunStatus::Completed, None, None).unwrap();
+            let active = figures(&conn, "r").active_duration_ms.unwrap();
+            assert_eq!(active / 60_000, 15, "{ended}");
+        }
+    }
+
+    /// A run that conductor cancels while it is suspended has no engine that would end its wait.
+    #[test]
+    fn a_status_write_ends_the_wait_for_a_pool_place() {
+        let conn = setup_db();
+        running_run(&conn, "r", 60);
+        let since = (Utc::now() - Duration::minutes(50)).to_rfc3339();
+        wait_since(&conn, "r", "pool", &since, None);
+        update_workflow_status(&conn, "r", WorkflowRunStatus::Cancelled, None, None).unwrap();
+        assert_eq!(rows_and_open(&conn, "workflow_run_waits"), (1, 0));
+        let active = figures(&conn, "r").active_duration_ms.unwrap();
+        assert_eq!(active / 60_000, 10);
     }
 
     #[test]
