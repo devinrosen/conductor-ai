@@ -2,7 +2,7 @@
 //!
 //! Usage: `cargo run --bin gen-api-docs`
 
-use conductor_web::api_docs::generated_files;
+use conductor_server::api_docs::generated_files;
 
 fn main() -> std::io::Result<()> {
     for (path, content) in generated_files() {

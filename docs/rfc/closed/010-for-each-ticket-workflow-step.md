@@ -418,7 +418,7 @@ Expanding the step (`→` or `Enter`) shows per-item rows. Label adapts to `over
 For `over = repos`:
 ```
   ✓ conductor-ai       completed
-  ◐ conductor-web      running
+  ◐ conductor-server   running
   ⏳ conductor-mobile   pending
 ```
 

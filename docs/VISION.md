@@ -129,7 +129,7 @@ The TUI polls the SQLite database on a short interval (1-2s) to detect changes m
 
 ### iPhone app
 
-An iPhone app, served by the `conductor-web` API server. An earlier web UI and Tauri desktop app were removed in #3804.
+An iPhone app, served by the API server (`conductor server run`). An earlier web UI and Tauri desktop app were removed in #3804.
 
 ## Data Model
 

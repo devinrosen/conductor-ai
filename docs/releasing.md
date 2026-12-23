@@ -24,7 +24,7 @@ conductor workflow run release conductor-ai chore-release-X.Y.Z --wait --json
 - **After the merge** it prints what is left: wait for the Release workflow to tag `vX.Y.Z`, then run `scripts/release/finish.sh X.Y.Z` from the main checkout ([Finishing](#finishing)). The run never runs `finish.sh` itself, because `finish.sh` reinstalls the `conductor` the run is using.
 - **A resumed or repeated run** makes no second release commit and no second PR: it reuses the open PR, and its notes, as they are.
 - **When a test fails,** fix the cause in a PR to `release/X.Y.Z` and merge it, fast-forward the release worktree (`git -C <worktree> merge --ff-only origin/release/X.Y.Z`), then resume the run (`conductor workflow resume <run_id>`). It resumes at `hook-release-test`, and `record-release-tested`, right after it, records the tip the tests ran on, so the push leases on the post-fix tip. A run that stopped because the release branch moved after the tests, or whose worktree can't be fast-forwarded, needs a new run.
-- **The release worktree is cleaned up** by the first merged-PR cleanup after the run ends (the TUI's or web server's background pass, or `conductor worktree cleanup`), and recorded as `merged` with the release PR's number. It has no PR of its own, so the cleanup matches the release PR through its base branch: the worktree's HEAD is the PR's head commit, made after the worktree was created. Its own `chore/…` branch is deleted; `release/X.Y.Z` is left as it is. A worktree with uncommitted or unpushed work is kept, and a delete by hand records `merged` the same way.
+- **The release worktree is cleaned up** by the first merged-PR cleanup after the run ends (the TUI's or API server's background pass, or `conductor worktree cleanup`), and recorded as `merged` with the release PR's number. It has no PR of its own, so the cleanup matches the release PR through its base branch: the worktree's HEAD is the PR's head commit, made after the worktree was created. Its own `chore/…` branch is deleted; `release/X.Y.Z` is left as it is. A worktree with uncommitted or unpushed work is kept, and a delete by hand records `merged` the same way.
 
 ## Paired release
 
@@ -137,14 +137,14 @@ After the release PR merges, run this from the main checkout, on `main`, with no
 scripts/release/finish.sh X.Y.Z
 ```
 
-It pulls main first and re-runs itself when the pull changed `finish.sh`, so the release's own script changes take effect. (When the previous release's script lacks this, run `git pull --ff-only origin main` first.) Then it:
+It pulls main first and re-runs itself when the pull changed `finish.sh`, so the release's own script changes take effect. (When the previous release's script lacks this, run `git pull --ff-only origin main` first.) It then stops, before anything else, when `~/.conductor/config.toml` has settings in a `[web]` section, which is `[server]` since 0.43.0: the new conductor would refuse the file halfway through. The message names the line to rename, and 0.42 ignores `[server]`, so renaming it early is safe. Then it:
 
 1. waits for the Release workflow, verifies the `vX.Y.Z` tag (on the release commit, or on a later commit before the next `release:` commit) and the GitHub release, and checks the release has the pipeline base assets;
 2. closes the `X.Y.Z` milestone, unless it still has open issues;
 3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead;
 4. holds the milestone queue around the install, because the install replaces the `conductor` every run's script steps call, and a release with a migration locks out the old processes still running. It pauses the queue with `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"`, unless it is paused already: a pause it didn't make is kept as it is, and never ended. It waits until `in_flight` in `conductor queue status --json` is false (up to `FINISH_QUEUE_WAIT_SECS`, default 1800, polling every `FINISH_QUEUE_POLL_SECS`, default 10), then warns about live runs the queue doesn't count: runs started outside the queue, and runs of `gated` items. When a queue runner is up, it stops it with `conductor queue stop` and waits for it to exit (up to `FINISH_RUNNER_STOP_SECS`, default 120);
-5. runs `./install-cli.sh`, then `./install-web.sh` (installs `conductor-web`);
-6. reports each running `conductor-web` that predates the install (`conductor dev processes` marks it stale) with its PID, tmux pane or tty, and the reason. It signals nothing;
+5. runs `./install-cli.sh`, which installs the CLI with the MCP and API servers, and uninstalls `conductor-web`, the separate server of 0.42 and older;
+6. reports each running server that predates the install (`conductor dev processes` marks it stale) with its PID, launchd job, tmux pane or tty, and the reason. For an old `conductor-web` it says to stop it and start `conductor server run` there, or, for a launchd job, gives the command that changes the job ([Moving a launchd job](#moving-a-launchd-job-from-conductor-web)). It signals nothing and changes no job;
 7. starts the queue runner again with `conductor queue run` when it stopped one, then runs `conductor pipeline fetch X.Y.Z`;
 8. resumes the queue with `conductor queue resume`, only when it made the pause and nothing in the hold failed;
 9. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
@@ -154,10 +154,11 @@ Steps 1 to 3 run before the pause, so the wait for the Release workflow holds no
 
 | Outcome | Examples | Exit status |
 |---|---|---|
+| Stopped before step 1 | an old `[web]` section with settings in the config | 1 |
 | Stopped, queue left paused | the queue doesn't drain in time (the message lists what is still in flight), the runner doesn't stop, `install-cli.sh` fails | 1 |
-| Left over, queue left paused | a failed `install-web.sh`, runner start or fetch | 1 |
+| Left over, queue left paused | a failed runner start or fetch | 1 |
 | Left over | open issues in the milestone, a `release/*` branch that needs main merged in, a missing base asset, a missing `claude` or failed plugin update | 1 |
-| Manual step | restart Claude Code or run `/mcp`, restart a stale `conductor-web` | unchanged |
+| Manual step | restart Claude Code or run `/mcp`, restart a stale server | unchanged |
 
 `--dry-run` shows the actions without taking them. A re-run skips what is already done.
 
@@ -165,7 +166,7 @@ Then, from the same machine, upgrade each other machine that runs conductor: `sc
 
 ## Upgrading a remote machine
 
-`scripts/release/upgrade-remote.sh [--dry-run] (<ssh-host> | --all) [<version>]` upgrades another machine over SSH to a release, restarts its conductor-web and queue runner, checks that it ended up on the new build, and smokes the repos registered on it against the new pipeline base (#4027). The version is `X.Y.Z` or `vX.Y.Z`; the default is the highest `v*` tag in this checkout after `git fetch --tags origin`. It needs `jq` here, and `git` and `curl` on the remote. Each remote command runs in a login `bash` with `~/.cargo/bin` first on `PATH`.
+`scripts/release/upgrade-remote.sh [--dry-run] (<ssh-host> | --all) [<version>]` upgrades another machine over SSH to a release, restarts its API server and queue runner, checks that it ended up on the new build, and smokes the repos registered on it against the new pipeline base (#4027). The version is `X.Y.Z` or `vX.Y.Z`; the default is the highest `v*` tag in this checkout after `git fetch --tags origin`. It needs `jq` here, and `git` and `curl` on the remote, plus `python3` there when the server is a launchd job. Each remote command runs in a login `bash` with `~/.cargo/bin` first on `PATH`.
 
 Each host may have a file, `~/.conductor/remotes/<host>.toml` (under `CONDUCTOR_HOME` when set), of flat `key = value` lines:
 
@@ -173,10 +174,10 @@ Each host may have a file, `~/.conductor/remotes/<host>.toml` (under `CONDUCTOR_
 |---|---|---|
 | `host` | the file name | the `ssh` destination, when it differs from the file name |
 | `checkout` | `~/conductor-ai` | the conductor-ai checkout on the remote |
-| `web_port` | `3000` | the port its conductor-web listens on |
-| `web_launchd_label` | none | restart conductor-web with `launchctl kickstart -k gui/<uid>/<label>` |
+| `web_port` | `3000` | the port its server listens on |
+| `server_launchd_label` | none | restart the server with `launchctl kickstart -k gui/<uid>/<label>` |
 | `web_tmux_pane` | none | or restart it in this tmux pane: Ctrl-C, then `web_command` |
-| `web_command` | `conductor-web` | what the pane runs, and what the manual step names |
+| `web_command` | `conductor server run` | what the pane runs, and what the manual step names |
 | `runner_command` | `conductor queue run` | starts the queue runner |
 | `stop_timeout_secs` | `120` | how long to wait for the runner to stop |
 
@@ -187,23 +188,26 @@ checkout = "~/Personal/conductor-ai"
 web_tmux_pane = "conductor:web.0"
 ```
 
+Until 0.42 the label was `web_launchd_label`. That key, or a `web_command` that names `conductor-web` or `CONDUCTOR_WEB_TOKEN`, fails at the step `settings` with the new name, before any SSH call.
+
 The steps, in order. A failure prints `error: <host>: step <step> failed: <reason>` and exits 1:
 
 | Step | What it does | A failure means |
 |---|---|---|
 | `checkout` | `git fetch --tags origin`, then checks out `vX.Y.Z`, leaving a detached HEAD | uncommitted changes to tracked files (untracked files don't count), no such tag, or no checkout at `checkout` |
+| `check-config` | `scripts/release/move-server.sh check`, from the new checkout | the remote's `config.toml` has settings in a `[web]` section, now `[server]`. The message names the line to rename. Nothing was stopped or installed |
 | `stop-runner` | `conductor queue stop`, with the `conductor` still installed, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs`, or its status couldn't be read; nothing was installed, and after a stop request the message says how to start the runner once it has exited |
-| `install` | `./install-cli.sh`, then `./install-web.sh` | an install script failed. The web server is untouched. If the script stopped the runner, it starts it again with `runner_command` on whatever is installed, or, when that fails, says the runner is stopped and how to start it |
-| `restart-web` | the launchd label or the tmux pane, then waits up to 30s for `/health` | `launchctl` or `tmux` failed |
+| `install` | `./install-cli.sh`, which uninstalls an old `conductor-web` too | the install failed. The running server is untouched. If the script stopped the runner, it starts it again with `runner_command` on whatever is installed, or, when that fails, says the runner is stopped and how to start it |
+| `restart-server` | the launchd label or the tmux pane, then waits up to 30s for `/health`. A launchd job that still runs `conductor-web` is [changed](#moving-a-launchd-job-from-conductor-web) and loaded again | `launchctl` or `tmux` failed, or the job's file has to be changed by hand |
 | `start-runner` | `runner_command` | the command failed |
 | `verify-version` | `conductor --version` is `X.Y.Z` | the installed CLI is another build |
-| `verify-health` | `curl http://127.0.0.1:<web_port>/health`, on the remote, reports the tag's commit | the running conductor-web is the old build, or it doesn't answer |
+| `verify-health` | `curl http://127.0.0.1:<web_port>/health`, on the remote, reports the tag's commit | the running server is the old build, or it doesn't answer |
 | `verify-runner` | `conductor queue status --json` shows a live runner | the runner didn't start |
 | `smoke` | `conductor pipeline fetch X.Y.Z`, then `conductor pipeline smoke --base-dir <remote home>/pipeline-base/X.Y.Z --json` | a repo failed `workflow validate` or a dry-run smoke, the fetch failed, or the report couldn't be read |
 
 The three verify checks all run, and the script reports each one that fails. The smoke runs only when they pass, so a smoke failure comes after the machine is upgraded, restarted and running. The smoke covers every repo registered on that machine except conductor-ai; it prints `smoke: N smoked, F failed, S skipped` and each failed repo (a repo that pins no base is skipped). Nothing in this repo names another machine's repos. `pipeline bump` in each repo stays the last check before that repo moves to the new base.
 
-The script never signals a process. The runner is asked to stop with `conductor queue stop`, before anything is installed, so the binary that started it stops it; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. conductor-web is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs.
+The script never signals a process. The runner is asked to stop with `conductor queue stop`, before anything is installed, so the binary that started it stops it; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. The server is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs.
 
 **From 0.34,** upgrade to 0.35.x first: 0.36.0 and later refuse a database that 0.35 never opened. For that upgrade, back up the remote's database before you run the script ([upgrading from 0.34](queue.md#upgrading-from-034)).
 
@@ -211,16 +215,26 @@ The checkout is left on a detached HEAD at the tag. Run `git switch main` there 
 
 `--dry-run` prints every remote command and makes no SSH connection, so it changes nothing. `--all` upgrades every host with a file in `~/.conductor/remotes/`, carries on past a failed host, prints `<host>: ok` or `<host>: failed at <step>` for each, and exits 1 when any failed. After the upgrade, reconnect Claude Code's MCP server (`/mcp`) on that machine if a session is open there.
 
+### Moving a launchd job from conductor-web
+
+A launchd job that runs `conductor-web` can't be restarted once the install has removed that binary. `scripts/release/move-server.sh plist <label>`, run on the machine itself, changes `~/Library/LaunchAgents/<label>.plist`:
+
+- the program becomes the installed `conductor` with `server run`, followed by the arguments the job had;
+- `CONDUCTOR_WEB_TOKEN` in its environment becomes `CONDUCTOR_SERVER_TOKEN`;
+- the old file is kept beside it as `<label>.plist.bak`. To go back, copy it over the plist and load the job again.
+
+It then unloads the job and loads it again. `upgrade-remote.sh` runs it when a host has a `server_launchd_label`; `finish.sh` only prints the command. A job that starts `conductor-web` through a shell or a wrapper script is left as it is, and the error names what to change by hand. When the job already runs `conductor server run`, nothing changes.
+
 ## After pulling a release
 
 `finish.sh` does this for the release it finishes. For a machine you reach over SSH, run `scripts/release/upgrade-remote.sh` from this one ([Upgrading a remote machine](#upgrading-a-remote-machine)). On another checkout or machine, do it by hand:
 
-1. Run `./install-cli.sh`. `./install-cli.sh --web` also installs `conductor-web`; restart a running web server afterwards (`conductor dev processes` flags it as stale).
+1. Run `./install-cli.sh`. It covers the API server too; restart a running one afterwards (`conductor dev processes` flags it as stale). Coming from 0.42 or older, see [Moving from conductor-web](user-guides/getting-started-web.md#moving-from-conductor-web).
 2. Reconnect the conductor MCP server (`/mcp`) to pick up new MCP tools.
 
 What runs which build:
 
-- The installed `conductor` in `~/.cargo/bin` is also the MCP server.
+- The installed `conductor` in `~/.cargo/bin` is also the MCP server and the API server.
 - Runs started through MCP (`conductor_run_workflow`, `conductor_resume_run`) execute in their own process on the installed binary, so they use the new build without a reconnect and survive one.
 - `./restart.sh` only rebuilds and launches the TUI. It warns when the installed CLI is stale.
 - `conductor dev reinstall` does the same as `./install-cli.sh`, from an installed 0.17.1 or later.

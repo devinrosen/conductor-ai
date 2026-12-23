@@ -4,7 +4,7 @@
 # Build conductor from this worktree (other repos use the installed `conductor`).
 conductor = "cargo run -q --bin conductor --"
 
-crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 
 # Workflow templates: validated with --templates; a change under it triggers validate and smokes.
 templates = "conductor-core/templates"
@@ -21,16 +21,16 @@ generate-diagrams = ["repo=conductor-ai"]
 # .config/ holds nextest.toml, whose time limit applies to every crate's tests (#4131). .conductor/
 # and pipeline/ run only the tests that read them, in [path_tests] below (a key can't be in both tables).
 [path_crates]
-".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+".config/"    = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 
 # The tests that read .conductor/ and pipeline/ (#4204): a pipeline-only change runs these instead
 # of both crates' whole suites and clippy.
 #
 # How the list was found: a search of conductor-core, conductor-cli, conductor-tui and
-# conductor-web for include_str!/include_bytes! paths that hold .conductor/ or pipeline/, and for
+# conductor-server for include_str!/include_bytes! paths that hold .conductor/ or pipeline/, and for
 # CARGO_MANIFEST_DIR paths that go up to the repo root (`..`, `.parent()`) and then into
 # .conductor or pipeline. Scratch .conductor/ dirs in a tempdir don't count; conductor-tui and
-# conductor-web had none; build.rs reads neither folder. Re-run that search when a test starts
+# conductor-server had none; build.rs reads neither folder. Re-run that search when a test starts
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
 
 [path_tests.".conductor/"]
@@ -40,6 +40,10 @@ conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_re
 [path_tests."pipeline/"]
 conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
 conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
+
+# conductor-cli holds the tests that start `conductor server run` (tests/server.rs).
+[path_tests."conductor-server/"]
+conductor-cli = "binary(server)"
 
 # Warm probes (#4194, #4197): verify-acceptance copies the worktree's cargo target/ into a probe
 # worktree before building there, so a probe doesn't compile the workspace from cold.

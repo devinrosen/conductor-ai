@@ -113,10 +113,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // `web token` reads and writes only the token file: no database.
-    if let Commands::Web { command } = cli.command {
-        return handlers::web::handle_web(command);
+    // `server run` installs its own tracing subscriber and starts the async runtime, and `server
+    // token` reads and writes only the token file: dispatch both before tracing and the database.
+    // No other command reaches any server code.
+    if let Commands::Server { command } = cli.command {
+        return handlers::server::handle_server(command);
     }
+
+    // What was removed fails before it opens the database, naming what replaced it.
+    handlers::server::refuse_old_names(&cli.command)?;
 
     // `queue pool run` prints on stderr only what its command does, unless something is wrong.
     if runs_in_a_pool(&cli.command) {
@@ -268,7 +273,8 @@ fn run(cli: Cli) -> Result<()> {
             &conductor.conn,
             &conductor.config,
         )?,
-        Commands::Web { .. } => unreachable!("web is dispatched in main()"),
+        Commands::Server { .. } => unreachable!("server is dispatched in main()"),
+        Commands::Web { .. } => unreachable!("web is refused in main()"),
         Commands::Github { .. } => unreachable!("github is dispatched in main()"),
         Commands::Session { command } => match command {
             SessionCommands::Hook => unreachable!("session hook is dispatched in main()"),

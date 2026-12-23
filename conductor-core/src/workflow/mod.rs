@@ -200,7 +200,7 @@ pub use types::{
     WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
 };
 
-// Re-export DSL types and helpers that downstream crates (conductor-web,
+// Re-export DSL types and helpers that downstream crates (conductor-server,
 // conductor-cli, etc.) import through `conductor_core::workflow`.
 pub use runkon_flow::dsl::{
     collect_agent_names, collect_workflow_refs, default_skills_dir, detect_workflow_cycles,

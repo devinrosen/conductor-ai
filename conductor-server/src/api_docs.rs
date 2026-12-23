@@ -71,11 +71,11 @@ fn render_document(openapi: &utoipa::openapi::OpenApi) -> String {
 /// The route table, as markdown.
 fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
     let mut out = format!(
-        "# Web API routes\n\
+        "# API routes\n\
          \n\
          <!-- Generated from the route code: don't edit. Run `{REGENERATE}` instead. -->\n\
          \n\
-         The routes of `conductor-web`. Parameters, bodies and errors are in \
+         The routes of `conductor server run`. Parameters, bodies and errors are in \
          [openapi.json](openapi.json). Both files are generated with `{REGENERATE}`.\n\
          \n\
          - **No login:** anyone who can reach the server's port can call the API. By default the \

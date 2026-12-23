@@ -20,12 +20,13 @@ pub fn handle_dev(command: DevCommands) -> Result<()> {
             conductor_core::db::seed::seed_database(&conductor.conn)?;
             println!("Seeded database at {}", db_path.display());
         }
+        // `--web` is refused in main() (`server::refuse_old_names`).
         DevCommands::Reinstall {
             check,
             force,
-            web,
+            web: _,
             path,
-        } => reinstall(check, force, web, path)?,
+        } => reinstall(check, force, path)?,
         DevCommands::Processes { json: false } => print_processes(),
         DevCommands::Processes { json: true } => print_processes_json()?,
     }
@@ -66,7 +67,7 @@ fn validate_checkout(dir: &Path) -> Result<()> {
 type InstallStep = (PathBuf, Vec<String>);
 
 /// The commands `reinstall` runs, as `(cwd, argv)` pairs.
-fn install_commands(checkout: &Path, web: bool) -> Vec<InstallStep> {
+fn install_commands(checkout: &Path) -> Vec<InstallStep> {
     let cargo_install = |krate: &str| -> InstallStep {
         (
             checkout.to_path_buf(),
@@ -76,14 +77,41 @@ fn install_commands(checkout: &Path, web: bool) -> Vec<InstallStep> {
                 .collect(),
         )
     };
-    let mut steps = vec![
+    vec![
         cargo_install("conductor-cli"),
         cargo_install("conductor-tui"),
-    ];
-    if web {
-        steps.push(cargo_install("conductor-web"));
+    ]
+}
+
+/// Whether `list`, the output of `cargo install --list`, has the server binary of conductor 0.42
+/// or older. Its packages are the lines that aren't indented: `<name> v<version>[ (<source>)]:`.
+fn lists_old_server(list: &str) -> bool {
+    list.lines()
+        .any(|line| line.split_once(' ').map(|(name, _)| name) == Some("conductor-web"))
+}
+
+/// Uninstall `conductor-web` when it is installed, so that an outdated server can't be started by
+/// mistake: the server is part of `conductor` now.
+fn uninstall_old_server() -> Result<()> {
+    let out = Command::new("cargo")
+        .args(["install", "--list"])
+        .output()
+        .context("failed to run cargo install --list")?;
+    if !out.status.success() {
+        bail!("`cargo install --list` failed ({})", out.status);
     }
-    steps
+    if !lists_old_server(&String::from_utf8_lossy(&out.stdout)) {
+        return Ok(());
+    }
+    println!("\n$ cargo uninstall conductor-web   (the server is now `conductor server run`)");
+    let status = Command::new("cargo")
+        .args(["uninstall", "conductor-web"])
+        .status()
+        .context("failed to run cargo uninstall")?;
+    if !status.success() {
+        bail!("`cargo uninstall conductor-web` failed ({status})");
+    }
+    Ok(())
 }
 
 fn git_output(checkout: &Path, args: &[&str]) -> Option<String> {
@@ -125,7 +153,7 @@ fn print_build_gap(checkout: &Path) {
     }
 }
 
-fn reinstall(check: bool, force: bool, web: bool, path: Option<PathBuf>) -> Result<()> {
+fn reinstall(check: bool, force: bool, path: Option<PathBuf>) -> Result<()> {
     let checkout = resolve_checkout(path)?;
     print_build_gap(&checkout);
 
@@ -158,7 +186,7 @@ fn reinstall(check: bool, force: bool, web: bool, path: Option<PathBuf>) -> Resu
         return Ok(());
     }
 
-    for (cwd, argv) in install_commands(&checkout, web) {
+    for (cwd, argv) in install_commands(&checkout) {
         println!("\n$ {}   (in {})", argv.join(" "), cwd.display());
         let status = Command::new(&argv[0])
             .args(&argv[1..])
@@ -169,6 +197,8 @@ fn reinstall(check: bool, force: bool, web: bool, path: Option<PathBuf>) -> Resu
             bail!("`{}` failed ({status})", argv.join(" "));
         }
     }
+
+    uninstall_old_server()?;
 
     println!("\nInstall complete.");
     let stale = conductor_core::process_registry::stale_processes();
@@ -300,7 +330,7 @@ mod tests {
 
     #[test]
     fn install_commands_without_web() {
-        let steps = install_commands(Path::new("/repo"), false);
+        let steps = install_commands(Path::new("/repo"));
         assert_eq!(steps.len(), 2);
         assert!(steps[0].1.contains(&"conductor-cli".to_string()));
         assert!(steps[1].1.contains(&"conductor-tui".to_string()));
@@ -310,14 +340,30 @@ mod tests {
     }
 
     #[test]
-    fn install_commands_with_web() {
-        let steps = install_commands(Path::new("/repo"), true);
-        assert_eq!(steps.len(), 3);
-        assert_eq!(steps[1].1[3], "conductor-tui");
-        assert_eq!(steps[2].1[3], "conductor-web");
-        assert!(steps
-            .iter()
-            .all(|(cwd, a)| cwd == Path::new("/repo") && a[0] == "cargo"));
+    fn the_removed_web_flag_is_refused() {
+        use clap::Parser;
+        let parse = |args: &[&str]| crate::commands::Cli::try_parse_from(args).unwrap().command;
+        let err = crate::handlers::server::refuse_old_names(&parse(&[
+            "conductor",
+            "dev",
+            "reinstall",
+            "--web",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("the CLI install covers the server"), "{err}");
+        let without = parse(&["conductor", "dev", "reinstall"]);
+        crate::handlers::server::refuse_old_names(&without).unwrap();
+    }
+
+    #[test]
+    fn the_old_server_is_uninstalled_only_when_it_is_installed() {
+        let others = "conductor-cli v0.43.0 (/repo/conductor-cli):\n    conductor\n    gen-cli-docs\n\
+                      conductor-web-tools v1.0.0:\n    conductor-web\n";
+        assert!(!lists_old_server(""));
+        assert!(!lists_old_server(others));
+        let old = "conductor-web v0.42.0 (/repo/conductor-web):\n    conductor-web\n";
+        assert!(lists_old_server(&format!("{others}{old}")));
     }
 
     fn record(pid: u32, kind: ProcessKind) -> ProcessRecord {
@@ -337,6 +383,8 @@ mod tests {
     #[test]
     fn processes_json_marks_stale_records() {
         let web = record(41, ProcessKind::Web);
+        let mut server = record(43, ProcessKind::Server);
+        server.exe = PathBuf::from("/home/u/.cargo/bin/conductor");
         let mut tui = record(42, ProcessKind::Tui);
         tui.cwd = None;
         let stale = vec![StaleInfo {
@@ -346,9 +394,9 @@ mod tests {
             reason: "binary rebuilt after process started".into(),
             is_self: false,
         }];
-        let v = processes_json(&[web, tui], &stale, &|_| None);
+        let v = processes_json(&[web, tui, server], &stale, &|_| None);
         let arr = v.as_array().unwrap();
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), 3);
         assert_eq!(arr[0]["kind"], "web");
         assert_eq!(arr[0]["pid"], 41);
         assert_eq!(arr[0]["exe"], "/home/u/.cargo/bin/conductor-web");
@@ -361,6 +409,8 @@ mod tests {
         assert!(arr[1]["reason"].is_null());
         assert!(arr[1]["cwd"].is_null());
         assert!(arr[1]["disk_git_sha"].is_null());
+        assert_eq!(arr[2]["kind"], "server");
+        assert_eq!(arr[2]["stale"], false);
     }
 
     #[test]

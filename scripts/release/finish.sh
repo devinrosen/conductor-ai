@@ -12,6 +12,8 @@
 # updated copy with the same arguments (FINISH_SH_REEXEC=1, internal, stops a second
 # re-exec), so a release's own changes to finish.sh run for that release. The pull comes
 # before step 1, so nothing has run yet and no step runs twice.
+# Then `move-server.sh check`: a config.toml with settings in a [web] section, now [server],
+# stops the script here, since the new conductor would refuse the file halfway through step 4.
 #
 #   1. Verify the release: find the `release: X.Y.Z` commit on origin/main, wait for the
 #      Release workflow run on it, then check that tag vX.Y.Z on origin points at that
@@ -33,28 +35,30 @@
 #      about live top-level runs the queue doesn't count (`conductor workflow active --json`:
 #      runs started outside the queue, and runs of `gated` items); when a queue runner is up,
 #      `conductor queue stop` and wait up to FINISH_RUNNER_STOP_SECS (default 120) for it to
-#      exit. Then `./install-cli.sh`, then `./install-web.sh` (installs conductor-web;
-#      a failure is left over, not fatal). After a web install, each running
-#      conductor-web that predates it (`conductor dev processes --json`, kind web, stale) is
-#      reported as a manual restart step with its PID, where it runs (tmux pane or tty, when
-#      known) and why it's stale; nothing is signalled. Then `conductor queue run` with the
+#      exit. Then `./install-cli.sh`, which installs the CLI with the MCP and API servers and
+#      uninstalls conductor-web, the separate server of 0.42 and older. Then each running server
+#      that predates the install (`conductor dev processes --json`, kind server or web, stale)
+#      is reported as a manual restart step with its PID, where it runs (launchd job, tmux pane
+#      or tty, when known) and why it's stale; nothing is signalled and no job is changed. For an
+#      old conductor-web the step says to start `conductor server run` there, or gives the
+#      move-server.sh command that changes its launchd job. Then `conductor queue run` with the
 #      new binary when a runner was up before, then
 #      `conductor pipeline fetch X.Y.Z` (downloads the base into the
 #      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
 #      missing), then `conductor queue resume`, only for a pause this script made and only
-#      when nothing in the hold failed (the web install, the runner start or the fetch); a
+#      when nothing in the hold failed (the runner start or the fetch); a
 #      failure leaves the queue paused, lists it as left over and prints the resume command,
 #      as does any exit with an error after the pause. Then (when `claude` is on PATH)
 #      `claude plugin marketplace update conductor-ai` and
 #      `claude plugin update conductor@conductor-ai`, and check the plugin is at X.Y.Z.
 #      Steps 1-3 run before the pause, so the wait for the Release workflow holds nothing.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, and restart each stale
-#      conductor-web step 4 reported (a manual step, not a leftover), plus anything steps 1-4
-#      could not do (a missing `claude`, a failed plugin update or web install included).
+#      server step 4 reported (a manual step, not a leftover), plus anything steps 1-4 could not
+#      do (a missing `claude` or a failed plugin update included).
 #
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
 # prints each action it would take instead of taking it, the plugin commands included.
-# It lists the running conductor-web servers it would report as needing a restart (when
+# It lists the running servers it would report as needing a restart (when
 # the installed conductor predates `dev processes --json`, it says so), and reads the queue
 # status and live runs to print the pause, wait, runner restart and resume it would make.
 # It doesn't pull; when the script differs on origin/main it says it would re-exec the
@@ -112,12 +116,12 @@ plugin_version() {
   printf '%s' "${ver%%$'\n'*}"
 }
 
-# --- conductor-web stale-server check (step 4) ------------------------------
+# --- Stale-server check (step 4) --------------------------------------------
 # Field separator for the jq records below: not whitespace, so empty fields survive `read`.
 fs=$'\x1f'
 
 # Controlling tty of PID (e.g. ttys009, pts/3); empty when it has none.
-web_tty() {
+server_tty() {
   local t
   t=$(ps -o tty= -p "$1" 2>/dev/null | tr -d ' ') || t=
   case $t in '' | '?' | '??' | '-') ;; *) printf '%s' "$t" ;; esac
@@ -131,71 +135,89 @@ tmux_pane_for_tty() {
     | awk -v t="/dev/$1" '!f && $1 == t { sub(/^[^ ]+ /, ""); print; f = 1 }' || true
 }
 
-# Sets w_where for the web server PID $1: "tmux pane <session:win.pane>" when it runs in a
-# tmux pane, else "tty <tty>" when it has a tty, else empty.
-web_location() {
-  local tty pane
-  tty=$(web_tty "$1")
-  pane=$(tmux_pane_for_tty "$tty")
-  if [[ -n $pane ]]; then
-    w_where="tmux pane ${pane#* }"
-  elif [[ -n $tty ]]; then
-    w_where="tty $tty"
-  else
-    w_where=
-  fi
+# Label of the launchd job whose process is PID $1; empty when it is none.
+launchd_label_for() {
+  command -v launchctl >/dev/null || return 0
+  launchctl list 2>/dev/null | awk -v p="$1" '!f && $1 == p { print $3; f = 1 }' || true
 }
 
-# Stale web records from `conductor dev processes --json`, one per line:
-# pid and reason separated by $fs. Returns 1 when the command or its JSON fails.
-stale_web_records() {
+# Sets step to the restart step for the server PID $2 of kind $1 (`server`, or `web`: a
+# conductor-web of 0.42 or older), stale for the reason $3, with where it runs: a launchd job,
+# "tmux pane <session:win.pane>", else "tty <tty>", else nothing. An old server has to become
+# `conductor server run`; in a launchd job, move-server.sh changes that.
+restart_step() {
+  local kind=$1 pid=$2 reason=$3 tty pane label where='' name how=''
+  label=$(launchd_label_for "$pid")
+  tty=$(server_tty "$pid")
+  pane=$(tmux_pane_for_tty "$tty")
+  if [[ -n $label ]]; then
+    where="launchd job $label"
+  elif [[ -n $pane ]]; then
+    where="tmux pane ${pane#* }"
+  elif [[ -n $tty ]]; then
+    where="tty $tty"
+  fi
+  if [[ $kind == web ]]; then
+    name=conductor-web
+    if [[ -n $label ]]; then
+      how="; make the job run \`conductor server run\` with: scripts/release/move-server.sh plist $label"
+    else
+      how="; stop it and start \`conductor server run\`${where:+ there}"
+    fi
+  else
+    name="the conductor server"
+    [[ -z $label ]] || how="; run: launchctl kickstart -k gui/$(id -u)/$label"
+  fi
+  step="restart $name pid $pid${where:+ ($where)}: ${reason:-predates the install}$how"
+}
+
+# server_records FILTER — the servers in `conductor dev processes --json` that the jq FILTER
+# selects, one per line: kind, pid and reason separated by $fs. Returns 1 when the command or its
+# JSON fails.
+server_records() {
   local json
   json=$(conductor dev processes --json 2>/dev/null) || return 1
   jq -r --arg fs "$fs" \
-    '.[] | select(.kind == "web" and .stale) | [(.pid | tostring), (.reason // "")] | join($fs)' \
+    ".[] | select((.kind == \"server\" or .kind == \"web\") and ($1)) | [.kind, (.pid | tostring), (.reason // \"\")] | join(\$fs)" \
     <<<"$json" 2>/dev/null
 }
 
-# Step 4's check after the web install: each stale conductor-web becomes a manual restart
-# step. Nothing is signalled.
-report_stale_web() {
-  local records pid reason step
-  if ! records=$(stale_web_records); then
+# Step 4's check after the install: each stale server becomes a manual restart step. Nothing is
+# signalled.
+report_stale_servers() {
+  local records kind pid reason step
+  if ! records=$(server_records .stale); then
     echo "warning: could not list conductor processes (conductor dev processes --json)"
-    leftover "check for a stale conductor-web: conductor dev processes"
+    leftover "check for a stale server: conductor dev processes"
     return 0
   fi
   if [[ -z $records ]]; then
-    echo "no running conductor-web predates the install"
+    echo "no running server predates the install"
     return 0
   fi
-  while IFS=$fs read -r -u 3 pid reason; do
+  while IFS=$fs read -r -u 3 kind pid reason; do
     [[ -n $pid ]] || continue
-    web_location "$pid"
-    echo "conductor-web pid $pid${w_where:+ ($w_where)} predates the install: ${reason:-stale}"
-    step="restart conductor-web pid $pid${w_where:+ ($w_where)}: ${reason:-predates the install}"
+    restart_step "$kind" "$pid" "$reason"
+    echo "needs a restart by hand: $step"
     manual_step "$step"
   done 3<<<"$records"
 }
 
-# Dry run of the above: every running conductor-web is one the install would make stale.
-dry_run_stale_web() {
-  local json records pid reason
-  if ! command -v conductor >/dev/null || ! json=$(conductor dev processes --json 2>/dev/null) \
-    || ! records=$(jq -r --arg fs "$fs" \
-      '.[] | select(.kind == "web") | [(.pid | tostring), (.reason // "")] | join($fs)' \
-      <<<"$json" 2>/dev/null); then
-    echo "[dry-run] would check for a stale conductor-web after the install"
+# Dry run of the above: every running server is one the install would make stale.
+dry_run_stale_servers() {
+  local records kind pid reason step
+  if ! command -v conductor >/dev/null || ! records=$(server_records true); then
+    echo "[dry-run] would check for a stale server after the install"
     return 0
   fi
   if [[ -z $records ]]; then
-    echo "no conductor-web is running"
+    echo "no server is running"
     return 0
   fi
-  while IFS=$fs read -r -u 3 pid reason; do
+  while IFS=$fs read -r -u 3 kind pid reason; do
     [[ -n $pid ]] || continue
-    web_location "$pid"
-    echo "[dry-run] would report: restart conductor-web pid $pid${w_where:+ ($w_where)}: ${reason:-predates the install}"
+    restart_step "$kind" "$pid" "$reason"
+    echo "[dry-run] would report: $step"
   done 3<<<"$records"
 }
 
@@ -308,6 +330,13 @@ fi
 # Sourced after the pull and re-exec, so the release's own copy is the one used.
 # shellcheck source=../../.conductor/scripts/lib-version.sh
 source "$(dirname "$self")/../../.conductor/scripts/lib-version.sh"
+
+# The new conductor refuses an old [web] config section (#4326), so stop before anything does.
+move_server="$(dirname "$self")/move-server.sh"
+if ! config_err=$(bash "$move_server" check 2>&1); then
+  [[ $dry == 1 ]] || { echo "$config_err" >&2; die "fix the config file first; nothing has run"; }
+  echo "[dry-run] would stop here: $config_err"
+fi
 
 # --- 1. Verify the release -------------------------------------------------
 say "Step 1: verify release $tag"
@@ -448,7 +477,7 @@ done
 [[ $found_any == 1 ]] || echo "no other open release branches"
 
 # --- 4. Update and install -------------------------------------------------
-say "Step 4: hold the queue, install the CLI and web, update the plugin"
+say "Step 4: hold the queue, install the CLI, update the plugin"
 plugin_cmds="claude plugin marketplace update $marketplace && claude plugin update $plugin"
 if [[ $dry == 1 ]]; then
   if command -v conductor >/dev/null && read_queue; then
@@ -468,8 +497,7 @@ if [[ $dry == 1 ]]; then
     echo "[dry-run] could not read the queue status; would pause the queue (conductor queue pause --let-merges-finish --reason \"installing $v\") and wait for nothing in flight"
   fi
   echo "[dry-run] would run: ./install-cli.sh"
-  echo "[dry-run] would run: ./install-web.sh"
-  dry_run_stale_web
+  dry_run_stale_servers
   [[ $q_running == false ]] || echo "[dry-run] would run: conductor queue run"
   if [[ $base_ok == 1 ]]; then
     echo "[dry-run] would run: conductor pipeline fetch $v"
@@ -530,17 +558,7 @@ else
   fi
 
   ./install-cli.sh
-  if [[ ! -x ./install-web.sh ]]; then
-    echo "warning: no ./install-web.sh in this checkout; conductor-web not installed"
-    leftover "install conductor-web: cargo install --path conductor-web --bin conductor-web --locked --force"
-    hold=1
-  elif ./install-web.sh; then
-    report_stale_web
-  else
-    echo "warning: ./install-web.sh failed; conductor-web not installed"
-    leftover "install conductor-web: ./install-web.sh"
-    hold=1
-  fi
+  report_stale_servers
   if [[ $runner_stopped == 1 ]]; then
     if conductor queue run; then
       runner_stopped=0

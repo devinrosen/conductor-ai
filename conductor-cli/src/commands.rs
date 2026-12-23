@@ -111,10 +111,16 @@ pub enum Commands {
         #[command(subcommand)]
         command: SessionCommands,
     },
-    /// conductor-web settings
-    Web {
+    /// The API server behind the iPhone app: run it, or print its token
+    Server {
         #[command(subcommand)]
-        command: WebCommands,
+        command: ServerCommands,
+    },
+    /// Removed: now `conductor server`. Takes anything, so every old use gets that answer.
+    #[command(hide = true, disable_help_flag = true)]
+    Web {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// GitHub helpers: check text before it is posted
     Github {
@@ -148,11 +154,18 @@ pub enum GithubCommands {
 }
 
 #[derive(Subcommand)]
-pub enum WebCommands {
-    /// Print the conductor-web API token, creating it (~/.conductor/web-token, mode 0600) on
-    /// first use. conductor-web requires it as a bearer token on every route but /health
+pub enum ServerCommands {
+    /// Serve the API in the foreground on CONDUCTOR_HOST:CONDUCTOR_PORT (127.0.0.1:3000 by
+    /// default)
+    Run {
+        /// Start with a server token on a non-loopback address without a TLS terminator
+        #[arg(long)]
+        allow_plain_http: bool,
+    },
+    /// Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first
+    /// use. The server requires it as a bearer token on every route but /health
     Token {
-        /// Replace the token with a new one. Restart conductor-web to use it
+        /// Replace the token with a new one. Restart the server to use it
         #[arg(long)]
         rotate: bool,
     },
@@ -239,7 +252,7 @@ pub enum DevCommands {
         #[arg(long)]
         reset: bool,
     },
-    /// Rebuild and install the CLI and TUI from this checkout, then list conductor processes that need a restart
+    /// Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
     Reinstall {
         /// Only report: installed build vs. checkout HEAD / origin/main, and stale processes. Build nothing.
         #[arg(long)]
@@ -247,14 +260,14 @@ pub enum DevCommands {
         /// Reinstall even when workflow runs are active
         #[arg(long)]
         force: bool,
-        /// Also install conductor-web
-        #[arg(long)]
+        /// Removed: the CLI install covers the server
+        #[arg(long, hide = true)]
         web: bool,
         /// Path to the conductor-ai checkout (default: git toplevel of the cwd)
         #[arg(long)]
         path: Option<std::path::PathBuf>,
     },
-    /// List registered conductor processes (MCP servers, TUI, web, foreground workflows) and flag stale ones (--json for a machine-readable list)
+    /// List registered conductor processes (MCP servers, TUI, API server, foreground workflows) and flag stale ones (--json for a machine-readable list)
     Processes {
         /// Print a JSON array instead of the table (`[]` when none are registered)
         #[arg(long)]
@@ -1549,6 +1562,42 @@ mod tests {
                 command: AgentCommands::CreateIssue { milestone, .. },
             } => milestone,
             _ => panic!("expected agent create-issue"),
+        }
+    }
+
+    /// The `--allow-plain-http` of `conductor server run` with `args`.
+    fn server_run_args(args: &[&str]) -> Result<bool, clap::Error> {
+        let argv = ["conductor", "server", "run"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Server {
+                command: ServerCommands::Run { allow_plain_http },
+            } => Ok(allow_plain_http),
+            _ => panic!("expected server run"),
+        }
+    }
+
+    #[test]
+    fn parse_args_accepts_the_flag_and_help() {
+        assert!(!server_run_args(&[]).unwrap());
+        assert!(server_run_args(&["--allow-plain-http"]).unwrap());
+        for help in ["--help", "-h"] {
+            let kind = server_run_args(&[help]).err().map(|e| e.kind());
+            assert_eq!(kind, Some(clap::error::ErrorKind::DisplayHelp), "{help}");
+        }
+    }
+
+    #[test]
+    fn parse_args_refuses_an_unknown_argument() {
+        let err = server_run_args(&["--tls"]).err().unwrap().to_string();
+        assert!(err.contains("--tls"), "{err}");
+    }
+
+    #[test]
+    fn the_old_web_command_takes_anything() {
+        for args in [&[][..], &["token"], &["token", "--rotate"], &["--help"], &["-h"]] {
+            let argv = ["conductor", "web"].iter().chain(args);
+            let command = Cli::try_parse_from(argv).unwrap().command;
+            assert!(matches!(command, Commands::Web { .. }), "{args:?}");
         }
     }
 

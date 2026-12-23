@@ -1,12 +1,15 @@
 //! File-based registry of long-running conductor processes.
 //!
-//! Each long-running process (MCP server, TUI, web, foreground workflow run)
+//! Each long-running process (MCP server, TUI, API server, foreground workflow run)
 //! writes `<conductor_dir>/processes/<pid>.json` at startup and removes it on
 //! exit. A process is **stale** when the binary on disk reports a different
 //! commit than the one the process recorded (read via `<exe> --version`) —
 //! i.e. it is running old code. A same-commit rebuild is not stale. When the
-//! on-disk commit can't be read (binary missing, too old, web, `--version`
-//! fails), it falls back to "binary modified after the process started".
+//! on-disk commit can't be read (binary missing, too old, `--version` fails), it
+//! falls back to "binary modified after the process started".
+//!
+//! A `conductor-web` of 0.42 or older, kind [`ProcessKind::Web`], is always stale:
+//! the server is now `conductor server run`.
 //!
 //! A file registry (rather than a DB table) avoids SQLite write-lock
 //! contention and works before the database opens. Entries left behind by a
@@ -32,6 +35,9 @@ use crate::process_utils::{pid_is_alive, pid_was_recycled, process_started_at_rf
 pub enum ProcessKind {
     Mcp,
     Tui,
+    /// The API server (`conductor server run`).
+    Server,
+    /// A `conductor-web` of 0.42 or older. This build reads such a record and never writes one.
     Web,
     Workflow,
     /// A detached usage-limit waiter (`conductor workflow resume --after`, #3492).
@@ -45,6 +51,7 @@ impl std::fmt::Display for ProcessKind {
         f.write_str(match self {
             Self::Mcp => "mcp",
             Self::Tui => "tui",
+            Self::Server => "server",
             Self::Web => "web",
             Self::Workflow => "workflow",
             Self::Waiter => "waiter",
@@ -270,8 +277,8 @@ fn probe_disk_sha(exe: &Path) -> std::result::Result<Option<String>, String> {
     Ok(parse_version_sha(&out))
 }
 
-/// Whether `<exe> --version` is safe to run for this kind. `conductor-web` has
-/// no `--version` handling, so running it would start the server.
+/// Whether `<exe> --version` is safe to run for this kind. The old `conductor-web`
+/// has no `--version` handling, so running it would start the server.
 fn kind_supports_version_flag(kind: ProcessKind) -> bool {
     !matches!(kind, ProcessKind::Web)
 }
@@ -354,6 +361,8 @@ enum StaleReason {
     Removed,
     Rebuilt,
     DifferentBuild { disk: String, running: String },
+    /// A `conductor-web`, whose binary is unchanged.
+    Replaced,
 }
 
 impl std::fmt::Display for StaleReason {
@@ -365,6 +374,7 @@ impl std::fmt::Display for StaleReason {
             Self::DifferentBuild { disk, running } => {
                 write!(f, "binary on disk is build {disk} (running {running})")
             }
+            Self::Replaced => write!(f, "conductor-web is now `conductor server run`"),
         }
     }
 }
@@ -403,7 +413,8 @@ fn judge(
     }
 }
 
-/// Staleness of one record, or `None` when it is up to date. A record whose
+/// Staleness of one record, or `None` when it is up to date, which a `conductor-web`
+/// never is. A record whose
 /// `started_at` cannot be parsed and can't be judged by commit is reported
 /// stale, since it cannot be verified.
 fn staleness_of(record: &ProcessRecord) -> Option<StaleInfo> {
@@ -411,6 +422,7 @@ fn staleness_of(record: &ProcessRecord) -> Option<StaleInfo> {
     let disk_sha = disk_build_sha_for(record);
     let started = parse_started_at(&record.started_at);
     let reason = match judge(&record.git_sha, disk_sha.as_deref(), started, mtime) {
+        Verdict::Current if record.kind == ProcessKind::Web => StaleReason::Replaced.to_string(),
         Verdict::Current => return None,
         Verdict::Stale(StaleReason::UnparseableStart) => {
             format!("{} {:?}", StaleReason::UnparseableStart, record.started_at)
@@ -426,7 +438,8 @@ fn staleness_of(record: &ProcessRecord) -> Option<StaleInfo> {
     })
 }
 
-/// Every live registered process whose binary changed after it started.
+/// Every live registered process whose binary changed after it started, and every
+/// `conductor-web`.
 pub fn stale_processes() -> Vec<StaleInfo> {
     list_live().iter().filter_map(staleness_of).collect()
 }
@@ -455,6 +468,7 @@ pub fn format_stale_warning(stale: &[StaleInfo]) -> Option<String> {
             let r = &s.record;
             let hint = match r.kind {
                 ProcessKind::Mcp => "; reconnect with /mcp in its Claude Code session",
+                ProcessKind::Web => "; stop it and start `conductor server run`",
                 _ => "; restart it",
             };
             let me = if s.is_self { " (this process)" } else { "" };
@@ -676,6 +690,52 @@ mod tests {
         let info = staleness_of(&r).unwrap();
         assert_eq!(info.reason, "binary rebuilt after process started");
         assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The record a running 0.42 server left behind: still read, and stale with its PID while its
+    /// binary is the one it started from.
+    #[test]
+    fn an_old_web_record_is_stale_while_its_binary_is_unchanged() {
+        let started = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let record: ProcessRecord = serde_json::from_value(serde_json::json!({
+            "pid": 4242,
+            "kind": "web",
+            "exe": std::env::current_exe().unwrap(),
+            "git_sha": "abc1234",
+            "commit_time": "unknown",
+            "version": "0.42.0",
+            "started_at": started,
+            "parent_pid": null,
+            "cwd": null,
+        }))
+        .unwrap();
+        assert_eq!(record.kind, ProcessKind::Web);
+        let info = staleness_of(&record).unwrap();
+        assert_eq!(info.reason, "conductor-web is now `conductor server run`");
+        let text = format_stale_warning(&[info]).unwrap();
+        assert!(text.contains("web pid 4242"), "{text}");
+        assert!(text.contains("stop it and start `conductor server run`"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_kind_is_probed_like_the_cli_it_is() {
+        let dir = script_dir();
+        let exe = write_script(
+            &dir,
+            "conductor",
+            "echo 'conductor 0.0.0 (abc1234 2026-01-01T00:00:00Z)'",
+        );
+        let mut r = fake_record(4242);
+        r.kind = ProcessKind::Server;
+        r.exe = exe;
+        r.started_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        assert!(staleness_of(&r).is_none());
+        r.git_sha = "def5678".into();
+        let info = staleness_of(&r).unwrap();
+        assert_eq!(info.disk_git_sha.as_deref(), Some("abc1234"));
+        assert_eq!(serde_json::to_value(r.kind).unwrap(), "server");
         let _ = std::fs::remove_dir_all(dir);
     }
 

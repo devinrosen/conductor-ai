@@ -33,6 +33,7 @@ new_clone() {
   git -C "$clone" config core.hooksPath /dev/null
   mkdir -p "$clone/scripts/release"
   cp "$FINISH" "$clone/scripts/release/finish.sh"
+  cp "$REPO_ROOT/scripts/release/move-server.sh" "$clone/scripts/release/move-server.sh"
   mkdir -p "$clone/.conductor/scripts"
   cp "$REPO_ROOT/.conductor/scripts/lib-version.sh" "$clone/.conductor/scripts/lib-version.sh"
   git -C "$clone" add -A
@@ -120,7 +121,8 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # PAUSE_RC (pause), RESUME_RC (resume), QUEUE_RUN_RC (run) or 0. ps answers
 # `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
 # answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
-# server and the location text is the same everywhere.
+# server and the location text is the same everywhere. launchctl answers `list` with
+# $LAUNCHCTL_LIST and logs anything else to $CALLS.
 RSTUB=$(scratch_dir)
 cat > "$RSTUB/gh" <<'STUBEOF'
 #!/bin/sh
@@ -199,6 +201,14 @@ if [ "$1" = list-panes ] && [ -n "${TMUX_PANES:-}" ]; then
 fi
 exit 1
 STUBEOF
+cat > "$RSTUB/launchctl" <<'STUBEOF'
+#!/bin/sh
+if [ "$1" = list ]; then
+  printf 'PID\tStatus\tLabel\n%s\n' "${LAUNCHCTL_LIST:-}"
+  exit 0
+fi
+echo "launchctl $*" >> "$CALLS"
+STUBEOF
 cat > "$RSTUB/ps" <<'STUBEOF'
 #!/bin/sh
 if [ "$1 $2 $3" = "-o tty= -p" ]; then
@@ -207,17 +217,15 @@ if [ "$1 $2 $3" = "-o tty= -p" ]; then
 fi
 exec /bin/ps "$@"
 STUBEOF
-chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/ps"
+chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/launchctl" "$RSTUB/ps"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
-# new_release_clone — new_clone plus install-cli.sh and install-web.sh stubs (they exit
-# INSTALL_CLI_RC and INSTALL_WEB_RC) and a pushed `release: 0.9.9`
-# commit tagged v0.9.9, so step 1 sees an already released version.
+# new_release_clone — new_clone plus an install-cli.sh stub (it exits INSTALL_CLI_RC) and a
+# pushed `release: 0.9.9` commit tagged v0.9.9, so step 1 sees an already released version.
 new_release_clone() {
   new_clone
   printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
-  printf '#!/bin/sh\necho install-web >> "$CALLS"\nexit "${INSTALL_WEB_RC:-0}"\n' > install-web.sh
-  chmod +x install-cli.sh install-web.sh
+  chmod +x install-cli.sh
   git add -A
   git commit -q -m "install stub"
   commit_file "$clone" release.txt x "release: 0.9.9"
@@ -243,11 +251,10 @@ assert_exit 0
 assert_stdout_contains "pipeline base assets present"
 assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
 install-cli
-install-web
 conductor pipeline fetch 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
 assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
-assert_stdout_contains "no running conductor-web predates the install"
+assert_stdout_contains "no running server predates the install"
 
 # new_tagged_clone TAG_AT — like new_release_clone, but with commits after `release: 0.9.9`
 # and the tag placed by TAG_AT: "late" (a later commit on main, as when the Release
@@ -256,8 +263,7 @@ assert_stdout_contains "no running conductor-web predates the install"
 new_tagged_clone() {
   new_clone
   printf '#!/bin/sh\necho install-cli >> "$CALLS"\nexit "${INSTALL_CLI_RC:-0}"\n' > install-cli.sh
-  printf '#!/bin/sh\necho install-web >> "$CALLS"\nexit "${INSTALL_WEB_RC:-0}"\n' > install-web.sh
-  chmod +x install-cli.sh install-web.sh
+  chmod +x install-cli.sh
   git add -A
   git commit -q -m "install stub"
   commit_file "$clone" release.txt x "release: 0.9.9"
@@ -323,7 +329,6 @@ assert_stdout_contains "has no asset conductor-pipeline-base-0.9.9.tar.gz.sha256
 assert_stdout_contains "missing the pipeline base asset conductor-pipeline-base-0.9.9.tar.gz.sha256"
 assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
 install-cli
-install-web
 conductor queue resume" "$(cat "$CALLS")" "calls"
 
 case_begin "--dry-run prints the fetch and takes no action"
@@ -333,28 +338,11 @@ export CALLS
 GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
 assert_exit 0
 assert_stdout_contains "would run: conductor pipeline fetch 0.9.9"
-assert_stdout_contains "would run: ./install-web.sh"
-assert_stdout_contains "no conductor-web is running"
+assert_stdout_contains "would run: ./install-cli.sh"
+assert_stdout_contains "no server is running"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 
-# --- conductor-web install and stale-server notice (#3668, #3680) ------------------------------------------
-case_begin "a failed web install is left over; fetch and plugin still run, no process check"
-new_release_clone
-CALLS=$(scratch_dir)/calls
-export CALLS
-GH_ASSETS="$ASSETS" INSTALL_WEB_RC=1 run_release_finish 0.9.9
-assert_exit 1
-assert_stdout_contains "./install-web.sh failed"
-assert_stdout_contains "install conductor-web: ./install-web.sh"
-assert_stdout_contains "plugin conductor@conductor-ai: already at 0.9.9"
-assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
-install-cli
-install-web
-conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
-if grep -qF "dev processes" "$CALLS.probe"; then fail "checked processes after a failed install: $(cat "$CALLS.probe")"; fi
-assert_stdout_contains "leaving the queue paused"
-assert_stdout_contains "the queue is still paused (installing 0.9.9); once the above is fixed: conductor queue resume"
-
+# --- The stale-server notice (#3668, #3680, #4326) ----------------------------------------------
 # Stale-web fixtures: a real `sleep` stands in for the running server (started through bash
 # so it isn't this shell's child and is reaped when it dies), registered in $PROCESSES_FILE.
 # finish.sh must never signal it: every case checks it is still alive, then kills it.
@@ -365,18 +353,20 @@ new_web_fixture() {
   WEB_PID=$(bash -c 'sleep 300 >/dev/null 2>&1 </dev/null & echo $!')
 }
 
-# write_web STALE — register $WEB_PID as a web server, stale (true) or not (false).
+# write_web STALE [KIND] — register $WEB_PID as a server, stale (true) or not (false): KIND `web`
+# (the default) is a conductor-web of 0.42, `server` one started with `conductor server run`.
 write_web() {
-  local reason=null
+  local reason=null kind=${2:-web} exe=/usr/local/bin/conductor-web
   if [ "$1" = true ]; then reason='"binary rebuilt after process started"'; fi
-  printf '[{"kind":"web","pid":%s,"exe":"/usr/local/bin/conductor-web","git_sha":"old","started_at":"","cwd":null,"disk_git_sha":null,"stale":%s,"reason":%s}]\n' \
-    "$WEB_PID" "$1" "$reason" > "$PROCESSES_FILE"
+  if [ "$kind" = server ]; then exe=/usr/local/bin/conductor; fi
+  printf '[{"kind":"%s","pid":%s,"exe":"%s","git_sha":"old","started_at":"","cwd":null,"disk_git_sha":null,"stale":%s,"reason":%s}]\n' \
+    "$kind" "$WEB_PID" "$exe" "$1" "$reason" > "$PROCESSES_FILE"
 }
 
 end_web_fixture() {
   alive "$WEB_PID" || fail "the web pid $WEB_PID was signalled"
   kill "$WEB_PID" 2>/dev/null
-  unset PROCESSES_FILE WEB_PID FAKE_TTY TMUX_PANES
+  unset PROCESSES_FILE WEB_PID FAKE_TTY TMUX_PANES LAUNCHCTL_LIST
 }
 
 alive() { kill -0 "$1" 2>/dev/null; }
@@ -395,7 +385,7 @@ export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
 assert_exit 0
 assert_stdout_not_contains "Left over from this run"
-grep -qF "restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started" <<<"$(manual_section)" \
+grep -qF "restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started; stop it and start \`conductor server run\` there" <<<"$(manual_section)" \
   || fail "the stale web is not under the manual steps: $STDOUT"
 assert_eq "conductor dev processes --json" "$(grep -F "dev processes" "$CALLS.probe")" "probe calls"
 end_web_fixture
@@ -409,7 +399,7 @@ write_web true
 export FAKE_TTY=ttys042
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
 assert_exit 0
-grep -qF "restart conductor-web pid $WEB_PID (tty ttys042): binary rebuilt after process started" <<<"$(manual_section)" \
+grep -qF "restart conductor-web pid $WEB_PID (tty ttys042): binary rebuilt after process started; stop it and start \`conductor server run\` there" <<<"$(manual_section)" \
   || fail "the stale web is not under the manual steps with its tty: $STDOUT"
 end_web_fixture
 
@@ -421,12 +411,45 @@ new_web_fixture
 write_web true
 GH_ASSETS="$ASSETS" CONDUCTOR_RC=1 run_release_finish 0.9.9
 assert_exit 1
-grep -qF "restart conductor-web pid $WEB_PID: binary rebuilt after process started" <<<"$(manual_section)" \
+grep -qF "restart conductor-web pid $WEB_PID: binary rebuilt after process started; stop it and start \`conductor server run\`" <<<"$(manual_section)" \
   || fail "the stale web is not under the manual steps: $STDOUT"
 if grep -qF "restart conductor-web" <<<"$(leftover_section)"; then
   fail "the stale web was listed as left over: $STDOUT"
 fi
 assert_stdout_contains "fetch the pipeline base: conductor pipeline fetch 0.9.9"
+end_web_fixture
+
+case_begin "an old web in a launchd job gets the move-server.sh command, and no job is changed"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true
+LAUNCHCTL_LIST=$(printf '%s\t0\tcom.example.conductor' "$WEB_PID")
+export LAUNCHCTL_LIST
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qF "restart conductor-web pid $WEB_PID (launchd job com.example.conductor): binary rebuilt after process started; make the job run \`conductor server run\` with: scripts/release/move-server.sh plist com.example.conductor" <<<"$(manual_section)" \
+  || fail "the launchd job is not under the manual steps: $STDOUT"
+if grep -q launchctl "$CALLS"; then fail "changed a launchd job: $(cat "$CALLS")"; fi
+end_web_fixture
+
+case_begin "a stale server of the new kind is listed too, with the kickstart of its launchd job"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true server
+export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+grep -qxF "  restart the conductor server pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the stale server is not under the manual steps: $STDOUT"
+LAUNCHCTL_LIST=$(printf '%s\t0\tcom.example.conductor' "$WEB_PID")
+export LAUNCHCTL_LIST
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+grep -qF "(launchd job com.example.conductor): binary rebuilt after process started; run: launchctl kickstart -k gui/$(id -u)/com.example.conductor" <<<"$(manual_section)" \
+  || fail "no kickstart command for the launchd job: $STDOUT"
 end_web_fixture
 
 case_begin "a web that isn't stale isn't listed"
@@ -438,7 +461,7 @@ write_web false
 export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
 assert_exit 0
-assert_stdout_contains "no running conductor-web predates the install"
+assert_stdout_contains "no running server predates the install"
 assert_stdout_not_contains "restart conductor-web"
 end_web_fixture
 
@@ -485,7 +508,6 @@ assert_stdout_contains "resumed the queue"
 assert_eq "conductor queue pause --let-merges-finish --reason installing 0.9.9
 conductor queue stop
 install-cli
-install-web
 conductor queue run
 conductor pipeline fetch 0.9.9
 conductor queue resume" "$(cat "$CALLS")" "calls"
@@ -501,7 +523,6 @@ assert_exit 0
 assert_stdout_contains "the queue is already paused; keeping that pause"
 assert_stdout_contains "the queue was paused before finish.sh; left paused"
 assert_eq "install-cli
-install-web
 conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
 end_queue_case
 
@@ -606,15 +627,79 @@ assert_stdout_contains "would keep that pause and not resume it"
 assert_stdout_not_contains "would run: conductor queue resume"
 end_queue_case
 
-case_begin "install-web.sh installs only the server binary, not gen-api-docs"
-cat > "$STUB/cargo" <<'STUBEOF'
-#!/bin/sh
-echo "cargo $*"
-STUBEOF
-chmod +x "$STUB/cargo"
-STDOUT=$(PATH="$STUB:$PATH" bash "$REPO_ROOT/install-web.sh" 2>&1)
-EXIT=$?
+# --- An old config section (#4326) --------------------------------------------------------------
+case_begin "a [web] section with settings stops before anything runs, naming the file and line"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+old_home=$(scratch_dir)
+printf '[general]\n\n[web]\nhosts = ["a.example"]\n' > "$old_home/config.toml"
+GH_ASSETS="$ASSETS" CONDUCTOR_HOME="$old_home" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "$old_home/config.toml:3: the [web] section is now [server]"
+assert_stderr_contains "nothing has run"
+assert_stdout_not_contains "Step 1"
+if [ -e "$CALLS" ]; then fail "ran something: $(cat "$CALLS")"; fi
+GH_ASSETS="$ASSETS" CONDUCTOR_HOME="$old_home" run_release_finish --dry-run 0.9.9
 assert_exit 0
-assert_stdout_contains "cargo install --path conductor-web --bin conductor-web --locked --force"
+assert_stdout_contains "[dry-run] would stop here: error: $old_home/config.toml:3:"
+
+case_begin "an empty [web] section doesn't stop it"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+old_home=$(scratch_dir)
+printf '[web]\n\n[web.push]\nvapid_subject = "x"\n' > "$old_home/config.toml"
+GH_ASSETS="$ASSETS" CONDUCTOR_HOME="$old_home" run_release_finish 0.9.9
+assert_exit 0
+
+# --- install-cli.sh and the old server binary (#4326) -------------------------------------------
+# cargo stub: `install --list` prints $CARGO_LIST; every other call logs to $CALLS.
+IHOME=$(scratch_dir)
+mkdir -p "$IHOME/bin"
+cat > "$IHOME/bin/cargo" <<'STUBEOF'
+#!/bin/sh
+if [ "$*" = "install --list" ]; then
+  printf '%s\n' "$CARGO_LIST"
+  exit 0
+fi
+echo "cargo $*" >> "$CALLS"
+STUBEOF
+printf '#!/bin/sh\necho "conductor 0.9.9 (abc1234 x)"\n' > "$IHOME/bin/conductor"
+chmod +x "$IHOME/bin/cargo" "$IHOME/bin/conductor"
+
+run_install() {
+  local errf
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
+  CALLS=$(scratch_dir)/calls
+  export CALLS
+  STDOUT=$(PATH="$IHOME/bin:$PATH" CARGO_HOME="$IHOME" CARGO_TARGET_DIR="$IHOME/target" \
+    sh "$REPO_ROOT/install-cli.sh" "$@" 2>"$errf")
+  EXIT=$?
+  STDERR=$(cat "$errf")
+  rm -f "$errf"
+}
+
+NEW_CLI='conductor-cli v0.9.9 (/repo/conductor-cli):
+    conductor'
+
+case_begin "install-cli.sh uninstalls an installed conductor-web after the install"
+CARGO_LIST="$NEW_CLI
+conductor-web v0.42.0 (/repo/conductor-web):
+    conductor-web" run_install
+assert_exit 0
+assert_eq "cargo install --path conductor-cli --locked --force
+cargo uninstall conductor-web" "$(cat "$CALLS")" "cargo calls"
+
+case_begin "install-cli.sh without conductor-web installed uninstalls nothing"
+CARGO_LIST="$NEW_CLI" run_install
+assert_exit 0
+assert_eq "cargo install --path conductor-cli --locked --force" "$(cat "$CALLS")" "cargo calls"
+
+case_begin "install-cli.sh --web is refused before anything is installed"
+CARGO_LIST="$NEW_CLI" run_install --web
+assert_exit 2
+assert_stderr_contains "the CLI install covers the server"
+if [ -e "$CALLS" ]; then fail "cargo ran: $(cat "$CALLS")"; fi
 
 finish

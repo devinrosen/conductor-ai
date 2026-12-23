@@ -385,6 +385,7 @@ dependencies = [
  "chrono",
  "clap",
  "conductor-core",
+ "conductor-server",
  "dirs",
  "libc",
  "predicates",
@@ -444,29 +445,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "conductor-tui"
-version = "0.42.0"
-dependencies = [
- "anyhow",
- "chrono",
- "conductor-core",
- "crossterm",
- "dirs",
- "insta",
- "ratatui",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_yml",
- "tempfile",
- "toml",
- "tracing",
- "tracing-subscriber",
- "tui-textarea",
-]
-
-[[package]]
-name = "conductor-web"
+name = "conductor-server"
 version = "0.42.0"
 dependencies = [
  "anyhow",
@@ -491,6 +470,28 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "utoipa-swagger-ui",
+]
+
+[[package]]
+name = "conductor-tui"
+version = "0.42.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "conductor-core",
+ "crossterm",
+ "dirs",
+ "insta",
+ "ratatui",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yml",
+ "tempfile",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "tui-textarea",
 ]
 
 [[package]]

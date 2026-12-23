@@ -51,7 +51,7 @@ conductor-workflow   (new, standalone)
        ↑
 conductor-core       (depends on conductor-workflow)
        ↑
-conductor-cli / conductor-tui / conductor-web
+conductor-cli / conductor-tui / conductor-server
 
 comms-tracker        (new tool, also depends on conductor-workflow)
 ```

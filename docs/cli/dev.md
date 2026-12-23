@@ -9,8 +9,8 @@ Usage: conductor dev <COMMAND>
 
 Commands:
   seed       Populate the current database with realistic test fixtures
-  reinstall  Rebuild and install the CLI and TUI from this checkout, then list conductor processes that need a restart
-  processes  List registered conductor processes (MCP servers, TUI, web, foreground workflows) and flag stale ones (--json for a machine-readable list)
+  reinstall  Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
+  processes  List registered conductor processes (MCP servers, TUI, API server, foreground workflows) and flag stale ones (--json for a machine-readable list)
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -36,7 +36,7 @@ Options:
 ## conductor dev reinstall
 
 ```text
-Rebuild and install the CLI and TUI from this checkout, then list conductor processes that need a restart
+Rebuild and install the CLI (with the API server) and TUI from this checkout, then list conductor processes that need a restart
 
 Usage: conductor dev reinstall [OPTIONS]
 
@@ -46,9 +46,6 @@ Options:
 
       --force
           Reinstall even when workflow runs are active
-
-      --web
-          Also install conductor-web
 
       --path <PATH>
           Path to the conductor-ai checkout (default: git toplevel of the cwd)
@@ -60,7 +57,7 @@ Options:
 ## conductor dev processes
 
 ```text
-List registered conductor processes (MCP servers, TUI, web, foreground workflows) and flag stale ones (--json for a machine-readable list)
+List registered conductor processes (MCP servers, TUI, API server, foreground workflows) and flag stale ones (--json for a machine-readable list)
 
 Usage: conductor dev processes [OPTIONS]
 

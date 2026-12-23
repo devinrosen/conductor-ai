@@ -1,8 +1,8 @@
-# Web API routes
+# API routes
 
 <!-- Generated from the route code: don't edit. Run `cargo run --bin gen-api-docs` instead. -->
 
-The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.json](openapi.json). Both files are generated with `cargo run --bin gen-api-docs`.
+The routes of `conductor server run`. Parameters, bodies and errors are in [openapi.json](openapi.json). Both files are generated with `cargo run --bin gen-api-docs`.
 
 - **No login:** anyone who can reach the server's port can call the API. By default the server listens on 127.0.0.1 only.
 - **Localhost only:** the route refuses a request whose connection comes from another machine. A proxy on the same machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.

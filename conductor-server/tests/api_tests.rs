@@ -13,12 +13,12 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
-use conductor_web::api_docs::LOCALHOST_ONLY;
-use conductor_web::checks::with_checks;
-use conductor_web::fallback::app_router;
-use conductor_web::openapi::ApiDoc;
-use conductor_web::state::AppState;
-use conductor_web::{pool_assignments, pools};
+use conductor_server::api_docs::LOCALHOST_ONLY;
+use conductor_server::checks::with_checks;
+use conductor_server::fallback::app_router;
+use conductor_server::openapi::ApiDoc;
+use conductor_server::state::AppState;
+use conductor_server::{pool_assignments, pools};
 
 /// Spawn a test server on a random port and return the base URL.
 async fn spawn_test_server() -> String {
@@ -66,7 +66,7 @@ impl TestServer {
         Self::spawn_inner(|_| {}, Some(token.to_string()), &[]).await
     }
 
-    /// A test server that also answers for `hosts`, as for `[web] hosts`.
+    /// A test server that also answers for `hosts`, as for `[server] hosts`.
     async fn spawn_with_hosts(hosts: &[&str]) -> Self {
         Self::spawn_inner(|_| {}, None, hosts).await
     }
@@ -675,7 +675,7 @@ async fn contract_health() {
     );
     assert_eq!(body["status"], "ok");
     assert_eq!(body["release"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(body["api"], conductor_web::routes::health::API_LEVEL);
+    assert_eq!(body["api"], conductor_server::routes::health::API_LEVEL);
     // `version` stays the git SHA, not the release version.
     assert_eq!(body["version"], conductor_core::build_info::get().git_sha);
     assert_ne!(body["version"], body["release"]);
@@ -3157,7 +3157,7 @@ async fn a_foreign_host_is_refused_on_every_route() {
             assert_eq!(body["code"], "foreign_host", "{case}: {body}");
             let message = body["message"].as_str().unwrap();
             assert!(message.contains("evil.example"), "{case}: {message}");
-            assert!(message.contains("`[web] hosts`"), "{case}: {message}");
+            assert!(message.contains("`[server] hosts`"), "{case}: {message}");
         }
     }
 }

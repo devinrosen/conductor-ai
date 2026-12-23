@@ -27,6 +27,7 @@ test = false
 
 [dependencies]
 conductor-core = { path = "../conductor-core" }
+conductor-server = { path = "../conductor-server" }
 clap = { version = "4", features = ["derive"] }
 anstream = "1"
 anstyle = "1"
