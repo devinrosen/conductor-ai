@@ -1,0 +1,19 @@
+﻿2026-12-23T02:35:36.8163358Z Current runner version: '2.338.2'
+2026-12-23T02:35:36.8545493Z Complete job name: Test
+2026-12-23T02:35:36.9398751Z ##[group]Run echo "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/2, 2/2): $HALVES"
+2026-12-23T02:35:36.9399824Z [36;1mecho "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/2, 2/2): $HALVES"[0m
+2026-12-23T02:35:36.9400575Z [36;1mok() { [ "$1" = success ] || [ "$1" = skipped ]; }[0m
+2026-12-23T02:35:36.9401615Z [36;1m[ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }[0m
+2026-12-23T02:35:36.9402425Z [36;1m[ "$BUILD" = success ] || { echo "Test Build did not succeed"; exit 1; }[0m
+2026-12-23T02:35:36.9403214Z [36;1mok "$HALVES" || { echo "a test partition failed or was cancelled"; exit 1; }[0m
+2026-12-23T02:35:38.5571965Z shell: /usr/bin/bash -e {0}
+2026-12-23T02:35:38.5573158Z env:
+2026-12-23T02:35:38.5573917Z   CARGO_TERM_COLOR: always
+2026-12-23T02:35:38.5574760Z   CHANGES: success
+2026-12-23T02:35:38.5575799Z   BUILD: failure
+2026-12-23T02:35:38.5576607Z   HALVES: skipped
+2026-12-23T02:35:38.5577378Z ##[endgroup]
+2026-12-23T02:35:38.5758226Z Detect Changes: success, Test Build: failure, Test (1/2, 2/2): skipped
+2026-12-23T02:35:38.5760126Z Test Build did not succeed
+2026-12-23T02:35:38.5776467Z ##[error]Process completed with exit code 1.
+2026-12-23T02:35:38.5936851Z Cleaning up orphan processes

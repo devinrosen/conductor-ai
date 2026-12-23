@@ -37,6 +37,10 @@ source "$(dirname "$0")/lib.sh"
 #                 rules.calls written: one line per call (#4269)
 #   protection.json  the classic protection's required_status_checks (default: a 404, not
 #                 protected); protection_fail makes it fail with a 403
+#   run.json, jobs.json, jobs.2.json, job.log  the Actions run behind a failing check, its jobs in
+#                 attempts 1 and 2 and every job's log (lib-ci-rerun.sh, #4304; without run.json
+#                 the calls fail). actions.calls written: one line per such call
+#   reruns        written: the arguments of each `gh run rerun`, which moves run.json to attempt 2
 #   closed        written: one line per `gh issue close`
 #   norepo        written: one line per call (but `repo view`, and a `gh api` whose path names
 #                 the repo) that came without --repo
@@ -110,8 +114,22 @@ case "$1 $2" in
     [ -f "$d/$f.err" ] && cat "$d/$f.err" >&2
     exit "$(cat "$d/$f.rc" 2>/dev/null || echo 0)" ;;
   "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
+  "run rerun")
+    echo "$*" >> "$d/reruns"
+    jq '.run_attempt = 2' "$d/run.json" > "$d/run.new" && mv "$d/run.new" "$d/run.json"
+    exit 0 ;;
+  "api --allow-escape-sequences") echo "$*" >> "$d/actions.calls"; cat "$d/job.log"; exit $? ;;
   "api repos/"*)
     case "$2" in
+      */actions/runs/*|*/check-runs/*)
+        echo "$*" >> "$d/actions.calls"
+        case "$2" in
+          */check-runs/*) echo '[]' ;;
+          */attempts/1/jobs*) cat "$d/jobs.json" ;;
+          */jobs*) if [ "$(jq -r '.run_attempt' "$d/run.json")" = 1 ]; then cat "$d/jobs.json"; else cat "$d/jobs.2.json"; fi ;;
+          *) cat "$d/run.json" ;;
+        esac
+        exit $? ;;
       */protection/required_status_checks)
         [ -f "$d/protection_fail" ] && { echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1; }
         [ -f "$d/protection.json" ] || { echo '{"message":"Branch not protected"}'; echo "gh: Branch not protected (HTTP 404)" >&2; exit 1; }
@@ -2681,6 +2699,81 @@ assert_stderr_contains '[ci] pr_checks in .conductor/pipeline.toml on origin/rel
 assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_slept
 
+# infra_case [LOG_LINE] — new_case with the required check Test failing on an Actions job whose log
+# has this line (default: a broken download). FAIL_1 and FAIL_2 are that check in attempts 1 and 2.
+infra_case() {
+  new_case
+  jq -nc --arg h "$head" '{id: 5, run_attempt: 1, status: "completed", head_sha: $h, path: ".github/workflows/ci.yml"}' > "$stub/run.json"
+  echo '{"jobs":[{"id":51,"name":"Test","status":"completed","conclusion":"failure","steps":[]}]}' > "$stub/jobs.json"
+  echo '{"jobs":[{"id":52,"name":"Test","status":"completed","conclusion":"failure","steps":[]}]}' > "$stub/jobs.2.json"
+  echo "2026-01-02T10:00:15.0000000Z ${1:-curl: (56) Recv failure: Connection reset by peer}" > "$stub/job.log"
+  FAIL_1='[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail","link":"https://github.com/o/r/actions/runs/5/job/51"}]'
+  FAIL_2='[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail","link":"https://github.com/o/r/actions/runs/5/job/52"}]'
+  seq 0 "$FAIL_1" 1
+}
+reruns() { if [ -f "$stub/reruns" ]; then wc -l < "$stub/reruns" | tr -d ' '; else echo 0; fi; }
+
+case_begin "ready: a check that failed on an infrastructure error is rerun: checks_pending (#4304)"
+infra_case
+run_ready
+assert_exit 0
+assert_marker checks_pending
+assert_eq "1" "$(reruns)" "reruns"
+assert_jq '.required_checks == "Clippy,Test"'
+assert_context_contains "waiting for required checks: Test"
+assert_context_contains "reran the failed jobs of CI run 5 once after an infrastructure error: Test failed with"
+
+case_begin "ready: a rerun with WAIT_FOR_CHECKS=false: waits for the checks itself, then goes on (#4304)"
+infra_case
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+seq 2 "$ALL_PASS"
+echo 0 > "$stub/clock"
+run_ready WAIT_FOR_CHECKS=false FAKE_CLOCK="$stub/clock" POLL_INTERVAL=1
+assert_exit 0
+assert_marker pr_ready
+assert_no_marker checks_green
+assert_eq "1" "$(reruns)" "reruns"
+assert_eq "3" "$(cat "$stub/checks.n")" "reads"
+assert_context_contains "reran the failed jobs of CI run 5 once"
+
+case_begin "ready: that rerun fails too: refused with the suffix (#4304)"
+infra_case
+seq 1 "$FAIL_2" 1
+echo 0 > "$stub/clock"
+run_ready WAIT_FOR_CHECKS=false FAKE_CLOCK="$stub/clock" POLL_INTERVAL=1
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required check failing on ${head:0:7}: Test (rerun once after an infrastructure error)"
+assert_eq "1" "$(reruns)" "reruns"
+assert_eq "" "$STDOUT" "stdout"
+
+case_begin "ready: a run already rerun after an infrastructure error: refused with the suffix (#4304)"
+infra_case
+jq -c '.run_attempt = 2' "$stub/run.json" > "$stub/run.new" && mv "$stub/run.new" "$stub/run.json"
+seq 0 "$FAIL_2" 1
+run_ready
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "required check failing: Test (rerun once after an infrastructure error)"
+assert_eq "0" "$(reruns)" "reruns"
+
+case_begin "ready: a real failure is refused as before, with no rerun (#4304)"
+infra_case "error: could not compile x"
+run_ready
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "FLOW_STOP: not merged: required check failing: Test"
+case "$STDERR" in *"rerun once"*) fail "a suffix without a rerun: $STDERR" ;; esac
+assert_eq "0" "$(reruns)" "reruns"
+
+case_begin "ready: a dry run reads no Actions job and reruns nothing (#4304)"
+infra_case
+run_ready DRY_RUN=true
+assert_exit 1
+assert_stderr_contains "required check failing: Test"
+assert_eq "0" "$(reruns)" "reruns"
+[ ! -f "$stub/actions.calls" ] || fail "calls: $(cat "$stub/actions.calls")"
+
 case_begin "wait: pending, then pass: checks_green"
 new_case
 seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
@@ -4479,7 +4572,7 @@ for f in .conductor/verify-recipe.md .conductor/agents/verify-acceptance.md .con
   .conductor/scripts/post-verification.sh .conductor/scripts/lib-criteria.sh .conductor/scripts/merge-gate.sh \
   .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf .conductor/workflows/prepare-merge.wf \
   .conductor/workflows/merge-prepared.wf .conductor/scripts/record-prepared.sh .conductor/verify.toml \
-  .conductor/scripts/lib-path.sh .conductor/scripts/lib-pr-checks.sh .github/workflows/ci.yml; do
+  .conductor/scripts/lib-path.sh .conductor/scripts/lib-pr-checks.sh .conductor/scripts/lib-ci-rerun.sh .github/workflows/ci.yml; do
   sync_case
   commit_file "$repo" "$f" weaker "fix: $f"
   run_fix check PRIOR_OUTPUT="$FIXED_OUT"

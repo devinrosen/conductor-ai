@@ -13,7 +13,9 @@ path = "src/bin/gen_api_docs.rs"
 [dependencies]
 conductor-core = { path = "../conductor-core", features = ["openapi"] }
 utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "9", features = ["axum"] }
+# `vendored` takes Swagger UI from a crate; without it the build script downloads it (#4304).
+# `debug-embed` puts its files in debug builds too: CI runs the tests on another machine than built them.
+utoipa-swagger-ui = { version = "9", features = ["axum", "debug-embed", "vendored"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

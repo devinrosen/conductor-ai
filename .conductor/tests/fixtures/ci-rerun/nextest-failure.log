@@ -1,0 +1,35 @@
+﻿2026-12-23T05:29:23.3514328Z Current runner version: '2.338.2'
+2026-12-23T05:31:30.5664201Z [32;1m        PASS[0m [   0.208s] (1181/3378) [35;1mconductor-core[0m [36mqueue::base_check::tests[0m[36m::[0m[34;1ma_command_that_outlives_its_timeout_is_killed[0m
+2026-12-23T05:31:30.5937948Z [32;1m        PASS[0m [   0.027s] (1182/3378) [35;1mconductor-core[0m [36mqueue::base_check::tests[0m[36m::[0m[34;1ma_command_within_its_timeout_returns_its_stdout[0m
+2026-12-23T05:31:30.6010104Z [32;1m        PASS[0m [   0.252s] (1183/3378) [35;1mconductor-core[0m [36mqueue::base_check::tests[0m[36m::[0m[34;1ma_clean_merge_without_verify_toml_is_pushed_with_no_build[0m
+2026-12-23T05:31:30.6817711Z [31;1m        FAIL[0m [   0.511s] (1184/3378) [35;1mconductor-core[0m [36mprocess_group::tests[0m[36m::[0m[34;1ma_group_that_ignores_the_signal_is_killed_after_the_grace[0m
+2026-12-23T05:31:30.6819034Z [31;1m [0m [31;1mstdout[0m [31;1m───[0m
+2026-12-23T05:31:30.6819938Z 
+2026-12-23T05:31:30.6820252Z     running 1 test
+2026-12-23T05:31:30.6820987Z     test process_group::tests::a_group_that_ignores_the_signal_is_killed_after_the_grace ... FAILED
+2026-12-23T05:31:30.6821628Z 
+2026-12-23T05:31:30.6821889Z     failures:
+2026-12-23T05:31:30.6822196Z 
+2026-12-23T05:31:30.6822444Z     failures:
+2026-12-23T05:31:30.6823029Z         process_group::tests::a_group_that_ignores_the_signal_is_killed_after_the_grace
+2026-12-23T05:31:30.6823596Z 
+2026-12-23T05:31:30.6824116Z     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4626 filtered out; finished in 0.50s
+2026-12-23T05:31:30.6824936Z     [0m
+2026-12-23T05:31:30.6825493Z [31;1m [0m [31;1mstderr[0m [31;1m───[0m
+2026-12-23T05:31:30.6825935Z 
+2026-12-23T05:31:30.6826954Z     [0m[31;1mthread 'process_group::tests::a_group_that_ignores_the_signal_is_killed_after_the_grace' (7598) panicked at conductor-core/src/process_group.rs:93:9:[0m
+2026-12-23T05:31:30.6828064Z     [31;1mnothing is left in the group[0m
+2026-12-23T05:31:30.6828847Z     note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+2026-12-23T05:31:30.6829628Z 
+2026-12-23T05:31:30.6830390Z [31;1m  Cancelling[0m due to [31;1mtest failure[0m: [1m3[0m tests still running
+2026-12-23T05:31:30.7637032Z [32;1m        PASS[0m [   0.163s] (1185/3378) [35;1mconductor-core[0m [36mqueue::base_check::tests[0m[36m::[0m[34;1ma_dirty_worktree_is_skipped[0m
+2026-12-23T05:31:30.8428166Z [32;1m        PASS[0m [   0.249s] (1186/3378) [35;1mconductor-core[0m [36mqueue::base_check::tests[0m[36m::[0m[34;1ma_conflict_is_reported_with_the_files_and_leaves_the_branch[0m
+2026-12-23T05:31:30.9666946Z [32;1m        PASS[0m [   2.061s] (1187/3378) [35;1mconductor-core[0m [36mpipeline::verify_run::tests[0m[36m::[0m[34;1ma_background_process_holding_the_output_doesnt_hang_the_run[0m
+2026-12-23T05:31:30.9668522Z ────────────
+2026-12-23T05:31:30.9669483Z [31;1m     Summary[0m [  73.526s] [1m1187[0m/[1m3378[0m tests run: [1m1186[0m [32;1mpassed[0m, [1m1[0m [31;1mfailed[0m, [1m3328[0m [33;1mskipped[0m
+2026-12-23T05:31:30.9671254Z [31;1m        FAIL[0m [   0.511s] (1184/3378) [35;1mconductor-core[0m [36mprocess_group::tests[0m[36m::[0m[34;1ma_group_that_ignores_the_signal_is_killed_after_the_grace[0m
+2026-12-23T05:31:30.9672863Z [33;1mwarning[0m: [1m2191[0m/[1m3378[0m tests were not run due to [33;1mtest failure[0m (run with [1m--no-fail-fast[0m to run all tests, or run with [1m--max-fail[0m)
+2026-12-23T05:31:32.0555693Z [31;1merror[0m: test run failed
+2026-12-23T05:31:32.0584945Z ##[error]Process completed with exit code 100.
+2026-12-23T05:31:32.0682648Z Post job cleanup.
+2026-12-23T05:31:32.2654342Z Cleaning up orphan processes
