@@ -368,7 +368,16 @@ async fn runkons_changes_of_the_queue_are_served() {
     let path = server.item_path(fx::FAILED, "/after");
     let held = server.change("POST", &path, json!({"other": ready})).await;
     let item = &held["item"];
-    assert_eq!(item, &server.item(fx::FAILED).await);
+    // On Linux the answer's time has nanoseconds, and the stored one has microseconds.
+    let mut answered = item.clone();
+    let mut stored = server.item(fx::FAILED).await;
+    let [answered_since, stored_since] = [&mut answered, &mut stored].map(|item| {
+        let since = item["after"]["since"].take();
+        let since = chrono::DateTime::parse_from_rfc3339(since.as_str().unwrap()).unwrap();
+        since.timestamp_micros()
+    });
+    assert_eq!(answered_since, stored_since);
+    assert_eq!(answered, stored);
     assert!(item["park"].is_null(), "{item}");
     assert_eq!(item["detail"]["waiting_after"]["item_id"], ready, "{item}");
 
