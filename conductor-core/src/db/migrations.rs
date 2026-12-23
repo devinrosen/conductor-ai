@@ -337,34 +337,48 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_runkon_flow_schema_9(conn)
 }
 
-/// Migration 110: what runkon-flow's schema version 9 adds to the workflow tables (#4286), the
-/// `workflow_run_waits` table. Conductor had one of that name since migration 104, in another
-/// shape, so it is rebuilt with its rows, and its usage-limit waits, which runkon-flow doesn't
-/// know, move to `conductor_usage_waits`. It also records flow schema 9, as 109 does 8. One
-/// transaction that checks the version again, as 108. A table already in the new shape is kept,
-/// and only what is missing is added. Only a partial schema (in a test) lacks `workflow_runs`.
-fn add_runkon_flow_schema_9(conn: &Connection) -> Result<()> {
-    if read_schema_version(conn)? >= 110 {
+/// Runs `body` as the migration to `version` of the workflow tables: one transaction that
+/// checks the version again, as another process may have the database open, and records the
+/// version at its end.
+fn apply_flow_migration(
+    conn: &Connection,
+    version: u32,
+    body: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    if read_schema_version(conn)? >= version {
         return Ok(());
     }
     let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < 110 {
-        if table_exists(&tx, "workflow_runs")? {
-            let sql = include_str!("migrations/110_runkon_flow_schema_9.sql");
-            if column_exists(&tx, "workflow_run_waits", "workflow_run_id")? {
-                tx.execute_batch(sql)?;
-            } else {
-                tx.execute_batch(&without_old_shape_parts(sql))?;
-            }
-        }
-        bump_version(&tx, 110)?;
+    if read_schema_version(&tx)? < version {
+        body(&tx)?;
+        bump_version(&tx, version)?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// The SQL of migration 110 without the parts between its `<old shape>` markers, which move the
-/// rows of the table as migration 104 made it.
+/// Migration 110: what runkon-flow's schema version 9 adds to the workflow tables (#4286), the
+/// `workflow_run_waits` table. Conductor had one of that name since migration 104, in another
+/// shape, so it is rebuilt with its rows, and its usage-limit waits, which runkon-flow doesn't
+/// know, move to `conductor_usage_waits`. It also records flow schema 9, as 109 does 8. A table
+/// already in the new shape is kept, and only what is missing is added. Only a partial schema
+/// (in a test) lacks `workflow_runs`.
+fn add_runkon_flow_schema_9(conn: &Connection) -> Result<()> {
+    apply_flow_migration(conn, 110, |tx| {
+        if table_exists(tx, "workflow_runs")? {
+            let sql = include_str!("migrations/110_runkon_flow_schema_9.sql");
+            if column_exists(tx, "workflow_run_waits", "workflow_run_id")? {
+                tx.execute_batch(sql)?;
+            } else {
+                tx.execute_batch(&without_old_shape_parts(sql))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The SQL of migrations 104 and 110 without the parts between their `<old shape>` markers, which
+/// make or move the table `workflow_run_waits` as migration 104 made it.
 fn without_old_shape_parts(sql: &str) -> String {
     let mut kept = String::new();
     let mut in_old_shape = false;
@@ -389,18 +403,12 @@ fn without_old_shape_parts(sql: &str) -> String {
 /// checks the version again, as 108. Every statement is `IF NOT EXISTS` or `OR IGNORE`, so a
 /// half-applied run finishes. Only a partial schema (in a test) lacks `workflow_runs`.
 fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
-    if read_schema_version(conn)? >= 109 {
-        return Ok(());
-    }
-    let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < 109 {
-        if table_exists(&tx, "workflow_runs")? {
+    apply_flow_migration(conn, 109, |tx| {
+        if table_exists(tx, "workflow_runs")? {
             tx.execute_batch(include_str!("migrations/109_runkon_flow_schema_8.sql"))?;
         }
-        bump_version(&tx, 109)?;
-    }
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Migration 108: what runkon-flow's schema versions 4 to 7 add to the workflow tables (#4100).
@@ -410,18 +418,14 @@ fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
 /// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables or
 /// the columns the indexes are on.
 fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
-    if read_schema_version(conn)? >= 108 {
-        return Ok(());
-    }
-    let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < 108 {
+    apply_flow_migration(conn, 108, |tx| {
         let sql = include_str!("migrations/108_runkon_flow_schema_7.sql");
-        if table_exists(&tx, "workflow_run_steps")? {
-            add_missing_columns(&tx, "workflow_run_steps", sql)?;
+        if table_exists(tx, "workflow_run_steps")? {
+            add_missing_columns(tx, "workflow_run_steps", sql)?;
         }
         let mut indexable = true;
         for column in ["workflow_name", "parent_workflow_run_id", "status"] {
-            indexable &= column_exists(&tx, "workflow_runs", column)?;
+            indexable &= column_exists(tx, "workflow_runs", column)?;
         }
         if indexable {
             let indexes: Vec<&str> = sql
@@ -431,11 +435,9 @@ fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
             tx.execute_batch(&indexes.join("\n"))?;
         }
         // runkon_wake, which the pool or queue migration may have made already.
-        runkon_pool::create_wake_table(&tx)?;
-        bump_version(&tx, 108)?;
-    }
-    tx.commit()?;
-    Ok(())
+        runkon_pool::create_wake_table(tx)?;
+        Ok(())
+    })
 }
 
 /// Migration 107: drop the queue tables of 0.34 (#4033). One transaction that checks the version
@@ -1971,11 +1973,7 @@ fn run_to_106(conn: &Connection) -> Result<()> {
                     let mut creates = creates.join("\n");
                     // A table that migration 110 rebuilt has its own columns and indexes.
                     if column_exists(&tx, "workflow_run_waits", "run_id")? {
-                        let kept: Vec<&str> = creates
-                            .split(';')
-                            .filter(|statement| !statement.contains("workflow_run_waits"))
-                            .collect();
-                        creates = kept.join(";");
+                        creates = without_old_shape_parts(&creates);
                     }
                     tx.execute_batch(&creates)?;
                     crate::workflow::run_figures::backfill(&tx, chrono::Utc::now())?;

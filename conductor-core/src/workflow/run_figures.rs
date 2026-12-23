@@ -79,25 +79,33 @@ pub(crate) fn open_usage_wait(conn: &Connection, run_id: &str, started_at: &str)
     Ok(())
 }
 
-/// End the open usage-limit pause of `run_id`.
-pub(crate) fn close_usage_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
+/// End the open waits of `run_id` in `table` (of `kind`, when it has one) as of `now`.
+fn close_open_waits(
+    conn: &Connection,
+    table: &str,
+    kind_filter: &str,
+    run_id: &str,
+    now: &str,
+) -> Result<()> {
     conn.execute(
-        "UPDATE conductor_usage_waits SET ended_at = :now \
-         WHERE run_id = :run AND ended_at IS NULL",
+        &format!(
+            "UPDATE {table} SET ended_at = :now \
+             WHERE run_id = :run {kind_filter} AND ended_at IS NULL"
+        ),
         named_params! { ":now": now, ":run": run_id },
     )?;
     Ok(())
 }
 
+/// End the open usage-limit pause of `run_id`.
+pub(crate) fn close_usage_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
+    close_open_waits(conn, "conductor_usage_waits", "", run_id, now)
+}
+
 /// End the open waits of `run_id` for a pool place, as runkon's store does in each of its own
 /// run-status writes. Only that store opens them.
 pub(crate) fn close_pool_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE workflow_run_waits SET ended_at = :now \
-         WHERE run_id = :run AND kind = 'pool' AND ended_at IS NULL",
-        named_params! { ":now": now, ":run": run_id },
-    )?;
-    Ok(())
+    close_open_waits(conn, "workflow_run_waits", "AND kind = 'pool'", run_id, now)
 }
 
 /// Record the gap from the end of `run_id` to `now`, as runkon's `reopen_ended_run_at` does. For
