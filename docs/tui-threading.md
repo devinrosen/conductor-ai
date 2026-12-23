@@ -64,33 +64,30 @@ Rendering only happens when the `dirty` flag is set by `app.update()`.
 
 ## Diagram 2 — DB poll throttle tiers
 
-The `spawn_db_poller` thread runs a full DB snapshot every **5 seconds**, but several
-sub-operations inside `poll_data()` are further throttled with static `AtomicI64`
-timestamps to avoid hammering local and remote resources on every tick.
+The `spawn_db_poller` thread wakes every **5 seconds**. Its `DataPoller` keeps one
+connection and loads the dashboard data only when something changed: `PRAGMA data_version`
+(another connection committed), the connection's own `total_changes()`, or the selected
+worktree. It also loads when the last load is `MAX_DATA_STALENESS` (60 s) old, so
+clock-dependent fields such as time-left estimates don't freeze. Each workflow's history
+for the estimates is cached until `data_version` changes.
 
 ```mermaid
 graph TD
-    A["poll_data() called\nevery 5s"] --> B["Full DB snapshot\n→ Action::DataRefreshed\nevery tick"]
-
-    A --> C{"LAST_REAP\n≥ 30s ago?"}
+    A["tick every 5s"] --> S["spool drain"]
+    A --> C{"last reap\n≥ 30s ago?"}
     C -- yes --> D["reap_orphaned_runs()\ndismiss_expired_feedback_requests()\nreap_stale_worktrees()\ncleanup_merged_worktrees()\nrecover_stuck_steps()\nreap_orphaned_workflow_runs()\nreap_finalization_stuck_workflow_runs()"]
     C -- no --> E["skip"]
-
-    D --> F{"LAST_DANGLING_REAP\n≥ 300s ago?"}
-    F -- yes --> G["reap_dangling_all()\n(gh pr list subprocess\nper candidate)"]
-    F -- no --> H["skip"]
-
-    A --> I{"LAST_REFRESH\n≥ 60s ago?"}
-    I -- yes --> J["refresh_last_commit_all()\nper repo (git subprocess)"]
-    I -- no --> K["skip"]
+    A --> V{"data_version, own writes\nor worktree changed,\nor last load ≥ 60s ago?"}
+    V -- yes --> B["load → Action::DataRefreshed"]
+    V -- no --> N["no queries, nothing sent"]
+    A --> T["transcript ingest, session-idle\nand gate/feedback notifiers\n(every tick)"]
 ```
 
 | Constant | Interval | What runs |
 |---|---|---|
-| _(outer tick)_ | 5s | Full DB snapshot → `DataRefreshed` |
-| `LAST_REAP` | 30s | Orphan reaping, stale worktree cleanup, stuck step recovery |
-| `LAST_REFRESH` | 60s | `last_commit_at` refresh via git subprocess |
-| `LAST_DANGLING_REAP` | 300s | `reap_dangling_all()` — `gh pr list` per candidate |
+| _(outer tick)_ | 5s | Spool drain, transcript ingest, notifiers; a load when something changed |
+| `MAX_DATA_STALENESS` | 60s | A load even when nothing changed |
+| `REAP_INTERVAL_SECS` | 30s | Orphan reaping, stale worktree cleanup, stuck step recovery |
 | `TICKET_SYNC_STALE_SECS` | 300s | Ticket sync staleness guard — skip if recently synced |
 
 ---
