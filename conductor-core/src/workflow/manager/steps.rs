@@ -449,6 +449,12 @@ pub fn supersede_waiting_gates(conn: &Connection, workflow_run_id: &str) -> Resu
     )?)
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const PREDECESSOR_COMPLETED_SQL: &str = "SELECT 1 FROM workflow_run_steps \
+     WHERE workflow_run_id = :wrid AND position = :pos \
+     AND +status = 'completed' LIMIT 1";
+
 pub fn predecessor_completed(
     conn: &Connection,
     workflow_run_id: &str,
@@ -457,11 +463,7 @@ pub fn predecessor_completed(
     if position == 0 {
         return Ok(true);
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT 1 FROM workflow_run_steps \
-             WHERE workflow_run_id = :wrid AND position = :pos \
-             AND status = 'completed' LIMIT 1",
-    )?;
+    let mut stmt = conn.prepare_cached(PREDECESSOR_COMPLETED_SQL)?;
     let exists = stmt
         .exists(named_params![
             ":wrid": workflow_run_id,
@@ -938,5 +940,11 @@ mod tests {
             step_usage(&conn, &step_id),
             (None, None, None, None, None, None, None)
         );
+    }
+
+    #[test]
+    fn the_predecessor_is_looked_up_by_run() {
+        let conn = test_helpers::setup_db();
+        test_helpers::assert_steps_looked_up_by_run(&conn, PREDECESSOR_COMPLETED_SQL);
     }
 }
