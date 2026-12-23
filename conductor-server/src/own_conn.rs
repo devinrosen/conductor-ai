@@ -86,10 +86,17 @@ mod tests {
         let (_d, path) = db();
         let (mut slot, mut state) = (None, None);
         for expected in 1..=2u32 {
-            let n = tick(&mut slot, &mut state, &path, "t", || 0u32, |_c, s| {
-                *s += 1;
-                *s
-            })
+            let n = tick(
+                &mut slot,
+                &mut state,
+                &path,
+                "t",
+                || 0u32,
+                |_c, s| {
+                    *s += 1;
+                    *s
+                },
+            )
             .await;
             assert_eq!(n, Some(expected));
             assert!(slot.is_some());
@@ -101,9 +108,14 @@ mod tests {
         let (_d, path) = db();
         let (mut slot, mut state) = (None, None);
         tick(&mut slot, &mut state, &path, "t", || 5u32, |_c, s| *s += 1).await;
-        let out: Option<()> = tick(&mut slot, &mut state, &path, "t", || 5u32, |_c, _s| {
-            panic!("boom")
-        })
+        let out: Option<()> = tick(
+            &mut slot,
+            &mut state,
+            &path,
+            "t",
+            || 5u32,
+            |_c, _s| panic!("boom"),
+        )
         .await;
         assert!(out.is_none());
         assert!(slot.is_none() && state.is_none());
