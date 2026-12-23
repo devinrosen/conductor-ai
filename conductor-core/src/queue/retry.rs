@@ -444,7 +444,8 @@ fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
     let mut options = Vec::new();
     if item.state == QueueState::Parked {
         if let Some(step) = resume_step(conn, item)? {
-            let what = format!("Resumes the run from step {step}. Earlier finished steps are kept.");
+            let what =
+                format!("Resumes the run from step {step}. Earlier finished steps are kept.");
             options.push(RetryOption::new(RetryAction::Resume, Some(step), what));
         }
     }

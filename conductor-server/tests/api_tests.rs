@@ -2860,7 +2860,13 @@ async fn documented_queue_errors_match_the_server() {
             415,
             "unsupported_media_type",
         ),
-        ("post", RETRY, post(&retry, json!({})), 404, "item_not_found"),
+        (
+            "post",
+            RETRY,
+            post(&retry, json!({})),
+            404,
+            "item_not_found",
+        ),
         ("put", PAUSE, put(PAUSE, far), 422, "invalid_pause"),
         (
             "delete",

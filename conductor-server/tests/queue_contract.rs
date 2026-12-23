@@ -395,7 +395,9 @@ async fn runkons_changes_of_the_queue_are_served() {
     assert!(queue::read_pause(&server.conn).unwrap().is_none());
 
     let runner = |change: &str| format!("/api/queue/runner/{change}");
-    server.change("POST", &runner("drop-holds"), json!({})).await;
+    server
+        .change("POST", &runner("drop-holds"), json!({}))
+        .await;
     server.change("POST", &runner("stop"), json!({})).await;
     let path = runner("cancel-stop");
     let kept = server.change("POST", &path, json!({})).await;
@@ -408,7 +410,8 @@ async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
     let id = |label: &str| server.fixture.item(label);
     let unknown = conductor_core::new_id();
     let ticket = json!({"repo": "alpha", "ticket": fx::UNQUEUED[1], "base": "main"});
-    let items = |labels: &[&str]| json!({"items": labels.iter().map(|l| id(l)).collect::<Vec<_>>()});
+    let items =
+        |labels: &[&str]| json!({"items": labels.iter().map(|l| id(l)).collect::<Vec<_>>()});
 
     let (add, moves, remove) = ("/api/queue", "/api/queue/move", "/api/queue/remove");
     let typo = json!({"items": [{"repo": "alpha", "ticket": "1", "typo": 1}]});
@@ -623,7 +626,12 @@ async fn refused_retries() {
         case("close-as-fixed-unavailable", fx::FAILED, close, 409),
         Refused {
             peer: OTHER_MACHINE,
-            ..case("close-as-fixed-not-localhost", fx::ALREADY_FIXED, close, 403)
+            ..case(
+                "close-as-fixed-not-localhost",
+                fx::ALREADY_FIXED,
+                close,
+                403,
+            )
         },
     ];
     let mut goldens = goldens();
@@ -646,7 +654,10 @@ async fn refused_retries() {
         assert_eq!(status, case.status, "{}: {body}", case.golden);
         goldens.check(
             case.golden,
-            &format!("POST /api/queue/{{item_id}}/{} ({})", case.change, case.golden),
+            &format!(
+                "POST /api/queue/{{item_id}}/{} ({})",
+                case.change, case.golden
+            ),
             &json!({"status": status, "body": body}),
         );
         assert_eq!(stored(&server.conn), before, "{}", case.golden);

@@ -11,8 +11,8 @@ use crate::queue::runner::{
 use crate::queue::{
     approve_item, clear, clear_fixing, edit_item, find_item, get_item, hold_item, list_items,
     mark_fixing, needs_person, park_item, parking, recommended_command, refresh, remove_item,
-    retry_item, retry_item_after, retry_item_by_id, retry_plan, set_sign_off, set_state,
-    snapshot, status_json, AlreadyFixed, IssueCloser, QueueStatusItem, RetryAction, RetryOutcome,
+    retry_item, retry_item_after, retry_item_by_id, retry_plan, set_sign_off, set_state, snapshot,
+    status_json, AlreadyFixed, IssueCloser, QueueStatusItem, RetryAction, RetryOutcome,
     RetryRequest, RunnerStatus, StatusEntry,
 };
 use crate::waits::{PersonRequestKind, ResourceWait, Wait};

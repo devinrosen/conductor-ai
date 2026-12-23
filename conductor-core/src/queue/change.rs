@@ -277,7 +277,9 @@ fn remove_all(conn: &Connection, items: &[QueueItem]) -> Result<()> {
     let in_flight = items_of(&error).first().map(|id| id.to_string());
     Err(match (code, in_flight) {
         // Read again: a runner may have started it since.
-        (Some(RefusalCode::ItemInFlight), Some(id)) => in_flight_error(conn, &get_item(conn, &id)?)?,
+        (Some(RefusalCode::ItemInFlight), Some(id)) => {
+            in_flight_error(conn, &get_item(conn, &id)?)?
+        }
         (Some(RefusalCode::ChangedMeanwhile), _) => kept_changing(),
         _ => in_words(error),
     })
@@ -483,7 +485,9 @@ fn not_retried(
             };
             refusal(
                 RetryRefusalReason::Changed,
-                format!("{label} changed while it was being retried; check the queue again.{closed}"),
+                format!(
+                    "{label} changed while it was being retried; check the queue again.{closed}"
+                ),
             )
         }
         _ => in_words(error),

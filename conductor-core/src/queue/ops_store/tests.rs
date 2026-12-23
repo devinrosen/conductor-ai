@@ -144,7 +144,10 @@ fn a_merge_retry_prepares_again_only_an_item_that_prepares() {
 fn a_not_ready_ticket_is_checked_again() {
     let conn = create_test_conn();
     let id = failed(&conn, ParkedFrom::Run);
-    edit_item(&conn, &id, |item| item.check = Some(check(CheckState::Held))).unwrap();
+    edit_item(&conn, &id, |item| {
+        item.check = Some(check(CheckState::Held))
+    })
+    .unwrap();
 
     let (conn, done) = retry(conn, &id, None);
     done.unwrap();

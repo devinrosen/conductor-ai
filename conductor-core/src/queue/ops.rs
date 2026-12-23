@@ -887,7 +887,9 @@ fn resolve_add(
     if finished_item(conn, &ticket.id).map_err(refused)? {
         return Err(Refusal::new(
             RefusalCode::NotAllowed,
-            format!("{label} has a finished item in the queue; remove it to queue the ticket again"),
+            format!(
+                "{label} has a finished item in the queue; remove it to queue the ticket again"
+            ),
         ));
     }
     // A failed lookup is logged and doesn't block the add: the item is only queued, not run.
@@ -1204,7 +1206,11 @@ mod tests {
         })
         .unwrap();
         let (_queue, ops) = served(conn);
-        refused(ops.remove(&[&id], now), RefusalCode::NotAllowed, "is running");
+        refused(
+            ops.remove(&[&id], now),
+            RefusalCode::NotAllowed,
+            "is running",
+        );
     }
 
     #[test]
@@ -1220,7 +1226,11 @@ mod tests {
             until: now + chrono::Duration::hours(1),
         };
         let why = "conductor queue fixing";
-        refused(ops.mark_being_fixed(&first, &mark, None, now), not_allowed, why);
+        refused(
+            ops.mark_being_fixed(&first, &mark, None, now),
+            not_allowed,
+            why,
+        );
         assert!(!ops.clear_being_fixed(&first, now).unwrap().cleared);
 
         let why = "conductor queue hold";
@@ -1313,7 +1323,11 @@ mod tests {
             })
         };
         let why = "step 'nope' not found";
-        refused(ops.retry(&id, resume("nope"), now), RefusalCode::NotAllowed, why);
+        refused(
+            ops.retry(&id, resume("nope"), now),
+            RefusalCode::NotAllowed,
+            why,
+        );
         ops.retry(&id, resume("verify"), now).unwrap();
         let item = get_item(&lock(&queue.conn), &id).unwrap();
         assert_eq!(item.resume_from_step.as_deref(), Some("verify"));
@@ -1457,7 +1471,10 @@ mod tests {
     #[test]
     fn an_add_request_refuses_a_field_it_does_not_know() {
         let read = |json: &str| serde_json::from_str::<AddRequest>(json);
-        assert_eq!(read(r#"{"repo": "alpha", "ticket": "1"}"#).unwrap(), request("1"));
+        assert_eq!(
+            read(r#"{"repo": "alpha", "ticket": "1"}"#).unwrap(),
+            request("1")
+        );
         assert!(read(r#"{"repo": "alpha", "ticket": "1", "ticket_id": "x"}"#).is_err());
         assert!(read(r#"{"ticket": "1"}"#).is_err());
     }

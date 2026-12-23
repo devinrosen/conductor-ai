@@ -109,7 +109,10 @@ fn a_retry_of_an_item_the_runner_wrote_since_is_refused() {
     let before = get_item(&conn, &id).unwrap();
 
     let error = retry_refusal(&conn, &seen);
-    assert!(error.contains("changed while it was being retried"), "{error}");
+    assert!(
+        error.contains("changed while it was being retried"),
+        "{error}"
+    );
     assert_eq!(get_item(&conn, &id).unwrap(), before);
 }
 

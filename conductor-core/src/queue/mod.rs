@@ -143,9 +143,7 @@ pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use ops::{read_queue, ItemFilter, QueueRead};
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
-pub use pause::{
-    read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS,
-};
+pub use pause::{read_pause, read_pause_at, PauseRequest, QueuePause, PAUSE_REASON_MAX_CHARS};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
