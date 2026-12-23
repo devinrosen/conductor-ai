@@ -47,7 +47,7 @@ impl StepProgressWatcher {
         let mut events = Vec::new();
         for step in steps {
             let mut state = match &mut before {
-                Some(before) => before.remove(&step.step_id).unwrap_or_default(),
+                Some(before) => before.remove(&step.id).unwrap_or_default(),
                 None => Known {
                     progress: step.progress.clone(),
                     sent: None,
@@ -65,15 +65,15 @@ impl StepProgressWatcher {
                         state.sent = Some(now);
                         events.push(ConductorEvent::WorkflowStepProgress {
                             run_id: step.run_id,
-                            step_id: step.step_id.clone(),
-                            step_name: step.step_name,
+                            step_id: step.id.clone(),
+                            step_name: step.name,
                             progress,
                             last_output_at: step.last_output_at,
                         });
                     }
                 }
             }
-            known.insert(step.step_id, state);
+            known.insert(step.id, state);
         }
         // The steps that no longer run are left out.
         self.known = Some(known);
@@ -90,22 +90,19 @@ pub async fn forward_step_progress(db_path: PathBuf, events: EventBus) {
     let mut watcher = StepProgressWatcher::default();
     loop {
         interval.tick().await;
-        let path = db_path.clone();
+        let Some(conn) =
+            crate::own_conn::take_or_open(&mut own_conn, &db_path, "step progress watcher").await
+        else {
+            continue;
+        };
         let polled = tokio::task::spawn_blocking(move || {
-            let conn = match own_conn {
-                Some(conn) => conn,
-                None => match conductor_core::db::open_database(&path) {
-                    Ok(conn) => conn,
-                    Err(e) => return (None, watcher, Err(e)),
-                },
-            };
             let found = watcher.poll(&conn, Instant::now());
-            (Some(conn), watcher, found)
+            (conn, watcher, found)
         })
         .await;
         match polled {
             Ok((conn, kept, found)) => {
-                own_conn = conn;
+                own_conn = Some(conn);
                 watcher = kept;
                 match found {
                     Ok(found) => found.into_iter().for_each(|event| events.emit(event)),
@@ -114,7 +111,6 @@ pub async fn forward_step_progress(db_path: PathBuf, events: EventBus) {
             }
             Err(e) => {
                 tracing::warn!("step progress watcher panicked: {e}");
-                own_conn = None;
                 watcher = StepProgressWatcher::default();
             }
         }

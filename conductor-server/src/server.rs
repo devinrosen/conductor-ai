@@ -299,26 +299,10 @@ async fn serve(options: Options) -> Result<()> {
             let db_path = db_event_state.db_path.clone();
             // `None` on the first tick, and after a tick that panicked. A failed open skips the
             // tick and keeps what the detectors have seen.
-            let conn = match own_conn.take() {
-                Some(conn) => conn,
-                None => {
-                    let path = db_path.clone();
-                    let opened = tokio::task::spawn_blocking(move || {
-                        conductor_core::db::open_database(&path)
-                    })
-                    .await;
-                    match opened {
-                        Ok(Ok(conn)) => conn,
-                        Ok(Err(e)) => {
-                            tracing::warn!("db event detector can't open the database: {e}");
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::warn!("db event detector panicked opening the database: {e}");
-                            continue;
-                        }
-                    }
-                }
+            let Some(conn) =
+                crate::own_conn::take_or_open(&mut own_conn, &db_path, "db event detector").await
+            else {
+                continue;
             };
             let events_bus = db_event_state.events.clone();
             let cfg = db_event_state.config.clone();

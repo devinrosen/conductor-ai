@@ -12,23 +12,40 @@
 use chrono::{DateTime, Local, Utc};
 use runkon_flow::constants::STEP_ROLE_SCRIPT;
 use runkon_flow::types::StepProgress;
-use rusqlite::Connection;
 
-use super::manager::parse_step_progress;
 use super::step_log::fmt_ms;
 use super::{WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
-use crate::db::query_collect;
-use crate::error::Result;
+
+/// The longest text a script's `doing` may have; more is cut and ends in `…`.
+const MAX_DOING_CHARS: usize = 60;
+
+/// What a script says it does, fit to show: control characters (escape sequences, line breaks)
+/// become spaces, and white space runs collapse, so that a script can't redraw a terminal or fake
+/// a line (#4123). Longer than [`MAX_DOING_CHARS`] is cut.
+fn clean_doing(doing: &str) -> String {
+    let flat: String = doing
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > MAX_DOING_CHARS {
+        let cut: String = flat.chars().take(MAX_DOING_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    }
+}
 
 /// `UI tests · 43 of 74`; `UI tests · 43 done` without a total, and `UI tests` without a count.
-/// Empty when the script reported neither a text nor a count.
+/// Empty when the script reported neither a text nor a count. The text is cleaned by
+/// [`clean_doing`].
 pub fn progress_text(progress: &StepProgress) -> String {
     let count = match (progress.done, progress.total) {
         (Some(done), Some(total)) => format!("{done} of {total}"),
         (Some(done), None) => format!("{done} done"),
         (None, _) => String::new(),
     };
-    let doing = progress.doing.trim();
+    let doing = clean_doing(&progress.doing);
     if doing.is_empty() || count.is_empty() {
         format!("{doing}{count}")
     } else {
@@ -91,39 +108,9 @@ fn with_note(text: String, note: Option<String>) -> String {
     }
 }
 
-/// A script step that runs now, with what it reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningScript {
-    pub run_id: String,
-    pub step_id: String,
-    pub step_name: String,
-    pub progress: Option<StepProgress>,
-    pub last_output_at: Option<String>,
-}
-
-/// Every running script step, of any run.
-pub fn running_scripts(conn: &Connection) -> Result<Vec<RunningScript>> {
-    query_collect(
-        conn,
-        "SELECT id, workflow_run_id, step_name, progress, last_output_at \
-         FROM workflow_run_steps WHERE status = 'running' AND role = 'script' ORDER BY id",
-        [],
-        |r| {
-            let step_id: String = r.get(0)?;
-            let progress: Option<String> = r.get(3)?;
-            Ok(RunningScript {
-                run_id: r.get(1)?,
-                step_name: r.get(2)?,
-                progress: parse_step_progress(progress.as_deref(), &step_id),
-                last_output_at: r.get(4)?,
-                step_id,
-            })
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::step_delay::running_scripts;
     use super::*;
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
 
@@ -238,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_and_long_text_are_cleaned() {
+        assert_eq!(
+            progress_text(&progress("a\x1b[2Jb\nfake  approved\r", Some(1), Some(2))),
+            "a [2Jb fake approved · 1 of 2"
+        );
+        let long = progress_text(&progress(&"x".repeat(200), None, None));
+        assert_eq!(long.chars().count(), MAX_DOING_CHARS);
+        assert!(long.ends_with('…'));
+        assert!(!progress_text(&progress("\x1b\n", None, None)).contains(char::is_control));
+    }
+
+    #[test]
     fn running_scripts_leaves_out_other_steps_and_reads_bad_progress_as_none() {
         let conn = setup_db();
         add_step(&conn, "a", "script", "running");
@@ -250,17 +249,17 @@ mod tests {
         )
         .unwrap();
         let running = running_scripts(&conn).unwrap();
-        let ids: Vec<&str> = running.iter().map(|s| s.step_id.as_str()).collect();
+        let ids: Vec<&str> = running.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
+        assert_eq!(running[0].run_id, "run-a");
+        assert_eq!(running[0].name, "verify");
         assert_eq!(
-            running[0],
-            RunningScript {
-                run_id: "run-a".into(),
-                step_id: "a".into(),
-                step_name: "verify".into(),
-                progress: Some(progress("UI tests", Some(43), Some(74))),
-                last_output_at: Some("2026-12-23T11:59:48Z".into()),
-            }
+            running[0].progress,
+            Some(progress("UI tests", Some(43), Some(74)))
+        );
+        assert_eq!(
+            running[0].last_output_at.as_deref(),
+            Some("2026-12-23T11:59:48Z")
         );
         assert_eq!(running[1].progress, None);
     }

@@ -377,15 +377,11 @@ fn agent_run_of<'a>(role: &str, child_run_id: Option<&'a str>) -> Option<&'a str
 /// out. A step that needs a pool place gets its row only once it has one.
 pub(crate) fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
     // `+s.status`: look the steps up by run, not by status (#4339).
-    query_collect(
+    select_running_steps(
         conn,
         &format!(
             "{RUN_TREE_CTE}
-             SELECT s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, s.step_name, s.role, \
-                    s.started_at, s.child_run_id, s.progress, s.last_output_at \
-             FROM workflow_run_steps s \
-             JOIN workflow_runs r ON r.id = s.workflow_run_id \
-             LEFT JOIN repos p ON p.id = r.repo_id \
+             {RUNNING_STEP_SELECT}
              WHERE r.id IN (SELECT id FROM tree) AND r.status = 'running' \
                AND +s.status = 'running' AND s.role IN ({WORKING_ROLES_SQL}) \
                AND s.started_at IS NOT NULL \
@@ -394,25 +390,50 @@ pub(crate) fn running_steps(conn: &Connection, root: &str) -> Result<Vec<Running
              ORDER BY s.id"
         ),
         named_params! { ":root": root },
-        |r| {
-            let repo_id: Option<String> = r.get(3)?;
-            let slug: Option<String> = r.get(4)?;
-            let id: String = r.get(0)?;
-            let progress: Option<String> = r.get(9)?;
-            Ok(RunningStep {
-                progress: parse_step_progress(progress.as_deref(), &id),
-                last_output_at: r.get(10)?,
-                id,
-                run_id: r.get(1)?,
-                workflow: r.get(2)?,
-                repo: repo_id.zip(slug),
-                name: r.get(5)?,
-                role: r.get(6)?,
-                started_at: r.get(7)?,
-                child_run_id: r.get(8)?,
-            })
-        },
     )
+}
+
+/// Every running script step, of any run (#4123).
+pub fn running_scripts(conn: &Connection) -> Result<Vec<RunningStep>> {
+    select_running_steps(
+        conn,
+        &format!(
+            "{RUNNING_STEP_SELECT}
+             WHERE s.status = 'running' AND s.role = '{ROLE_SCRIPT}' ORDER BY s.id"
+        ),
+        [],
+    )
+}
+
+const RUNNING_STEP_SELECT: &str = "SELECT s.id, s.workflow_run_id, r.workflow_name, p.id, p.slug, \
+            s.step_name, s.role, s.started_at, s.child_run_id, s.progress, s.last_output_at \
+     FROM workflow_run_steps s \
+     JOIN workflow_runs r ON r.id = s.workflow_run_id \
+     LEFT JOIN repos p ON p.id = r.repo_id";
+
+fn select_running_steps(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<RunningStep>> {
+    query_collect(conn, sql, params, |r| {
+        let repo_id: Option<String> = r.get(3)?;
+        let slug: Option<String> = r.get(4)?;
+        let id: String = r.get(0)?;
+        let progress: Option<String> = r.get(9)?;
+        Ok(RunningStep {
+            progress: parse_step_progress(progress.as_deref(), &id),
+            last_output_at: r.get(10)?,
+            id,
+            run_id: r.get(1)?,
+            workflow: r.get(2)?,
+            repo: repo_id.zip(slug),
+            name: r.get(5)?,
+            role: r.get(6)?,
+            started_at: r.get(7)?,
+            child_run_id: r.get(8)?,
+        })
+    })
 }
 
 /// How long a step worked, and when its last wait ended.
