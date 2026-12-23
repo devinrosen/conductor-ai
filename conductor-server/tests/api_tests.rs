@@ -2220,15 +2220,24 @@ async fn contract_queue_move_two_placements_is_refused() {
     })
     .await;
     let ids = queued_ids(&server.conn());
+    // runkon-http reads a second key or element after a placement that took its value as a syntax error: a 400.
     let bodies = [
-        json!({"before": ids[0], "after": ids[1]}),
-        json!({"first": true, "last": true}),
-        json!({"first": true, "after": ids[0]}),
-        json!(["first", "last"]),
+        (
+            json!({"before": ids[0], "after": ids[1]}),
+            400,
+            "malformed_body",
+        ),
+        (json!({"first": true, "last": true}), 422, "invalid_body"),
+        (
+            json!({"first": true, "after": ids[0]}),
+            400,
+            "malformed_body",
+        ),
+        (json!(["first", "last"]), 400, "malformed_body"),
     ]
-    .map(|place| {
+    .map(|(place, status, code)| {
         let body = json!({"items": [ids[2]], "place": place});
-        (body, 422, "invalid_body")
+        (body, status, code)
     });
     assert_moves_refused(&bodies, &server).await;
 }
