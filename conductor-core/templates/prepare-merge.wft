@@ -1,7 +1,7 @@
 ---
 name: prepare-merge
 description: "verify-and-merge's first part: check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, ask a person when needed, and record on the PR that it is prepared for merge-prepared"
-version: "1.3.0"
+version: "1.4.0"
 target_types:
   - worktree
 hints:
@@ -19,7 +19,7 @@ hints:
   - "Fixing from a person's note (1.3.0, #4251, conductor 0.41.0 or later): the inputs person_note and note_prompt carry the note and the prompt of the human_review gate a person rejected in an earlier run; the milestone queue passes them for `conductor queue retry --fix-from-note` when the workflow declares person_note, and verify-and-merge passes them through. After the `if check-pr-ready.base_conflicts` block, the note-fix step (acceptance-fix.sh with STAGE = \"note\" and PERSON_NOTE) emits fix_from_note when the note isn't blank, and the `if note-fix.fix_from_note` block calls fix-failed-verification.wf with first_verification = \"{{note_prompt}}\" and person_note = \"{{person_note}}\" (one fix round: the fix-acceptance agent with the note as the instruction that wins, the build and tests, the push with a comment that links the gate's comment and quotes the note, and an incremental review), then wait-for-note-fix-checks and recheck-after-note-fix (check-pr-ready with AUTO_REREVIEW and WAIT_FOR_CHECKS off, EMPTY_CHECKS_POLLS = \"0\" and DEFER_BASE = \"true\"). With PERSON_NOTE, acceptance-fix.sh refuses every declined fix with the agent's reason and pushes nothing. These go together with acceptance-fix.sh, fix-failed-verification.wf and the fix-acceptance brief of the same version. A copy without the inputs makes the queue refuse the retry when it launches the run, and the item parks again"
   - "Head pinning: check-pr-ready captures head_sha once, post-verification refuses if the head or working tree changed, and record-prepared records that head only when the PR head, the local HEAD and head_sha are the same and the tree is clean, so a push during verification is never recorded as prepared"
   - "verify-acceptance gives a criterion it can't verify one of two statuses: after_merge (can only be true or checked once the PR is merged; reported, the run goes on) or needs_person (someone could check it before the merge, but the agent can't). merge-gate.sh opens one human_review gate before the record when a criterion needs a person, when confirm is true, or both, and its prompt lists each such criterion with what to check. A status it doesn't know, including not_verifiable from a brief older than 1.8.0, counts as needs_person, so update the brief and the schema together with the workflow. record-gate-answer.sh posts the answer and note on the PR; a rejection then ends the run stopped with the note as its reason, so keep on_reject = continue on the gate"
-  - "Base moves (#3855, #4216): prepare-merge brings in its base at the start (check-pr-ready) and, through DEFER_BASE = \"true\" on recheck-pr-ready, recheck-after-start-conflicts and recheck-after-fix (and only there), leaves a base that moved again later to merge-prepared, which merges it after the gate. record-prepared then writes a `## Prepared for merge` section into the PR body, replacing an earlier one: the line a person reads and the hidden markers `<!-- conductor:prepared-head SHA -->`, `<!-- conductor:prepared-base SHA -->` (the merge base of the head and origin/BASE) and `<!-- conductor:prepared-evidence B64 -->` (base64 JSON: linked issues, required checks, review_withheld, signed_off_sha, accepted_unverified, asked_person, the verdict and each criterion's status, the run). It refuses a head that moved or a dirty tree. merge-prepared's read-prepared.sh reads exactly these markers, so keep record-prepared.sh and read-prepared.sh of the same version, and keep record-prepared the last step. The queue classifies the human_review gate of a prepare-merge run, after merge-gate, as the merge's sign-off or check (conductor 0.38.0 or later)"
+  - "Base moves (#3855, #4216, #4331): prepare-merge brings in its base at the start (check-pr-ready) and, through DEFER_BASE = \"true\" on every check-pr-ready step after that first one (recheck-pr-ready, recheck-after-rereview, recheck-after-start-conflicts, recheck-after-note-fix, recheck-after-device, recheck-after-checks and recheck-after-fix; recheck-after-rereview and recheck-after-checks since 1.4.0), leaves a base that moved again later to merge-prepared, which merges it after the gate. record-prepared then writes a `## Prepared for merge` section into the PR body, replacing an earlier one: the line a person reads and the hidden markers `<!-- conductor:prepared-head SHA -->`, `<!-- conductor:prepared-base SHA -->` (the merge base of the head and origin/BASE) and `<!-- conductor:prepared-evidence B64 -->` (base64 JSON: linked issues, required checks, review_withheld, signed_off_sha, accepted_unverified, asked_person, the verdict and each criterion's status, the run). It refuses a head that moved or a dirty tree. merge-prepared's read-prepared.sh reads exactly these markers, so keep record-prepared.sh and read-prepared.sh of the same version, and keep record-prepared the last step. The queue classifies the human_review gate of a prepare-merge run, after merge-gate, as the merge's sign-off or check (conductor 0.38.0 or later)"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
   - "check-summary decides whether the head moved past the commit the PR's `## Summary` describes: push-and-pr.sh records that head as a hidden `<!-- conductor-summary-head: SHA -->` comment at the end of the body, and a PR without it falls back to commits dated after its createdAt; merge commits never count. Unchanged: no model call. Changed: refresh-summary (Sonnet) checks the Summary against the diff and update-pr-summary.sh writes the rewrite and the new marker into the PR body, failing the run if the edit fails. merge-prepared's squash-merge builds the commit body from the `## Summary` section; adapt both if the repo's PR bodies use another section name"
 ---
@@ -95,6 +95,7 @@ workflow prepare-merge {
   // carries each one over as blocking unless it is fixed or answered (#3587), so one still open
   // keeps the recheck from passing even when the new commits have no findings of their own.
   // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
+  // The recheck has DEFER_BASE on, so a base that moved meanwhile is left to merge-prepared (#4331).
   if check-pr-ready.needs_rereview {
     call workflow review-pr {
       inputs {
@@ -111,7 +112,7 @@ workflow prepare-merge {
 
     script recheck-after-rereview {
       run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 
@@ -263,8 +264,9 @@ workflow prepare-merge {
   // runs while the agent verifies the same head (#4187): merges into one base run one at a
   // time, and the criteria don't need CI's result. A failing check, or a head that moved during
   // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
-  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so anything that changed during the wait
-  // refuses rather than starting a second round.
+  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so a changed head, review or check refuses
+  // rather than starting a second round. DEFER_BASE is on: other PRs merge during the wait, and
+  // a base that moved is left to merge-prepared (#4216, #4331).
   if check-pr-ready.checks_pending {
     script wait-for-pending-checks {
       run     = ".conductor/scripts/wait-for-pr-checks"
@@ -274,7 +276,7 @@ workflow prepare-merge {
 
     script recheck-after-checks {
       run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 
