@@ -339,10 +339,7 @@ fn without_options_the_plist_holds_the_bare_command_and_reads_back() {
         3
     );
     let env = job.get("EnvironmentVariables").unwrap();
-    assert!(!env
-        .as_dictionary()
-        .unwrap()
-        .contains_key("CONDUCTOR_HOME"));
+    assert!(!env.as_dictionary().unwrap().contains_key("CONDUCTOR_HOME"));
 
     let read = plist::parse(&plist::to_xml(&spec).unwrap());
     assert!(read.by_conductor && !read.runs_conductor_web, "{read:?}");
@@ -473,7 +470,10 @@ fn install_refuses_while_another_server_runs_and_changes_nothing() {
     for kind in [ProcessKind::Server, ProcessKind::Web] {
         let err = mac.plan(&[record(kind, 1234567, None)]).unwrap_err();
         let err = err.to_string();
-        assert!(err.contains("pid 1234567 (started in /work/checkout)"), "{err}");
+        assert!(
+            err.contains("pid 1234567 (started in /work/checkout)"),
+            "{err}"
+        );
     }
     mac.set("list", "PID\tStatus\tLabel\n1234567\t0\tcom.example.api\n");
     let err = mac

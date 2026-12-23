@@ -469,7 +469,11 @@ impl Service {
             .build();
         let deadline = Instant::now() + self.healthy_within;
         loop {
-            let pid = self.manager.state()?.pid.filter(|pid| Some(*pid) != old_pid);
+            let pid = self
+                .manager
+                .state()?
+                .pid
+                .filter(|pid| Some(*pid) != old_pid);
             if let Some(pid) = pid {
                 let healthy = agent.get(&url).call().is_ok_and(|r| r.status() == 200);
                 if healthy && self.manager.state()?.pid == Some(pid) {

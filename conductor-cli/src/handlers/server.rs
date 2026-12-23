@@ -138,7 +138,9 @@ fn status_text(status: &Status) -> String {
     if status.installed || status.loaded {
         lines.push(match (status.pid, status.loaded) {
             (Some(pid), _) => format!("Running (pid {pid})"),
-            (None, true) => "Not running: launchd starts it again after a pause; see the log".into(),
+            (None, true) => {
+                "Not running: launchd starts it again after a pause; see the log".into()
+            }
             (None, false) => "Not running: launchd hasn't loaded it. Start it with `conductor \
                               server restart`"
                 .into(),

@@ -56,9 +56,7 @@ impl Launchd {
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| {
-                service_error(format!("can't run {}: {e}", self.launchctl.display()))
-            })
+            .map_err(|e| service_error(format!("can't run {}: {e}", self.launchctl.display())))
     }
 
     /// Stop the agent, and wait until launchd has let go of it.

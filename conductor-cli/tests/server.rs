@@ -301,12 +301,7 @@ fn a_full_service_log_is_moved_aside_at_the_start() {
     let full = 10 * 1024 * 1024 + 1;
     std::fs::File::create(&log).unwrap().set_len(full).unwrap();
 
-    let open = || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&log)
-            .unwrap()
-    };
+    let open = || std::fs::OpenOptions::new().append(true).open(&log).unwrap();
     let child = conductor_cmd(home.path())
         .args(["server", "run", "--host", "0.0.0.0", "--port", "0"])
         // The flags win, so these aren't even read.
@@ -443,9 +438,8 @@ fn the_service_is_installed_restarted_and_removed() {
         assert!(out.status.success(), "{args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let status = || -> serde_json::Value {
-        serde_json::from_str(&run(&["status", "--json"])).unwrap()
-    };
+    let status =
+        || -> serde_json::Value { serde_json::from_str(&run(&["status", "--json"])).unwrap() };
 
     assert_eq!(status()["installed"], false);
     assert!(run(&["uninstall"]).contains("isn't installed"));
