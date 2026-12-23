@@ -9,6 +9,9 @@ ALTER TABLE workflow_runs ADD COLUMN cost_percentile REAL;
 ALTER TABLE workflow_runs ADD COLUMN duration_percentile REAL;
 ALTER TABLE workflow_runs ADD COLUMN figures_ended_at TEXT;
 -- Waits that no step row shows. ended_at is NULL while the run waits.
+-- Migration 110 rebuilds this table; `without_old_shape_parts` leaves the marked part out for a
+-- table that has its new shape already.
+-- <old shape>
 CREATE TABLE IF NOT EXISTS workflow_run_waits (
     id              TEXT PRIMARY KEY,
     workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
@@ -19,6 +22,7 @@ CREATE TABLE IF NOT EXISTS workflow_run_waits (
 CREATE INDEX IF NOT EXISTS idx_workflow_run_waits_run ON workflow_run_waits(workflow_run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_run_waits_open
     ON workflow_run_waits(workflow_run_id, kind) WHERE ended_at IS NULL;
+-- </old shape>
 -- Holds every column the ranking reads. They sit behind the large definition_snapshot in the
 -- table, so reading them there would walk each run's snapshot.
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_figures ON workflow_runs(

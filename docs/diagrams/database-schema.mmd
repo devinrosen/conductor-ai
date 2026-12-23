@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (108 migrations)
+%% Entity-relationship diagram for conductor.db (109 migrations)
 erDiagram
 
     _conductor_meta {
@@ -67,6 +67,13 @@ erDiagram
         text tmux_pane
         text transcript_path
         int transcript_offset
+    }
+
+    conductor_usage_waits {
+        text id PK
+        text run_id FK
+        text started_at
+        text ended_at
     }
 
     conversations {
@@ -258,8 +265,10 @@ erDiagram
 
     workflow_run_waits {
         text id PK
-        text workflow_run_id FK
+        text run_id FK
+        text step_id
         text kind
+        text detail
         text started_at
         text ended_at
     }
@@ -363,6 +372,7 @@ erDiagram
     conversations ||--o{ agent_runs : "contains"
     workflow_runs ||--o{ workflow_run_steps : "has"
     workflow_runs ||--o{ workflow_run_waits : "waits"
+    workflow_runs ||--o{ conductor_usage_waits : "paused by a usage limit"
     workflow_runs ||--o| workflow_runs : "parent"
     workflow_run_steps ||--o| agent_runs : "spawns"
     workflow_run_steps ||--o| step_delay_reports : "reported as"

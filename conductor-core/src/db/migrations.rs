@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 109;
+pub const LATEST_SCHEMA_VERSION: u32 = 110;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -333,7 +333,67 @@ fn run_own(conn: &Connection) -> Result<()> {
     run_to_106(conn)?;
     drop_old_queue_tables(conn)?;
     add_runkon_flow_schema_7(conn)?;
-    add_runkon_flow_schema_8(conn)
+    add_runkon_flow_schema_8(conn)?;
+    add_runkon_flow_schema_9(conn)
+}
+
+/// Runs `body` as the migration to `version` of the workflow tables: one transaction that
+/// checks the version again, as another process may have the database open, and records the
+/// version at its end.
+fn apply_flow_migration(
+    conn: &Connection,
+    version: u32,
+    body: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    if read_schema_version(conn)? >= i64::from(version) {
+        return Ok(());
+    }
+    let tx = crate::db::immediate(conn)?;
+    if read_schema_version(&tx)? < i64::from(version) {
+        body(&tx)?;
+        bump_version(&tx, version)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migration 110: what runkon-flow's schema version 9 adds to the workflow tables (#4286), the
+/// `workflow_run_waits` table. Conductor had one of that name since migration 104, in another
+/// shape, so it is rebuilt with its rows, and its usage-limit waits, which runkon-flow doesn't
+/// know, move to `conductor_usage_waits`. It also records flow schema 9, as 109 does 8. A table
+/// already in the new shape is kept, and only what is missing is added. Only a partial schema
+/// (in a test) lacks `workflow_runs`.
+fn add_runkon_flow_schema_9(conn: &Connection) -> Result<()> {
+    apply_flow_migration(conn, 110, |tx| {
+        if table_exists(tx, "workflow_runs")? {
+            let sql = include_str!("migrations/110_runkon_flow_schema_9.sql");
+            if column_exists(tx, "workflow_run_waits", "workflow_run_id")? {
+                tx.execute_batch(sql)?;
+            } else {
+                tx.execute_batch(&without_old_shape_parts(sql))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The SQL of migrations 104 and 110 without the parts between their `<old shape>` markers, which
+/// make or move the table `workflow_run_waits` as migration 104 made it.
+fn without_old_shape_parts(sql: &str) -> String {
+    let mut kept = String::new();
+    let mut in_old_shape = false;
+    for line in sql.lines() {
+        match line {
+            "-- <old shape>" => in_old_shape = true,
+            "-- </old shape>" => in_old_shape = false,
+            _ if !in_old_shape => {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            _ => {}
+        }
+    }
+    kept
 }
 
 /// Migration 109: what runkon-flow's schema version 8 adds to the workflow tables (#4282), the
@@ -343,18 +403,12 @@ fn run_own(conn: &Connection) -> Result<()> {
 /// checks the version again, as 108. Every statement is `IF NOT EXISTS` or `OR IGNORE`, so a
 /// half-applied run finishes. Only a partial schema (in a test) lacks `workflow_runs`.
 fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
-    if read_schema_version(conn)? >= 109 {
-        return Ok(());
-    }
-    let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < 109 {
-        if table_exists(&tx, "workflow_runs")? {
+    apply_flow_migration(conn, 109, |tx| {
+        if table_exists(tx, "workflow_runs")? {
             tx.execute_batch(include_str!("migrations/109_runkon_flow_schema_8.sql"))?;
         }
-        bump_version(&tx, 109)?;
-    }
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Migration 108: what runkon-flow's schema versions 4 to 7 add to the workflow tables (#4100).
@@ -364,18 +418,14 @@ fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
 /// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables or
 /// the columns the indexes are on.
 fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
-    if read_schema_version(conn)? >= 108 {
-        return Ok(());
-    }
-    let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < 108 {
+    apply_flow_migration(conn, 108, |tx| {
         let sql = include_str!("migrations/108_runkon_flow_schema_7.sql");
-        if table_exists(&tx, "workflow_run_steps")? {
-            add_missing_columns(&tx, "workflow_run_steps", sql)?;
+        if table_exists(tx, "workflow_run_steps")? {
+            add_missing_columns(tx, "workflow_run_steps", sql)?;
         }
         let mut indexable = true;
         for column in ["workflow_name", "parent_workflow_run_id", "status"] {
-            indexable &= column_exists(&tx, "workflow_runs", column)?;
+            indexable &= column_exists(tx, "workflow_runs", column)?;
         }
         if indexable {
             let indexes: Vec<&str> = sql
@@ -385,11 +435,9 @@ fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
             tx.execute_batch(&indexes.join("\n"))?;
         }
         // runkon_wake, which the pool or queue migration may have made already.
-        runkon_pool::create_wake_table(&tx)?;
-        bump_version(&tx, 108)?;
-    }
-    tx.commit()?;
-    Ok(())
+        runkon_pool::create_wake_table(tx)?;
+        Ok(())
+    })
 }
 
 /// Migration 107: drop the queue tables of 0.34 (#4033). One transaction that checks the version
@@ -1922,7 +1970,12 @@ fn run_to_106(conn: &Connection) -> Result<()> {
                         .lines()
                         .filter(|l| !l.starts_with("ALTER TABLE"))
                         .collect();
-                    tx.execute_batch(&creates.join("\n"))?;
+                    let mut creates = creates.join("\n");
+                    // A table that migration 110 rebuilt has its own columns and indexes.
+                    if column_exists(&tx, "workflow_run_waits", "run_id")? {
+                        creates = without_old_shape_parts(&creates);
+                    }
+                    tx.execute_batch(&creates)?;
                     crate::workflow::run_figures::backfill(&tx, chrono::Utc::now())?;
                 }
             }
@@ -4902,6 +4955,7 @@ mod tests {
         conn.execute_batch(
             "DROP INDEX idx_workflow_runs_figures;
              DROP TABLE workflow_run_waits;
+             DROP TABLE conductor_usage_waits;
              UPDATE _conductor_meta SET value = '103' WHERE key = 'schema_version';",
         )
         .unwrap();
@@ -5446,7 +5500,10 @@ mod tests {
                 count(conn, "SELECT MAX(version) FROM runkon_flow_schema_versions"),
                 runkon_flow::traits::FLOW_SCHEMA_VERSION
             );
-            assert_eq!(read_schema_version(conn).unwrap(), 109);
+            assert_eq!(
+                read_schema_version(conn).unwrap(),
+                LATEST_SCHEMA_VERSION as i64
+            );
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -5476,10 +5533,175 @@ mod tests {
         run(&conn).expect("109 must tolerate what is there");
         assert_schema(&conn);
         assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM runkon_flow_schema_versions"),
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM runkon_flow_schema_versions WHERE version = 8"
+            ),
             1
         );
         assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 1);
+    }
+
+    /// The columns of `table` as `(name, type, not null, primary key)`, in order.
+    fn columns_of(conn: &Connection, table: &str) -> Vec<(String, String, bool, bool)> {
+        crate::db::query_collect(
+            conn,
+            "SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1) ORDER BY cid",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// The foreign keys of `table` as `(table, from, to, on delete)`.
+    fn foreign_keys_of(conn: &Connection, table: &str) -> Vec<(String, String, String, String)> {
+        crate::db::query_collect(
+            conn,
+            "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list(?1)",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// The indexes of `table` as `(name, unique, partial, columns)`, without SQLite's own.
+    fn indexes_of(conn: &Connection, table: &str) -> Vec<(String, bool, bool, String)> {
+        crate::db::query_collect(
+            conn,
+            "SELECT l.name, l.\"unique\", l.partial, \
+                    (SELECT group_concat(i.name) FROM pragma_index_info(l.name) i) \
+             FROM pragma_index_list(?1) l WHERE l.origin = 'c' ORDER BY l.name",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// `workflow_run_waits` and the recorded flow schema are what runkon-flow's own schema has,
+    /// so a runkon upgrade that changes them fails here.
+    fn assert_schema_110(conn: &Connection) {
+        const TABLE: &str = "workflow_run_waits";
+        const FLOW_VERSION: &str = "SELECT MAX(version) FROM runkon_flow_schema_versions";
+        let runkon = Connection::open_in_memory().unwrap();
+        runkon_flow::create_canonical_schema(&runkon).unwrap();
+        assert_eq!(columns_of(conn, TABLE), columns_of(&runkon, TABLE));
+        assert_eq!(
+            foreign_keys_of(conn, TABLE),
+            foreign_keys_of(&runkon, TABLE)
+        );
+        assert_eq!(indexes_of(conn, TABLE), indexes_of(&runkon, TABLE));
+        assert_eq!(count(conn, FLOW_VERSION), count(&runkon, FLOW_VERSION));
+        let recorded = |conn: &Connection| -> String {
+            let sql = "SELECT description FROM runkon_flow_schema_versions WHERE version = 9";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(recorded(conn), recorded(&runkon));
+
+        assert_eq!(
+            foreign_keys_of(conn, "conductor_usage_waits"),
+            foreign_keys_of(&runkon, TABLE)
+        );
+        assert_eq!(
+            indexes_of(conn, "conductor_usage_waits"),
+            [
+                (
+                    "idx_conductor_usage_waits_open".to_string(),
+                    true,
+                    true,
+                    "run_id".to_string()
+                ),
+                (
+                    "idx_conductor_usage_waits_run".to_string(),
+                    false,
+                    false,
+                    "run_id".to_string()
+                ),
+            ]
+        );
+        assert!(!table_exists(conn, "workflow_run_waits_old").unwrap());
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_110_keeps_the_waits_of_a_database_of_0_41_0() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 110) };
+        /// `(id, run, kind, detail, start, end)`.
+        type Wait = (String, String, String, String, String, Option<String>);
+        let read = |conn: &Connection, sql: &str| -> Vec<Wait> {
+            crate::db::query_collect(conn, sql, [], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let conn = crate::test_helpers::database_of_0_41_0(&path);
+        assert_eq!(read_schema_version(&conn).unwrap(), 109);
+        // What the rows must become: a slot wait is a wait for the agent pool.
+        let old = |kind: &str| {
+            read(
+                &conn,
+                &format!(
+                    "SELECT id, workflow_run_id, iif(kind = 'slot', 'pool', kind), \
+                            iif(kind = 'slot', 'agent', ''), started_at, ended_at \
+                     FROM workflow_run_waits WHERE kind = '{kind}' ORDER BY id"
+                ),
+            )
+        };
+        let (slots, usage) = (old("slot"), old("usage_limit"));
+        for waits in [&slots, &usage] {
+            let open: Vec<bool> = waits.iter().map(|w| w.5.is_none()).collect();
+            assert_eq!(open, [false, true], "a closed wait and an open one");
+        }
+        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        let steps_before = rows_of(&conn, "workflow_run_steps", "*");
+        assert_eq!((runs_before.len(), steps_before.len()), (2, 2));
+
+        let assert_kept = |conn: &Connection| {
+            assert_schema_110(conn);
+            let waits = "SELECT id, run_id, kind, detail, started_at, ended_at \
+                         FROM workflow_run_waits ORDER BY id";
+            assert_eq!(read(conn, waits), slots);
+            let usage_waits = "SELECT id, run_id, 'usage_limit', '', started_at, ended_at \
+                               FROM conductor_usage_waits ORDER BY id";
+            assert_eq!(read(conn, usage_waits), usage);
+            let with_step = "SELECT COUNT(*) FROM workflow_run_waits WHERE step_id IS NOT NULL";
+            assert_eq!(count(conn, with_step), 0);
+            assert_eq!(rows_of(conn, "workflow_runs", "*"), runs_before);
+            assert_eq!(rows_of(conn, "workflow_run_steps", "*"), steps_before);
+        };
+        run(&conn).expect("110 must migrate a database of 0.41.0");
+        assert_kept(&conn);
+
+        // Again on a complete schema, and with a part missing.
+        set_version(&conn, 109);
+        run(&conn).expect("110 must tolerate what is there");
+        assert_kept(&conn);
+        conn.execute_batch(
+            "DROP INDEX idx_workflow_run_waits_run; DROP INDEX idx_conductor_usage_waits_run;",
+        )
+        .unwrap();
+        set_version(&conn, 109);
+        run(&conn).expect("110 must add what is missing");
+        assert_kept(&conn);
+    }
+
+    #[test]
+    fn test_migration_110_makes_the_tables_in_a_new_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema_110(&conn);
     }
 }

@@ -27,6 +27,10 @@ use super::review_state::model::{
     PriorContextEntry,
 };
 
+/// The ticket run's step that pushes the branch and opens the PR. The queue ranks a ticket run
+/// whose step of this name completed as one in review (#4227).
+pub const PUSH_AND_PR_STEP: &str = "push-and-pr";
+
 /// The step's output: no markers, a one-line context and the eleven hook_* strings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HookContext {
@@ -225,7 +229,7 @@ pub fn hook_context(entries: &[Value], inputs: &HookInputs) -> Result<HookContex
         verifies.len().to_string()
     };
 
-    let push = objs.iter().rev().find(|(_, e)| e.is_step("push-and-pr"));
+    let push = objs.iter().rev().find(|(_, e)| e.is_step(PUSH_AND_PR_STEP));
     let hook_pr_created = match push {
         None => "",
         Some((_, e)) => {
