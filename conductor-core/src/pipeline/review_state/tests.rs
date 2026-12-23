@@ -75,12 +75,19 @@ fn entry(step: &str, output: Value) -> Value {
 #[derive(Default)]
 struct HeadMap {
     files: BTreeMap<String, Result<Option<String>, String>>,
+    short: Option<String>,
 }
 
 impl HeadMap {
     fn with(mut self, path: &str, content: &str) -> Self {
         self.files
             .insert(path.to_string(), Ok(Some(content.to_string())));
+        self
+    }
+
+    /// HEAD's short sha (#4289).
+    fn at(mut self, short: &str) -> Self {
+        self.short = Some(short.to_string());
         self
     }
 
@@ -94,6 +101,10 @@ impl HeadMap {
 impl HeadFiles for HeadMap {
     fn read(&self, path: &str) -> Result<Option<String>, String> {
         self.files.get(path).cloned().unwrap_or(Ok(None))
+    }
+
+    fn short_head(&self) -> Option<String> {
+        self.short.clone()
     }
 }
 
@@ -1013,7 +1024,7 @@ fn a_quote_found_at_head_keeps_an_open_finding_blocking() {
         assert!(a.unverified_findings.is_empty(), "{quote:?}");
         assert_eq!(
             a.blocking_findings[0].message,
-            "Still open from the previous review (abcdef01): neither fixed nor answered. old"
+            "Still open from the previous review (abcdef01): partly fixed in HEAD: no test shown. old"
         );
     }
 }
@@ -1194,6 +1205,208 @@ fn a_carried_prefix_is_replaced_not_stacked() {
         a.blocking_findings[0].message,
         "Still open from the previous review (11112222): neither fixed nor answered. old"
     );
+}
+
+// --- partly fixed (#4289) ----------------------------------------------------------------
+
+const PARTLY_REASON: &str = "start and stop moved, but nothing shows no other holder is cut off";
+
+#[test]
+fn an_open_finding_on_a_changed_file_with_a_reason_reads_partly_fixed() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+        check("open", PARTLY_REASON),
+    ]);
+    assert!(!a.overall_approved);
+    let f = &a.blocking_findings[0];
+    assert_eq!(f.carried_from.as_deref(), Some("abcdef01"));
+    assert_eq!(
+        f.message,
+        format!("Still open from the previous review (abcdef01): partly fixed in 1a2b3c4: {PARTLY_REASON}. old")
+    );
+}
+
+#[test]
+fn a_partly_fixed_finding_without_a_last_change_names_head() {
+    let entries = || {
+        vec![
+            rev("review-architecture", true, json!([])),
+            prev_round(json!(true), json!({})),
+            check("open", PARTLY_REASON),
+        ]
+    };
+    let a = agg_head(entries(), &HeadMap::default().at("9f8e7d6"));
+    assert!(!a.overall_approved);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        format!("Still open from the previous review (abcdef01): partly fixed in 9f8e7d6: {PARTLY_REASON}. old")
+    );
+    // git can't tell: the literal HEAD.
+    let a = agg_head(entries(), &HeadMap::default());
+    assert_eq!(
+        a.blocking_findings[0].message,
+        format!("Still open from the previous review (abcdef01): partly fixed in HEAD: {PARTLY_REASON}. old")
+    );
+}
+
+#[test]
+fn other_open_findings_keep_neither_fixed_nor_answered() {
+    let neither = "Still open from the previous review (abcdef01): neither fixed nor answered. old";
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "empty reason",
+            vec![
+                prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+                check("open", ""),
+            ],
+        ),
+        (
+            "blank reason",
+            vec![prev_round(json!(true), json!({})), check("open", "  \n ")],
+        ),
+        (
+            "file unchanged",
+            vec![
+                prev_round(json!(false), json!({})),
+                check("open", PARTLY_REASON),
+            ],
+        ),
+        (
+            "file change unknown",
+            vec![
+                prev_round(json!(null), json!({})),
+                check("open", PARTLY_REASON),
+            ],
+        ),
+        (
+            "no reply-check entry",
+            vec![prev_round(json!(true), json!({}))],
+        ),
+    ];
+    for (name, mut entries) in cases {
+        entries.insert(0, rev("review-architecture", true, json!([])));
+        let a = agg_head(entries, &HeadMap::default().at("9f8e7d6"));
+        assert!(!a.overall_approved, "{name}");
+        assert_eq!(a.blocking_findings[0].message, neither, "{name}");
+    }
+}
+
+#[test]
+fn an_unconfirmed_finding_keeps_not_confirmed_fixed() {
+    // Unverified, but the raising reviewer didn't run again.
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+        check("unverified", "diff cut off"),
+    ]);
+    assert!(!a.overall_approved);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        "Still open from the previous review (abcdef01): not confirmed fixed (diff cut off). old"
+    );
+}
+
+#[test]
+fn a_partly_fixed_prefix_is_replaced_not_stacked() {
+    let reason = "stop() is in the model. No other holder is shown. See src/s.rs.";
+    let first = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+        check("open", reason),
+    ]);
+    let msg = first.blocking_findings[0].message.clone();
+    assert_eq!(
+        msg,
+        "Still open from the previous review (abcdef01): partly fixed in 1a2b3c4: \
+         stop[] is in the model; No other holder is shown; See src/s.rs. old"
+    );
+    assert_eq!(strip_carry(&msg), "old");
+    let second = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(
+            json!(true),
+            json!({"last_change": "5d6e7f8", "carried_from": "abcdef01", "message": msg}),
+        ),
+        check("open", reason),
+    ]);
+    assert_eq!(
+        second.blocking_findings[0].message,
+        "Still open from the previous review (abcdef01): partly fixed in 5d6e7f8: \
+         stop[] is in the model; No other holder is shown; See src/s.rs. old"
+    );
+    // And back to the old wording, still one prefix.
+    let third = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(
+            json!(false),
+            json!({"carried_from": "abcdef01",
+                   "message": second.blocking_findings[0].message.clone()}),
+        ),
+    ]);
+    assert_eq!(
+        third.blocking_findings[0].message,
+        "Still open from the previous review (abcdef01): neither fixed nor answered. old"
+    );
+}
+
+#[test]
+fn a_quote_read_error_keeps_its_wording_over_partly_fixed() {
+    let a = agg_head(
+        vec![
+            rev("review-architecture", true, json!([])),
+            cut(json!({"last_change": "1a2b3c4"})),
+            open_check(Some("let x = new_call(1);"), Some("tests/a.rs")),
+        ],
+        &head_a().failing("tests/a.rs").at("9f8e7d6"),
+    );
+    assert!(!a.overall_approved);
+    let msg = &a.blocking_findings[0].message;
+    assert!(
+        msg.starts_with(
+            "Still open from the previous review (abcdef01): neither fixed nor answered \
+             (could not check the quote at HEAD: git failed)"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("partly fixed"), "{msg}");
+}
+
+#[test]
+fn a_checked_for_bot_reply_answers_a_warning_but_not_a_security_or_critical_finding() {
+    let run = |reviewer: &str, step: &str, severity: &str| {
+        agg(vec![
+            rev("review-architecture", true, json!([])),
+            rev("review-security", true, json!([])),
+            prev_round(
+                json!(true),
+                json!({"reviewer": reviewer, "severity": severity, "last_change": "1a2b3c4"}),
+            ),
+            replies(json!([reply(
+                "conductor[bot]",
+                "NONE",
+                "Bot",
+                "",
+                &format!("[Checked for {step} — src/a.rs:5]: only Session holds it: src/s.rs:12")
+            )])),
+            entry(
+                "review-reply-check",
+                json!({"previous": [{"reviewer": step, "file": "src/a.rs", "line": 5,
+                                     "status": "answered", "answered_by": "conductor[bot]",
+                                     "reply": "[Checked for …]", "reason": "checked"}]}),
+            ),
+        ])
+    };
+    let a = run("Architecture", "review-architecture", "warning");
+    assert!(a.overall_approved, "{:?}", a.blocking_findings);
+    assert_eq!(a.answered_findings.len(), 1);
+    assert_eq!(a.answered_findings[0].answered_by_person, Some(false));
+    let a = run("Security", "review-security", "warning");
+    assert!(!a.overall_approved);
+    assert!(a.answered_findings.is_empty());
+    let a = run("Architecture", "review-architecture", "critical");
+    assert!(!a.overall_approved);
+    assert!(a.answered_findings.is_empty());
 }
 
 #[test]
