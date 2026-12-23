@@ -203,10 +203,6 @@ fn ids_before_4348(
     crate::db::query_collect(conn, sql, params, |r| r.get("id")).unwrap()
 }
 
-fn owned_ids_of(runs: Vec<ConductorWorkflowRun>) -> Vec<String> {
-    runs.into_iter().map(|r| r.id.clone()).collect()
-}
-
 const RUN_LIST_LIMITS: [usize; 5] = [0, 1, 3, 5, 50];
 
 #[test]
@@ -214,7 +210,10 @@ fn list_workflow_runs_for_repo_gives_what_it_gave_before() {
     let conn = setup_db();
     seed_runs_of_two_repos(&conn);
     let list = |repo: &str, limit: usize| {
-        owned_ids_of(crate::workflow::list_workflow_runs_for_repo(&conn, repo, limit).unwrap())
+        ids_of(&crate::workflow::list_workflow_runs_for_repo(&conn, repo, limit).unwrap())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
     };
     assert_eq!(
         list("r1", 50),
@@ -1565,7 +1564,10 @@ fn list_all_workflow_runs_gives_what_it_gave_before() {
     let conn = setup_db();
     seed_runs_of_two_repos(&conn);
     let list =
-        |limit: usize| owned_ids_of(crate::workflow::list_all_workflow_runs(&conn, limit).unwrap());
+        |limit: usize| ids_of(&crate::workflow::list_all_workflow_runs(&conn, limit).unwrap())
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>();
     assert_eq!(
         list(50),
         [

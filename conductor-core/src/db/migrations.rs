@@ -358,43 +358,61 @@ fn apply_migration(
     Ok(())
 }
 
-/// Migration 112: the indexes of the statements that read all agent runs or workflow runs (#4348).
-/// Only a partial schema (in a test) lacks a table or a column, and it gets none of them.
-fn add_run_list_indexes(conn: &Connection) -> Result<()> {
-    apply_migration(conn, 112, |tx| {
-        let mut indexable = column_exists(tx, "workflow_runs", "started_at")?;
-        for column in [
-            "status",
-            "started_at",
-            "ended_at",
-            "cost_usd",
-            "runtime",
-            "parent_run_id",
-        ] {
-            indexable &= column_exists(tx, "agent_runs", column)?;
+/// Runs `sql` as the migration to `version` when every column in `required` (table, columns)
+/// exists. Only a partial schema (in a test) lacks a table or a column, and it gets none of the
+/// indexes.
+fn add_indexes_if_columns_exist(
+    conn: &Connection,
+    version: u32,
+    required: &[(&str, &[&str])],
+    sql: &str,
+) -> Result<()> {
+    apply_migration(conn, version, |tx| {
+        let mut indexable = true;
+        for (table, columns) in required {
+            for column in *columns {
+                indexable &= column_exists(tx, table, column)?;
+            }
         }
         if indexable {
-            tx.execute_batch(include_str!("migrations/112_run_list_indexes.sql"))?;
+            tx.execute_batch(sql)?;
         }
         Ok(())
     })
 }
 
+/// Migration 112: the indexes of the statements that read all agent runs or workflow runs (#4348).
+fn add_run_list_indexes(conn: &Connection) -> Result<()> {
+    add_indexes_if_columns_exist(
+        conn,
+        112,
+        &[
+            ("workflow_runs", &["started_at"]),
+            (
+                "agent_runs",
+                &[
+                    "status",
+                    "started_at",
+                    "ended_at",
+                    "cost_usd",
+                    "runtime",
+                    "parent_run_id",
+                ],
+            ),
+        ],
+        include_str!("migrations/112_run_list_indexes.sql"),
+    )
+}
+
 /// Migration 111: the index that finds the sessions with a transcript without reading all of
-/// `agent_runs` (#4320). Only a partial schema (in a test) lacks the table or the columns.
+/// `agent_runs` (#4320).
 fn add_transcript_index(conn: &Connection) -> Result<()> {
-    apply_migration(conn, 111, |tx| {
-        let mut indexable = true;
-        for column in ["runtime", "status", "transcript_path"] {
-            indexable &= column_exists(tx, "agent_runs", column)?;
-        }
-        if indexable {
-            tx.execute_batch(include_str!(
-                "migrations/111_agent_runs_transcript_index.sql"
-            ))?;
-        }
-        Ok(())
-    })
+    add_indexes_if_columns_exist(
+        conn,
+        111,
+        &[("agent_runs", &["runtime", "status", "transcript_path"])],
+        include_str!("migrations/111_agent_runs_transcript_index.sql"),
+    )
 }
 
 /// Migration 110: what runkon-flow's schema version 9 adds to the workflow tables (#4286), the
