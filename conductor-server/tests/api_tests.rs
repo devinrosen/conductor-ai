@@ -1691,7 +1691,7 @@ async fn contract_waiting_gates_name_the_run_and_step_to_answer() {
 
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
-    let item = &body["items"][0];
+    let item = &body["items"][0]["detail"];
     assert_eq!(item["workflow_run_id"], "run-1", "{item}");
     assert_eq!(item["waiting_gate"]["run_id"], "child-1", "{item}");
     assert_eq!(item["waiting_gate"]["step_id"], "gate-1", "{item}");
