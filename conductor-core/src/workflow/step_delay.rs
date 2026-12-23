@@ -391,9 +391,10 @@ fn working_time(
         conn,
         &format!(
             "{ANCESTORS_CTE}
-             SELECT w.started_at, w.ended_at \
-             FROM workflow_run_waits w JOIN up ON up.id = w.workflow_run_id \
-             WHERE up.depth = 0 OR w.kind = 'usage_limit' \
+             SELECT w.started_at, w.ended_at FROM workflow_run_waits w WHERE w.run_id = :id \
+             UNION ALL \
+             SELECT u.started_at, u.ended_at \
+             FROM conductor_usage_waits u JOIN up ON up.id = u.run_id \
              UNION ALL \
              SELECT f.created_at, f.responded_at FROM feedback_requests f \
              WHERE f.run_id = :agent_run"
@@ -532,8 +533,7 @@ fn samples(
            AND datetime(r.started_at) >= datetime(:from) \
            AND r.status = 'completed' AND r.dry_run = 0 AND r.usage_limit_resumes = 0 \
            AND (:repo IS NULL OR r.repo_id = :repo) \
-           AND NOT EXISTS (SELECT 1 FROM workflow_run_waits w \
-                           WHERE w.workflow_run_id = r.id AND w.kind = 'usage_limit') \
+           AND NOT EXISTS (SELECT 1 FROM conductor_usage_waits u WHERE u.run_id = r.id) \
            AND s.step_name = :step AND s.status = 'completed' \
            AND s.role IN ({WORKING_ROLES_SQL}) \
            AND s.started_at IS NOT NULL AND s.ended_at IS NOT NULL \
@@ -580,23 +580,31 @@ fn samples(
     Ok(samples)
 }
 
-/// Whether `run_id` was resumed after it ended. Every start of its engine raises `generation`,
-/// also the one after a wait for a pool place, which ends no step: those are the `slot` waits of
-/// the run and the runs below it.
+/// Whether `run_id` was resumed after it ended or its engine died. A `stopped` wait is the gap
+/// before a resume. A run that was resumed before conductor recorded those (#4286), or whose
+/// engine died, has none, but every start of its engine raises `generation`. So does the start
+/// after a wait for a pool place, which ends no step: those are the `pool` waits of the run and
+/// the runs below it.
 fn was_resumed(conn: &Connection, run_id: &str, generation: i64) -> Result<bool> {
-    if generation <= 1 {
-        return Ok(false);
+    let has_gap: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM workflow_run_waits \
+                        WHERE run_id = :run AND kind = 'stopped')",
+        named_params! { ":run": run_id },
+        |r| r.get(0),
+    )?;
+    if has_gap || generation <= 1 {
+        return Ok(has_gap);
     }
-    let slot_waits: i64 = conn.query_row(
+    let pool_waits: i64 = conn.query_row(
         &format!(
             "{RUN_TREE_CTE}
              SELECT COUNT(*) FROM workflow_run_waits \
-             WHERE kind = 'slot' AND workflow_run_id IN (SELECT id FROM tree)"
+             WHERE kind = 'pool' AND run_id IN (SELECT id FROM tree)"
         ),
         named_params! { ":root": run_id },
         |r| r.get(0),
     )?;
-    Ok(generation - 1 > slot_waits)
+    Ok(generation - 1 > pool_waits)
 }
 
 /// Holds while a step may be reported as stalled: it never was, the last report is old enough, or
@@ -821,18 +829,23 @@ mod tests {
             );
         }
 
+        /// A wait of `kind`: one of runkon's, or `usage_limit`.
         fn wait(&self, run: &str, kind: &str, from: f64, to: Option<f64>) {
-            self.exec(
-                "INSERT INTO workflow_run_waits (id, workflow_run_id, kind, started_at, ended_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    crate::new_id(),
-                    run,
-                    kind,
-                    self.ago(from),
-                    to.map(|t| self.ago(t))
-                ],
-            );
+            let (id, from, to) = (crate::new_id(), self.ago(from), to.map(|t| self.ago(t)));
+            if kind == "usage_limit" {
+                self.exec(
+                    "INSERT INTO conductor_usage_waits (id, run_id, started_at, ended_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, run, from, to],
+                );
+            } else {
+                self.exec(
+                    "INSERT INTO workflow_run_waits \
+                     (id, run_id, kind, detail, started_at, ended_at) \
+                     VALUES (?1, ?2, ?3, 'agent', ?4, ?5)",
+                    params![id, run, kind, from, to],
+                );
+            }
         }
 
         fn question(&self, status: &str, from: f64, to: Option<f64>) {
@@ -1026,13 +1039,13 @@ mod tests {
         set(6, "generation = 2");
         // One engine start per wait for a place, also a child run's: not a resume.
         set(7, "generation = 3");
-        f.wait(&run(7), "slot", 1500.0, Some(1499.0));
+        f.wait(&run(7), "pool", 1500.0, Some(1499.0));
         f.run("child", "review-pr", Some("r1"), "completed", 1.0);
         f.exec(
             "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = 'child'",
             [run(7)],
         );
-        f.wait("child", "slot", 1480.0, Some(1479.0));
+        f.wait("child", "pool", 1480.0, Some(1479.0));
         // A failed attempt of a step in a run that completed.
         f.exec(
             "UPDATE workflow_run_steps SET status = 'failed' WHERE workflow_run_id = ?1",
@@ -1041,6 +1054,22 @@ mod tests {
         // 20, less the runs 6 and 8.
         let limit = f.limit("verify");
         assert_eq!((limit.source, limit.samples), (LimitSource::Default, 18));
+    }
+
+    /// Its two engine starts would pass for a wait for a place, but its gap says otherwise.
+    #[test]
+    fn a_run_with_a_gap_before_a_resume_is_left_out() {
+        let f = Fixture::new();
+        f.history("ticket-to-pr", "r1", "verify", 21, |_| 10.0);
+        let run = "ticket-to-pr-r1-verify-1";
+        f.exec(
+            "UPDATE workflow_runs SET generation = 2 WHERE id = ?1",
+            [run],
+        );
+        f.wait(run, "pool", 1500.0, Some(1499.0));
+        assert_eq!(f.limit("verify").samples, 21);
+        f.wait(run, "stopped", 1480.0, Some(1470.0));
+        assert_eq!(f.limit("verify").samples, 20);
     }
 
     #[test]
@@ -1106,8 +1135,8 @@ mod tests {
             // 90 of the 100 minutes, in two waits that overlap.
             let run = format!("ticket-to-pr-r1-implement-{i}");
             let from = 1440.0 + i as f64;
-            f.wait(&run, "slot", from - 5.0, Some(from - 60.0));
-            f.wait(&run, "slot", from - 50.0, Some(from - 95.0));
+            f.wait(&run, "pool", from - 5.0, Some(from - 60.0));
+            f.wait(&run, "pool", from - 50.0, Some(from - 95.0));
         }
         assert_eq!(f.limit("implement").p95_ms, Some(min(10.0)));
 
@@ -1122,7 +1151,7 @@ mod tests {
         f.event(1.0);
         f.wait("root", "usage_limit", 55.0, Some(35.0));
         // A place the run above waited for is its own matter.
-        f.wait("root", "slot", 60.0, Some(1.0));
+        f.wait("root", "pool", 60.0, Some(1.0));
         f.question("responded", 30.0, Some(15.0));
         assert_eq!(f.delay().elapsed_ms, min(25.0));
         f.question("dismissed", 12.0, Some(2.0));

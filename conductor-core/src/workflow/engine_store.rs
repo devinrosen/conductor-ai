@@ -10,12 +10,15 @@
 //!   another run is `GateAnswer::OtherRun`, one for a missing step or a step that isn't a gate
 //!   is `GateAnswer::NoGate`, and a refused answer is `GateAnswer::NotWaiting`.
 //! - `list_runs` and `set_step_progress` are the SQLite store's, on conductor's tables, which
-//!   migrations 108 and 109 brought to runkon's flow schema 8.
+//!   migrations 108, 109 and 110 brought to runkon's flow schema 9.
 //! - Each agent step attempt's tokens and cost go to `workflow_step_usage` through the SQLite
 //!   store (`record_step_usage`), which `step_usage`, `run_usage` and `list_runs` read. Conductor's
 //!   own cost figures still come from `agent_runs` and the run's figures.
-//! - A run that waits for a pool place gets an open `slot` wait, so its working time leaves the
-//!   wait out. It ends when the run goes on, or when it is resumed (`mark_run_resuming`).
+//! - The SQLite store records a run's wait for a pool place in `workflow_run_waits`, from
+//!   `set_run_waiting` to the next status write, so the run's working time leaves it out. Conductor
+//!   opens no such wait itself. Its own status writes end one too, and `mark_run_resuming` records
+//!   the gap before a resume, because the engine finds the run reopened. The pause for a usage
+//!   limit, which runkon doesn't know, is in `conductor_usage_waits` (`run_figures`).
 //! - A run the engine ends gets its cost and working time.
 
 use std::collections::HashMap;
@@ -30,12 +33,13 @@ use runkon_flow::traits::persistence::{
 };
 use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
 use runkon_flow::types::{
-    RunSummary, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    NewRunWait, RunSummary, RunWaitRow, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
+    WorkflowRun, WorkflowRunStep,
 };
 use rusqlite::{Connection, OptionalExtension};
 
 use super::persistence_sqlite::SqliteWorkflowPersistence;
-use super::run_figures::{self, WaitKind};
+use super::run_figures;
 use super::{WorkflowRunStatus, WorkflowStepStatus};
 
 type Result<T> = std::result::Result<T, EngineError>;
@@ -91,40 +95,11 @@ impl ConductorPersistence {
         }
     }
 
-    /// Record that `run_id` waits for a pool place. An ancestor that waits for a descendant's
-    /// place records nothing: the descendant's wait counts for the whole tree. Only logs an
-    /// error: the run waits anyway.
-    fn record_place_wait(&self, run_id: &str, waiting_on: &WaitingOn) {
-        let WaitingOn::Resource {
-            run_id: waiter,
-            since,
-            ..
-        } = waiting_on
-        else {
-            return;
-        };
-        if waiter != run_id {
-            return;
-        }
-        let since = match since.as_str() {
-            "" => Utc::now().to_rfc3339(),
-            since => since.to_string(),
-        };
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = run_figures::open_wait(&conn, run_id, WaitKind::Slot, &since) {
-            tracing::warn!("run {run_id}: could not record its wait for a pool place: {e}");
-        }
-    }
-
-    /// End the wait [`Self::record_place_wait`] recorded, if one is open. Only logs an error.
-    fn record_place_wait_end(&self, run_id: &str) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let closed = run_figures::close_waits(&conn, run_id, Some(WaitKind::Slot), Utc::now());
-        if let Err(e) = closed {
-            tracing::warn!(
-                "run {run_id}: could not record the end of its wait for a pool place: {e}"
-            );
-        }
+    /// For runkon's store conformance suite: set the inputs of a run, as a host does when it
+    /// starts one.
+    #[cfg(test)]
+    fn set_run_inputs(&self, run_id: &str, inputs: &HashMap<String, String>) {
+        self.inner.set_run_inputs(run_id, inputs);
     }
 }
 
@@ -229,6 +204,15 @@ impl RunStore for ConductorPersistence {
         self.inner.list_runs(filter, after, limit)
     }
 
+    // The trait's defaults read one run at a time.
+    fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>> {
+        self.inner.child_runs(parent_ids)
+    }
+
+    fn get_runs(&self, run_ids: &[String]) -> Result<Vec<RunSummary>> {
+        self.inner.get_runs(run_ids)
+    }
+
     fn update_run_status(
         &self,
         run_id: &str,
@@ -280,21 +264,40 @@ impl RunStore for ConductorPersistence {
         generation: i64,
         waiting_on: &WaitingOn,
     ) -> Result<bool> {
-        let written = self
-            .inner
-            .set_run_waiting(run_id, token, generation, waiting_on)?;
-        if written {
-            self.record_place_wait(run_id, waiting_on);
-        }
-        Ok(written)
+        self.inner
+            .set_run_waiting(run_id, token, generation, waiting_on)
     }
 
     fn clear_run_waiting(&self, run_id: &str, token: &str, generation: i64) -> Result<bool> {
-        let cleared = self.inner.clear_run_waiting(run_id, token, generation)?;
-        if cleared {
-            self.record_place_wait_end(run_id);
-        }
-        Ok(cleared)
+        self.inner.clear_run_waiting(run_id, token, generation)
+    }
+
+    // The trait's defaults record no waits.
+    fn records_waits(&self) -> bool {
+        self.inner.records_waits()
+    }
+
+    fn open_run_wait(&self, wait: NewRunWait) -> Result<Option<String>> {
+        self.inner.open_run_wait(wait)
+    }
+
+    fn close_run_wait(&self, wait_id: &str, now: DateTime<Utc>) -> Result<bool> {
+        self.inner.close_run_wait(wait_id, now)
+    }
+
+    fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>> {
+        self.inner.run_waits(run_ids)
+    }
+
+    fn reopen_ended_run_at(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.inner
+            .reopen_ended_run_at(run_id, token, generation, now)
     }
 }
 
@@ -309,6 +312,10 @@ impl StepStore for ConductorPersistence {
 
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>> {
         self.inner.get_steps(run_id)
+    }
+
+    fn get_steps_many(&self, run_ids: &[String]) -> Result<HashMap<String, Vec<WorkflowRunStep>>> {
+        self.inner.get_steps_many(run_ids)
     }
 
     fn set_step_progress(&self, step_id: &str, update: StepProgressUpdate) -> Result<()> {
@@ -333,6 +340,14 @@ impl StepStore for ConductorPersistence {
 
     fn run_usage(&self, run_id: &str, include_children: bool) -> Result<Option<UsageTotals>> {
         self.inner.run_usage(run_id, include_children)
+    }
+
+    fn run_usage_many(
+        &self,
+        run_ids: &[String],
+        include_children: bool,
+    ) -> Result<HashMap<String, UsageTotals>> {
+        self.inner.run_usage_many(run_ids, include_children)
     }
 }
 
@@ -465,8 +480,8 @@ mod tests {
         fn waits(&self) -> Vec<(String, String, String, bool)> {
             crate::db::query_collect(
                 &self.conn.lock().unwrap(),
-                "SELECT workflow_run_id, kind, started_at, ended_at IS NOT NULL \
-                 FROM workflow_run_waits ORDER BY workflow_run_id, started_at",
+                "SELECT run_id, kind, started_at, ended_at IS NOT NULL \
+                 FROM workflow_run_waits ORDER BY run_id, started_at",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -601,8 +616,8 @@ mod tests {
         }
     }
 
-    fn slot_wait(run_id: &str, since: &str, ended: bool) -> (String, String, String, bool) {
-        (run_id.into(), "slot".into(), since.into(), ended)
+    fn pool_wait(run_id: &str, since: &str, ended: bool) -> (String, String, String, bool) {
+        (run_id.into(), "pool".into(), since.into(), ended)
     }
 
     #[test]
@@ -611,12 +626,40 @@ mod tests {
         let h = Answered::new();
         h.sql("UPDATE workflow_runs SET status = 'running'");
         let generation = h.wait_for_place("run1", "run1", since);
-        assert_eq!(h.waits(), [slot_wait("run1", since, false)]);
-        assert!(h
+        assert_eq!(h.waits(), [pool_wait("run1", since, false)]);
+        let write = h
             .persistence
-            .clear_run_waiting("run1", "tok", generation)
-            .unwrap());
-        assert_eq!(h.waits(), [slot_wait("run1", since, true)]);
+            .update_run_status_fenced(
+                "run1",
+                "tok",
+                generation,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(matches!(write, RunStatusWrite::Applied));
+        assert_eq!(h.waits(), [pool_wait("run1", since, true)]);
+    }
+
+    /// runkon reads a run's waits at every start of its engine, and refuses a kind it doesn't
+    /// know: a usage-limit pause must not be among them.
+    #[test]
+    fn a_runs_waits_can_be_read_when_it_also_had_a_usage_limit_pause() {
+        use runkon_flow::types::RunWaitKind;
+
+        let since = "2026-01-01T00:05:00Z";
+        let h = Answered::new();
+        h.sql("UPDATE workflow_runs SET status = 'running'");
+        h.wait_for_place("run1", "run1", since);
+        run_figures::open_usage_wait(&h.conn.lock().unwrap(), "run1", since).unwrap();
+        assert!(h.persistence.records_waits());
+        let waits = h.persistence.run_waits(&["run1".to_string()]).unwrap();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(waits[0].kind, RunWaitKind::Pool);
+        assert_eq!(waits[0].detail, "agent");
+        assert_eq!(waits[0].ended_at, None);
     }
 
     #[test]
@@ -629,9 +672,9 @@ mod tests {
             .persistence
             .release_lease("run1", "tok", generation)
             .unwrap());
-        assert_eq!(h.waits(), [slot_wait("run1", since, false)]);
+        assert_eq!(h.waits(), [pool_wait("run1", since, false)]);
         crate::workflow::mark_run_resuming(&h.conn.lock().unwrap(), "run1").unwrap();
-        assert_eq!(h.waits(), [slot_wait("run1", since, true)]);
+        assert_eq!(h.waits(), [pool_wait("run1", since, true)]);
     }
 
     #[test]
@@ -849,7 +892,7 @@ mod tests {
         assert_eq!(
             persistence.schema_version().unwrap().stored,
             Some(FLOW_SCHEMA_VERSION),
-            "migration 109 records the flow schema"
+            "migration 110 records the flow schema"
         );
 
         let def = runkon_flow::dsl::parse_workflow_str(

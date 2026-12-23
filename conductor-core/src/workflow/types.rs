@@ -49,9 +49,12 @@ pub struct RunFigures {
     /// `conductor workflow run-stats` adds it up. `null` when no cost was recorded.
     pub total_cost_usd: Option<f64>,
     /// The time the run worked, in milliseconds: from its start to its end, less the time it
-    /// waited for a person at a gate, for a free queue slot, or for a usage limit to reset. Waits
-    /// in child runs count too. For runs that ended before conductor 0.35.0, only the time at
-    /// gates is left out, because the other waits weren't recorded.
+    /// waited for a person at a gate, for a place in a pool (such as a free queue slot), for an
+    /// outside source, or for a usage limit to reset. Waits in child runs count too. The time
+    /// between the run's failure or stop and its resume is left out as well, but not that of a
+    /// child run. For runs that ended before conductor 0.35.0, only the time at gates is left out,
+    /// and for runs resumed before 0.42.0 the time before the resume isn't, because those waits
+    /// weren't recorded.
     pub active_duration_ms: Option<i64>,
     /// How the run's cost ranks, 0 to 100: the share of comparison runs that cost less, so a run
     /// that cost more than all of them has 100. It is compared with the completed, failed and
@@ -64,7 +67,8 @@ pub struct RunFigures {
 }
 
 /// How long a run in progress has waited so far, by the same rules as `active_duration_ms`: for a
-/// person at a gate, for a free queue slot, or for a usage limit to reset, child runs included.
+/// person at a gate, for a place in a pool (such as a free queue slot), for an outside source, or
+/// for a usage limit to reset, child runs included, and between a failure or stop and the resume.
 /// The time it has worked so far is `(waiting_since ?? now) - started_at - waited_ms`, which
 /// stands still while the run waits. Both fields are `null` once the run has ended.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
