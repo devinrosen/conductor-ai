@@ -1,8 +1,9 @@
 //! Checking that queued tickets are ready before the queue starts them (#3872).
 //!
 //! When tickets are added to the queue, the runner checks each new one with
-//! [`CHECK_WORKFLOW`] before it starts work on it: one check at a time, beside the ticket runs and
-//! merges in flight, and through usage admission like any run. A ready ticket goes on.
+//! [`CHECK_WORKFLOW`] before it starts work on it: as many checks at once as the `check` pool has
+//! places (one unless its size is set live), in queue order, beside the ticket runs and merges in
+//! flight, and through usage admission like any run. A ready ticket goes on.
 //! A ticket that isn't ready is parked as not ready ([`super::ParkKind::NotReady`]) with its
 //! questions as the reason: it needs a person, its dependents wait behind it and other tickets go
 //! on. Once every new ticket is checked, one `queue.items_not_ready` notification lists all the
