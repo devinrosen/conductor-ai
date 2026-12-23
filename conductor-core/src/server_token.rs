@@ -185,6 +185,29 @@ pub fn get_or_create(path: &Path) -> Result<(String, bool)> {
     }
 }
 
+/// The token in `dir` (`~/.conductor`), under either name of the file, changing nothing: unlike
+/// [`resolve_file`], it leaves a `web-token` where a running `conductor-web` finds it. `None`
+/// when there is no file.
+pub fn peek(dir: &Path) -> Result<Option<String>> {
+    for name in [FILE_NAME, OLD_FILE_NAME] {
+        let path = dir.join(name);
+        if exists(&path)? {
+            return read_file(&path).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Write `token` to a new token file in `dir` (mode 0600), and return its path. Fails when there
+/// is one.
+pub fn store_new(dir: &Path, token: &str) -> Result<PathBuf> {
+    let path = dir.join(FILE_NAME);
+    ensure_parent(&path)?;
+    let file = create_private(&path).map_err(io_context("create the server token file", &path))?;
+    write_token(file, token, &path)?;
+    Ok(path)
+}
+
 /// Replace the token in `path` with a new one (mode 0600), and return it.
 pub fn rotate(path: &Path) -> Result<String> {
     ensure_parent(path)?;
@@ -430,6 +453,29 @@ mod tests {
         assert!(warning.contains(&old.display().to_string()), "{warning}");
         assert_eq!(load_configured(None, &new).unwrap().as_deref(), Some("new"));
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn peek_reads_either_file_and_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(peek(dir.path()).unwrap(), None);
+        let old = put(dir.path(), OLD_FILE_NAME, "old");
+        assert_eq!(peek(dir.path()).unwrap().as_deref(), Some("old"));
+        assert!(old.exists());
+        put(dir.path(), FILE_NAME, "new");
+        assert_eq!(peek(dir.path()).unwrap().as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_given_token_is_stored_once_in_a_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let path = store_new(&home, "paired").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "paired\n");
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
+        store_new(&home, "other").unwrap_err();
+        assert_eq!(peek(&home).unwrap().as_deref(), Some("paired"));
     }
 
     #[test]

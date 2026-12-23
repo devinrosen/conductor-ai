@@ -156,11 +156,12 @@ It pulls main first and re-runs itself when the pull changed `finish.sh`, so the
 3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead;
 4. holds the milestone queue around the install, because the install replaces the `conductor` every run's script steps call, and a release with a migration locks out the old processes still running. It pauses the queue with `conductor queue pause --let-merges-finish --reason "installing X.Y.Z"`, unless it is paused already: a pause it didn't make is kept as it is, and never ended. It waits until `in_flight` in `conductor queue status --json` is false (up to `FINISH_QUEUE_WAIT_SECS`, default 1800, polling every `FINISH_QUEUE_POLL_SECS`, default 10), then warns about live runs the queue doesn't count: runs started outside the queue, and runs of `gated` items. When a queue runner is up, it stops it with `conductor queue stop` and waits for it to exit (up to `FINISH_RUNNER_STOP_SECS`, default 120);
 5. runs `./install-cli.sh`, which installs the CLI with the MCP and API servers, and uninstalls `conductor-web`, the separate server of 0.42 and older;
-6. reports each running server that predates the install (`conductor dev processes` marks it stale) with its PID, launchd job, tmux pane or tty, and the reason. For an old `conductor-web` it says to stop it and start `conductor server run` there, or, for a launchd job, gives the command that changes the job ([Moving a launchd job](#moving-a-launchd-job-from-conductor-web)). It signals nothing and changes no job;
-7. starts the queue runner again with `conductor queue run` when it stopped one, then runs `conductor pipeline fetch X.Y.Z`;
-8. resumes the queue with `conductor queue resume`, only when it made the pause and nothing in the hold failed;
-9. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
-10. prints what is left by hand.
+6. brings the server's launchd agent to the new build, when [one is installed](user-guides/getting-started-web.md#run-it-as-a-service): it runs `conductor server restart`, or, for an agent that still runs `conductor-web`, `conductor server install` with the host, port and `--allow-plain-http` the agent had. It then checks with `conductor server status --json` that the server runs the new build. A failure is left over with the command to run, and doesn't keep the queue paused;
+7. reports each other running server that predates the install (`conductor dev processes` marks it stale) with its PID, launchd job, tmux pane or tty, and the reason. For an old `conductor-web` it says to stop it and start `conductor server run` there, or, for a launchd job, gives the command that changes the job ([Moving a launchd job](#moving-a-launchd-job-from-conductor-web)). It signals nothing and changes no job;
+8. starts the queue runner again with `conductor queue run` when it stopped one, then runs `conductor pipeline fetch X.Y.Z`;
+9. resumes the queue with `conductor queue resume`, only when it made the pause and nothing in the hold failed;
+10. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
+11. prints what is left by hand.
 
 Steps 1 to 3 run before the pause, so the wait for the Release workflow holds nothing. A failure after the pause leaves the queue paused, and the script prints `conductor queue resume` (and `conductor queue run`, when it stopped the runner) to run once the cause is fixed.
 
@@ -169,8 +170,8 @@ Steps 1 to 3 run before the pause, so the wait for the Release workflow holds no
 | Stopped before step 1 | an old `[web]` section with settings in the config | 1 |
 | Stopped, queue left paused | the queue doesn't drain in time (the message lists what is still in flight), the runner doesn't stop, `install-cli.sh` fails | 1 |
 | Left over, queue left paused | a failed runner start or fetch | 1 |
-| Left over | open issues in the milestone, a `release/*` branch that needs main merged in, a missing base asset, a missing `claude` or failed plugin update | 1 |
-| Manual step | restart Claude Code or run `/mcp`, restart a stale server | unchanged |
+| Left over | open issues in the milestone, a `release/*` branch that needs main merged in, a missing base asset, a missing `claude` or failed plugin update, a server agent that didn't restart on the new build | 1 |
+| Manual step | restart Claude Code or run `/mcp`, restart a stale server that isn't the launchd agent's | unchanged |
 
 `--dry-run` shows the actions without taking them. A re-run skips what is already done.
 
@@ -187,7 +188,7 @@ Each host may have a file, `~/.conductor/remotes/<host>.toml` (under `CONDUCTOR_
 | `host` | the file name | the `ssh` destination, when it differs from the file name |
 | `checkout` | `~/conductor-ai` | the conductor-ai checkout on the remote |
 | `web_port` | `3000` | the port its server listens on |
-| `server_launchd_label` | none | restart the server with `launchctl kickstart -k gui/<uid>/<label>` |
+| `server_launchd_label` | none | restart the server with `launchctl kickstart -k gui/<uid>/<label>`. It is `com.devinrosen.conductor-server` for the agent that `conductor server install` makes |
 | `web_tmux_pane` | none | or restart it in this tmux pane: Ctrl-C, then `web_command` |
 | `web_command` | `conductor server run` | what the pane runs, and what the manual step names |
 | `runner_command` | `conductor queue run` | starts the queue runner |
@@ -235,7 +236,7 @@ A launchd job that runs `conductor-web` can't be restarted once the install has 
 - `CONDUCTOR_WEB_TOKEN` in its environment becomes `CONDUCTOR_SERVER_TOKEN`;
 - the old file is kept beside it as `<label>.plist.bak`. To go back, copy it over the plist and load the job again.
 
-It then unloads the job and loads it again. `upgrade-remote.sh` runs it when a host has a `server_launchd_label`; `finish.sh` only prints the command. A job that starts `conductor-web` through a shell or a wrapper script is left as it is, and the error names what to change by hand. When the job already runs `conductor server run`, nothing changes.
+It then unloads the job and loads it again. `upgrade-remote.sh` runs it when a host has a `server_launchd_label`; `finish.sh` only prints the command, except for the agent `com.devinrosen.conductor-server`, which it replaces with `conductor server install`. A job that starts `conductor-web` through a shell or a wrapper script is left as it is, and the error names what to change by hand. When the job already runs `conductor server run`, nothing changes.
 
 ## After pulling a release
 

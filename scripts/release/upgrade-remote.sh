@@ -17,7 +17,8 @@
 #   checkout           the conductor-ai checkout on the remote (default ~/conductor-ai)
 #   web_port           the port the server listens on (default 3000)
 #   server_launchd_label  restart the server with `launchctl kickstart -k gui/<uid>/<label>`
-#                      (web_launchd_label until 0.42)
+#                      (web_launchd_label until 0.42). For the agent that `conductor server
+#                      install` makes, it is com.devinrosen.conductor-server
 #   web_tmux_pane      or restart it in this tmux pane: Ctrl-C, then <web_command>
 #   web_command        what the pane runs (default `conductor server run`)
 #   runner_command     starts the queue runner (default `conductor queue run`)

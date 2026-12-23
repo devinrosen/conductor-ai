@@ -96,7 +96,10 @@ cargo run --bin conductor-tui        # Without installing
 ```bash
 conductor server run                              # After install
 cargo run --bin conductor -- server run           # Without installing
+conductor server install                          # macOS: run it as a service, started at login
 ```
+
+`conductor server status`, `restart` and `uninstall` manage the service ([guide](docs/user-guides/getting-started-web.md#run-it-as-a-service)).
 
 ## Workflows
 
