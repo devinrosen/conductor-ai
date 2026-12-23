@@ -1540,6 +1540,107 @@ assert_exit 1
 assert_no_stop_marker
 assert_stderr_contains "DEFER_BASE must be true or false"
 
+# --- the rechecks after a wait leave a moved base to merge-prepared (#4331) ---
+
+# run_recheck STEP — run check-pr-ready.sh with the env STEP has in prepare-merge.wf. The inputs
+# take their defaults; the ticket and the run ID have no value in a fixture.
+run_recheck() {
+  local step="$1" wf="$REPO_ROOT/.conductor/workflows/prepare-merge.wf" env_line pair name value
+  local args=()
+  STDOUT="" STDERR="" EXIT=""
+  env_line=$(awk -v s="$step" '$0 ~ "script " s " \\{" { p = 1 } p && /env *=/ { print; exit } p && /^ *\}$/ { exit }' "$wf")
+  [ -n "$env_line" ] || { fail "$wf: no env for $step"; return; }
+  while IFS= read -r pair; do
+    name="${pair%% =*}"
+    value="${pair#*\"}"
+    value="${value%\"}"
+    case "$name" in TICKET_SOURCE_ID | WORKFLOW_RUN_ID) continue ;; esac
+    case "$value" in
+      "{{confirm}}" | "{{sign_off}}" | "{{ask_sign_off}}" | "{{dry_run}}") value=false ;;
+      *"{{"*) fail "$wf: $step has no fixture value for $name = $value" ;;
+    esac
+    args+=("$name=$value")
+  done < <(printf '%s\n' "$env_line" | grep -oE '[A-Z_]+ = "[^"]*"')
+  [ "${#args[@]}" -gt 0 ] || { fail "$wf: could not read the env of $step"; return; }
+  run_ready "${args[@]}"
+}
+
+# assert_recheck_refused REASON — a refusal for REASON that emits, merges and pushes nothing.
+assert_recheck_refused() {
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "$1"
+  assert_eq "" "$STDOUT" "a refusal emits no markers"
+  assert_nothing_merged
+}
+
+for step in recheck-after-checks recheck-after-rereview; do
+  case_begin "$step: a base that moved cleanly is left to merge-prepared (#4331)"
+  new_case
+  review_head
+  base_commit base.txt
+  run_recheck "$step"
+  assert_exit 0
+  assert_marker pr_ready
+  assert_no_marker base_merged
+  assert_jq ".base_deferred == \"true\" and .head_sha == \"$head\""
+  assert_nothing_merged
+
+  case_begin "$step: a base that conflicts is left to merge-prepared (#4331)"
+  new_case
+  review_head
+  base_commit .conductor/verify-recipe.md
+  set_pr '.mergeable = "CONFLICTING"'
+  run_recheck "$step"
+  assert_exit 0
+  assert_marker pr_ready
+  assert_no_marker base_conflicts
+  assert_jq ".base_deferred == \"true\" and .head_sha == \"$head\""
+  assert_nothing_merged
+
+  # Deferring the base must not hide what is wrong with the PR itself.
+  for base in unmoved moved; do
+    case_begin "$step: a head that moved refuses, base $base (#4331)"
+    new_commit_case
+    head="$fix"
+    [ "$base" = unmoved ] || base_commit base.txt
+    run_recheck "$step"
+    assert_recheck_refused "predates head ${fix:0:7}"
+
+    case_begin "$step: a missing review refuses, base $base (#4331)"
+    new_case
+    review_head
+    echo '[]' > "$stub/reviews.json"
+    [ "$base" = unmoved ] || base_commit base.txt
+    run_recheck "$step"
+    assert_recheck_refused "no conductor review"
+
+    case_begin "$step: a failing required check refuses, base $base (#4331)"
+    new_case
+    review_head
+    echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' > "$stub/checks.json"
+    [ "$base" = unmoved ] || base_commit base.txt
+    run_recheck "$step"
+    assert_recheck_refused "required check failing: Test"
+  done
+done
+
+case_begin "prepare-merge: every check-pr-ready after the first has DEFER_BASE (#4331)"
+for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
+  [ -f "$wf" ] || continue
+  # "NAME yes|no" for each script step that runs check-pr-ready, whatever its name is.
+  rechecks=$(awk '
+    /^ *script [a-z0-9-]+ *\{/ { name = $2; ready = 0; defer = "no"; next }
+    /^ *\/\// { next }
+    name != "" && /^ *run *= *"\.conductor\/scripts\/check-pr-ready(\.sh)?"/ { ready = 1 }
+    name != "" && /DEFER_BASE = "true"/ { defer = "yes" }
+    name != "" && /^ *\}$/ { if (ready && name != "check-pr-ready") print name, defer; name = "" }' "$wf")
+  [ -n "$rechecks" ] || fail "$wf: found no check-pr-ready recheck"
+  while read -r name defer; do
+    [ "$defer" != no ] || fail "$wf: $name lacks DEFER_BASE = \"true\""
+  done <<< "$rechecks"
+done
+
 case_begin "behind the base with a conflict: merge aborted, refused"
 new_case
 git checkout -q main && commit_file "$repo" .conductor/verify-recipe.md other "conflicting base" && git push -q origin main:release/0.22.2 && git checkout -q feature
@@ -5417,9 +5518,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.2.0 since #4211 (1.1.0 was #4117, the device stage before the gate), and
+# prepare-merge is 1.4.0 since #4331 (1.1.0 was #4117, the device stage before the gate; 1.2.0
+# #4211; 1.3.0 #4251, a fix from a person's note), and
 # merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.3.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.4.0 merge-prepared:1.1.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -5567,13 +5669,13 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
     END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
     || fail "$wf: the checks_pending block is not between verify-acceptance and post-verification"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-checks/ { p = 1 } p && /env *=/ { print; exit }')
-  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"'; do
+  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"'; do
     case "$recheck" in *"$want"*) ;; *) fail "$wf: recheck-after-checks lacks $want" ;; esac
   done
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.3.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.4.0 merge-prepared:1.1.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

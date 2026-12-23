@@ -24,10 +24,11 @@
 # wait-for-pr-checks has already waited before them. A dry run doesn't poll, and neither does a
 # PR whose base branch says `[ci] pr_checks = false` in .conductor/pipeline.toml (the repo's PRs
 # run no CI, #3812; pr_runs_no_ci in lib-pr-checks.sh). Checks that are reported always count,
-# DEFER_BASE (true or false, default false; "true" only on the recheck after iterate-pr,
-# #3855): a base that moved or conflicts doesn't refuse. The queue lets other PRs merge while
-# one of iterate-pr's gates waits for a person, so that is normal there. base_deferred is then
-# "true", and sync-base.sh brings the base in before the merge.
+# DEFER_BASE (true or false, default false; "true" on every recheck in prepare-merge, #3855,
+# #4331): a base that moved or conflicts doesn't refuse. Other PRs merge while a gate, a review
+# or the wait for CI runs, so that is normal there. base_deferred is then "true", and
+# merge-prepared (its sync-base.sh) brings the base in before the merge. The head, the review and
+# the required checks are still checked.
 #
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
 # repo's verify recipe exists on the branch, or the base gained it after the branch forked,

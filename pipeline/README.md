@@ -3087,7 +3087,8 @@ runkon schema in a patch release, and the gate's migration note), `release-test-
 dry-run smokes through `smoke-workflows.sh`, on a copy of the home when the release adds a
 migration), `release-test-downstream.sh` (`scripts/release/smoke-downstream.sh` with the branch
 build, refused rather than run against a newer real database), `release-bump.sh` (`bump.sh`,
-skipped when HEAD is the release commit) and `release-after-merge.sh` (the `finish.sh` step, which
+skipped when HEAD is the release commit), `release-version-checks.sh` (the tests that depend on the
+version, run on the release commit before the push) and `release-after-merge.sh` (the `finish.sh` step, which
 the run never runs: it reinstalls the `conductor` the run uses). They are in `exclude`.
 
 ### Settings: `[release]`
