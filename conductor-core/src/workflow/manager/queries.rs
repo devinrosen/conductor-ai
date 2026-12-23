@@ -728,6 +728,10 @@ pub fn list_workflow_runs_filtered_paginated(
 /// List recent workflow runs across all worktrees, ordered by started_at DESC.
 /// Only includes runs whose associated worktree is `active` (or runs with no
 /// worktree, i.e. ephemeral/repo-targeted runs). Dry runs are hidden.
+///
+/// Every row meets the bound on `started_at`. It makes SQLite search `idx_workflow_runs_started`
+/// from its newest end instead of reading the table, and `rowid` keeps runs that started at the
+/// same time in the order of insertion.
 pub fn list_all_workflow_runs(
     conn: &Connection,
     limit: usize,
@@ -738,9 +742,10 @@ pub fn list_all_workflow_runs(
             "SELECT workflow_runs.* \
                  FROM workflow_runs \
                  LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
-                 WHERE ({ACTIVE_WORKTREE_GUARD}) \
+                 WHERE workflow_runs.started_at >= '' \
+                   AND ({ACTIVE_WORKTREE_GUARD}) \
                    AND {NOT_DRY_RUN} \
-                 ORDER BY workflow_runs.started_at DESC LIMIT :limit"
+                 ORDER BY workflow_runs.started_at DESC, workflow_runs.rowid LIMIT :limit"
         ),
         named_params! { ":limit": limit as i64 },
     )
@@ -1018,8 +1023,11 @@ pub fn list_workflow_runs_for_scope(
 
 /// List recent workflow runs for a specific repo, ordered by started_at DESC.
 /// Includes runs from all worktrees belonging to the repo, plus any repo-targeted runs.
-/// Matches via `workflow_runs.repo_id` OR via the worktree join, since worktree-targeted
+/// Matches via `workflow_runs.repo_id` OR via the repo's worktrees, since worktree-targeted
 /// runs may have `repo_id = NULL` and are only linked to the repo through `worktrees.repo_id`.
+///
+/// The inner statement chooses the runs by id, so only those are read and sorted whole: a row is
+/// about 10 KB. The `+` keeps SQLite from walking the index on `started_at` for the outer order.
 pub fn list_workflow_runs_for_repo(
     conn: &Connection,
     repo_id: &str,
@@ -1028,12 +1036,15 @@ pub fn list_workflow_runs_for_repo(
     query_runs(
         conn,
         &format!(
-            "SELECT DISTINCT workflow_runs.* \
-             FROM workflow_runs \
-             LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
-             WHERE (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id) \
-               AND {NOT_DRY_RUN} \
-             ORDER BY workflow_runs.started_at DESC LIMIT :limit"
+            "SELECT * FROM workflow_runs \
+             WHERE id IN ( \
+                 SELECT id FROM workflow_runs \
+                 WHERE (repo_id = :repo_id \
+                        OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = :repo_id)) \
+                   AND {NOT_DRY_RUN} \
+                 ORDER BY started_at DESC, rowid LIMIT :limit \
+             ) \
+             ORDER BY +started_at DESC, rowid"
         ),
         named_params! { ":repo_id": repo_id, ":limit": limit as i64 },
     )

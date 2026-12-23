@@ -10,7 +10,7 @@ use super::super::db::{
     row_to_agent_run, AGENT_RUN_COLS_A, AGENT_RUN_COLS_AR, AGENT_RUN_COLS_A_NULL_PLAN,
     AGENT_RUN_SELECT,
 };
-use super::super::status::AgentRunStatus;
+use super::super::status::{AgentRunStatus, ACTIVE_STATUSES_SQL};
 use super::super::types::{AgentRun, INTERACTIVE_RUNTIME};
 use super::AgentManager;
 
@@ -144,20 +144,23 @@ impl<'a> AgentManager<'a> {
         Ok(map)
     }
 
-    /// Returns the latest agent run for each worktree, keyed by worktree_id.
+    /// Returns the latest agent run for each worktree, keyed by worktree_id. Of runs that
+    /// started at the same time, it is the one inserted last.
+    ///
+    /// `CROSS JOIN` makes SQLite start from the worktrees and look up one run for each. With a
+    /// plain `JOIN` it reads every agent run.
     pub fn latest_runs_by_worktree(&self) -> Result<HashMap<String, AgentRun>> {
         let runs = query_collect(
             self.conn,
             &format!(
                 "SELECT {AGENT_RUN_COLS_A} \
-                 FROM agent_runs a \
-                 INNER JOIN ( \
-                     SELECT worktree_id, MAX(started_at) AS max_started \
-                     FROM agent_runs WHERE {inner} GROUP BY worktree_id \
-                 ) latest ON a.worktree_id = latest.worktree_id AND a.started_at = latest.max_started \
-                 WHERE {outer}",
-                inner = not_dry_run_driver("agent_runs"),
-                outer = not_dry_run_driver("a")
+                 FROM worktrees w \
+                 CROSS JOIN agent_runs a ON a.id = ( \
+                     SELECT l.id FROM agent_runs l \
+                     WHERE l.worktree_id = w.id AND {} \
+                     ORDER BY l.started_at DESC, l.rowid DESC LIMIT 1 \
+                 )",
+                not_dry_run_driver("l")
             ),
             [],
             row_to_agent_run,
@@ -259,6 +262,19 @@ impl<'a> AgentManager<'a> {
             where_parts.push("w.repo_id = ?".to_string());
         }
 
+        // A list of every worktree and repo is read from an index on `started_at`, which has to
+        // appear in the statement: the partial `idx_agent_runs_active` is used only when its
+        // predicate is repeated, and `idx_agent_runs_started` is searched, not scanned, only with
+        // a bound. Every row meets that bound.
+        let unscoped = worktree_id.is_none() && repo_id.is_none();
+        if unscoped {
+            where_parts.push(if status.is_some_and(AgentRunStatus::is_active) {
+                format!("status IN {ACTIVE_STATUSES_SQL}")
+            } else {
+                "started_at >= ''".to_string()
+            });
+        }
+
         if let Some(s) = status {
             param_values.push(rusqlite::types::Value::Text(s.to_string()));
             let col = if use_join { "ar.status" } else { "status" };
@@ -278,15 +294,18 @@ impl<'a> AgentManager<'a> {
         } else {
             format!(" WHERE {}", where_parts.join(" AND "))
         };
-        let order_col = if use_join {
-            "ar.started_at"
+        let order_by = if use_join {
+            "ar.started_at DESC"
+        } else if unscoped {
+            // Walked backwards, the index gives equal times in the reverse order of insertion.
+            "started_at DESC, rowid"
         } else {
-            "started_at"
+            "started_at DESC"
         };
 
         param_values.push(rusqlite::types::Value::Integer(limit as i64));
         param_values.push(rusqlite::types::Value::Integer(offset as i64));
-        let sql = format!("{sql_base}{where_clause} ORDER BY {order_col} DESC LIMIT ? OFFSET ?");
+        let sql = format!("{sql_base}{where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(param_values.iter()),
@@ -1170,5 +1189,137 @@ mod tests {
             .unwrap();
         ids.sort();
         assert_eq!(ids, vec!["headless-r1", "main-r2", "wt-r1"]);
+    }
+
+    /// `(id, worktree, status, started_at)` in the order of insertion, which isn't that of the ids.
+    /// `w1` has several runs, two of them newest at the same time, `w4` one and `w3` none. `b`
+    /// drives a dry run.
+    const SEEDED_RUNS: [(&str, Option<&str>, AgentRunStatus, &str); 9] = [
+        ("e", Some("w1"), AgentRunStatus::Completed, "2026-01-01"),
+        ("d", Some("w1"), AgentRunStatus::Failed, "2026-01-03"),
+        ("c", Some("w1"), AgentRunStatus::Running, "2026-01-03"),
+        ("b", Some("w1"), AgentRunStatus::Idle, "2026-01-05"),
+        ("a", Some("w2"), AgentRunStatus::Cancelled, "2026-01-02"),
+        (
+            "f",
+            Some("w2"),
+            AgentRunStatus::WaitingForFeedback,
+            "2026-01-01",
+        ),
+        ("g", Some("w4"), AgentRunStatus::Completed, "2026-01-03"),
+        ("i", None, AgentRunStatus::Running, "2026-01-03"),
+        ("h", None, AgentRunStatus::Failed, "2026-01-03"),
+    ];
+    const DRY_RUN_DRIVER: &str = "b";
+
+    fn seeded_runs() -> rusqlite::Connection {
+        use crate::test_helpers::{insert_test_agent_run_with, insert_test_worktree, TestAgentRun};
+        let conn = setup_db();
+        insert_test_worktree(&conn, "w3", "r1", "feat-none", "/tmp/ws/feat-none");
+        insert_test_worktree(&conn, "w4", "r1", "feat-one", "/tmp/ws/feat-one");
+        for (id, worktree_id, status, started_at) in SEEDED_RUNS {
+            insert_test_agent_run_with(
+                &conn,
+                &TestAgentRun {
+                    id,
+                    worktree_id,
+                    session_id: None,
+                    status: status.as_str(),
+                    runtime: "claude",
+                    parent_run_id: None,
+                    started_at,
+                },
+            );
+        }
+        conn.execute(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, dry_run, started_at) \
+             VALUES ('smoke', 'wf', ?1, 'completed', 1, '2026-01-05')",
+            [DRY_RUN_DRIVER],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// The statement that `latest_runs_by_worktree` had before #4348 gives the same runs.
+    #[test]
+    fn latest_runs_by_worktree_gives_what_it_gave_before() {
+        let conn = seeded_runs();
+        let before: std::collections::HashMap<String, String> = crate::db::query_collect(
+            &conn,
+            "SELECT a.worktree_id, a.id FROM agent_runs a \
+             INNER JOIN ( \
+                 SELECT worktree_id, MAX(started_at) AS max_started FROM agent_runs \
+                 WHERE NOT EXISTS (SELECT 1 FROM workflow_runs wr \
+                     WHERE wr.parent_run_id = agent_runs.id AND wr.dry_run = 1) \
+                 GROUP BY worktree_id \
+             ) latest ON a.worktree_id = latest.worktree_id AND a.started_at = latest.max_started \
+             WHERE NOT EXISTS (SELECT 1 FROM workflow_runs wr \
+                 WHERE wr.parent_run_id = a.id AND wr.dry_run = 1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let now: std::collections::HashMap<String, String> = AgentManager::new(&conn)
+            .latest_runs_by_worktree()
+            .unwrap()
+            .into_iter()
+            .map(|(worktree, run)| (worktree, run.id))
+            .collect();
+        assert_eq!(now, before);
+        let expected = [("w1", "c"), ("w2", "a"), ("w4", "g")];
+        let expected = expected.map(|(w, r)| (w.to_string(), r.to_string()));
+        assert_eq!(now, std::collections::HashMap::from(expected));
+    }
+
+    /// Newest first, and runs that started at the same time in the order of insertion.
+    #[test]
+    fn list_agent_runs_of_every_worktree_keeps_its_order() {
+        let conn = seeded_runs();
+        let mgr = AgentManager::new(&conn);
+        let statuses = [
+            None,
+            Some(AgentRunStatus::Running),
+            Some(AgentRunStatus::WaitingForFeedback),
+            Some(AgentRunStatus::Idle),
+            Some(AgentRunStatus::Completed),
+            Some(AgentRunStatus::Failed),
+            Some(AgentRunStatus::Cancelled),
+        ];
+        for status in statuses {
+            for include_dry_run in [false, true] {
+                let mut expected: Vec<_> = SEEDED_RUNS
+                    .into_iter()
+                    .filter(|r| status.is_none_or(|s| r.2 == s))
+                    .filter(|r| include_dry_run || r.0 != DRY_RUN_DRIVER)
+                    .collect();
+                // A stable sort, so it keeps the order of equal times.
+                expected.sort_by_key(|r| std::cmp::Reverse(r.3));
+                for (limit, offset) in [(50, 0), (1, 0), (2, 1), (3, 3)] {
+                    let page: Vec<&str> = expected
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|r| r.0)
+                        .collect();
+                    let runs = mgr
+                        .list_agent_runs(
+                            None,
+                            None,
+                            status.as_ref(),
+                            limit,
+                            offset,
+                            include_dry_run,
+                        )
+                        .unwrap();
+                    let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+                    assert_eq!(
+                        ids, page,
+                        "{status:?} dry={include_dry_run} {limit}/{offset}"
+                    );
+                }
+            }
+        }
     }
 }
