@@ -90,7 +90,12 @@ mod tests {
         let started = Instant::now();
         end_group(&mut child, libc::SIGTERM, Duration::from_millis(300)).unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(!signal_group(child.id(), 0), "nothing is left in the group");
+        // The killed `sleep` is orphaned, and on Linux it counts as there until init reaps it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signal_group(child.id(), 0) {
+            assert!(Instant::now() < deadline, "something is left in the group");
+            std::thread::sleep(TICK);
+        }
     }
 
     #[test]
