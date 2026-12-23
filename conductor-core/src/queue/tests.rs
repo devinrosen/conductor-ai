@@ -2478,6 +2478,84 @@ fn in_flight_says_whether_anything_is_still_under_way() {
     assert!(in_flight(&pause(false)));
 }
 
+/// An item shows the step at work in its run or one below it (#4123): of steps that run at once,
+/// one that reported progress, then the latest started, then the highest ID.
+#[test]
+fn an_item_shows_its_running_step() {
+    use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+    let f = Fixture::new();
+    let ticket = f.ticket("alpha", "1");
+    f.queue("alpha", &[&ticket], "main");
+    insert_test_wf_run(&f.conn, "root", "ticket-to-pr", "running", None);
+    insert_test_wf_run(&f.conn, "child", "review-pr", "running", None);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'root' WHERE id = 'child'",
+            [],
+        )
+        .unwrap();
+    let id = f.id("alpha#1");
+    set_run(&f.conn, &id, "root").unwrap();
+    set_state(&f.conn, &id, QueueState::Running, None).unwrap();
+    let now = Utc::now();
+    let step = |id: &str, run: &str, role: &str, seconds_ago: i64| {
+        let started = (now - chrono::Duration::seconds(seconds_ago)).to_rfc3339();
+        insert_test_wf_step(
+            &f.conn, id, run, id, role, "running", 0, &started, None, None,
+        );
+    };
+    let item = || {
+        let entries = snapshot(&f.conn, &f.config).unwrap();
+        status_json(&entries, &RunnerStatus::default())["items"][0].clone()
+    };
+
+    // The step that calls the child run does no work itself.
+    step("call", "root", "workflow", 60);
+    assert!(item()["running_step"].is_null());
+
+    step("a-review", "child", "reviewer", 50);
+    let shown = item();
+    let started = shown["running_step"]["started_at"].clone();
+    assert_eq!(
+        shown["running_step"],
+        json!({
+            "run_id": "child",
+            "workflow": "review-pr",
+            "step_id": "a-review",
+            "step_name": "a-review",
+            "role": "reviewer",
+            "started_at": started,
+            "progress": null,
+            "last_output_at": null,
+        })
+    );
+    assert!(shown["display"]["detail"].is_null(), "{shown}");
+
+    step("b-lint", "child", "script", 40);
+    step("c-lint", "child", "script", 40);
+    assert_eq!(item()["running_step"]["step_id"], "c-lint");
+    step("d-older", "child", "script", 45);
+    assert_eq!(item()["running_step"]["step_id"], "c-lint");
+
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET progress = '{\"doing\":\"UI tests\",\"done\":43}' \
+             WHERE id = 'd-older'",
+            [],
+        )
+        .unwrap();
+    let shown = item();
+    assert_eq!(shown["running_step"]["step_id"], "d-older");
+    assert_eq!(
+        shown["running_step"]["progress"],
+        json!({"doing": "UI tests", "done": 43})
+    );
+    assert_eq!(shown["display"]["detail"], "d-older: UI tests · 43 done");
+
+    set_state(&f.conn, &id, QueueState::Parked, Some("it broke")).unwrap();
+    assert!(item()["running_step"].is_null(), "its run doesn't count");
+}
+
 #[test]
 fn status_json_has_exactly_these_keys() {
     fn keys(v: &Value) -> Vec<&str> {
@@ -2542,6 +2620,7 @@ fn status_json_has_exactly_these_keys() {
             "retry",
             "run_ids",
             "run_status",
+            "running_step",
             "sign_off",
             "stage",
             "state",
@@ -2571,6 +2650,7 @@ fn status_json_has_exactly_these_keys() {
         "resume_from_step",
         "retry",
         "run_status",
+        "running_step",
         "sign_off",
         "being_fixed",
         "check",

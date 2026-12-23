@@ -19,7 +19,7 @@ use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
 use crate::state::AppState;
-use crate::{pool_assignments, pools, queue_reads, reaper, tailscale};
+use crate::{pool_assignments, pools, queue_reads, reaper, step_progress, tailscale};
 
 /// The options of `conductor server run`.
 #[derive(Debug, Default)]
@@ -405,6 +405,12 @@ async fn serve(options: Options) -> Result<()> {
             }
         }
     });
+
+    // What a running script step reports is written by the workflow engine, another process.
+    tokio::spawn(step_progress::forward_step_progress(
+        state.db_path.clone(),
+        state.events.clone(),
+    ));
 
     // A pool's size, holders and waiters can change in any process. This polls every 2 seconds
     // and passes a change on to the EventBus.

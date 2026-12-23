@@ -722,12 +722,7 @@ fn active_json(
         let mut value = serde_json::to_value(run)?;
         value["wait"] = serde_json::to_value(waits.wait(conn, run))?;
         let active = steps.get(&run.id).into_iter().flatten();
-        let active = active.map(|step| -> Result<serde_json::Value> {
-            let mut step_value = serde_json::to_value(step)?;
-            let pool = pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
-            step_value["pool"] = serde_json::to_value(pool)?;
-            Ok(step_value)
-        });
+        let active = active.map(|step| step_with_pool(conn, &pools, step));
         value["active_steps"] = serde_json::Value::Array(active.collect::<Result<_>>()?);
         Ok(value)
     };
@@ -737,6 +732,55 @@ fn active_json(
         "runs": list(runs)?,
         "pending_usage_resumes": list(pending)?,
     }))
+}
+
+/// `step` with the `pool` it is in, `null` when it is in none (#4189).
+fn step_with_pool(
+    conn: &Connection,
+    pools: &StepPools,
+    step: &conductor_core::workflow::WorkflowRunStep,
+) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(step)?;
+    let pool = pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
+    value["pool"] = serde_json::to_value(pool)?;
+    Ok(value)
+}
+
+/// Whether `step` is running or waiting: a step that has a pool to report (#4189).
+fn is_active_step(step: &conductor_core::workflow::WorkflowRunStep) -> bool {
+    use conductor_core::workflow::WorkflowStepStatus;
+    matches!(
+        step.status,
+        WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
+    )
+}
+
+/// `workflow run-show --json` (#4123): the run with all of its `steps`, the running and waiting
+/// ones with their `pool`, as [`active_json`] has them.
+fn run_show_json(conn: &Connection, run_id: &str) -> Result<serde_json::Value> {
+    let run = conductor_core::workflow::get_workflow_run(conn, run_id)?
+        .ok_or_else(|| anyhow::anyhow!("Workflow run not found: {run_id}"))?;
+    let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
+    let pools = StepPools::now_if(conn, steps.iter().any(is_active_step))?;
+    let steps = steps.iter().map(|step| -> Result<serde_json::Value> {
+        if is_active_step(step) {
+            step_with_pool(conn, &pools, step)
+        } else {
+            Ok(serde_json::to_value(step)?)
+        }
+    });
+    let mut value = serde_json::to_value(&run)?;
+    value["steps"] = serde_json::Value::Array(steps.collect::<Result<_>>()?);
+    Ok(value)
+}
+
+/// `progress: <line>` for a running script step that reported progress (#4123).
+fn step_progress_line(
+    step: &conductor_core::workflow::WorkflowRunStep,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    conductor_core::workflow::script_progress_line(step, now)
+        .map(|line| format!("        progress: {line}"))
 }
 
 /// The line `workflow active` adds for a run that waits for a place in a pool (#4094).
@@ -1538,7 +1582,11 @@ pub fn handle_workflow(
             let log = render_step_log(&target, mode, |id| get_step_by_id(conn, id))?;
             print!("{log}");
         }
-        WorkflowCommands::RunShow { id } => {
+        WorkflowCommands::RunShow { id, json: true } => {
+            let run = run_show_json(conn, &id)?;
+            println!("{}", serde_json::to_string_pretty(&run)?);
+        }
+        WorkflowCommands::RunShow { id, json: false } => {
             match conductor_core::workflow::get_workflow_run(conn, &id)? {
                 Some(run) => {
                     println!("Workflow Run: {}", run.id);
@@ -1600,15 +1648,8 @@ pub fn handle_workflow(
                     }
 
                     let steps = conductor_core::workflow::get_workflow_steps(conn, &run.id)?;
-                    let is_active = |step: &conductor_core::workflow::WorkflowRunStep| {
-                        use conductor_core::workflow::WorkflowStepStatus;
-                        matches!(
-                            step.status,
-                            WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
-                        )
-                    };
                     // The pool of each running or waiting step (#4189), read once.
-                    let pools = StepPools::now_if(conn, steps.iter().any(is_active))?;
+                    let pools = StepPools::now_if(conn, steps.iter().any(is_active_step))?;
                     if !steps.is_empty() {
                         println!("\nSteps:");
                         for step in &steps {
@@ -1620,10 +1661,13 @@ pub fn handle_workflow(
                                 }
                                 println!();
                             }
-                            if is_active(step) {
+                            if is_active_step(step) {
                                 let pool =
                                     pools.pool_of(conn, &step.workflow_run_id, &step.step_name)?;
                                 println!("        pool: {}", pool.as_deref().unwrap_or("none"));
+                            }
+                            if let Some(line) = step_progress_line(step, chrono::Utc::now()) {
+                                println!("{line}");
                             }
                             if let Some(line) = step_gate_line(step) {
                                 println!("{line}");
@@ -2449,6 +2493,63 @@ mod active_tests {
             Some("Waiting for a free queue slot (fix-verify)")
         );
         assert_eq!(place_wait_line(waits.wait(&conn, &runs[1]).as_ref()), None);
+    }
+
+    /// `run-show` has the progress a running script reported, and nothing for one that reported
+    /// none (#4123).
+    #[test]
+    fn a_shown_run_has_its_steps_with_their_progress() {
+        let conn = setup_db();
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        let started = "2026-12-23T10:00:00Z";
+        for (id, name, status) in [
+            ("s1", "build", "completed"),
+            ("s2", "verify", "running"),
+            ("s3", "lint", "running"),
+        ] {
+            insert_test_wf_step(
+                &conn, id, "run1", name, "script", status, 0, started, None, None,
+            );
+        }
+        conn.execute(
+            "UPDATE workflow_run_steps SET last_output_at = '2026-12-23T11:59:48Z', \
+             progress = '{\"doing\":\"UI tests\",\"done\":43,\"total\":74}' WHERE id = 's2'",
+            [],
+        )
+        .unwrap();
+        conductor_core::queue::give_step_a_place(&conn, "compute", "run1", "verify");
+
+        let json = run_show_json(&conn, "run1").unwrap();
+        assert_eq!(json["id"], "run1");
+        assert_eq!(json["workflow_name"], "ticket-to-pr");
+        let step = |id: &str| {
+            let steps = json["steps"].as_array().unwrap();
+            steps.iter().find(|s| s["id"] == id).unwrap()
+        };
+        assert_eq!(json["steps"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            step("s2")["progress"],
+            serde_json::json!({"doing": "UI tests", "done": 43, "total": 74})
+        );
+        assert_eq!(step("s2")["last_output_at"], "2026-12-23T11:59:48Z");
+        assert_eq!(step("s2")["pool"], "compute");
+        assert!(step("s3")["progress"].is_null());
+        assert!(step("s3")["pool"].is_null());
+        assert!(step("s1").get("pool").is_none(), "it ended");
+
+        let now = "2026-12-23T12:00:00Z".parse().unwrap();
+        let line = |id: &str| {
+            let step = conductor_core::workflow::get_step_by_id(&conn, id).unwrap();
+            step_progress_line(&step.unwrap(), now)
+        };
+        assert_eq!(
+            line("s2").as_deref(),
+            Some("        progress: UI tests · 43 of 74 (last output 12s ago)")
+        );
+        assert_eq!(line("s3"), None);
+
+        let error = run_show_json(&conn, "nope").unwrap_err().to_string();
+        assert_eq!(error, "Workflow run not found: nope");
     }
 }
 

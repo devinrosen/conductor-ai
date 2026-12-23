@@ -468,6 +468,50 @@ fn snap_workflow_run_detail_with_steps() {
     insta::assert_snapshot!(render_to_string(&state));
 }
 
+/// A running script step shows the progress it reported, and one that reported none shows as
+/// before (#4123). No snapshot, since the age of the last output moves.
+#[test]
+fn a_running_script_shows_its_progress_in_the_step_list() {
+    use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
+    use conductor_core::workflow::{get_workflow_run, get_workflow_steps, StepProgress};
+
+    let conn = setup_db();
+    insert_test_wf_run(&conn, "run1", "deploy", "running", None);
+    let started = "2024-01-15T10:00:00Z";
+    insert_test_wf_step(
+        &conn, "s1", "run1", "verify", "script", "running", 0, started, None, None,
+    );
+    let mut state = make_state();
+    state.selected_workflow_run_id = Some("run1".into());
+    state.data.workflow_runs = vec![get_workflow_run(&conn, "run1").unwrap().unwrap()];
+    state.data.workflow_steps = get_workflow_steps(&conn, "run1").unwrap();
+    state.view = View::WorkflowRunDetail;
+
+    let screen = render_sized(&state, 240, 40);
+    assert!(screen.contains("verify"), "{screen}");
+    assert!(!screen.contains("last output"), "{screen}");
+
+    let step = &mut state.data.workflow_steps[0];
+    step.last_output_at = Some(started.into());
+    step.progress = Some(StepProgress {
+        doing: "UI tests".into(),
+        done: Some(43),
+        total: Some(74),
+    });
+    let screen = render_sized(&state, 240, 40);
+    let shown = "UI tests · 43 of 74 (last output ";
+    assert!(screen.contains(shown), "{screen}");
+
+    // A long text is cut, so that the time still shows.
+    state.data.workflow_steps[0].progress = Some(StepProgress {
+        doing: "x".repeat(200),
+        ..Default::default()
+    });
+    let screen = render_sized(&state, 240, 40);
+    let shown = format!(" {}... (last output ", "x".repeat(57));
+    assert!(screen.contains(&shown), "{screen}");
+}
+
 #[test]
 fn snap_workflow_run_detail_ticket_targeted() {
     use conductor_core::workflow::{ConductorWorkflowRun, WorkflowRun, WorkflowRunStatus};

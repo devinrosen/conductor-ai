@@ -12,14 +12,20 @@ use crate::state::AppState;
 ///
 /// Each message has an event name and a JSON `data` line, `{"event": <name>, "data": {…}}`. The
 /// names are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,
-/// `workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step`, `queue_changed` and
-/// `pools_changed`.
+/// `workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,
+/// `queue_changed` and `pools_changed`.
 ///
 /// `feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as
 /// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A
 /// gate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is
 /// asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and
 /// `pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.
+///
+/// `workflow_step_progress` says that a running script step reported other progress: `run_id`,
+/// `step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.
+/// A step sends at most one every 2 seconds, with the newest progress, so the last one before it
+/// ends may be missing. New output without new progress sends none, and progress alone never sends
+/// `queue_changed`.
 ///
 /// A client that falls too far behind loses events and gets a `lagged` event with the data
 /// `{"missed":true}`: fetch everything again. Events aren't replayed after a reconnect either.
