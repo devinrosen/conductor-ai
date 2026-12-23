@@ -28,7 +28,7 @@ graph LR
 
     subgraph BG["Background Threads"]
         direction TB
-        T0["crossterm input reader\npoll every 10ms → Wake::Input"]
+        T0["crossterm input reader\nblocks until a terminal event\n→ Wake::Input, or Action::Resize"]
         T1["tick timer\nevery 200ms → Action::Tick"]
         T2["spawn_db_poller\nevery 5s → Action::DataRefreshed"]
         T3["spawn_ticket_sync\nevery config×60s → TicketSyncComplete/Failed/Done\n(staleness guard: skip if synced within 300s)"]
@@ -44,6 +44,7 @@ graph LR
     end
 
     T0 -- "key event → input_rx\n+ Wake::Input → wake_rx" --> Main
+    T0 -- "Action::Resize via BackgroundSender" --> BS
     T1 -- "Action::Tick via BackgroundSender" --> BS
     T2 -- "Action::DataRefreshed via BackgroundSender" --> BS
     T3 -- "TicketSync* via BackgroundSender" --> BS
@@ -59,6 +60,23 @@ graph LR
 **Drain order:** `input_rx` is always drained before `bg_rx`. The main loop blocks on
 `wake_rx` (blocking nothing), then processes input first, background second.
 Rendering only happens when the `dirty` flag is set by `app.update()`.
+
+**When a tick redraws:** most ticks don't. `Action::Tick` asks for a redraw only when time
+changed something on screen:
+
+| On screen | Redraw |
+|---|---|
+| A running agent's elapsed time (worktree detail) | about once a second |
+| Needs you waits (workflow column), the time left until a usage limit resets (run detail) | about every 10 s |
+| A status message | once, when it expires after 4 s |
+
+`AppState::clock_redraw_interval()` decides the first two rows. Anything new that renders the
+current time, or an animation, must be added there, or it freezes until the next action.
+`Modal::Progress` is static text, so it needs no redraw on ticks. A terminal resize sends
+`Action::Resize`, which always redraws.
+
+The input reader holds crossterm's reader lock while it blocks, so don't call
+`crossterm::cursor::position()` while the TUI runs: it needs the same lock and would time out.
 
 ---
 

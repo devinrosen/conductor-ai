@@ -69,12 +69,17 @@ impl App {
                 }
                 // Auto-clear status messages after 4 seconds so the context hint
                 // bar is restored without requiring user navigation.
-                self.state.tick_status_message(Duration::from_secs(4));
-                // Always redraw on tick so elapsed times, spinners, and other
-                // time-sensitive indicators update smoothly (ratatui diffs cells,
-                // so this is cheap).
-                return true;
+                let cleared = self.state.tick_status_message(Duration::from_secs(4));
+                // Redraw only when time changed something on screen. Rendering and
+                // comparing the whole screen on every tick is most of an idle TUI's CPU.
+                return cleared
+                    || self
+                        .state
+                        .clock_redraw_interval()
+                        .is_some_and(|interval| self.last_redraw_at.elapsed() >= interval);
             }
+            // Nothing to update: the redraw picks up the new size.
+            Action::Resize => {}
             Action::Quit => {
                 if matches!(self.state.modal, Modal::None) {
                     self.show_confirm_quit();
