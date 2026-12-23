@@ -545,6 +545,7 @@ fn add_queue_fields(openapi: &mut utoipa::openapi::OpenApi) {
 mod tests {
     use super::*;
     use crate::api_docs::operations;
+    use crate::queue_routes;
     use serde_json::{json, Value};
 
     fn is_pool_path(path: &str) -> bool {
