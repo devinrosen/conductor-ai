@@ -77,9 +77,9 @@ HOST_REF="origin/release/${HOST_VERSION}"
 LIB_REF="origin/release/${LIBRARY_VERSION}"
 LIB_DEFAULT=$(paired_default_branch "${LIBRARY_PATH}")
 git fetch --quiet origin "release/${HOST_VERSION}" 2>>"${LOG}" \
-  || paired_fail "could not fetch release/${HOST_VERSION} from origin"
+  || paired_fail "could not fetch release/${HOST_VERSION} from origin: $(tail -n 2 "${LOG}")"
 git -C "${LIBRARY_PATH}" fetch --quiet origin "release/${LIBRARY_VERSION}" "${LIB_DEFAULT}" 2>>"${LOG}" \
-  || paired_fail "could not fetch release/${LIBRARY_VERSION} and ${LIB_DEFAULT} of ${LIBRARY} in ${LIBRARY_PATH}"
+  || paired_fail "could not fetch release/${LIBRARY_VERSION} and ${LIB_DEFAULT} of ${LIBRARY} in ${LIBRARY_PATH}: $(tail -n 2 "${LOG}")"
 SHA=$(paired_released_sha "${LIBRARY_PATH}" "${LIB_REF}" "${LIBRARY_VERSION}") \
   || paired_fail "could not find the commit ${LIBRARY} ${LIBRARY_VERSION} releases on ${LIB_REF}"
 
@@ -371,8 +371,12 @@ FIRST=$(awk 'NF { print; exit }' <<< "${HEAD_FAILURES}")
 
 # The commits to look at, newest first, up to and without the last one that passed. Read before the
 # failure is posted: a head that passed earlier would otherwise show only the failure.
-MERGE_BASE=$(git -C "${LIBRARY_PATH}" merge-base "origin/${LIB_DEFAULT}" "${SHA}" 2>/dev/null) || MERGE_BASE=""
-COMMITS=$(git -C "${LIBRARY_PATH}" rev-list --first-parent "${SHA}" ${MERGE_BASE:+"^${MERGE_BASE}"})
+MERGE_BASE=$(git -C "${LIBRARY_PATH}" merge-base "origin/${LIB_DEFAULT}" "${SHA}" 2>/dev/null) || {
+  MERGE_BASE=""
+  echo "Warning: no merge base of ${LIBRARY} ${SHA:0:12} with origin/${LIB_DEFAULT}; looking at the whole first-parent history." >&2
+}
+COMMITS=$(git -C "${LIBRARY_PATH}" rev-list --first-parent "${SHA}" ${MERGE_BASE:+"^${MERGE_BASE}"} 2>>"${LOG}") \
+  || paired_fail "could not list the ${LIBRARY} commits before ${SHA:0:12}: $(tail -n 2 "${LOG}")"
 RANGE=()
 BASE_NOTE="the merge base with ${LIB_DEFAULT}"
 i=0

@@ -362,6 +362,14 @@ integrate
 assert_exit 1
 assert_stderr_contains "FLOW_STOP: paired release: release/0.42.0 doesn't build on runkon's release/0.24.0-alpha"
 
+case_begin "a fetch that fails quotes git's error"
+setup 1
+git remote set-url origin "$WT/no-such-origin"
+integrate
+assert_exit 1
+assert_stderr_contains "could not fetch release/0.42.0 from origin: "
+assert_stderr_contains "the repository exists"
+
 case_begin "too little free disk space refuses before the build"
 setup 1
 integrate PAIRED_BUILD_GB=100000000
