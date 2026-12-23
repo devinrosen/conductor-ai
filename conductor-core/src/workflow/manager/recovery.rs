@@ -719,14 +719,15 @@ pub(crate) fn clear_recycled_pids(conn: &Connection, run_id: &str) -> Result<()>
         })
     };
     // The PIDs a script step records itself, and those of the agent runs of the other steps.
+    // `+status`: look the steps up by run, not by status (#4339).
     let candidates: Vec<(bool, String, i64, Option<String>)> = query_collect(
         conn,
         "SELECT 0, id, subprocess_pid, started_at FROM workflow_run_steps \
-         WHERE workflow_run_id = :id AND status = 'running' AND subprocess_pid IS NOT NULL \
+         WHERE workflow_run_id = :id AND +status = 'running' AND subprocess_pid IS NOT NULL \
          UNION ALL \
          SELECT 1, a.id, a.subprocess_pid, COALESCE(a.subprocess_started_at, a.started_at) \
          FROM workflow_run_steps s JOIN agent_runs a ON a.id = s.child_run_id \
-         WHERE s.workflow_run_id = :id AND s.status = 'running' \
+         WHERE s.workflow_run_id = :id AND +s.status = 'running' \
            AND a.subprocess_pid IS NOT NULL",
         named_params! { ":id": run_id },
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -756,12 +757,13 @@ pub fn terminate_subprocesses(
     #[cfg(unix)]
     {
         // Collect all PIDs (script-step direct PIDs + agent-step PIDs via JOIN)
-        // in one round-trip using a UNION query.
+        // in one round-trip using a UNION query. `+status`: look the steps up by run, not by
+        // status (#4339).
         let all_pids: Vec<i64> = query_collect(
             conn,
             "SELECT subprocess_pid \
                  FROM workflow_run_steps \
-                 WHERE workflow_run_id = :run_id AND status = 'running' \
+                 WHERE workflow_run_id = :run_id AND +status = 'running' \
                    AND subprocess_pid IS NOT NULL \
                    AND (:from_pos IS NULL OR position >= :from_pos) \
                  UNION ALL \
@@ -769,7 +771,7 @@ pub fn terminate_subprocesses(
                  FROM workflow_run_steps wrs \
                  JOIN agent_runs ar ON ar.id = wrs.child_run_id \
                  WHERE wrs.workflow_run_id = :run_id \
-                   AND wrs.status = 'running' \
+                   AND +wrs.status = 'running' \
                    AND wrs.subprocess_pid IS NULL \
                    AND ar.subprocess_pid IS NOT NULL \
                    AND (:from_pos IS NULL OR wrs.position >= :from_pos)",
@@ -797,13 +799,14 @@ pub(crate) fn count_live_subprocess_steps(
 ) -> Result<usize> {
     #[cfg(unix)]
     {
+        // `+status`: look the steps up by run, not by status (#4339).
         let pids: Vec<i64> = query_collect(
             conn,
             "SELECT COALESCE(wrs.subprocess_pid, ar.subprocess_pid) AS pid \
                  FROM workflow_run_steps wrs \
                  LEFT JOIN agent_runs ar ON ar.id = wrs.child_run_id \
                  WHERE wrs.workflow_run_id = :run_id \
-                   AND wrs.status = 'running' \
+                   AND +wrs.status = 'running' \
                    AND COALESCE(wrs.subprocess_pid, ar.subprocess_pid) IS NOT NULL",
             named_params![":run_id": workflow_run_id],
             |row| row.get("pid"),
@@ -832,11 +835,12 @@ pub(crate) fn count_live_subprocess_steps(
 /// recovery (runkon#143) reads.
 pub fn mark_interrupted_steps_failed(conn: &Connection, workflow_run_id: &str) -> Result<u64> {
     terminate_subprocesses(conn, workflow_run_id, None)?;
+    // `+status`: look the steps up by run, not by status (#4339).
     let count = conn.execute(
         "UPDATE workflow_run_steps \
          SET status = 'failed', step_error = COALESCE(step_error, :msg), \
              ended_at = COALESCE(ended_at, :now), subprocess_pid = NULL \
-         WHERE workflow_run_id = :run_id AND status = 'running'",
+         WHERE workflow_run_id = :run_id AND +status = 'running'",
         named_params![
             ":run_id": workflow_run_id,
             ":msg": INTERRUPTED_STEP_MSG,
@@ -1024,10 +1028,11 @@ pub fn purge_runs(conn: &Connection, run_ids: &[&str], dry_run: bool) -> Result<
 }
 
 pub fn delete_orphaned_pending_steps(conn: &Connection, workflow_run_id: &str) -> Result<usize> {
+    // `+status`: look the steps up by run, not by status (#4339).
     let deleted = conn.execute(
         "DELETE FROM workflow_run_steps \
              WHERE workflow_run_id = :run_id \
-               AND status = 'pending' \
+               AND +status = 'pending' \
                AND started_at IS NULL",
         named_params![":run_id": workflow_run_id],
     )?;

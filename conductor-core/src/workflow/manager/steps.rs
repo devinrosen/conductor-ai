@@ -435,10 +435,11 @@ pub fn supersede_waiting_gates(conn: &Connection, workflow_run_id: &str) -> Resu
         "UPDATE workflow_runs SET blocked_on = NULL WHERE id = :run",
         named_params![":run": workflow_run_id],
     )?;
+    // `+status`: look the steps up by run, not by status (#4339).
     Ok(conn.execute(
         &format!(
             "UPDATE workflow_run_steps SET status = 'skipped', step_error = :msg, ended_at = :now \
-             WHERE workflow_run_id = :run AND status = 'waiting' AND {}",
+             WHERE workflow_run_id = :run AND +status = 'waiting' AND {}",
             crate::workflow::helpers::gate_step_sql("workflow_run_steps")
         ),
         named_params![

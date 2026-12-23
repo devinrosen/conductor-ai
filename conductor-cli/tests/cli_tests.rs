@@ -16,6 +16,23 @@ fn repo_list_empty() {
         .stdout(predicate::str::contains("No repos registered"));
 }
 
+/// The query plan check sees the SQL of the binaries that tests start.
+#[test]
+fn a_spawned_conductor_records_its_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = tempfile::tempdir().unwrap();
+    conductor_cmd(dir.path())
+        .env("CONDUCTOR_SQL_RECORD_DIR", records.path())
+        .args(["repo", "list"])
+        .assert()
+        .success();
+    let sql: String = std::fs::read_dir(records.path())
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(sql.contains("FROM repos"), "{sql}");
+}
+
 #[test]
 fn repo_register_and_list() {
     let dir = tempfile::tempdir().unwrap();
