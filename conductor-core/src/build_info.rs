@@ -84,6 +84,8 @@ macro_rules! semver_with_build {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     const A: BuildInfo = BuildInfo {
@@ -126,5 +128,106 @@ mod tests {
         init(B);
         assert_eq!(get(), got);
         assert!(VERSION.len() > 1);
+    }
+
+    /// How a test reads the version. Split, so that this file's own tests don't contain it.
+    const VERSION_ENV: &str = concat!("CARGO_PKG", "_VERSION");
+
+    /// The lines of `tests` that read [`VERSION_ENV`] outside a `mod release_version` block, a
+    /// test function or a helper alike. It reads lines, not syntax: rustfmt closes the block at
+    /// the indentation of the line that opened it.
+    fn version_reads_outside_module(tests: &str) -> Vec<String> {
+        let mut reads = Vec::new();
+        let mut module_end: Option<String> = None;
+        for line in tests.lines() {
+            let text = line.trim_start();
+            if let Some(end) = &module_end {
+                if line == end {
+                    module_end = None;
+                }
+            } else if text == "mod release_version {" {
+                module_end = Some(format!("{}}}", &line[..line.len() - text.len()]));
+            } else if line.contains(VERSION_ENV) {
+                reads.push(text.to_string());
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn version_reads_are_found_only_outside_the_module() {
+        let read = format!("    assert_eq!(v, env!(\"{VERSION_ENV}\"));");
+        let module = ["mod release_version {", &format!("    {read}"), "}"];
+        assert!(version_reads_outside_module(&module.join("\n")).is_empty());
+        // The module's end is seen: a read after it counts again, in a helper too.
+        let mut after = module.to_vec();
+        after.extend(["fn helper() {", &read, "}"]);
+        assert_eq!(
+            version_reads_outside_module(&after.join("\n")),
+            [read.trim()]
+        );
+    }
+
+    /// Files that read the version in a helper, which compares the build's version with itself.
+    const SELF_COMPARING: &[&str] = &["conductor-cli/tests/cli_tests.rs"];
+
+    fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        // Not every crate has a `tests` directory.
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("read a source directory").path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// The release runs the tests in modules named `release_version` again after it raises the
+    /// version (#4322), so a test that reads the version must be in one.
+    #[test]
+    fn tests_reading_the_version_are_in_release_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&root).expect("read the workspace") {
+            let entry = entry.expect("read the workspace");
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("conductor-") {
+                rust_files(&entry.path().join("src"), &mut files);
+                rust_files(&entry.path().join("tests"), &mut files);
+            }
+        }
+        assert!(
+            files.iter().any(|f| f.ends_with("src/build_info.rs")),
+            "no sources found under {}",
+            root.display()
+        );
+        files.sort();
+        let mut problems = Vec::new();
+        for file in files {
+            if SELF_COMPARING.iter().any(|f| file.ends_with(f)) {
+                continue;
+            }
+            let source = std::fs::read_to_string(&file).expect("read a source file");
+            // In `src`, the code above the test module is the build's own use of the version.
+            let tests = if file.components().any(|c| c.as_os_str() == "tests") {
+                source.as_str()
+            } else {
+                source.split_once("#[cfg(test)]").map_or("", |(_, t)| t)
+            };
+            for read in version_reads_outside_module(tests) {
+                problems.push(format!("{}: {read}", file.display()));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "these lines read {VERSION_ENV} outside a `mod release_version` block, so the release \
+             wouldn't run them after it raises the version. Move each test into one \
+             (docs/development.md, \"Tests that depend on the version\").\n{}",
+            problems.join("\n")
+        );
     }
 }

@@ -358,9 +358,15 @@ mod tests {
         assert_eq!(doc["paths"]["/health"]["get"]["security"], json!([{}]));
     }
 
-    #[test]
-    fn served_version_is_conductors() {
-        assert_eq!(ApiDoc::openapi().info.version, env!("CARGO_PKG_VERSION"));
+    /// Tests that depend on the release's version: the release runs them after the version bump
+    /// (docs/development.md, "Tests that depend on the version").
+    mod release_version {
+        use super::*;
+
+        #[test]
+        fn served_version_is_conductors() {
+            assert_eq!(ApiDoc::openapi().info.version, env!("CARGO_PKG_VERSION"));
+        }
     }
 
     /// The `(method, path)` pairs that the router in `source` serves. axum can't list them, so

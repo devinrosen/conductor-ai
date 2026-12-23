@@ -214,15 +214,66 @@ mod tests {
         assert_eq!(stale, [dir.path().join("gone.md")]);
     }
 
+    /// `X.Y.Z` as numbers; `None` for anything else.
+    fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+        let mut parts = text.split('.').map(|part| part.parse::<u64>().ok());
+        let version = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+
+    /// The versions in `text` that have `current`'s major version and are greater than it.
+    fn later_versions<'a>(text: &'a str, current: &str) -> Vec<&'a str> {
+        let current = parse_version(current).expect("the current version is X.Y.Z");
+        let is_later = |v: (u64, u64, u64)| v.0 == current.0 && v > current;
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .map(|token| token.trim_matches('.'))
+            .filter(|token| parse_version(token).is_some_and(is_later))
+            .collect()
+    }
+
     #[test]
-    fn version_is_not_in_the_files() {
-        let version = env!("CARGO_PKG_VERSION");
-        for (path, content) in generated_files() {
-            assert!(
-                !content.contains(version),
-                "{} contains the version {version}",
-                path.display()
-            );
+    fn later_versions_finds_only_later_ones_of_the_same_major() {
+        let later = |text| later_versions(text, "0.41.2");
+        assert_eq!(later("the 0.42.0 milestone"), ["0.42.0"]);
+        assert_eq!(later("v0.41.3, `0.100.0`."), ["0.41.3", "0.100.0"]);
+        // The current version is version_is_not_in_the_files' to refuse.
+        assert!(later("0.41.2, 0.41.1 and 0.9.9").is_empty());
+        assert!(later("a neutral 1.2.0").is_empty());
+        assert!(later("0.42, 0.0.0.0, 127.0.0.1, 0..42.0 and ...").is_empty());
+    }
+
+    /// Tests that depend on the release's version: the release runs them after the version bump
+    /// (docs/development.md, "Tests that depend on the version").
+    mod release_version {
+        use super::*;
+
+        #[test]
+        fn version_is_not_in_the_files() {
+            let version = env!("CARGO_PKG_VERSION");
+            for (path, content) in generated_files() {
+                assert!(
+                    !content.contains(version),
+                    "{} contains the version {version}",
+                    path.display()
+                );
+            }
+        }
+
+        /// A later version is refused too, so an example naming a coming release fails in the PR
+        /// that writes it rather than at that release (#4322).
+        #[test]
+        fn later_versions_are_not_in_the_files() {
+            let version = env!("CARGO_PKG_VERSION");
+            for (path, content) in generated_files() {
+                let later = later_versions(&content, version);
+                assert!(
+                    later.is_empty(),
+                    "{} contains {}, later than the version {version}: a release with that number \
+                     would fail. Use a neutral example such as 1.2.0 in the help text.",
+                    path.display(),
+                    later.join(", ")
+                );
+            }
         }
     }
 

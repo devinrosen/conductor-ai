@@ -61,7 +61,8 @@ workflow release {
   }
 
   // The version commit, made in the worktree and not pushed. It must skip when the commit is
-  // already there, so that a resume or a second run makes no second commit.
+  // already there, so that a resume or a second run makes no second commit. The hook can also
+  // check the tree at the new version: a failure here stops the run with nothing pushed.
   call workflow hook-release-version {
     optional = true
     inputs {

@@ -3,6 +3,8 @@
 # migration in a patch release, conductor's or a runkon schema raise (#4120), only numbered
 # migration files and not fixtures (#4158), and the gate note), release-bump.sh (bump.sh once, skipped when the
 # version commit is there, its refusals as a stop, and a dry run that leaves nothing),
+# release-version-checks.sh (the release_version tests on the release commit: a pass, each failure
+# as a stop before the push that names the test, and what to do next, #4322),
 # release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
 # release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110) and
 # release-after-merge.sh (the finish.sh step). Not in the pipeline base, like the scripts.
@@ -394,6 +396,157 @@ assert_stderr_contains "release: could not restore the version files"
 case_begin "release-bump: a version that isn't X.Y.Z fails"
 run_script release-bump.sh VERSION=0.32 DRY_RUN=false BUMP_LOG="$BUMP_LOG"
 assert_exit 1
+
+# ---------------------------------------------------------------- release-version-checks.sh
+
+# A stub cargo: logs its arguments, prints $STUB_OUT and exits $STUB_RC. `nextest --version`
+# succeeds unless $STUB_NO_NEXTEST is set, and isn't logged.
+VC_STUBS=$(scratch_dir)
+cat > "$VC_STUBS/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [ "$*" = "nextest --version" ]; then
+  [ -z "${STUB_NO_NEXTEST:-}" ]
+  exit $?
+fi
+printf '%s\n' "$*" >> "${STUB_LOG:?}"
+cat "${STUB_OUT:?}"
+exit "${STUB_RC:-0}"
+EOF
+chmod +x "$VC_STUBS/cargo"
+
+# version_repo — new_repo with the release branch pushed, then the version commit, unpushed.
+version_repo() {
+  new_repo
+  git push -q origin HEAD:release/0.32.0 2>/dev/null || die "push failed"
+  commit_file "$WT" Cargo.toml "version 0.32.0" "release: 0.32.0"
+}
+
+# version_checks OUTPUT [ENV=VAL...] — release-version-checks.sh with a cargo that prints OUTPUT;
+# sets STUB_LOG, and STOP to the last stderr line.
+version_checks() {
+  local d
+  d=$(scratch_dir)
+  printf '%s\n' "$1" > "$d/out"
+  shift
+  STUB_LOG="$d/calls"
+  : > "$STUB_LOG"
+  run_script release-version-checks.sh VERSION=0.32.0 RELEASE_BRANCH=release/0.32.0 DRY_RUN=false \
+    PATH="$VC_STUBS:$PATH" STUB_LOG="$STUB_LOG" STUB_OUT="$d/out" "$@"
+  STOP=$(printf '%s\n' "$STDERR" | tail -n 1)
+}
+
+assert_stop_contains() {
+  case "$STOP" in
+    "FLOW_STOP: "*"$1"*) ;;
+    *) fail "the last stderr line is not a stop with [$1]: $STOP" ;;
+  esac
+}
+
+HELP_TEST=cli_docs::tests::release_version::version_is_not_in_the_files
+PLUGIN_TEST=release_version::plugin_manifest_version_matches_workspace
+NEXTEST_PASS="    Starting 6 tests across 12 binaries (6712 tests skipped)
+        PASS [   0.012s] (1/6) conductor-cli $HELP_TEST
+     Summary [   0.310s] 6 tests run: 6 passed, 6712 skipped"
+# nextest prints a failure as it happens and again under its summary.
+NEXTEST_FAIL="        FAIL [   0.012s] (1/6) conductor-cli $HELP_TEST
+  stderr ───
+    docs/cli/queue.md contains the version 0.32.0
+     TIMEOUT [ 300.012s] (2/6) conductor-cli::plugin_tests $PLUGIN_TEST
+     Summary [   0.310s] 6 tests run: 4 passed, 1 failed, 1 timed out, 6712 skipped
+        FAIL [   0.012s] (1/6) conductor-cli $HELP_TEST
+     TIMEOUT [ 300.012s] (2/6) conductor-cli::plugin_tests $PLUGIN_TEST
+error: test run failed"
+
+case_begin "release-version-checks: a pass with nextest reports the number of tests"
+version_repo
+version_checks "$NEXTEST_PASS"
+assert_exit 0
+assert_context_contains "6 version tests passed at 0.32.0"
+assert_eq "nextest run --workspace --no-fail-fast release_version::" "$(cat "$STUB_LOG")" "cargo args"
+
+case_begin "release-version-checks: a failure with nextest stops the run, names each test once and pushes nothing"
+version_repo
+origin_before=$(git -C "$ORIGIN" rev-parse release/0.32.0)
+version_checks "$NEXTEST_FAIL" STUB_RC=100
+assert_exit 1
+assert_stop_contains "release not pushed: version check failed at 0.32.0: $HELP_TEST, $PLUGIN_TEST;"
+assert_stop_contains '"When a version check fails" in docs/releasing.md'
+assert_eq "$origin_before" "$(git -C "$ORIGIN" rev-parse release/0.32.0)" "origin's release branch"
+
+case_begin "release-version-checks: without nextest, cargo test runs the same tests"
+version_repo
+version_checks "running 2 tests
+test $HELP_TEST ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 900 filtered out; finished in 0.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s" STUB_NO_NEXTEST=1
+assert_exit 0
+assert_context_contains "3 version tests passed at 0.32.0"
+assert_eq "test --workspace --lib --bins --tests --no-fail-fast release_version::" "$(cat "$STUB_LOG")" "cargo args"
+version_checks "running 2 tests
+test $HELP_TEST ... FAILED
+test cli_docs::tests::release_version::other ... ok
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 900 filtered out; finished in 0.10s" \
+  STUB_NO_NEXTEST=1 STUB_RC=101
+assert_exit 1
+assert_stop_contains "version check failed at 0.32.0: $HELP_TEST;"
+
+case_begin "release-version-checks: a build error stops the run and names the log"
+version_repo
+version_checks "error[E0425]: cannot find value \`x\` in this scope" STUB_RC=101
+assert_exit 1
+assert_stop_contains "the version checks did not build or run at 0.32.0"
+assert_stop_contains "release-version-checks.log"
+
+case_begin "release-version-checks: a filter that matches no test stops the run"
+version_repo
+version_checks "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 900 filtered out; finished in 0.00s" \
+  STUB_NO_NEXTEST=1
+assert_exit 1
+assert_stop_contains "no test in a release_version module ran"
+version_checks "error: no tests to run" STUB_RC=4
+assert_exit 1
+assert_stop_contains "no test in a release_version module ran"
+
+case_begin "release-version-checks: a release commit that is already there is checked too"
+version_repo
+git push -q origin HEAD:release/0.32.0 2>/dev/null || die "push failed"
+BUMP_LOG=$(scratch_dir)/bump.log
+run_script release-bump.sh VERSION=0.32.0 DRY_RUN=false BUMP_LOG="$BUMP_LOG"
+assert_exit 0
+assert_context_contains "already HEAD"
+version_checks "$NEXTEST_PASS"
+assert_exit 0
+assert_context_contains "6 version tests passed"
+# On origin already, so dropping it takes the force-push docs/releasing.md describes.
+version_checks "$NEXTEST_FAIL" STUB_RC=100
+assert_exit 1
+assert_stop_contains "$HELP_TEST"
+assert_stop_contains '"A change that must land after the release commit" in docs/releasing.md'
+
+case_begin "release-version-checks: without the release commit it stops and names the step to resume from"
+new_repo
+version_checks "$NEXTEST_PASS"
+assert_exit 1
+assert_stop_contains "--from-step workflow:hook-release-test"
+assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
+
+case_begin "release-version-checks: a dry run runs no cargo"
+new_repo
+version_checks "$NEXTEST_PASS" DRY_RUN=true
+assert_exit 0
+assert_context_contains "[dry run]"
+assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
+
+case_begin "release-version-checks: a version that isn't X.Y.Z fails"
+version_checks "$NEXTEST_PASS" VERSION=0.32
+assert_exit 1
+assert_eq "" "$(cat "$STUB_LOG")" "cargo calls"
+
+case_begin "hook-release-version runs the version checks after the version commit"
+assert_eq "release-bump release-version-checks" \
+  "$(sed -n -E 's/^  script ([a-z-]+) \{$/\1/p' "$REPO_ROOT/.conductor/workflows/hook-release-version.wf" | tr '\n' ' ' | sed 's/ $//')" \
+  "script steps"
 
 # ---------------------------------------------------------------- release-test-smokes.sh
 

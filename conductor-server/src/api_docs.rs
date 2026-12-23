@@ -128,13 +128,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn version_is_not_in_the_files() {
-        let current = ApiDoc::openapi();
-        let mut other = ApiDoc::openapi();
-        other.info.version = "99.0.0".into();
-        assert_eq!(render_document(&current), render_document(&other));
-        assert_eq!(render_routes(&current), render_routes(&other));
+    /// Tests that depend on the release's version: the release runs them after the version bump
+    /// (docs/development.md, "Tests that depend on the version").
+    mod release_version {
+        use super::*;
+
+        #[test]
+        fn version_is_not_in_the_files() {
+            let current = ApiDoc::openapi();
+            let mut other = ApiDoc::openapi();
+            other.info.version = "99.0.0".into();
+            assert_eq!(render_document(&current), render_document(&other));
+            assert_eq!(render_routes(&current), render_routes(&other));
+        }
     }
 
     /// A dependency that turns on serde_json's `preserve_order` would end the sorting.
