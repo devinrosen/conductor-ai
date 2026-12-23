@@ -44,6 +44,7 @@ pub(crate) mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
 mod smoke;
+pub(crate) mod stats_history;
 mod step_attempts;
 pub mod step_delay;
 pub(crate) mod step_log;
@@ -110,6 +111,7 @@ pub use manager::lifecycle::{
     update_workflow_status_guarded, FailedRunWrite, RecordedPipeline,
 };
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
+pub(crate) use manager::queries::queue_root_runs;
 pub use manager::queries::{
     active_run_counts_by_repo, count_running_root_runs, effective_run_statuses,
     find_step_by_name_and_iteration, find_waiting_gate, find_waiting_gates_for_runs,

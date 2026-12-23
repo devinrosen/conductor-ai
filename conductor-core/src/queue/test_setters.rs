@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore as _, SqlitePoolStore};
 use runkon_queue::{
@@ -399,4 +399,142 @@ pub fn inherit_wait(conn: &Connection, parent: &str, child: &str) {
 pub fn suspend_for_slot(conn: &Connection, run_id: &str, step: &str) {
     let pool = PoolKey::new(super::runkon::item::AGENT_POOL);
     suspend_for_place(conn, run_id, &pool, step);
+}
+
+/// `at` as runkon-queue stores a time.
+fn stored_time(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+}
+
+/// The item `item_id` was queued at `at`.
+pub fn set_queued_at(conn: &Connection, item_id: &str, at: DateTime<Utc>) {
+    let changed = conn
+        .execute(
+            "UPDATE runkon_queue_items SET created_at = ?2 WHERE id = ?1",
+            params![item_id, stored_time(at)],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no item {item_id}");
+}
+
+/// A start of the item `item_id` ended at `ended`: failed for the reason `why`, or expired without
+/// one. A later [`edit_item`] of the item clears it.
+pub fn insert_attempt(conn: &Connection, item_id: &str, ended: DateTime<Utc>, why: Option<&str>) {
+    let end_kind = if why.is_some() { "failed" } else { "expired" };
+    conn.execute(
+        "INSERT INTO runkon_queue_attempts \
+         (item_id, ordinal, claimant_kind, claimant_id, started, ended, end_kind, why) \
+         SELECT ?1, COUNT(*), 'agent', 'runner', ?2, ?2, ?3, ?4 \
+         FROM runkon_queue_attempts WHERE item_id = ?1",
+        params![item_id, stored_time(ended), end_kind, why],
+    )
+    .unwrap();
+}
+
+/// The runner held the `agent` pool for a usage limit from `since` until `ended`.
+pub fn insert_hold_log(conn: &Connection, since: DateTime<Utc>, ended: DateTime<Utc>) {
+    conn.execute(
+        "INSERT INTO runkon_queue_hold_log (id, pool, reason, since, ended_at) \
+         VALUES (?1, ?2, 'usage limit', ?3, ?4)",
+        params![
+            crate::new_id(),
+            super::runkon::item::AGENT_POOL,
+            stored_time(since),
+            stored_time(ended)
+        ],
+    )
+    .unwrap();
+}
+
+/// A top-level run `id` of `workflow` that the queue started for the ticket `ticket_id` on the
+/// worktree `worktree_id`, from `from` until `to`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_queue_run(
+    conn: &Connection,
+    id: &str,
+    worktree_id: &str,
+    ticket_id: &str,
+    workflow: &str,
+    status: &str,
+    from: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
+) {
+    crate::test_helpers::insert_test_wf_run(conn, id, workflow, status, None);
+    conn.execute(
+        "UPDATE workflow_runs SET worktree_id = ?2, ticket_id = ?3, started_by = 'queue', \
+         started_at = ?4, ended_at = ?5 WHERE id = ?1",
+        params![
+            id,
+            worktree_id,
+            ticket_id,
+            from.to_rfc3339(),
+            to.map(|to| to.to_rfc3339())
+        ],
+    )
+    .unwrap();
+}
+
+/// Queue the ticket number `label` of `repo_id` onto `base` at `queued`, with its own worktree
+/// `wt-<label>` on that base. Returns the item's and the ticket's ID.
+pub fn insert_item_on_base(
+    conn: &Connection,
+    repo_id: &str,
+    label: &str,
+    base: &str,
+    queued: DateTime<Utc>,
+) -> (String, String) {
+    let syncer = TicketSyncer::new(conn);
+    syncer
+        .upsert_tickets(repo_id, &[make_ticket(label, label)])
+        .unwrap();
+    let ticket = syncer.get_by_source_id(repo_id, label).unwrap().id;
+    let item = item_id(label);
+    insert_ticket_item(conn, &item, repo_id, &ticket, base);
+    set_queued_at(conn, &item, queued);
+    let worktree = format!("wt-{label}");
+    let path = format!("/nonexistent/{worktree}");
+    crate::test_helpers::insert_test_worktree(conn, &worktree, repo_id, &worktree, &path);
+    conn.execute(
+        "UPDATE worktrees SET base_branch = ?2 WHERE id = ?1",
+        [worktree.as_str(), base],
+    )
+    .unwrap();
+    (item, ticket)
+}
+
+/// A ticket `label` of `repo_id` that the queue merged into `base`: queued at `queued`, its ticket
+/// run going from 10 to 30 minutes later and its merge run from 40 to 50 minutes later.
+pub fn insert_merged_ticket(
+    conn: &Connection,
+    repo_id: &str,
+    label: &str,
+    base: &str,
+    queued: DateTime<Utc>,
+) {
+    let (item, ticket) = insert_item_on_base(conn, repo_id, label, base, queued);
+    let worktree = format!("wt-{label}");
+    let (run, merge) = (format!("run-{label}"), format!("merge-{label}"));
+    for (id, workflow, from, to) in [
+        (&run, DEFAULT_WORKFLOW, 10, 30),
+        (&merge, "verify-and-merge", 40, 50),
+    ] {
+        let at = |min| queued + Duration::minutes(min);
+        let (from, to) = (at(from), Some(at(to)));
+        insert_queue_run(
+            conn,
+            id,
+            &worktree,
+            &ticket,
+            workflow,
+            "completed",
+            from,
+            to,
+        );
+    }
+    edit_item(conn, &item, |item| {
+        item.state = QueueState::Merged;
+        item.workflow_run_id = Some(run.clone());
+        item.merge_run_id = Some(merge.clone());
+    })
+    .unwrap();
 }

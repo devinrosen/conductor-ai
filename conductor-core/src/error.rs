@@ -189,6 +189,12 @@ macro_rules! from_runkon_store_error {
 from_runkon_store_error!(runkon_queue, QueueError);
 from_runkon_store_error!(runkon_pool, PoolError);
 
+impl From<runkon_stats::StatsError> for ConductorError {
+    fn from(err: runkon_stats::StatsError) -> Self {
+        Self::Workflow(err.to_string())
+    }
+}
+
 impl ConductorError {
     /// Semantic exit code for this error.
     ///

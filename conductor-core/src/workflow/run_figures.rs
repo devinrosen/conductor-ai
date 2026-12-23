@@ -124,6 +124,45 @@ pub(crate) fn record_stopped_gap(conn: &Connection, run_id: &str, now: &str) -> 
     Ok(())
 }
 
+/// A run's pause for a usage limit; `ended_at` is `None` until the run is resumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsageWait {
+    pub run_id: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+/// The usage-limit pauses recorded for the runs `run_ids` themselves, not for the runs above or
+/// below them.
+pub(crate) fn usage_waits(conn: &Connection, run_ids: &[String]) -> Result<Vec<UsageWait>> {
+    query_collect(
+        conn,
+        "SELECT run_id, started_at, ended_at FROM conductor_usage_waits \
+         WHERE run_id IN (SELECT value FROM json_each(:runs))",
+        named_params! { ":runs": serde_json::json!(run_ids).to_string() },
+        |r| {
+            Ok(UsageWait {
+                run_id: r.get(0)?,
+                started_at: r.get(1)?,
+                ended_at: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// When conductor began recording the waits for a pool place: when migration 110 brought this
+/// database to runkon-flow's schema 9 (#4286). `None` when that isn't recorded or can't be read.
+pub(crate) fn pool_waits_recorded_since(conn: &Connection) -> Result<Option<DateTime<Utc>>> {
+    let applied_at: Option<String> = conn
+        .query_row(
+            "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 9",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(applied_at.and_then(|at| WorkflowRun::parse_stored_time(&at)))
+}
+
 /// A run that has ended, as far as its figures need it.
 struct EndedRun {
     id: String,

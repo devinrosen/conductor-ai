@@ -1,0 +1,620 @@
+//! `queue report`: how long a milestone took, and where the time went (#4250).
+//!
+//! `runkon-stats` works out when the milestone's runs were running, waiting and working, so runs
+//! and waits that overlap count once. This module says which runs those are, and adds what only
+//! the queue knows: when each ticket was queued and merged, why nothing ran for a while, and which
+//! tickets set the end. The definitions are in docs/queue.md, "How long a milestone took".
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_pool::PoolKey;
+use runkon_queue::{AttemptEnd, QueueError, RunnerStore, SqliteQueueStore};
+use runkon_stats::{interval, run_set_times, Interval, StatsError, StatsOptions, WaitKind};
+use rusqlite::Connection;
+use serde::Serialize;
+
+use super::check::CHECK_WORKFLOW;
+use super::runkon::item::AGENT_POOL;
+use super::store::Stores;
+use super::QueueState;
+use crate::config::Config;
+use crate::error::{ConductorError, Result};
+use crate::tickets::TicketSyncer;
+use crate::usage::{fmt_duration, parse_time};
+use crate::workflow::manager::failure_chain::NO_STEP;
+use crate::workflow::run_figures::pool_waits_recorded_since;
+use crate::workflow::stats_history::ConductorHistory;
+use crate::workflow::{
+    get_workflow_steps, queue_root_runs, run_failure_chain, WorkflowRun, WorkflowRunStatus,
+    WorkflowStepStatus,
+};
+
+/// How far a usage hold may start after a stretch with nothing running, or end before it, and
+/// still cover it; and how long before the stretch a run may have ended to be its cause. The
+/// runner acts only at its polls, so neither is exact.
+const TOLERANCE: Duration = Duration::seconds(60);
+
+/// How long a milestone took and where the time went, as `conductor queue report --json`,
+/// `conductor_queue_report` and `GET /api/queue/report` return it. An absent value is `null`,
+/// never a missing key. Every length is in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueReport {
+    /// The milestone, whose tickets target `release/<milestone>`.
+    pub milestone: String,
+    /// The repo's slug.
+    pub repo: String,
+    /// From the first ticket queued to the last one merged, or to now while none is merged.
+    pub wall_ms: i64,
+    /// The time with any of the milestone's runs going. Runs that overlap count once.
+    pub running_ms: i64,
+    /// What the runs waited for, by kind.
+    pub waits_ms: ReportWaits,
+    /// Which of the milestone's runs had their pool waits recorded.
+    pub pool_waits_recorded: PoolWaitsRecorded,
+    /// `running_ms` less the time in which the runs only waited.
+    pub active_ms: i64,
+    /// The stretches with nothing running, oldest first.
+    pub idle: Vec<IdleStretch>,
+    /// The tickets in queue order, then those that left the queue but had a run.
+    pub tickets: Vec<TicketTimes>,
+    /// The tickets that set the end, first to last: each one blocked the next, which started only
+    /// after it had merged. Empty while nothing is merged.
+    pub chain: Vec<String>,
+}
+
+/// How long the runs waited, by kind. A wait in one run doesn't count while a step of another
+/// works. Kinds can overlap, so they needn't add up to `running_ms` less `active_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ReportWaits {
+    /// At a gate, for a person.
+    pub gate: i64,
+    /// For a place in a pool; `null` when it wasn't recorded for all of the runs.
+    pub pool: Option<i64>,
+    /// For an outside source, such as CI.
+    pub external: i64,
+    /// For a usage limit to reset.
+    pub usage: i64,
+    /// From the end of a failed or stopped run until it was resumed.
+    pub stopped: i64,
+}
+
+/// Which of a milestone's runs started after conductor began to record waits for a pool place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum PoolWaitsRecorded {
+    /// Every run did.
+    All,
+    /// Only some did.
+    Some,
+    /// None did.
+    None,
+}
+
+/// A stretch of time in which none of the milestone's runs was going.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct IdleStretch {
+    /// When it began (RFC 3339).
+    pub from: String,
+    /// When it ended (RFC 3339).
+    pub to: String,
+    /// Why nothing ran: `usage limit`, `after #<ticket> <status> at <step>`,
+    /// `#<ticket> attempt failed: <why>`, `#<ticket> attempt expired` or `unknown`.
+    pub label: String,
+    /// The ticket the label names; `null` when it names none.
+    pub item: Option<String>,
+}
+
+/// When a ticket of the milestone was queued, started and merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TicketTimes {
+    /// The ticket's number in its tracker.
+    pub ticket: String,
+    /// When it was queued (RFC 3339); `null` for a ticket that left the queue.
+    pub queued_at: Option<String>,
+    /// When its first run started (RFC 3339); `null` without a run.
+    pub started_at: Option<String>,
+    /// When the queue's merge of its PR ended (RFC 3339); `null` when it didn't merge it.
+    pub merged_at: Option<String>,
+    /// The time its runs were going, less the time in which they only waited.
+    pub working_ms: i64,
+}
+
+/// A ticket of the milestone, with the times the report is worked out from.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Ticket {
+    id: String,
+    source_id: String,
+    queued: Option<DateTime<Utc>>,
+    started: Option<DateTime<Utc>>,
+    merged: Option<DateTime<Utc>>,
+    /// Its top-level runs.
+    runs: Vec<String>,
+}
+
+/// A top-level run that ended `failed`, `cancelled` or `stopped`.
+#[derive(Debug, Clone, PartialEq)]
+struct BrokenRun {
+    id: String,
+    ticket: String,
+    status: WorkflowRunStatus,
+    ended: DateTime<Utc>,
+}
+
+/// A failed or expired start of one of the items.
+#[derive(Debug, Clone, PartialEq)]
+struct EndedAttempt {
+    ticket: String,
+    ended: DateTime<Utc>,
+    /// Why it failed; `None` when it expired.
+    why: Option<String>,
+}
+
+/// What the queue and its runs say about a milestone.
+#[derive(Debug, Default)]
+struct Milestone {
+    tickets: Vec<Ticket>,
+    broken: Vec<BrokenRun>,
+    attempts: Vec<EndedAttempt>,
+    run_starts: Vec<DateTime<Utc>>,
+}
+
+impl Milestone {
+    /// The ticket `id`, added at the end when it is new.
+    fn ticket(&mut self, id: &str, source_id: &str) -> &mut Ticket {
+        let at = match self.tickets.iter().position(|t| t.id == id) {
+            Some(at) => at,
+            None => {
+                self.tickets.push(Ticket {
+                    id: id.to_string(),
+                    source_id: source_id.to_string(),
+                    ..Default::default()
+                });
+                self.tickets.len() - 1
+            }
+        };
+        &mut self.tickets[at]
+    }
+}
+
+/// The report of `milestone` in the repo `repo_slug` as of `now`; `None` when the queue has no
+/// item and no run for its release branch. Reads only the database.
+pub fn milestone_report(
+    conn: &Connection,
+    config: &Config,
+    repo_slug: &str,
+    milestone: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<QueueReport>> {
+    let milestone = crate::github::normalize_milestone(Some(milestone))
+        .ok_or_else(|| ConductorError::InvalidInput("the milestone is empty".to_string()))?;
+    let repo = super::find_repo(conn, config, repo_slug)?;
+    let stores = Stores::on(conn)?;
+    let found = read_milestone(conn, &stores, &repo.id, &super::release_branch(milestone))?;
+    if found.tickets.is_empty() {
+        return Ok(None);
+    }
+
+    let history = history(&stores)?;
+    let opts = StatsOptions::default();
+    let times = |runs: &[String]| run_set_times(&history, runs, &opts, now);
+    let all_runs: Vec<String> = found.tickets.iter().flat_map(|t| t.runs.clone()).collect();
+    let set = times(&all_runs)?;
+
+    let window = window(&found.tickets, now);
+    let idle = match window {
+        Some(window) => {
+            let stretches = interval::subtract(&[window], &set.running);
+            let holds = usage_holds(&stores.queue, &PoolKey::new(AGENT_POOL), window)?;
+            label_stretches(conn, &stretches, &holds, &found)?
+        }
+        None => Vec::new(),
+    };
+    let tickets = found
+        .tickets
+        .iter()
+        .map(|t| {
+            Ok(TicketTimes {
+                ticket: t.source_id.clone(),
+                queued_at: t.queued.map(|at| at.to_rfc3339()),
+                started_at: t.started.map(|at| at.to_rfc3339()),
+                merged_at: t.merged.map(|at| at.to_rfc3339()),
+                working_ms: times(&t.runs)?.working_ms,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<String> = found.tickets.iter().map(|t| t.id.clone()).collect();
+    let blocks = TicketSyncer::new(conn).get_blocks_edges_within_set(&ids)?;
+
+    let recorded = pool_waits_recorded(pool_waits_recorded_since(conn)?, &found.run_starts);
+    let waited = |kind: WaitKind| set.wait_ms.get(&kind).copied().unwrap_or(0);
+    Ok(Some(QueueReport {
+        milestone: milestone.to_string(),
+        repo: repo.slug,
+        wall_ms: window.map_or(0, |w| w.duration().num_milliseconds()),
+        running_ms: set.running_ms,
+        waits_ms: ReportWaits {
+            gate: waited(WaitKind::PersonGate),
+            pool: (recorded == PoolWaitsRecorded::All).then(|| waited(WaitKind::Pool)),
+            external: waited(WaitKind::External),
+            usage: waited(WaitKind::UsageHold),
+            stopped: waited(WaitKind::Stopped),
+        },
+        pool_waits_recorded: recorded,
+        active_ms: set.working_ms,
+        idle,
+        tickets,
+        chain: chain(&found.tickets, &blocks),
+    }))
+}
+
+/// What to say when [`milestone_report`] has no report.
+pub fn nothing_to_report(repo_slug: &str, milestone: &str) -> String {
+    format!(
+        "the queue has no item and no run for {} in {repo_slug}",
+        super::release_branch(milestone.trim())
+    )
+}
+
+/// The tickets of the milestone with base `base`, and what their runs and starts ended as.
+fn read_milestone(
+    conn: &Connection,
+    stores: &Stores<'_>,
+    repo_id: &str,
+    base: &str,
+) -> Result<Milestone> {
+    let mut found = Milestone::default();
+    let mut item_runs: HashMap<String, (String, String)> = HashMap::new();
+    let mut merge_runs: HashSet<String> = HashSet::new();
+    for row in stores.rows(conn)? {
+        let item = row.view;
+        if item.repo_id != repo_id || item.base_branch != base {
+            continue;
+        }
+        let ticket = found.ticket(&item.ticket_id, &item.ticket_source_id);
+        ticket.queued = earliest(ticket.queued, Some(row.item.created_at));
+        let key = (item.ticket_id.clone(), item.ticket_source_id.clone());
+        for run in item.run_ids() {
+            item_runs.insert(run, key.clone());
+        }
+        if item.state == QueueState::Merged {
+            merge_runs.extend(item.merge_run_id);
+        }
+        for attempt in row.item.attempts {
+            found.attempts.push(EndedAttempt {
+                ticket: item.ticket_source_id.clone(),
+                ended: attempt.ended,
+                why: match attempt.end {
+                    AttemptEnd::Failed { why } => Some(why),
+                    AttemptEnd::Expired => None,
+                },
+            });
+        }
+    }
+
+    let run_ids: Vec<String> = item_runs.keys().cloned().collect();
+    let ticket_ids: Vec<String> = found.tickets.iter().map(|t| t.id.clone()).collect();
+    let roots = queue_root_runs(conn, repo_id, base, &run_ids, &ticket_ids, CHECK_WORKFLOW)?;
+    for run in roots {
+        // The item that records a run says whose it is.
+        let Some((ticket_id, source_id)) = item_runs.remove(&run.id).or(run.ticket) else {
+            continue;
+        };
+        let started = WorkflowRun::parse_stored_time(&run.started_at);
+        let ended = run
+            .ended_at
+            .as_deref()
+            .and_then(WorkflowRun::parse_stored_time);
+        let ticket = found.ticket(&ticket_id, &source_id);
+        ticket.started = earliest(ticket.started, started);
+        if merge_runs.contains(&run.id) && run.status == WorkflowRunStatus::Completed {
+            ticket.merged = ticket.merged.max(ended);
+        }
+        ticket.runs.push(run.id.clone());
+        found.run_starts.extend(started);
+        let broken = matches!(
+            run.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled | WorkflowRunStatus::Stopped
+        );
+        if let (true, Some(ended)) = (broken, ended) {
+            found.broken.push(BrokenRun {
+                id: run.id,
+                ticket: source_id,
+                status: run.status,
+                ended,
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn earliest(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    a.into_iter().chain(b).min()
+}
+
+/// The run history on the connection of `stores`, which it must not outlive.
+fn history(stores: &Stores<'_>) -> Result<ConductorHistory> {
+    let runner = SqliteQueueStore::open_checked(stores.shared())?;
+    let holds = move |pool: &PoolKey, span: Interval| {
+        usage_holds(&runner, pool, span).map_err(|e| StatsError::Source(e.to_string()))
+    };
+    Ok(ConductorHistory::new(stores.shared(), Arc::new(holds)))
+}
+
+/// When the runner held `pool` for a usage limit within `span`.
+fn usage_holds(
+    runner: &SqliteQueueStore,
+    pool: &PoolKey,
+    span: Interval,
+) -> std::result::Result<Vec<Interval>, QueueError> {
+    let entries = runner.hold_log(pool, span.start, span.end)?;
+    Ok(entries
+        .iter()
+        .map(|e| Interval::new(e.since, e.ended_at.unwrap_or(span.end)))
+        .collect())
+}
+
+/// Which of the runs that started at `starts` had their pool waits recorded, when conductor
+/// records them since `since`.
+fn pool_waits_recorded(
+    since: Option<DateTime<Utc>>,
+    starts: &[DateTime<Utc>],
+) -> PoolWaitsRecorded {
+    let recorded = starts
+        .iter()
+        .filter(|start| since.is_some_and(|since| **start >= since))
+        .count();
+    if recorded == starts.len() {
+        PoolWaitsRecorded::All
+    } else if recorded == 0 {
+        PoolWaitsRecorded::None
+    } else {
+        PoolWaitsRecorded::Some
+    }
+}
+
+/// From the first ticket queued, or started when that is earlier, to the last one merged, or to
+/// `now` while none is. `None` when no ticket has a start.
+fn window(tickets: &[Ticket], now: DateTime<Utc>) -> Option<Interval> {
+    let start = tickets
+        .iter()
+        .flat_map(|t| [t.queued, t.started])
+        .flatten()
+        .min()?;
+    let end = tickets.iter().filter_map(|t| t.merged).max();
+    Some(Interval::new(start, end.unwrap_or(now)))
+}
+
+/// Why nothing ran during a stretch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IdleCause<'a> {
+    UsageLimit,
+    Run(&'a BrokenRun),
+    Attempt(&'a EndedAttempt),
+    Unknown,
+}
+
+/// The first of these that applies to `stretch`: a usage hold covers it, a run broke right before
+/// it, or a start of an item failed or expired during it.
+fn idle_cause<'a>(
+    stretch: Interval,
+    holds: &[Interval],
+    broken: &'a [BrokenRun],
+    attempts: &'a [EndedAttempt],
+) -> IdleCause<'a> {
+    if covers(holds, stretch) {
+        return IdleCause::UsageLimit;
+    }
+    let run = broken
+        .iter()
+        .filter(|run| run.ended <= stretch.start && run.ended >= stretch.start - TOLERANCE)
+        .max_by(|a, b| (a.ended, &a.id).cmp(&(b.ended, &b.id)));
+    if let Some(run) = run {
+        return IdleCause::Run(run);
+    }
+    attempts
+        .iter()
+        .filter(|attempt| attempt.ended >= stretch.start && attempt.ended <= stretch.end)
+        .max_by_key(|attempt| attempt.ended)
+        .map_or(IdleCause::Unknown, IdleCause::Attempt)
+}
+
+/// Whether `holds` cover `stretch`, but for at most [`TOLERANCE`] at each end.
+fn covers(holds: &[Interval], stretch: Interval) -> bool {
+    !interval::clip(holds, stretch).is_empty()
+        && interval::subtract(&[stretch], holds).iter().all(|gap| {
+            let at_an_end = gap.start == stretch.start || gap.end == stretch.end;
+            at_an_end && gap.duration() <= TOLERANCE
+        })
+}
+
+fn label_stretches(
+    conn: &Connection,
+    stretches: &[Interval],
+    holds: &[Interval],
+    found: &Milestone,
+) -> Result<Vec<IdleStretch>> {
+    stretches
+        .iter()
+        .map(|stretch| {
+            let (label, item) = match idle_cause(*stretch, holds, &found.broken, &found.attempts) {
+                IdleCause::UsageLimit => ("usage limit".to_string(), None),
+                IdleCause::Run(run) => {
+                    let step = broken_step(conn, run)?
+                        .map(|step| format!(" at {step}"))
+                        .unwrap_or_default();
+                    let label = format!("after #{} {}{step}", run.ticket, run.status);
+                    (label, Some(run.ticket.clone()))
+                }
+                IdleCause::Attempt(attempt) => {
+                    let ended = match &attempt.why {
+                        Some(why) => {
+                            let why: Vec<&str> = why.split_whitespace().collect();
+                            format!("failed: {}", why.join(" "))
+                        }
+                        None => "expired".to_string(),
+                    };
+                    let label = format!("#{} attempt {ended}", attempt.ticket);
+                    (label, Some(attempt.ticket.clone()))
+                }
+                IdleCause::Unknown => ("unknown".to_string(), None),
+            };
+            Ok(IdleStretch {
+                from: stretch.start.to_rfc3339(),
+                to: stretch.end.to_rfc3339(),
+                label,
+                item,
+            })
+        })
+        .collect()
+}
+
+/// The step at which `run` broke: the deepest failed or stopped one, or, for a cancelled run
+/// without one, the step that started last.
+fn broken_step(conn: &Connection, run: &BrokenRun) -> Result<Option<String>> {
+    let failed = run_failure_chain(conn, &run.id)?
+        .into_iter()
+        .rfind(|link| link.step_name != NO_STEP)
+        .map(|link| link.step_name);
+    if failed.is_some() || run.status != WorkflowRunStatus::Cancelled {
+        return Ok(failed);
+    }
+    Ok(get_workflow_steps(conn, &run.id)?
+        .into_iter()
+        .filter(|step| step.status != WorkflowStepStatus::Skipped)
+        .filter_map(|step| {
+            let started = WorkflowRun::parse_stored_time(step.started_at.as_deref()?)?;
+            Some((started, step.position, step.step_name))
+        })
+        .max()
+        .map(|(_, _, name)| name))
+}
+
+/// The tickets that set the end, first to last, as source IDs. From the ticket merged last, each
+/// step back goes to the one of its blockers that merged last before it started. `blocks` has
+/// `(blocker, blocked)` ticket IDs.
+fn chain(tickets: &[Ticket], blocks: &[(String, String)]) -> Vec<String> {
+    let mut chain: Vec<&Ticket> = Vec::new();
+    let mut next = tickets
+        .iter()
+        .filter(|t| t.merged.is_some())
+        .max_by_key(|t| t.merged);
+    while let Some(ticket) = next {
+        chain.push(ticket);
+        next = tickets
+            .iter()
+            .filter(|t| {
+                blocks
+                    .iter()
+                    .any(|(from, to)| *from == t.id && *to == ticket.id)
+            })
+            .filter(|t| !chain.iter().any(|seen| seen.id == t.id))
+            .filter(|t| t.merged.is_some() && ticket.started.is_some())
+            .filter(|t| t.merged <= ticket.started)
+            .max_by_key(|t| t.merged);
+    }
+    chain.iter().rev().map(|t| t.source_id.clone()).collect()
+}
+
+fn length(ms: i64) -> String {
+    fmt_duration(ms / 1000)
+}
+
+/// `at` in local time, for a person; as it is when it can't be read.
+fn local(at: &str) -> String {
+    parse_time(at)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// The report as text: a one-line summary, then the waits, the stretches with nothing running,
+/// the tickets and the chain that set the end. Times are local.
+pub fn format_report(report: &QueueReport) -> String {
+    let end = if report.tickets.iter().any(|t| t.merged_at.is_some()) {
+        "from the first ticket queued to the last merge"
+    } else {
+        "since the first ticket was queued, nothing merged yet"
+    };
+    let idle_ms: i64 = report
+        .idle
+        .iter()
+        .filter_map(|s| Some((parse_time(&s.to)? - parse_time(&s.from)?).num_milliseconds()))
+        .sum();
+    let mut lines = vec![format!(
+        "{} {}: {} {end}; runs going {}, {} of it working; nothing running {}",
+        report.repo,
+        report.milestone,
+        length(report.wall_ms),
+        length(report.running_ms),
+        length(report.active_ms),
+        length(idle_ms),
+    )];
+
+    let waits = &report.waits_ms;
+    let pool = match (waits.pool, report.pool_waits_recorded) {
+        (Some(ms), _) => length(ms),
+        (None, PoolWaitsRecorded::Some) => "not recorded for some runs".to_string(),
+        (None, _) => "not recorded".to_string(),
+    };
+    lines.push(String::new());
+    lines.push("Waits (they can overlap):".to_string());
+    for (what, waited) in [
+        ("person at a gate", length(waits.gate)),
+        ("pool place", pool),
+        ("outside source", length(waits.external)),
+        ("usage limit", length(waits.usage)),
+        ("stopped until resumed", length(waits.stopped)),
+    ] {
+        lines.push(format!("  {what:<22} {waited}"));
+    }
+
+    if !report.idle.is_empty() {
+        lines.push(String::new());
+        lines.push("Nothing running:".to_string());
+        for s in &report.idle {
+            lines.push(format!(
+                "  {} to {}  {}",
+                local(&s.from),
+                local(&s.to),
+                s.label
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!(
+        "{:<10} {:<17} {:<17} {:<17} {}",
+        "TICKET", "QUEUED", "STARTED", "MERGED", "WORKING"
+    ));
+    for t in &report.tickets {
+        let ticket = format!("#{}", t.ticket);
+        let time = |at: &Option<String>| at.as_deref().map_or_else(|| "-".to_string(), local);
+        lines.push(format!(
+            "{ticket:<10} {:<17} {:<17} {:<17} {}",
+            time(&t.queued_at),
+            time(&t.started_at),
+            time(&t.merged_at),
+            length(t.working_ms)
+        ));
+    }
+
+    if !report.chain.is_empty() {
+        let chain: Vec<String> = report.chain.iter().map(|t| format!("#{t}")).collect();
+        lines.push(String::new());
+        lines.push(format!("Set the end: {}", chain.join(" -> ")));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests;
