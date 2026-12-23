@@ -342,8 +342,9 @@ async fn a_queue_change_needs_the_token_or_this_machine() {
     }
     assert!(!paused());
 
+    type Case<'a> = (&'a Router, SocketAddr, &'a [(&'a str, &'a str)]);
     let right = format!("Bearer {TOKEN}");
-    let cases: [(&Router, SocketAddr, &[(&str, &str)]); 2] = [
+    let cases: [Case; 2] = [
         (&open, here, &[host]),
         (&guarded, other, &[host, ("authorization", right.as_str())]),
     ];
