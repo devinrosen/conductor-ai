@@ -571,11 +571,8 @@ pub async fn list_all_workflow_runs_handler(
     let no_history = WorkflowHistory::default();
     // The waits don't count in the time a run has spent so far. The estimates do without them
     // rather than fail the list.
-    let waits_by_run = conductor_core::workflow::load_run_waits_or_none(
-        &db,
-        &active_run_ids,
-        chrono::Utc::now(),
-    );
+    let waits_by_run =
+        conductor_core::workflow::load_run_waits_or_none(&db, &active_run_ids, chrono::Utc::now());
 
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
