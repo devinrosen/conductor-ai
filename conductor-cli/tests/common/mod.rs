@@ -127,12 +127,9 @@ pub mod mcp {
             let id = self.next_id;
             self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
             loop {
-                let line = self
-                    .lines
-                    .recv_timeout(REPLY_TIMEOUT)
-                    .unwrap_or_else(|e| {
-                        panic!("no reply to {method} from conductor mcp serve: {e}")
-                    });
+                let line = self.lines.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|e| {
+                    panic!("no reply to {method} from conductor mcp serve: {e}")
+                });
                 let mut reply: Value = serde_json::from_str(&line).unwrap();
                 // Anything else is a notification.
                 if reply["id"] == id {
