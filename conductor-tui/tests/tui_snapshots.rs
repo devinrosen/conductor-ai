@@ -508,7 +508,7 @@ fn a_running_script_shows_its_progress_in_the_step_list() {
         ..Default::default()
     });
     let screen = render_sized(&state, 240, 40);
-    let shown = format!(" {}... (last output ", "x".repeat(57));
+    let shown = format!(" {}… (last output ", "x".repeat(59));
     assert!(screen.contains(&shown), "{screen}");
 }
 
