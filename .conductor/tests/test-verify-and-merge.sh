@@ -3265,7 +3265,9 @@ assert_exit 0
 assert_eq '{"doing":"PR checks: Test","done":1,"total":2}' "$(progress_n 1)" "the required ones"
 assert_eq '{"doing":"PR checks: Preview","done":4,"total":5}' "$(progress_n 2)" "all: a failed one is finished"
 assert_eq '{"doing":"PR checks: all finished","done":5,"total":5}' "$(progress_n 3)" "all finished"
-assert_eq "$(cat "$stub/checks.n")" "$(progress_count)" "lines, one per poll"
+# checks.n stops counting once the numbered answers run out, so count the polls instead: the first
+# one read only the required checks, each later one read all of them as well.
+assert_eq "$(( $(all_reads) + 1 ))" "$(progress_count)" "lines, one per poll"
 
 case_begin "wait progress: WAIT_ALL_CHECKS: a required check failing in the full read prints one line (#4329)"
 new_case
