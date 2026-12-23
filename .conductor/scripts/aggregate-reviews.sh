@@ -49,7 +49,10 @@
 #   when it was answered (the same trust rules as above). Any other one
 #   is carried over as blocking, marked `carried_from` with a "Still open from the previous
 #   review" note. A missing or failed reply-check leaves them open. When the previous review's
-#   data is unreadable, nothing is carried over.
+#   data is unreadable, nothing is carried over. A carried finding that review-reply-check said
+#   is `open`, with a reason, on a file that changed reads "partly fixed in <sha>: <reason>"
+#   instead of "neither fixed nor answered" (<sha>: its last_change, else HEAD's short sha); it
+#   still blocks (#4289).
 # - review-reply-check says `unverified` when the file changed but the evidence it got (a cut-off
 #   diff, a fix that moved into another file) can't confirm the fix (#3749). Such a finding moves
 #   to unverified_findings ("May be fixed in <sha>; not re-raised by <reviewer>.") and doesn't

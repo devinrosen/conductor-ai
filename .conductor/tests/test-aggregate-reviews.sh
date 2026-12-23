@@ -7,7 +7,8 @@
 # (conductor-core/src/pipeline/review_state/testdata/aggregate_golden.jsonl). What stays here:
 # the recorded review-pr runs end to end, the FLOW_OUTPUT envelope and exit status, the
 # `[review] warnings_block` setting reaching the command, and failing closed when the command
-# can't run. run.sh exports a real conductor as VERIFY_CONFIG_CONDUCTOR.
+# can't run, and the wording of a carried previous finding end to end (#4289). run.sh exports
+# a real conductor as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -97,6 +98,94 @@ assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
 assert_stderr_contains "warnings_block must be true or false"
 assert_jq '.nonblocking_warnings == []'
 cd "$wb_prev" || die "cd failed"
+
+# --- a carried previous finding's wording (#4289) ----------------------------
+# ent STEP OUTPUT_JSON — an entry with OUTPUT as its structured_output.
+ent() { jq -cn --arg step "$1" --argjson o "$2" '{step: $step, iteration: 0, context: "", markers: [], structured_output: ($o | tojson)}'; }
+# prev_entry FIELDS_JSON — fetch-previous-round with one Architecture warning on src/a.rs:5,
+# plus FIELDS.
+prev_entry() {
+  ent fetch-previous-round "$(jq -cn --argjson x "$1" '{previous_available: "true", previous_head: "abcdef0123456",
+    previous_blocking: [{reviewer: "Architecture", file: "src/a.rs", line: 5, severity: "warning", message: "old"} + $x]}')"
+}
+# check_entry STATUS REASON — review-reply-check's verdict on that finding.
+check_entry() {
+  ent review-reply-check "$(jq -cn --arg st "$1" --arg r "$2" '{answered: [], summary: "s",
+    previous: [{reviewer: "review-architecture", file: "src/a.rs", line: 5, status: $st, reason: $r}]}')"
+}
+# carry REVIEWERS_JSON PREV_FIELDS_JSON [STATUS REASON] — run the aggregate on a previous round.
+carry() {
+  local entries
+  entries=$( { printf '%s\n' "$1" | jq -c '.[]'; prev_entry "$2"; [ $# -lt 3 ] || check_entry "$3" "$4"; } | arr)
+  agg "$entries"
+}
+PARTLY_WHY="start and stop moved, but nothing shows no other holder is cut off"
+CARRIED="Still open from the previous review (abcdef01): "
+
+case_begin "an open finding with a reason on a changed file is carried as partly fixed in its last change"
+carry "$APPROVE_ALL" '{"file_changed": true, "last_change": "1a2b3c4"}' open "$PARTLY_WHY"
+assert_exit 0; assert_no_marker approved; assert_marker has_blocking_findings
+assert_jq '.blocking_findings[0] | .carried_from == "abcdef01" and .message == "'"${CARRIED}partly fixed in 1a2b3c4: ${PARTLY_WHY}"'. old"'
+
+case_begin "with no last_change, the sha is HEAD's short sha"
+lc_repo=$(scratch_repo)
+commit_file "$lc_repo" src/a.rs "fn a() {}" "init"
+lc_short=$(git -C "$lc_repo" rev-parse --short HEAD)
+lc_prev=$PWD
+cd "$lc_repo" || die "cd failed"
+carry "$APPROVE_ALL" '{"file_changed": true}' open "$PARTLY_WHY"
+cd "$lc_prev" || die "cd failed"
+assert_exit 0; assert_no_marker approved
+assert_jq '.blocking_findings[0].message == "'"${CARRIED}partly fixed in ${lc_short}: ${PARTLY_WHY}"'. old"'
+
+case_begin "an open finding with no reason keeps neither fixed nor answered"
+carry "$APPROVE_ALL" '{"file_changed": true, "last_change": "1a2b3c4"}' open ""
+assert_exit 0; assert_no_marker approved
+assert_jq '.blocking_findings[0].message == "'"${CARRIED}"'neither fixed nor answered. old"'
+
+case_begin "an open finding with a reason on an unchanged file keeps neither fixed nor answered"
+carry "$APPROVE_ALL" '{"file_changed": false}' open "$PARTLY_WHY"
+assert_exit 0; assert_no_marker approved
+assert_jq '.blocking_findings[0].message == "'"${CARRIED}"'neither fixed nor answered. old"'
+
+case_begin "an unverified finding whose reviewer didn't run keeps not confirmed fixed"
+carry "$( { rev review-security true '[]'; } | arr)" '{"file_changed": true, "last_change": "1a2b3c4"}' unverified "diff cut off"
+assert_exit 0; assert_no_marker approved
+assert_jq '.blocking_findings[0].message == "'"${CARRIED}"'not confirmed fixed (diff cut off). old"'
+
+# checked_for REVIEWER STEP SEVERITY — a previous finding that review-reply-check lists as
+# answered by address-reviews' [Checked for …] bot reply.
+checked_for() {
+  local reply_body entries
+  reply_body="[Checked for $2 — src/a.rs:5]: only Session holds it, and it disconnects in teardown: src/s.rs:12"
+  entries=$( {
+    printf '%s\n' "$APPROVE_ALL" | jq -c '.[]'
+    ent fetch-previous-round "$(jq -cn --arg r "$1" --arg sv "$3" '{previous_available: "true", previous_head: "abcdef0123456",
+      previous_blocking: [{reviewer: $r, file: "src/a.rs", line: 5, severity: $sv, message: "old",
+                           file_changed: true, last_change: "1a2b3c4"}]}')"
+    ent fetch-pr-replies "$(jq -cn --arg b "$reply_body" '{replies: [{author: "conductor[bot]", author_association: "NONE",
+      author_type: "Bot", path: "", body: $b, kind: "comment"}]}')"
+    ent review-reply-check "$(jq -cn --arg s "$2" --arg b "$reply_body" '{answered: [], summary: "s",
+      previous: [{reviewer: $s, file: "src/a.rs", line: 5, status: "answered", answered_by: "conductor[bot]",
+                  reply: $b, reason: "the fixer checked it"}]}')"
+  } | arr)
+  agg "$entries"
+}
+
+case_begin "a [Checked for …] bot reply answers a previous Architecture warning"
+checked_for Architecture review-architecture warning
+assert_exit 0; assert_marker approved
+assert_jq '(.answered_findings | length) == 1 and .answered_findings[0].answered_by == "conductor[bot]" and .blocking_findings == []'
+
+case_begin "the same reply on a Security finding leaves it blocking"
+checked_for Security review-security warning
+assert_exit 0; assert_no_marker approved
+assert_jq '.answered_findings == [] and (.blocking_findings | length) == 1'
+
+case_begin "the same reply on a critical finding leaves it blocking"
+checked_for Architecture review-architecture critical
+assert_exit 0; assert_no_marker approved
+assert_jq '.answered_findings == [] and (.blocking_findings | length) == 1'
 
 # --- a conductor that can't aggregate ---------------------------------------
 STUB_DIR=$(scratch_dir)
