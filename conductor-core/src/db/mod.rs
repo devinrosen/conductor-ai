@@ -1,4 +1,7 @@
 pub mod migrations;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod query_plan;
+pub(crate) mod record;
 pub mod seed;
 pub(crate) mod trace;
 
@@ -44,6 +47,34 @@ pub fn connection_db_path(conn: &Connection) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Open `path` for append with owner-only permissions, refusing symlinks. Shared by the trace log
+/// and the query plan recorder.
+pub(crate) fn open_owner_only(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Install both SQL profile hooks (the slow-statement trace and the query plan recorder) on a
+/// connection that needs no migrations, such as a test connection from a template. rusqlite has
+/// one profile slot per connection, so the recorder, installed last, chains to the trace's
+/// callback. The open paths below install the trace right after opening, so that it sees the
+/// migrations, and only the recorder after them, so that their SQL isn't recorded.
+pub(crate) fn install_profilers(conn: &mut Connection) {
+    trace::install(conn);
+    record::install(conn);
+}
+
 /// Open (or create) the SQLite database with WAL mode enabled and a 5 s busy
 /// timeout.
 pub fn open_database(path: &Path) -> Result<Connection> {
@@ -51,6 +82,7 @@ pub fn open_database(path: &Path) -> Result<Connection> {
     trace::install(&mut conn);
     configure_connection(&conn, BUSY_TIMEOUT)?;
     migrations::run(&conn)?;
+    record::install(&mut conn);
     Ok(conn)
 }
 
@@ -103,6 +135,7 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
     migrations::check_runkon_not_newer(&conn)?;
+    record::install(&mut conn);
     Ok((conn, version))
 }
 
@@ -147,6 +180,7 @@ fn open_compat(
     }
     configure_connection(&conn, busy_timeout)?;
     migrations::run_compat(&conn)?;
+    record::install(&mut conn);
     Ok(conn)
 }
 

@@ -479,9 +479,8 @@ pub fn get_progress_steps_for_runs(
 /// The steps of `run_count` runs, optionally of `status_filter` only. Binds the run ids, then
 /// the statuses.
 ///
-/// Few steps are active, so a filter of only active statuses may use the status index. Any other
-/// status matches much of the table: the unary `+` keeps SQLite, which has no statistics here,
-/// off that index, so it looks the steps up by run (#4339).
+/// The unary `+` keeps SQLite, which has no statistics here, off the status index, so it looks the
+/// steps up by run (#4339).
 fn steps_for_runs_sql(run_count: usize, status_filter: Option<&[&str]>) -> String {
     let placeholders = sql_placeholders(run_count);
     // Status placeholders must be offset so their ?N indices don't collide
@@ -491,11 +490,7 @@ fn steps_for_runs_sql(run_count: usize, status_filter: Option<&[&str]>) -> Strin
             .map(|i| format!("?{}", run_count + i))
             .collect::<Vec<_>>()
             .join(", ");
-        let only_active = statuses
-            .iter()
-            .all(|s| matches!(*s, "pending" | "running" | "waiting"));
-        let plus = if only_active { "" } else { "+" };
-        format!(" AND {plus}s.status IN ({status_placeholders})")
+        format!(" AND +s.status IN ({status_placeholders})")
     } else {
         String::new()
     };
@@ -1276,7 +1271,8 @@ pub fn find_waiting_gates_for_runs(
              WHERE s.workflow_run_id IN ({placeholders}) AND {open} \
              ORDER BY s.workflow_run_id, s.position DESC",
         *STEP_SELECT_EXPANDED,
-        open = takes_answer_sql("s"),
+        // `+s`: look the steps up by run, not by status (#4339).
+        open = takes_answer_sql("+s"),
     );
     let steps: Vec<WorkflowRunStep> = {
         let mut stmt = conn.prepare(&sql)?;
@@ -1417,10 +1413,11 @@ fn get_running_steps_for_leaf_runs(
         return Ok(HashMap::new());
     }
     let placeholders = sql_placeholders(leaf_ids.len());
+    // `+status`: look the steps up by run, not by status (#4339).
     let sql = format!(
         "SELECT id, workflow_run_id, step_name, iteration \
              FROM workflow_run_steps \
-             WHERE workflow_run_id IN ({placeholders}) AND status = 'running' \
+             WHERE workflow_run_id IN ({placeholders}) AND +status = 'running' \
              ORDER BY workflow_run_id, position ASC"
     );
     let params: Vec<rusqlite::types::Value> = leaf_ids
@@ -2425,6 +2422,7 @@ mod tests {
                 super::completed_steps_sql(n),
                 super::plan_estimates_sql(n),
                 super::steps_for_runs_sql(n, Some(super::PROGRESS_STATUSES)),
+                super::steps_for_runs_sql(n, Some(&["running", "waiting"])),
             ] {
                 crate::test_helpers::assert_steps_looked_up_by_run(&conn, &sql);
             }

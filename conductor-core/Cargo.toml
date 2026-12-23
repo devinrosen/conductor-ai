@@ -6,6 +6,13 @@ license.workspace = true
 repository.workspace = true
 description = "Core library for Conductor — multi-repo orchestration"
 
+# Only in builds with the test helpers, so a normal build doesn't have it.
+[[bin]]
+name = "check-query-plans"
+path = "src/bin/check_query_plans.rs"
+required-features = ["test-helpers"]
+test = false
+
 [dependencies]
 runkon-flow = { version = "0.24.0-alpha", features = ["sqlite", "diagnostics"] }
 runkon-flow-executors = "0.24.0-alpha"

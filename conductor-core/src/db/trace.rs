@@ -58,14 +58,7 @@ fn config() -> &'static Option<TraceConfig> {
 
 /// Open the log for append with owner-only permissions, refusing symlinks.
 fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    match opts.open(path) {
+    match super::open_owner_only(path, false) {
         Ok(f) => Some(f),
         Err(e) => {
             // Runs once per process (OnceLock initializer), so this warns once.
@@ -190,7 +183,7 @@ fn append(cfg: &TraceConfig, kind: &str, dur: Duration, sql: &str) {
     }
 }
 
-fn on_profile(sql: &str, dur: Duration) {
+pub(super) fn on_profile(sql: &str, dur: Duration) {
     let Some(cfg) = config().as_ref() else {
         return;
     };

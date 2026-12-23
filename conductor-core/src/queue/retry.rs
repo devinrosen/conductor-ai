@@ -480,13 +480,14 @@ pub fn rejected_gate_note(conn: &Connection, item: &QueueItem) -> Result<Option<
 /// The newest `human_review` gate a person rejected with a note that isn't blank, in the run
 /// tree of `run_id`. `None` when there is none, or the run is gone.
 pub fn gate_note_in(conn: &Connection, run_id: &str) -> Result<Option<GateNote>> {
+    // `+s.status`: look the steps up by run, not by status (#4339).
     let found: Option<(Option<String>, Option<String>)> = conn
         .query_row(
             &format!(
                 "{cte}
                  SELECT s.gate_prompt, s.gate_feedback FROM workflow_run_steps s \
                  WHERE s.workflow_run_id IN (SELECT id FROM tree) \
-                   AND s.step_name = :gate AND s.gate_type = :gate AND s.status = 'failed' \
+                   AND s.step_name = :gate AND s.gate_type = :gate AND +s.status = 'failed' \
                    AND s.gate_approved_by IS NOT NULL \
                  ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC LIMIT 1",
                 cte = crate::workflow::RUN_TREE_CTE,
