@@ -195,9 +195,7 @@ pub use step_log::{
     StepLogTarget,
 };
 pub(crate) use step_progress::progress_line_with_clock;
-pub use step_progress::{
-    progress_text, script_progress, script_progress_line, ScriptProgress,
-};
+pub use step_progress::{progress_text, script_progress, script_progress_line, ScriptProgress};
 pub use types::FailedOrStopped;
 pub use types::UsageAdmission;
 pub use types::{
