@@ -39,7 +39,7 @@ pub fn person_request(
             .waiting_since
             .clone()
             .unwrap_or_else(|| item.updated_at.clone());
-        return Some(PersonRequest::new(
+        let request = PersonRequest::new(
             kind,
             subject,
             Some(Subject::Run {
@@ -48,7 +48,8 @@ pub fn person_request(
             since,
             gate_actions(gate),
             None,
-        ));
+        );
+        return Some(request.with_gate(&gate.run_id, &gate.step_id));
     }
     let label = item.label();
     let (kind, actions, claim) = match park_kind_at(item, now)? {

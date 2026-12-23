@@ -13,14 +13,19 @@ use runkon_ops::PoolView;
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
+use super::pool_wait::item_slot_wait;
+use super::readiness::shown_state;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
-use super::{QueueItem, QueueState};
+use super::{resolve_item, QueueItem, QueueState};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
-use crate::waits::root_run_id;
+use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
-use crate::workflow::{get_run_place, get_workflow_run_status, GateRefusalReason};
+use crate::workflow::{
+    get_run_place, get_workflow_run_status, waiting_gates_in_tree, GateRefusal, GateRefusalReason,
+    OpenGate, WaitGateSummary, WorkflowRunStatus,
+};
 
 /// A person's answer to a gate.
 #[derive(Debug, Clone)]
@@ -37,6 +42,8 @@ pub enum GateAnswer<'a> {
 /// A recorded answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnsweredGate {
+    /// The run that holds the gate.
+    pub run_id: String,
     pub step_id: String,
     pub step_name: String,
     pub after: AfterAnswer,
@@ -94,10 +101,138 @@ pub fn answer_gate(
         AfterAnswer::Continues
     });
     Ok(AnsweredGate {
+        run_id: run_id.to_string(),
         step_id,
         step_name,
         after,
     })
+}
+
+/// Where the gate to answer is (#4002): the run that owns it, or a queued ticket whose runs
+/// hold it. The CLI and MCP both build one from their arguments and call [`answer_held_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateHolder<'a> {
+    /// In this run.
+    Run(&'a str),
+    /// In one of the runs of this queued ticket, or a child of one.
+    Ticket(&'a str),
+}
+
+impl<'a> GateHolder<'a> {
+    /// The refusal for giving both a run ID and a ticket, or neither.
+    pub const EXACTLY_ONE: &'static str = "give exactly one of run_id and ticket";
+
+    /// From a run ID and a ticket, of which exactly one must be given. A blank value counts as
+    /// not given.
+    pub fn new(run_id: Option<&'a str>, ticket: Option<&'a str>) -> Result<Self> {
+        let given = |value: Option<&'a str>| value.map(str::trim).filter(|v| !v.is_empty());
+        match (given(run_id), given(ticket)) {
+            (Some(run_id), None) => Ok(Self::Run(run_id)),
+            (None, Some(ticket)) => Ok(Self::Ticket(ticket)),
+            _ => Err(ConductorError::InvalidInput(Self::EXACTLY_ONE.into())),
+        }
+    }
+}
+
+/// Answer the gate `step_id` where `holder` says it is: [`answer_gate`] for a run,
+/// [`answer_item_gate`] for a queued ticket.
+pub fn answer_held_gate(
+    conn: &Connection,
+    holder: GateHolder<'_>,
+    step_id: Option<&str>,
+    by: &str,
+    answer: GateAnswer<'_>,
+) -> Result<AnsweredGate> {
+    match holder {
+        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer),
+        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer),
+    }
+}
+
+/// Answer the gate `step_id` of the queue item `ticket` names (the forms `queue retry` takes) as
+/// `by` (#4002): find which of the item's runs, or of their child runs, holds the gate, and give
+/// it to [`answer_gate`].
+///
+/// A refusal changes nothing. It lists every gate that waits in the item's runs, and when none
+/// does it is a [`ConductorError::InvalidInput`] with the item's state, whatever the answer named.
+pub fn answer_item_gate(
+    conn: &Connection,
+    ticket: &str,
+    step_id: Option<&str>,
+    by: &str,
+    answer: GateAnswer<'_>,
+) -> Result<AnsweredGate> {
+    let item = resolve_item(conn, ticket)?;
+    let step_id = step_id.map(str::trim).filter(|id| !id.is_empty());
+    // `answer_gate` checks the step again under its write lock, so an answer that lands after
+    // this lookup is still refused.
+    let reason = match step_id {
+        None => GateRefusalReason::StepIdMissing,
+        Some(step_id) => match gate_run(conn, &item, step_id)? {
+            Err(reason) => reason,
+            Ok(run_id) => match answer_gate(conn, &run_id, Some(step_id), by, answer) {
+                Err(ConductorError::GateAnswerRefused(refusal)) => refusal.reason,
+                other => return other,
+            },
+        },
+    };
+    let waiting_gates = item_gates(conn, &item)?;
+    if waiting_gates.is_empty() {
+        let for_slot = item_slot_wait(conn, &item)?.is_some();
+        return Err(ConductorError::InvalidInput(format!(
+            "{} has no gate waiting: it is {}",
+            item.label(),
+            shown_state(&item, false, for_slot)
+        )));
+    }
+    Err(ConductorError::GateAnswerRefused(Box::new(GateRefusal {
+        reason,
+        waiting_gates,
+    })))
+}
+
+/// The run of `item`, or a child of one, that holds the step `step_id`; else why an answer to
+/// that step is refused.
+fn gate_run(
+    conn: &Connection,
+    item: &QueueItem,
+    step_id: &str,
+) -> Result<std::result::Result<String, GateRefusalReason>> {
+    let Some(target) = answer_target(conn, step_id)? else {
+        return Ok(Err(no_such_step(step_id)));
+    };
+    let not_waiting = |detail: String| {
+        Ok(Err(GateRefusalReason::NotWaiting {
+            step_id: step_id.to_string(),
+            detail,
+        }))
+    };
+    let tree = ancestors(conn, &target.run_id)?;
+    if !item.run_ids().iter().any(|run| tree.contains(run)) {
+        return not_waiting(format!("it belongs to run {}", target.run_id));
+    }
+    // An ended run waits for nobody, although its last gate can still take an answer by run ID.
+    let ended = get_workflow_run_status(conn, &target.run_id)?
+        .and_then(|status| status.parse::<WorkflowRunStatus>().ok())
+        .is_some_and(|status| status.is_terminal());
+    if target.is_open && ended {
+        return not_waiting("its run has ended".to_string());
+    }
+    Ok(Ok(target.run_id))
+}
+
+/// The gates that wait for a person in `item`'s runs and their child runs, oldest first.
+fn item_gates(conn: &Connection, item: &QueueItem) -> Result<Vec<OpenGate>> {
+    let mut gates: Vec<WaitGateSummary> = Vec::new();
+    for run_id in item.run_ids() {
+        for gate in waiting_gates_in_tree(conn, &run_id)? {
+            if !gates.iter().any(|g| g.step_id == gate.step_id) {
+                gates.push(gate);
+            }
+        }
+    }
+    gates.sort_by_key(|g| g.waiting_since.as_deref().and_then(parse_since));
+    Ok(gates.into_iter().map(OpenGate::from).collect())
 }
 
 /// Write the answer. Returns the gate's step and its name.
@@ -247,7 +382,7 @@ mod tests {
         make_ticket, seed_workflow_run_on_worktree,
     };
     use crate::tickets::TicketSyncer;
-    use crate::workflow::WorkflowRunStatus;
+    use crate::waits::test_support::{gate, queue_item, run};
 
     /// Item 1, in `state`, whose run waits at a human gate, and the step of that gate.
     fn at_gate(conn: &Connection, state: QueueState) -> (String, String, String) {
@@ -352,5 +487,229 @@ mod tests {
             &Holder::run(run.as_str(), "start"),
         );
         assert_eq!(approve(&conn, &run, &step), AfterAnswer::Continues);
+    }
+
+    const APPROVE: GateAnswer<'static> = GateAnswer::Approve {
+        feedback: None,
+        selections: None,
+    };
+    const REJECT: GateAnswer<'static> = GateAnswer::Reject {
+        feedback: Some("no"),
+    };
+
+    /// A step's ID, its status and who answered it.
+    type Step = (String, String, Option<String>);
+
+    fn step(id: &str, status: &str, by: Option<&str>) -> Step {
+        (id.into(), status.into(), by.map(str::to_string))
+    }
+
+    fn steps(conn: &Connection) -> Vec<Step> {
+        query_collect(
+            conn,
+            "SELECT id, status, gate_approved_by FROM workflow_run_steps ORDER BY id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// The refusal of an approval and of a rejection of `step_id`, the same for both, which leave
+    /// every step as it was.
+    fn refused_by_ticket(conn: &Connection, ticket: &str, step_id: Option<&str>) -> ConductorError {
+        let before = steps(conn);
+        let rejected = answer_item_gate(conn, ticket, step_id, "cli", REJECT).unwrap_err();
+        let approved = answer_item_gate(conn, ticket, step_id, "cli", APPROVE).unwrap_err();
+        assert_eq!(rejected.to_string(), approved.to_string());
+        assert_eq!(steps(conn), before);
+        approved
+    }
+
+    fn refusal(err: ConductorError) -> GateRefusal {
+        match err {
+            ConductorError::GateAnswerRefused(refusal) => *refusal,
+            other => panic!("not a refused answer: {other}"),
+        }
+    }
+
+    /// The run and step of each gate the refusal lists.
+    fn listed(refusal: &GateRefusal) -> Vec<(&str, &str)> {
+        let gates = refusal.waiting_gates.iter();
+        gates
+            .map(|g| (g.run_id.as_str(), g.step_id.as_str()))
+            .collect()
+    }
+
+    /// Item 1, `merging`, with a gate waiting in a child of its ticket run and one in its merge
+    /// run.
+    fn at_two_gates(conn: &Connection) {
+        run(conn, "ticket", "ticket-to-pr", "waiting", None);
+        run(conn, "child", "iterate-pr", "waiting", Some("ticket"));
+        run(conn, "merge", "verify-and-merge", "waiting", None);
+        gate(conn, "child-gate", "child", "human_approval", "waiting");
+        gate(conn, "merge-gate", "merge", "human_review", "waiting");
+        queue_item(conn, "1", "merging", Some("ticket"), Some("merge"));
+    }
+
+    #[test]
+    fn a_ticket_names_the_run_that_holds_the_gate() {
+        for (holder, state) in [
+            ("ticket", QueueState::Gated),
+            ("child", QueueState::Gated),
+            ("prepare", QueueState::Preparing),
+            ("merge", QueueState::Merging),
+        ] {
+            for (answer, status) in [(APPROVE, "completed"), (REJECT, "failed")] {
+                let conn = create_test_conn();
+                run(&conn, "ticket", "ticket-to-pr", "waiting", None);
+                run(&conn, "child", "iterate-pr", "waiting", Some("ticket"));
+                run(&conn, "prepare", "prepare-merge", "waiting", None);
+                run(&conn, "merge", "merge-prepared", "waiting", None);
+                gate(&conn, "the-gate", holder, "human_review", "waiting");
+                let id = queue_item(&conn, "1", "pending", None, None);
+                crate::queue::edit_item(&conn, &id, |item| {
+                    item.state = state;
+                    item.workflow_run_id = Some("ticket".into());
+                    if state != QueueState::Gated {
+                        item.prepare_run_id = Some("prepare".into());
+                    }
+                    if state == QueueState::Merging {
+                        item.merge_run_id = Some("merge".into());
+                    }
+                })
+                .unwrap();
+
+                let named = Some(" the-gate ");
+                let gate = answer_item_gate(&conn, "repo-r1#1", named, "me", answer).unwrap();
+                assert_eq!(gate.run_id, holder);
+                assert_eq!(gate.step_id, "the-gate");
+                let answered = step("the-gate", status, Some("me"));
+                assert_eq!(steps(&conn), [answered], "{holder}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_waiting_gates_only_the_named_one_is_answered() {
+        for (named, holder, other) in [
+            ("child-gate", "child", "merge-gate"),
+            ("merge-gate", "merge", "child-gate"),
+        ] {
+            let conn = create_test_conn();
+            at_two_gates(&conn);
+            let gate = answer_item_gate(&conn, "1", Some(named), "me", APPROVE).unwrap();
+            assert_eq!(gate.run_id, holder);
+            assert!(steps(&conn).contains(&step(other, "waiting", None)));
+        }
+    }
+
+    #[test]
+    fn a_refused_answer_by_ticket_lists_every_waiting_gate_of_the_item() {
+        let conn = create_test_conn();
+        at_two_gates(&conn);
+        // A gate of another item, one of an ended run of this item, and an answered one.
+        run(&conn, "other", "ticket-to-pr", "waiting", None);
+        gate(&conn, "other-gate", "other", "human_review", "waiting");
+        queue_item(&conn, "2", "gated", Some("other"), None);
+        run(&conn, "ended", "iterate-pr", "failed", Some("ticket"));
+        gate(&conn, "ended-gate", "ended", "human_review", "waiting");
+        gate(&conn, "answered", "ticket", "human_review", "waiting");
+        answer_gate(&conn, "ticket", Some("answered"), "alice", APPROVE).unwrap();
+
+        for (step_id, code, says) in [
+            (None, "gate_step_id_required", "must name its gate"),
+            (Some("  "), "gate_step_id_required", "must name its gate"),
+            (Some("nope"), "gate_not_waiting", "there is no such step"),
+            (
+                Some("other-gate"),
+                "gate_not_waiting",
+                "it belongs to run other",
+            ),
+            (Some("ended-gate"), "gate_not_waiting", "its run has ended"),
+            (
+                Some("answered"),
+                "gate_already_answered",
+                "already approved by alice",
+            ),
+        ] {
+            let refusal = refusal(refused_by_ticket(&conn, "repo-r1#1", step_id));
+            assert_eq!(refusal.code(), code, "{step_id:?}");
+            assert!(refusal.message().contains(says), "{}", refusal.message());
+            assert_eq!(
+                listed(&refusal),
+                [("child", "child-gate"), ("merge", "merge-gate")],
+                "{step_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_with_no_gate_waiting_says_its_state() {
+        let conn = create_test_conn();
+        queue_item(&conn, "1", "pending", None, None);
+        run(&conn, "r2", "ticket-to-pr", "running", None);
+        queue_item(&conn, "2", "running", Some("r2"), None);
+        run(&conn, "r3", "ticket-to-pr", "completed", None);
+        queue_item(&conn, "3", "merged", Some("r3"), None);
+        run(&conn, "r4", "ticket-to-pr", "failed", None);
+        gate(&conn, "g4", "r4", "human_review", "waiting");
+        let failed = queue_item(&conn, "4", "running", Some("r4"), None);
+        let from = crate::queue::ParkedFrom::Run;
+        crate::queue::park_item(&conn, &failed, "boom", from, None, None, None).unwrap();
+        // Answered, and waiting for a slot: `queue status` shows it as ready.
+        run(&conn, "r5", "ticket-to-pr", "waiting", None);
+        gate(&conn, "g5", "r5", "human_review", "waiting");
+        queue_item(&conn, "5", "gated", Some("r5"), None);
+        answer_item_gate(&conn, "5", Some("g5"), "me", APPROVE).unwrap();
+        crate::queue::suspend_for_slot(&conn, "r5", "implement");
+
+        for (n, step_id, state) in [
+            ("1", None, "pending"),
+            ("1", Some("nope"), "pending"),
+            ("2", Some("nope"), "running"),
+            ("3", None, "merged"),
+            ("4", Some("g4"), "failed"),
+            ("5", Some("g5"), "ready"),
+        ] {
+            let ticket = format!("repo-r1#{n}");
+            let err = refused_by_ticket(&conn, &ticket, step_id);
+            assert_eq!(
+                err.to_string(),
+                ConductorError::InvalidInput(format!(
+                    "{ticket} has no gate waiting: it is {state}"
+                ))
+                .to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_that_is_not_queued_gets_the_error_of_queue_retry() {
+        let conn = create_test_conn();
+        at_two_gates(&conn);
+        let err = refused_by_ticket(&conn, "repo-r1#99", Some("merge-gate"));
+        let retry = resolve_item(&conn, "repo-r1#99").unwrap_err();
+        assert_eq!(err.to_string(), retry.to_string());
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::GateHolder;
+
+    #[test]
+    fn exactly_one_of_run_and_ticket() {
+        assert_eq!(
+            GateHolder::new(Some("r"), None).unwrap(),
+            GateHolder::Run("r")
+        );
+        assert_eq!(
+            GateHolder::new(None, Some(" a#1 ")).unwrap(),
+            GateHolder::Ticket("a#1")
+        );
+        for (run, ticket) in [(Some("r"), Some("a#1")), (None, None), (Some(" "), None)] {
+            let err = GateHolder::new(run, ticket).unwrap_err().to_string();
+            assert!(err.contains(GateHolder::EXACTLY_ONE), "{err}");
+        }
     }
 }
