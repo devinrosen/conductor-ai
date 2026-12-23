@@ -281,7 +281,10 @@ impl Service {
         }
         if let Some(dir) = plan.spec.log.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
-                service_error(format!("can't create the log folder {}: {e}", dir.display()))
+                service_error(format!(
+                    "can't create the log folder {}: {e}",
+                    dir.display()
+                ))
             })?;
         }
         let before = log::mark(&plan.spec.log);
