@@ -358,7 +358,8 @@ mod tests {
 
     #[test]
     fn the_old_server_is_uninstalled_only_when_it_is_installed() {
-        let others = "conductor-cli v0.43.0 (/repo/conductor-cli):\n    conductor\n    gen-cli-docs\n\
+        let others =
+            "conductor-cli v0.43.0 (/repo/conductor-cli):\n    conductor\n    gen-cli-docs\n\
                       conductor-web-tools v1.0.0:\n    conductor-web\n";
         assert!(!lists_old_server(""));
         assert!(!lists_old_server(others));

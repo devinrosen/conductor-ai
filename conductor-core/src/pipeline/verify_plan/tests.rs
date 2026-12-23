@@ -303,7 +303,10 @@ fn path_crates_select_their_crates() {
         Some(SKIP_CARGO)
     );
     // Combined with a Rust change: config order, each once.
-    let p = plan(&["pipeline/base.toml", "conductor-server/src/main.rs"], &cfg);
+    let p = plan(
+        &["pipeline/base.toml", "conductor-server/src/main.rs"],
+        &cfg,
+    );
     assert_eq!(p.crates, paths(&["conductor-core", "conductor-server"]));
 }
 

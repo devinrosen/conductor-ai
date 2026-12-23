@@ -195,7 +195,8 @@ pub fn rotate(path: &Path) -> Result<String> {
         .unwrap_or_else(|| FILE_NAME.to_string());
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", ulid::Ulid::new()));
     let result = (|| -> Result<()> {
-        let file = create_private(&tmp).map_err(io_context("create the server token file", &tmp))?;
+        let file =
+            create_private(&tmp).map_err(io_context("create the server token file", &tmp))?;
         write_token(file, &token, &tmp)?;
         std::fs::rename(&tmp, path).map_err(io_context("replace the server token file", path))
     })();

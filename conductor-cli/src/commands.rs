@@ -1594,7 +1594,13 @@ mod tests {
 
     #[test]
     fn the_old_web_command_takes_anything() {
-        for args in [&[][..], &["token"], &["token", "--rotate"], &["--help"], &["-h"]] {
+        for args in [
+            &[][..],
+            &["token"],
+            &["token", "--rotate"],
+            &["--help"],
+            &["-h"],
+        ] {
             let argv = ["conductor", "web"].iter().chain(args);
             let command = Cli::try_parse_from(argv).unwrap().command;
             assert!(matches!(command, Commands::Web { .. }), "{args:?}");

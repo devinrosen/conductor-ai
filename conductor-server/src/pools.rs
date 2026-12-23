@@ -82,9 +82,9 @@ impl Authorizer for PoolAccess {
             token,
         ) {
             Ok(()) => Ok(Actor::new("web")),
-            Err(CallRefusal::NoToken) => {
-                Err(Denied::unauthenticated("this server needs its server token"))
-            }
+            Err(CallRefusal::NoToken) => Err(Denied::unauthenticated(
+                "this server needs its server token",
+            )),
             Err(CallRefusal::NotLocal) => Err(Denied::forbidden(NOT_LOCAL_MESSAGE)),
         }
     }

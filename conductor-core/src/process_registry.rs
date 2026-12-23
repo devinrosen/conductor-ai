@@ -360,7 +360,10 @@ enum StaleReason {
     UnparseableStart,
     Removed,
     Rebuilt,
-    DifferentBuild { disk: String, running: String },
+    DifferentBuild {
+        disk: String,
+        running: String,
+    },
     /// A `conductor-web`, whose binary is unchanged.
     Replaced,
 }
@@ -715,7 +718,10 @@ mod tests {
         assert_eq!(info.reason, "conductor-web is now `conductor server run`");
         let text = format_stale_warning(&[info]).unwrap();
         assert!(text.contains("web pid 4242"), "{text}");
-        assert!(text.contains("stop it and start `conductor server run`"), "{text}");
+        assert!(
+            text.contains("stop it and start `conductor server run`"),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]
