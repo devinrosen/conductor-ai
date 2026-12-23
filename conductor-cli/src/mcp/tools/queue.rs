@@ -23,12 +23,10 @@ pub(super) fn tool_queue_status(
 /// --json` prints, without the finished items unless `all`, plus `finished_hidden`, how many
 /// were left out.
 fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> CallToolResult {
-    let mut entries = match queue::refresh(&conductor.conn, &conductor.config, lookup) {
-        Ok(entries) => entries,
-        Err(e) => return tool_err(e),
-    };
-    let runner = match runner::runner_status(&conductor.conn) {
-        Ok(r) => r,
+    let read = queue::refresh_queue(&conductor.conn, &conductor.config, lookup)
+        .and_then(|read| Ok((read.entries, read.runner?)));
+    let (mut entries, runner) = match read {
+        Ok(read) => read,
         Err(e) => return tool_err(e),
     };
     let total = entries.len();

@@ -1,5 +1,6 @@
-//! The pool routes (#4038) and the pool assignments (#4086) as `main.rs` mounts them: who may call
-//! them, under which host names, and the `pools_changed` event. runkon's own tests cover what the routes do.
+//! The pool routes (#4038), the pool assignments (#4086) and the queue's reads (#4147) as `main.rs`
+//! mounts them: who may call them, under which host names, and the `pools_changed` event. runkon's
+//! own tests cover what the pool routes do, and `queue_contract.rs` what the queue's answer.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,7 +18,7 @@ use conductor_server::checks::with_checks;
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools};
+use conductor_server::{pool_assignments, pools, queue_reads};
 use http_body_util::BodyExt;
 use reqwest::{Method, StatusCode};
 use runkon_http::LiveUpdates;
@@ -35,6 +36,8 @@ const TAILSCALE_HOST: &str = "mac.example.ts.net";
 struct Db {
     dir: tempfile::TempDir,
     state: AppState,
+    /// The ID of one queue item.
+    item: String,
 }
 
 impl Db {
@@ -44,8 +47,9 @@ impl Db {
         let conn = open_test_db_file(&path);
         let fixture = fx::seed(&conn);
         fx::pools(&conn, &fixture);
+        let item = fixture.item(fx::GATED).to_string();
         let state = AppState::new(conn, Config::default(), path, 64);
-        Db { dir, state }
+        Db { dir, state, item }
     }
 
     /// The pools as another process sees them.
@@ -74,7 +78,8 @@ impl Db {
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, port, &hosts).unwrap();
         let routes = pools::router(self.pools(), &self.state.db_path, config.clone(), token)
-            .merge(pool_assignments::router(token));
+            .merge(pool_assignments::router(token))
+            .merge(queue_reads::router(self.pools(), config.clone(), token));
         let app = app_router().merge(routes);
         with_checks(app, &config, token.map(str::to_string), port).with_state(self.state.clone())
     }
@@ -215,6 +220,60 @@ async fn the_token_guards_reads_and_changes() {
     let right = format!("Bearer {TOKEN}");
     let (status, body) = set_agent(addr, &[("authorization", &right)]).await;
     assert_eq!(status, 200, "{body}");
+}
+
+/// The queue and one item of it need the token when there is one, and a name the server has.
+#[tokio::test]
+async fn the_queues_reads_need_the_token_and_a_known_host() {
+    let db = Db::new();
+    let item = format!("/api/queue/{}", db.item);
+    let get = |addr: SocketAddr, path: &str, headers: &[(&str, &str)]| {
+        let mut request = reqwest::Client::new().get(format!("http://{addr}{path}"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send()
+    };
+    let right = format!("Bearer {TOKEN}");
+    let guarded = db.serve(&[], Some(TOKEN)).await;
+    let open = db.serve(&[TAILSCALE_HOST], None).await;
+    for path in ["/api/queue", item.as_str()] {
+        for (headers, expected) in [
+            (vec![], 401),
+            (vec![("authorization", "Bearer wrong")], 401),
+            (vec![("authorization", right.as_str())], 200),
+        ] {
+            let response = get(guarded, path, &headers).await.unwrap();
+            assert_eq!(response.status(), expected, "{path} with {headers:?}");
+        }
+        for (host, expected) in [(TAILSCALE_HOST, 200), ("evil.example", 403)] {
+            let response = get(open, path, &[("host", host)]).await.unwrap();
+            assert_eq!(response.status(), expected, "{path} under {host}");
+            let body: Value = response.json().await.unwrap();
+            let refused = body["code"] == "foreign_host";
+            assert_eq!(refused, expected == 403, "{path} under {host}: {body}");
+        }
+    }
+}
+
+/// The queue's router asks for the token itself too, and shows the queue to another machine.
+#[tokio::test]
+async fn the_queue_router_alone_needs_the_token_too() {
+    let db = Db::new();
+    let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
+    let app = queue_reads::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
+        let mut request = Request::builder()
+            .uri("/api/queue")
+            .header("host", "localhost")
+            .header("authorization", auth)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(other));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{auth}");
+    }
 }
 
 /// The router asks for the token itself, also when nothing in front of it does.
@@ -401,7 +460,8 @@ async fn the_pool_list_names_the_queue_item_of_a_holder_and_a_waiter() {
     let (preparing, prepare_run) = fx::prepare_waiter(&conn, &fixture);
     let merging = fixture.item(fx::MERGING).to_string();
     let state = AppState::new(conn, Config::default(), path, 64);
-    let db = Db { dir, state };
+    let item = merging.clone();
+    let db = Db { dir, state, item };
     let addr = db.serve(&[], None).await;
     let list: Value = reqwest::get(format!("http://{addr}/api/pools"))
         .await
@@ -458,7 +518,11 @@ async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
     let run = run.workflow_run_id.unwrap();
     conductor_core::queue::give_step_an_external_place(&conn, &run, "wait-for-pr-checks");
     let state = AppState::new(conn, Config::default(), path, 64);
-    let db = Db { dir, state };
+    let db = Db {
+        dir,
+        state,
+        item: item.clone(),
+    };
     let addr = db.serve(&[], None).await;
 
     let url = format!("http://{addr}/api/pools");

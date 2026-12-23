@@ -3,9 +3,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use runkon_queue::{RunnerClaim, RunnerStore as _};
+use runkon_queue::{QueueHost as _, RunnerClaim, RunnerStore as _};
 
 use super::*;
+use crate::queue::assignments::{assign, AssignRequest, Runs, RunsChoice};
+use crate::queue::ops::{shown_pool, StoredPayload};
+use crate::queue::runkon::item::RUN_PHASE;
 use crate::queue::{move_items_to, pause_queue, resume_queue, PauseRequest, QueuePlace};
 use crate::test_helpers::{
     insert_test_acceptance_record, insert_test_agent_run_with, insert_test_approval_gate,
@@ -827,4 +830,40 @@ fn a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again() {
     f.settle();
     let reason = f.reason(1);
     assert!(reason.contains("timed out"), "{reason}");
+}
+
+/// The queue's readers name the pool the runner's host uses: for a new run the assigned one, for
+/// a run that goes on the one it started with.
+#[test]
+fn the_readers_and_the_host_name_the_same_pool() {
+    let f = Fixture::new(2);
+    f.settle();
+    let run = f.item(1).workflow_run_id.unwrap();
+    let kept = PoolKey::new("kept");
+    crate::workflow::set_run_place(&f.conn, &run, Runs::Queue, Some(&kept)).unwrap();
+    let request = AssignRequest {
+        workflow: DEFAULT_WORKFLOW.to_string(),
+        pool: "assigned".to_string(),
+        repo: None,
+        runs: Some(RunsChoice::Queue),
+        capacity: Some(1),
+        for_: None,
+    };
+    assign(&f.conn, &f.config.queue, &request, Utc::now()).unwrap();
+
+    let mut of_the_ticket_run = Vec::new();
+    for stored in f.store.list().unwrap() {
+        let item = stored.decode::<ConductorItem>().unwrap();
+        let read = stored.decode::<StoredPayload>().unwrap();
+        for name in &item.phases {
+            let phase = f.host.phases().get(name).unwrap();
+            let pool = f.host.pool(&item, phase).unwrap();
+            let shown = shown_pool(&f.conn, &f.config, &read, phase, Utc::now());
+            assert_eq!(shown, pool, "{name} of item {}", item.id);
+            if name.as_str() == RUN_PHASE {
+                of_the_ticket_run.push(pool);
+            }
+        }
+    }
+    assert_eq!(of_the_ticket_run, [kept, PoolKey::new("assigned")]);
 }

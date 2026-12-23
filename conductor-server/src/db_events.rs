@@ -27,7 +27,7 @@ use conductor_core::notify::{
 };
 use conductor_core::queue::assignments::{list_assignments, Assignment};
 use conductor_core::queue::step_pools::unpooled_keys_now;
-use conductor_core::queue::{self, outside, runner, QueueStatus};
+use conductor_core::queue::{self, outside, ItemFilter, QueueStatus};
 use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use conductor_core::workflow::StepLimits;
 use rusqlite::Connection;
@@ -213,10 +213,8 @@ impl QueueWatcher {
     /// The event to emit when the queue changed, whatever changed and however often. The first
     /// poll only records the queue, and a failed one keeps the last record. Nothing is stored.
     pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
-        let mut status = QueueStatus::new(
-            &queue::snapshot_with_limits(conn, config, &mut self.limits)?,
-            &runner::runner_status(conn)?,
-        );
+        let read = queue::read_queue(conn, config, ItemFilter::Open, &mut self.limits)?;
+        let mut status = QueueStatus::new(&read.entries, &read.runner?);
         // It moves on every poll of a live runner; `running` says when it gets too old.
         status.runner.heartbeat_at = None;
         // So does the time of a pending stop, which is the runner's last heartbeat.
@@ -302,6 +300,7 @@ mod tests {
     use super::*;
     use crate::test_helpers::seeded_state_with_agent_run;
     use conductor_core::notify::{FEEDBACK_REQUESTED_EVENT_TYPE, GATE_WAITING_EVENT_TYPE};
+    use conductor_core::queue::runner;
     use conductor_core::workflow::{GateType, WorkflowStepStatus};
 
     fn open() -> (tempfile::NamedTempFile, Connection) {

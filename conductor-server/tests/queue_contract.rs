@@ -1,7 +1,7 @@
-//! The outward shapes of the milestone queue in the web API (#4017): `GET /api/queue`, the retry
-//! route with its refusals, the pool routes (#4038) and the `queue_changed` and `pools_changed`
-//! events, over one fixture database, against
-//! golden files in `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
+//! The outward shapes of the milestone queue in the web API (#4017): `GET /api/queue` and one item
+//! of it (#4147), the retry route with its refusals, the pool routes (#4038) and the
+//! `queue_changed` and `pools_changed` events, over one fixture database, against golden files in
+//! `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
 //!
 //! Two refusals have no golden: `queue_item_changed`, which only a race gives
 //! (`contract_two_queue_retries_at_once_take_effect_once` in `api_tests.rs` covers it), and the
@@ -23,7 +23,7 @@ use conductor_core::test_helpers::{database_of_0_35, open_test_db_file};
 use conductor_server::db_events::QueueWatcher;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools};
+use conductor_server::{pool_assignments, pools, queue_reads};
 use http_body_util::BodyExt;
 use runkon_http::LiveUpdates;
 use rusqlite::Connection;
@@ -86,15 +86,13 @@ impl<F> Server<F> {
         request.extensions_mut().insert(ConnectInfo(peer));
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, 4000, &[]).unwrap();
-        let pool_routes = pools::router(
-            open_pools(&self.state.db_path).unwrap(),
-            &self.state.db_path,
-            config,
-            None,
-        )
-        .merge(pool_assignments::router(None));
+        let pool_ops = open_pools(&self.state.db_path).unwrap();
+        let queue_routes = queue_reads::router(pool_ops.clone(), config.clone(), None);
+        let pool_routes = pools::router(pool_ops, &self.state.db_path, config, None)
+            .merge(pool_assignments::router(None));
         app_router()
             .merge(pool_routes)
+            .merge(queue_routes)
             .with_state(self.state.clone())
             .oneshot(request)
             .await
@@ -129,7 +127,247 @@ async fn get_queue() {
     assert_eq!(status, 200, "{paused}");
     goldens.check("queue-paused", "GET /api/queue (paused)", &paused);
     goldens.finish();
-    assert_every_field_seen("GET /api/queue", &[&queue, &paused], fx::UNSET_IN_STATUS);
+    assert_every_field_seen(
+        "GET /api/queue",
+        &[&queue, &paused],
+        fx::UNSET_IN_QUEUE_VIEW,
+    );
+}
+
+/// Conductor's fields of an item, the runner's and `in_flight` are those of `conductor queue
+/// status --json`, so the golden of the CLI covers their names and values here too.
+#[tokio::test]
+async fn get_queue_has_the_fields_of_the_cli() {
+    let server = Server::new();
+    fx::pause(&server.conn);
+    let (status, queue) = server
+        .json("GET", "/api/queue?items=all", LOCALHOST, "")
+        .await;
+    assert_eq!(status, 200, "{queue}");
+    let details: Vec<Value> = queue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["detail"].clone())
+        .collect();
+    let shown = json!({
+        "runner": queue["runner_status"],
+        "items": details,
+        "in_flight": queue["in_flight"],
+    });
+    let cli = concat!(env!("CARGO_MANIFEST_DIR"), "/../conductor-cli");
+    let mut goldens = Goldens::compare_only(cli, "queue_contract");
+    goldens.know(&server.fixture.names);
+    goldens.check("status-paused", "GET /api/queue", &shown);
+    goldens.finish();
+}
+
+#[tokio::test]
+async fn get_queue_lists_finished_items_when_asked() {
+    let server = Server::new();
+    let ids = |queue: &Value| -> Vec<String> {
+        let items = queue["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let every: Vec<String> = server.fixture.rows.iter().map(|i| i.id.clone()).collect();
+    let (status, all) = server
+        .json("GET", "/api/queue?items=all", LOCALHOST, "")
+        .await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(ids(&all), every);
+    let (_, open) = server
+        .json("GET", "/api/queue?items=open", LOCALHOST, "")
+        .await;
+    let finished = [fx::MERGED, fx::CLOSED].map(|label| server.fixture.item(label));
+    let unfinished: Vec<String> = every
+        .into_iter()
+        .filter(|id| !finished.contains(&id.as_str()))
+        .collect();
+    assert_eq!(ids(&open), unfinished);
+}
+
+/// One item is what the list says of it, and a finished one is found too.
+#[tokio::test]
+async fn get_queue_item() {
+    let server = Server::new();
+    let (_, all) = server
+        .json("GET", "/api/queue?items=all", LOCALHOST, "")
+        .await;
+    for label in [
+        fx::READY,
+        fx::GATED,
+        fx::FAILED,
+        fx::RETRY_AFTER,
+        fx::MERGED,
+    ] {
+        let id = server.fixture.item(label);
+        let path = format!("/api/queue/{id}");
+        let (status, item) = server.json("GET", &path, LOCALHOST, "").await;
+        assert_eq!(status, 200, "{label}: {item}");
+        let listed = all["items"].as_array().unwrap();
+        let listed = listed.iter().find(|i| i["id"] == id).unwrap();
+        assert_eq!(&item, listed, "{label}");
+        assert_eq!(item["label"], label);
+        assert_eq!(item["detail"]["id"], id);
+    }
+
+    let unknown = conductor_core::new_id();
+    for (id, expected, code) in [
+        (unknown.as_str(), 404, "item_not_found"),
+        ("nope", 422, "invalid_item_id"),
+    ] {
+        let path = format!("/api/queue/{id}");
+        let (status, body) = server.json("GET", &path, LOCALHOST, "").await;
+        assert_eq!(status, expected, "{body}");
+        assert_eq!(body["code"], code);
+        assert_eq!(body["ids"], json!([{"kind": "item", "id": id}]));
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_item_is_listed_without_a_detail() {
+    let server = Server::new();
+    let broken = server.fixture.item(fx::READY);
+    server
+        .conn
+        .execute(
+            "UPDATE runkon_queue_items SET payload = '{}' WHERE id = ?1",
+            [broken],
+        )
+        .unwrap();
+    let (status, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    assert_eq!(status, 200, "{queue}");
+    for item in queue["items"].as_array().unwrap() {
+        assert_eq!(item["detail"].is_null(), item["id"] == broken, "{item}");
+    }
+    let path = format!("/api/queue/{broken}");
+    let (status, item) = server.json("GET", &path, LOCALHOST, "").await;
+    assert_eq!(status, 200, "{item}");
+    assert!(item["detail"].is_null(), "{item}");
+}
+
+/// A queue that can't be read is an error, never a shorter queue.
+#[tokio::test]
+async fn a_failing_database_is_an_error() {
+    let server = Server::new();
+    server
+        .conn
+        .execute_batch("ALTER TABLE ticket_dependencies RENAME TO gone")
+        .unwrap();
+    let item = format!("/api/queue/{}", server.fixture.item(fx::READY));
+    for path in ["/api/queue", "/api/queue?items=all", item.as_str()] {
+        let (status, body) = server.json("GET", path, LOCALHOST, "").await;
+        assert_eq!(status, 500, "{path}: {body}");
+        assert_eq!(body["code"], "failed", "{path}");
+        assert!(body["message"].is_string(), "{path}: {body}");
+    }
+}
+
+/// See `every_waiting_gate_has_its_run_and_step` of the CLI's contract tests.
+#[tokio::test]
+async fn every_waiting_gate_has_its_run_and_step() {
+    let server = Server::new();
+    let in_child = fx::child_gate(&server.conn, &server.fixture);
+    let (_, queue) = server.json("GET", "/api/queue", LOCALHOST, "").await;
+    fx::assert_gates_can_be_answered("GET /api/queue", &queue, &server.fixture, &in_child);
+}
+
+/// runkon's routes that change the queue skip conductor's rules, so none of them is served: the
+/// ones conductor has a route for go to that one.
+#[tokio::test]
+async fn runkons_changes_of_the_queue_are_not_served() {
+    let server = Server::new();
+    let stored = || -> Vec<String> {
+        let mut rows = Vec::new();
+        for table in [
+            "runkon_queue_items",
+            "runkon_queue_parks",
+            "runkon_queue_after",
+            "runkon_queue_runner",
+        ] {
+            let mut stmt = server
+                .conn
+                .prepare(&format!("SELECT * FROM {table}"))
+                .unwrap();
+            let columns = stmt.column_count();
+            let mut found = stmt.query([]).unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let values: Vec<_> = (0..columns).map(|i| row.get_ref_unwrap(i)).collect();
+                rows.push(format!("{table}: {values:?}"));
+            }
+        }
+        rows
+    };
+    let before = stored();
+    let id = server.fixture.item(fx::FAILED);
+    let other = server.fixture.item(fx::READY);
+    let items = json!({"items": [id]});
+    for (method, path, body, expected) in [
+        ("POST", "/api/queue".to_string(), json!({"items": []}), 405),
+        ("POST", "/api/queue/move".to_string(), items.clone(), 405),
+        ("POST", "/api/queue/remove".to_string(), items, 405),
+        // Conductor's own route, which doesn't know runkon's option.
+        (
+            "POST",
+            format!("/api/queue/{id}/retry"),
+            json!({"option": {"option": "run_phase_again"}}),
+            422,
+        ),
+        (
+            "POST",
+            format!("/api/queue/{id}/after"),
+            json!({"item": other}),
+            404,
+        ),
+        ("DELETE", format!("/api/queue/{id}/after"), json!({}), 404),
+        (
+            "POST",
+            format!("/api/queue/{id}/fixing"),
+            json!({"note": "n", "until": "2099-01-01T00:00:00Z"}),
+            404,
+        ),
+        ("DELETE", format!("/api/queue/{id}/fixing"), json!({}), 404),
+        (
+            "PUT",
+            "/api/queue/pause".to_string(),
+            json!({"reason": "r"}),
+            405,
+        ),
+        ("DELETE", "/api/queue/pause".to_string(), json!({}), 405),
+        ("POST", "/api/queue/runner/stop".to_string(), json!({}), 404),
+        (
+            "POST",
+            "/api/queue/runner/cancel-stop".to_string(),
+            json!({}),
+            404,
+        ),
+        (
+            "POST",
+            "/api/queue/runner/drop-holds".to_string(),
+            json!({}),
+            404,
+        ),
+    ] {
+        let response = server
+            .send(method, &path, LOCALHOST, &body.to_string())
+            .await;
+        assert_eq!(response.status().as_u16(), expected, "{method} {path}");
+        assert_eq!(stored(), before, "{method} {path}");
+    }
+}
+
+/// `report` isn't taken for an item's ID.
+#[tokio::test]
+async fn the_report_is_still_its_own_route() {
+    let server = Server::new();
+    let path = "/api/queue/report?milestone=9.9.9&repo=nope";
+    let (status, body) = server.json("GET", path, LOCALHOST, "").await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body["error"].is_string(), "{body}");
+    assert!(body["code"].is_null(), "{body}");
 }
 
 /// The queue that 0.35 left shows the same after the upgrade that drops the tables of 0.34 (#4033).
@@ -146,7 +384,7 @@ async fn get_queue_of_a_database_of_0_35() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| json!([item["ticket"], item["state"]]))
+        .map(|item| json!([item["detail"]["ticket"], item["detail"]["state"]]))
         .collect();
     assert_eq!(
         shown,
