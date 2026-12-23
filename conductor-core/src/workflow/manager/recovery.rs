@@ -846,6 +846,12 @@ pub fn mark_interrupted_steps_failed(conn: &Connection, workflow_run_id: &str) -
     Ok(count as u64)
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const SUPERSEDE_STEPS_SQL: &str = "UPDATE workflow_run_steps \
+     SET status = 'skipped', step_error = :reason \
+     WHERE workflow_run_id = :run_id AND position >= :position AND +status = 'completed'";
+
 /// Mark `completed` rows at or after `position` as `skipped` with `reason`, so
 /// runkon re-runs them on resume (it only skips occurrences with a `completed`
 /// row). Output, context, `child_run_id` and timestamps are kept, so the
@@ -864,9 +870,7 @@ pub fn supersede_steps_from_position(
     reason: &str,
 ) -> Result<u64> {
     let count = conn.execute(
-        "UPDATE workflow_run_steps \
-         SET status = 'skipped', step_error = :reason \
-         WHERE workflow_run_id = :run_id AND position >= :position AND status = 'completed'",
+        SUPERSEDE_STEPS_SQL,
         named_params![":run_id": workflow_run_id, ":position": position, ":reason": reason],
     )?;
     Ok(count as u64)
@@ -1051,8 +1055,9 @@ fn build_purge_params(
         .collect();
     let where_clause = if let Some(rid) = repo_id {
         params.push(Box::new(rid.to_string()));
+        // `+status`: look the runs up by worktree, not by status (#4339).
         format!(
-            "status IN ({placeholders}) \
+            "+status IN ({placeholders}) \
                  AND worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?{})",
             n + 1
         )
@@ -1670,5 +1675,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pid, None);
+    }
+
+    #[test]
+    fn superseded_steps_are_looked_up_by_run() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::assert_steps_looked_up_by_run(&conn, super::SUPERSEDE_STEPS_SQL);
     }
 }
