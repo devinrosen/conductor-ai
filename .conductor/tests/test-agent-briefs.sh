@@ -8,6 +8,8 @@
 # The ready check holds both kinds of timing and load criterion, and verify-acceptance caps the
 # load it adds and stops what it started (#4230).
 # resolve-base-merge carries the migration-version rule (#4143).
+# review-reply-check may read the worktree only for a check-that part, and address-reviews posts
+# a `[Checked for …]` reply for one it checked (#4289).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -115,5 +117,27 @@ for brief in "$AGENTS"/*.md "$AGENTS"/../workflows/*/agents/*.md; do
     || fail "$(basename "$(dirname "$brief")")/$(basename "$brief") posts to GitHub but does not name \`conductor github check-text\`"
 done
 [ "$found" -gt 0 ] || fail "no posting brief found under $AGENTS"
+
+case_begin "review-reply-check may use read-only Grep, Glob and Read only for a check-that part (#4289)"
+rrc="$AGENTS/review-reply-check.md"
+if [ ! -f "$rrc" ]; then
+  fail "no review-reply-check.md under $AGENTS"
+else
+  grep -F 'There are no tool calls' "$rrc" >/dev/null \
+    && fail "review-reply-check.md still says 'There are no tool calls'"
+  for phrase in '`Grep`' '`Glob`' '`Read`' 'read-only' 'check, confirm or make sure' 'Never edit or write a file, commit, or run a command' 'partly fixed in <sha>: <reason>' '[Checked for'; do
+    grep -F -- "$phrase" "$rrc" >/dev/null || fail "review-reply-check.md does not say '$phrase'"
+  done
+fi
+
+case_begin "address-reviews posts a [Checked for …] reply for a finding it checked (#4289)"
+ar="$AGENTS/address-reviews.md"
+if [ ! -f "$ar" ]; then
+  fail "no address-reviews.md under $AGENTS"
+else
+  for phrase in '[Checked for ${REVIEWER} — ${FILE}:${LINE}]' 'check, confirm or make sure'; do
+    grep -F -- "$phrase" "$ar" >/dev/null || fail "address-reviews.md does not say '$phrase'"
+  done
+fi
 
 finish
