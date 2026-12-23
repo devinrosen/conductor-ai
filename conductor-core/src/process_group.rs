@@ -44,6 +44,8 @@ pub fn end_group(
 /// On Linux, have the kernel SIGKILL the command when this process dies, even by SIGKILL.
 #[cfg(target_os = "linux")]
 pub fn die_with_parent(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
     // SAFETY: the closure only calls prctl(2), which is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
