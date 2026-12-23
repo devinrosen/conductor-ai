@@ -595,7 +595,9 @@ fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
                 }
             }
             "merge" | "prepare" | "review" | "implement" => {
-                let rank = value.as_integer().filter(|n| (0..=i64::from(MAX_RANK)).contains(n));
+                let rank = value
+                    .as_integer()
+                    .filter(|n| (0..=i64::from(MAX_RANK)).contains(n));
                 if rank.is_none() {
                     return Err(ConductorError::Config(format!(
                         "`{table} {key}` must be a rank 0-{MAX_RANK}, not {value}"
@@ -2368,21 +2370,42 @@ mod tests {
     #[test]
     fn a_bad_priority_table_is_refused_naming_the_key() {
         for (text, says) in [
-            ("[queue.priority]\nreviews = 1\n", "`[queue.priority]` has no key `reviews`"),
+            (
+                "[queue.priority]\nreviews = 1\n",
+                "`[queue.priority]` has no key `reviews`",
+            ),
             (
                 "[repos.alpha.queue.priority]\nsoon = 1\n",
                 "`[repos.alpha.queue.priority]` has no key `soon`",
             ),
-            ("[queue.priority]\nreview = 10\n", "`[queue.priority] review` must be a rank 0-9"),
-            ("[queue.priority]\nmerge = -1\n", "`[queue.priority] merge` must be a rank 0-9"),
-            ("[queue.priority]\nprepare = \"1\"\n", "`[queue.priority] prepare`"),
+            (
+                "[queue.priority]\nreview = 10\n",
+                "`[queue.priority] review` must be a rank 0-9",
+            ),
+            (
+                "[queue.priority]\nmerge = -1\n",
+                "`[queue.priority] merge` must be a rank 0-9",
+            ),
+            (
+                "[queue.priority]\nprepare = \"1\"\n",
+                "`[queue.priority] prepare`",
+            ),
             (
                 "[repos.alpha.queue.priority]\nimplement = 12\n",
                 "`[repos.alpha.queue.priority] implement` must be a rank 0-9",
             ),
-            ("[queue.priority]\nmax_wait = \"30\"\n", "`[queue.priority] max_wait`"),
-            ("[queue.priority]\nmax_wait = \"1.5h\"\n", "`[queue.priority] max_wait`"),
-            ("[queue.priority]\nmax_wait = 30\n", "`[queue.priority] max_wait`"),
+            (
+                "[queue.priority]\nmax_wait = \"30\"\n",
+                "`[queue.priority] max_wait`",
+            ),
+            (
+                "[queue.priority]\nmax_wait = \"1.5h\"\n",
+                "`[queue.priority] max_wait`",
+            ),
+            (
+                "[queue.priority]\nmax_wait = 30\n",
+                "`[queue.priority] max_wait`",
+            ),
             (
                 "[repos.alpha.queue.priority]\nmax_wait = \"2d\"\n",
                 "`[repos.alpha.queue.priority] max_wait`",

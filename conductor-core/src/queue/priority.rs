@@ -306,9 +306,7 @@ pub fn stage_of(conn: &Connection, item: &RunkonItem) -> Result<Option<RankKey>>
         return Ok(None);
     };
     let pr_open = match ticket_run(item) {
-        Some(run) if phase.as_str() == RUN_PHASE && !has_pr(&item.payload) => {
-            pr_opened(conn, run)?
-        }
+        Some(run) if phase.as_str() == RUN_PHASE && !has_pr(&item.payload) => pr_opened(conn, run)?,
         _ => false,
     };
     Ok(Some(rank_key(phase, &item.payload, pr_open)))
@@ -327,7 +325,10 @@ mod tests {
     fn the_stage_comes_from_the_phase_and_the_pr() {
         let phase = |name: &str| PhaseName::from(name);
         let ticket = item();
-        assert_eq!(rank_key(&phase(MERGE_PHASE), &ticket, false), RankKey::Merge);
+        assert_eq!(
+            rank_key(&phase(MERGE_PHASE), &ticket, false),
+            RankKey::Merge
+        );
         assert_eq!(
             rank_key(&phase(PREPARE_PHASE), &ticket, false),
             RankKey::Prepare
@@ -346,7 +347,10 @@ mod tests {
             pr_number: Some(7),
             ..item()
         };
-        assert_eq!(rank_key(&phase(RUN_PHASE), &retried, false), RankKey::Review);
+        assert_eq!(
+            rank_key(&phase(RUN_PHASE), &retried, false),
+            RankKey::Review
+        );
         let iterates = ConductorItem {
             workflow: ITERATE_WORKFLOW.into(),
             ..item()

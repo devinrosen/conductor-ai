@@ -41,7 +41,9 @@ impl World {
     fn waiter_priority(&self, pool: &PoolKey, id: &str) -> i64 {
         let status = self.engines.pool(pool).unwrap();
         let waiter = status.waiters.iter().find(|w| w.holder.id() == id);
-        waiter.unwrap_or_else(|| panic!("{id} waits for no {pool}")).priority
+        waiter
+            .unwrap_or_else(|| panic!("{id} waits for no {pool}"))
+            .priority
     }
 
     fn position_of(&self, id: &str) -> i64 {
