@@ -345,11 +345,11 @@ fn apply_flow_migration(
     version: u32,
     body: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<()> {
-    if read_schema_version(conn)? >= version {
+    if read_schema_version(conn)? >= i64::from(version) {
         return Ok(());
     }
     let tx = crate::db::immediate(conn)?;
-    if read_schema_version(&tx)? < version {
+    if read_schema_version(&tx)? < i64::from(version) {
         body(&tx)?;
         bump_version(&tx, version)?;
     }
