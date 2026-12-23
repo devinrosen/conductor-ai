@@ -1479,8 +1479,8 @@ fn new_pin_follower(
     ))
 }
 
-/// The run context of a start or resume: the pipeline's fallback roots, plus the run's
-/// pin follower.
+/// The run context of a start or resume: the pipeline's fallback roots and script endings,
+/// plus the run's pin follower.
 fn build_run_context(
     pipeline: &crate::pipeline::RunPipeline,
     follower: Arc<crate::pipeline::PinFollower>,
@@ -1498,6 +1498,7 @@ fn build_run_context(
         ids.shutdown,
     )
     .with_fallback_roots(pipeline.fallback.clone())
+    .with_script_extensions(pipeline.script_extensions.clone())
     .with_pin_follower(follower);
     Arc::new(ctx)
 }
