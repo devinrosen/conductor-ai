@@ -149,8 +149,7 @@ mod tests {
             .as_text()
             .map(|t| t.text.as_str())
             .unwrap_or("");
-        assert!(text.contains("Missing required argument"), "got: {text}");
-        assert!(text.contains("run_id or ticket"), "got: {text}");
+        assert!(text.contains("exactly one of run_id and ticket"), "got: {text}");
     }
 
     #[test]
@@ -162,8 +161,7 @@ mod tests {
             .as_text()
             .map(|t| t.text.as_str())
             .unwrap_or("");
-        assert!(text.contains("Missing required argument"), "got: {text}");
-        assert!(text.contains("run_id or ticket"), "got: {text}");
+        assert!(text.contains("exactly one of run_id and ticket"), "got: {text}");
     }
 
     #[test]
@@ -420,10 +418,10 @@ mod tests {
             let mut both = ticket_args("alpha#1", Some("gate-1"));
             both.insert("run_id".to_string(), Value::String(run_id));
             let text = reply(&tool(&c, &both), true);
-            assert!(text.contains("either run_id or ticket"), "{text}");
+            assert!(text.contains("exactly one of run_id and ticket"), "{text}");
             for neither in [args_with("step_id", "gate-1"), ticket_args(" ", None)] {
                 let text = reply(&tool(&c, &neither), true);
-                assert!(text.contains("run_id or ticket"), "{text}");
+                assert!(text.contains("exactly one of run_id and ticket"), "{text}");
             }
             assert_eq!(step_status(&c, "gate-1"), "waiting");
         }
