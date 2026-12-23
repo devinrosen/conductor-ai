@@ -11,6 +11,7 @@ Commands:
   add      Queue a milestone's open tickets, or the tickets given, behind what is already queued, or with --before or --after as one block next to a queued ticket, or with --first ahead of every ticket not yet started. Give at most one of --before, --after, --first and --last. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`. Order matters only for items not yet started
   status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
   wait     Block until a queue item needs a person (a gate, a failure or a sign-off), a step takes longer than usual (slow) or stopped making progress (stalled), nothing is left to run, the runner is gone, or the wait times out. Reads the database, and writes only which slow and stalled steps it has reported
+  report   Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
   remove   Remove tickets from the queue (refused while a run, gate or merge is in flight)
   clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
   move     Move one or several tickets, as a block in the order given, before or after another in the queue, first (ahead of every ticket not yet started) or last. Give exactly one of --before, --after, --first and --last. Order matters only for items not yet started: moving a running, gated, preparing or merging item changes nothing until it is retried, and the runner's ready check still runs before any start
@@ -143,6 +144,39 @@ A gate goes before a failed item when there are both; the output lists them all.
 
 Example:
   conductor queue wait --repo my-repo --timeout 3600 --json
+```
+
+## conductor queue report
+
+```text
+Show how long a milestone took and where the time went: how long its runs were going, working and waiting, the stretches with nothing running and why, each ticket's times, and the chain of tickets that set the end. Reads only the database
+
+Usage: conductor queue report [OPTIONS] --milestone <X.Y.Z>
+
+Options:
+      --milestone <X.Y.Z>
+          The milestone, such as 0.42.0: the tickets whose base is release/<milestone>
+
+      --repo <SLUG>
+          Repo slug [default: the repo of the current directory]
+
+      --json
+          Print the report as JSON (its fields are below)
+
+  -h, --help
+          Print help
+
+JSON (--json), with every length in milliseconds and null for an absent value:
+  milestone, repo
+  wall_ms              first ticket queued to last merge, or to now while none is merged
+  running_ms           time with any run going; runs that overlap count once
+  waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),
+                       usage (a usage limit), stopped (a failed run until its resume)
+  pool_waits_recorded  all, some or none; waits_ms.pool is null unless all
+  active_ms            running_ms less the time in which the runs only waited
+  idle                 stretches with nothing running: from, to, label, item (the ticket)
+  tickets              ticket, queued_at, started_at, merged_at, working_ms
+  chain                the tickets that set the end, first to last
 ```
 
 ## conductor queue remove
@@ -408,7 +442,7 @@ Usage: conductor queue pool set [OPTIONS] <POOL> <CAPACITY>
 
 Arguments:
   <POOL>
-          The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a pattern such as `merge:*` (quote it), whose size each pool it sizes gets
+          The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a pattern such as `merge:*` (quote it), whose size each pool it sizes gets. `external` has no limit, so its size can't be set
 
   <CAPACITY>
           The number of places. 0 holds the pool: nobody gets a new place. (Only in the config does 0 count as 1)

@@ -1681,7 +1681,11 @@ impl ConductorQueueHost {
         if holds_place {
             return Ok(None);
         }
-        let capacity = this_pool.map_or(1, |p| p.capacity) as usize;
+        // A pool that isn't there yet has one place, and an unlimited one is never full.
+        let Some(capacity) = this_pool.map_or(Some(1), |p| p.capacity) else {
+            return Ok(None);
+        };
+        let capacity = capacity as usize;
         let position = snapshot
             .views
             .iter()

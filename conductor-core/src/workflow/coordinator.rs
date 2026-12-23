@@ -2994,6 +2994,7 @@ mod tests {
                 generation: 1,
                 lease_until: chrono::Utc::now(),
                 granted_at: chrono::Utc::now(),
+                external: false,
             }),
             ..Default::default()
         };

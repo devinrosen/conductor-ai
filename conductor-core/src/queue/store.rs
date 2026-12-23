@@ -123,6 +123,12 @@ impl<'c> Stores<'c> {
         })
     }
 
+    /// The connection the stores use, for another store on it. What is made with it must not
+    /// outlive these stores, nor leave this thread.
+    pub(crate) fn shared(&self) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.shared)
+    }
+
     /// The pools, to read them. They get no sizes, so the stored ones stay and opening them writes
     /// nothing.
     pub(crate) fn pools(&self) -> Result<SqlitePoolStore> {

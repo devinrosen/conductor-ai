@@ -337,7 +337,8 @@ pub fn usage_report(conn: &Connection, now: DateTime<Utc>) -> Result<UsageReport
     })
 }
 
-fn fmt_duration(secs: i64) -> String {
+/// `5h55m`, `23m05s` or `42s`.
+pub(crate) fn fmt_duration(secs: i64) -> String {
     let secs = secs.max(0);
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if h > 0 {

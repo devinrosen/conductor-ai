@@ -212,8 +212,10 @@ fn is_full(pool: &PoolView, item: Option<&QueueItem>, tree: &HashSet<String>) ->
     if pool.holders.iter().any(|held| own(&held.holder)) {
         return false;
     }
-    let capacity = usize::try_from(pool.capacity).unwrap_or(usize::MAX);
-    pool.holders.len() >= capacity
+    // An unlimited pool (no capacity) is never full.
+    pool.capacity.is_some_and(|capacity| {
+        pool.holders.len() >= usize::try_from(capacity).unwrap_or(usize::MAX)
+    })
 }
 
 /// The run `run_id` and every run above it.

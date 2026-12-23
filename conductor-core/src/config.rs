@@ -781,7 +781,9 @@ impl QueueConfig {
     /// Refuse a `[queue.pools]` name that is one of the queue's own pools or can't name a pool,
     /// and a `[[queue.pool_assignments]]` entry that can't count.
     fn validate_pools(&self) -> Result<()> {
-        use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL};
+        use crate::queue::runkon::item::{
+            is_reserved_pool, pool_name_problem, AGENT_POOL, EXTERNAL_POOL,
+        };
         for name in self.pools.keys() {
             if let Some(problem) = pool_name_problem(name) {
                 return Err(ConductorError::Config(format!(
@@ -790,10 +792,10 @@ impl QueueConfig {
             }
             let pool = runkon_pool::PoolKey::new(name.as_str());
             if is_reserved_pool(&pool) {
-                let instead = if pool.name() == AGENT_POOL {
-                    "set its size with `[queue] max_concurrent`"
-                } else {
-                    "it always has one place and has no setting"
+                let instead = match pool.name() {
+                    AGENT_POOL => "set its size with `[queue] max_concurrent`",
+                    EXTERNAL_POOL => "it has no limit, so it has no size",
+                    _ => "it always has one place and has no setting",
                 };
                 return Err(ConductorError::Config(format!(
                     "`[queue.pools] {name}` is the queue's own pool: {instead}"
@@ -2496,6 +2498,8 @@ mod tests {
             ("check", "always has one place"),
             ("merge", "always has one place"),
             ("\"merge:x\"", "always has one place"),
+            ("external", "has no limit, so it has no size"),
+            ("\"external:x\"", "has no limit, so it has no size"),
             ("\"\"", "is empty"),
             ("\"a b\"", "has whitespace"),
             ("\"sim*\"", "`*`"),

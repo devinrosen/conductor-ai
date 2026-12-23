@@ -192,6 +192,8 @@ already fixed is `closed`: finished, with no PR merged.
   `dry_run`. A removed failed item's worktree stays, as with `queue remove`.
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
+- `conductor queue report --milestone X.Y.Z [--repo <slug>] [--json]` shows how long a milestone took
+  and where the time went (see [How long a milestone took](#how-long-a-milestone-took)).
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
   Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
   the answer to that gate is the sign-off (see [Sign-off](#sign-off)).
@@ -208,6 +210,7 @@ already fixed is `closed`: finished, with no PR merged.
   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_pause` (`reason`, `for`,
   `let_merges_finish`), `conductor_queue_resume`, `conductor_queue_wait`,
+  `conductor_queue_report` (`milestone`, `repo`),
   `conductor_queue_pool_list`, `conductor_queue_pool_set` (`pool`, `capacity`, `for`),
   `conductor_queue_pool_reset` (`pool`), `conductor_queue_pool_assign` (`workflow`, `pool`, `repo`,
   `runs`, `capacity`, `for`), `conductor_queue_pool_unassign` (`workflow`, `repo`, `runs`),
@@ -250,7 +253,9 @@ fields stay as they are. Conductor says what a state means; the client decides h
   - `label`: short text for the STATE word `queue status` prints, such as `Preparing to merge`,
     `Ready to merge`, `Waiting on another item` or `Checking the ticket`.
   - `detail`: the WAITS ON text of `queue status` for the same item, from the same function
-    (`queue::display::waits_on`); `null` where the table prints `-`.
+    (`queue::display::waits_on`); `null` where the table prints `-`. While a step of the item's run
+    waits on something outside, it names the step, such as `waiting on GitHub: wait-for-pr-checks`
+    ([The external pool](#the-external-pool)).
   - `tone`: `neutral` (queued, cancelled), `info` (checking, running, merging), `success`
     (approved, done), `attention` (needs you) or `danger` (failed).
   - `icon`: one token of `clock`, `check`, `run`, `merge`, `pool`, `gauge`, `link`, `alert` and
@@ -324,7 +329,8 @@ The pause holds the queue, not its runs: a run in flight goes on to its end.
 
 A pool is a number of places that runs and items take turns in: `agent` (the agent steps of ticket
 runs), `check` (ticket checks: its size is how many run at once), one `merge:<repo>/<base>` for each repo and base, `compute` (builds
-and test suites, [below](#the-compute-pool)) and the pools of the repos' own steps
+and test suites, [below](#the-compute-pool)), `external` (steps that wait on GitHub's CI or another
+outside source, with no limit, [below](#the-external-pool)) and the pools of the repos' own steps
 ([How it is built](#how-it-is-built)). Their sizes come from the config. They can also be changed
 while the runner goes on (#4038):
 
@@ -352,6 +358,7 @@ conductor queue pool reset agent               # back to the config's size
 - **Patterns.** The merge lanes have their size from the pattern `merge:*`. Setting the pattern
   changes every lane without a size of its own. Setting `merge:alpha/main` gives that lane its own,
   until it is reset. `list` says which pattern a size comes from. Quote a pattern in the shell.
+- **`external` has no size.** It has no limit, so `set` and `reset` refuse it.
 - **The pools have to be known.** The first start of the runner records them, `compute` included.
   Before that, and for a misspelled name, `set` and `reset` are refused, with the names there are,
   and `list` shows no pools.
@@ -586,6 +593,70 @@ JSON and `GET /api/queue` as `delayed_step`: `level`, `run_id`, `workflow`, `ste
 `p95_secs`, `samples`, `last_change_at`, `last_change_secs` and `description`. The item's `state` and
 `needs_person` don't change.
 
+## How long a milestone took
+
+```bash
+conductor queue report --milestone 0.42.0                 # in the repo's checkout or a worktree of it
+conductor queue report --milestone 0.42.0 --repo alpha --json
+```
+
+The first line of the text is a summary. MCP `conductor_queue_report` (`milestone`, `repo`) and
+`GET /api/queue/report?milestone=X.Y.Z&repo=<slug>` return the JSON that `--json` prints. The report
+only reads the database, and works while the milestone is still going. The run times and waits come
+from `runkon-stats` (#4250).
+
+**Which runs count.** The milestone's items are those whose base is `release/X.Y.Z` in the repo. Their
+runs are the ticket, prepare and merge runs, with all the runs below them:
+
+- A run that a retry replaced counts too, and so do the runs of an item that left the queue. Both
+  are found by their worktree, whose recorded base has to be the milestone's.
+- The ready checks and the runs a person started don't count.
+- A milestone with more than 200 top-level runs, or 2,000 runs in all, is refused. Nothing is cut
+  short.
+
+**The fields.** Lengths are in milliseconds and times are RFC 3339. An absent value is `null`.
+
+| Field | What it is |
+|---|---|
+| `milestone`, `repo` | What was asked for |
+| `wall_ms` | From the first ticket queued to the last one merged, or to now while none is merged |
+| `running_ms` | The time with any of the runs going. Runs that overlap count once |
+| `active_ms` | `running_ms` less the time in which the runs only waited |
+| `waits_ms` | The waits by kind: `gate` (a person), `pool` (a pool place), `external` (an outside source, such as CI), `usage` (a usage limit) and `stopped` (from the end of a failed or stopped run until it was resumed) |
+| `pool_waits_recorded` | `all`, `some` or `none` of the runs had their pool waits recorded |
+| `idle` | The stretches with nothing running: `from`, `to`, `label` and `item`, the ticket the label names |
+| `tickets` | `ticket`, `queued_at`, `started_at` (its first run), `merged_at` (the end of its merge run) and `working_ms`, in queue order |
+| `chain` | The tickets that set the end, first to last |
+
+- **Waits.** A wait in one run doesn't count while a step of another run works. The kinds can overlap:
+  a run that failed on a usage limit and was resumed has the same time in `usage` and `stopped`. So
+  they needn't add up to `running_ms` less `active_ms`.
+- **Not recorded.** Conductor records the waits for a pool place since 0.42.0 (#4286). When any of the
+  runs started before the database was upgraded, `waits_ms.pool` is `null` and the text says
+  `not recorded`; it is never shown as 0. Those runs' `active_ms` and `working_ms` still contain the
+  time they waited for a place.
+- **A ticket's times.** `queued_at` is `null` for a ticket that left the queue. `merged_at` is `null`
+  when the queue didn't merge its PR: it was closed as fixed, merged by a person, or isn't done.
+- **The chain** goes back from the ticket merged last. Each step takes, of the tickets that block it
+  (GitHub's "blocked by" links), the one merged last before it started, and stops when there is
+  none.
+
+**Why nothing ran.** Each idle stretch has the first of these labels that applies:
+
+1. `usage limit`: the runner held the `agent` pool for a usage limit during the stretch. The hold may
+   start up to a minute after the stretch did and end up to a minute before it, because the runner
+   acts at its polls.
+2. `after #<ticket> <status> at <step>`: a run ended `failed`, `cancelled` or `stopped` in the minute
+   before the stretch. Without a known step, ` at <step>` is left out.
+3. `#<ticket> attempt failed: <why>` or `#<ticket> attempt expired`: the start of an item failed, or its
+   claim ran out, during the stretch. An item keeps these only until a person moves it on.
+4. `unknown`: nothing with a time explains it. The queue keeps an item's state only as it is now, so
+   the report can't say that an item was being fixed, waited for another or was paused.
+
+**`usage limit` doesn't show up yet.** The label reads runkon's log of pool holds, and conductor doesn't
+write its usage holds there: it keeps only the current one. Such a stretch gets one of the other
+labels until it does.
+
 ## Config
 
 ```toml
@@ -651,7 +722,8 @@ restart the runner after a change, or the two disagree about which items wait.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
 `max_concurrent`, and `check` and `merge` have one place unless they are set live. Such a name is an
-error in the config, so every `conductor` command reports it until it is fixed. `compute` isn't one
+error in the config, so every `conductor` command reports it until it is fixed. `external` is
+refused too: it has no limit, so it has no size. `compute` isn't one
 of them: it always exists, and `[queue.pools]` sizes it.
 
 ## How it is built
@@ -688,6 +760,7 @@ and test suites take a place in [`compute`](#the-compute-pool), which has 2 by d
 | Pool | Who takes a place | Size |
 |---|---|---|
 | `compute` | the base's CPU-heavy script steps of a queued run | `[queue.pools] compute`, 2 by default |
+| [`external`](#the-external-pool) | the script steps of a queued run that wait on GitHub's CI or another outside source | no limit |
 
 The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `preparing`,
 `prepared`, `merging` and so on) are conductor's reading of the phase. They are stored in runkon's
@@ -882,6 +955,33 @@ suspended until one of the first two ends its step.
   `compute` place.
 - **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take no place yet: #4153
   adds `conductor queue pool run` for them.
+
+### The external pool
+
+A step that waits for GitHub's CI does no work on this machine. So that it doesn't look like one that
+does, it takes a place in the built-in `external` pool (#4274). The pool has no limit: every step gets
+a place at once, and nobody waits for one. It only shows who waits on what.
+
+- **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks` and
+  `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
+  `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
+  `wait-for-rereview-checks` and `wait-for-start-conflict-checks` (prepare-merge), and
+  `wait-for-release-checks` (release). A step that asks GitHub once, or retries a `gh` call, isn't one.
+- **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
+  and can move one of the steps above to another pool. Which pool wins is as for
+  [`compute`](#the-compute-pool).
+- **What the lists show.** `queue pool list`, `conductor_queue_pool_list` and `GET /api/pools` have the
+  pool with `external: true`, `unlimited: true` and `capacity: null`, and each holder with its step
+  and since when it holds. The queue item reads `waiting on GitHub: <step>` in `queue status` and in
+  `display.detail`, or `waiting on an outside source: <step>` for a repo's own step. A step past its
+  usual time shows its [slow or stalled](#slow-and-stalled-steps) notice instead.
+- **No size, and no workflow.** `queue pool set`, `queue pool reset`, `[queue.pools]` and
+  `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
+- **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's
+  working time leaves out.
+- **Runs started outside the queue** take no `external` place, as they take no `[resources]` place. The
+  `release` workflow is such a run, so its `wait-for-release-checks` isn't in the pool.
+- **A run created before the upgrade** keeps the definition it stored, and takes no `external` place.
 
 ### Who gets the next place
 

@@ -55,6 +55,8 @@
 //! [`wait`] blocks until an item needs a person, a step takes longer than usual or nothing is left
 //! to run (#3794, #4003). It writes only which slow and stalled steps it has reported.
 //!
+//! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
+//!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
 //!
@@ -96,6 +98,7 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod report;
 pub mod retry;
 pub mod run_wait;
 pub mod runkon;
@@ -137,6 +140,10 @@ pub use pool_wait::WaitingForSlot;
 pub use readiness::{
     evaluate, refresh, run_lag, snapshot, snapshot_with_limits, GhMergeLookup, MergeLookup,
     Readiness, StatusEntry, WaitingForMerge, WaitingOn,
+};
+pub use report::{
+    format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,
+    QueueReport, ReportWaits, TicketTimes,
 };
 pub use retry::{
     retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,
@@ -936,6 +943,11 @@ pub struct ChosenBase {
 /// The note on a base that is the milestone's release branch.
 pub const RELEASE_BRANCH_NOTE: &str = "the milestone's release branch";
 
+/// The branch that the PRs of `milestone` target.
+pub(crate) fn release_branch(milestone: &str) -> String {
+    format!("release/{milestone}")
+}
+
 /// Choose the base for adding milestone `milestone`'s tickets (#4146). Milestone work targets
 /// `release/<milestone>`:
 ///
@@ -959,7 +971,7 @@ pub fn milestone_base(
         && milestone
             .chars()
             .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
-    let release = format!("release/{milestone}");
+    let release = release_branch(milestone);
     let default = repo.default_branch.as_str();
     let exists = |b: &str| -> Result<bool> {
         if safe {
@@ -1593,6 +1605,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             wait,
             run_status,
             delayed_step,
+            // Shown in `display.detail`.
+            waiting_external: _,
             next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
