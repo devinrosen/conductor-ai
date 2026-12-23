@@ -542,7 +542,6 @@ mod tests {
             run_status: None,
             delayed_step: None,
             waiting_external: None,
-            next_phase: None,
         }
     }
 

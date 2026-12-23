@@ -18,7 +18,7 @@ use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools};
+use conductor_server::{pool_assignments, pools, queue_reads};
 
 /// Spawn a test server on a random port and return the base URL.
 async fn spawn_test_server() -> String {
@@ -36,14 +36,17 @@ fn http_config(port: u16, hosts: &[String]) -> runkon_http::HttpConfig {
     pools::http_config([127, 0, 0, 1].into(), port, hosts).unwrap()
 }
 
-/// The pool routes over the database file `db`, as `main.rs` mounts them with `config`.
-fn pool_routes(
+/// The routes made of runkon's, the pools' and the queue's, over the database file `db`, as
+/// `main.rs` mounts them with `config`.
+fn runkon_routes(
     db: &Path,
     config: &runkon_http::HttpConfig,
     token: Option<&str>,
 ) -> axum::Router<AppState> {
-    pools::router(open_pools(db).unwrap(), db, config.clone(), token)
+    let pool_ops = open_pools(db).unwrap();
+    pools::router(pool_ops.clone(), db, config.clone(), token)
         .merge(pool_assignments::router(token))
+        .merge(queue_reads::router(pool_ops, config.clone(), token))
 }
 
 /// A running test server and the database it serves.
@@ -89,9 +92,14 @@ impl TestServer {
         // Wired as in `main.rs`: CORS, then the Host and Origin checks, then the token check.
         let hosts: Vec<String> = hosts.iter().map(|host| host.to_string()).collect();
         let config = http_config(addr.port(), &hosts);
-        let pool_routes = pool_routes(&db_path, &config, token.as_deref());
-        let app = with_checks(app_router().merge(pool_routes), &config, token, addr.port())
-            .with_state(state);
+        let runkon_routes = runkon_routes(&db_path, &config, token.as_deref());
+        let app = with_checks(
+            app_router().merge(runkon_routes),
+            &config,
+            token,
+            addr.port(),
+        )
+        .with_state(state);
 
         tokio::spawn(async move {
             // Keep `tmp` alive for the lifetime of the server so the temp file is not
@@ -1358,6 +1366,12 @@ fn utc(time: &str) -> chrono::DateTime<chrono::Utc> {
     time.parse().unwrap()
 }
 
+/// Conductor's fields of each item in the `GET /api/queue` body `queue`.
+fn details(queue: &Value) -> Vec<&Value> {
+    let items = queue["items"].as_array().unwrap();
+    items.iter().map(|item| &item["detail"]).collect()
+}
+
 /// Queue new tickets `numbers` of `r1` against `main`, in that order; returns the item ids.
 fn queue_tickets(conn: &Connection, numbers: &[&str]) -> Vec<String> {
     let repo = queue::find_repo(conn, &Config::default(), "test-repo").unwrap();
@@ -1380,9 +1394,12 @@ async fn contract_queue_empty_without_a_runner() {
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["items"], json!([]));
-    assert_eq!(body["runner"]["running"], false);
-    assert!(body["runner"]["pid"].is_null());
-    assert!(body["runner"]["pause"].is_null());
+    assert!(body["runner"].is_null(), "no runner ever started: {body}");
+    assert_eq!(body["busy"], false);
+    assert!(body["pause"].is_null());
+    assert_eq!(body["runner_status"]["running"], false);
+    assert!(body["runner_status"]["pid"].is_null());
+    assert!(body["runner_status"]["pause"].is_null());
     assert_eq!(body["in_flight"], false);
 }
 
@@ -1424,7 +1441,7 @@ async fn contract_queue_shows_a_stopped_runners_hold() {
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
-    let runner = &body["runner"];
+    let runner = &body["runner_status"];
     assert_eq!(runner["running"], false);
     assert_eq!(runner["admission_hold_until"], "2026-01-01T05:00:00+00:00");
     assert_eq!(runner["admission_message"], "the window is full");
@@ -1451,7 +1468,7 @@ async fn contract_queue_lists_unfinished_items() {
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
 
-    let items = body["items"].as_array().unwrap();
+    let items = details(&body);
     let shown: Vec<Value> = items
         .iter()
         .map(|i| json!([i["ticket"], i["state"], i["position"], i["parked_reason"]]))
@@ -1484,16 +1501,19 @@ async fn contract_queue_lists_unfinished_items() {
     assert!(items[1]["person_request"].is_null(), "{}", items[1]);
     assert!(items[2]["person_request"].is_null(), "{}", items[2]);
     // No item waits for another to merge or is being fixed (#3877): both keys are there, null.
-    for item in items {
+    for item in &items {
         assert!(item["waiting_after"].is_null(), "{item}");
         assert!(item["being_fixed"].is_null(), "{item}");
     }
 
-    // The same JSON as `conductor queue status --json` gives for these entries.
+    // The same values as `conductor queue status --json` gives for these entries.
     let (conn, config) = (server.conn(), Config::default());
     let entries = queue::snapshot(&conn, &config).unwrap();
     let runner = queue::runner::runner_status(&conn).unwrap();
-    assert_eq!(body, queue::status_json(&entries, &runner));
+    let status = queue::status_json(&entries, &runner);
+    assert_eq!(json!(items), status["items"]);
+    assert_eq!(body["runner_status"], status["runner"]);
+    assert_eq!(body["in_flight"], status["in_flight"]);
 }
 
 #[tokio::test]
@@ -1516,7 +1536,7 @@ async fn a_settling_item_needs_no_person() {
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
-    let item = &body["items"][0];
+    let item = &body["items"][0]["detail"];
     assert_eq!(item["state"], "parked", "{item}");
     assert_eq!(item["check"]["state"], "held", "{item}");
     assert_eq!(item["check"]["settling_until"], until, "{item}");
@@ -1764,7 +1784,8 @@ async fn contract_queue_says_what_a_retry_can_do() {
     .await;
     let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
     assert_eq!(status, 200, "{body}");
-    let (failed, waiting) = (&body["items"][0], &body["items"][1]);
+    let items = details(&body);
+    let (failed, waiting) = (items[0], items[1]);
     assert_eq!(failed["state"], "parked", "the stored value stays");
     assert_eq!(
         failed["retry"]["options"],
@@ -2042,25 +2063,23 @@ async fn contract_queue_move_reorders_and_returns_the_queue() {
         .into_iter()
         .map(|i| i.id)
         .collect();
-    let (_, listed) = get_json(format!("{}/api/queue", server.base)).await;
-    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
-
     let shown = |v: &Value| -> Vec<Value> {
-        v["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| i["ticket"].clone())
-            .collect()
+        let items = v["items"].as_array().unwrap();
+        items.iter().map(|i| i["ticket"].clone()).collect()
     };
     let (status, body) =
         post_move(&server.base, &ids[2], &json!({"after": ids[0]}).to_string()).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(keys(&body), keys(&listed));
+    // As `conductor queue status --json` has them.
+    assert_keys(&body, &[&["runner", "items", "in_flight"]]);
     assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
     assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
     let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
-    assert_eq!(shown(&again), shown(&body));
+    let again: Vec<Value> = details(&again)
+        .into_iter()
+        .map(|item| item["ticket"].clone())
+        .collect();
+    assert_eq!(again, shown(&body));
 
     let (status, body) = post_move(
         &server.base,
@@ -2235,7 +2254,7 @@ async fn contract_queue_shows_a_pause() {
     let since = since.trunc_subsecs(6);
     let until = (since + chrono::Duration::days(30)).to_rfc3339();
     assert_eq!(
-        body["runner"]["pause"],
+        body["runner_status"]["pause"],
         json!({
             "reason": "cutting 0.34.2",
             "since": since.to_rfc3339(),
@@ -2243,7 +2262,10 @@ async fn contract_queue_shows_a_pause() {
             "let_merges_finish": true,
         })
     );
-    let wait = &body["items"][0]["wait"]["resource"];
+    // runkon says it in its own words beside conductor's.
+    assert_eq!(body["pause"]["reason"], "cutting 0.34.2");
+    assert_eq!(body["items"][0]["wait"]["wait"], "paused", "{body}");
+    let wait = &body["items"][0]["detail"]["wait"]["resource"];
     assert_eq!(wait["kind"], "queue_paused", "{body}");
     assert_eq!(wait["reason"], "cutting 0.34.2");
     assert_eq!(wait["until"], until.as_str());
@@ -2255,7 +2277,8 @@ async fn contract_queue_shows_a_pause() {
     };
     queue::pause_queue(&server.conn(), &short, utc("2026-01-01T00:00:00Z")).unwrap();
     let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
-    assert!(body["runner"]["pause"].is_null(), "{body}");
+    assert!(body["runner_status"]["pause"].is_null(), "{body}");
+    assert!(body["pause"].is_null(), "{body}");
 }
 
 #[tokio::test]
@@ -2264,9 +2287,6 @@ async fn contract_queue_pause_and_resume_round_trip() {
         seed_three_queued(conn);
     })
     .await;
-    let (_, listed) = get_json(format!("{}/api/queue", server.base)).await;
-    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
-
     let (status, body) = post_queue(
         &server.base,
         "pause",
@@ -2274,7 +2294,8 @@ async fn contract_queue_pause_and_resume_round_trip() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(keys(&body), keys(&listed));
+    // As `conductor queue status --json` has them.
+    assert_keys(&body, &[&["runner", "items", "in_flight"]]);
     let pause = &body["runner"]["pause"];
     assert_eq!(pause["reason"], "release");
     assert_eq!(pause["let_merges_finish"], false);
@@ -2283,9 +2304,9 @@ async fn contract_queue_pause_and_resume_round_trip() {
         "{pause}"
     );
     let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
-    assert_eq!(&again["runner"]["pause"], pause);
+    assert_eq!(&again["runner_status"]["pause"], pause);
     assert_eq!(
-        again["items"][0]["wait"]["resource"]["kind"],
+        again["items"][0]["detail"]["wait"]["resource"]["kind"],
         "queue_paused"
     );
 
@@ -2411,6 +2432,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/repos/{id}/sessions"),
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
+    ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/report"),
     ("post", "/api/queue/{item_id}/retry"),
     ("post", "/api/queue/{item_id}/move"),
@@ -2509,7 +2531,7 @@ async fn localhost_only_marks_match_the_server() {
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
     let app = app_router()
-        .merge(pool_routes(tmp.path(), &http_config(3000, &[]), None))
+        .merge(runkon_routes(tmp.path(), &http_config(3000, &[]), None))
         .with_state(state);
     let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
     let doc = api_document();
@@ -2523,7 +2545,11 @@ async fn localhost_only_marks_match_the_server() {
         };
         let mut request = Request::builder()
             .method(method.to_uppercase().as_str())
-            .uri(path.replace(['{', '}'], ""))
+            // An ID runkon can read, which no item has.
+            .uri(
+                path.replace("{item_id}", &conductor_core::new_id())
+                    .replace(['{', '}'], ""),
+            )
             .header("host", "localhost:3000")
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -2765,6 +2791,43 @@ async fn documented_assignment_errors_match_the_server() {
         let documented = &doc["paths"][PATH][method]["responses"][status.to_string()];
         assert!(documented["content"][content_type].is_object(), "{case}");
     }
+}
+
+/// The same for the routes that show the queue, whose errors have runkon's body.
+#[tokio::test]
+async fn documented_queue_read_errors_match_the_server() {
+    const LIST: &str = "/api/queue";
+    const ITEM: &str = "/api/queue/{item_id}";
+    let server = TestServer::spawn(|_| {}).await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("{}{path}", server.base));
+    let unknown = format!("/api/queue/{}", conductor_core::new_id());
+    let doc = api_document();
+    for (path, request, status, code) in [
+        (LIST, get("/api/queue?items=some"), 422, "invalid_query"),
+        (
+            LIST,
+            get(LIST).header("host", "example.com"),
+            403,
+            "foreign_host",
+        ),
+        (ITEM, get("/api/queue/nope"), 422, "invalid_item_id"),
+        (ITEM, get(&unknown), 404, "item_not_found"),
+    ] {
+        let case = format!("{path}: {request:?}");
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{case}");
+        let documented = &doc["paths"][path]["get"]["responses"][status.to_string()];
+        assert!(
+            documented["content"]["application/json"].is_object(),
+            "{case}"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_keys(&body, &[&["code", "message", "ids"]]);
+        assert_eq!(body["code"], code, "{case}");
+    }
+    let failed = &doc["paths"][LIST]["get"]["responses"]["500"];
+    assert!(failed["content"]["application/json"].is_object());
 }
 
 /// The same for the pool routes, whose errors have runkon's body.

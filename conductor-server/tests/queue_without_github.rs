@@ -8,11 +8,13 @@ use std::os::unix::fs::PermissionsExt;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use conductor_core::config::Config;
+use conductor_core::queue::pools::open_pools;
 use conductor_core::queue::{self, GhMergeLookup, QueueState};
 use conductor_core::test_helpers::{insert_blocks_edge, insert_test_repo, make_ticket};
 use conductor_core::tickets::TicketSyncer;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
+use conductor_server::{pools, queue_reads};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -49,15 +51,24 @@ fn queue_requests_never_run_gh() {
     queue::add_items(&conn, &repo, &[ticket], "main", "ticket-to-pr").unwrap();
 
     let state_conn = conductor_core::db::open_database(&db_path).unwrap();
-    let app = app_router().with_state(AppState::new(state_conn, config.clone(), db_path, 16));
+    let http = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
+    let queue_routes = queue_reads::router(open_pools(&db_path).unwrap(), http, None);
+    let app = app_router()
+        .merge(queue_routes)
+        .with_state(AppState::new(state_conn, config.clone(), db_path, 16));
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         for _ in 0..3 {
-            let request = Request::get("/api/queue").body(Body::empty()).unwrap();
+            let request = Request::get("/api/queue")
+                .header("host", "localhost:3000")
+                .body(Body::empty())
+                .unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["items"][0]["waiting_on"][0]["ticket"], "1", "{body}");
+            let item = &body["items"][0];
+            assert_eq!(item["wait"]["wait"], "blocker", "{body}");
+            assert_eq!(item["detail"]["waiting_on"][0]["ticket"], "1", "{body}");
         }
     });
     let calls = || std::fs::read_to_string(&log).unwrap_or_default();

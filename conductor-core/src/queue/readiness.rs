@@ -14,19 +14,15 @@
 //! database, for a caller that asks too often to wait for GitHub (#3817).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use runkon_queue::PhaseName;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use super::after::waiting_after;
-use super::item_wait::item_waits;
+use super::ops::{read_evaluated, read_queue, ItemFilter, QueueRead};
 use super::person::{person_request, NeedsPerson};
-use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
-use super::pools::external_steps;
+use super::pool_wait::{item_slot_wait, WaitingForSlot};
 use super::retry::{retry_plan_or_none, RetryPlan};
-use super::runner::runner_and_start_holds;
 use super::store::{Row, Stores, TicketItems};
 use super::{
     live_item_for_ticket, worktree_branch, LiveItem, QueueItem, QueueState, QueueStatusAfter,
@@ -412,9 +408,6 @@ pub struct StatusEntry {
     /// waits on something outside, such as GitHub's CI (#4274). Only for an item whose run is
     /// under way. Read from the pools each time, never stored.
     pub waiting_external: Option<String>,
-    /// The phase the item works in next, as runkon's item says; `None` once it has none left.
-    /// The runner records a held start under it.
-    pub next_phase: Option<PhaseName>,
 }
 
 impl StatusEntry {
@@ -878,7 +871,7 @@ pub(super) fn item_run_lag(
 
 /// The usage limit of the run a `running`, `preparing` or `merging` item is on, as a `Usage`
 /// wait. A failed lookup is logged and gives `None`.
-fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
+pub(super) fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
     if !matches!(
         item.state,
         QueueState::Running | QueueState::Preparing | QueueState::Merging
@@ -906,6 +899,13 @@ fn is_held(item: &QueueItem) -> bool {
         )
 }
 
+/// The items of a queue read, with their states settled, and what each waits on (one list per
+/// item).
+pub(super) struct Evaluated {
+    pub(super) rows: Vec<Row>,
+    pub(super) waiting_on: Vec<Vec<WaitingOn>>,
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
 /// belongs to the runner and is left alone, with no `gh` lookups made for it, except an item the
@@ -913,13 +913,29 @@ fn is_held(item: &QueueItem) -> bool {
 /// are few), and its state still isn't changed (#3979). A `gated` or
 /// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
 /// gate whose run waits for a slot), and a `ready` or answered `merging` one the merge that
-/// holds it ([`start_held_by_merge`], [`held_merge`]). An item whose check is due or in flight stays
+/// holds it. An item whose check is due or in flight stays
 /// `pending` until it passes ([`super::check`], #3872).
 pub fn refresh(
     conn: &Connection,
     config: &Config,
     lookup: &dyn MergeLookup,
 ) -> Result<Vec<StatusEntry>> {
+    Ok(refresh_queue(conn, config, lookup)?.entries)
+}
+
+/// [`refresh`], with the runner's state from the same read.
+pub fn refresh_queue(
+    conn: &Connection,
+    config: &Config,
+    lookup: &dyn MergeLookup,
+) -> Result<QueueRead> {
+    // GitHub is asked first, and what it says is stored, so that the read itself is local.
+    let evaluated = evaluate_all(conn, config, lookup)?;
+    read_evaluated(conn, config, evaluated)
+}
+
+/// Ask `lookup` about every item that waits to start, and store which of them are unblocked.
+fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) -> Result<Evaluated> {
     let stores = Stores::on(conn)?;
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
@@ -947,13 +963,10 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(
-        conn,
-        config,
+    Ok(Evaluated {
         rows,
-        blockers,
-        &mut StepLimits::default(),
-    ))
+        waiting_on: blockers,
+    })
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
@@ -965,7 +978,7 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 }
 
 /// The unfinished items in queue order, as [`refresh`] returns them but from the database alone:
-/// it never asks GitHub and writes nothing.
+/// it never asks GitHub and writes nothing. [`read_queue`] also gives the runner's state.
 ///
 /// A stored `ready` is trusted, because whoever stored it had GitHub's answer. A `pending` item
 /// is evaluated with what the database knows: a blocker is done when its own queue item is
@@ -976,20 +989,19 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 /// whether it was closed as completed isn't stored.) An item the ready check held as not ready
 /// gets its `waiting_on` the same way, and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
-    snapshot_with_limits(conn, config, &mut StepLimits::default())
+    let limits = &mut StepLimits::default();
+    Ok(read_queue(conn, config, ItemFilter::Open, limits)?.entries)
 }
 
-/// [`snapshot`] for a caller that polls: it keeps `limits` between calls, so that the history of
-/// a long-running step isn't read every time.
-pub fn snapshot_with_limits(
+/// `rows`, read through `stores`, evaluated with what the database knows, as [`snapshot`] says.
+pub(super) fn evaluate_stored(
     conn: &Connection,
     config: &Config,
-    limits: &mut StepLimits,
-) -> Result<Vec<StatusEntry>> {
-    let stores = Stores::on(conn)?;
-    let tickets = TicketItems::new(conn, &stores);
+    stores: &Stores<'_>,
+    mut rows: Vec<Row>,
+) -> Result<Evaluated> {
+    let tickets = TicketItems::new(conn, stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
-    let mut rows = stores.open_rows(conn)?;
     let mut blockers = Vec::with_capacity(rows.len());
     for Row { view: item, .. } in &mut rows {
         let mut waiting_on = Vec::new();
@@ -1004,126 +1016,10 @@ pub fn snapshot_with_limits(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, config, rows, blockers, limits))
-}
-
-/// Join the items of `rows`, whose states are settled, with their `blockers` (one list per item) and the
-/// gate, merge or slot each waits for, what a retry of a failed one can do, the request a
-/// person has to answer, and the one wait that follows from all of it (#3929). The runner is
-/// read once; a failed lookup is logged, and the waits that depend on it are left out.
-fn status_entries(
-    conn: &Connection,
-    config: &Config,
-    rows: Vec<Row>,
-    blockers: Vec<Vec<WaitingOn>>,
-    limits: &mut StepLimits,
-) -> Vec<StatusEntry> {
-    let now = Utc::now();
-    let (items, next_phases): (Vec<QueueItem>, Vec<Option<PhaseName>>) = rows
-        .into_iter()
-        .map(|row| {
-            let next_phase = row.item.next_phase().cloned();
-            (row.view, next_phase)
-        })
-        .unzip();
-    let pools = Stores::on(conn)
-        .and_then(|stores| stores.pool_views(now))
-        .unwrap_or_else(|e| {
-            tracing::warn!("queue pool lookup failed: {e}");
-            Vec::new()
-        });
-    let mut external = external_steps(conn, &items, &pools);
-    let (runner, start_holds) =
-        match runner_and_start_holds(conn, now, &crate::process_utils::pid_is_alive) {
-            Ok((runner, start_holds)) => (Some(runner), start_holds),
-            Err(e) => {
-                tracing::warn!("queue runner lookup failed: {e}");
-                (None, Vec::new())
-            }
-        };
-    let at_gate: HashSet<&str> = items
-        .iter()
-        .filter(|item| {
-            merge_at_gate(conn, item).unwrap_or_else(|e| {
-                tracing::warn!("{e}");
-                false
-            })
-        })
-        .map(|item| item.id.as_str())
-        .collect();
-    let merges: Vec<Option<WaitingForMerge>> = items
-        .iter()
-        .map(|item| match item.state {
-            QueueState::Merging => held_merge(conn, &items, &pools, item)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("merge wait lookup failed for {}: {e}", item.label());
-                    None
-                })
-                .map(|(step, ahead)| WaitingForMerge {
-                    answered_step: Some(step),
-                    ..WaitingForMerge::from(ahead)
-                }),
-            QueueState::Ready => {
-                start_held_by_merge(config, &items, item, |id| at_gate.contains(id))
-                    .map(WaitingForMerge::from)
-            }
-            _ => None,
-        })
-        .collect();
-    let run_limits: Vec<Option<ResourceWait>> = items
-        .iter()
-        .map(|item| own_run_usage_limit(conn, item))
-        .collect();
-    let mut delays = StepDelays::new(&config.queue, limits);
-    let awake = crate::process_utils::awake_for();
-    let mut entries: Vec<StatusEntry> = items
-        .into_iter()
-        .zip(blockers)
-        .zip(merges)
-        .zip(next_phases)
-        .map(|(((item, waiting_on), waiting_for_merge), next_phase)| {
-            let ItemFacts {
-                waiting_gate,
-                waiting_for_slot,
-                retry,
-                person_request,
-                run_status,
-            } = item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
-                // Lenient lookups log their errors and don't return them; kept for safety.
-                tracing::warn!("queue item {} lookup failed: {e}", item.label());
-                ItemFacts::default()
-            });
-            let delayed_step = delayed_steps(conn, &item, &mut delays, now, awake)
-                .into_iter()
-                .next();
-            // A run that died keeps its place until the lease ends: its item's own state counts.
-            let under_way = matches!(
-                item.state,
-                QueueState::Running | QueueState::Preparing | QueueState::Merging
-            );
-            let waiting_external = external.remove(&item.id).filter(|_| under_way);
-            StatusEntry {
-                waiting_for_slot,
-                waiting_after: waiting_after(conn, &item),
-                waiting_gate,
-                retry,
-                person_request,
-                item,
-                waiting_on,
-                waiting_for_merge,
-                wait: None,
-                run_status,
-                delayed_step,
-                waiting_external,
-                next_phase,
-            }
-        })
-        .collect();
-    let waits = item_waits(&entries, runner.as_ref(), &start_holds, &run_limits, now);
-    for (entry, wait) in entries.iter_mut().zip(waits) {
-        entry.wait = wait;
-    }
-    entries
+    Ok(Evaluated {
+        rows,
+        waiting_on: blockers,
+    })
 }
 
 #[cfg(test)]

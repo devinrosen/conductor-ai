@@ -170,6 +170,15 @@ impl<'c> Stores<'c> {
         Ok(Some(read_row(conn, &self.queue, item, None, answer)?))
     }
 
+    /// The row of `item`, which the caller has read already.
+    pub(super) fn read(
+        &self,
+        conn: &Connection,
+        item: RunkonItem,
+    ) -> std::result::Result<Row, ReadError> {
+        read_row(conn, &self.queue, item, None, AnswerFrom::Store)
+    }
+
     /// Every pool at `now`, for the queue's own rules: the holders have no names of their tickets
     /// ([`open_pools`](super::pools::open_pools) gives them).
     pub(crate) fn pool_views(&self, now: DateTime<Utc>) -> Result<Vec<PoolView>> {

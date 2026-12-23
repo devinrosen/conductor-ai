@@ -93,11 +93,25 @@ A client can ask every few seconds while `status` is `running`, because a repeat
 
 ### The milestone queue
 
-`GET /api/queue` returns the [milestone queue](../queue.md): `runner` and `items`, with the fields of `conductor queue status --json`. It changes nothing and takes no parameters. An empty queue and a stopped runner are normal answers (200).
+`GET /api/queue` returns the [milestone queue](../queue.md). It changes nothing. An empty queue and a stopped runner are normal answers (200).
 
-It differs from `conductor queue status --json` in three ways:
+| Field | What it is |
+|---|---|
+| `items` | The items in queue order. Each has runkon's own fields (`id`, `position`, `label`, `link`, `phase`, `park`, `claim`, `wait` and others) and a `detail` |
+| `items[].detail` | Conductor's fields of the item: those of an item in `conductor queue status --json`. `null` when the item's stored data can't be read |
+| `runner_status` | The runner as conductor sees it: the `runner` of `conductor queue status --json` |
+| `in_flight` | Whether something of the queue is going. A paused queue has drained once it is `false` |
+| `runner`, `busy`, `pause` | runkon's record of the runner (`null` when none ever started), whether a run of the queue is working, and the pause while it holds |
 
-- **Finished items are left out.** It has no `merged`, `closed` or `cancelled` items.
+An item has two waits. `detail.wait` is the one conductor shows, so read that one. `wait` is runkon's, in its own terms. For up to one lease after the runner was killed, `wait` and `runner.live` still count the runner as there; `detail.wait` and `runner_status.running` check its process.
+
+- **`?items=all`** also lists the finished items. The default is `open`; any other value is a 422 `invalid_query`.
+- **`GET /api/queue/{item_id}`** returns one item as the list has it, open or finished. An ID no item has is a 404 `item_not_found`, and one that isn't an item's ID a 422 `invalid_item_id`.
+- **Errors** of both have the body of the pool routes: `code`, `message` and `ids`. A queue that can't be read is a 500 `failed`, never a shorter list.
+
+The fields named below are in `detail`. It differs from `conductor queue status --json` in three ways:
+
+- **Finished items are left out** unless you ask for them: the list has no `merged` or `closed` items.
 - **It never asks GitHub.** It reads the database, so it is quick and can be called often. `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and a blocker that only GitHub knows is done can still be listed.
 - **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
 
@@ -107,7 +121,7 @@ An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`
 
 To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does. A failed item that a person marked as being fixed (`conductor queue fixing`) keeps the state `parked` with `needs_person` false and a `being_fixed` object (`note`, `since`, `until`): show it as waiting, with the note. A `pending` item with a `waiting_after` object (`repo`, `ticket`, `state`, `action`, `from_step`) waits for that item to merge, then the runner retries it (`conductor queue retry --after`). The API can't set either; both are `null` otherwise.
 
-Each `running`, `merging` and `gated` item also has a `run_status`, the status of its own run (its `verify-and-merge` run while `merging`); it is `null` for other states. Only the queue runner changes `state`, so with the runner stopped an item can stay `running` or `merging` after its run ended. A terminal `run_status` (`completed`, `failed`, `cancelled`, `stopped`) on such an item, or `running` on a `gated` one, means the runner hasn't recorded it yet: show that, and check `runner.running`.
+Each `running`, `merging` and `gated` item also has a `run_status`, the status of its own run (its `verify-and-merge` run while `merging`); it is `null` for other states. Only the queue runner changes `state`, so with the runner stopped an item can stay `running` or `merging` after its run ended. A terminal `run_status` (`completed`, `failed`, `cancelled`, `stopped`) on such an item, or `running` on a `gated` one, means the runner hasn't recorded it yet: show that, and check `runner_status.running`.
 
 #### Retrying a failed item
 
