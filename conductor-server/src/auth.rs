@@ -100,8 +100,8 @@ impl BindCheck {
             BindCheck::Ok => {}
             BindCheck::WarnNoToken => tracing::warn!(
                 host = %host,
-                "CONDUCTOR_HOST is bound to a non-loopback address and no server token is \
-                 configured: anyone who can reach this host can call the conductor API. Use \
+                "the server is bound to a non-loopback address (--host or CONDUCTOR_HOST) and no \
+                 server token is configured: anyone who can reach this host can call the conductor API. Use \
                  127.0.0.1 (the default), or create a token with `conductor server token` and put \
                  a TLS terminator (tailscale serve, Caddy) in front of this server."
             ),
@@ -130,8 +130,8 @@ pub fn check_bind(
         (false, false) => Ok(BindCheck::WarnNoToken),
         (false, true) if allow_plain_http => Ok(BindCheck::AuthOnPlainHttp),
         (false, true) => Err(format!(
-            "refusing to start: a server token is configured but CONDUCTOR_HOST={host} is not \
-             a loopback address, and conductor server serves plain HTTP, so the token would cross the \
+            "refusing to start: a server token is configured but {host} (--host or CONDUCTOR_HOST) \
+             is not a loopback address, and conductor server serves plain HTTP, so the token would cross the \
              network in clear text. Bind 127.0.0.1 and put a TLS terminator in front (`tailscale \
              serve`, or Caddy's reverse_proxy to 127.0.0.1), or pass --allow-plain-http to start \
              anyway."
