@@ -310,12 +310,16 @@ pub fn pr_read_run(item: &RunkonItem) -> Option<&str> {
     ticket_run(item).filter(|_| !has_pr(&item.payload))
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const PR_OPENED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM workflow_run_steps \
+     WHERE workflow_run_id = ?1 AND step_name = ?2 AND +status = 'completed')";
+
 /// Whether the run `run_id` opened its PR: its `push-and-pr` step completed. A pipeline whose
 /// ticket run names that step otherwise ranks the run as `implement` until it ends.
 pub fn pr_opened(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM workflow_run_steps \
-         WHERE workflow_run_id = ?1 AND step_name = ?2 AND status = 'completed')",
+        PR_OPENED_SQL,
         params![run_id, PUSH_AND_PR_STEP],
         |r| r.get(0),
     )?)
@@ -529,5 +533,11 @@ mod tests {
         assert_eq!(ranking.rank_of(Some("a"), RankKey::Review), 7);
         assert_eq!(ranking.max_wait_of(Some("a")), Some(Duration::minutes(5)));
         assert_eq!(ranking.max_wait_of(Some("b")), Some(Duration::hours(1)));
+    }
+
+    #[test]
+    fn the_pr_step_is_looked_up_by_run() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::assert_steps_looked_up_by_run(&conn, PR_OPENED_SQL);
     }
 }
