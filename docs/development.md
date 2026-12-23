@@ -84,7 +84,7 @@ Each runkon milestone is tried in conductor before runkon publishes it: conducto
 - **A gap found in runkon** is filed there, in the milestone of the branch.
 - **No release can be cut meanwhile:** `scripts/release/bump.sh` refuses a `[patch]` section ([releasing.md](releasing.md)).
 
-**Ending it,** once runkon has published `X.Y.Z-alpha`:
+**Ending it** is part of the [paired release](releasing.md#paired-release), `conductor workflow run paired-release`: it validates the branch, has runkon publish `X.Y.Z-alpha`, and merges a PR that moves conductor to the published crates. By hand, as the fallback, once runkon has published `X.Y.Z-alpha`:
 
 - Remove the `[patch.crates-io]` section and raise every `runkon-*` requirement to `X.Y.Z-alpha`.
 - Pin `runkon-test-support` to the tag `runkon-flow-vX.Y.Z-alpha` (`bump.sh` accepts a git dependency with a `tag` or `rev`).

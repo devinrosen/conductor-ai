@@ -1,0 +1,107 @@
+workflow paired-release {
+  meta {
+    title       = "Paired release"
+    description = "Release a runkon milestone with the conductor milestone paired with it: check the pairing, build and test conductor against runkon's release branch, run runkon's own release, move conductor to the published crates and start conductor's release"
+    trigger     = "manual"
+    targets     = ["worktree"] // chore-paired-<host version>, cut --from release/<host version>
+    group       = "Release"
+  }
+
+  // No input is `required`, so that `conductor workflow validate --dry-run` needs none;
+  // paired-check refuses an empty library_version.
+  inputs {
+    library           default = "runkon" // the library's conductor repo slug and crate prefix
+    library_version   default = ""       // 0.24.0-alpha
+    host_version      default = ""       // 0.42.0; "" takes it from the base branch
+    allow_unvalidated default = ""       // library issues to release before a host uses them: "12 13"
+    // Runs check-pairing and integration for real, then stops: no commit status, push, PR or
+    // publish. {{dry_run}} is always the engine's --dry-run, so the scripts read this input as
+    // CONDUCTOR_DRY_RUN.
+    dry_run boolean
+  }
+
+  // check-pairing: the host milestone is done and says what it pairs with, and each library
+  // issue is used by one of its issues. Exports the paired_* values the later steps take.
+  script paired-check {
+    run     = ".conductor/scripts/paired-check"
+    env     = { LIBRARY = "{{library}}" LIBRARY_VERSION = "{{library_version}}" HOST_VERSION = "{{host_version}}" ALLOW_UNVALIDATED = "{{allow_unvalidated}}" BASE_BRANCH = "{{feature_base_branch}}" }
+    timeout = 900
+  }
+
+  // The host's release branch, built and tested with the library's release-branch head, on a copy
+  // of the database. Posts conductor/paired-integration on that commit, and on a failure names
+  // the library commit that brought it (up to 10 more builds, hence the timeout).
+  script paired-integration {
+    run     = ".conductor/scripts/paired-integration"
+    env     = {
+      LIBRARY         = "{{paired_library}}"
+      LIBRARY_VERSION = "{{paired_library_version}}"
+      LIBRARY_REPO    = "{{paired_library_repo}}"
+      LIBRARY_PATH    = "{{paired_library_path}}"
+      HOST_VERSION    = "{{paired_host_version}}"
+      WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+      WORKTREE_ID     = "{{worktree_id}}"
+      REPO_ID         = "{{repo_id}}"
+      REPO_NAME       = "{{repo_name}}"
+      DRY_RUN         = "{{dry_run}}"
+    }
+    timeout = 21600
+  }
+
+  unless dry_run {
+    // The library's own release workflow, whose gate is the publish gate. No timeout: that gate
+    // waits for a person, up to 72 hours.
+    script paired-library-release {
+      run = ".conductor/scripts/paired-library-release"
+      env = {
+        LIBRARY           = "{{paired_library}}"
+        LIBRARY_VERSION   = "{{paired_library_version}}"
+        LIBRARY_REPO      = "{{paired_library_repo}}"
+        LIBRARY_PATH      = "{{paired_library_path}}"
+        LIBRARY_SHA       = "{{paired_library_sha}}"
+        ALLOW_UNVALIDATED = "{{paired_allow}}"
+        DRY_RUN           = "{{dry_run}}"
+      }
+    }
+
+    // The host off the release-branch patch and onto the published crates, as a PR.
+    script paired-unpatch {
+      run     = ".conductor/scripts/paired-unpatch"
+      env     = {
+        LIBRARY         = "{{paired_library}}"
+        LIBRARY_VERSION = "{{paired_library_version}}"
+        LIBRARY_REPO    = "{{paired_library_repo}}"
+        LIBRARY_SHA     = "{{paired_library_sha}}"
+        HOST_VERSION    = "{{paired_host_version}}"
+        HOST_REPO       = "{{paired_host_repo}}"
+        HOST_SLUG       = "{{repo_name}}"
+        WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+        DRY_RUN         = "{{dry_run}}"
+      }
+      timeout = 7200
+    }
+
+    // Waits for that PR's CI and squash-merges it at the tested head.
+    script paired-unpatch-merge {
+      run     = ".conductor/scripts/paired-unpatch-merge"
+      env     = {
+        PR_NUMBER    = "{{paired_pr_number}}"
+        PR_HEAD      = "{{paired_pr_head}}"
+        PR_MERGED    = "{{paired_pr_merged}}"
+        UNPATCH_PATH = "{{paired_unpatch_path}}"
+        HOST_VERSION = "{{paired_host_version}}"
+        HOST_REPO    = "{{paired_host_repo}}"
+        DRY_RUN      = "{{dry_run}}"
+      }
+      timeout = 5400
+    }
+
+    // Starts the host's release workflow in chore-release-<host version> and ends; that run asks
+    // at its own gate.
+    script paired-host-release {
+      run     = ".conductor/scripts/paired-host-release"
+      env     = { HOST_SLUG = "{{repo_name}}" HOST_VERSION = "{{paired_host_version}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 600
+    }
+  }
+}
