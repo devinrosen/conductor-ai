@@ -19,6 +19,7 @@ use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::assignments::{
     self, AssignRequest, Assigned, Assignment, RunsChoice, Source, Unassigned,
 };
+use conductor_core::queue::display::external_wait_text;
 use conductor_core::queue::pools::{
     self, HolderView, LivePoolSize, PoolOverview, PoolView, WaiterRank,
 };
@@ -469,14 +470,15 @@ pub fn unassign_pool(
 /// A pool, its holders and its waiters, each waiter with where it stands among `ranks`.
 fn render_pool(pool: &PoolView, ranks: &[WaiterRank]) -> String {
     let each = if pool.is_pattern { " each" } else { "" };
-    let mut out = format!(
-        "{}: {}{each} ({})",
-        pool.key,
-        places(pool.capacity),
-        size_source(pool)
-    );
+    let size = pool.capacity.map_or("no limit".to_string(), places);
+    let mut out = format!("{}: {size}{each} ({})", pool.key, size_source(pool));
     for holder in &pool.holders {
-        out.push_str(&format!("\n  has a place: {}", describe_holder(holder)));
+        let holder = if pool.external {
+            describe_external_holder(holder)
+        } else {
+            describe_holder(holder)
+        };
+        out.push_str(&format!("\n  has a place: {holder}"));
     }
     for waiter in &pool.waiters {
         let rank = ranks
@@ -499,8 +501,12 @@ fn describe_rank(rank: &WaiterRank) -> String {
     }
 }
 
-/// Where `pool`'s size comes from: the config, or set live, and by which pattern.
+/// Where `pool`'s size comes from: the config, or set live, and by which pattern. An unlimited pool
+/// has none.
 fn size_source(pool: &PoolView) -> String {
+    if pool.unlimited {
+        return "built in".to_string();
+    }
     let Some(by) = &pool.sized_by else {
         return "nothing sizes it any more".to_string();
     };
@@ -530,6 +536,16 @@ fn describe_holder(view: &HolderView) -> String {
         "{} at {} since {}",
         view.label,
         view.holder.part(),
+        view.since.to_rfc3339()
+    )
+}
+
+/// A holder of the `external` pool, with what its step waits on (#4274), as its queue item says it.
+fn describe_external_holder(view: &HolderView) -> String {
+    format!(
+        "{} {} since {}",
+        view.label,
+        external_wait_text(view.holder.part()),
         view.since.to_rfc3339()
     )
 }
@@ -606,7 +622,7 @@ fn after_a_change(conn: &Connection, pools: &[PoolView]) -> anyhow::Result<Strin
     }
     for pool in pools {
         let holders = u32::try_from(pool.holders.len()).unwrap_or(u32::MAX);
-        if holders > pool.capacity {
+        if pool.capacity.is_some_and(|capacity| holders > capacity) {
             text.push_str(&format!(
                 "\n`{}` has more holders ({holders}) than places: each keeps its place until it is done.",
                 pool.key
@@ -946,6 +962,28 @@ mod tests {
             assert!(text.contains(part), "{part:?} in {text}");
         }
         assert!(render_pools(&[]).contains("`conductor queue run`"));
+    }
+
+    #[test]
+    fn the_external_pool_says_what_each_holder_waits_on() {
+        let (_dir, conn) = pools_db();
+        for (run, step) in [("ONE", "wait-for-pr-checks"), ("TWO", "my-deploy-wait")] {
+            conductor_core::queue::give_step_an_external_place(&conn, run, step);
+        }
+        let ops = pools::open_pools_of(&conn).unwrap();
+        let text = render_pools(&pools::list_pools(&ops, Utc::now()).unwrap().pools);
+        for part in [
+            "\nexternal: no limit (built in)\n  has a place: run ",
+            "run ONE waiting on GitHub: wait-for-pr-checks since ",
+            "run TWO waiting on an outside source: my-deploy-wait since ",
+        ] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
+        let prober = NoReading::default();
+        let refused = set_pool(&conn, &Config::default(), "external", 2, None, &prober);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("has no limit"), "{refused}");
+        assert!(reset_pool(&conn, "external").is_err());
     }
 
     #[test]

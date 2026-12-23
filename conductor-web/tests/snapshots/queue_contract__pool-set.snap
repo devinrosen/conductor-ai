@@ -4,6 +4,7 @@
       {
         "capacity": 2,
         "default_capacity": null,
+        "external": false,
         "holders": [
           {
             "holder": {
@@ -24,6 +25,7 @@
           "id": "merge:alpha~2Fmain",
           "key": "merge:alpha/main"
         },
+        "unlimited": false,
         "waiters": []
       }
     ]

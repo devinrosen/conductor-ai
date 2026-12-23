@@ -1605,6 +1605,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             wait,
             run_status,
             delayed_step,
+            // Shown in `display.detail`.
+            waiting_external: _,
             next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();

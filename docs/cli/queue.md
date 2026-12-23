@@ -442,7 +442,7 @@ Usage: conductor queue pool set [OPTIONS] <POOL> <CAPACITY>
 
 Arguments:
   <POOL>
-          The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a pattern such as `merge:*` (quote it), whose size each pool it sizes gets
+          The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a pattern such as `merge:*` (quote it), whose size each pool it sizes gets. `external` has no limit, so its size can't be set
 
   <CAPACITY>
           The number of places. 0 holds the pool: nobody gets a new place. (Only in the config does 0 count as 1)
