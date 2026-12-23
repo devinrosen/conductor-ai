@@ -1066,6 +1066,21 @@ mod tests {
         assert!(second["run_status"].is_null());
     }
 
+    /// `waiting_gate` and the person request both name the child run that holds the gate (#4002).
+    #[test]
+    fn status_names_the_run_and_step_of_a_gate_in_a_child_run() {
+        use conductor_core::test_helpers::{seed_item_at_gate, GateIn};
+        let (_f, c) = seeded();
+        let run_id = seed_item_at_gate(&c.conn, "r1", "1", GateIn::ChildRun);
+        let status = status_json(&c, false);
+        let item = &status["items"][0];
+        assert_ne!(item["workflow_run_id"], run_id.as_str());
+        assert_eq!(item["waiting_gate"]["run_id"], run_id.as_str());
+        assert_eq!(item["waiting_gate"]["step_id"], "gate-1");
+        let gate = json!({"run_id": run_id, "step_id": "gate-1"});
+        assert_eq!(item["person_request"]["gate"], gate);
+    }
+
     #[test]
     fn add_checks_the_tickets_unless_check_is_false_or_the_repo_turns_it_off() {
         let (_f, mut c) = seeded();
