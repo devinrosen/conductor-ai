@@ -3,7 +3,7 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::queue::step_pools::StepPools;
-use conductor_core::queue::{answer_gate, GateAnswer, RunWaits};
+use conductor_core::queue::{answer_held_gate, GateAnswer, GateHolder, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{ResourceWait, Wait};
@@ -1807,16 +1807,21 @@ pub fn handle_workflow(
                 }
             }
         }
-        WorkflowCommands::GateApprove { run_id, step_id } => {
+        WorkflowCommands::GateApprove {
+            run_id,
+            ticket,
+            step_id,
+        } => {
             let answer = GateAnswer::Approve {
                 feedback: None,
                 selections: None,
             };
-            let step_id = step_id.as_deref();
-            answer_named_gate(conn, &run_id, step_id, answer, "approved")?;
+            let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, "approved")?;
         }
         WorkflowCommands::GateReject {
             run_id,
+            ticket,
             step_id,
             feedback,
         } => {
@@ -1826,8 +1831,8 @@ pub fn handle_workflow(
             let answer = GateAnswer::Reject {
                 feedback: feedback.as_deref(),
             };
-            let step_id = step_id.as_deref();
-            answer_named_gate(conn, &run_id, step_id, answer, "rejected")?;
+            let holder = GateHolder::new(run_id.as_deref(), ticket.as_deref())?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, "rejected")?;
         }
         WorkflowCommands::GateFeedback {
             run_id,
@@ -1838,9 +1843,9 @@ pub fn handle_workflow(
                 feedback: Some(&feedback),
                 selections: None,
             };
-            let step_id = step_id.as_deref();
+            let holder = GateHolder::Run(&run_id);
             let done = "approved with feedback";
-            answer_named_gate(conn, &run_id, step_id, answer, done)?;
+            answer_named_gate(conn, holder, step_id.as_deref(), answer, done)?;
         }
         WorkflowCommands::Purge { run, dry_run, .. } if !run.is_empty() => {
             let ids: Vec<&str> = run.iter().map(String::as_str).collect();
@@ -2253,13 +2258,13 @@ fn run_and_report(
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing.
 fn answer_named_gate(
     conn: &Connection,
-    run_id: &str,
+    holder: GateHolder<'_>,
     step_id: Option<&str>,
     answer: GateAnswer<'_>,
     done: &str,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let gate = answer_gate(conn, run_id, step_id, &user, answer)?;
+    let gate = answer_held_gate(conn, holder, step_id, &user, answer)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
+use runkon_flow::dsl::ScriptExtensions;
 use runkon_flow::lookup::FallbackRoots;
 use runkon_flow::traits::run_context::RunContext;
 
@@ -19,6 +20,8 @@ pub(crate) struct WorktreeRunContext {
     /// when it has its own `.conductor/`. The `REPO_PATH` variable stays the registered repo.
     lookup_repo: PathBuf,
     fallback: FallbackRoots,
+    /// The script endings the run's steps are found by (#4162).
+    script_extensions: ScriptExtensions,
     /// Follows the worktree's pin: its first pin (#3618) or a newer one (#3663).
     follower: Option<Arc<crate::pipeline::PinFollower>>,
     injected: HashMap<&'static str, String>,
@@ -60,6 +63,7 @@ impl WorktreeRunContext {
             working_dir,
             lookup_repo,
             fallback: FallbackRoots::default(),
+            script_extensions: ScriptExtensions::default(),
             follower: None,
             injected,
             run_id: run_id.into(),
@@ -73,6 +77,13 @@ impl WorktreeRunContext {
     /// the worktree and repo for agents, snippets, scripts and `call workflow` children.
     pub(crate) fn with_fallback_roots(mut self, fallback: FallbackRoots) -> Self {
         self.fallback = fallback;
+        self
+    }
+
+    /// The run's script endings: the default list plus the repo's `[scripts] extensions`. The
+    /// engine also gives the list to every script step as `RUNKON_SCRIPT_EXTENSIONS`.
+    pub(crate) fn with_script_extensions(mut self, extensions: ScriptExtensions) -> Self {
+        self.script_extensions = extensions;
         self
     }
 
@@ -115,6 +126,10 @@ impl RunContext for WorktreeRunContext {
 
     fn repo_path(&self) -> &Path {
         &self.lookup_repo
+    }
+
+    fn script_extensions(&self) -> &ScriptExtensions {
+        &self.script_extensions
     }
 
     /// Lazy by necessity: the engine looks agents, prompts and scripts up through this getter
