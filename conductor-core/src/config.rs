@@ -477,6 +477,10 @@ impl Default for WebConfig {
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
+///
+/// [repos.ios-app.queue.priority]  # only the keys set here; the others come from [queue.priority]
+/// review = 1
+/// max_wait = "10m"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoUserSettings {
@@ -516,6 +520,121 @@ pub struct RepoUserSettings {
     /// it is posted to a public repo (#4176, `docs/private-names.md`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ticket_prefixes: Vec<String>,
+    /// `[repos.<slug>.queue]`: the queue's settings for this repo's items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<RepoQueueSettings>,
+}
+
+/// `[repos.<slug>.queue]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoQueueSettings {
+    /// `[repos.<slug>.queue.priority]`: the ranks of this repo's pool waiters (#4227), key by key
+    /// over `[queue.priority]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<PriorityConfig>,
+}
+
+/// `[queue.priority]`, and `[repos.<slug>.queue.priority]`: who gets the next free place in a
+/// pool (#4227, `docs/queue.md` "Who gets the next place"). Lower ranks go first; within a rank
+/// the queue's order. A key left out comes from the repo's table, then `[queue.priority]`, then
+/// the default shown.
+///
+/// ```toml
+/// [queue.priority]
+/// merge = 0       # the merge phase: verify-and-merge, merge-prepared
+/// prepare = 1     # prepare-merge
+/// review = 2      # a ticket run once its PR is open, and iterate-pr
+/// implement = 3   # a ticket run before its PR, and ready checks
+/// max_wait = "30m"  # a waiter older than this moves up one rank; "0" turns it off
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriorityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implement: Option<u8>,
+    /// `"0"` or a whole number with `s`, `m` or `h`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait: Option<String>,
+}
+
+impl PriorityConfig {
+    /// The keys a priority table may have: the [`RankKey`] names and `max_wait`.
+    pub fn keys() -> Vec<&'static str> {
+        use crate::queue::priority::{RankKey, MAX_WAIT_KEY};
+        RankKey::ALL
+            .iter()
+            .map(|key| key.as_str())
+            .chain([MAX_WAIT_KEY])
+            .collect()
+    }
+
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Refuse a priority table, `[queue.priority]` or a repo's, as the file has it (`value`, named
+/// `table`), with an unknown key, a rank that isn't a whole number 0-9, or a `max_wait` that
+/// isn't `"0"` or a whole number with `s`, `m` or `h`. Each error names the table and the key.
+fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
+    use crate::queue::priority::{parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY};
+    let Some(entries) = value.as_table() else {
+        return Err(ConductorError::Config(format!(
+            "`{table}` must be a table, with the keys {}",
+            PriorityConfig::keys().join(", ")
+        )));
+    };
+    for (key, value) in entries {
+        match key.as_str() {
+            MAX_WAIT_KEY => {
+                let readable = value.as_str().is_some_and(|v| parse_max_wait(v).is_ok());
+                if !readable {
+                    return Err(ConductorError::Config(format!(
+                        "`{table} max_wait` must be \"0\" or a whole number with s, m or h, \
+                         such as \"30m\", not {value}"
+                    )));
+                }
+            }
+            name if RankKey::parse(name).is_some() => {
+                let rank = value
+                    .as_integer()
+                    .filter(|n| (0..=i64::from(MAX_RANK)).contains(n));
+                if rank.is_none() {
+                    return Err(ConductorError::Config(format!(
+                        "`{table} {key}` must be a rank 0-{MAX_RANK}, not {value}"
+                    )));
+                }
+            }
+            _ => {
+                return Err(ConductorError::Config(format!(
+                    "`{table}` has no key `{key}`: the keys are {}",
+                    PriorityConfig::keys().join(", ")
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`validate_priority_table`] for `[queue.priority]` and each `[repos.<slug>.queue.priority]`
+/// of the file `raw`.
+fn validate_priority_tables(raw: &toml::Value) -> Result<()> {
+    if let Some(table) = raw.get("queue").and_then(|q| q.get("priority")) {
+        validate_priority_table("[queue.priority]", table)?;
+    }
+    let repos = raw.get("repos").and_then(toml::Value::as_table);
+    for (slug, repo) in repos.into_iter().flatten() {
+        if let Some(table) = repo.get("queue").and_then(|q| q.get("priority")) {
+            validate_priority_table(&format!("[repos.{slug}.queue.priority]"), table)?;
+        }
+    }
+    Ok(())
 }
 
 impl Config {
@@ -550,6 +669,13 @@ impl Config {
 /// [queue.pools]
 /// compute = 2    # builds and test suites (#4189); 2 places when unset
 /// simulator = 1
+///
+/// [queue.priority]   # who gets the next free place (#4227): see [`PriorityConfig`]
+/// merge = 0
+/// prepare = 1
+/// review = 2
+/// implement = 3
+/// max_wait = "30m"
 ///
 /// [[queue.pool_assignments]]
 /// workflow = "review-pr"
@@ -613,6 +739,10 @@ pub struct QueueConfig {
     /// process starts; `conductor queue pool assign` changes one live and wins over this.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_assignments: Vec<crate::queue::assignments::AssignmentConfig>,
+    /// `[queue.priority]`: the rank of each stage among a pool's waiters, and `max_wait` (#4227).
+    /// A repo's `[repos.<slug>.queue.priority]` overrides it key by key.
+    #[serde(default, skip_serializing_if = "PriorityConfig::is_unset")]
+    pub priority: PriorityConfig,
 }
 
 impl QueueConfig {
@@ -729,6 +859,7 @@ impl Default for QueueConfig {
             stall_default_minutes: default_stall_default_minutes(),
             stall_repeat_minutes: default_stall_repeat_minutes(),
             pool_assignments: Vec::new(),
+            priority: PriorityConfig::default(),
         }
     }
 }
@@ -1414,14 +1545,15 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
         return Ok(Config::default());
     }
     let contents = std::fs::read_to_string(path)?;
+    // Parse raw TOML once for migration checks and github.app validation.
+    let raw: toml::Value =
+        toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
+    // Before the typed parse, so that an error names the table and the key (#4227).
+    validate_priority_tables(&raw)?;
     let mut config: Config =
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     config.queue.validate_pools()?;
     config.queue.validate_stall()?;
-
-    // Parse raw TOML once for migration checks and github.app validation.
-    let raw: toml::Value =
-        toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
 
     // Deprecation: warn if webhook_url is still present in config.toml.
     if raw
@@ -2219,6 +2351,78 @@ mod tests {
         assert_eq!(set.queue.recheck_after_seconds, 0);
         let set = load_text("[queue]\nrecheck_after_seconds = 30\n").unwrap();
         assert_eq!(set.queue.recheck_after_seconds, 30);
+    }
+
+    #[test]
+    fn queue_priority_tables_are_read_key_by_key() {
+        let config = load_text(
+            "[queue.priority]\nreview = 1\nmax_wait = \"10m\"\n\
+             [repos.alpha.queue.priority]\nimplement = 0\nmax_wait = \"0\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.queue.priority.review, Some(1));
+        assert_eq!(config.queue.priority.merge, None);
+        assert_eq!(config.queue.priority.max_wait.as_deref(), Some("10m"));
+        let alpha = config.repos["alpha"].queue.as_ref().unwrap();
+        let alpha = alpha.priority.as_ref().unwrap();
+        assert_eq!((alpha.implement, alpha.review), (Some(0), None));
+        assert_eq!(alpha.max_wait.as_deref(), Some("0"));
+
+        let unset = load_text("[queue]\n").unwrap();
+        assert_eq!(unset.queue.priority, PriorityConfig::default());
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("priority"), "{text}");
+    }
+
+    #[test]
+    fn a_bad_priority_table_is_refused_naming_the_key() {
+        for (text, says) in [
+            (
+                "[queue.priority]\nreviews = 1\n",
+                "`[queue.priority]` has no key `reviews`",
+            ),
+            (
+                "[repos.alpha.queue.priority]\nsoon = 1\n",
+                "`[repos.alpha.queue.priority]` has no key `soon`",
+            ),
+            (
+                "[queue.priority]\nreview = 10\n",
+                "`[queue.priority] review` must be a rank 0-9",
+            ),
+            (
+                "[queue.priority]\nmerge = -1\n",
+                "`[queue.priority] merge` must be a rank 0-9",
+            ),
+            (
+                "[queue.priority]\nprepare = \"1\"\n",
+                "`[queue.priority] prepare`",
+            ),
+            (
+                "[repos.alpha.queue.priority]\nimplement = 12\n",
+                "`[repos.alpha.queue.priority] implement` must be a rank 0-9",
+            ),
+            (
+                "[queue.priority]\nmax_wait = \"30\"\n",
+                "`[queue.priority] max_wait`",
+            ),
+            (
+                "[queue.priority]\nmax_wait = \"1.5h\"\n",
+                "`[queue.priority] max_wait`",
+            ),
+            (
+                "[queue.priority]\nmax_wait = 30\n",
+                "`[queue.priority] max_wait`",
+            ),
+            (
+                "[repos.alpha.queue.priority]\nmax_wait = \"2d\"\n",
+                "`[repos.alpha.queue.priority] max_wait`",
+            ),
+        ] {
+            let e = load_text(text).unwrap_err();
+            assert!(e.to_string().contains(says), "{text}: {e}");
+        }
+        // A rank of 9 and a max_wait of "0" are fine.
+        load_text("[queue.priority]\nimplement = 9\nmax_wait = \"0\"\n").unwrap();
     }
 
     #[test]

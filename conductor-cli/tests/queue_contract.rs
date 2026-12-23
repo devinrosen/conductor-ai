@@ -492,11 +492,13 @@ fn queue_pools() {
     core.know(&home.fixture.names);
 
     // The pools have the golden of `GET /api/pools`, and the assignments beside them that of
-    // `GET /api/pool-assignments`. The running steps in no pool (#4189) have tests of their own.
+    // `GET /api/pool-assignments`. The running steps in no pool (#4189) and where each waiter
+    // stands (#4227) have tests of their own.
     let mut check_list = |surface: &str, list: &Value| {
         let part = |key: &str| json!({ key: list[key] });
-        assert_eq!(list.as_object().unwrap().len(), 3, "{surface}: {list}");
+        assert_eq!(list.as_object().unwrap().len(), 4, "{surface}: {list}");
         assert!(list["unpooled"].is_array(), "{surface}: {list}");
+        assert!(list["waiter_ranks"].is_array(), "{surface}: {list}");
         core.check("pools", surface, &part("pools"));
         core.check("pool-assignments", surface, &part("assignments"));
     };

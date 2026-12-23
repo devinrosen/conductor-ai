@@ -1334,8 +1334,12 @@ fn all_tools() -> Vec<Tool> {
              (`live`, `config` or `built_in`) and `until` (when a live one ends by itself). Of \
              several that fit a run the most specific counts. `unpooled` lists the running steps \
              in no pool, oldest first, each with `repo`, `ticket` (null without one), `workflow`, \
-             `run_id`, `step` and `since`. Reads only the database, also with no runner running. \
-             Same JSON as `conductor queue pool list --json`.",
+             `run_id`, `step` and `since`. `waiter_ranks` says where each waiter stands: `pool`, \
+             `holder`, `priority` (lower first), `rank` (0 first, after any move-up of a long \
+             wait; null for `outside` and `gate`) and `key` (`merge`, `prepare`, `review` or \
+             `implement`, the stage of its ticket; `outside`, a run started outside the queue; \
+             `gate`, a run answered at a gate; null when unknown). Reads only the database, also \
+             with no runner running. Same JSON as `conductor queue pool list --json`.",
             schema(&[]),
         ),
         Tool::new(
