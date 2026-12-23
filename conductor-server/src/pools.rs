@@ -67,13 +67,13 @@ pub(crate) fn may_call(
     Ok(())
 }
 
-pub(crate) const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server token, a queue change is only \
+const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server token, a queue change is only \
     permitted from localhost; set one with `conductor server token`";
 
 /// Who may see and change the queue: whoever has the token, from any machine, when there is one.
 /// Without one a change comes only from this machine: otherwise anyone who can reach the server
 /// could change the queue.
-pub(crate) fn may_call_queue(
+fn may_call_queue(
     headers: &HeaderMap,
     extensions: &Extensions,
     is_read: bool,
@@ -82,48 +82,85 @@ pub(crate) fn may_call_queue(
     may_call(headers, extensions, is_read || token.is_some(), token)
 }
 
-/// The rules of runkon's routes: [`may_call`] for the pools' here, and [`may_call_queue`] for the
+/// Whose rule a [`WebAccess`] applies: [`may_call`] for the pools', [`may_call_queue`] for the
 /// queue's ([`crate::queue_routes`]).
-#[derive(Clone)]
-pub(crate) struct WebAccess {
-    token: Option<Arc<BearerToken>>,
-    to_queue: bool,
+#[derive(Clone, Copy)]
+enum AccessPolicy {
+    Pools,
+    Queue,
 }
 
-impl WebAccess {
-    fn to_pools(token: Option<&str>) -> Self {
-        WebAccess {
-            token: token.map(|token| Arc::new(BearerToken::new(token))),
-            to_queue: false,
+impl AccessPolicy {
+    fn may_call(
+        self,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+        is_read: bool,
+        token: Option<&BearerToken>,
+    ) -> Result<(), CallRefusal> {
+        match self {
+            AccessPolicy::Pools => may_call(headers, extensions, is_read, token),
+            AccessPolicy::Queue => may_call_queue(headers, extensions, is_read, token),
         }
     }
 
-    pub(crate) fn to_queue(token: Option<&str>) -> Self {
-        WebAccess {
-            to_queue: true,
-            ..Self::to_pools(token)
+    fn not_local_message(self) -> &'static str {
+        match self {
+            AccessPolicy::Pools => NOT_LOCAL_MESSAGE,
+            AccessPolicy::Queue => QUEUE_NOT_LOCAL_MESSAGE,
         }
+    }
+}
+
+/// The rules of runkon's routes, and of the queue's two conductor-owned routes, which share this
+/// one check.
+#[derive(Clone)]
+pub(crate) struct WebAccess {
+    token: Option<Arc<BearerToken>>,
+    policy: AccessPolicy,
+}
+
+impl WebAccess {
+    fn new(token: Option<&str>, policy: AccessPolicy) -> Self {
+        WebAccess {
+            token: token.map(|token| Arc::new(BearerToken::new(token))),
+            policy,
+        }
+    }
+
+    fn to_pools(token: Option<&str>) -> Self {
+        Self::new(token, AccessPolicy::Pools)
+    }
+
+    pub(crate) fn to_queue(token: Option<&str>) -> Self {
+        Self::new(token, AccessPolicy::Queue)
+    }
+
+    /// Whether the request may be answered, and if not why.
+    pub(crate) fn check(
+        &self,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+        is_read: bool,
+    ) -> Result<(), CallRefusal> {
+        let token = self.token.as_deref();
+        self.policy.may_call(headers, extensions, is_read, token)
+    }
+
+    /// What a [`CallRefusal::NotLocal`] says.
+    pub(crate) fn not_local_message(&self) -> &'static str {
+        self.policy.not_local_message()
     }
 }
 
 impl Authorizer for WebAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
-        let token = self.token.as_deref();
-        let (headers, extensions) = (&request.headers, &request.extensions);
-        let reads = action.is_read();
-        let (allowed, not_local) = if self.to_queue {
-            let allowed = may_call_queue(headers, extensions, reads, token);
-            (allowed, QUEUE_NOT_LOCAL_MESSAGE)
-        } else {
-            let allowed = may_call(headers, extensions, reads, token);
-            (allowed, NOT_LOCAL_MESSAGE)
-        };
-        match allowed {
+        match self.check(&request.headers, &request.extensions, action.is_read()) {
             Ok(()) => Ok(Actor::new("web")),
             Err(CallRefusal::NoToken) => Err(Denied::unauthenticated(
                 "this server needs its server token",
             )),
-            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(not_local)),
+            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(self.not_local_message())),
         }
     }
 }

@@ -13,15 +13,15 @@ use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{self, runner, QueueReport, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{unauthorized, BearerToken};
+use crate::auth::unauthorized;
 use crate::error::{ApiError, ErrorResponse};
-use crate::pools::{may_call_queue, CallRefusal, QUEUE_NOT_LOCAL_MESSAGE};
+use crate::pools::{CallRefusal, WebAccess};
 use crate::state::AppState;
 
 /// The two retries, which need `token` when there is one, by the rule of the queue's other changes.
 pub fn router(token: Option<&str>) -> Router<AppState> {
-    let token = Arc::new(token.map(BearerToken::new));
-    retries().route_layer(middleware::from_fn_with_state(token, check))
+    let access = Arc::new(WebAccess::to_queue(token));
+    retries().route_layer(middleware::from_fn_with_state(access, check))
 }
 
 fn retries() -> Router<AppState> {
@@ -38,17 +38,17 @@ fn retries() -> Router<AppState> {
 
 /// Middleware: refuse a request that may not change the queue.
 async fn check(
-    State(token): State<Arc<Option<BearerToken>>>,
+    State(access): State<Arc<WebAccess>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let token = (*token).as_ref();
-    match may_call_queue(request.headers(), request.extensions(), false, token) {
+    match access.check(request.headers(), request.extensions(), false) {
         Ok(()) => next.run(request).await,
         Err(CallRefusal::NoToken) => unauthorized(),
         Err(CallRefusal::NotLocal) => {
-            tracing::warn!("queue: {QUEUE_NOT_LOCAL_MESSAGE}");
-            let body = ErrorResponse::new(QUEUE_NOT_LOCAL_MESSAGE.to_string());
+            let message = access.not_local_message();
+            tracing::warn!("queue: {message}");
+            let body = ErrorResponse::new(message.to_string());
             (StatusCode::FORBIDDEN, Json(body)).into_response()
         }
     }
