@@ -381,7 +381,7 @@ mod tests {
     use crate::queue::ParkedFrom;
     use crate::test_helpers::{insert_test_agent_run, make_ticket, setup_db};
     use crate::waits::test_support::{gate, run};
-    use crate::waits::{ActionKind, PersonRequestKind, RequestAction};
+    use crate::waits::{ActionKind, PersonRequestKind, RequestAction, RequestGate};
 
     /// Ticket `n` of repo `r1`, with a URL. Returns its id.
     fn ticket(conn: &Connection, n: &str) -> String {
@@ -540,6 +540,43 @@ mod tests {
                 run_id: None,
                 pr_number: None,
             }
+        );
+    }
+
+    /// A gate in a child run, of a run outside the queue and of a queue item: the request gives
+    /// the child's ID, although `about.run_id` can be the root's (#4002).
+    #[test]
+    fn a_gates_request_names_the_run_and_step_to_answer() {
+        let conn = setup_db();
+        let config = Config::default();
+        for (root, child, step) in [("r1", "c1", "s1"), ("r2", "c2", "s2")] {
+            run(&conn, root, "ticket-to-pr", "waiting", None);
+            run(&conn, child, "iterate-pr", "waiting", Some(root));
+            gate(&conn, step, child, "human_approval", "waiting");
+        }
+        ticket(&conn, "7");
+        let item = queue(&conn, &config, "7");
+        queue::edit_item(&conn, &item, |item| {
+            item.state = queue::QueueState::Gated;
+            item.workflow_run_id = Some("r2".into());
+        })
+        .unwrap();
+
+        let got = needs_you(&conn, &config).unwrap().requests;
+        let gates: Vec<_> = got
+            .iter()
+            .map(|e| (e.request.subject.clone(), e.request.gate.clone().unwrap()))
+            .collect();
+        let gate = |run_id: &str, step_id: &str| RequestGate {
+            run_id: run_id.into(),
+            step_id: step_id.into(),
+        };
+        assert_eq!(
+            gates,
+            [
+                (Subject::Run { id: "r1".into() }, gate("c1", "s1")),
+                (Subject::QueueItem { id: item }, gate("c2", "s2")),
+            ]
         );
     }
 

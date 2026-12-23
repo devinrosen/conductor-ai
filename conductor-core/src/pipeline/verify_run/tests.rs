@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use runkon_flow::dsl::ScriptExtensions;
 use serde_json::{json, Value};
 
 use super::exec::{self, Ended, Spec};
@@ -970,6 +971,41 @@ fn find_script_takes_the_exact_name_or_one_script_ending() {
         assert!(e.contains("matches more than one file"), "{e}");
         assert!(schema::find_script("absent", d.path()).is_err());
     }
+}
+
+#[test]
+fn find_script_in_matches_an_added_extension_only_when_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let (repo, base) = (d.path().join("repo"), d.path().join("base"));
+    for dir in [&repo, &base] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(repo.join("verify.kts"), "").unwrap();
+    std::fs::write(base.join("verify.sh"), "").unwrap();
+    let dirs = [(repo.clone(), "repo"), (base.clone(), "base")];
+    let find = |extensions: &ScriptExtensions| {
+        schema::find_script_in("verify", d.path(), &dirs, extensions)
+            .unwrap()
+            .path
+            .unwrap()
+    };
+    let kts = ScriptExtensions::with_extras(["kts"]).unwrap();
+    assert_eq!(find(&kts), repo.join("verify.kts"));
+    assert_eq!(find(&ScriptExtensions::default()), base.join("verify.sh"));
+}
+
+#[test]
+fn effective_extensions_says_why_a_source_was_passed_over() {
+    let d = tempfile::tempdir().unwrap();
+    let (ext, why) = schema::effective_extensions(Some("kts".into()), d.path());
+    assert!(ext.contains("kts") && why.is_none());
+    let (ext, why) = schema::effective_extensions(Some("bad/ext".into()), d.path());
+    assert!(!ext.contains("kts"));
+    let why = why.unwrap();
+    assert!(
+        why.contains("RUNKON_SCRIPT_EXTENSIONS") && why.contains("bad/ext"),
+        "{why}"
+    );
 }
 
 // --- tripwire -------------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+use runkon_flow::dsl::ScriptExtensions;
 use serde_json::Value;
 
 use crate::pipeline::verify_config::Stage;
@@ -245,6 +246,9 @@ impl ScriptSource {
 /// `$CONDUCTOR_PIPELINE_BASE/scripts` (`<repo>/.conductor/scripts` when neither is set), the
 /// exact file `name` wins, else the one `name.<ending>` with a script ending. Two
 /// `name.<ending>` files in one folder are an error naming both.
+///
+/// The endings are the run's, from `$RUNKON_SCRIPT_EXTENSIONS`; outside a step, the ones `repo`'s
+/// `pipeline.toml` gives, or the default list when that file can't be read.
 pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let mut dirs: Vec<(PathBuf, &str)> = Vec::new();
@@ -257,7 +261,49 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
     if dirs.is_empty() {
         dirs.push((repo.join(".conductor/scripts"), "repo"));
     }
-    for (dir, layer) in &dirs {
+    let (extensions, ignored) = effective_extensions(env("RUNKON_SCRIPT_EXTENSIONS"), repo);
+    find_script_in(name, repo, &dirs, &extensions).map_err(|e| match ignored {
+        Some(why) if e.contains(" not found in: ") => {
+            format!("{e} (the default script endings were used: {why})")
+        }
+        _ => e,
+    })
+}
+
+/// The script endings for `find_script`: the run's `env_list` (`$RUNKON_SCRIPT_EXTENSIONS`), else
+/// `repo`'s `pipeline.toml`, else the default list. The second value says why a source that is set
+/// but unusable was passed over, so the caller can carry it into its error.
+pub(super) fn effective_extensions(
+    env_list: Option<String>,
+    repo: &Path,
+) -> (ScriptExtensions, Option<String>) {
+    let mut ignored = None;
+    if let Some(list) = env_list {
+        match ScriptExtensions::with_extras(list.split_whitespace()) {
+            Ok(ext) => return (ext, None),
+            Err(e) => ignored = Some(format!("RUNKON_SCRIPT_EXTENSIONS was ignored: {e}")),
+        }
+    }
+    match crate::pipeline::script_extensions(repo, repo) {
+        Ok(ext) => (ext, ignored),
+        Err(e) => (
+            ScriptExtensions::default(),
+            Some(match ignored {
+                Some(prev) => format!("{prev}; pipeline.toml was ignored: {e}"),
+                None => format!("pipeline.toml was ignored: {e}"),
+            }),
+        ),
+    }
+}
+
+/// [`find_script`] in `dirs`, each with its layer's name, with the script endings `extensions`.
+pub(super) fn find_script_in(
+    name: &str,
+    repo: &Path,
+    dirs: &[(PathBuf, &str)],
+    extensions: &ScriptExtensions,
+) -> Result<ScriptSource, String> {
+    for (dir, layer) in dirs {
         let exact = dir.join(name);
         let found = if exact.is_file() {
             Some(exact)
@@ -271,11 +317,7 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
                 .filter(|p| {
                     let f = p.file_name().map(|f| f.to_string_lossy().into_owned());
                     f.and_then(|f| f.strip_prefix(&format!("{name}.")).map(str::to_string))
-                        .is_some_and(|ending| {
-                            !ending.contains('.')
-                                && runkon_flow::dsl::SCRIPT_ENDINGS
-                                    .contains(&ending.to_ascii_lowercase().as_str())
-                        })
+                        .is_some_and(|e| !e.contains('.') && extensions.contains(&e))
                 })
                 .collect();
             matches.sort();

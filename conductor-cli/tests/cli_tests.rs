@@ -5213,6 +5213,157 @@ fn workflow_gate_commands_refuse_an_answer_that_names_no_waiting_gate() {
     }
 }
 
+/// `conductor workflow <command> <args>`, with a note when it rejects.
+fn gate_command(
+    home: &std::path::Path,
+    command: &str,
+    args: &[&str],
+) -> assert_cmd::assert::Assert {
+    let note: &[&str] = match command {
+        "gate-reject" => &["--feedback", "a note"],
+        _ => &[],
+    };
+    conductor_cmd(home)
+        .args(["workflow", command])
+        .args(args)
+        .args(note)
+        .assert()
+}
+
+/// The stored status of the step `id`.
+fn step_status(conn: &rusqlite::Connection, id: &str) -> String {
+    conn.query_row(
+        "SELECT status FROM workflow_run_steps WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A home with the repo `alpha`, whose ticket 1 waits at the gate `gate-1` in `place`. Returns
+/// the run that holds the gate too.
+fn home_with_item_at_gate(
+    place: conductor_core::test_helpers::GateIn,
+) -> (tempfile::TempDir, rusqlite::Connection, String) {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/gate-by-ticket-alpha");
+    let run_id = th::seed_item_at_gate(&conn, "r1", "1", place);
+    (home, conn, run_id)
+}
+
+/// `--ticket` answers the gate in the ticket run, a child run or the merge run, and the run ID
+/// still does (#4002).
+#[test]
+fn workflow_gate_commands_answer_by_ticket_or_by_run_id() {
+    use conductor_core::test_helpers::GateIn;
+    for place in GateIn::ALL {
+        for (command, status) in [("gate-approve", "completed"), ("gate-reject", "failed")] {
+            for by_ticket in [true, false] {
+                let (home, conn, run_id) = home_with_item_at_gate(place);
+                let holder = if by_ticket {
+                    vec!["--ticket", "alpha#1"]
+                } else {
+                    vec![run_id.as_str()]
+                };
+                let args = [holder, vec!["--step-id", "gate-1"]].concat();
+                gate_command(home.path(), command, &args).success();
+                assert_eq!(step_status(&conn, "gate-1"), status, "{place:?} {args:?}");
+            }
+        }
+    }
+}
+
+/// A refused answer by ticket changes nothing and lists every gate waiting in the item's runs;
+/// the gate named is the only one answered (#4002).
+#[test]
+fn workflow_gate_commands_refuse_an_answer_by_ticket_that_names_no_waiting_gate() {
+    use conductor_core::test_helpers::{self as th, GateIn};
+    for command in ["gate-approve", "gate-reject"] {
+        let (home, conn, run_id) = home_with_item_at_gate(GateIn::MergeRun);
+        // Ticket 1's child run waits at a gate too, and its ticket run had one answered.
+        for (id, run) in [("second", "child-1"), ("answered", "run-1")] {
+            let at = "2026-01-01T00:01:00Z";
+            th::insert_test_approval_gate(&conn, id, run, 2, at, "waiting", None, None, None);
+        }
+        conductor_core::workflow::approve_gate(&conn, "answered", "alice", None, None).unwrap();
+        conductor_core::queue::insert_item(&conn, "r1", "2");
+
+        let refused: [(&[&str], &str); 3] = [
+            (&[], "must name its gate"),
+            (&["--step-id", "nope"], "there is no such step"),
+            (&["--step-id", "answered"], "already approved by alice"),
+        ];
+        for (step, says) in refused {
+            let args = [&["--ticket", "alpha#1"][..], step].concat();
+            gate_command(home.path(), command, &args)
+                .failure()
+                .stderr(predicate::str::contains(says))
+                .stderr(predicate::str::contains(format!(
+                    "(run {run_id}, step ID gate-1)"
+                )))
+                .stderr(predicate::str::contains("(run child-1, step ID second)"));
+        }
+        for (ticket, says) in [
+            ("alpha#2", "alpha#2 has no gate waiting: it is pending"),
+            ("alpha#9", "no queue item matches 'alpha#9'"),
+        ] {
+            gate_command(
+                home.path(),
+                command,
+                &["--ticket", ticket, "--step-id", "gate-1"],
+            )
+            .failure()
+            .stderr(predicate::str::contains(says));
+        }
+        for args in [
+            &[
+                run_id.as_str(),
+                "--ticket",
+                "alpha#1",
+                "--step-id",
+                "gate-1",
+            ][..],
+            &["--step-id", "gate-1"][..],
+        ] {
+            gate_command(home.path(), command, args)
+                .code(2)
+                .stderr(predicate::str::contains("RUN_ID"));
+        }
+        assert_eq!(step_status(&conn, "gate-1"), "waiting");
+        assert_eq!(step_status(&conn, "second"), "waiting");
+
+        let args = ["--ticket", "alpha#1", "--step-id", "second"];
+        gate_command(home.path(), command, &args).success();
+        assert_ne!(step_status(&conn, "second"), "waiting");
+        assert_eq!(step_status(&conn, "gate-1"), "waiting");
+    }
+}
+
+/// `queue status --json` names the child run that holds a gate, and its step (#4002).
+#[test]
+fn queue_status_names_the_run_and_step_of_a_gate_in_a_child_run() {
+    use conductor_core::test_helpers::GateIn;
+    let (home, _conn, run_id) = home_with_item_at_gate(GateIn::ChildRun);
+    let out = conductor_cmd(home.path())
+        .args(["queue", "status", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let item = &status["items"][0];
+    assert_ne!(item["workflow_run_id"], run_id.as_str());
+    assert_eq!(item["waiting_gate"]["run_id"], run_id.as_str());
+    assert_eq!(item["waiting_gate"]["step_id"], "gate-1");
+    assert_eq!(
+        item["person_request"]["gate"],
+        serde_json::json!({"run_id": run_id, "step_id": "gate-1"})
+    );
+}
+
 /// `queue status` hides finished items and stays plain in a pipe; `--all`, `--color always` and
 /// `--json` behave as documented (#3838).
 #[test]

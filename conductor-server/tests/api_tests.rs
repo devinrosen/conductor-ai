@@ -1626,6 +1626,52 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     );
 }
 
+/// `GET /api/queue` and `GET /api/needs-you` name the child run that holds a gate, and its step
+/// (#4002): for a queue item, and for a run outside the queue.
+#[tokio::test]
+async fn contract_waiting_gates_name_the_run_and_step_to_answer() {
+    use conductor_core::test_helpers as th;
+    let server = TestServer::spawn(|conn| {
+        seed_repo_and_worktree(conn);
+        th::seed_item_at_gate(conn, "r1", "1", th::GateIn::ChildRun);
+        for id in ["outside", "outside-child"] {
+            th::insert_test_wf_run(conn, id, "check-wf", "waiting", None);
+        }
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'outside' \
+             WHERE id = 'outside-child'",
+            [],
+        )
+        .unwrap();
+        let at = "2026-01-02T00:00:00Z";
+        let (step, run) = ("outside-gate", "outside-child");
+        th::insert_test_approval_gate(conn, step, run, 1, at, "waiting", None, None, None);
+    })
+    .await;
+    let queued = json!({"run_id": "child-1", "step_id": "gate-1"});
+
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let item = &body["items"][0];
+    assert_eq!(item["workflow_run_id"], "run-1", "{item}");
+    assert_eq!(item["waiting_gate"]["run_id"], "child-1", "{item}");
+    assert_eq!(item["waiting_gate"]["step_id"], "gate-1", "{item}");
+    assert_eq!(item["person_request"]["gate"], queued, "{item}");
+
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let requests = body["requests"].as_array().unwrap();
+    let gates: Vec<_> = requests
+        .iter()
+        .map(|e| (&e["request"]["subject"]["type"], &e["request"]["gate"]))
+        .collect();
+    let outside = json!({"run_id": "outside-child", "step_id": "outside-gate"});
+    assert_eq!(
+        gates,
+        [(&json!("queue_item"), &queued), (&json!("run"), &outside)]
+    );
+}
+
 /// Ticket 1 failed at step `check` of its run on 2026-01-01, with ticket 2 waiting behind it;
 /// returns the IDs of both items.
 fn seed_failed_item(conn: &Connection) -> (String, String) {

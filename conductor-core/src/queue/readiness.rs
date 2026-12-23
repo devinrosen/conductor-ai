@@ -446,14 +446,21 @@ impl StatusEntry {
     /// item read between a gate's answer and the runner's next poll is so: that poll makes it
     /// `running`, with `waiting_for_slot` still set.
     pub fn shown_state(&self) -> &'static str {
-        if self.item.state == QueueState::Gated
-            && self.waiting_gate.is_none()
-            && self.waiting_for_slot.is_some()
-        {
-            QueueState::Ready.as_str()
-        } else {
-            self.item.shown_state()
-        }
+        shown_state(
+            &self.item,
+            self.waiting_gate.is_some(),
+            self.waiting_for_slot.is_some(),
+        )
+    }
+}
+
+/// The rule of [`StatusEntry::shown_state`], for an `item` whose run waits at a gate (`at_gate`)
+/// or for a place in a pool (`for_slot`).
+pub(super) fn shown_state(item: &QueueItem, at_gate: bool, for_slot: bool) -> &'static str {
+    if item.state == QueueState::Gated && !at_gate && for_slot {
+        QueueState::Ready.as_str()
+    } else {
+        item.shown_state()
     }
 }
 
