@@ -81,7 +81,10 @@ fi
 out="$target/test-leftovers"
 mkdir -p "$out" || exit 2
 log="$out/$runner.log"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-leftovers.XXXXXX") || exit 2
+# macOS's TMPDIR ends in a slash; keep it out of the path, or tests that compare paths see "T//x".
+base="${TMPDIR:-/tmp}"
+base="${base%/}"
+tmp=$(mktemp -d "${base:-/}/test-leftovers.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Running ${run[*]} ${select[*]} with an empty TMPDIR (log: $log)"
