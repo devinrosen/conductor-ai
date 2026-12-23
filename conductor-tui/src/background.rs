@@ -169,16 +169,7 @@ impl DataPoller {
     ) -> Option<Box<DataRefreshedPayload>> {
         // Read the version before loading, so a commit that lands during the load
         // still shows up as a change on the next poll.
-        let data_version = match self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
-                None
-            }
-        };
+        let data_version = read_data_version(&self.conn);
 
         let fresh = self
             .last_load_at
@@ -207,20 +198,33 @@ impl DataPoller {
             &mut self.history_loads,
         );
         match loaded {
-            Some(payload) => {
+            Ok(payload) => {
                 self.last_worktree = Some(selected_worktree_id);
                 self.last_data_version = data_version;
                 self.last_total_changes = self.conn.total_changes();
                 self.last_load_at = Some(now);
                 Some(Box::new(payload))
             }
-            None => {
+            Err(e) => {
                 // Don't record the failed load: the next poll must retry it, and the UI
                 // keeps its last good data.
-                tracing::warn!("data poll failed, will retry");
+                tracing::warn!("data poll failed, will retry: {e}");
                 self.last_data_version = None;
                 None
             }
+        }
+    }
+}
+
+/// Read `PRAGMA data_version`, which changes when another connection commits. Callers read
+/// it before loading. A failed read returns `None`, which they treat as "changed" so the
+/// poll loads anyway.
+fn read_data_version(conn: &Connection) -> Option<i64> {
+    match conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
+            None
         }
     }
 }
@@ -254,6 +258,8 @@ struct TickState {
     /// worktree starts with a fresh offset instead of inheriting a stale one.
     turn_state: HashMap<String, (u64, i64)>,
     notify_inputs: NotifyInputs,
+    /// Shared by every notification of a tick, built once.
+    dedup_store: Arc<conductor_core::notify::SqliteDedupStore>,
 }
 
 impl TickState {
@@ -268,6 +274,7 @@ impl TickState {
             agent_initialized: false,
             turn_state: HashMap::new(),
             notify_inputs: NotifyInputs::default(),
+            dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
         }
     }
 
@@ -316,7 +323,7 @@ impl TickState {
             &mut self.seen,
             &mut self.initialized,
         );
-        let dedup_store = Arc::new(conductor_core::notify::SqliteDedupStore::default_db());
+        let dedup_store = self.dedup_store.clone();
         // Build a run_id → ConductorWorkflowRun lookup for spike detection.
         let run_by_id: HashMap<&str, &conductor_core::workflow::ConductorWorkflowRun> = payload
             .latest_workflow_runs_by_worktree
@@ -406,7 +413,7 @@ impl TickState {
         // can notify on this tick. This is the poller thread, not the UI thread.
         self.transcript_ingester.poll(conn, chrono::Utc::now());
 
-        let dedup_store = Arc::new(conductor_core::notify::SqliteDedupStore::default_db());
+        let dedup_store = self.dedup_store.clone();
         let inputs = &self.notify_inputs;
 
         // Fire feedback.requested and gate.waiting for items that started
@@ -604,8 +611,8 @@ fn build_fallback_events(
     fallback
 }
 
-/// Load the dashboard data on `conn`. Returns `None` when a query the dashboard can't do
-/// without fails.
+/// Load the dashboard data on `conn`. Returns the error of the first query the dashboard
+/// can't do without that fails.
 ///
 /// `selected_worktree_id` scopes the agent-event query to the currently-viewed
 /// worktree only, preventing a full table scan on every load. `history` holds each
@@ -617,14 +624,14 @@ fn load_poll_data(
     selected_worktree_id: Option<String>,
     history: &mut HashMap<String, WorkflowHistory>,
     history_loads: &mut u64,
-) -> Option<DataRefreshedPayload> {
+) -> Result<DataRefreshedPayload, ConductorError> {
     let repo_mgr = RepoManager::new(conn, config);
     let wt_mgr = WorktreeManager::new(conn, config);
     let ticket_syncer = TicketSyncer::new(conn);
     let agent_mgr = AgentManager::new(conn);
-    let repos = repo_mgr.list().ok()?;
-    let worktrees = wt_mgr.list(None, true).ok()?;
-    let tickets = ticket_syncer.list(None).ok()?;
+    let repos = repo_mgr.list()?;
+    let worktrees = wt_mgr.list(None, true)?;
+    let tickets = ticket_syncer.list(None)?;
     let ticket_labels = ticket_syncer.get_all_labels().unwrap_or_default();
     let ticket_dependencies = ticket_syncer.get_all_dependencies().unwrap_or_default();
     let latest_agent_runs = agent_mgr.latest_runs_by_worktree().unwrap_or_default();
@@ -766,7 +773,7 @@ fn load_poll_data(
 
     let needs_you = crate::state::load_needs_you(conn, config);
 
-    Some(DataRefreshedPayload {
+    Ok(DataRefreshedPayload {
         repos,
         worktrees,
         tickets,
@@ -1123,16 +1130,7 @@ impl WorkflowPoller {
 
         // Read the version before loading, so a commit that lands during the load
         // still shows up as a change on the next timed poll.
-        let data_version = match self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
-                None
-            }
-        };
+        let data_version = read_data_version(&self.conn);
 
         let unchanged = !immediate
             && self.last_scope.as_ref() == Some(&scope)
