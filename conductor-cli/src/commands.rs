@@ -7,7 +7,6 @@ pub const GATE_TICKET_HELP: &str = "Queued ticket whose gate to answer, instead 
 /// Help for the run ID of a gate answer, shared by the CLI and the MCP tools.
 pub const GATE_RUN_ID_HELP: &str = "Workflow run ID: the run that owns the gate. Not with ticket";
 
-
 /// Environment variable name used to pass the current agent run ID to subprocesses.
 pub const CONDUCTOR_RUN_ID_ENV: &str = "CONDUCTOR_RUN_ID";
 

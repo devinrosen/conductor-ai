@@ -699,7 +699,10 @@ mod holder_tests {
 
     #[test]
     fn exactly_one_of_run_and_ticket() {
-        assert_eq!(GateHolder::new(Some("r"), None).unwrap(), GateHolder::Run("r"));
+        assert_eq!(
+            GateHolder::new(Some("r"), None).unwrap(),
+            GateHolder::Run("r")
+        );
         assert_eq!(
             GateHolder::new(None, Some(" a#1 ")).unwrap(),
             GateHolder::Ticket("a#1")
