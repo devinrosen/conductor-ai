@@ -155,7 +155,7 @@ Usage: conductor queue report [OPTIONS] --milestone <X.Y.Z>
 
 Options:
       --milestone <X.Y.Z>
-          The milestone, such as 0.42.0: the tickets whose base is release/<milestone>
+          The milestone, such as 1.2.0: the tickets whose base is release/<milestone>
 
       --repo <SLUG>
           Repo slug [default: the repo of the current directory]

@@ -1337,7 +1337,7 @@ fn all_tools() -> Vec<Tool> {
              each blocked the next. Reads only the database. Same JSON as `conductor queue report \
              --json`.",
             schema(&[
-                ("milestone", "The milestone, such as 0.42.0", true),
+                ("milestone", "The milestone, such as 1.2.0", true),
                 ("repo", "Repo slug (e.g. my-repo)", true),
             ]),
         ),

@@ -39,7 +39,7 @@ pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct QueueReportQuery {
-    /// The milestone, such as `0.42.0`: the tickets whose base is `release/<milestone>`.
+    /// The milestone, such as `1.2.0`: the tickets whose base is `release/<milestone>`.
     pub milestone: String,
     /// The repo's slug.
     pub repo: String,
