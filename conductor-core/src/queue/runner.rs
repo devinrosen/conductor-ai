@@ -726,15 +726,19 @@ pub(super) fn finish_workflow(prepares: bool, merging: bool) -> &'static str {
     }
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const PREPARE_AGAIN_SQL: &str = "SELECT markers_out, structured_output FROM workflow_run_steps \
+     WHERE workflow_run_id = :run AND step_name = :step AND +status = 'completed' \
+     ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1";
+
 /// Why the completed `merge-prepared` run `run_id` sends its PR back to `prepare-merge`: its
 /// last [`PREPARED_OUTCOME_STEP`] completed with [`PREPARE_AGAIN_MARKER`], or said
 /// `prepare_again: "true"` in its output. `None` when it merged.
 pub(super) fn prepare_again(conn: &Connection, run_id: &str) -> Result<Option<String>> {
     let step: Option<(Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT markers_out, structured_output FROM workflow_run_steps \
-             WHERE workflow_run_id = :run AND step_name = :step AND status = 'completed' \
-             ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1",
+            PREPARE_AGAIN_SQL,
             named_params! { ":run": run_id, ":step": PREPARED_OUTCOME_STEP },
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -906,4 +910,13 @@ pub(super) fn start_failure_is_transient(e: &ConductorError) -> bool {
 pub(super) fn held_until(refused: &AdmissionDecision, now: DateTime<Utc>) -> DateTime<Utc> {
     crate::usage::waiter::refusal_reset(refused, now)
         .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_prepared_outcome_step_is_looked_up_by_run() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::assert_steps_looked_up_by_run(&conn, super::PREPARE_AGAIN_SQL);
+    }
 }
