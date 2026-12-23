@@ -1509,10 +1509,9 @@ mod tests {
     /// Seed a running script step whose log path is recorded, and resolve it. Nothing is
     /// created at `log`.
     fn running_script_target(conn: &Connection, run_id: &str, log: &Path) -> StepLogTarget {
-        let id = crate::workflow::insert_step_running(
-            conn, run_id, "verify", "script", false, 0, 0, 0,
-        )
-        .unwrap();
+        let id =
+            crate::workflow::insert_step_running(conn, run_id, "verify", "script", false, 0, 0, 0)
+                .unwrap();
         crate::workflow::set_step_output_file(conn, &id, &log.to_string_lossy()).unwrap();
         resolve_step_log_target(conn, run_id, "verify", StepLogMode::Full).unwrap()
     }
@@ -1612,8 +1611,8 @@ mod tests {
         // A directory exists but can't be read as a file.
         let t = running_script_target(&conn, &run_id, dir.path());
         for mode in SCRIPT_LOG_MODES {
-            let err = super::render_step_log(&t, mode, |_| panic!("read the step again"))
-                .unwrap_err();
+            let err =
+                super::render_step_log(&t, mode, |_| panic!("read the step again")).unwrap_err();
             assert!(matches!(err, ConductorError::Workflow(_)), "{err:?}");
         }
     }
