@@ -2,6 +2,12 @@ use clap::{Parser, Subcommand};
 
 use crate::color::ColorWhen;
 
+/// Help for the `ticket` of a gate answer, shared by the CLI's `--ticket` and the MCP tools.
+pub const GATE_TICKET_HELP: &str = "Queued ticket whose gate to answer, instead of the run ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up";
+/// Help for the run ID of a gate answer, shared by the CLI and the MCP tools.
+pub const GATE_RUN_ID_HELP: &str = "Workflow run ID: the run that owns the gate. Not with ticket";
+
+
 /// Environment variable name used to pass the current agent run ID to subprocesses.
 pub const CONDUCTOR_RUN_ID_ENV: &str = "CONDUCTOR_RUN_ID";
 
@@ -1097,9 +1103,7 @@ pub enum WorkflowCommands {
             conflicts_with = "ticket"
         )]
         run_id: Option<String>,
-        /// Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a
-        /// ticket ULID or a queue item id. The run that holds the gate is looked up
-        #[arg(long, value_name = "TICKET")]
+        #[arg(long, value_name = "TICKET", help = GATE_TICKET_HELP)]
         ticket: Option<String>,
         /// Step ID of the gate to approve (required)
         #[arg(long, value_name = "STEP_ID")]
@@ -1117,9 +1121,7 @@ pub enum WorkflowCommands {
             conflicts_with = "ticket"
         )]
         run_id: Option<String>,
-        /// Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a
-        /// ticket ULID or a queue item id. The run that holds the gate is looked up
-        #[arg(long, value_name = "TICKET")]
+        #[arg(long, value_name = "TICKET", help = GATE_TICKET_HELP)]
         ticket: Option<String>,
         /// Step ID of the gate to reject (required)
         #[arg(long, value_name = "STEP_ID")]

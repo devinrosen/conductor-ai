@@ -3,7 +3,7 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::queue::step_pools::StepPools;
-use conductor_core::queue::{answer_gate, answer_item_gate, GateAnswer, RunWaits};
+use conductor_core::queue::{answer_held_gate, GateAnswer, GateHolder, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{ResourceWait, Wait};
@@ -2251,25 +2251,6 @@ fn run_and_report(
     Ok(())
 }
 
-/// Where the gate to answer is.
-enum GateHolder<'a> {
-    /// In this run.
-    Run(&'a str),
-    /// In one of the runs of this queued ticket, or a child of one.
-    Ticket(&'a str),
-}
-
-impl<'a> GateHolder<'a> {
-    /// From `RUN_ID` and `--ticket`, of which clap lets exactly one through.
-    fn new(run_id: Option<&'a str>, ticket: Option<&'a str>) -> Result<Self> {
-        match (run_id, ticket) {
-            (Some(run_id), None) => Ok(Self::Run(run_id)),
-            (None, Some(ticket)) => Ok(Self::Ticket(ticket)),
-            _ => anyhow::bail!("give either a run ID or --ticket"),
-        }
-    }
-}
-
 /// Record the current user's answer to the gate `step_id` and print what happened. A refused
 /// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing.
 fn answer_named_gate(
@@ -2280,10 +2261,7 @@ fn answer_named_gate(
     done: &str,
 ) -> Result<()> {
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-    let gate = match holder {
-        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, &user, answer)?,
-        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, &user, answer)?,
-    };
+    let gate = answer_held_gate(conn, holder, step_id, &user, answer)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
     // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {

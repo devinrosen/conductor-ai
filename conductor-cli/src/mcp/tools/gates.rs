@@ -1,4 +1,4 @@
-use conductor_core::queue::{answer_gate, answer_item_gate, GateAnswer};
+use conductor_core::queue::{answer_held_gate, GateAnswer, GateHolder};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -15,15 +15,10 @@ fn answer_named_gate(
     verb: &str,
 ) -> CallToolResult {
     let conn = &conductor.conn;
-    let given = |key| get_arg(args, key).filter(|value| !value.trim().is_empty());
     // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
     let step_id = get_arg(args, "step_id");
-    let answered = match (given("run_id"), given("ticket")) {
-        (Some(run_id), None) => answer_gate(conn, run_id, step_id, "mcp", answer),
-        (None, Some(ticket)) => answer_item_gate(conn, ticket, step_id, "mcp", answer),
-        (Some(_), Some(_)) => return tool_err("Give either run_id or ticket, not both"),
-        (None, None) => return tool_err("Missing required argument: run_id or ticket"),
-    };
+    let answered = GateHolder::new(get_arg(args, "run_id"), get_arg(args, "ticket"))
+        .and_then(|holder| answer_held_gate(conn, holder, step_id, "mcp", answer));
     let gate = match answered {
         Ok(gate) => gate,
         Err(e) => return tool_err(e),

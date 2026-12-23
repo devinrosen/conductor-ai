@@ -131,6 +131,22 @@ pub(super) fn is_read_only(name: &str) -> bool {
 
 /// Every tool's schema rejects undeclared top-level arguments, so validating clients refuse
 /// the call before sending it. Nested maps (such as `inputs`) keep their own settings.
+/// Input schema of a gate answer: the run or ticket holding the gate, its step and a feedback
+/// text described by `feedback`.
+fn gate_schema(feedback: &str) -> Arc<serde_json::Map<String, Value>> {
+    schema(&[
+        ("run_id", crate::commands::GATE_RUN_ID_HELP, false),
+        ("ticket", crate::commands::GATE_TICKET_HELP, false),
+        (
+            "step_id",
+            "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run or the \
+             queue tools' waiting_gate",
+            true,
+        ),
+        ("feedback", feedback, false),
+    ])
+}
+
 pub(super) fn conductor_tools() -> Vec<Tool> {
     let mut tools = all_tools();
     for tool in &mut tools {
@@ -598,23 +614,20 @@ fn all_tools() -> Vec<Tool> {
              queue item and no `[queue] max_concurrent` slot is free, the reply says it is \
              waiting for one: the answer is recorded, and the run continues when its turn in the \
              queue order comes, as long as the queue runner is running.",
-            Arc::new({
-                let mut m = serde_json::Map::new();
-                m.insert("type".into(), json!("object"));
-                m.insert("properties".into(), json!({
-                    "run_id": { "type": "string", "description": "Workflow run ID: the run that owns the gate. Not with ticket" },
-                    "ticket": { "type": "string", "description": "Queued ticket whose gate to answer, instead of run_id: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id" },
-                    "step_id": { "type": "string", "description": "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run or the queue tools' waiting_gate" },
-                    "feedback": { "type": "string", "description": "Optional feedback or approval message" },
-                    "selections": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of selected option values for multi-select gates"
-                    }
-                }));
-                m.insert("required".into(), json!(["step_id"]));
-                m
-            }),
+            {
+                let mut m = (*gate_schema("Optional feedback or approval message")).clone();
+                if let Some(Value::Object(props)) = m.get_mut("properties") {
+                    props.insert(
+                        "selections".into(),
+                        json!({
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of selected option values for multi-select gates"
+                        }),
+                    );
+                }
+                Arc::new(m)
+            },
         ),
         Tool::new(
             "conductor_reject_gate",
@@ -624,26 +637,7 @@ fn all_tools() -> Vec<Tool> {
              two. Like an approval, the answer is recorded \
              straight away, and the reply says so when a queue item's run has to wait for a free \
              slot before it acts on it, which takes a running queue runner.",
-            schema(&[
-                (
-                    "run_id",
-                    "Workflow run ID: the run that owns the gate. Not with ticket",
-                    false,
-                ),
-                (
-                    "ticket",
-                    "Queued ticket whose gate to answer, instead of run_id: `<repo>#<n>`, a bare \
-                     number, a ticket ULID or a queue item id",
-                    false,
-                ),
-                (
-                    "step_id",
-                    "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run \
-                     or the queue tools' waiting_gate",
-                    true,
-                ),
-                ("feedback", "Optional feedback or rejection reason", false),
-            ]),
+            gate_schema("Optional feedback or rejection reason"),
         ),
         Tool::new(
             "conductor_push_worktree",

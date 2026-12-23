@@ -108,6 +108,47 @@ pub fn answer_gate(
     })
 }
 
+/// Where the gate to answer is (#4002): the run that owns it, or a queued ticket whose runs
+/// hold it. The CLI and MCP both build one from their arguments and call [`answer_held_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateHolder<'a> {
+    /// In this run.
+    Run(&'a str),
+    /// In one of the runs of this queued ticket, or a child of one.
+    Ticket(&'a str),
+}
+
+impl<'a> GateHolder<'a> {
+    /// The refusal for giving both a run ID and a ticket, or neither.
+    pub const EXACTLY_ONE: &'static str = "give exactly one of run_id and ticket";
+
+    /// From a run ID and a ticket, of which exactly one must be given. A blank value counts as
+    /// not given.
+    pub fn new(run_id: Option<&'a str>, ticket: Option<&'a str>) -> Result<Self> {
+        let given = |value: Option<&'a str>| value.map(str::trim).filter(|v| !v.is_empty());
+        match (given(run_id), given(ticket)) {
+            (Some(run_id), None) => Ok(Self::Run(run_id)),
+            (None, Some(ticket)) => Ok(Self::Ticket(ticket)),
+            _ => Err(ConductorError::InvalidInput(Self::EXACTLY_ONE.into())),
+        }
+    }
+}
+
+/// Answer the gate `step_id` where `holder` says it is: [`answer_gate`] for a run,
+/// [`answer_item_gate`] for a queued ticket.
+pub fn answer_held_gate(
+    conn: &Connection,
+    holder: GateHolder<'_>,
+    step_id: Option<&str>,
+    by: &str,
+    answer: GateAnswer<'_>,
+) -> Result<AnsweredGate> {
+    match holder {
+        GateHolder::Run(run_id) => answer_gate(conn, run_id, step_id, by, answer),
+        GateHolder::Ticket(ticket) => answer_item_gate(conn, ticket, step_id, by, answer),
+    }
+}
+
 /// Answer the gate `step_id` of the queue item `ticket` names (the forms `queue retry` takes) as
 /// `by` (#4002): find which of the item's runs, or of their child runs, holds the gate, and give
 /// it to [`answer_gate`].
@@ -649,5 +690,23 @@ mod tests {
         let err = refused_by_ticket(&conn, "repo-r1#99", Some("merge-gate"));
         let retry = resolve_item(&conn, "repo-r1#99").unwrap_err();
         assert_eq!(err.to_string(), retry.to_string());
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::GateHolder;
+
+    #[test]
+    fn exactly_one_of_run_and_ticket() {
+        assert_eq!(GateHolder::new(Some("r"), None).unwrap(), GateHolder::Run("r"));
+        assert_eq!(
+            GateHolder::new(None, Some(" a#1 ")).unwrap(),
+            GateHolder::Ticket("a#1")
+        );
+        for (run, ticket) in [(Some("r"), Some("a#1")), (None, None), (Some(" "), None)] {
+            let err = GateHolder::new(run, ticket).unwrap_err().to_string();
+            assert!(err.contains(GateHolder::EXACTLY_ONE), "{err}");
+        }
     }
 }

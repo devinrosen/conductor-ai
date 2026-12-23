@@ -528,7 +528,7 @@ Arguments:
 
 Options:
       --ticket <TICKET>
-          Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
+          Queued ticket whose gate to answer, instead of the run ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
 
       --step-id <STEP_ID>
           Step ID of the gate to approve (required)
@@ -556,7 +556,7 @@ Arguments:
 
 Options:
       --ticket <TICKET>
-          Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
+          Queued ticket whose gate to answer, instead of the run ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
 
       --step-id <STEP_ID>
           Step ID of the gate to reject (required)
