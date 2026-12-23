@@ -994,6 +994,20 @@ fn find_script_in_matches_an_added_extension_only_when_listed() {
     assert_eq!(find(&ScriptExtensions::default()), base.join("verify.sh"));
 }
 
+#[test]
+fn effective_extensions_says_why_a_source_was_passed_over() {
+    let d = tempfile::tempdir().unwrap();
+    let (ext, why) = schema::effective_extensions(Some("kts".into()), d.path());
+    assert!(ext.contains("kts") && why.is_none());
+    let (ext, why) = schema::effective_extensions(Some("bad/ext".into()), d.path());
+    assert!(!ext.contains("kts"));
+    let why = why.unwrap();
+    assert!(
+        why.contains("RUNKON_SCRIPT_EXTENSIONS") && why.contains("bad/ext"),
+        "{why}"
+    );
+}
+
 // --- tripwire -------------------------------------------------------------------------------
 
 fn reading(pairs: &[(&str, &str)]) -> tripwire::Reading {

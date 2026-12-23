@@ -261,11 +261,39 @@ pub fn find_script(name: &str, repo: &Path) -> Result<ScriptSource, String> {
     if dirs.is_empty() {
         dirs.push((repo.join(".conductor/scripts"), "repo"));
     }
-    let extensions = env("RUNKON_SCRIPT_EXTENSIONS")
-        .and_then(|list| ScriptExtensions::with_extras(list.split_whitespace()).ok())
-        .or_else(|| crate::pipeline::script_extensions(repo, repo).ok())
-        .unwrap_or_default();
-    find_script_in(name, repo, &dirs, &extensions)
+    let (extensions, ignored) = effective_extensions(env("RUNKON_SCRIPT_EXTENSIONS"), repo);
+    find_script_in(name, repo, &dirs, &extensions).map_err(|e| match ignored {
+        Some(why) if e.contains(" not found in: ") => {
+            format!("{e} (the default script endings were used: {why})")
+        }
+        _ => e,
+    })
+}
+
+/// The script endings for `find_script`: the run's `env_list` (`$RUNKON_SCRIPT_EXTENSIONS`), else
+/// `repo`'s `pipeline.toml`, else the default list. The second value says why a source that is set
+/// but unusable was passed over, so the caller can carry it into its error.
+pub(super) fn effective_extensions(
+    env_list: Option<String>,
+    repo: &Path,
+) -> (ScriptExtensions, Option<String>) {
+    let mut ignored = None;
+    if let Some(list) = env_list {
+        match ScriptExtensions::with_extras(list.split_whitespace()) {
+            Ok(ext) => return (ext, None),
+            Err(e) => ignored = Some(format!("RUNKON_SCRIPT_EXTENSIONS was ignored: {e}")),
+        }
+    }
+    match crate::pipeline::script_extensions(repo, repo) {
+        Ok(ext) => (ext, ignored),
+        Err(e) => (
+            ScriptExtensions::default(),
+            Some(match ignored {
+                Some(prev) => format!("{prev}; pipeline.toml was ignored: {e}"),
+                None => format!("pipeline.toml was ignored: {e}"),
+            }),
+        ),
+    }
 }
 
 /// [`find_script`] in `dirs`, each with its layer's name, with the script endings `extensions`.

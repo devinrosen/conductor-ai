@@ -489,7 +489,10 @@ fn validation_script_extensions(wt_path: &str, repo_path: &str) -> ScriptExtensi
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     )
-    .unwrap_or_default()
+    .unwrap_or_else(|e| {
+        eprintln!("warning: using the default script endings: {e}");
+        ScriptExtensions::default()
+    })
 }
 
 /// Validate a batch of workflows against agents, snippets, schemas, cycles,
