@@ -9,7 +9,8 @@ source "$(dirname "$0")/lib.sh"
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is required"
 export GH_RETRY_DELAYS=0
 
-# Stubs, driven by files in $STUB_DIR. Each logs "<name>|<CONDUCTOR_HOME>|<CONDUCTOR_DB_PATH>|<args>".
+# Stubs, driven by files in $STUB_DIR. Each logs "<name>|<CONDUCTOR_HOME>|<CONDUCTOR_DB_PATH>|<args>",
+# with `unset` for a variable that isn't set.
 #   cargo      — `update --precise SHA` writes the lock; `build` puts the built conductor in the
 #                target dir. bad_lock, bad_build and bad_test hold the library SHAs that fail.
 #                test_name is the failing test; a `flaky` file fails one test run and goes away.
@@ -18,7 +19,7 @@ export GH_RETRY_DELAYS=0
 STUBS=$(scratch_dir)
 cat > "$STUBS/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "cargo|${CONDUCTOR_HOME:-}|${CONDUCTOR_DB_PATH-unset}|$*" >> "$STUB_DIR/calls"
+echo "cargo|${CONDUCTOR_HOME-unset}|${CONDUCTOR_DB_PATH-unset}|$*" >> "$STUB_DIR/calls"
 listed() { [ -f "$STUB_DIR/$1" ] && grep -qF "$2" "$STUB_DIR/$1"; }
 sha=$(sed -n 's/^source = "git+.*#\(.*\)"$/\1/p' Cargo.lock 2>/dev/null | head -n 1)
 case "$*" in
@@ -54,7 +55,7 @@ exit 0
 STUB
 cat > "$STUBS/built-conductor" <<'STUB'
 #!/usr/bin/env bash
-echo "conductor|${CONDUCTOR_HOME:-}|${CONDUCTOR_DB_PATH-unset}|$*" >> "$STUB_DIR/calls"
+echo "conductor|${CONDUCTOR_HOME-unset}|${CONDUCTOR_DB_PATH-unset}|$*" >> "$STUB_DIR/calls"
 case "$*" in
   "repo list")
     if [ -f "$STUB_DIR/bad_migration" ]; then echo "Error: no such table: agent_runs" >&2; exit 1; fi
@@ -131,7 +132,7 @@ setup() {
   mkdir -p "$seed/.conductor/scripts"
   cat > "$seed/.conductor/scripts/release-test-smokes.sh" <<'STUB'
 #!/usr/bin/env bash
-echo "smokes|${CONDUCTOR_HOME:-}|${CONDUCTOR_DB_PATH-unset}|$SMOKE_CONDUCTOR" >> "$STUB_DIR/calls"
+echo "smokes|${CONDUCTOR_HOME-unset}|${CONDUCTOR_DB_PATH-unset}|$SMOKE_CONDUCTOR" >> "$STUB_DIR/calls"
 sqlite3 -readonly "$CONDUCTOR_HOME/conductor.db" "SELECT path FROM worktrees" > "$STUB_DIR/smoke_worktree"
 sqlite3 -readonly "$CONDUCTOR_HOME/conductor.db" "SELECT status FROM workflow_runs" > "$STUB_DIR/smoke_run"
 pwd -P > "$STUB_DIR/smoke_cwd"
@@ -174,8 +175,11 @@ bad_from() {
 passed_before() {
   echo '[{"context": "conductor/paired-integration", "state": "success"}]' > "$STUB_DIR/statuses-$1.json"
 }
-# assert_real_untouched — the fixture that stands for the real home is byte for byte the same, and
-# every cargo, build and smoke call saw another home and no CONDUCTOR_DB_PATH.
+# SCRATCH_HOME — a regex for the script's scratch home, as a call logs it.
+SCRATCH_HOME='/paired-integration\.[A-Za-z0-9]+/home'
+# assert_real_untouched — the fixture that stands for the real home is byte for byte the same, the
+# test commands got neither CONDUCTOR_HOME nor CONDUCTOR_DB_PATH, and every other cargo, build and
+# smoke call got the scratch home and no CONDUCTOR_DB_PATH.
 assert_real_untouched() {
   assert_eq "$REAL_SUM" "$(cksum < "$REAL/conductor.db")" "the real database"
   assert_eq "" "$(ls "$REAL" | grep -vxE 'conductor\.db|config\.toml')" "new files in the real home"
@@ -183,8 +187,20 @@ assert_real_untouched() {
   # `cargo nextest --version` only asks whether nextest is there; it isn't the build.
   local bad
   bad=$(grep -v '|nextest --version$' "$STUB_DIR/calls" \
-    | awk -F '|' -v real="$REAL" '$2 == real || $2 == "" || index($3, "unset") != 1')
-  assert_eq "" "$bad" "calls that saw the real home"
+    | awk -F '|' '
+        $1 == "cargo" && $4 ~ /^(test|nextest run) / { if ($2 != "unset" || $3 != "unset") print; next }
+        $2 !~ /\/paired-integration\.[A-Za-z0-9]+\/home$/ || $3 != "unset"')
+  assert_eq "" "$bad" "calls with the wrong home"
+}
+# assert_called REGEX LABEL — a stub logged a call that matches.
+assert_called() {
+  grep -qE -- "$1" "$STUB_DIR/calls" || fail "no call: $2"
+}
+# assert_scratch_home_calls — the migration, the schema check and the smokes ran, in the scratch home.
+assert_scratch_home_calls() {
+  assert_called "^conductor\|.*${SCRATCH_HOME}\|unset\|repo list\$" "the migration in the scratch home"
+  assert_called "^conductor\|.*${SCRATCH_HOME}\|unset\|pipeline schema-versions\$" "the schema check in the scratch home"
+  assert_called "^smokes\|.*${SCRATCH_HOME}\|unset\|" "the smokes in the scratch home"
 }
 assert_cleaned_up() {
   assert_eq "1" "$(git -C "$WT" worktree list | wc -l | tr -d ' ')" "worktrees left"
@@ -242,6 +258,27 @@ assert_eq "1 failing: conductor-core queue::tests::clash (run 01RUNID)" "$(poste
 grep -F 'nextest run --workspace --no-fail-fast --no-tests=pass -E test(=queue::tests::clash)' "$STUB_DIR/calls" >/dev/null \
   || fail "no rerun of the failed test alone"
 assert_stderr_contains "feat: part 2."
+
+case_begin "cargo test runs without a conductor home, everything else in the scratch home"
+setup 2
+bad_from bad_test 2
+integrate
+assert_exit 1
+assert_called '^cargo\|unset\|unset\|test --workspace --no-fail-fast$' "the full run without a home"
+assert_called '^cargo\|unset\|unset\|test --workspace --no-fail-fast -- --exact ' "the rerun without a home"
+assert_scratch_home_calls
+assert_real_untouched
+
+case_begin "nextest runs without a conductor home, everything else in the scratch home"
+setup 2
+touch "$STUB_DIR/nextest"
+bad_from bad_test 2
+integrate
+assert_exit 1
+assert_called '^cargo\|unset\|unset\|nextest run --workspace --no-fail-fast$' "the full run without a home"
+assert_called '^cargo\|unset\|unset\|nextest run --workspace --no-fail-fast --no-tests=pass -E ' "the rerun without a home"
+assert_scratch_home_calls
+assert_real_untouched
 
 case_begin "a build failure counts, and ends the checks"
 setup 3
