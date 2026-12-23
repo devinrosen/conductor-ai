@@ -26,6 +26,52 @@ conductor workflow run release conductor-ai chore-release-X.Y.Z --wait --json
 - **When a test fails,** fix the cause in a PR to `release/X.Y.Z` and merge it, fast-forward the release worktree (`git -C <worktree> merge --ff-only origin/release/X.Y.Z`), then resume the run (`conductor workflow resume <run_id>`). It resumes at `hook-release-test`, and `record-release-tested`, right after it, records the tip the tests ran on, so the push leases on the post-fix tip. A run that stopped because the release branch moved after the tests, or whose worktree can't be fast-forwarded, needs a new run.
 - **The release worktree is cleaned up** by the first merged-PR cleanup after the run ends (the TUI's or web server's background pass, or `conductor worktree cleanup`), and recorded as `merged` with the release PR's number. It has no PR of its own, so the cleanup matches the release PR through its base branch: the worktree's HEAD is the PR's head commit, made after the worktree was created. Its own `chore/…` branch is deleted; `release/X.Y.Z` is left as it is. A worktree with uncommitted or unpushed work is kept, and a delete by hand records `merged` the same way.
 
+## Paired release
+
+A conductor milestone that [pairs with a runkon milestone](milestones.md#pairing-with-a-runkon-milestone) is released together with it by the `paired-release` workflow. Start it when the conductor milestone is done, from a worktree of its own (`chore-release-X.Y.Z` is the one its last step needs, so it refuses to run there):
+
+```bash
+conductor worktree create conductor-ai chore-paired-0.42.0 --from release/0.42.0
+conductor workflow run paired-release conductor-ai chore-paired-0.42.0 \
+  --input library_version=0.24.0-alpha --wait --json
+```
+
+| Input | Meaning |
+|---|---|
+| `library_version` | The runkon version to release. Always needed. |
+| `host_version` | The conductor version. The base branch's by default, and must match it. |
+| `library` | The library's repo slug in conductor and the prefix of its crates. `runkon` by default. |
+| `allow_unvalidated` | runkon issue numbers to publish before conductor uses them ([pairing](milestones.md#pairing-with-a-runkon-milestone)). |
+| `dry_run` | `true` runs the first two steps for real, then stops. Nothing is posted, pushed, merged or published; the commit status it would post is printed. |
+
+Its steps, all scripts in `.conductor/scripts/`:
+
+1. **`paired-check`** checks the [pairing rule](milestones.md#pairing-with-a-runkon-milestone), and refuses while the conductor milestone has an open issue or a PR is open into its release branch. It reports every reason at once.
+2. **`paired-integration`** builds `release/<host_version>` with `Cargo.lock` moved to runkon's release-branch head, in a temporary worktree with its own target directory. It runs the build, clippy, the workspace tests, the migration and the [release smokes](#smoke-before-releasing) on a copy of the database, so the build never opens the real one. The result goes on that runkon commit as the status `conductor/paired-integration`, which runkon's release requires. It needs free disk space for a full build and two copies of the database, and refuses without it.
+   - **On a failure** it lists what failed and looks for the runkon commit that brought it: up to 10 commits since the last one that passed, newest first, rerunning only what failed. Then either revert that commit in runkon and move its issue to a later milestone, or add a conductor ticket that adapts to it, and start a new run. The full log is `paired-integration.log` in the worktree's git directory.
+3. **`paired-library-release`** starts runkon's own `release` workflow in runkon's `chore-release-<library_version>` worktree and waits for it. Its gate is the publish gate: read the notes there and approve. It is skipped when runkon's GitHub release for the version is already published.
+4. **`paired-unpatch`** moves conductor to the published crates in the worktree `chore-runkon-<library_version>`: it removes `[patch.crates-io]`, raises every `runkon-*` requirement, pins `runkon-test-support` to the release tag and updates only runkon's crates. It refuses when another package moves in `Cargo.lock`, or a published runkon crate doesn't come from crates.io at the version. It runs the full suite and opens the PR.
+5. **`paired-unpatch-merge`** waits for the PR's CI and squash-merges it.
+6. **`paired-host-release`** starts the [`release` workflow](#release-workflow) for conductor in `chore-release-<host_version>`, prints its run ID and ends. That run has its own gate.
+
+**Resuming.** Fix the cause, then `conductor workflow resume <run_id>`: finished steps are skipped, and each step picks up what it had started (runkon's release run, the unpatch commit and PR, conductor's release run) instead of starting it twice. When runkon's release run failed, resume that run first and this one after it completes. When runkon's release branch moved after integration, start a new run: the status belongs to one commit.
+
+**runkon's pipeline base must accept the version.** runkon runs the `release` workflow of the base it pins, and a base older than 0.42.0 refuses a pre-release version such as `0.24.0-alpha`. Until runkon pins 0.42.0 or later, `paired-library-release` therefore fails: publish runkon by hand ([its docs/releasing.md](https://github.com/runkon/runkon/blob/main/docs/releasing.md)), then resume.
+
+**By hand,** as the fallback. Do step 4 right after step 3: once runkon's release commit is on its branch, the branch's crates no longer match conductor's requirements, and a `release/X.Y.Z` build that takes the branch's head quietly uses the older published runkon instead of the patch.
+
+1. Check the pairing rule for each issue of the runkon milestone.
+2. Move the lock to runkon's release-branch head (`cargo update -p runkon-flow --precise <sha>`), run the full suite, the release smokes and a migration in a scratch `CONDUCTOR_HOME` with `CONDUCTOR_DB_PATH` unset. Post the result on that commit:
+
+   ```bash
+   gh api -X POST repos/runkon/runkon/statuses/<sha> -f state=success \
+     -f context=conductor/paired-integration -f description="<what passed>"
+   ```
+
+3. Release runkon, following its docs/releasing.md.
+4. Move conductor to the published crates in a PR to `release/X.Y.Z` ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon), "Ending it"), and squash-merge it when CI is green.
+5. Run the [`release` workflow](#release-workflow).
+
 ## Smoke before releasing
 
 Before the release commit, using the `conductor` binary built from the release branch:

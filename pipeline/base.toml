@@ -97,4 +97,18 @@ exclude = [
   "scripts/release-after-merge.sh",
   # Tests those scripts.
   "tests/test-release-conductor-hooks.sh",
+  # Releases a runkon milestone with the conductor milestone paired with it (#4288): it edits
+  # conductor-ai's Cargo.toml and builds conductor. The workflow, its scripts and their tests.
+  "workflows/paired-release.wf",
+  "scripts/lib-paired-release.sh",
+  "scripts/paired-check.sh",
+  "scripts/paired-integration.sh",
+  "scripts/paired-library-release.sh",
+  "scripts/paired-unpatch.sh",
+  "scripts/paired-unpatch-merge.sh",
+  "scripts/paired-host-release.sh",
+  "tests/test-paired-check.sh",
+  "tests/test-paired-integration.sh",
+  "tests/test-paired-library-release.sh",
+  "tests/test-paired-unpatch.sh",
 ]
