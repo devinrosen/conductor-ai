@@ -1,9 +1,9 @@
 %% Updated 2026-04-10 — High-level component/module graph for conductor-ai
 graph TD
-    subgraph Binaries["Binaries (conductor-cli / conductor-tui / conductor-web)"]
+    subgraph Binaries["Entry points (conductor-cli / conductor-tui / conductor-server)"]
         CLI["conductor-cli\n(clap subcommands)"]
         TUI["conductor-tui\n(ratatui + crossterm)"]
-        WEB["conductor-web\n(axum API server)"]
+        WEB["conductor server run\n(conductor-server, axum API server)"]
     end
 
     subgraph Core["conductor-core (library)"]

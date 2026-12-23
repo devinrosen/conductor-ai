@@ -417,7 +417,7 @@ impl TickState {
         let inputs = &self.notify_inputs;
 
         // Fire feedback.requested and gate.waiting for items that started
-        // waiting; conductor-web's poller shares the claims.
+        // waiting; the server's poller shares the claims.
         self.pending_notifier.poll(
             conn,
             &config.notifications,

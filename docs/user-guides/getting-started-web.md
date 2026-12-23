@@ -1,6 +1,6 @@
 # Getting Started with the Conductor API Server
 
-This guide covers running `conductor-web`, the API server behind the iPhone app. It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
+This guide covers running `conductor server run`, the API server behind the iPhone app. It is part of the `conductor` binary. It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
 
 ## Prerequisites
 
@@ -10,11 +10,11 @@ This guide covers running `conductor-web`, the API server behind the iPhone app.
 
 ```bash
 # From a checkout
-cargo run --bin conductor-web
+cargo run --bin conductor -- server run
 
-# Or install it into ~/.cargo/bin and run it from anywhere
-./install-web.sh
-conductor-web
+# Or install conductor into ~/.cargo/bin and run it from anywhere
+./install-cli.sh
+conductor server run
 ```
 
 The server starts at **http://localhost:3000**. Check it with `curl http://localhost:3000/health`. The API reference is at http://localhost:3000/api/docs, and the OpenAPI document at `/api/openapi.json`.
@@ -156,6 +156,28 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 - **The `external` pool** ([The external pool](../queue.md#the-external-pool)) holds the steps that wait on GitHub's CI or another outside source. It has `external: true`, `unlimited: true` and `capacity: null`, and its size can't be set: `PUT` and `DELETE` on its capacity answer 422 with the code `pool_unlimited`. `capacity` can be `null` since `api` 3.
 - **The host name counts.** These routes, like every other, answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. This machine's Tailscale names are accepted automatically; behind another proxy, [list the proxy's name](#host-names).
 
+## Moving from conductor-web
+
+Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it is part of `conductor`, under a new name:
+
+| Until 0.42 | Now |
+|---|---|
+| `conductor-web` | `conductor server run` |
+| `conductor web token` | `conductor server token` |
+| `[web]` in `~/.conductor/config.toml` | `[server]` |
+| `~/.conductor/web-token` | `~/.conductor/server-token` |
+| `CONDUCTOR_WEB_TOKEN` | `CONDUCTOR_SERVER_TOKEN` |
+| `install-web.sh`, `install-cli.sh --web`, `conductor dev reinstall --web` | `./install-cli.sh` or `conductor dev reinstall`: the CLI install covers the server |
+| `web_launchd_label` for `upgrade-remote.sh` | `server_launchd_label` |
+| kind `web` in `conductor dev processes` | `server` |
+
+`CONDUCTOR_HOST`, `CONDUCTOR_PORT` and the `/api` routes are the same.
+
+- **The token moves by itself.** The first `conductor server run` or `conductor server token` renames the file, so paired phones stay signed in. If both files exist, `server-token` is used and a warning names the other, which you can delete.
+- **The config section you rename yourself.** With a setting in `[web]`, every command that reads the config stops with an error that names the file and the line. An empty `[web]`, which older versions wrote when they saved the config, still loads with a warning; delete it.
+- **Other old names fail** with an error that names the new one.
+- **The install removes the old binary.** A `conductor-web` that is still running keeps running, and `conductor dev processes` lists it as stale with its PID. Stop it and start `conductor server run`. For a launchd job, run `scripts/release/move-server.sh plist <label>` from a checkout ([details](../releasing.md#moving-a-launchd-job-from-conductor-web)).
+
 ## Upgrading to 0.30.0
 
 - **Install iPhone app 1.1.0 or later first.** Older builds call routes that conductor 0.30.0 removed.
@@ -169,22 +191,22 @@ By default, the server binds to `127.0.0.1:3000` (localhost only). You can overr
 |---|---|---|
 | `CONDUCTOR_HOST` | `127.0.0.1` | IP address to bind to |
 | `CONDUCTOR_PORT` | `3000` | Port to listen on |
-| `CONDUCTOR_WEB_TOKEN` | (unset) | Bearer token every route but `/health` requires. Overrides `~/.conductor/web-token`. See [Reaching conductor-web from another network](#reaching-conductor-web-from-another-network) |
+| `CONDUCTOR_SERVER_TOKEN` | (unset) | Bearer token every route but `/health` requires. Overrides `~/.conductor/server-token`. See [Reaching the server from another network](#reaching-the-server-from-another-network) |
 
 | Flag | Description |
 |---|---|
-| `--allow-plain-http` | Start with a token on a non-loopback address even though conductor-web serves plain HTTP. See [below](#plain-http-is-refused-with-a-token) |
+| `--allow-plain-http` | Start with a token on a non-loopback address even though the server speaks plain HTTP. See [below](#plain-http-is-refused-with-a-token) |
 
-To allow access from other devices on your network without a proxy (prefer the setups in [Reaching conductor-web from another network](#reaching-conductor-web-from-another-network)):
+To allow access from other devices on your network without a proxy (prefer the setups in [Reaching the server from another network](#reaching-the-server-from-another-network)):
 
 ```bash
-CONDUCTOR_HOST=0.0.0.0 cargo run --bin conductor-web
+CONDUCTOR_HOST=0.0.0.0 conductor server run
 ```
 
 To change the port:
 
 ```bash
-CONDUCTOR_PORT=8080 cargo run --bin conductor-web
+CONDUCTOR_PORT=8080 conductor server run
 ```
 
 ## Remote Access via Tailscale
@@ -211,25 +233,25 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 <a id="host-names-for-the-pool-routes"></a>
 <a id="allow-the-tailscale-name-for-the-pool-routes"></a>
 
-Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[web] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
+Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address in `CONDUCTOR_HOST`, this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
-**Tailscale names are added for you.** When conductor-web starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, conductor-web starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart conductor-web.
+**Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, the server starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
 
 **The start log lists every accepted name** in one line, `Accepted host names: …`. Check a 403 against it.
 
-**Other names go in `[web] hosts`.** For a proxy that passes on a name of its own, such as Caddy, or a custom name, add it to `~/.conductor/config.toml`, without `https://`, and restart conductor-web:
+**Other names go in `[server] hosts`.** For a proxy that passes on a name of its own, such as Caddy, or a custom name, add it to `~/.conductor/config.toml`, without `https://`, and restart the server:
 
 ```toml
-[web]
+[server]
 hosts = ["proxy.example.com"]
 ```
 
-An entry that can't be a host name stops conductor-web at its start. With `CONDUCTOR_HOST=0.0.0.0`, list any other names and addresses your devices use.
+An entry that can't be a host name stops the server at its start. With `CONDUCTOR_HOST=0.0.0.0`, list any other names and addresses your devices use.
 
-**To turn the Tailscale lookup off,** set `tailscale_hosts = false` and restart conductor-web:
+**To turn the Tailscale lookup off,** set `tailscale_hosts = false` and restart the server:
 
 ```toml
-[web]
+[server]
 tailscale_hosts = false
 ```
 
@@ -239,35 +261,35 @@ To stop serving:
 tailscale serve --bg 3000 off
 ```
 
-## Reaching conductor-web from another network
+## Reaching the server from another network
 
-conductor-web serves plain HTTP and, unless you give it a token, has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
+The server speaks plain HTTP and, unless you give it a token, has no login: anyone who can reach its port can read every run and answer every gate. How to expose it depends on who else is on the network.
 
 ### Your own tailnet
 
-When only your devices are on the network, the network is the lock. Keep conductor-web on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A token is optional here.
+When only your devices are on the network, the network is the lock. Keep the server on `127.0.0.1` (the default) and let `tailscale serve` add HTTPS, as in [Remote Access via Tailscale](#remote-access-via-tailscale). A token is optional here.
 
 ### A shared network or work VPN
 
 When other people can reach the machine, turn on the token:
 
 ```bash
-conductor web token          # prints the token, creating ~/.conductor/web-token (mode 0600) on first use
+conductor server token       # prints the token, creating ~/.conductor/server-token (mode 0600) on first use
 ```
 
-Restart conductor-web. It logs that bearer token auth is on, and every route but `/health` then needs the header:
+Restart the server. It logs that bearer token auth is on, and every route but `/health` then needs the header:
 
 ```bash
-curl -H "Authorization: Bearer $(conductor web token)" https://<host>/api/repos
+curl -H "Authorization: Bearer $(conductor server token)" https://<host>/api/repos
 ```
 
 A missing or wrong token gets `401` with an empty body. `/api/events` takes the same header.
 
-`CONDUCTOR_WEB_TOKEN` sets the token instead of the file and wins when both are set. conductor-web refuses to start if the token file can be read by group or other users (fix it with `chmod 600 ~/.conductor/web-token`).
+`CONDUCTOR_SERVER_TOKEN` sets the token instead of the file and wins when both are set. The server refuses to start if the token file can be read by group or other users (fix it with `chmod 600 ~/.conductor/server-token`).
 
 ### A TLS terminator is required
 
-A token sent over plain HTTP can be read off the wire. conductor-web serves no TLS itself, so keep it on `127.0.0.1` and put a TLS terminator on the same machine in front of it:
+A token sent over plain HTTP can be read off the wire. The server has no TLS of its own, so keep it on `127.0.0.1` and put a TLS terminator on the same machine in front of it:
 
 - **`tailscale serve`** (tailnet devices, automatic certificates):
 
@@ -287,10 +309,10 @@ The proxy connects from localhost, so the `x-localhost-only` routes (the ones th
 
 ### Plain HTTP is refused with a token
 
-conductor-web refuses to start when a token is configured and `CONDUCTOR_HOST` is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
+The server refuses to start when a token is configured and `CONDUCTOR_HOST` is not a loopback address, because the token would cross the network in clear text. The error names the fix: bind `127.0.0.1` and use a TLS terminator. If something else already encrypts the path (an encrypted VPN tunnel you trust end to end, for example), start it anyway with:
 
 ```bash
-CONDUCTOR_HOST=0.0.0.0 conductor-web --allow-plain-http
+CONDUCTOR_HOST=0.0.0.0 conductor server run --allow-plain-http
 ```
 
 It then logs a warning that the token travels in plain text. A non-loopback bind without a token still starts, with a warning naming the token.
@@ -298,7 +320,7 @@ It then logs a warning that the token travels in plain text. A non-loopback bind
 ### Rotating the token
 
 ```bash
-conductor web token --rotate
+conductor server token --rotate
 ```
 
-This writes a new token and prints it. conductor-web reads the token once at startup, so restart it, then update each client.
+This writes a new token and prints it. The server reads the token once at startup, so restart it, then update each client.

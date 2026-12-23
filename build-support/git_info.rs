@@ -1,5 +1,5 @@
 // Shared build-script helper, `include!`d by the build.rs of each binary crate
-// (conductor-cli, -tui, -web). It is deliberately NOT part of
+// (conductor-cli, -tui). It is deliberately NOT part of
 // conductor-core: the git SHA changes on every commit, and a build script in
 // core would make core (and everything above it) recompile each time.
 //

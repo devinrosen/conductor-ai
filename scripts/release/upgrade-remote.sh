@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Upgrade conductor on another machine over SSH to a release, restart its conductor-web and
+# Upgrade conductor on another machine over SSH to a release, restart its API server and
 # queue runner, check it ended up on the new build, and smoke its own repos against the new
 # pipeline base (#4027). Run it from this machine after finish.sh.
 #
@@ -15,28 +15,36 @@
 #
 #   host               the ssh destination, when it differs from the file name
 #   checkout           the conductor-ai checkout on the remote (default ~/conductor-ai)
-#   web_port           the port conductor-web listens on (default 3000)
-#   web_launchd_label  restart conductor-web with `launchctl kickstart -k gui/<uid>/<label>`
+#   web_port           the port the server listens on (default 3000)
+#   server_launchd_label  restart the server with `launchctl kickstart -k gui/<uid>/<label>`
+#                      (web_launchd_label until 0.42)
 #   web_tmux_pane      or restart it in this tmux pane: Ctrl-C, then <web_command>
-#   web_command        what the pane runs (default conductor-web)
+#   web_command        what the pane runs (default `conductor server run`)
 #   runner_command     starts the queue runner (default `conductor queue run`)
 #   stop_timeout_secs  how long to wait for the runner to stop (default 120)
+#
+# A web_launchd_label, or a web_command that names conductor-web or CONDUCTOR_WEB_TOKEN, fails at
+# `settings` before any SSH call: the server is `conductor server run` now (#4326).
 #
 # The steps, each run on the remote with ~/.cargo/bin first on PATH:
 #
 #   checkout       refuse uncommitted changes to tracked files, `git fetch --tags origin`,
 #                  check out the tag (a detached HEAD)
+#   check-config   `move-server.sh check` of the new checkout: a [web] section with settings in
+#                  the remote's config.toml, now [server], fails here with nothing stopped
 #   stop-runner    `conductor queue stop`, with the conductor still installed, then wait until
 #                  `queue status --json` shows the runner stopped (#4091). Nothing is ever
 #                  signalled: a runner that won't stop fails the step with nothing installed,
 #                  and runs already started carry on. A failure after the stop request says how
 #                  to start the runner once it has exited
-#   install        ./install-cli.sh, then ./install-web.sh. When one fails after this script
-#                  stopped the runner, it starts the runner again with <runner_command> on
+#   install        ./install-cli.sh, which holds the server too and uninstalls conductor-web, the
+#                  server of 0.42 and older. When it fails after this script stopped the runner, it starts the runner again with <runner_command> on
 #                  whatever is installed, or, when that fails, says the runner is stopped and
 #                  how to start it; the step fails either way
-#   restart-web    the launchd label or tmux pane; with neither, the restart is printed as a
-#                  manual step and verify-health decides
+#   restart-server the launchd label or tmux pane; with neither, the restart is printed as a
+#                  manual step and verify-health decides. A launchd job that still runs
+#                  conductor-web is changed to `conductor server run` (move-server.sh plist, which
+#                  keeps the old file beside it) and loaded again
 #   start-runner   <runner_command>
 #   verify-version `conductor --version` is the version
 #   verify-health  `curl http://127.0.0.1:<web_port>/health`, on the remote, reports the tag's
@@ -250,14 +258,14 @@ runner_live() {
   runner_running verify-runner && [[ $running == true ]]
 }
 
-# health_version STEP — sets `web_sha` from /health on the remote; returns 1 with probe_err set
+# health_version STEP — sets `server_sha` from /health on the remote; returns 1 with probe_err set
 # when it can't.
 health_version() {
   probe_err=
   remote "$1" "curl -fsS --max-time 5 http://127.0.0.1:$web_port/health"
   [[ $R_RC -eq 0 ]] || { probe_err=$(last_err); return 1; }
-  web_sha=$(jq -r '.version // empty' <<<"$R_OUT" 2>/dev/null) || { unusable_output; return 1; }
-  [[ -n $web_sha ]] || { unusable_output; return 1; }
+  server_sha=$(jq -r '.version // empty' <<<"$R_OUT" 2>/dev/null) || { unusable_output; return 1; }
+  [[ -n $server_sha ]] || { unusable_output; return 1; }
 }
 
 # --- One host -----------------------------------------------------------------------------
@@ -275,21 +283,30 @@ upgrade_host() {
   fi
   dest=$(toml_get "$conf" host)
   [[ -n $dest ]] || dest=$name
-  local checkout web_label web_pane web_command runner_command stop_timeout
+  local checkout server_label web_pane web_command runner_command stop_timeout
   checkout=$(toml_get "$conf" checkout)
   web_port=$(toml_get "$conf" web_port)
-  web_label=$(toml_get "$conf" web_launchd_label)
+  server_label=$(toml_get "$conf" server_launchd_label)
   web_pane=$(toml_get "$conf" web_tmux_pane)
   web_command=$(toml_get "$conf" web_command)
   runner_command=$(toml_get "$conf" runner_command)
   stop_timeout=${UPGRADE_REMOTE_STOP_TIMEOUT:-$(toml_get "$conf" stop_timeout_secs)}
   # Quoted, so the ~ expands on the remote, not here.
   [[ -n $checkout ]] || checkout='~/conductor-ai'
-  : "${web_port:=3000}" "${web_command:=conductor-web}"
+  : "${web_port:=3000}" "${web_command:=conductor server run}"
   : "${runner_command:=conductor queue run}" "${stop_timeout:=120}"
+  if [[ -n $(toml_get "$conf" web_launchd_label) ]]; then
+    fail_step settings "web_launchd_label is now server_launchd_label; rename it in $conf"
+    return 1
+  fi
+  case $web_command in
+    *conductor-web* | *CONDUCTOR_WEB_TOKEN*)
+      fail_step settings "web_command '$web_command' uses an old name: conductor-web is now \`conductor server run\`, and CONDUCTOR_WEB_TOKEN is CONDUCTOR_SERVER_TOKEN; change it in $conf"
+      return 1 ;;
+  esac
   [[ $web_port =~ ^[0-9]+$ ]] || { fail_step settings "web_port '$web_port' is not a number"; return 1; }
   [[ $stop_timeout =~ ^[0-9]+$ ]] || { fail_step settings "stop_timeout_secs '$stop_timeout' is not a number"; return 1; }
-  local co manual='' tag_sha='<tag commit>' running web_sha stopped_runner=0
+  local co manual='' tag_sha='<tag commit>' running server_sha stopped_runner=0
 
   # 1. checkout
   co=$(rword "$checkout")
@@ -312,7 +329,12 @@ git rev-parse '$tag^{commit}'"
   fi
   [[ $dry -eq 1 ]] || tag_sha=$(printf '%s\n' "$R_OUT" | tail -1)
 
-  # 2. stop-runner: ask, then wait; never signal. It runs before install, so the conductor
+  # 2. check-config: before anything stops, since the new conductor refuses an old section.
+  say "$name: check its config"
+  remote check-config "cd $co && ./scripts/release/move-server.sh check"
+  [[ $R_RC -eq 0 ]] || { fail_step check-config "$(last_err)"; return 1; }
+
+  # 3. stop-runner: ask, then wait; never signal. It runs before install, so the conductor
   # that stops the runner is the one that started it.
   say "$name: stop the queue runner"
   if [[ $dry -eq 1 ]]; then
@@ -337,38 +359,39 @@ git rev-parse '$tag^{commit}'"
     fi
   fi
 
-  # 3. install
-  say "$name: install the CLI and conductor-web"
+  # 4. install
+  say "$name: install the CLI, which holds the server"
   remote_stream install "cd $co && ./install-cli.sh"
   [[ $R_RC -eq 0 ]] || { install_failed "./install-cli.sh exited $R_RC"; return 1; }
-  remote_stream install "cd $co && ./install-web.sh"
-  [[ $R_RC -eq 0 ]] || { install_failed "./install-web.sh exited $R_RC"; return 1; }
 
-  # 4. restart-web
-  say "$name: restart conductor-web"
-  local restarted=1
-  if [[ -n $web_label ]]; then
-    remote restart-web "launchctl kickstart -k \"gui/\$(id -u)/\"$(printf %q "$web_label")"
-    [[ $R_RC -eq 0 ]] || { fail_step restart-web "launchctl kickstart $web_label: $(last_err)"; return 1; }
+  # 5. restart-server
+  say "$name: restart the server"
+  local restarted=1 label
+  if [[ -n $server_label ]]; then
+    label=$(printf %q "$server_label")
+    # A job that still runs conductor-web is changed and loaded again; any other is kickstarted.
+    remote restart-server "cd $co && moved=\$(./scripts/release/move-server.sh plist $label) || exit 1
+[ \"\$moved\" = moved ] || launchctl kickstart -k \"gui/\$(id -u)/\"$label"
+    [[ $R_RC -eq 0 ]] || { fail_step restart-server "launchd job $server_label: $(last_err)"; return 1; }
   elif [[ -n $web_pane ]]; then
-    remote restart-web "tmux send-keys -t $(printf %q "$web_pane") C-c && sleep $(printf %q "$poll") && tmux send-keys -t $(printf %q "$web_pane") $(printf %q "$web_command") Enter"
-    [[ $R_RC -eq 0 ]] || { fail_step restart-web "tmux pane $web_pane: $(last_err)"; return 1; }
+    remote restart-server "tmux send-keys -t $(printf %q "$web_pane") C-c && sleep $(printf %q "$poll") && tmux send-keys -t $(printf %q "$web_pane") $(printf %q "$web_command") Enter"
+    [[ $R_RC -eq 0 ]] || { fail_step restart-server "tmux pane $web_pane: $(last_err)"; return 1; }
   else
     restarted=0
-    manual="restart conductor-web on $dest (e.g. $web_command); set web_launchd_label or web_tmux_pane in $conf to have this script do it"
+    manual="restart the server on $dest (e.g. $web_command); set server_launchd_label or web_tmux_pane in $conf to have this script do it"
     echo "manual step: $manual"
   fi
   if [[ $restarted -eq 1 && $dry -eq 0 ]]; then
     # Wait (about 30s) for the new server to answer; verify-health reports one that doesn't.
-    wait_for 30 health_version restart-web || true
+    wait_for 30 health_version restart-server || true
   fi
 
-  # 5. start-runner
+  # 6. start-runner
   say "$name: start the queue runner"
   remote start-runner "$runner_command"
   [[ $R_RC -eq 0 ]] || { fail_step start-runner "$runner_command: $(last_err)"; return 1; }
 
-  # 6. verify: every check runs, the first failing one names the step.
+  # 7. verify: every check runs, the first failing one names the step.
   say "$name: verify"
   local first='' first_reason='' got
   remote verify-version "conductor --version"
@@ -385,10 +408,10 @@ git rev-parse '$tag^{commit}'"
   if [[ $dry -eq 1 ]]; then
     remote verify-health "curl -fsS --max-time 5 http://127.0.0.1:$web_port/health"
   elif health_version verify-health; then
-    if [[ ${web_sha:0:7} == "${tag_sha:0:7}" && ( $tag_sha == "$web_sha"* || $web_sha == "$tag_sha"* ) ]]; then
-      echo "    verify-health: conductor-web on ${web_sha}"
+    if [[ ${server_sha:0:7} == "${tag_sha:0:7}" && ( $tag_sha == "$server_sha"* || $server_sha == "$tag_sha"* ) ]]; then
+      echo "    verify-health: the server on ${server_sha}"
     else
-      record_failure verify-health "conductor-web reports build $web_sha, expected $tag ($tag_sha)"
+      record_failure verify-health "the server reports build $server_sha, expected $tag ($tag_sha)"
     fi
   else
     record_failure verify-health "can't read the build from http://127.0.0.1:$web_port/health: $probe_err"
@@ -410,7 +433,7 @@ git rev-parse '$tag^{commit}'"
     return 1
   fi
 
-  # 7. smoke the remote's own registered repos against the new base.
+  # 8. smoke the remote's own registered repos against the new base.
   say "$name: smoke its repos against pipeline base $v"
   remote smoke "conductor pipeline fetch $v"
   [[ $R_RC -eq 0 ]] || { fail_step smoke "conductor pipeline fetch $v: $(last_err)"; return 1; }
@@ -453,7 +476,7 @@ git rev-parse '$tag^{commit}'"
   if [[ $dry -eq 1 ]]; then
     say "$name: dry run, nothing changed"
   else
-    say "$name: upgraded to $v (${tag_sha:0:12}), web and runner restarted, verified"
+    say "$name: upgraded to $v (${tag_sha:0:12}), server and runner restarted, verified"
   fi
   [[ -z $manual ]] || echo "manual step: $manual"
   return 0

@@ -2,7 +2,7 @@ base = "0.32.0"
 
 [release]
 # milestone and merge_method keep their defaults: "{version}" and rebase.
-check_before_merge = "Test the {version} build on a real iPhone against a running conductor-web."
+check_before_merge = "Test the {version} build on a real iPhone against a running conductor server."
 after_merge = [
   "Tag v{version} on main and push the tag.",
   "Create the GitHub release v{version} from the release PR's notes.",

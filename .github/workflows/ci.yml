@@ -24,7 +24,7 @@ jobs:
       core: ${{ steps.filter.outputs.core }}
       cli: ${{ steps.filter.outputs.cli }}
       tui: ${{ steps.filter.outputs.tui }}
-      web: ${{ steps.filter.outputs.web }}
+      server: ${{ steps.filter.outputs.server }}
       workflows: ${{ steps.filter.outputs.workflows }}
       migrations: ${{ steps.filter.outputs.migrations }}
       pipeline_scripts: ${{ steps.filter.outputs.pipeline_scripts }}
@@ -46,7 +46,7 @@ jobs:
               - 'conductor-core/**'
               - 'conductor-cli/**'
               - 'conductor-tui/**'
-              - 'conductor-web/**'
+              - 'conductor-server/**'
               - 'plugin/**'
               - '.claude-plugin/**'
               - 'docs/api/**'
@@ -57,9 +57,11 @@ jobs:
               - '.config/**'
               - 'conductor-core/**'
               - 'Cargo.lock'
+            # The CLI links conductor-server, and its tests/server.rs starts the server.
             cli:
               - '.config/**'
               - 'conductor-cli/**'
+              - 'conductor-server/**'
               - 'plugin/**'
               - '.claude-plugin/**'
               - '.conductor/scripts/check-release-ready.sh'
@@ -70,9 +72,9 @@ jobs:
               - 'conductor-tui/**'
               - 'conductor-core/**'
               - 'Cargo.lock'
-            web:
+            server:
               - '.config/**'
-              - 'conductor-web/**'
+              - 'conductor-server/**'
               - 'docs/api/**'
               - 'conductor-core/**'
               - 'Cargo.lock'
@@ -167,13 +169,13 @@ jobs:
           CORE: ${{ needs.changes.outputs.core }}
           CLI: ${{ needs.changes.outputs.cli }}
           TUI: ${{ needs.changes.outputs.tui }}
-          WEB: ${{ needs.changes.outputs.web }}
+          SERVER: ${{ needs.changes.outputs.server }}
         run: |
           pkgs=()
           if [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi
           if [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi
           if [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi
-          if [ "$WEB" = true ]; then pkgs+=(-p conductor-web); fi
+          if [ "$SERVER" = true ]; then pkgs+=(-p conductor-server); fi
           if [ "$RUST" != true ] || [ ${#pkgs[@]} -eq 0 ]; then
             echo "No crate tests to run for this change set."
             echo "has_tests=false" >> "$GITHUB_OUTPUT"

@@ -1055,13 +1055,13 @@ mod tests {
         );
         let BuildPlan::Cargo { prebuild, .. } = plan_of(
             "[prebuild]\ncommand = \"npm run build\"\ncreates = \"web/dist\"\n\
-             requires_tool = \"npm\"\ncrates = [\"conductor-web\"]\n",
+             requires_tool = \"npm\"\ncrates = [\"conductor-server\"]\n",
         ) else {
             panic!("cargo mode");
         };
         let prebuild = prebuild.unwrap();
         assert_eq!(prebuild.command, "npm run build");
-        assert_eq!(prebuild.crates, vec!["conductor-web".to_string()]);
+        assert_eq!(prebuild.crates, vec!["conductor-server".to_string()]);
     }
 
     #[test]
