@@ -111,6 +111,7 @@ impl IntoResponse for ApiError {
                     | ConductorError::TicketNotFound { .. }
                     | ConductorError::WorkflowRunNotFound { .. }
                     | ConductorError::GatePlanUnavailable { .. }
+                    | ConductorError::ScriptLogGone(_)
                     | ConductorError::AgentRunNotFound { .. }
                     | ConductorError::FeedbackNotFound { .. } => StatusCode::NOT_FOUND,
                     ConductorError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
