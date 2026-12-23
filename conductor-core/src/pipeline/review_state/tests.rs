@@ -1256,7 +1256,10 @@ fn other_open_findings_keep_neither_fixed_nor_answered() {
     let cases: Vec<(&str, Vec<Value>)> = vec![
         (
             "empty reason",
-            vec![prev_round(json!(true), json!({"last_change": "1a2b3c4"})), check("open", "")],
+            vec![
+                prev_round(json!(true), json!({"last_change": "1a2b3c4"})),
+                check("open", ""),
+            ],
         ),
         (
             "blank reason",
@@ -1264,13 +1267,22 @@ fn other_open_findings_keep_neither_fixed_nor_answered() {
         ),
         (
             "file unchanged",
-            vec![prev_round(json!(false), json!({})), check("open", PARTLY_REASON)],
+            vec![
+                prev_round(json!(false), json!({})),
+                check("open", PARTLY_REASON),
+            ],
         ),
         (
             "file change unknown",
-            vec![prev_round(json!(null), json!({})), check("open", PARTLY_REASON)],
+            vec![
+                prev_round(json!(null), json!({})),
+                check("open", PARTLY_REASON),
+            ],
         ),
-        ("no reply-check entry", vec![prev_round(json!(true), json!({}))]),
+        (
+            "no reply-check entry",
+            vec![prev_round(json!(true), json!({}))],
+        ),
     ];
     for (name, mut entries) in cases {
         entries.insert(0, rev("review-architecture", true, json!([])));
