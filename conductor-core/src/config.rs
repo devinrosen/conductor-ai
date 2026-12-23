@@ -564,8 +564,15 @@ pub struct PriorityConfig {
 }
 
 impl PriorityConfig {
-    /// The keys a priority table may have.
-    pub const KEYS: [&'static str; 5] = ["merge", "prepare", "review", "implement", "max_wait"];
+    /// The keys a priority table may have: the [`RankKey`] names and `max_wait`.
+    pub fn keys() -> Vec<&'static str> {
+        use crate::queue::priority::{RankKey, MAX_WAIT_KEY};
+        RankKey::ALL
+            .iter()
+            .map(|key| key.as_str())
+            .chain([MAX_WAIT_KEY])
+            .collect()
+    }
 
     fn is_unset(&self) -> bool {
         *self == Self::default()
@@ -576,16 +583,16 @@ impl PriorityConfig {
 /// `table`), with an unknown key, a rank that isn't a whole number 0-9, or a `max_wait` that
 /// isn't `"0"` or a whole number with `s`, `m` or `h`. Each error names the table and the key.
 fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
-    use crate::queue::priority::{parse_max_wait, MAX_RANK};
+    use crate::queue::priority::{parse_max_wait, RankKey, MAX_RANK, MAX_WAIT_KEY};
     let Some(entries) = value.as_table() else {
         return Err(ConductorError::Config(format!(
             "`{table}` must be a table, with the keys {}",
-            PriorityConfig::KEYS.join(", ")
+            PriorityConfig::keys().join(", ")
         )));
     };
     for (key, value) in entries {
         match key.as_str() {
-            "max_wait" => {
+            MAX_WAIT_KEY => {
                 let readable = value.as_str().is_some_and(|v| parse_max_wait(v).is_ok());
                 if !readable {
                     return Err(ConductorError::Config(format!(
@@ -594,7 +601,7 @@ fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
                     )));
                 }
             }
-            "merge" | "prepare" | "review" | "implement" => {
+            name if RankKey::parse(name).is_some() => {
                 let rank = value
                     .as_integer()
                     .filter(|n| (0..=i64::from(MAX_RANK)).contains(n));
@@ -607,7 +614,7 @@ fn validate_priority_table(table: &str, value: &toml::Value) -> Result<()> {
             _ => {
                 return Err(ConductorError::Config(format!(
                     "`{table}` has no key `{key}`: the keys are {}",
-                    PriorityConfig::KEYS.join(", ")
+                    PriorityConfig::keys().join(", ")
                 )))
             }
         }

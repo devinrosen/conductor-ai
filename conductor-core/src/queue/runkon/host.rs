@@ -49,7 +49,7 @@ use crate::queue::check::{
 };
 use crate::queue::pool_wait::{merge_at_gate, syncs_base};
 use crate::queue::priority::{
-    combine, effective_rank, pr_opened, rank_key, ticket_run, PoolRanking, TableRanking, Waiting,
+    combine, effective_rank, pr_opened, pr_read_run, rank_key, PoolRanking, TableRanking, Waiting,
     MAX_RANK,
 };
 use crate::queue::readiness::{evaluate_with, start_held_by_merge};
@@ -566,7 +566,7 @@ impl ConductorQueueHost {
         let mut pr_open = HashSet::new();
         let mut runs = HashSet::new();
         for item in &snapshot.items {
-            let Some(run) = ticket_run(item) else {
+            let Some(run) = pr_read_run(item) else {
                 continue;
             };
             runs.insert(run);

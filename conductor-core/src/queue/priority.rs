@@ -32,6 +32,9 @@ use crate::pipeline::hook_context::PUSH_AND_PR_STEP;
 /// The workflow of a `run` phase that works on a PR that is open already.
 pub const ITERATE_WORKFLOW: &str = "iterate-pr";
 
+/// The `[queue.priority]` key of the move-up setting, beside the [`RankKey`] names.
+pub const MAX_WAIT_KEY: &str = "max_wait";
+
 /// The highest rank a setting may give.
 pub const MAX_RANK: u8 = 9;
 
@@ -67,6 +70,11 @@ impl RankKey {
             RankKey::Review => "review",
             RankKey::Implement => "implement",
         }
+    }
+
+    /// The key `name` names in `[queue.priority]`, if it names one.
+    pub fn parse(name: &str) -> Option<RankKey> {
+        Self::ALL.into_iter().find(|key| key.as_str() == name)
     }
 
     /// The rank when no setting gives one.
@@ -178,11 +186,18 @@ impl TableRanking {
         self.repos.get(slug?)
     }
 
+    /// A setting of the repo `slug`'s table, else of `[queue.priority]`: the one precedence.
+    fn setting<'a, T>(
+        &'a self,
+        slug: Option<&str>,
+        pick: impl Fn(&'a PriorityConfig) -> Option<T>,
+    ) -> Option<T> {
+        self.repo(slug).and_then(&pick).or_else(|| pick(&self.global))
+    }
+
     /// The rank of `key` in the repo `slug`.
     pub fn rank_of(&self, slug: Option<&str>, key: RankKey) -> u8 {
-        self.repo(slug)
-            .and_then(|repo| key.of(repo))
-            .or_else(|| key.of(&self.global))
+        self.setting(slug, |table| key.of(table))
             .unwrap_or_else(|| key.default_rank())
             .min(MAX_RANK)
     }
@@ -190,9 +205,7 @@ impl TableRanking {
     /// The `max_wait` of the repo `slug`. `None` when it is `"0"`.
     pub fn max_wait_of(&self, slug: Option<&str>) -> Option<Duration> {
         let set = self
-            .repo(slug)
-            .and_then(|repo| repo.max_wait.as_deref())
-            .or(self.global.max_wait.as_deref())
+            .setting(slug, |table| table.max_wait.as_deref())
             .unwrap_or(DEFAULT_MAX_WAIT);
         parse_max_wait(set).ok().flatten()
     }
@@ -288,6 +301,13 @@ pub fn ticket_run(item: &RunkonItem) -> Option<&str> {
     }
 }
 
+/// The run whose steps say whether `item`'s PR is open: its ticket run, when the item doesn't
+/// show a PR itself ([`has_pr`]). The one rule for which items need that read, shared by the
+/// host's per-poll read and [`stage_of`].
+pub fn pr_read_run(item: &RunkonItem) -> Option<&str> {
+    ticket_run(item).filter(|_| !has_pr(&item.payload))
+}
+
 /// Whether the run `run_id` opened its PR: its `push-and-pr` step completed. A pipeline whose
 /// ticket run names that step otherwise ranks the run as `implement` until it ends.
 pub fn pr_opened(conn: &Connection, run_id: &str) -> Result<bool> {
@@ -305,9 +325,9 @@ pub fn stage_of(conn: &Connection, item: &RunkonItem) -> Result<Option<RankKey>>
     let Some(phase) = item.next_phase() else {
         return Ok(None);
     };
-    let pr_open = match ticket_run(item) {
-        Some(run) if phase.as_str() == RUN_PHASE && !has_pr(&item.payload) => pr_opened(conn, run)?,
-        _ => false,
+    let pr_open = match pr_read_run(item) {
+        Some(run) => pr_opened(conn, run)?,
+        None => false,
     };
     Ok(Some(rank_key(phase, &item.payload, pr_open)))
 }
@@ -471,5 +491,41 @@ mod tests {
         .unwrap();
         assert!(pr_opened(&conn, "run1").unwrap());
         assert!(!pr_opened(&conn, "run2").unwrap());
+    }
+
+    #[test]
+    fn the_keys_of_a_priority_table_come_from_the_rank_keys() {
+        let keys = PriorityConfig::keys();
+        assert_eq!(keys.len(), RankKey::ALL.len() + 1);
+        assert!(keys.contains(&MAX_WAIT_KEY));
+        for key in RankKey::ALL {
+            assert!(keys.contains(&key.as_str()));
+            assert_eq!(RankKey::parse(key.as_str()), Some(key));
+        }
+        assert_eq!(RankKey::parse("max_wait"), None);
+        assert_eq!(RankKey::parse("nope"), None);
+    }
+
+    #[test]
+    fn a_repo_max_wait_wins_over_a_global_rank_setting_independently() {
+        let mut repos = HashMap::new();
+        repos.insert(
+            "a".to_string(),
+            PriorityConfig {
+                max_wait: Some("5m".into()),
+                ..Default::default()
+            },
+        );
+        let ranking = TableRanking {
+            global: PriorityConfig {
+                review: Some(7),
+                max_wait: Some("1h".into()),
+                ..Default::default()
+            },
+            repos,
+        };
+        assert_eq!(ranking.rank_of(Some("a"), RankKey::Review), 7);
+        assert_eq!(ranking.max_wait_of(Some("a")), Some(Duration::minutes(5)));
+        assert_eq!(ranking.max_wait_of(Some("b")), Some(Duration::hours(1)));
     }
 }
