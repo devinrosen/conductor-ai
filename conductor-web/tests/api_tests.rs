@@ -1362,6 +1362,36 @@ async fn contract_queue_empty_without_a_runner() {
 }
 
 #[tokio::test]
+async fn contract_queue_report_is_cores() {
+    let server = TestServer::spawn(|conn| {
+        conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/queue-report");
+        let queued = utc("2026-01-10T10:00:00Z");
+        queue::insert_merged_ticket(conn, "r1", "7", "release/1.2.0", queued);
+    })
+    .await;
+    let url = |query: &str| format!("{}/api/queue/report?{query}", server.base);
+
+    let (status, body) = get_json(url("milestone=1.2.0&repo=alpha")).await;
+    assert_eq!(status, 200, "{body}");
+    // It is merged, so the time of the call changes nothing.
+    let (config, now) = (Config::default(), chrono::Utc::now());
+    let core = queue::milestone_report(&server.conn(), &config, "alpha", "1.2.0", now).unwrap();
+    assert_eq!(body, serde_json::to_value(core.unwrap()).unwrap());
+    assert_eq!(body["chain"], json!(["7"]));
+
+    for (query, names) in [
+        ("milestone=9.9.9&repo=alpha", "release/9.9.9"),
+        ("milestone=1.2.0&repo=nope", "nope"),
+    ] {
+        let (status, body) = get_json(url(query)).await;
+        assert_eq!(status, 404, "{query}: {body}");
+        assert!(body["error"].as_str().unwrap().contains(names), "{body}");
+    }
+    let missing = reqwest::get(url("repo=alpha")).await.unwrap();
+    assert_eq!(missing.status(), 400);
+}
+
+#[tokio::test]
 async fn contract_queue_shows_a_stopped_runners_hold() {
     let server = TestServer::spawn(|conn| {
         queue::seed_usage_hold(conn, utc("2026-01-01T05:00:00Z"), "the window is full");
@@ -2310,6 +2340,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/repos/{id}/sessions"),
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
+    ("get", "/api/queue/report"),
     ("post", "/api/queue/{item_id}/retry"),
     ("post", "/api/queue/{item_id}/move"),
     ("post", "/api/queue/pause"),

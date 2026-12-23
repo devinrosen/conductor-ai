@@ -373,6 +373,23 @@ pub enum QueueCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show how long a milestone took and where the time went: how long its runs were going,
+    /// working and waiting, the stretches with nothing running and why, each ticket's times, and
+    /// the chain of tickets that set the end. Reads only the database
+    #[command(
+        after_help = "JSON (--json), with every length in milliseconds and null for an absent value:\n  milestone, repo\n  wall_ms              first ticket queued to last merge, or to now while none is merged\n  running_ms           time with any run going; runs that overlap count once\n  waits_ms             waits by kind, which can overlap: gate (a person), pool, external (CI),\n                       usage (a usage limit), stopped (a failed run until its resume)\n  pool_waits_recorded  all, some or none; waits_ms.pool is null unless all\n  active_ms            running_ms less the time in which the runs only waited\n  idle                 stretches with nothing running: from, to, label, item (the ticket)\n  tickets              ticket, queued_at, started_at, merged_at, working_ms\n  chain                the tickets that set the end, first to last"
+    )]
+    Report {
+        /// The milestone, such as 0.42.0: the tickets whose base is release/<milestone>
+        #[arg(long, value_name = "X.Y.Z")]
+        milestone: String,
+        /// Repo slug [default: the repo of the current directory]
+        #[arg(long, value_name = "SLUG")]
+        repo: Option<String>,
+        /// Print the report as JSON (its fields are below)
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove tickets from the queue (refused while a run, gate or merge is in flight)
     Remove {
         /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id

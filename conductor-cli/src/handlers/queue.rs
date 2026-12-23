@@ -18,7 +18,7 @@ use conductor_core::usage::ClaudeProber;
 
 use crate::color::{self, Painter};
 use crate::commands::{PoolCommands, QueueCommands};
-use crate::helpers::truncate_str;
+use crate::helpers::{repo_for_dir, truncate_str};
 use crate::queue_host::{start_runner, stop_message};
 use crate::queue_launcher::CliQueueLauncher;
 
@@ -104,6 +104,25 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
                 std::process::exit(code);
+            }
+        }
+        QueueCommands::Report {
+            milestone,
+            repo,
+            json,
+        } => {
+            let repo = match repo {
+                Some(slug) => slug,
+                None => repo_for_dir(conn, config, &std::env::current_dir()?)?
+                    .map(|repo| repo.slug)
+                    .context("the current directory is in no registered repo; pass --repo <slug>")?,
+            };
+            let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
+                .with_context(|| queue::nothing_to_report(&repo, &milestone))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", queue::format_report(&report));
             }
         }
         QueueCommands::Remove { tickets } => {
