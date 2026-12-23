@@ -1309,6 +1309,8 @@ impl AppState {
     /// Called on each tick: clears `status_message` (and `status_message_at`) if
     /// the message has been visible for longer than `timeout`. Returns whether it
     /// cleared a message.
+    // The only caller is in `app`, which the library target leaves out (see `lib.rs`).
+    #[allow(dead_code)]
     pub(crate) fn tick_status_message(&mut self, timeout: Duration) -> bool {
         if self
             .status_message_at
