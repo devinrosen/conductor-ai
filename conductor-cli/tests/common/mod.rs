@@ -22,6 +22,8 @@ const PASSTHROUGH: &[&str] = &[
     "TMPDIR",
     // Coverage runs (`cargo llvm-cov`) need the child binary's profile output.
     "LLVM_PROFILE_FILE",
+    // The query plan check records the SQL of the child binary too.
+    "CONDUCTOR_SQL_RECORD_DIR",
 ];
 
 /// Clear `cmd`'s environment and set the fixed test environment: `PATH` is

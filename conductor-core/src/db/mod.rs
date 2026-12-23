@@ -1,4 +1,7 @@
 pub mod migrations;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod query_plan;
+pub(crate) mod record;
 pub mod seed;
 pub(crate) mod trace;
 
@@ -51,6 +54,7 @@ pub fn open_database(path: &Path) -> Result<Connection> {
     trace::install(&mut conn);
     configure_connection(&conn, BUSY_TIMEOUT)?;
     migrations::run(&conn)?;
+    record::install(&mut conn);
     Ok(conn)
 }
 
@@ -103,6 +107,7 @@ fn open_read_only(path: &Path, busy_timeout: Duration) -> Result<(Connection, i6
     let version = migrations::read_schema_version(&conn)?;
     migrations::check_not_newer(version)?;
     migrations::check_runkon_not_newer(&conn)?;
+    record::install(&mut conn);
     Ok((conn, version))
 }
 
@@ -147,6 +152,7 @@ fn open_compat(
     }
     configure_connection(&conn, busy_timeout)?;
     migrations::run_compat(&conn)?;
+    record::install(&mut conn);
     Ok(conn)
 }
 

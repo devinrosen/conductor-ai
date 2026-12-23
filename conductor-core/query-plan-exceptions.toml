@@ -1,0 +1,77 @@
+# Statements whose query plan fails the check (docs/development.md, "Query plan check") and stays
+# as it is for now, each with the reason. Fix a query rather than add it here: a `+` before the
+# broad column is often enough.
+#
+# A statement counts by its shape: the whitespace, the values and the number of entries in an
+# `IN` list don't matter. The check's report prints an entry ready to paste. On a full run, an
+# entry that matches no recorded statement is an error.
+
+[[exception]]
+reason = """agent_runs has no index that starts with status or runtime and covers every run (notify/session_idle.rs, due_idle_candidates). An index on (status) would do."""
+statement = """
+SELECT id, idle_since FROM agent_runs WHERE runtime = ?1 AND status = 'idle' AND idle_since IS NOT NULL ORDER BY idle_since, id"""
+
+[[exception]]
+reason = """agent_runs has no index on ended_at. The usage rate (usage/rate.rs, load_run_costs) needs the costs of the last days: an index on (ended_at) would do."""
+statement = """
+SELECT a.started_at, a.ended_at, a.cost_usd FROM agent_runs a WHERE a.cost_usd IS NOT NULL AND a.ended_at IS NOT NULL AND a.ended_at >= ?1 AND NOT EXISTS (SELECT 1 FROM workflow_runs wr_x WHERE wr_x.parent_run_id = a.id)"""
+
+[[exception]]
+reason = """The totals of every ticket (agent/manager/aggregation.rs, totals_by_ticket_all) sum all completed agent runs. Reading fewer needs totals kept per ticket."""
+statement = """
+SELECT w.ticket_id, COUNT(*) AS total_runs, COALESCE(SUM(a.cost_usd), 0.0) AS total_cost, COALESCE(SUM(a.num_turns), 0) AS total_turns, COALESCE(SUM(a.duration_ms), 0) AS total_duration_ms, COALESCE(SUM(a.input_tokens), 0) AS total_input_tokens, COALESCE(SUM(a.output_tokens), 0) AS total_output_tokens, COALESCE(SUM(a.cache_read_input_tokens), 0) AS total_cache_read_tokens, COALESCE(SUM(a.cache_creation_input_tokens), 0) AS total_cache_creation_tokens FROM agent_runs a JOIN worktrees w ON a.worktree_id = w.id WHERE w.ticket_id IS NOT NULL AND a.status = 'completed' AND NOT EXISTS (SELECT 1 FROM workflow_runs wr_x WHERE wr_x.parent_run_id = a.id) GROUP BY w.ticket_id"""
+
+[[exception]]
+reason = """agent_runs has no index that starts with status and covers every run (agent/manager/aggregation.rs, active_run_counts_by_repo). An index on (status) would do."""
+statement = """
+SELECT w.repo_id, a.status, COUNT(*) AS cnt FROM agent_runs a JOIN worktrees w ON w.id = a.worktree_id WHERE a.status IN ('running', 'waiting_for_feedback', 'idle') GROUP BY w.repo_id, a.status"""
+
+[[exception]]
+reason = """The latest agent run of every worktree (agent/manager/queries.rs, latest_runs_by_worktree) reads the index on (worktree_id, started_at) whole. Starting from the worktrees table would avoid it."""
+statement = """
+SELECT a.id, a.worktree_id, a.repo_id, a.session_id, a.prompt, a.status, a.result_text, a.cost_usd, a.num_turns, a.duration_ms, a.started_at, a.ended_at, a.log_file, a.model, a.plan, a.parent_run_id, a.input_tokens, a.output_tokens, a.cache_read_input_tokens, a.cache_creation_input_tokens, a.bot_name, a.subprocess_pid, COALESCE(a.runtime, 'claude') AS runtime, a.idle_since, a.subprocess_started_at, COALESCE(a.usage_estimated, 0) AS usage_estimated FROM agent_runs a INNER JOIN ( SELECT worktree_id, MAX(started_at) AS max_started FROM agent_runs WHERE NOT EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.parent_run_id = agent_runs.id AND wr.dry_run = 1) GROUP BY worktree_id ) latest ON a.worktree_id = latest.worktree_id AND a.started_at = latest.max_started WHERE NOT EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.parent_run_id = a.id AND wr.dry_run = 1)"""
+
+[[exception]]
+reason = """The list of all agent runs, newest first (agent/manager/queries.rs, list_agent_runs without a filter). agent_runs has no index on started_at."""
+statement = """
+SELECT id, worktree_id, repo_id, session_id, prompt, status, result_text, cost_usd, num_turns, duration_ms, started_at, ended_at, log_file, model, plan, parent_run_id, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, bot_name, subprocess_pid, COALESCE(runtime, 'claude') AS runtime, idle_since, subprocess_started_at, COALESCE(usage_estimated, 0) AS usage_estimated FROM agent_runs WHERE NOT EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.parent_run_id = agent_runs.id AND wr.dry_run = 1) ORDER BY started_at DESC LIMIT ? OFFSET ?"""
+
+[[exception]]
+reason = """The reaper of runs that never started (agent/manager/orphans.rs, fail_runs_that_never_started) reads the ended agent runs into a list. Looking up each pending run's parent instead would avoid it."""
+statement = """
+UPDATE workflow_runs SET status = 'failed', ended_at = :now, blocked_on = NULL, error = :error WHERE status = 'pending' AND datetime(started_at) <= datetime('now', '-' || :mins || ' minutes') AND id NOT IN (SELECT value FROM json_each(:queued)) AND parent_run_id NOT IN ( SELECT id FROM agent_runs WHERE status IN ('failed', 'completed', 'cancelled') ) AND ((workflow_runs.lease_until IS NULL OR datetime(workflow_runs.lease_until) <= datetime('now')) AND workflow_runs.owner_token IS NULL AND workflow_runs.status <> 'needs_resume' AND NOT (workflow_runs.status = 'waiting' AND COALESCE( CASE WHEN json_valid(workflow_runs.blocked_on) THEN json_extract(workflow_runs.blocked_on, '$.type') END = 'resource', 0)))"""
+
+[[exception]]
+reason = """The reaper of runs whose agent run ended (agent/manager/orphans.rs, reap_workflow_runs_with_dead_parent) reads the ended agent runs into a list. Looking up each live run's parent instead would avoid it."""
+statement = """
+UPDATE workflow_runs SET status = 'failed', ended_at = :ended_at, blocked_on = NULL, error = :error WHERE status IN ('running', 'waiting', 'pending') AND parent_run_id IS NOT NULL AND parent_run_id IN ( SELECT id FROM agent_runs WHERE status IN ('failed', 'completed', 'cancelled') ) AND ((workflow_runs.lease_until IS NULL OR datetime(workflow_runs.lease_until) <= datetime('now')) AND workflow_runs.owner_token IS NULL AND workflow_runs.status <> 'needs_resume' AND NOT (workflow_runs.status = 'waiting' AND COALESCE( CASE WHEN json_valid(workflow_runs.blocked_on) THEN json_extract(workflow_runs.blocked_on, '$.type') END = 'resource', 0)))"""
+
+[[exception]]
+reason = """The reaper of runs whose agent run ended (agent/manager/orphans.rs, reap_workflow_runs_with_dead_parent) reads the ended agent runs into a list. Looking up each live run's parent instead would avoid it. This is its form right after the machine wakes."""
+statement = """
+UPDATE workflow_runs SET status = 'failed', ended_at = :ended_at, blocked_on = NULL, error = :error WHERE status IN ('running', 'waiting', 'pending') AND parent_run_id IS NOT NULL AND parent_run_id IN ( SELECT id FROM agent_runs WHERE status IN ('failed', 'completed', 'cancelled') ) AND ((workflow_runs.lease_until IS NULL) AND workflow_runs.owner_token IS NULL AND workflow_runs.status <> 'needs_resume' AND NOT (workflow_runs.status = 'waiting' AND COALESCE( CASE WHEN json_valid(workflow_runs.blocked_on) THEN json_extract(workflow_runs.blocked_on, '$.type') END = 'resource', 0)))"""
+
+[[exception]]
+reason = """Every session taken over from a headless run (session/takeover.rs, takeover_links). An index on agent_runs (runtime) or a limit on their age would do."""
+statement = """
+SELECT i.id, i.parent_run_id, i.status, (SELECT MAX(s.step_name) FROM workflow_run_steps s WHERE s.child_run_id = i.parent_run_id) FROM agent_runs i WHERE i.runtime = ?1 AND i.parent_run_id IS NOT NULL ORDER BY i.started_at, i.id"""
+
+[[exception]]
+reason = """The newest runs of every repo (workflow/manager/queries.rs, list_all_workflow_runs). workflow_runs has no index on started_at."""
+statement = """
+SELECT workflow_runs.* FROM workflow_runs LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id WHERE (workflow_runs.worktree_id IS NULL OR worktrees.status = 'active') AND workflow_runs.dry_run = 0 ORDER BY workflow_runs.started_at DESC LIMIT :limit"""
+
+[[exception]]
+reason = """A run belongs to a repo by its own repo_id or by its worktree's (workflow/manager/queries.rs, list_workflow_runs_for_repo), and SQLite can't search for an OR over two tables. A UNION of the two searches would avoid it."""
+statement = """
+SELECT DISTINCT workflow_runs.* FROM workflow_runs LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id WHERE (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id) AND workflow_runs.dry_run = 0 ORDER BY workflow_runs.started_at DESC LIMIT :limit"""
+
+[[exception]]
+reason = """runkon-flow's SQL (cancelling a run fails its waiting steps): it can only be fixed there. Few steps wait at a time."""
+statement = """
+UPDATE workflow_run_steps SET status = 'failed', step_error = 'cancelled', ended_at = :now WHERE workflow_run_id = :id AND status = 'waiting'"""
+
+[[exception]]
+reason = """runkon-flow's SQL (the gates a run waits for): it can only be fixed there. Few steps wait at a time."""
+statement = """
+SELECT id, workflow_run_id, step_name, role, can_commit, condition_expr, status, child_run_id, position, started_at, ended_at, result_text, condition_met, iteration, parallel_group_id, context_out, markers_out, retry_count, gate_type, gate_prompt, gate_timeout, gate_approved_by, gate_approved_at, gate_feedback, structured_output, output_file, gate_options, gate_selections, fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, progress, last_output_at, script_file, script_layer FROM workflow_run_steps WHERE workflow_run_id = ?1 AND status = 'waiting' AND gate_type IS NOT NULL"""

@@ -190,7 +190,7 @@ fn append(cfg: &TraceConfig, kind: &str, dur: Duration, sql: &str) {
     }
 }
 
-fn on_profile(sql: &str, dur: Duration) {
+pub(super) fn on_profile(sql: &str, dur: Duration) {
     let Some(cfg) = config().as_ref() else {
         return;
     };

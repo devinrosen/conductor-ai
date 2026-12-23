@@ -410,10 +410,11 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
     let Some(since) = since.and_then(parse_time) else {
         return Ok(true);
     };
+    // `+workflow_name`: look the runs up by id, not by the workflow's name (#4339).
     let mut stmt = conn.prepare(&format!(
         "{RUN_TREE_CTE}
          SELECT started_at FROM workflow_runs \
-         WHERE workflow_name = :wf AND id IN (SELECT id FROM tree)"
+         WHERE +workflow_name = :wf AND id IN (SELECT id FROM tree)"
     ))?;
     let rows = stmt.query_map(
         named_params! { ":root": root_run_id, ":wf": REVIEW_WORKFLOW },

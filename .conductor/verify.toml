@@ -57,3 +57,16 @@ probe_copy = ["target"]
 [[test_when]]
 paths = ["**"]
 run = "scripts/check-private-names.sh"
+
+# The query plan check (#4340) runs the whole suite a second time with its SQL recorded, so verify
+# runs it only when the check itself or its exceptions change. CI runs it for every PR.
+[[test_when]]
+paths = [
+  "conductor-core/src/db/record.rs",
+  "conductor-core/src/db/query_plan/**",
+  "conductor-core/src/bin/check_query_plans.rs",
+  "conductor-core/query-plan-exceptions.toml",
+  "scripts/check-query-plans.sh",
+]
+run = "scripts/check-query-plans.sh"
+reader = "cargo"

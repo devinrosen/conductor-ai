@@ -99,9 +99,10 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 |---|---|
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
-| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact; with no crate selected it uploads nothing and the halves skip |
-| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit) |
-| **Test** | the required check: passes only when Detect Changes and Test Build succeeded and the two halves succeeded or were skipped |
+| **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the halves skip |
+| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); records the SQL the tests run and uploads it as `sql-records-N` |
+| **Query Plans** | `check-query-plans` over the SQL both halves recorded ([Query plan check](#query-plan-check)); skipped when a half fails. Not a required check of its own: Test waits for it |
+| **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and the two halves and Query Plans succeeded or were skipped |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
 | **Pipeline Scripts** | `.conductor/tests/run.sh` (every file; verify runs only the affected ones), after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
@@ -218,6 +219,44 @@ slow-timeout = { period = "60s", terminate-after = 8 }  # 8 minutes
 ```
 
 A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run.
+
+## Query plan check
+
+A query can look right and still read a whole table, and only `EXPLAIN QUERY PLAN` shows it ([#4339](https://github.com/devinrosen/conductor-ai/issues/4339)). So the check explains every SQL statement the tests run, on an empty database made by the migrations. That database has no statistics, as real ones have none.
+
+```bash
+scripts/check-query-plans.sh                     # the whole suite, as CI does when every crate is tested
+scripts/check-query-plans.sh -p conductor-core   # only the SQL of one crate's tests
+```
+
+CI runs it for every PR that runs tests, in the Query Plans job. Verify runs it only when the check or its exceptions change, because it runs the suite a second time.
+
+**What fails.** The big tables are `workflow_runs`, `workflow_run_steps`, `agent_runs` and `agent_run_events`. A statement fails when its plan
+
+- reads a big table or one of its indexes whole (`SCAN`, or an automatic index), or
+- searches one only by a column with few different values (`status`, `gate_type`, `runtime`, `workflow_name`), although the statement gives ids of that table or of its run. The check finds this out by explaining the statement again without the indexes on those columns.
+
+It also fails when a statement names a big table and SQLite can't explain it. The tables and the columns are lists in `conductor-core/src/db/query_plan/rules.rs`.
+
+**Reading the report.** Each failure starts with `error: query plan:` and gives the table, the statement, the plan and what to do:
+
+- **Rewrite it.** A `+` before the broad column (`+status = 'completed'`) keeps SQLite off that column's index, and the result is the same.
+- **Add an index.** That is a migration, so it gets a ticket of its own, and the statement an exception until then.
+- **Add an exception.** Paste the entry the report prints into `conductor-core/query-plan-exceptions.toml` and fill in the reason: why the plan is acceptable, or what a fix needs.
+
+Statements that differ only in whitespace, values, placeholders or the length of an `IN` list count as one. An `IN` list of placeholders is also explained with 1 and 25 entries, because the number can change the plan.
+
+**Full and partial runs.** When all four crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The last line of the report gives the counts. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
+
+**Recording.** With `CONDUCTOR_SQL_RECORD_DIR=<absolute folder>` set, each process writes the distinct statements of conductor's connections to a file of its own there, without the bound values. Without the variable nothing is installed or written.
+
+**What it doesn't see:**
+
+- SQL that no test runs.
+- SQL on connections that the runkon crates open themselves. Theirs on conductor's connections is checked, and needs an exception, because it can't be fixed here.
+- SQL that only test code writes. Tests count rows and scan tables freely, so a failing statement is left out when its text is in a string literal of test code and in none of conductor's code. An unclear case counts as conductor's.
+- What triggers and foreign key actions run, which `EXPLAIN QUERY PLAN` doesn't show.
+- How much data there is: a scan that is fast on your machine still fails.
 
 ## Pipeline changes
 
