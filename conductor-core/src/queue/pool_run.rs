@@ -369,7 +369,9 @@ fn label(
 fn shown_command(command: &[String]) -> String {
     let program = command.first().map(String::as_str).unwrap_or_default();
     let program = program.rsplit('/').next().unwrap_or(program);
-    let mut chars = program.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut chars = program
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c });
     let shown: String = chars.by_ref().take(LABEL_COMMAND_CHARS).collect();
     if chars.next().is_some() {
         format!("{shown}…")

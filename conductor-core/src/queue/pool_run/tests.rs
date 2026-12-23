@@ -332,10 +332,7 @@ fn the_label_says_what_runs_and_for_whom() {
         other => panic!("{other:?}"),
     };
     assert_eq!(label(&caller(None)), "ui-test.sh (pid 4242)");
-    assert_eq!(
-        label(&caller(Some("no-such-run"))),
-        "ui-test.sh (pid 4242)"
-    );
+    assert_eq!(label(&caller(Some("no-such-run"))), "ui-test.sh (pid 4242)");
     assert_eq!(
         label(&caller(Some("by-hand"))),
         "ui-test.sh (ticket-to-pr at implement)"
@@ -360,12 +357,23 @@ fn the_label_says_what_runs_and_for_whom() {
 fn a_label_shows_the_program_and_no_arguments() {
     let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        shown_command(&words(&["./test.sh", "--token", "abc123", "PASSWORD=hunter2"])),
+        shown_command(&words(&[
+            "./test.sh",
+            "--token",
+            "abc123",
+            "PASSWORD=hunter2"
+        ])),
         "test.sh"
     );
-    assert_eq!(shown_command(&words(&["/opt/bin/sh", "-c", "echo secret"])), "sh");
-    assert_eq!(shown_command(&words(&["a
-b	c"])), "a b c");
+    assert_eq!(
+        shown_command(&words(&["/opt/bin/sh", "-c", "echo secret"])),
+        "sh"
+    );
+    assert_eq!(
+        shown_command(&words(&["a
+b	c"])),
+        "a b c"
+    );
     let exact = "é".repeat(LABEL_COMMAND_CHARS);
     assert_eq!(shown_command(&words(&[&exact])), exact);
     let long = shown_command(&words(&[&format!("{exact}x")]));
