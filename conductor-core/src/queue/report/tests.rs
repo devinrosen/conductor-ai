@@ -1,0 +1,651 @@
+use rusqlite::params;
+use serde_json::json;
+
+use super::*;
+use crate::queue::{
+    edit_item, insert_attempt, insert_hold_log, insert_item_on_base, insert_merged_ticket,
+    insert_queue_run, use_prepare_phase,
+};
+use crate::test_helpers::{
+    create_test_conn, insert_blocks_edge, insert_test_repo, insert_test_wf_run, insert_test_wf_step,
+};
+
+const BASE: &str = "release/1.2.0";
+
+/// `secs` seconds after 2026-01-10 10:00 UTC.
+fn at_secs(secs: i64) -> DateTime<Utc> {
+    "2026-01-10T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::seconds(secs)
+}
+
+/// `min` minutes after 2026-01-10 10:00 UTC.
+fn at(min: i64) -> DateTime<Utc> {
+    at_secs(min * 60)
+}
+
+fn minutes(min: i64) -> i64 {
+    min * 60_000
+}
+
+/// A database with the repo `alpha`, whose pool waits are recorded since `since`.
+fn db(since: DateTime<Utc>) -> Connection {
+    let conn = create_test_conn();
+    insert_test_repo(&conn, "r1", "alpha", "/nonexistent/alpha");
+    let since = since.format("%Y-%m-%d %H:%M:%S").to_string();
+    let changed = conn
+        .execute(
+            "UPDATE runkon_flow_schema_versions SET applied_at = ?1 WHERE version = 9",
+            [since],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    conn
+}
+
+fn report_at(conn: &Connection, now: DateTime<Utc>) -> Option<QueueReport> {
+    milestone_report(conn, &Config::default(), "alpha", "1.2.0", now).unwrap()
+}
+
+/// A step row of `run` from minute `from` to `to`.
+fn step(conn: &Connection, run: &str, name: &str, role: &str, status: &str, from: i64, to: i64) {
+    let id = format!("{run}-{name}");
+    let started = at(from).to_rfc3339();
+    insert_test_wf_step(
+        conn, &id, run, name, role, status, from, &started, None, None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET ended_at = ?2 WHERE id = ?1",
+        params![id, at(to).to_rfc3339()],
+    )
+    .unwrap();
+}
+
+fn works(conn: &Connection, run: &str, name: &str, from: i64, to: i64) {
+    step(conn, run, name, "actor", "completed", from, to);
+}
+
+fn gate(conn: &Connection, run: &str, gate_type: &str, from: i64, to: i64) {
+    step(conn, run, gate_type, "gate", "completed", from, to);
+    conn.execute(
+        "UPDATE workflow_run_steps SET gate_type = ?2 WHERE id = ?1",
+        [format!("{run}-{gate_type}").as_str(), gate_type],
+    )
+    .unwrap();
+}
+
+fn wait(conn: &Connection, run: &str, kind: &str, detail: &str, from: i64, to: i64) {
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, kind, detail, started_at, ended_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            crate::new_id(),
+            run,
+            kind,
+            detail,
+            at(from).to_rfc3339(),
+            at(to).to_rfc3339()
+        ],
+    )
+    .unwrap();
+}
+
+fn usage_wait(conn: &Connection, run: &str, from: i64, to: i64) {
+    use crate::workflow::run_figures::{close_usage_waits, open_usage_wait};
+    open_usage_wait(conn, run, &at(from).to_rfc3339()).unwrap();
+    close_usage_waits(conn, run, &at(to).to_rfc3339()).unwrap();
+}
+
+/// A run of the queue for the ticket `label` from minute `from` to `to`.
+#[allow(clippy::too_many_arguments)]
+fn run(
+    conn: &Connection,
+    id: &str,
+    label: &str,
+    ticket: &str,
+    workflow: &str,
+    status: &str,
+    from: i64,
+    to: i64,
+) {
+    let worktree = format!("wt-{label}");
+    let (from, to) = (at(from), Some(at(to)));
+    insert_queue_run(conn, id, &worktree, ticket, workflow, status, from, to);
+}
+
+/// A milestone of four tickets, in minutes:
+///
+/// ```text
+/// 0    5         20      35         50 52  60      70  80    85   90   100 110 120 130
+///      #1 run------------|          |#1 p| |#1 p,m|    |#2 m (stopped 85-90)|   |#3 r|#3 m|
+///                #2 run-------------|
+///                           40-45: #4, which left the queue
+/// ```
+fn milestone() -> Connection {
+    let conn = db(at(-60));
+    let (one, t1) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    let (two, t2) = insert_item_on_base(&conn, "r1", "2", BASE, at(0));
+    let (three, t3) = insert_item_on_base(&conn, "r1", "3", BASE, at(2));
+    let (four, t4) = insert_item_on_base(&conn, "r1", "4", BASE, at(2));
+
+    // Its child run waits for a pool place while the run of #2 works for a part of the time.
+    run(&conn, "run-1", "1", &t1, "ticket-to-pr", "completed", 5, 35);
+    works(&conn, "run-1", "implement", 5, 15);
+    step(&conn, "run-1", "review", "workflow", "completed", 15, 30);
+    gate(&conn, "run-1", "human_approval", 30, 34);
+    works(&conn, "run-1", "push", 34, 35);
+    insert_test_wf_run(&conn, "child-1", "review-pr", "completed", None);
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'run-1', started_at = ?1, ended_at = ?2 \
+         WHERE id = 'child-1'",
+        [at(15).to_rfc3339(), at(30).to_rfc3339()],
+    )
+    .unwrap();
+    works(&conn, "child-1", "review-security", 15, 20);
+    wait(&conn, "child-1", "pool", "agent", 20, 25);
+    works(&conn, "child-1", "review-rust", 25, 30);
+
+    // An automatic gate and a recorded wait for an outside source overlap.
+    run(
+        &conn,
+        "run-2",
+        "2",
+        &t2,
+        "ticket-to-pr",
+        "completed",
+        20,
+        50,
+    );
+    works(&conn, "run-2", "implement", 20, 22);
+    gate(&conn, "run-2", "pr_checks", 36, 42);
+    wait(&conn, "run-2", "external", "ci", 40, 44);
+    works(&conn, "run-2", "verify", 44, 50);
+
+    // The item keeps only the second of its prepare runs.
+    run(
+        &conn,
+        "prepare-1a",
+        "1",
+        &t1,
+        "prepare-merge",
+        "failed",
+        50,
+        52,
+    );
+    step(&conn, "prepare-1a", "resolve", "actor", "failed", 50, 52);
+    run(
+        &conn,
+        "prepare-1b",
+        "1",
+        &t1,
+        "prepare-merge",
+        "completed",
+        60,
+        64,
+    );
+    works(&conn, "prepare-1b", "resolve", 60, 64);
+    run(
+        &conn,
+        "merge-1",
+        "1",
+        &t1,
+        "merge-prepared",
+        "completed",
+        64,
+        70,
+    );
+    works(&conn, "merge-1", "merge", 64, 70);
+
+    // It failed on a usage limit and was resumed.
+    run(
+        &conn,
+        "merge-2",
+        "2",
+        &t2,
+        "verify-and-merge",
+        "completed",
+        80,
+        100,
+    );
+    works(&conn, "merge-2", "checks", 80, 85);
+    wait(&conn, "merge-2", "stopped", "failed", 85, 90);
+    usage_wait(&conn, "merge-2", 85, 90);
+    works(&conn, "merge-2", "merge", 90, 100);
+
+    run(
+        &conn,
+        "run-3",
+        "3",
+        &t3,
+        "ticket-to-pr",
+        "completed",
+        110,
+        120,
+    );
+    works(&conn, "run-3", "implement", 110, 120);
+    run(
+        &conn,
+        "merge-3",
+        "3",
+        &t3,
+        "verify-and-merge",
+        "completed",
+        120,
+        130,
+    );
+    works(&conn, "merge-3", "merge", 120, 130);
+
+    run(
+        &conn,
+        "run-4",
+        "4",
+        &t4,
+        "ticket-to-pr",
+        "cancelled",
+        40,
+        45,
+    );
+    crate::queue::remove_item(&conn, &four).unwrap();
+    assert!(crate::queue::get_item(&conn, &four).is_err());
+
+    use_prepare_phase(&conn, &one).unwrap();
+    for (item, runs) in [
+        (&one, ("run-1", Some("prepare-1b"), "merge-1")),
+        (&two, ("run-2", None, "merge-2")),
+        (&three, ("run-3", None, "merge-3")),
+    ] {
+        edit_item(&conn, item, |item| {
+            item.state = QueueState::Merged;
+            item.workflow_run_id = Some(runs.0.to_string());
+            item.prepare_run_id = runs.1.map(str::to_string);
+            item.merge_run_id = Some(runs.2.to_string());
+        })
+        .unwrap();
+    }
+
+    insert_attempt(&conn, &three, at(3), Some("no\n  worktree"));
+    insert_hold_log(&conn, at_secs(70 * 60 + 30), at_secs(79 * 60 + 30));
+    // #1 merged only after #2 had started, so it didn't hold #2 up.
+    insert_blocks_edge(&conn, &t1, &t2);
+    insert_blocks_edge(&conn, &t1, &t3);
+    insert_blocks_edge(&conn, &t2, &t3);
+
+    // Not the milestone's: a ready check, a run a person started, and another base.
+    run(
+        &conn,
+        "check-1",
+        "1",
+        &t1,
+        CHECK_WORKFLOW,
+        "completed",
+        1,
+        4,
+    );
+    run(
+        &conn,
+        "by-hand",
+        "1",
+        &t1,
+        "iterate-pr",
+        "completed",
+        101,
+        105,
+    );
+    conn.execute(
+        "UPDATE workflow_runs SET started_by = 'outside' WHERE id = 'by-hand'",
+        [],
+    )
+    .unwrap();
+    insert_merged_ticket(&conn, "r1", "9", "release/1.3.0", at(50));
+    conn
+}
+
+#[test]
+fn a_milestone_with_a_known_answer() {
+    let conn = milestone();
+    let report = report_at(&conn, at(500)).unwrap();
+    let time = |min| at(min).to_rfc3339();
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        json!({
+            "milestone": "1.2.0",
+            "repo": "alpha",
+            "wall_ms": minutes(130),
+            "running_ms": minutes(97),
+            "waits_ms": {
+                "gate": minutes(4),
+                "pool": minutes(3),
+                "external": minutes(8),
+                "usage": minutes(5),
+                "stopped": minutes(5),
+            },
+            "pool_waits_recorded": "all",
+            "active_ms": minutes(77),
+            "idle": [
+                {"from": time(0), "to": time(5),
+                 "label": "#3 attempt failed: no worktree", "item": "3"},
+                {"from": time(52), "to": time(60),
+                 "label": "after #1 failed at resolve", "item": "1"},
+                {"from": time(70), "to": time(80), "label": "usage limit", "item": null},
+                {"from": time(100), "to": time(110), "label": "unknown", "item": null},
+            ],
+            "tickets": [
+                {"ticket": "1", "queued_at": time(0), "started_at": time(5),
+                 "merged_at": time(70), "working_ms": minutes(33)},
+                {"ticket": "2", "queued_at": time(0), "started_at": time(20),
+                 "merged_at": time(100), "working_ms": minutes(37)},
+                {"ticket": "3", "queued_at": time(2), "started_at": time(110),
+                 "merged_at": time(130), "working_ms": minutes(20)},
+                {"ticket": "4", "queued_at": null, "started_at": time(40),
+                 "merged_at": null, "working_ms": minutes(5)},
+            ],
+            "chain": ["2", "3"],
+        })
+    );
+}
+
+#[test]
+fn the_text_starts_with_a_one_line_summary() {
+    let text = format_report(&report_at(&milestone(), at(500)).unwrap());
+    assert_eq!(
+        text.lines().next().unwrap(),
+        "alpha 1.2.0: 2h10m from the first ticket queued to the last merge; runs going 1h37m, \
+         1h17m of it working; nothing running 33m00s"
+    );
+    for part in [
+        "  pool place             3m00s\n",
+        "  after #1 failed at resolve\n",
+        "Set the end: #2 -> #3",
+    ] {
+        assert!(text.contains(part), "no {part:?} in:\n{text}");
+    }
+    assert!(!text.contains("not recorded"), "{text}");
+}
+
+#[test]
+fn pool_waits_from_before_they_were_recorded_are_never_zero() {
+    for (since, recorded, text) in [
+        (at(5), "all", "3m00s"),
+        (at(6), "some", "not recorded for some runs"),
+        (at(120), "some", "not recorded for some runs"),
+        (at(121), "none", "not recorded"),
+    ] {
+        let conn = milestone();
+        conn.execute(
+            "UPDATE runkon_flow_schema_versions SET applied_at = ?1 WHERE version = 9",
+            [since.format("%Y-%m-%d %H:%M:%S").to_string()],
+        )
+        .unwrap();
+        let report = report_at(&conn, at(500)).unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["pool_waits_recorded"], recorded, "{since}");
+        let pool = if recorded == "all" {
+            json!(minutes(3))
+        } else {
+            json!(null)
+        };
+        assert_eq!(json["waits_ms"]["pool"], pool, "{since}");
+        let line = format!("  pool place             {text}\n");
+        assert!(format_report(&report).contains(&line), "{since}");
+    }
+    assert_eq!(pool_waits_recorded(None, &[at(0)]), PoolWaitsRecorded::None);
+    assert_eq!(pool_waits_recorded(None, &[]), PoolWaitsRecorded::All);
+}
+
+#[test]
+fn a_usage_hold_during_a_pool_wait_counts_as_usage() {
+    let conn = milestone();
+    insert_hold_log(&conn, at(23), at(24));
+    let waits = report_at(&conn, at(500)).unwrap().waits_ms;
+    assert_eq!((waits.pool, waits.usage), (Some(minutes(3)), minutes(6)));
+}
+
+fn iv(from: i64, to: i64) -> Interval {
+    Interval::new(at_secs(from), at_secs(to))
+}
+
+fn broken(id: &str, ended: i64) -> BrokenRun {
+    BrokenRun {
+        id: id.to_string(),
+        ticket: "7".to_string(),
+        status: WorkflowRunStatus::Failed,
+        ended: at_secs(ended),
+    }
+}
+
+fn attempt(ended: i64) -> EndedAttempt {
+    EndedAttempt {
+        ticket: "8".to_string(),
+        ended: at_secs(ended),
+        why: None,
+    }
+}
+
+#[test]
+fn the_first_label_rule_that_applies_counts() {
+    let stretch = iv(1000, 2000);
+    let runs = [broken("a", 990), broken("b", 1000), broken("c", 939)];
+    let attempts = [attempt(1100), attempt(1200), attempt(2001)];
+    let hold = [iv(900, 2100)];
+    assert_eq!(
+        idle_cause(stretch, &hold, &runs, &attempts),
+        IdleCause::UsageLimit
+    );
+    assert_eq!(
+        idle_cause(stretch, &[], &runs, &attempts),
+        IdleCause::Run(&runs[1])
+    );
+    // More than a minute before the stretch.
+    assert_eq!(
+        idle_cause(stretch, &[], &runs[2..], &attempts),
+        IdleCause::Attempt(&attempts[1])
+    );
+    assert_eq!(
+        idle_cause(stretch, &[], &[], &attempts[2..]),
+        IdleCause::Unknown
+    );
+}
+
+#[test]
+fn a_hold_covers_a_stretch_but_for_a_minute_at_each_end() {
+    let stretch = iv(1000, 2000);
+    assert!(covers(&[iv(1060, 1940)], stretch));
+    assert!(covers(&[iv(900, 1500), iv(1500, 2100)], stretch));
+    assert!(!covers(&[iv(1061, 2000)], stretch));
+    assert!(!covers(&[iv(1000, 1939)], stretch));
+    assert!(!covers(&[iv(1000, 1500), iv(1501, 2000)], stretch));
+    assert!(!covers(&[iv(0, 1000)], stretch));
+    assert!(!covers(&[], iv(1000, 1010)));
+}
+
+#[test]
+fn a_cancelled_run_is_labelled_with_its_last_started_step() {
+    let conn = db(at(-60));
+    let (item, ticket) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    run(
+        &conn,
+        "bare",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "cancelled",
+        0,
+        10,
+    );
+    run(
+        &conn,
+        "stepped",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "cancelled",
+        20,
+        30,
+    );
+    works(&conn, "stepped", "plan", 20, 25);
+    step(&conn, "stepped", "implement", "actor", "running", 25, 30);
+    insert_attempt(&conn, &item, at(45), None);
+    run(
+        &conn,
+        "last",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "completed",
+        40,
+        41,
+    );
+
+    let report = report_at(&conn, at(50)).unwrap();
+    let labels: Vec<&str> = report.idle.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "after #1 cancelled",
+            "after #1 cancelled at implement",
+            "#1 attempt expired"
+        ]
+    );
+}
+
+#[test]
+fn a_milestone_with_nothing_merged_lasts_until_now() {
+    let conn = db(at(-60));
+    let (_, ticket) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    insert_item_on_base(&conn, "r1", "2", BASE, at(1));
+    let worktree = "wt-1";
+    let workflow = "ticket-to-pr";
+    insert_queue_run(
+        &conn,
+        "live",
+        worktree,
+        &ticket,
+        workflow,
+        "running",
+        at(10),
+        None,
+    );
+
+    let report = report_at(&conn, at(30)).unwrap();
+    assert_eq!(report.wall_ms, minutes(30));
+    assert_eq!(report.running_ms, minutes(20));
+    assert!(report.chain.is_empty());
+    let second = &report.tickets[1];
+    assert_eq!(second.queued_at, Some(at(1).to_rfc3339()));
+    assert_eq!((&second.started_at, &second.merged_at), (&None, &None));
+    assert_eq!(second.working_ms, 0);
+    assert!(format_report(&report).contains("nothing merged yet"));
+}
+
+#[test]
+fn a_milestone_with_no_run_has_no_running_time() {
+    let conn = db(at(-60));
+    insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    let report = report_at(&conn, at(30)).unwrap();
+    assert_eq!((report.wall_ms, report.running_ms), (minutes(30), 0));
+    assert_eq!(report.pool_waits_recorded, PoolWaitsRecorded::All);
+    assert_eq!(report.idle.len(), 1);
+}
+
+#[test]
+fn only_the_repos_own_milestone_counts() {
+    let conn = db(at(-60));
+    insert_test_repo(&conn, "r2", "beta", "/nonexistent/beta");
+    insert_merged_ticket(&conn, "r2", "21", BASE, at(0));
+    assert_eq!(report_at(&conn, at(500)), None);
+
+    insert_merged_ticket(&conn, "r1", "11", BASE, at(0));
+    let report = report_at(&conn, at(500)).unwrap();
+    assert_eq!(report.tickets.len(), 1);
+    assert_eq!(report.tickets[0].ticket, "11");
+
+    let config = Config::default();
+    let report = |repo, milestone| milestone_report(&conn, &config, repo, milestone, at(500));
+    assert_eq!(report("alpha", "9.9.9").unwrap(), None);
+    assert!(matches!(
+        report("gamma", "1.2.0"),
+        Err(ConductorError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        report("alpha", " "),
+        Err(ConductorError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn a_run_from_before_its_starter_was_kept_counts_for_a_queued_ticket() {
+    let conn = db(at(-60));
+    let (_, one) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
+    let (removed, two) = insert_item_on_base(&conn, "r1", "2", BASE, at(0));
+    crate::queue::remove_item(&conn, &removed).unwrap();
+    run(
+        &conn,
+        "old-1",
+        "1",
+        &one,
+        "ticket-to-pr",
+        "completed",
+        0,
+        10,
+    );
+    run(
+        &conn,
+        "old-2",
+        "2",
+        &two,
+        "ticket-to-pr",
+        "completed",
+        10,
+        20,
+    );
+    conn.execute("UPDATE workflow_runs SET started_by = NULL", [])
+        .unwrap();
+    let report = report_at(&conn, at(30)).unwrap();
+    assert_eq!(report.running_ms, minutes(10));
+    assert_eq!(report.tickets.len(), 1);
+}
+
+/// A ticket that started at minute `started` and merged at `merged`.
+fn ticket(id: &str, started: i64, merged: i64) -> Ticket {
+    Ticket {
+        id: format!("t{id}"),
+        source_id: id.to_string(),
+        started: Some(at(started)),
+        merged: Some(at(merged)),
+        ..Default::default()
+    }
+}
+
+fn edge(from: &str, to: &str) -> (String, String) {
+    (format!("t{from}"), format!("t{to}"))
+}
+
+#[test]
+fn the_chain_goes_back_through_the_blocker_merged_last() {
+    let tickets = [
+        ticket("4117", 40, 50),
+        ticket("4116", 0, 10),
+        ticket("4205", 20, 30),
+        ticket("4200", 0, 25),
+    ];
+    let blocks = [
+        edge("4116", "4205"),
+        edge("4205", "4117"),
+        edge("4200", "4117"),
+    ];
+    assert_eq!(chain(&tickets, &blocks), ["4116", "4205", "4117"]);
+    // Without its blocker the last ticket stands alone.
+    assert_eq!(chain(&tickets, &blocks[..1]), ["4117"]);
+}
+
+#[test]
+fn the_chain_stops_at_a_blocker_merged_after_the_start() {
+    let tickets = [ticket("1", 0, 21), ticket("2", 20, 30)];
+    assert_eq!(chain(&tickets, &[edge("1", "2")]), ["2"]);
+}
+
+#[test]
+fn a_cycle_of_blockers_ends_the_chain() {
+    // Nothing takes any time, so each is merged by the time the other starts.
+    let tickets = [ticket("1", 10, 10), ticket("2", 10, 10)];
+    let blocks = [edge("1", "2"), edge("2", "1")];
+    assert_eq!(chain(&tickets, &blocks), ["1", "2"]);
+}

@@ -3,10 +3,10 @@
 //! removing items stay with the CLI and MCP.
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::Json;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::{self, runner, QueueStatus, RetryAction, RetryRequest};
+use conductor_core::queue::{self, runner, QueueReport, QueueStatus, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
@@ -32,6 +32,52 @@ pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus
     let db_path = state.db_path.clone();
     let status = tokio::task::spawn_blocking(move || queue_status(&db_path, &config)).await??;
     Ok(Json(status))
+}
+
+/// Which milestone to report on.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct QueueReportQuery {
+    /// The milestone, such as `0.42.0`: the tickets whose base is `release/<milestone>`.
+    pub milestone: String,
+    /// The repo's slug.
+    pub repo: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/queue/report",
+    params(QueueReportQuery),
+    responses(
+        (status = 200, description = "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`", body = QueueReport),
+        (status = 400, description = "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "No repo has this slug, or the queue has no item and no run for the milestone", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "queue",
+)]
+/// Show how long a milestone took and where the time went.
+///
+/// How long its runs were going, working and waiting, the stretches with nothing running and why,
+/// each ticket's times, and the chain of tickets that set the end. Read from the database alone.
+/// Same as `conductor queue report --json`.
+pub async fn get_queue_report(
+    State(state): State<AppState>,
+    Query(query): Query<QueueReportQuery>,
+) -> Result<Json<QueueReport>, ApiError> {
+    let config = state.config.read().await.clone();
+    // Its own connection, as in `get_queue`.
+    let db_path = state.db_path.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<QueueReport, ApiError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        let QueueReportQuery { milestone, repo } = &query;
+        queue::milestone_report(&conn, &config, repo, milestone, chrono::Utc::now())?
+            .ok_or_else(|| ApiError::NotFound(queue::nothing_to_report(repo, milestone)))
+    })
+    .await??;
+    Ok(Json(report))
 }
 
 /// What a retry should do. Send an option of the item's `retry` in `/api/queue`.
