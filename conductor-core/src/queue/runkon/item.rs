@@ -44,7 +44,10 @@ pub const EXTERNAL_POOL: &str = "external";
 
 /// Whether `pool` is one of the queue's own pools, which `[queue.pools]` can't size.
 pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
-    matches!(pool.name(), AGENT_POOL | CHECK_POOL | MERGE_POOL | EXTERNAL_POOL)
+    matches!(
+        pool.name(),
+        AGENT_POOL | CHECK_POOL | MERGE_POOL | EXTERNAL_POOL
+    )
 }
 
 /// Why a setting can't name a pool `name`, if it can't.

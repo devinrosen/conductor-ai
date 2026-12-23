@@ -967,10 +967,7 @@ mod tests {
     #[test]
     fn the_external_pool_says_what_each_holder_waits_on() {
         let (_dir, conn) = pools_db();
-        for (run, step) in [
-            ("ONE", "wait-for-pr-checks"),
-            ("TWO", "my-deploy-wait"),
-        ] {
+        for (run, step) in [("ONE", "wait-for-pr-checks"), ("TWO", "my-deploy-wait")] {
             conductor_core::queue::give_step_an_external_place(&conn, run, step);
         }
         let ops = pools::open_pools_of(&conn).unwrap();
