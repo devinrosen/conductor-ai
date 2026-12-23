@@ -509,6 +509,12 @@ fn cancel_pending_usage_resume(
 /// must be stored before the agent is stopped (runkon/runkon#301). A run with no live lease
 /// has no engine that could retry, and none that would finish a `cancelling` run if this
 /// process died, so it goes straight to `cancelled`.
+///
+/// A running script step isn't stopped here: the engine that runs it owns the process. It reads
+/// the stored cancel (the run's or an ancestor's) about once a second, stops the script's process
+/// group (SIGTERM, then SIGKILL after 10 s) and then frees the step's pool place, so both happen
+/// shortly after this returns (runkon/runkon#429). With no live engine, nothing stops a script
+/// left behind.
 pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
     let run = super::queries::get_workflow_run(conn, run_id)?
         .ok_or_else(|| ConductorError::Workflow(format!("Workflow run not found: {run_id}")))?;
