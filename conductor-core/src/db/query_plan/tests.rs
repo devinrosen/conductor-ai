@@ -74,9 +74,18 @@ fn a_full_read_of_a_big_table_fails() {
         ("SELECT * FROM agent_run_events", "agent_run_events"),
         // Through a covering index.
         ("SELECT COUNT(*) FROM workflow_runs", "workflow_runs"),
-        ("SELECT s.role FROM workflow_run_steps AS s", "workflow_run_steps"),
-        ("SELECT s.role FROM repos r, workflow_run_steps s", "workflow_run_steps"),
-        ("UPDATE agent_runs SET model = 'x' WHERE model = 'y'", "agent_runs"),
+        (
+            "SELECT s.role FROM workflow_run_steps AS s",
+            "workflow_run_steps",
+        ),
+        (
+            "SELECT s.role FROM repos r, workflow_run_steps s",
+            "workflow_run_steps",
+        ),
+        (
+            "UPDATE agent_runs SET model = 'x' WHERE model = 'y'",
+            "agent_runs",
+        ),
         ("DELETE FROM agent_runs WHERE ended_at < ?1", "agent_runs"),
         (
             "INSERT INTO repos (id) SELECT id FROM workflow_runs WHERE model = ?",
@@ -88,7 +97,11 @@ fn a_full_read_of_a_big_table_fails() {
         ),
     ] {
         let found = problem(sql).unwrap_or_else(|| panic!("passes: {sql}"));
-        assert_eq!((found.table, found.reason), (table, Reason::FullRead), "{sql}");
+        assert_eq!(
+            (found.table, found.reason),
+            (table, Reason::FullRead),
+            "{sql}"
+        );
     }
 }
 
@@ -169,8 +182,14 @@ fn values_and_list_lengths_do_not_change_the_key() {
 
 #[test]
 fn another_shape_changes_the_key() {
-    assert_eq!(key("SELECT 1 WHERE +status = 'x'"), "SELECT ? WHERE +status = ?");
-    assert_ne!(key("SELECT 1 WHERE +status = 1"), key("SELECT 1 WHERE status = 1"));
+    assert_eq!(
+        key("SELECT 1 WHERE +status = 'x'"),
+        "SELECT ? WHERE +status = ?"
+    );
+    assert_ne!(
+        key("SELECT 1 WHERE +status = 1"),
+        key("SELECT 1 WHERE status = 1")
+    );
     assert_ne!(key("SELECT \"a\" FROM t"), key("SELECT \"b\" FROM t"));
     assert_ne!(
         key("INSERT INTO t VALUES (?, ?)"),
@@ -212,9 +231,11 @@ fn a_bad_exceptions_file_is_an_error() {
     let sql = "SELECT * FROM agent_runs";
     assert!(exceptions(&[(sql, " ")]).unwrap_err().contains("no reason"));
     assert!(exceptions(&[("", "why")]).is_err());
-    assert!(exceptions(&[(sql, "one"), ("SELECT  * FROM agent_runs;", "two")])
-        .unwrap_err()
-        .contains("two exceptions"));
+    assert!(
+        exceptions(&[(sql, "one"), ("SELECT  * FROM agent_runs;", "two")])
+            .unwrap_err()
+            .contains("two exceptions")
+    );
     assert!(Exceptions::parse("[[exception]]\nstatement = 'x'").is_err());
     assert!(
         Exceptions::parse("[[exception]]\nstatement = 'x'\nreason = 'y'\nowner = 'z'").is_err()
@@ -351,7 +372,8 @@ fn only_sql_that_is_in_test_code_alone_is_left_out() {
 #[test]
 fn the_scan_finds_test_files() {
     let root = tempfile::tempdir().unwrap();
-    let write = |path: &str, text: &str| crate::test_helpers::write_fixture(root.path(), path, text);
+    let write =
+        |path: &str, text: &str| crate::test_helpers::write_fixture(root.path(), path, text);
     write("krate/Cargo.toml", "");
     write(
         "krate/src/lib.rs",

@@ -389,9 +389,7 @@ fn read_string(text: &str) -> (String, usize) {
                 Some((_, 't')) => value.push('\t'),
                 Some((_, 'r')) => value.push('\r'),
                 // A line continuation drops the line break and the next line's indentation.
-                Some((_, '\n')) => {
-                    while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
-                }
+                Some((_, '\n')) => while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {},
                 // A character by its code, which SQL here doesn't use: keep the braces out.
                 Some((_, 'u')) => while chars.next_if(|(_, c)| *c != '}' && *c != '"').is_some() {},
                 Some((_, escaped)) => value.push(escaped),

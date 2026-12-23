@@ -29,8 +29,9 @@ use rules::{Outcome, Planner};
 pub fn read_records(dirs: &[PathBuf]) -> Result<BTreeSet<String>> {
     let mut statements = BTreeSet::new();
     for dir in dirs {
-        let error =
-            |path: &Path, e: String| ConductorError::InvalidInput(format!("{}: {e}", path.display()));
+        let error = |path: &Path, e: String| {
+            ConductorError::InvalidInput(format!("{}: {e}", path.display()))
+        };
         for entry in std::fs::read_dir(dir).map_err(|e| error(dir, e.to_string()))? {
             let path = entry?.path();
             if path.extension().is_none_or(|e| e != "jsonl") {

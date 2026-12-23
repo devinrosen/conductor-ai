@@ -48,7 +48,11 @@ fn the_exit_code_tells_the_result_and_no_home_is_made() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
 
-    let good = check(dir.path(), &home, "SELECT * FROM workflow_runs WHERE id = ?");
+    let good = check(
+        dir.path(),
+        &home,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+    );
     assert_eq!(good.status.code(), Some(0), "{good:?}");
 
     let bad = check(dir.path(), &home, "SELECT id FROM workflow_runs");
