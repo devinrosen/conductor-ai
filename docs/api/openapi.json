@@ -1547,6 +1547,36 @@
         ],
         "type": "string"
       },
+      "IdleStretch": {
+        "description": "A stretch of time in which none of the milestone's runs was going.",
+        "properties": {
+          "from": {
+            "description": "When it began (RFC 3339).",
+            "type": "string"
+          },
+          "item": {
+            "description": "The ticket the label names; `null` when it names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "Why nothing ran: `usage limit`, `after #<ticket> <status> at <step>`,\n`#<ticket> attempt failed: <why>`, `#<ticket> attempt expired` or `unknown`.",
+            "type": "string"
+          },
+          "to": {
+            "description": "When it ended (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "label"
+        ],
+        "type": "object"
+      },
       "ItemCheck": {
         "description": "An item's check, as `queue status --json`, `conductor_queue_status` and `GET /api/queue`\nshow it. `null` on an item that isn't checked (the check was off when it was added).",
         "properties": {
@@ -2305,6 +2335,15 @@
         ],
         "type": "object"
       },
+      "PoolWaitsRecorded": {
+        "description": "Which of a milestone's runs started after conductor began to record waits for a pool place.",
+        "enum": [
+          "all",
+          "some",
+          "none"
+        ],
+        "type": "string"
+      },
       "QueueDisplay": {
         "description": "What a client shows for an item, whatever its state: English text for now.",
         "properties": {
@@ -2417,6 +2456,76 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "QueueReport": {
+        "description": "How long a milestone took and where the time went, as `conductor queue report --json`,\n`conductor_queue_report` and `GET /api/queue/report` return it. An absent value is `null`,\nnever a missing key. Every length is in milliseconds.",
+        "properties": {
+          "active_ms": {
+            "description": "`running_ms` less the time in which the runs only waited.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "chain": {
+            "description": "The tickets that set the end, first to last: each one blocked the next, which started only\nafter it had merged. Empty while nothing is merged.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idle": {
+            "description": "The stretches with nothing running, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/IdleStretch"
+            },
+            "type": "array"
+          },
+          "milestone": {
+            "description": "The milestone, whose tickets target `release/<milestone>`.",
+            "type": "string"
+          },
+          "pool_waits_recorded": {
+            "$ref": "#/components/schemas/PoolWaitsRecorded",
+            "description": "Which of the milestone's runs had their pool waits recorded."
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": "string"
+          },
+          "running_ms": {
+            "description": "The time with any of the milestone's runs going. Runs that overlap count once.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "tickets": {
+            "description": "The tickets in queue order, then those that left the queue but had a run.",
+            "items": {
+              "$ref": "#/components/schemas/TicketTimes"
+            },
+            "type": "array"
+          },
+          "waits_ms": {
+            "$ref": "#/components/schemas/ReportWaits",
+            "description": "What the runs waited for, by kind."
+          },
+          "wall_ms": {
+            "description": "From the first ticket queued to the last one merged, or to now while none is merged.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "milestone",
+          "repo",
+          "wall_ms",
+          "running_ms",
+          "waits_ms",
+          "pool_waits_recorded",
+          "active_ms",
+          "idle",
+          "tickets",
+          "chain"
+        ],
         "type": "object"
       },
       "QueueRetryRequest": {
@@ -3212,6 +3321,46 @@
           "workspace_dir",
           "created_at",
           "allow_agent_issue_creation"
+        ],
+        "type": "object"
+      },
+      "ReportWaits": {
+        "description": "How long the runs waited, by kind. A wait in one run doesn't count while a step of another\nworks. Kinds can overlap, so they needn't add up to `running_ms` less `active_ms`.",
+        "properties": {
+          "external": {
+            "description": "For an outside source, such as CI.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "gate": {
+            "description": "At a gate, for a person.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "pool": {
+            "description": "For a place in a pool; `null` when it wasn't recorded for all of the runs.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stopped": {
+            "description": "From the end of a failed or stopped run until it was resumed.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "usage": {
+            "description": "For a usage limit to reset.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gate",
+          "external",
+          "usage",
+          "stopped"
         ],
         "type": "object"
       },
@@ -4042,6 +4191,46 @@
         },
         "required": [
           "response"
+        ],
+        "type": "object"
+      },
+      "TicketTimes": {
+        "description": "When a ticket of the milestone was queued, started and merged.",
+        "properties": {
+          "merged_at": {
+            "description": "When the queue's merge of its PR ended (RFC 3339); `null` when it didn't merge it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queued_at": {
+            "description": "When it was queued (RFC 3339); `null` for a ticket that left the queue.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "When its first run started (RFC 3339); `null` without a run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "description": "The ticket's number in its tracker.",
+            "type": "string"
+          },
+          "working_ms": {
+            "description": "The time its runs were going, less the time in which they only waited.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ticket",
+          "working_ms"
         ],
         "type": "object"
       },
@@ -6082,6 +6271,83 @@
           "queue"
         ],
         "x-localhost-only": true
+      }
+    },
+    "/api/queue/report": {
+      "get": {
+        "description": "How long its runs were going, working and waiting, the stretches with nothing running and why,\neach ticket's times, and the chain of tickets that set the end. Read from the database alone.\nSame as `conductor queue report --json`.",
+        "operationId": "get_queue_report",
+        "parameters": [
+          {
+            "description": "The milestone, such as `0.42.0`: the tickets whose base is `release/<milestone>`.",
+            "in": "query",
+            "name": "milestone",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The repo's slug.",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueReport"
+                }
+              }
+            },
+            "description": "The report. `waits_ms.pool` is null, not 0, unless `pool_waits_recorded` is `all`"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`milestone` or `repo` is missing or the milestone is empty, or there is an unknown parameter"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug, or the queue has no item and no run for the milestone"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show how long a milestone took and where the time went.",
+        "tags": [
+          "queue"
+        ]
       }
     },
     "/api/queue/resume": {

@@ -423,6 +423,7 @@ dependencies = [
  "runkon-pool",
  "runkon-queue",
  "runkon-runtimes",
+ "runkon-stats",
  "runkon-test-support",
  "rusqlite",
  "rust-embed",
@@ -2475,6 +2476,20 @@ dependencies = [
  "thiserror",
  "tracing",
  "utoipa",
+]
+
+[[package]]
+name = "runkon-stats"
+version = "0.23.0-alpha"
+source = "git+https://github.com/runkon/runkon?branch=release%2F0.24.0-alpha#74aea3f4a0ddc223a2a51e70c1d93197bc1d7f3f"
+dependencies = [
+ "chrono",
+ "runkon-flow",
+ "runkon-pool",
+ "serde",
+ "thiserror",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]

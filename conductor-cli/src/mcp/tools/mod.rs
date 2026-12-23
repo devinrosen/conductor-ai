@@ -34,6 +34,7 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_usage",
     "conductor_needs_you",
     "conductor_queue_pool_list",
+    "conductor_queue_report",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -1318,6 +1319,27 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
+            "conductor_queue_report",
+            "How long a milestone took and where the time went, for the queue's tickets whose base \
+             is `release/<milestone>`. Lengths are in milliseconds. `wall_ms` runs from the first \
+             ticket queued to the last merge (to now while none is merged); `running_ms` is the \
+             time with any run going, where runs that overlap count once; `active_ms` is that less \
+             the time in which the runs only waited. `waits_ms` has the waits by kind, which can \
+             overlap: `gate` (a person), `pool`, `external` (CI), `usage` (a usage limit) and \
+             `stopped` (a failed or stopped run until its resume). `pool` is null, not 0, unless \
+             `pool_waits_recorded` is `all` (else `some` or `none`): say it wasn't recorded. \
+             `idle` lists the stretches with nothing running (`from`, `to`, `label` says why, \
+             `item` is the ticket it names or null; `unknown` when no record explains it). \
+             `tickets` has `ticket`, `queued_at`, `started_at`, `merged_at` (each null when \
+             unknown) and `working_ms`. `chain` is the tickets that set the end, first to last: \
+             each blocked the next. Reads only the database. Same JSON as `conductor queue report \
+             --json`.",
+            schema(&[
+                ("milestone", "The milestone, such as 0.42.0", true),
+                ("repo", "Repo slug (e.g. my-repo)", true),
+            ]),
+        ),
+        Tool::new(
             "conductor_queue_pool_list",
             "The queue's pools, in which runs and queue items take turns: `agent` (agent steps), \
              `check` (ticket checks), one `merge:<repo>/<base>` per merge lane, `compute` (builds \
@@ -1932,6 +1954,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_queue_pause" => queue::tool_queue_pause(conductor, args),
         "conductor_queue_resume" => queue::tool_queue_resume(conductor),
+        "conductor_queue_report" => queue::tool_queue_report(conductor, args),
         "conductor_queue_pool_list" => queue::tool_queue_pool_list(conductor),
         "conductor_queue_pool_set" => queue::tool_queue_pool_set(conductor, args),
         "conductor_queue_pool_reset" => queue::tool_queue_pool_reset(conductor, args),

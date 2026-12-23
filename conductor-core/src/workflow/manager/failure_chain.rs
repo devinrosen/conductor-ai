@@ -24,6 +24,8 @@ const MAX_ERROR_LEN: usize = 300;
 /// Persisted `role` of `call workflow` steps.
 const WORKFLOW_ROLE: &str = "workflow";
 const NO_ERROR: &str = "(no error recorded)";
+/// The step name of a link for a run that ended without a failed step, such as a cancelled one.
+pub(crate) const NO_STEP: &str = "(run)";
 
 /// One level of a failure chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +137,7 @@ fn walk(
                 FailureLink {
                     run_id: run_id.to_string(),
                     workflow_name: run.workflow_name.clone(),
-                    step_name: "(run)".to_string(),
+                    step_name: NO_STEP.to_string(),
                     child_run_id: None,
                     error: one_line(msg),
                 }

@@ -35,6 +35,7 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
    │  runkon-notify           │    │      <worktree>/          │
    │  runkon-pool             │    │                           │
    │  runkon-queue            │    │                           │
+   │  runkon-stats            │    │                           │
    └────────────┬─────────────┘    └───────────────────────────┘
                 ▼
    ┌──────────────────────────┐
@@ -70,6 +71,7 @@ The runkon crates, all versioned together:
 | `runkon-pool` | Resource pools with limited places, and their SQLite store. The queue's pools are in it: the ticket checks, the agent steps of ticket runs (`max_concurrent`), and the merges into each repo and base |
 | `runkon-ops` | What a person can do with the pools (list them, set a size live, reset it), with refusals by code, and a watcher that finds changes. `conductor-core/src/queue/pools.rs` opens it for the CLI, the MCP tools and the web routes |
 | `runkon-http` | Those operations as axum routes. `conductor-web/src/pools.rs` mounts them under `/api/pools` |
+| `runkon-stats` | Figures from the run history: the running, waiting and working time of a set of runs that overlap, and interval arithmetic. `conductor-core/src/queue/report.rs` builds the [milestone report](queue.md#how-long-a-milestone-took) on it, through `workflow/stats_history.rs` |
 | `runkon-queue` | A work queue on top of the engine and the pools, its runner, and its SQLite store. The [milestone queue](queue.md#how-it-is-built) runs on it: `conductor-core/src/queue/runkon/` has conductor's `QueueHost`, the driver around runkon's runner, and the mapping of an item. `conductor-cli/src/queue_launcher.rs` starts the runs |
 
 ### Why the engine is a separate project
