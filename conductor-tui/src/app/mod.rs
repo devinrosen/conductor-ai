@@ -86,25 +86,24 @@ impl App {
         // Spawn background workers
         let bg_tx = events.bg_sender();
         self.bg_tx = Some(bg_tx.clone());
+        // The real TUI connection is file-backed; config::db_path() is only a fallback
+        // for a connection that reports no path.
+        let poller_db_path =
+            conductor_core::db::connection_db_path(&self.conn).unwrap_or_else(|| {
+                tracing::warn!("TUI connection has no file path; the pollers use the default");
+                conductor_core::config::db_path()
+            });
         background::spawn_db_poller(
             bg_tx.clone(),
+            poller_db_path.clone(),
             Duration::from_secs(5),
             Arc::clone(&self.selected_worktree_id_shared),
         );
         let sync_mins = self.config.general.sync_interval_minutes as u64;
         background::spawn_stale_process_poller(bg_tx.clone(), Duration::from_secs(60));
-        // The real TUI connection is file-backed; config::db_path() is only a fallback
-        // for a connection that reports no path.
-        let workflow_db_path =
-            conductor_core::db::connection_db_path(&self.conn).unwrap_or_else(|| {
-                tracing::warn!(
-                    "TUI connection has no file path; the workflow poller uses the default"
-                );
-                conductor_core::config::db_path()
-            });
         self.workflow_poll_tx = Some(background::spawn_workflow_poller(
             bg_tx.clone(),
-            workflow_db_path,
+            poller_db_path,
             background::WORKFLOW_POLL_INTERVAL,
         ));
         self.request_workflow_poll(true);
