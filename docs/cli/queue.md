@@ -411,6 +411,7 @@ Commands:
   reset     Give a pool its size from the config back, as the queue runner last recorded it when it started
   assign    Choose the pool in which a workflow's runs take their places, for the runs that start from now on. It outlasts `queue stop` + `queue run` and wins over the config until `queue pool unassign` or the end of `--for`. A run keeps the pool it started with. Of several assignments the most specific wins: a workflow in one repo, a workflow, `*` in one repo, `*`. Prints those that still win over the new one, with the command that changes them
   unassign  Remove a live assignment, so that the one of the config or the built-in one counts again for the runs that start from now on. Without `--repo` the assignments for single repos stay, and are printed
+  run       Run a command with a place in a pool, so that it takes turns with the steps and the other commands that use the pool, whoever starts it: an agent, a merge or a person. It waits in line and says on stderr who has the place, runs the command and gives the place back. In a run whose tree or queue item has the pool's place already, the command starts at once. Exits with the command's exit code (128 + the signal when one ended it, 127 when there is no such command), or 75 when `--max-wait` runs out
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -536,4 +537,26 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+```
+
+## conductor queue pool run
+
+```text
+Run a command with a place in a pool, so that it takes turns with the steps and the other commands that use the pool, whoever starts it: an agent, a merge or a person. It waits in line and says on stderr who has the place, runs the command and gives the place back. In a run whose tree or queue item has the pool's place already, the command starts at once. Exits with the command's exit code (128 + the signal when one ended it, 127 when there is no such command), or 75 when `--max-wait` runs out
+
+Usage: conductor queue pool run [OPTIONS] <POOL> -- <COMMAND>...
+
+Arguments:
+  <POOL>
+          The pool, as `[resources]` names one, such as `simulator`. One without a size has one place. Not `agent`, `check` or `merge`, which are the queue's own
+
+  <COMMAND>...
+          The command and its arguments, after `--`. The pool list shows the program's name only
+
+Options:
+      --max-wait <DURATION>
+          Give up after waiting this long: 30s, 10m, 2h, 1d (at most 30 days). The command then doesn't run, and the exit code is 75. Without it, it waits as long as it takes
+
+  -h, --help
+          Print help
 ```

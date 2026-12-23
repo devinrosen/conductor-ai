@@ -104,7 +104,8 @@ impl StepPools {
                             pools.trees.insert(root, pool.clone());
                         }
                     }
-                    Holder::QueueItem { .. } => {}
+                    // A process (`queue pool run`) is no step of a run.
+                    Holder::QueueItem { .. } | Holder::Process { .. } => {}
                 }
             }
         }
@@ -244,7 +245,7 @@ pub fn unpooled_steps_now(conn: &Connection) -> Result<Vec<UnpooledStep>> {
 }
 
 /// `run_id` and its ancestors, the root last.
-fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
+pub(super) fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
     let mut stmt =
         conn.prepare_cached(&format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth"))?;
     let ids = stmt
@@ -254,7 +255,7 @@ fn ancestors(conn: &Connection, run_id: &str) -> Result<Vec<String>> {
 }
 
 /// The run of the item `item_id`'s phase `phase`, which works under the item's place.
-fn phase_run(conn: &Connection, item_id: &str, phase: &str) -> Result<Option<String>> {
+pub(super) fn phase_run(conn: &Connection, item_id: &str, phase: &str) -> Result<Option<String>> {
     let Some(item) = find_item(conn, item_id)? else {
         return Ok(None);
     };

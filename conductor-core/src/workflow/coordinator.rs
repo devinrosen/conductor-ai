@@ -2247,6 +2247,7 @@ fn run_engine(
         enabled: params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run,
     };
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
+    super::step_env::export_step_env(&mut rk_def, &wf_run_id);
     let ran = match parent {
         Some(parent) => run_as_child(&engine, &rk_def, rk_state, parent.ctx),
         None if waits_in_process => {
@@ -2898,6 +2899,7 @@ fn resume_workflow_with(
         enabled: wf_run.parent_workflow_run_id.is_none() && !wf_run.dry_run,
     };
     let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
+    super::step_env::export_step_env(&mut rk_def, &wf_run.id);
     let resumed = match parent {
         // With the places the parent's run tree holds, as in [`run_as_child`].
         Some(parent) => engine.resume_child(&rk_def, &mut rk_state, parent.ctx),

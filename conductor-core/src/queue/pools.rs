@@ -91,6 +91,21 @@ pub struct LivePoolSize {
     pub until: Option<String>,
 }
 
+/// A command started with `conductor queue pool run` (#4153), for `queue status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PoolProcess {
+    /// The pool, such as `simulator`.
+    pub pool: String,
+    /// The command, with the run and step it was started in, or its process ID outside a run:
+    /// `ui-test.sh --fast (alpha#41, ticket-to-pr at implement)`.
+    pub label: String,
+    /// It has a place in the pool. Otherwise it waits for one.
+    pub has_place: bool,
+    /// When it got the place, or started to wait (RFC 3339).
+    pub since: String,
+}
+
 /// The pool operations on the database file `db`, with holders labelled by their ticket or
 /// workflow. They see what every other process sees, and need no live runner.
 pub fn open_pools(db: &Path) -> Result<PoolOps> {
@@ -144,6 +159,19 @@ fn holder_label(conn: &Connection, config: &Config, holder: &Holder) -> Option<S
                 about.workflow.as_deref(),
             )
         }
+        // It carries its own label, which runkon shows.
+        Holder::Process { .. } => None,
+    }
+}
+
+/// A holder or waiter in words, with since when it is one: `alpha#41 (ticket-to-pr) at implement
+/// since <time>`, or a process (`queue pool run`) by its own label.
+pub fn describe_holder(view: &HolderView) -> String {
+    let since = view.since.to_rfc3339();
+    match &view.holder {
+        // Its label is also its part.
+        Holder::Process { .. } => format!("{} since {since}", view.label),
+        holder => format!("{} at {} since {since}", view.label, holder.part()),
     }
 }
 
@@ -167,7 +195,7 @@ fn ticket_of(about: &RequestAbout) -> Option<String> {
 }
 
 /// `alpha#41`: the ticket in its repo.
-fn ticket_name(repo: Option<&str>, ticket: Option<&str>) -> Option<String> {
+pub(super) fn ticket_name(repo: Option<&str>, ticket: Option<&str>) -> Option<String> {
     Some(format!("{}#{}", repo?, ticket?))
 }
 
@@ -415,6 +443,23 @@ pub(super) fn live_sizes(views: &[PoolView]) -> Vec<LivePoolSize> {
         .collect()
 }
 
+/// The processes among the holders and waiters of `views`.
+pub(super) fn pool_processes(views: &[PoolView]) -> Vec<PoolProcess> {
+    let mut found = Vec::new();
+    for view in views {
+        for (entries, has_place) in [(&view.holders, true), (&view.waiters, false)] {
+            let processes = entries.iter().filter(|entry| entry.holder.is_process());
+            found.extend(processes.map(|entry| PoolProcess {
+                pool: view.key.to_string(),
+                label: entry.label.clone(),
+                has_place,
+                since: entry.since.to_rfc3339(),
+            }));
+        }
+    }
+    found
+}
+
 /// The queue item each run belongs to (#4264), run id to item id: the ticket, `prepare-merge`
 /// and merge runs of each live item ([`super::QueueItem::run_ids`]), and the run of its check
 /// that the ticket is ready.
@@ -490,6 +535,8 @@ pub fn item_of_holder(
                 })
                 .clone()
         }
+        // One started in a run names the ticket in its label only.
+        Holder::Process { .. } => None,
     }
 }
 
