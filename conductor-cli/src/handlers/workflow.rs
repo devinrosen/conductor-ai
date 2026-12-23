@@ -1530,10 +1530,13 @@ pub fn handle_workflow(
             mode,
             lines,
         } => {
-            use conductor_core::workflow::{render_step_log, resolve_step_log_target, StepLogMode};
+            use conductor_core::workflow::{
+                get_step_by_id, render_step_log, resolve_step_log_target, StepLogMode,
+            };
             let mode = StepLogMode::parse(Some(&mode), lines)?;
             let target = resolve_step_log_target(conn, &run_id, &step_name, mode)?;
-            print!("{}", render_step_log(&target, mode)?);
+            let log = render_step_log(&target, mode, |id| get_step_by_id(conn, id))?;
+            print!("{log}");
         }
         WorkflowCommands::RunShow { id } => {
             match conductor_core::workflow::get_workflow_run(conn, &id)? {

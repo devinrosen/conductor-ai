@@ -1,7 +1,8 @@
 //! Reading a workflow step's agent log: resolve which log belongs to a step, then
 //! render it as the final result, a bounded tail, the full file, or a timeline.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -185,10 +186,16 @@ pub fn resolve_step_log_target(
     })
 }
 
-/// Render the target's log in the requested mode. Does file I/O only.
-pub fn render_step_log(target: &StepLogTarget, mode: StepLogMode) -> Result<String> {
+/// Render the target's log in the requested mode. Does file I/O only, except that it calls
+/// `reread_step` with the step's ID when a script step's log file is not found, to read the
+/// step's row again. No other case calls it.
+pub fn render_step_log(
+    target: &StepLogTarget,
+    mode: StepLogMode,
+    reread_step: impl FnOnce(&str) -> Result<Option<WorkflowRunStep>>,
+) -> Result<String> {
     if let StepLogSource::Script { log_path } = &target.source {
-        return render_script_log(target, log_path.as_deref(), mode);
+        return render_script_log(target, log_path.as_deref(), mode, reread_step);
     }
     match mode {
         StepLogMode::Full => read_log(target),
@@ -564,10 +571,15 @@ fn fmt_offset(ms: i64) -> String {
 }
 
 /// Render a script step's log. `log_path` is the step row's `output_file`.
+///
+/// runkon records the path before the script starts but creates the file on its first
+/// output, and clears the path of a step that ended without any. So when the file isn't
+/// found, the row is read again: the step may still be running, or have ended since.
 fn render_script_log(
     target: &StepLogTarget,
-    log_path: Option<&std::path::Path>,
+    log_path: Option<&Path>,
     mode: StepLogMode,
+    reread_step: impl FnOnce(&str) -> Result<Option<WorkflowRunStep>>,
 ) -> Result<String> {
     let step = &target.step;
     if matches!(mode, StepLogMode::Prompt) {
@@ -582,6 +594,52 @@ fn render_script_log(
             step.step_name
         )));
     }
+    let failed = match render_script_step(step, log_path, mode) {
+        Ok(out) => return Ok(out),
+        Err(failed) => failed,
+    };
+    if failed.error.kind() != ErrorKind::NotFound {
+        return Err(script_log_error(target, failed));
+    }
+    let Some(fresh) = reread_step(&step.id)? else {
+        return Err(script_log_error(target, failed));
+    };
+    if !fresh.status.is_terminal() {
+        return Ok(format!(
+            "{}Script step '{}' has no log yet: it is still running.\n",
+            script_head(&fresh),
+            fresh.step_name
+        ));
+    }
+    let fresh_path = fresh.output_file.as_deref().map(Path::new);
+    render_script_step(&fresh, fresh_path, mode).map_err(|failed| script_log_error(target, failed))
+}
+
+/// A script log that couldn't be read.
+struct ScriptLogReadError<'a> {
+    path: &'a Path,
+    error: std::io::Error,
+}
+
+/// The error for a script log that couldn't be read: [`ConductorError::ScriptLogGone`] when the
+/// file doesn't exist.
+fn script_log_error(target: &StepLogTarget, failed: ScriptLogReadError<'_>) -> ConductorError {
+    let ScriptLogReadError { path, error } = failed;
+    let message = format!(
+        "Log file not found for script step '{}' of run {} at '{}': {error}",
+        target.step.step_name,
+        target.run_id,
+        path.display()
+    );
+    if error.kind() == ErrorKind::NotFound {
+        ConductorError::ScriptLogGone(message)
+    } else {
+        ConductorError::Workflow(message)
+    }
+}
+
+/// The lines that open a script step's answer.
+fn script_head(step: &WorkflowRunStep) -> String {
     let mut head = format!(
         "step: {} (iteration {}, attempt {})\nstatus: {}\n",
         step.step_name,
@@ -592,6 +650,16 @@ fn render_script_log(
     if let Some(err) = step.step_error.as_deref() {
         head.push_str(&format!("step error: {err}\n"));
     }
+    head
+}
+
+/// Render `step` with the log at `log_path`, or with a note when it has none.
+fn render_script_step<'a>(
+    step: &WorkflowRunStep,
+    log_path: Option<&'a Path>,
+    mode: StepLogMode,
+) -> std::result::Result<String, ScriptLogReadError<'a>> {
+    let head = script_head(step);
     let flow_output = flow_output_section(step);
     let Some(path) = log_path else {
         let mut out = format!(
@@ -603,26 +671,22 @@ fn render_script_log(
         }
         return Ok(out);
     };
-    let contents = std::fs::read_to_string(path).map_err(|e| {
-        ConductorError::Workflow(format!(
-            "Log file not found for script step '{}' of run {} at '{}': {e}",
-            step.step_name,
-            target.run_id,
-            path.display()
-        ))
-    })?;
+    let contents =
+        std::fs::read_to_string(path).map_err(|error| ScriptLogReadError { path, error })?;
     let tail_section = flow_output.unwrap_or_default();
-    match mode {
+    Ok(match mode {
         // "Full" is the raw log file; callers may pipe it.
-        StepLogMode::Full => Ok(contents),
-        StepLogMode::Tail { lines } => Ok(format!(
+        StepLogMode::Full => contents,
+        StepLogMode::Tail { lines } => format!(
             "{head}{}{tail_section}",
             render_tail_of(&contents, lines, "lines")
-        )),
-        StepLogMode::Prompt | StepLogMode::Timeline => unreachable!("rejected above"),
+        ),
+        StepLogMode::Prompt | StepLogMode::Timeline => {
+            unreachable!("rejected by render_script_log")
+        }
         // runkon caps the log at about 64 KiB, so the whole of it is the result.
-        StepLogMode::Result => Ok(format!("{head}--- log ---\n{contents}{tail_section}")),
-    }
+        StepLogMode::Result => format!("{head}--- log ---\n{contents}{tail_section}"),
+    })
 }
 
 /// The FLOW_OUTPUT the engine stored on a script step's row (`context_out`, `markers_out`),
@@ -722,6 +786,11 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::render_step_log`] for a step whose row hasn't changed since it was resolved.
+    fn render_step_log(t: &StepLogTarget, mode: StepLogMode) -> Result<String> {
+        super::render_step_log(t, mode, |_| Ok(Some(t.step.clone())))
+    }
 
     fn target(log: &str, db_result: Option<&str>) -> (StepLogTarget, PathBuf) {
         let dir = crate::test_helpers::ensure_agent_log_dir();
@@ -1429,6 +1498,124 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("test-script-log-gone-xyz.log"), "{err}");
+    }
+
+    const SCRIPT_LOG_MODES: [StepLogMode; 3] = [
+        StepLogMode::Full,
+        StepLogMode::Tail { lines: 5 },
+        StepLogMode::Result,
+    ];
+
+    /// Seed a running script step whose log path is recorded, and resolve it. Nothing is
+    /// created at `log`.
+    fn running_script_target(conn: &Connection, run_id: &str, log: &Path) -> StepLogTarget {
+        let id = crate::workflow::insert_step_running(
+            conn, run_id, "verify", "script", false, 0, 0, 0,
+        )
+        .unwrap();
+        crate::workflow::set_step_output_file(conn, &id, &log.to_string_lossy()).unwrap();
+        resolve_step_log_target(conn, run_id, "verify", StepLogMode::Full).unwrap()
+    }
+
+    fn end_script_step(conn: &Connection, t: &StepLogTarget, output_file: Option<&Path>) {
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed', output_file = ?1 WHERE id = ?2",
+            rusqlite::params![
+                output_file.map(|p| p.to_string_lossy().into_owned()),
+                t.step.id
+            ],
+        )
+        .unwrap();
+    }
+
+    /// Render with the row read again from `conn`, as the callers do.
+    fn render_rereading(conn: &Connection, t: &StepLogTarget, mode: StepLogMode) -> Result<String> {
+        super::render_step_log(t, mode, |id| crate::workflow::get_step_by_id(conn, id))
+    }
+
+    #[test]
+    fn running_script_step_without_a_file_has_no_log_yet() {
+        let (conn, run_id) = db_with_run();
+        let dir = tempfile::tempdir().unwrap();
+        let t = running_script_target(&conn, &run_id, &dir.path().join("verify.log"));
+        for mode in SCRIPT_LOG_MODES {
+            let out = render_rereading(&conn, &t, mode).unwrap();
+            assert_eq!(
+                out,
+                "step: verify (iteration 0, attempt 1)\nstatus: running\n\
+                 Script step 'verify' has no log yet: it is still running.\n",
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ended_script_step_without_its_file_is_gone() {
+        let (conn, run_id) = db_with_run();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("verify.log");
+        let running = running_script_target(&conn, &run_id, &log);
+        end_script_step(&conn, &running, Some(&log));
+        let ended = resolve_step_log_target(&conn, &run_id, "verify", StepLogMode::Full).unwrap();
+        // `running` was resolved before the step ended, so only the second read shows it.
+        for t in [&ended, &running] {
+            for mode in SCRIPT_LOG_MODES {
+                let err = render_rereading(&conn, t, mode).unwrap_err();
+                assert!(matches!(err, ConductorError::ScriptLogGone(_)), "{err:?}");
+                let err = err.to_string();
+                assert!(
+                    err.starts_with("workflow error: Log file not found for script step 'verify'"),
+                    "{err}"
+                );
+                assert!(err.contains(&*log.to_string_lossy()), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn script_step_that_ends_between_the_reads_shows_how_it_ended() {
+        let (conn, run_id) = db_with_run();
+        let dir = tempfile::tempdir().unwrap();
+        let t = running_script_target(&conn, &run_id, &dir.path().join("verify.log"));
+
+        end_script_step(&conn, &t, None);
+        for mode in SCRIPT_LOG_MODES {
+            let out = render_rereading(&conn, &t, mode).unwrap();
+            assert!(out.contains("status: completed"), "{out}");
+            assert!(out.contains("left no log"), "{out}");
+            assert!(!out.contains("still running"), "{out}");
+        }
+
+        let written = dir.path().join("written.log");
+        std::fs::write(&written, "late line\n").unwrap();
+        end_script_step(&conn, &t, Some(&written));
+        for mode in SCRIPT_LOG_MODES {
+            let out = render_rereading(&conn, &t, mode).unwrap();
+            assert!(out.contains("late line"), "{out}");
+            assert!(!out.contains("running"), "{out}");
+        }
+    }
+
+    #[test]
+    fn script_step_deleted_between_the_reads_is_gone() {
+        let (conn, run_id) = db_with_run();
+        let dir = tempfile::tempdir().unwrap();
+        let t = running_script_target(&conn, &run_id, &dir.path().join("verify.log"));
+        let err = super::render_step_log(&t, StepLogMode::Full, |_| Ok(None)).unwrap_err();
+        assert!(matches!(err, ConductorError::ScriptLogGone(_)), "{err:?}");
+    }
+
+    #[test]
+    fn other_script_log_read_errors_do_not_reread_the_step() {
+        let (conn, run_id) = db_with_run();
+        let dir = tempfile::tempdir().unwrap();
+        // A directory exists but can't be read as a file.
+        let t = running_script_target(&conn, &run_id, dir.path());
+        for mode in SCRIPT_LOG_MODES {
+            let err = super::render_step_log(&t, mode, |_| panic!("read the step again"))
+                .unwrap_err();
+            assert!(matches!(err, ConductorError::Workflow(_)), "{err:?}");
+        }
     }
 
     #[test]

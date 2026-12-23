@@ -806,7 +806,7 @@ pub struct StepLogQuery {
     responses(
         (status = 200, description = "The step's log", body = StepLogResponse),
         (status = 400, description = "Malformed query string, answered as plain text", body = String, content_type = "text/plain"),
-        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 404, description = "Workflow run not found, or the log recorded for an ended script step is gone", body = ErrorResponse),
         (status = 500, description = "The run has no such step, the step has no log, the `mode` is unknown, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
@@ -820,7 +820,9 @@ pub async fn get_workflow_step_log(
     Path((run_id, step_name)): Path<(String, String)>,
     Query(query): Query<StepLogQuery>,
 ) -> Result<Json<StepLogResponse>, ApiError> {
-    use conductor_core::workflow::{render_step_log, resolve_step_log_target, StepLogMode};
+    use conductor_core::workflow::{
+        get_step_by_id, render_step_log, resolve_step_log_target, StepLogMode,
+    };
 
     let mode = StepLogMode::parse(Some(query.mode.as_deref().unwrap_or("full")), query.lines)?;
 
@@ -830,14 +832,18 @@ pub async fn get_workflow_step_log(
         resolve_step_log_target(&db, &run_id, &step_name, mode)?
     };
 
-    // File reads are blocking; keep them off the tokio worker thread.
-    let log = tokio::task::spawn_blocking(move || render_step_log(&target, mode))
-        .await
-        .map_err(|e| {
-            ApiError::Core(ConductorError::Workflow(format!(
-                "log read task failed: {e}"
-            )))
-        })??;
+    // File reads are blocking; keep them off the tokio worker thread. `blocking_lock` panics on
+    // one too, so the second read of the step also belongs in here.
+    let db = state.db.clone();
+    let log = tokio::task::spawn_blocking(move || {
+        render_step_log(&target, mode, |id| get_step_by_id(&db.blocking_lock(), id))
+    })
+    .await
+    .map_err(|e| {
+        ApiError::Core(ConductorError::Workflow(format!(
+            "log read task failed: {e}"
+        )))
+    })??;
 
     Ok(Json(StepLogResponse { log }))
 }
@@ -2740,6 +2746,48 @@ mod tests {
         assert_error_contains(&body, "test-web-nonexistent-missing.log");
         assert_error_contains(&body, &run_id);
         assert_error_contains(&body, "my-step");
+    }
+
+    /// While a script step runs, its log path is recorded before the file exists (#4306).
+    #[tokio::test]
+    async fn step_log_of_script_step_without_its_file() {
+        let state = empty_state();
+        let run_id = seed_workflow_fixtures(&state).await;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("verify.log").to_str().unwrap().to_string();
+        let step_id = {
+            let db = state.db.lock().await;
+            let id = conductor_core::workflow::insert_step_running(
+                &db, &run_id, "verify", "script", false, 0, 0, 0,
+            )
+            .unwrap();
+            conductor_core::workflow::set_step_output_file(&db, &id, &log).unwrap();
+            id
+        };
+        let url = format!("/api/workflows/runs/{run_id}/steps/verify/log");
+
+        let (status, body) = get_response(&url, state.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = body["log"].as_str().unwrap();
+        assert!(text.contains("status: running"), "{text}");
+        assert!(
+            text.contains("Script step 'verify' has no log yet: it is still running."),
+            "{text}"
+        );
+
+        state
+            .db
+            .lock()
+            .await
+            .execute(
+                "UPDATE workflow_run_steps SET status = 'completed' WHERE id = ?1",
+                [&step_id],
+            )
+            .unwrap();
+        let (status, body) = get_response(&url, state).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_error_contains(&body, "Log file not found for script step 'verify'");
+        assert_error_contains(&body, &log);
     }
 
     #[tokio::test]
