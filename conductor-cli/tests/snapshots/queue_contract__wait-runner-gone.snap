@@ -71,6 +71,7 @@
     "outside_runner": null,
     "pause": null,
     "pid": null,
+    "pool_processes": [],
     "pools_set_live": [],
     "queue_stopped_at": null,
     "running": false,

@@ -1455,7 +1455,7 @@
         "type": "object"
       },
       "Holder": {
-        "description": "Who holds or waits for a place.\n\nA holder's identity is its kind and id (`run` and `run_id`, or `queue_item` and\n`item_id`). The step or phase is carried with it but is not part of the identity, so a\nrun holds at most one place in a pool whichever step asks.",
+        "description": "Who holds or waits for a place.\n\nA holder's identity is its kind and id (`run` and `run_id`, `queue_item` and `item_id`,\nor `process` and its `id`). The step, phase or label is carried with it but is not part\nof the identity, so a run holds at most one place in a pool whichever step asks.\n\nA [`Process`](Self::Process) is a process outside any run or queue item, such as a\nscript that wraps one command. It waits in line with the others, takes its place itself\nwith [`acquire`](crate::PoolStore::acquire), and lives by its leases: the lease on its\nplace, and while it waits the lease on its waiter row (see\n[`renew_wait`](crate::PoolStore::renew_wait)). The queue runner never grants, drops or\nends it.",
         "oneOf": [
           {
             "description": "A workflow run, at one of its steps.",
@@ -1506,6 +1506,31 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "A process outside any run or queue item.",
+            "properties": {
+              "id": {
+                "description": "The process's id, chosen by the host (unique among live processes).",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "process"
+                ],
+                "type": "string"
+              },
+              "label": {
+                "description": "A label to show for it, such as the command it runs. Not part of its identity.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1514,14 +1539,14 @@
         "properties": {
           "holder": {
             "$ref": "#/components/schemas/Holder",
-            "description": "The run or queue item, with its step or phase."
+            "description": "The run, queue item or process outside any run (`kind: \"process\"`), with its step,\nphase or label."
           },
           "item_id": {
             "description": "In `GET /api/pools` only: the queue item the holder belongs to, when it does: a queue item holder's own item, or the item whose run (or the root of that run's tree) holds or waits for the place, such as its `prepare-merge` run. Absent when it belongs to no queue item (#4264).",
             "type": "string"
           },
           "label": {
-            "description": "The host's name for it, else its kind and id.",
+            "description": "The host's name for it, else its kind and id, or a process's own label.",
             "type": "string"
           },
           "since": {
@@ -2221,6 +2246,34 @@
         "required": [
           "pools",
           "unpooled"
+        ],
+        "type": "object"
+      },
+      "PoolProcess": {
+        "description": "A command started with `conductor queue pool run` (#4153), for `queue status`.",
+        "properties": {
+          "has_place": {
+            "description": "It has a place in the pool. Otherwise it waits for one.",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "The command, with the run and step it was started in, or its process ID outside a run:\n`ui-test.sh --fast (alpha#41, ticket-to-pr at implement)`.",
+            "type": "string"
+          },
+          "pool": {
+            "description": "The pool, such as `simulator`.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When it got the place, or started to wait (RFC 3339).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pool",
+          "label",
+          "has_place",
+          "since"
         ],
         "type": "object"
       },
@@ -3943,6 +3996,13 @@
               "null"
             ]
           },
+          "pool_processes": {
+            "description": "The commands started with `conductor queue pool run` (#4153) that have a pool place or\nwait for one, by pool, those with a place first. Empty when there are none.",
+            "items": {
+              "$ref": "#/components/schemas/PoolProcess"
+            },
+            "type": "array"
+          },
           "pools_set_live": {
             "description": "The pools whose size was set live (`conductor queue pool set`, #4038), with the time limit\nof each: empty when every pool has its size from the config. Such a size also holds with\nno runner running, and outlasts `queue stop` + `queue run`.",
             "items": {
@@ -3976,7 +4036,8 @@
         },
         "required": [
           "running",
-          "pools_set_live"
+          "pools_set_live",
+          "pool_processes"
         ],
         "type": "object"
       },

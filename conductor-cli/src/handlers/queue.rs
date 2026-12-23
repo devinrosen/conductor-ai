@@ -281,6 +281,14 @@ fn handle_pool(command: PoolCommands, conn: &Connection, config: &Config) -> Res
             crate::queue_host::unassign_pool(conn, config, &workflow, repo, Some(runs.into()))?
                 .message
         }
+        PoolCommands::Run {
+            pool,
+            max_wait,
+            command,
+        } => {
+            let code = crate::pool_run::run(conn, config, &pool, max_wait.as_deref(), &command)?;
+            std::process::exit(code);
+        }
     };
     println!("{text}");
     Ok(())
@@ -448,6 +456,17 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
         out.push_str(&format!(
             "\n{}",
             crate::queue_host::describe_live_size(size)
+        ));
+    }
+    for process in &r.pool_processes {
+        let stands = if process.has_place {
+            "has a place"
+        } else {
+            "waits"
+        };
+        out.push_str(&format!(
+            "\nPool {}: {stands}: {} since {} (`conductor queue pool run`)",
+            process.pool, process.label, process.since
         ));
     }
     if let Some(until) = &r.admission_hold_until {
@@ -643,7 +662,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::queue::pools::LivePoolSize;
+    use conductor_core::queue::pools::{LivePoolSize, PoolProcess};
     use conductor_core::queue::CheckState;
     use conductor_core::queue::{
         BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
@@ -816,6 +835,33 @@ mod tests {
             "{text}"
         );
         assert!(!render_runner(&RunnerStatus::default(), Utc::now()).contains("Pool "));
+    }
+
+    #[test]
+    fn runner_lines_show_the_commands_with_a_pool_place() {
+        let process = |label: &str, has_place| PoolProcess {
+            pool: "simulator".into(),
+            label: label.into(),
+            has_place,
+            since: "2026-12-17T12:00:00+00:00".into(),
+        };
+        let status = RunnerStatus {
+            pool_processes: vec![
+                process("ui-test.sh (alpha#41, ticket-to-pr at implement)", true),
+                process("ui-test.sh (pid 4242)", false),
+            ],
+            ..Default::default()
+        };
+        let text = render_runner(&status, Utc::now());
+        assert!(
+            text.ends_with(
+                "\nPool simulator: has a place: ui-test.sh (alpha#41, ticket-to-pr at implement) \
+                 since 2026-12-17T12:00:00+00:00 (`conductor queue pool run`)\n\
+                 Pool simulator: waits: ui-test.sh (pid 4242) since 2026-12-17T12:00:00+00:00 \
+                 (`conductor queue pool run`)"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

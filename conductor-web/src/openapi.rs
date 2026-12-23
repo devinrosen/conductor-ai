@@ -558,11 +558,12 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 16] = [
+        let expected: [(&str, &[&str]); 17] = [
             (
                 "LivePoolSize",
                 &["pool", "capacity", "default_capacity", "until"],
             ),
+            ("PoolProcess", &["pool", "label", "has_place", "since"]),
             ("QueueStatus", &["runner", "items", "in_flight"]),
             (
                 "RunnerStatus",
@@ -572,6 +573,7 @@ mod tests {
                     "admission_message",
                     "pause",
                     "pools_set_live",
+                    "pool_processes",
                 ],
             ),
             (

@@ -65,6 +65,20 @@ pub(crate) fn pool_name_problem(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Why a step or a command can't take its place in the pool `name`, if it can't. `agent` is one of
+/// the queue's own pools, which only a step may name (`agent_too`).
+pub(crate) fn step_pool_problem(name: &str, agent_too: bool) -> Option<&'static str> {
+    if name.contains("{{") {
+        Some("has a `{{variable}}`: name one pool")
+    } else if is_reserved_pool(&PoolKey::new(name))
+        && !(agent_too && [AGENT_POOL, EXTERNAL_POOL].contains(&name))
+    {
+        Some("is the queue's own pool, which a step or command can't take a place in")
+    } else {
+        pool_name_problem(name)
+    }
+}
+
 /// The kinds of run the queue starts, one per phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {

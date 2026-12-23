@@ -12,13 +12,14 @@ mod commands;
 mod handlers;
 mod helpers;
 mod mcp;
+mod pool_run;
 mod queue_host;
 mod queue_launcher;
 mod setup;
 
 use commands::{
-    AgentCommands, Cli, Commands, PipelineCommands, SessionCommands, UsageCommands,
-    WorkflowCommands,
+    AgentCommands, Cli, Commands, PipelineCommands, PoolCommands, QueueCommands, SessionCommands,
+    UsageCommands, WorkflowCommands,
 };
 
 fn main() -> Result<()> {
@@ -117,7 +118,12 @@ fn main() -> Result<()> {
         return handlers::web::handle_web(command);
     }
 
-    init_tracing();
+    // `queue pool run` prints on stderr only what its command does, unless something is wrong.
+    if runs_in_a_pool(&cli.command) {
+        init_tracing_at("warn");
+    } else {
+        init_tracing();
+    }
 
     // `github check-text` keeps its own exit codes (1 refused, 2 error), so a failure to open the
     // database must not exit 1.
@@ -141,16 +147,32 @@ fn main() -> Result<()> {
     result
 }
 
+/// Whether this process wraps a command (`queue pool run`), whose output is its own.
+fn runs_in_a_pool(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Queue {
+            command: QueueCommands::Pool {
+                command: PoolCommands::Run { .. }
+            }
+        }
+    )
+}
+
 fn init_tracing() {
+    init_tracing_at("info");
+}
+
+fn init_tracing_at(default_level: &str) {
     // Initialize tracing subscriber so workflow engine log events appear on
-    // stderr for CLI users.  Respects RUST_LOG; defaults to `info`.  The
+    // stderr for CLI users.  Respects RUST_LOG; else `default_level`.  The
     // explicit stderr writer matters: the tracing_subscriber default is
     // stdout, which `conductor mcp serve` reserves for JSON-RPC and which
     // callers parse for command output.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
         .with_writer(std::io::stderr)
         .with_target(false)
@@ -182,7 +204,7 @@ fn run(cli: Cli) -> Result<()> {
     let detached_child = background::notify_fd(&cli.command).is_some();
     #[cfg(not(unix))]
     let detached_child = false;
-    if !detached_child {
+    if !detached_child && !runs_in_a_pool(&cli.command) {
         helpers::check_prerequisites();
     }
 

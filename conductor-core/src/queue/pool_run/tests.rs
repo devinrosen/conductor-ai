@@ -1,0 +1,413 @@
+use super::*;
+use crate::queue::priority::RankKey;
+use crate::queue::runkon::item::{MERGE_PHASE, RUN_PHASE};
+use crate::queue::test_setters::{
+    edit_item, fill_pool, insert_item, pool_store, seed_runner, stop_seeded_runner,
+};
+use crate::queue::QueueState;
+use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
+
+const POOL: &str = "simulator";
+
+struct Db {
+    _dir: tempfile::TempDir,
+    conn: Connection,
+    config: Config,
+}
+
+fn db() -> Db {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&dir.path().join("conductor.db"));
+    Db {
+        _dir: dir,
+        conn,
+        config: Config::default(),
+    }
+}
+
+impl Db {
+    fn run(&self, id: &str, parent: Option<&str>) {
+        insert_test_wf_run(&self.conn, id, "ticket-to-pr", "running", None);
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = ?2 WHERE id = ?1",
+                rusqlite::params![id, parent],
+            )
+            .unwrap();
+    }
+
+    /// An item for ticket `label` in the state `state`, whose run in that phase is `run`.
+    fn item(&self, label: &str, state: QueueState, run: &str) -> String {
+        self.run(run, None);
+        let item = insert_item(&self.conn, "r1", label);
+        edit_item(&self.conn, &item, |item| {
+            item.state = state;
+            match state {
+                QueueState::Merging => item.merge_run_id = Some(run.to_string()),
+                _ => item.workflow_run_id = Some(run.to_string()),
+            }
+        })
+        .unwrap();
+        item
+    }
+
+    fn line_of(&self, caller: &Caller) -> PoolLine<'_> {
+        let command = ["./ui-test.sh".to_string(), "--fast".to_string()];
+        let pool = PoolKey::new(POOL);
+        PoolLine::new(&self.conn, &self.config, pool, caller, &command).unwrap()
+    }
+
+    fn line(&self, run: Option<&str>) -> PoolLine<'_> {
+        self.line_of(&caller(run))
+    }
+
+    fn places(&self, now: DateTime<Utc>) -> Vec<Holder> {
+        let statuses = pool_store(&self.conn, &[]).status(now).unwrap();
+        let places = statuses.into_iter().filter(|s| s.pool.as_str() == POOL);
+        places.flat_map(|s| s.places).map(|p| p.holder).collect()
+    }
+
+    fn waiters(&self, now: DateTime<Utc>) -> usize {
+        let statuses = pool_store(&self.conn, &[]).status(now).unwrap();
+        let waiters = statuses.into_iter().filter(|s| s.pool.as_str() == POOL);
+        waiters.flat_map(|s| s.waiters).count()
+    }
+}
+
+fn caller(run: Option<&str>) -> Caller {
+    Caller {
+        run_id: run.map(str::to_string),
+        step: run.map(|_| "implement".to_string()),
+        under: Vec::new(),
+        pid: 4242,
+    }
+}
+
+fn after(start: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+    start + Duration::seconds(secs)
+}
+
+/// Ask for the place on a machine that has been awake for long.
+fn start(line: &mut PoolLine<'_>, now: DateTime<Utc>) -> Turn {
+    line.try_start_when(now, true).unwrap()
+}
+
+#[test]
+fn a_command_runs_under_the_place_of_its_run_tree() {
+    let db = db();
+    let now = Utc::now();
+    db.run("root", None);
+    db.run("child", Some("root"));
+    db.run("other", None);
+    fill_pool(&db.conn, &PoolKey::new(POOL), &Holder::run("root", "suite"));
+
+    for own in ["root", "child"] {
+        let mut line = db.line(Some(own));
+        assert_eq!(start(&mut line, now), Turn::RunsUnder, "{own}");
+        // It has no place of its own to renew or to give back.
+        assert_eq!(line.keep_when(now, true).unwrap(), Kept::Kept);
+        assert_eq!(line.holder_env(), "");
+    }
+    assert_eq!(db.waiters(now), 0);
+    assert_eq!(db.places(now), [Holder::run("root", "suite")]);
+
+    for stranger in [Some("other"), Some("no-such-run"), None] {
+        let mut line = db.line(stranger);
+        assert_eq!(start(&mut line, now), Turn::Waits, "{stranger:?}");
+    }
+    assert_eq!(db.waiters(now), 0, "a dropped line leaves");
+}
+
+#[test]
+fn a_command_runs_under_the_place_of_its_queue_item() {
+    for (state, phase) in [
+        (QueueState::Running, RUN_PHASE),
+        (QueueState::Merging, MERGE_PHASE),
+    ] {
+        let db = db();
+        let now = Utc::now();
+        let item = db.item("41", state, "item-run");
+        db.run("suites", Some("item-run"));
+        db.item("42", QueueState::Running, "other-run");
+        fill_pool(
+            &db.conn,
+            &PoolKey::new(POOL),
+            &Holder::queue_item(&item, phase),
+        );
+        for own in ["item-run", "suites"] {
+            let mut line = db.line(Some(own));
+            assert_eq!(start(&mut line, now), Turn::RunsUnder, "{phase}: {own}");
+        }
+        let mut line = db.line(Some("other-run"));
+        assert_eq!(start(&mut line, now), Turn::Waits, "{phase}");
+    }
+}
+
+#[test]
+fn a_command_runs_under_the_place_of_the_command_around_it() {
+    let db = db();
+    let now = Utc::now();
+    let mut outer = db.line(None);
+    assert_eq!(start(&mut outer, now), Turn::HasPlace);
+
+    let nested = Caller {
+        under: vec![outer.holder_env()],
+        ..caller(None)
+    };
+    let mut inner = db.line_of(&nested);
+    assert_eq!(start(&mut inner, now), Turn::RunsUnder);
+    // A third one inside still knows the outer place.
+    assert_eq!(inner.holder_env(), outer.holder_env());
+
+    // The outer command lost its place to another one: the nested one waits, and starts once the
+    // outer one has a place again.
+    outer.leave().unwrap();
+    let mut other = db.line(None);
+    assert_eq!(start(&mut other, now), Turn::HasPlace);
+    assert_eq!(start(&mut inner, now), Turn::Waits);
+    other.leave().unwrap();
+    inner.leave().unwrap();
+    assert_eq!(start(&mut outer, now), Turn::HasPlace);
+    assert_eq!(start(&mut inner, now), Turn::RunsUnder);
+}
+
+#[test]
+fn two_commands_take_turns() {
+    let db = db();
+    let now = Utc::now();
+    let mut first = db.line(None);
+    let mut second = db.line(None);
+    assert_eq!(start(&mut first, now), Turn::HasPlace);
+    assert_eq!(start(&mut second, now), Turn::Waits);
+    assert_eq!(start(&mut second, after(now, 5)), Turn::Waits);
+    assert_eq!(db.waiters(now), 1);
+
+    let who = second.who_has_it(after(now, 5)).unwrap();
+    assert!(who.contains("ui-test.sh (pid 4242)"), "{who}");
+    assert!(!who.contains("ahead in line"), "{who}");
+
+    first.leave().unwrap();
+    assert_eq!(start(&mut second, after(now, 10)), Turn::HasPlace);
+    assert_eq!(db.places(now).len(), 1);
+    second.leave().unwrap();
+    assert!(db.places(now).is_empty());
+}
+
+/// A run that stands in line behind a command isn't next, though nothing but the command itself
+/// can take the command's place.
+#[test]
+fn a_run_behind_a_waiting_command_is_not_served_first() {
+    let db = db();
+    let now = Utc::now();
+    let pool = PoolKey::new(POOL);
+    let mut first = db.line(None);
+    let mut second = db.line(None);
+    assert_eq!(start(&mut first, now), Turn::HasPlace);
+    assert_eq!(start(&mut second, now), Turn::Waits);
+    let run = Holder::run("queued", "suite");
+    let store = pool_store(&db.conn, &[]);
+    assert!(store.join(&pool, &run, 5, None, now).unwrap());
+
+    first.leave().unwrap();
+    let lease = Duration::minutes(5);
+    let place = store.acquire(&pool, &run, 5, lease, now).unwrap();
+    assert!(place.is_none(), "the run overtook the command");
+    assert_eq!(start(&mut second, after(now, 5)), Turn::HasPlace);
+}
+
+#[test]
+fn a_place_that_ran_out_goes_to_the_next_and_is_never_taken_back() {
+    let db = db();
+    let now = Utc::now();
+    let mut slept = db.line(None);
+    let mut next = db.line(None);
+    assert_eq!(start(&mut slept, now), Turn::HasPlace);
+    let renewed = after(now, 20);
+    assert_eq!(slept.keep_when(renewed, true).unwrap(), Kept::Kept);
+
+    // Just past the first lease the renewal still counts.
+    assert_eq!(start(&mut next, after(now, 61)), Turn::Waits);
+    let late = after(renewed, 61);
+    assert_eq!(start(&mut next, late), Turn::HasPlace);
+
+    assert_eq!(slept.keep_when(late, true).unwrap(), Kept::Lost);
+    assert_eq!(slept.keep_when(late, true).unwrap(), Kept::StillLost);
+    assert_eq!(db.places(late).len(), 1, "the pool has one place");
+
+    next.leave().unwrap();
+    let later = after(late, 20);
+    assert_eq!(slept.keep_when(later, true).unwrap(), Kept::Regained);
+    assert_eq!(slept.keep_when(later, true).unwrap(), Kept::Kept);
+    slept.leave().unwrap();
+    assert!(db.places(later).is_empty());
+    assert_eq!(db.waiters(later), 0);
+}
+
+#[test]
+fn nothing_is_reaped_before_the_machine_settled_or_while_a_runner_is_there() {
+    let db = db();
+    let now = Utc::now();
+    let mut killed = db.line(None);
+    assert_eq!(start(&mut killed, now), Turn::HasPlace);
+    let late = after(now, 61);
+
+    let mut next = db.line(None);
+    assert_eq!(next.try_start_when(late, false).unwrap(), Turn::Waits);
+    // The runner reaps itself.
+    seed_runner(
+        &db.conn,
+        std::process::id(),
+        "test-build",
+        Duration::hours(1),
+    );
+    assert_eq!(start(&mut next, late), Turn::Waits);
+    stop_seeded_runner(&db.conn);
+    assert_eq!(start(&mut next, late), Turn::HasPlace);
+}
+
+#[test]
+fn reaping_keeps_the_place_of_a_run_that_goes_on() {
+    let db = db();
+    let now = Utc::now();
+    let pool = PoolKey::new(POOL);
+    db.run("live", None);
+    let owned_until = |until: DateTime<Utc>| {
+        db.conn
+            .execute(
+                "UPDATE workflow_runs SET owner_token = 'me', lease_until = ?1 WHERE id = 'live'",
+                [until.to_rfc3339()],
+            )
+            .unwrap();
+    };
+    owned_until(after(now, 3600));
+    let store = pool_store(&db.conn, &[(POOL, 1)]);
+    let suite = Holder::run("live", "suite");
+    let lease = Duration::seconds(30);
+    assert!(store
+        .acquire(&pool, &suite, 0, lease, now)
+        .unwrap()
+        .is_some());
+
+    let late = after(now, 61);
+    let mut line = db.line(None);
+    assert_eq!(start(&mut line, late), Turn::Waits);
+    assert_eq!(db.places(late), [suite]);
+
+    // Its engine is gone, and so is the lease that the reaping gave it.
+    owned_until(now);
+    let much_later = after(now, 24 * 3600);
+    assert_eq!(start(&mut line, much_later), Turn::HasPlace);
+}
+
+#[test]
+fn a_command_stands_in_line_with_its_ticket() {
+    let db = db();
+    let merging = db.item("41", QueueState::Merging, "merge-run");
+    let running = db.item("42", QueueState::Running, "ticket-run");
+    db.run("nested", Some("ticket-run"));
+    db.run("by-hand", None);
+    let place = |item: &str, key: RankKey| {
+        let row = Stores::on(&db.conn).unwrap().row(&db.conn, item).unwrap();
+        let rank = TableRanking::from_config(&db.config).rank_of(Some("repo-r1"), key);
+        combine(rank, row.unwrap().item.position)
+    };
+
+    let merge = db.line(Some("merge-run")).priority;
+    let ticket = db.line(Some("ticket-run")).priority;
+    assert_eq!(merge, place(&merging, RankKey::Merge));
+    assert_eq!(ticket, place(&running, RankKey::Implement));
+    assert_eq!(db.line(Some("nested")).priority, ticket);
+    assert!(merge < ticket, "the lower one goes first");
+    for outside in [None, Some("by-hand"), Some("no-such-run")] {
+        assert_eq!(db.line(outside).priority, OUTSIDE_PRIORITY, "{outside:?}");
+    }
+}
+
+#[test]
+fn the_label_says_what_runs_and_for_whom() {
+    let db = db();
+    db.run("by-hand", None);
+    let label = |caller: &Caller| match db.line_of(caller).holder.clone() {
+        Holder::Process { label, .. } => label,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(label(&caller(None)), "ui-test.sh (pid 4242)");
+    assert_eq!(label(&caller(Some("no-such-run"))), "ui-test.sh (pid 4242)");
+    assert_eq!(
+        label(&caller(Some("by-hand"))),
+        "ui-test.sh (ticket-to-pr at implement)"
+    );
+
+    // One linked to its ticket names it.
+    db.item("41", QueueState::Running, "ticket-run");
+    db.conn
+        .execute(
+            "UPDATE workflow_runs SET repo_id = 'r1', ticket_id = \
+             (SELECT id FROM tickets WHERE source_id = '41') WHERE id = 'ticket-run'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        label(&caller(Some("ticket-run"))),
+        "ui-test.sh (repo-r1#41, ticket-to-pr at implement)"
+    );
+}
+
+#[test]
+fn a_label_shows_the_program_and_no_arguments() {
+    let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        shown_command(&words(&[
+            "./test.sh",
+            "--token",
+            "abc123",
+            "PASSWORD=hunter2"
+        ])),
+        "test.sh"
+    );
+    assert_eq!(
+        shown_command(&words(&["/opt/bin/sh", "-c", "echo secret"])),
+        "sh"
+    );
+    assert_eq!(
+        shown_command(&words(&["a
+b	c"])),
+        "a b c"
+    );
+    let exact = "é".repeat(LABEL_COMMAND_CHARS);
+    assert_eq!(shown_command(&words(&[&exact])), exact);
+    let long = shown_command(&words(&[&format!("{exact}x")]));
+    assert_eq!(long, format!("{exact}…"));
+}
+
+#[test]
+fn the_queues_own_pools_are_refused() {
+    for name in [
+        "agent",
+        "check",
+        "merge",
+        "merge:alpha/main",
+        "",
+        "none",
+        "merge:*",
+        "sim*",
+        "two words",
+        "{{pool}}",
+    ] {
+        assert!(check_pool_name(name).is_err(), "{name:?}");
+    }
+    for name in ["simulator", "compute"] {
+        assert_eq!(check_pool_name(name).unwrap().as_str(), name);
+    }
+}
+
+#[test]
+fn a_max_wait_is_read_as_a_length() {
+    assert_eq!(parse_max_wait("30s").unwrap(), Duration::seconds(30));
+    assert_eq!(parse_max_wait("10m").unwrap(), Duration::minutes(10));
+    assert_eq!(parse_max_wait("1d").unwrap(), Duration::days(1));
+    for wrong in ["", "soon", "0s", "31d"] {
+        let error = parse_max_wait(wrong).unwrap_err().to_string();
+        assert!(error.contains("--max-wait"), "{wrong:?}: {error}");
+    }
+}

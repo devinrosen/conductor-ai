@@ -50,7 +50,7 @@
 //! [`step_pools`] says which pool each running step is in, and lists those in none (#4189).
 //! [`assignments`] says which workflow's runs use which pool, and changes it live (#4086).
 //! [`outside`] serves the runs started outside the queue that wait for a place while no queue
-//! runner is live.
+//! runner is live. [`pool_run`] takes a place around one command (`queue pool run`, #4153).
 //!
 //! [`wait`] blocks until an item needs a person, a step takes longer than usual or nothing is left
 //! to run (#3794, #4003). It writes only which slow and stalled steps it has reported.
@@ -94,6 +94,7 @@ pub mod outside;
 pub mod parking;
 pub mod pause;
 pub mod person;
+pub mod pool_run;
 pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;

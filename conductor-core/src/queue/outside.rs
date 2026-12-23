@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::runkon::launcher::{ResumeReason, RunResume};
 use super::runkon::QueueLauncher;
-use super::runner::{runner_lease_secs, runner_status};
+use super::runner::{runner_lease_secs, runner_status, runner_status_with};
 use super::store::Stores;
 use crate::config::Config;
 use crate::db::{self, immediate, query_collect};
@@ -112,7 +112,8 @@ pub(crate) fn waits_in_process(
         Holder::Run { run_id, .. } => {
             Ok(how_it_waits(conn, pool, run_id, now)? == Waits::InProcess)
         }
-        Holder::QueueItem { .. } => Ok(false),
+        // A process waits by its own lease, which runkon ends.
+        Holder::QueueItem { .. } | Holder::Process { .. } => Ok(false),
     }
 }
 
@@ -525,8 +526,7 @@ impl<'a> OutsideServer<'a> {
         }
         let pools = Stores::on(conn)?.pools()?;
         if settled {
-            self.reap(conn, &pools, now)?;
-            drop_dead_waiters(conn, now)?;
+            reap(conn, &pools, self.place_lease(), now)?;
         }
         self.rejoin(conn, &pools, now)?;
         if !outside_run_waits(conn)? {
@@ -573,19 +573,6 @@ impl<'a> OutsideServer<'a> {
         Ok(())
     }
 
-    /// Give back the places nobody uses any more. A place whose run goes on is renewed first: the
-    /// queue's runner renews those of its items, and it isn't there.
-    fn reap(&self, conn: &Connection, pools: &SqlitePoolStore, now: DateTime<Utc>) -> Result<()> {
-        for place in pools.status(now)?.iter().flat_map(|s| &s.places) {
-            if place.lease_until > now || !holder_is_live(conn, &place.holder, now)? {
-                continue;
-            }
-            let _stale_when_given_back_meanwhile = pools.renew(place, self.place_lease(), now)?;
-        }
-        pools.reap_expired(now)?;
-        Ok(())
-    }
-
     /// Put each suspended run back in line that has neither a place nor a place in line: the one
     /// it was given ran out before its process took it, or a queue runner took it out.
     fn rejoin(&self, conn: &Connection, pools: &SqlitePoolStore, now: DateTime<Utc>) -> Result<()> {
@@ -596,7 +583,7 @@ impl<'a> OutsideServer<'a> {
                     || s.waiters.iter().any(|w| w.holder.same_as(&run.holder))
             });
             if !known {
-                pools.join(&run.pool, &run.holder, OUTSIDE_PRIORITY, now)?;
+                pools.join(&run.pool, &run.holder, OUTSIDE_PRIORITY, None, now)?;
             }
         }
         Ok(())
@@ -612,7 +599,8 @@ impl<'a> OutsideServer<'a> {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         for holder in pools.grantable(pool, now)? {
-            // Queued work waits for the queue's runner, and nothing behind it overtakes it.
+            // Queued work waits for the queue's runner, and a process (`queue pool run`) takes
+            // its place itself. Nothing behind either overtakes it.
             let (Some(root), Holder::Run { run_id, .. }) = (outside_root(conn, &holder)?, &holder)
             else {
                 break;
@@ -675,14 +663,61 @@ impl<'a> OutsideServer<'a> {
             crate::workflow::fail_workflow_run(conn, root, &why)?;
             return Ok(());
         }
-        pools.join(pool, holder, OUTSIDE_PRIORITY, now)?;
+        pools.join(pool, holder, OUTSIDE_PRIORITY, None, now)?;
         Ok(())
     }
 
     fn place_lease(&self) -> chrono::Duration {
-        let polls = i64::try_from(runner_lease_secs(self.config)).unwrap_or(i64::from(u32::MAX));
-        chrono::Duration::minutes(PLACE_LEASE_MINUTES).max(chrono::Duration::seconds(polls))
+        place_lease(self.config)
     }
+}
+
+/// How long the place of a run is kept for it by whoever serves the pools.
+fn place_lease(config: &Config) -> chrono::Duration {
+    let polls = i64::try_from(runner_lease_secs(config)).unwrap_or(i64::from(u32::MAX));
+    chrono::Duration::minutes(PLACE_LEASE_MINUTES).max(chrono::Duration::seconds(polls))
+}
+
+/// Give back the places nobody uses any more, and take those who are gone out of line. A place
+/// whose run goes on is renewed first, for `lease`: the queue's runner renews those of its items,
+/// and it isn't there.
+fn reap(
+    conn: &Connection,
+    pools: &SqlitePoolStore,
+    lease: chrono::Duration,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    for place in pools.status(now)?.iter().flat_map(|s| &s.places) {
+        if place.lease_until > now || !holder_is_live(conn, &place.holder, now)? {
+            continue;
+        }
+        let _stale_when_given_back_meanwhile = pools.renew(place, lease, now)?;
+    }
+    pools.reap_expired(now)?;
+    drop_dead_waiters(conn, now)?;
+    Ok(())
+}
+
+/// [`reap`] for a process that waits for a place itself (`conductor queue pool run`), when neither
+/// a queue runner nor the server is live to do it: a killed command would keep its place for good
+/// otherwise. Not before the machine `settled` after it woke, when every lease has run out.
+/// Returns whether it reaped.
+pub(super) fn reap_unserved(
+    conn: &Connection,
+    config: &Config,
+    now: DateTime<Utc>,
+    settled: bool,
+) -> Result<bool> {
+    if !settled {
+        return Ok(false);
+    }
+    let status = runner_status_with(conn, now, &pid_is_alive)?;
+    if status.running || status.outside_runner.is_some() {
+        return Ok(false);
+    }
+    let pools = Stores::on(conn)?.pools()?;
+    reap(conn, &pools, place_lease(config), now)?;
+    Ok(true)
 }
 
 /// Whether an engine still drives what `holder` has its place for: the run, or a run of the
@@ -700,6 +735,8 @@ fn holder_is_live(conn: &Connection, holder: &Holder, now: DateTime<Utc>) -> Res
             }
             None => Vec::new(),
         },
+        // Only its lease says whether a process is there.
+        Holder::Process { .. } => Vec::new(),
     };
     for root in roots {
         if tree_is_live(conn, &root, now)? {
