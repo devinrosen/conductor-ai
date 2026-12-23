@@ -342,6 +342,8 @@ conductor queue pool reset agent               # back to the config's size
   steps a run asks for its place again: when the pool has more holders than places, the run gives its
   place back and waits. **0** holds the pool: nobody starts another step there. (Only in the config
   does 0 count as 1.)
+- **To free a place now,** cancel the run that holds it: a running script step is stopped, and its
+  place is free [within the grace period](#a-pool-for-a-repos-own-step).
 - **How long it lasts.** Until `pool reset`, or until `--for` (`30m`, `2h`, `1d`, at most 30 days)
   runs out. It is stored, so it outlasts `queue stop` + `queue run`, holds with no runner running,
   and wins over the config meanwhile.
@@ -849,6 +851,12 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
   [pipeline/README.md](../pipeline/README.md#a-pool-for-a-script-step-resources).
 - **A merge run takes these places too,** and keeps its place among the merges while it waits.
 - **A step in an `always` block** waits inside its run's process, because such a step can't suspend.
+- **A place is given back when its step ends, and a cancel ends a running script step** (#4291). The
+  script's process group gets SIGTERM, then SIGKILL after 10 s, in nested runs too. So the place is
+  free within that grace period, give or take a second or two, and `queue pool list` can still show
+  the holder until then. Two things aren't stopped: a process that left the group (`setsid`,
+  `launchd`), and the script of a run whose engine process has died. That run's place stays held
+  until its lease runs out.
 - **The repo still needs a lock of its own** for what takes no place: runs started outside the queue,
   and the suites that the `verify-acceptance` agent of a merge runs itself.
 
