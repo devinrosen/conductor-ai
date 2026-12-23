@@ -113,6 +113,7 @@ mod tests {
     use super::super::step_delay::running_scripts;
     use super::*;
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
+    use rusqlite::Connection;
 
     fn progress(doing: &str, done: Option<u64>, total: Option<u64>) -> StepProgress {
         StepProgress {
