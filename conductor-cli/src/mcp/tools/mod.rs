@@ -584,9 +584,12 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_approve_gate",
-            "Approve a waiting gate in a workflow run, named by its step_id. The answer is refused \
-             and changes nothing without a step_id, or when that gate was already answered or \
-             isn't waiting; the error says by whom and which gate is waiting now. Read a newly \
+            "Approve a waiting gate in a workflow run, named by its step_id. For the gate of a \
+             queue item give `ticket`: the run that holds the gate is looked up among the item's \
+             ticket run, prepare run and merge run and their child runs. For a run outside the \
+             queue give `run_id`. Give exactly one of the two. The answer is refused and changes \
+             nothing without a step_id, or when that gate was already answered or isn't waiting; \
+             the error says by whom and which gates are waiting now. Read a newly \
              waiting gate before answering it. \
              When the gate has multi-select options, pass the chosen values as `selections`. \
              An empty selections array means 'approve with nothing selected' (skip). \
@@ -599,7 +602,8 @@ fn all_tools() -> Vec<Tool> {
                 let mut m = serde_json::Map::new();
                 m.insert("type".into(), json!("object"));
                 m.insert("properties".into(), json!({
-                    "run_id": { "type": "string", "description": "Workflow run ID: the run that owns the gate" },
+                    "run_id": { "type": "string", "description": "Workflow run ID: the run that owns the gate. Not with ticket" },
+                    "ticket": { "type": "string", "description": "Queued ticket whose gate to answer, instead of run_id: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id" },
                     "step_id": { "type": "string", "description": "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run or the queue tools' waiting_gate" },
                     "feedback": { "type": "string", "description": "Optional feedback or approval message" },
                     "selections": {
@@ -608,18 +612,30 @@ fn all_tools() -> Vec<Tool> {
                         "description": "Optional list of selected option values for multi-select gates"
                     }
                 }));
-                m.insert("required".into(), json!(["run_id", "step_id"]));
+                m.insert("required".into(), json!(["step_id"]));
                 m
             }),
         ),
         Tool::new(
             "conductor_reject_gate",
             "Reject a waiting gate in a workflow run, named by its step_id; refused like an \
-             approval when that gate isn't waiting. Like an approval, the answer is recorded \
+             approval when that gate isn't waiting. As for an approval, give `ticket` for the \
+             gate of a queue item or `run_id` for a run outside the queue, exactly one of the \
+             two. Like an approval, the answer is recorded \
              straight away, and the reply says so when a queue item's run has to wait for a free \
              slot before it acts on it, which takes a running queue runner.",
             schema(&[
-                ("run_id", "Workflow run ID: the run that owns the gate", true),
+                (
+                    "run_id",
+                    "Workflow run ID: the run that owns the gate. Not with ticket",
+                    false,
+                ),
+                (
+                    "ticket",
+                    "Queued ticket whose gate to answer, instead of run_id: `<repo>#<n>`, a bare \
+                     number, a ticket ULID or a queue item id",
+                    false,
+                ),
                 (
                     "step_id",
                     "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run \
@@ -753,8 +769,9 @@ fn all_tools() -> Vec<Tool> {
              pipeline base has no `merge-prepared` goes from `approved` to `merging` with \
              verify-and-merge. \
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
-             gate: the `run_id` and `step_id` to answer (conductor_approve_gate or \
-             conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
+             gate: the `run_id` that holds it and the `step_id` to answer (conductor_approve_gate \
+             or conductor_reject_gate with the item's `ticket` and that `step_id`), \
+             `step_name`, `gate_type`, `prompt` and `waiting_since`; \
              null otherwise. `waiting_for_slot` is set while the run of a `gated` or `merging` \
              item waits for a place: `pool` is `agent` for a free `max_concurrent` slot, or the \
              pool the repo's `[resources]` name; `step` is the step that waits; `answered_gate` is \
@@ -841,8 +858,9 @@ fn all_tools() -> Vec<Tool> {
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
-             conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
-             `step_id`; for a stalled or slow one look at `delayed_step` (the step, its time so \
+             conductor_approve_gate or conductor_reject_gate with the item's `ticket` \
+             (`<repo>#<n>`) and `waiting_gate`'s `step_id`; \
+             for a stalled or slow one look at `delayed_step` (the step, its time so \
              far, its limit and why in `description`): nothing was stopped, and each slow step is \
              returned once, a stalled one again after `[queue] stall_repeat_minutes` (default 30) or after it made progress; for a \
              failed item \
@@ -1505,10 +1523,12 @@ fn all_tools() -> Vec<Tool> {
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
              ready or already fixed, and agent questions. Claimed requests are included, with \
              `request.claim` set. Each entry has the `request` (kind, subject, asker, asks, \
-             who, since, actions, claim; `who` is who may act: person, agent or either, \
+             who, since, actions, claim, gate; `gate` has the `run_id` and `step_id` of the gate \
+             that asks, null when none does; `who` is who may act: person, agent or either, \
              always person today) and `about` (repo, ticket, title, url, workflow, run_id, \
              pr_number). Same JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
-             Answer a request with `conductor_approve_gate` / `conductor_reject_gate`, \
+             Answer a request with `conductor_approve_gate` / `conductor_reject_gate` (with \
+             `gate`'s `run_id` and `step_id`, or a queue item's `ticket` and the `step_id`), \
              `conductor_queue_approve`, `conductor_queue_retry` or \
              `conductor_submit_agent_feedback`.",
             schema(&[]),

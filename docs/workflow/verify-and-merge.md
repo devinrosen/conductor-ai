@@ -100,7 +100,7 @@ A criterion that only a person can check should say so in the issue, for example
 
 **The gate.** When a criterion needs a person, when the fix agent couldn't show whether the only failed criterion holds (see [A criterion the fix can't prove](#a-criterion-the-fix-cant-prove)), when a withheld review has to be signed off (see [Sign-off](#sign-off)), or with `confirm=true`, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt has everything that applies: the changed pipeline files, and each `needs_person` criterion with what to check, so it can be answered from a phone. With none of these, the run merges without a gate.
 
-- **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge into the same repo and base is running.
+- **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge into the same repo and base is running, and `--ticket <repo>#<n>` can stand in for `<run_id>`, here and in `gate-reject`.
 - **Reject** (`conductor workflow gate-reject <run_id> --step-id <step_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item fails with that reason.
 
 Either answer is posted on the PR with its note. An approval that can't be posted fails the run before the merge, and a resume tries again. A rejection that can't be posted only warns, and still stops the run.

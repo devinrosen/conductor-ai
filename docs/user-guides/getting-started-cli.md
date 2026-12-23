@@ -256,6 +256,12 @@ conductor workflow gate-reject <run-id> --step-id <step-id> --feedback "Fix the 
 conductor workflow gate-feedback <run-id> --step-id <step-id> "Focus on the auth module, skip UI changes"
 ```
 
+For a ticket in the queue, `gate-approve` and `gate-reject` take `--ticket <repo>#<n>` instead of the run ID, and find the run that holds the gate. The step ID is still required: `step_id` of the item's `waiting_gate` in `conductor queue status --json`.
+
+```bash
+conductor workflow gate-approve --ticket <repo>#<n> --step-id <step-id>
+```
+
 If someone answered that gate before you, the command fails, says who and when, and changes nothing, even when a later gate is waiting.
 
 The run continues on its own. If it belongs to a queue item and no queue slot is free, the command says that it waits for one; the answer is already recorded, and the queue runner has to be running to continue it.
@@ -271,7 +277,7 @@ conductor needs-you
 conductor needs-you --json   # the body of GET /api/needs-you
 ```
 
-Each line has how long the request has waited, its kind, its subject (`<repo>#<ticket>`, or the run ID when there is no ticket) and what it asks. `--json` prints the same JSON as `GET /api/needs-you`: each request with its actions and claim, and what it is about (repo, ticket, title, URL, workflow, run and PR). The `conductor_needs_you` MCP tool returns the same JSON.
+Each line has how long the request has waited, its kind, its subject (`<repo>#<ticket>`, or the run ID when there is no ticket) and what it asks. `--json` prints the same JSON as `GET /api/needs-you`: each request with its actions, its claim and, when a gate asks, the `gate` to answer (`run_id` and `step_id`), and what it is about (repo, ticket, title, URL, workflow, run and PR). The `conductor_needs_you` MCP tool returns the same JSON.
 
 ### In Claude Code's status line
 

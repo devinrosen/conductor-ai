@@ -646,6 +646,69 @@ fn insert_test_record(
     );
 }
 
+/// Which run of a queue item holds the gate that [`seed_item_at_gate`] opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateIn {
+    TicketRun,
+    /// A child of the ticket run.
+    ChildRun,
+    MergeRun,
+}
+
+impl GateIn {
+    pub const ALL: [GateIn; 3] = [GateIn::TicketRun, GateIn::ChildRun, GateIn::MergeRun];
+}
+
+/// Queue ticket `ticket` of `repo_id`, whose run waits at the `human_review` gate `gate-<ticket>`
+/// in the run `place` says. Live engines drive its runs, so nothing reaps them. Returns the ID of
+/// the run that holds the gate.
+pub fn seed_item_at_gate(conn: &Connection, repo_id: &str, ticket: &str, place: GateIn) -> String {
+    use crate::queue::{self, QueueState};
+    let (own, child) = (format!("run-{ticket}"), format!("child-{ticket}"));
+    let merge = format!("merge-{ticket}");
+    for (id, workflow, parent) in [
+        (&own, "ticket-to-pr", None),
+        (&child, "iterate-pr", Some(&own)),
+        (&merge, "verify-and-merge", None),
+    ] {
+        insert_test_wf_run(conn, id, workflow, "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?2, \
+             lease_until = datetime('now', '+1 hour') WHERE id = ?1",
+            rusqlite::params![id, parent],
+        )
+        .unwrap();
+    }
+    let holder = match place {
+        GateIn::TicketRun => &own,
+        GateIn::ChildRun => &child,
+        GateIn::MergeRun => &merge,
+    };
+    insert_test_pushback_gate(
+        conn,
+        &format!("gate-{ticket}"),
+        holder,
+        1,
+        "2026-01-01T00:00:00Z",
+        "waiting",
+        None,
+        None,
+        None,
+    );
+    let item = queue::insert_item(conn, repo_id, ticket);
+    queue::edit_item(conn, &item, |item| {
+        item.workflow_run_id = Some(own.clone());
+        if place == GateIn::MergeRun {
+            item.state = QueueState::Merging;
+            item.merge_run_id = Some(merge.clone());
+        } else {
+            item.state = QueueState::Gated;
+        }
+    })
+    .unwrap();
+    holder.clone()
+}
+
 /// Queue two new tickets of `repo_id` as a live runner (this process) leaves them when no slot
 /// is free: the first item `gated` with `run_id` as its run, the second `running` with a place in
 /// the `agent` pool, which has one. Returns both item ids.

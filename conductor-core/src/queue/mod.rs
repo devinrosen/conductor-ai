@@ -125,7 +125,7 @@ pub use commands::{
     remove_items, ClearReport,
 };
 pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
-pub use gate_answer::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+pub use gate_answer::{answer_gate, answer_item_gate, AfterAnswer, AnsweredGate, GateAnswer};
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};

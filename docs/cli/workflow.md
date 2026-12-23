@@ -520,13 +520,16 @@ To delete a run instead, use: conductor workflow purge --run <RUN_ID>
 ```text
 Approve a pending human gate
 
-Usage: conductor workflow gate-approve [OPTIONS] <RUN_ID>
+Usage: conductor workflow gate-approve [OPTIONS] [RUN_ID]
 
 Arguments:
-  <RUN_ID>
+  [RUN_ID]
           Workflow run ID — find it with: conductor workflow runs <repo>
 
 Options:
+      --ticket <TICKET>
+          Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
+
       --step-id <STEP_ID>
           Step ID of the gate to approve (required)
 
@@ -536,6 +539,7 @@ Options:
 A gate pauses the workflow at a checkpoint waiting for human approval.
 Find the RUN_ID with: conductor workflow runs <repo>
 Find the step ID with: conductor workflow run-show <RUN_ID>
+For a queued ticket, give --ticket instead of RUN_ID; the step ID is `step_id` of `waiting_gate` in: conductor queue status --json
 The answer is refused if that gate was already answered, even when a later gate is waiting.
 ```
 
@@ -544,13 +548,16 @@ The answer is refused if that gate was already answered, even when a later gate 
 ```text
 Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
 
-Usage: conductor workflow gate-reject [OPTIONS] <RUN_ID>
+Usage: conductor workflow gate-reject [OPTIONS] [RUN_ID]
 
 Arguments:
-  <RUN_ID>
+  [RUN_ID]
           Workflow run ID — find it with: conductor workflow runs <repo>
 
 Options:
+      --ticket <TICKET>
+          Queued ticket whose gate to answer, instead of RUN_ID: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. The run that holds the gate is looked up
+
       --step-id <STEP_ID>
           Step ID of the gate to reject (required)
 
@@ -564,6 +571,7 @@ A gate pauses the workflow at a checkpoint waiting for human approval.
 A rejection fails the run, unless the gate has `on_reject = continue`: then the run goes on, and the feedback reaches its next steps (iterate-pr's review stop runs another round with it).
 Find the RUN_ID with: conductor workflow runs <repo>
 Find the step ID with: conductor workflow run-show <RUN_ID>
+For a queued ticket, give --ticket instead of RUN_ID; the step ID is `step_id` of `waiting_gate` in: conductor queue status --json
 The answer is refused if that gate was already answered, even when a later gate is waiting.
 ```
 

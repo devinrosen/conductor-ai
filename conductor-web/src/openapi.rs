@@ -746,7 +746,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/NeedsYou");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 4] = [
+        let expected: [(&str, &[&str]); 5] = [
             ("NeedsYou", &["requests"]),
             ("NeedsYouEntry", &["request", "about"]),
             (
@@ -762,6 +762,7 @@ mod tests {
                 ],
             ),
             ("Claim", &["by", "note", "since", "until"]),
+            ("RequestGate", &["run_id", "step_id"]),
         ];
         for (schema, fields) in expected {
             let properties = &schemas[schema]["properties"];

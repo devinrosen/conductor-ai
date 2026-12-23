@@ -1,15 +1,35 @@
-use conductor_core::queue::{answer_gate, AfterAnswer, GateAnswer};
+use conductor_core::queue::{answer_gate, answer_item_gate, GateAnswer};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
 use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
 
-/// The reply to a recorded answer, saying so when the run waits for a queue slot (#3801) or
-/// another merge (#3855).
-fn answered(verb: &str, run_id: &str, after: AfterAnswer) -> CallToolResult {
-    let reply = format!("Gate {verb} for run {run_id}.");
-    tool_ok(match after.message() {
+/// Answer the gate that `args` name: `step_id`, in the run `run_id` or in one of the runs of the
+/// queued `ticket`. The reply says so when the run waits for a queue slot (#3801) or another
+/// merge (#3855).
+fn answer_named_gate(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    answer: GateAnswer<'_>,
+    verb: &str,
+) -> CallToolResult {
+    let conn = &conductor.conn;
+    let given = |key| get_arg(args, key).filter(|value| !value.trim().is_empty());
+    // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
+    let step_id = get_arg(args, "step_id");
+    let answered = match (given("run_id"), given("ticket")) {
+        (Some(run_id), None) => answer_gate(conn, run_id, step_id, "mcp", answer),
+        (None, Some(ticket)) => answer_item_gate(conn, ticket, step_id, "mcp", answer),
+        (Some(_), Some(_)) => return tool_err("Give either run_id or ticket, not both"),
+        (None, None) => return tool_err("Missing required argument: run_id or ticket"),
+    };
+    let gate = match answered {
+        Ok(gate) => gate,
+        Err(e) => return tool_err(e),
+    };
+    let reply = format!("Gate {verb} for run {}.", gate.run_id);
+    tool_ok(match gate.after.message() {
         Some(message) => format!("{reply} {message}"),
         None => reply,
     })
@@ -19,11 +39,6 @@ pub(super) fn tool_approve_gate(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    let run_id = require_arg!(args, "run_id");
-    // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
-    let step_id = get_arg(args, "step_id");
-    let feedback = get_arg(args, "feedback");
-
     // Optional selections: JSON array of strings, e.g. ["finding-1","finding-2"]
     let selections: Option<Vec<String>> =
         args.get("selections")
@@ -33,32 +48,21 @@ pub(super) fn tool_approve_gate(
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect()
             });
-
-    let conn = &conductor.conn;
     let answer = GateAnswer::Approve {
-        feedback,
+        feedback: get_arg(args, "feedback"),
         selections: selections.as_deref(),
     };
-    match answer_gate(conn, run_id, step_id, "mcp", answer) {
-        Ok(gate) => answered("approved", run_id, gate.after),
-        Err(e) => tool_err(e),
-    }
+    answer_named_gate(conductor, args, answer, "approved")
 }
 
 pub(super) fn tool_reject_gate(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    let run_id = require_arg!(args, "run_id");
-    // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
-    let step_id = get_arg(args, "step_id");
-    let conn = &conductor.conn;
-    let feedback = get_arg(args, "feedback");
-    let answer = GateAnswer::Reject { feedback };
-    match answer_gate(conn, run_id, step_id, "mcp", answer) {
-        Ok(gate) => answered("rejected", run_id, gate.after),
-        Err(e) => tool_err(e),
-    }
+    let answer = GateAnswer::Reject {
+        feedback: get_arg(args, "feedback"),
+    };
+    answer_named_gate(conductor, args, answer, "rejected")
 }
 
 // ---------------------------------------------------------------------------
@@ -69,6 +73,7 @@ pub(super) fn tool_reject_gate(
 mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
+    use conductor_core::test_helpers::{self as th, GateIn};
     use serde_json::Value;
 
     fn empty_args() -> serde_json::Map<String, Value> {
@@ -150,6 +155,7 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(text.contains("Missing required argument"), "got: {text}");
+        assert!(text.contains("run_id or ticket"), "got: {text}");
     }
 
     #[test]
@@ -162,6 +168,7 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(text.contains("Missing required argument"), "got: {text}");
+        assert!(text.contains("run_id or ticket"), "got: {text}");
     }
 
     #[test]
@@ -305,5 +312,125 @@ mod tests {
             .expect("get steps");
         assert_eq!(steps[0].gate_feedback.as_deref(), Some("Needs more work"));
         assert_eq!(steps[0].gate_approved_by.as_deref(), Some("mcp"));
+    }
+
+    type Tool = fn(&Conductor, &serde_json::Map<String, Value>) -> CallToolResult;
+    const TOOLS: [(Tool, &str); 2] = [
+        (tool_approve_gate as Tool, "completed"),
+        (tool_reject_gate as Tool, "failed"),
+    ];
+
+    /// A conductor with the repo `alpha`, whose ticket 1 waits at the gate `gate-1` in `place`.
+    /// Returns the run that holds the gate too.
+    fn item_at_gate(place: GateIn) -> (tempfile::NamedTempFile, Conductor, String) {
+        let (f, c) = make_test_conductor();
+        th::insert_test_repo(&c.conn, "r1", "alpha", "/tmp/mcp-gates-alpha");
+        let run_id = th::seed_item_at_gate(&c.conn, "r1", "1", place);
+        (f, c, run_id)
+    }
+
+    fn ticket_args(ticket: &str, step_id: Option<&str>) -> serde_json::Map<String, Value> {
+        let mut m = args_with("ticket", ticket);
+        if let Some(step_id) = step_id {
+            m.insert("step_id".to_string(), Value::String(step_id.to_string()));
+        }
+        m
+    }
+
+    fn step_status(c: &Conductor, step_id: &str) -> String {
+        c.conn
+            .query_row(
+                "SELECT status FROM workflow_run_steps WHERE id = ?1",
+                [step_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The text of a reply, which is an error or not as `is_error` says.
+    fn reply(result: &CallToolResult, is_error: bool) -> String {
+        let text = result.content[0].as_text().unwrap().text.clone();
+        assert_eq!(result.is_error == Some(true), is_error, "{text}");
+        text
+    }
+
+    #[test]
+    fn a_ticket_stands_in_for_the_run_id() {
+        for place in GateIn::ALL {
+            for (tool, status) in TOOLS {
+                let (_f, c, run_id) = item_at_gate(place);
+                let text = reply(&tool(&c, &ticket_args("alpha#1", Some("gate-1"))), false);
+                assert!(text.contains(&format!("for run {run_id}.")), "{text}");
+                assert_eq!(step_status(&c, "gate-1"), status, "{place:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_answer_by_ticket_changes_nothing_and_lists_the_waiting_gates() {
+        for (tool, _) in TOOLS {
+            let (_f, c, run_id) = item_at_gate(GateIn::MergeRun);
+            // Ticket 1's child run waits at a gate too, and its ticket run had one answered.
+            let gate = |id: &str, run: &str| {
+                let at = "2026-01-01T00:01:00Z";
+                th::insert_test_approval_gate(&c.conn, id, run, 2, at, "waiting", None, None, None);
+            };
+            gate("second", "child-1");
+            gate("answered", "run-1");
+            conductor_core::workflow::approve_gate(&c.conn, "answered", "alice", None, None)
+                .unwrap();
+            for (step_id, says) in [
+                (None, "must name its gate"),
+                (Some("nope"), "there is no such step"),
+                (Some("answered"), "already approved by alice"),
+            ] {
+                let text = reply(&tool(&c, &ticket_args("alpha#1", step_id)), true);
+                assert!(text.contains(says), "{text}");
+                for (run, step) in [(run_id.as_str(), "gate-1"), ("child-1", "second")] {
+                    let listed = format!("(run {run}, step ID {step})");
+                    assert!(text.contains(&listed), "{text}");
+                    assert_eq!(step_status(&c, step), "waiting");
+                }
+            }
+
+            // The gate named is answered, and the other one still waits.
+            reply(&tool(&c, &ticket_args("alpha#1", Some("second"))), false);
+            assert_ne!(step_status(&c, "second"), "waiting");
+            assert_eq!(step_status(&c, "gate-1"), "waiting");
+        }
+    }
+
+    #[test]
+    fn a_ticket_with_no_gate_waiting_or_not_queued_is_an_error() {
+        for (tool, _) in TOOLS {
+            let (_f, c, _) = item_at_gate(GateIn::TicketRun);
+            conductor_core::queue::insert_item(&c.conn, "r1", "2");
+            for step_id in [None, Some("gate-1")] {
+                let text = reply(&tool(&c, &ticket_args("alpha#2", step_id)), true);
+                assert!(
+                    text.contains("alpha#2 has no gate waiting: it is pending"),
+                    "{text}"
+                );
+                let text = reply(&tool(&c, &ticket_args("alpha#9", step_id)), true);
+                assert!(text.contains("no queue item matches 'alpha#9'"), "{text}");
+            }
+            assert_eq!(step_status(&c, "gate-1"), "waiting");
+        }
+    }
+
+    #[test]
+    fn a_ticket_and_a_run_id_together_or_neither_is_an_error() {
+        for (tool, _) in TOOLS {
+            let (_f, c, run_id) = item_at_gate(GateIn::TicketRun);
+            let mut both = ticket_args("alpha#1", Some("gate-1"));
+            both.insert("run_id".to_string(), Value::String(run_id));
+            let text = reply(&tool(&c, &both), true);
+            assert!(text.contains("either run_id or ticket"), "{text}");
+            for neither in [args_with("step_id", "gate-1"), ticket_args(" ", None)] {
+                let text = reply(&tool(&c, &neither), true);
+                assert!(text.contains("run_id or ticket"), "{text}");
+            }
+            assert_eq!(step_status(&c, "gate-1"), "waiting");
+        }
     }
 }
