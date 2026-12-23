@@ -1616,9 +1616,9 @@ impl ConductorQueueHost {
             .and_then(|stores| stores.pool_views(now))
             .map_err(host_error)?;
         let id = view.id.as_str();
-        let holds_place = pools
-            .iter()
-            .filter(|p| p.key == pool)
+        let this_pool = pools.iter().find(|p| p.key == pool);
+        let holds_place = this_pool
+            .into_iter()
             .flat_map(|p| &p.holders)
             .any(|held| {
                 matches!(&held.holder, Holder::QueueItem { item_id, phase: held_phase }
@@ -1627,15 +1627,14 @@ impl ConductorQueueHost {
         if holds_place {
             return Ok(None);
         }
-        let capacity = pools
-            .iter()
-            .find(|p| p.key == pool)
-            .map_or(1, |p| p.capacity) as usize;
+        let capacity = this_pool.map_or(1, |p| p.capacity) as usize;
         let position = snapshot
             .views
             .iter()
             .position(|other| other.id == view.id)
             .unwrap_or(snapshot.views.len());
+        // Items in one repo and base branch resolve to the same pool: resolve it once each.
+        let mut assigned: HashMap<(&str, &str), PoolKey> = HashMap::new();
         let mut taken = 0;
         for (n, other) in snapshot.views.iter().enumerate() {
             if other.id == view.id {
@@ -1645,7 +1644,7 @@ impl ConductorQueueHost {
             if !(check::is_checking(other) || ahead) {
                 continue;
             }
-            if self.check_pool_of(conn, other).map_err(host_error)? == pool {
+            if self.check_pool_of(conn, other, &mut assigned) == pool {
                 taken += 1;
             }
         }
@@ -1653,30 +1652,74 @@ impl ConductorQueueHost {
     }
 
     /// The pool the check of `view`, another item, is in or would take its place in: its check
-    /// run's recorded pool while it is checking, else the pool [`Self::phase_pool`] gives a new
-    /// check.
-    fn check_pool_of(&self, conn: &Connection, view: &QueueItem) -> Result<PoolKey> {
-        let unassigned = || PoolKey::new(pool_of(RunKind::Check).name);
-        if check::is_checking(view) {
-            if let Some(run_id) = view.check.as_ref().and_then(|c| c.run_id.as_deref()) {
-                if let Some(pool) = get_run_place(conn, run_id)?.pool {
-                    return Ok(pool);
-                }
+    /// run's recorded pool while it is checking, else the pool a new check gets
+    /// ([`Self::assigned_pool`], as in [`Self::phase_pool`]), kept in `assigned` per repo and base.
+    /// A lookup that fails counts the check in the default check pool, so one item's unreadable
+    /// repo doesn't hold back the others.
+    fn check_pool_of<'a>(
+        &self,
+        conn: &Connection,
+        view: &'a QueueItem,
+        assigned: &mut HashMap<(&'a str, &'a str), PoolKey>,
+    ) -> PoolKey {
+        let default = || PoolKey::new(pool_of(RunKind::Check).name);
+        let recorded = view
+            .check
+            .as_ref()
+            .and_then(|c| c.run_id.as_deref())
+            .filter(|_| check::is_checking(view))
+            .map(|run_id| get_run_place(conn, run_id).map(|place| place.pool));
+        match recorded {
+            Some(Ok(Some(pool))) => return pool,
+            Some(Err(e)) => {
+                tracing::warn!("queue: pool of {}'s check run: {e}", view.label());
+                return default();
             }
+            _ => {}
         }
-        let queue = &self.config.queue;
+        let key = (view.repo_id.as_str(), view.base_branch.as_str());
+        if let Some(pool) = assigned.get(&key) {
+            return pool.clone();
+        }
+        let pool = self
+            .assigned_pool(
+                conn,
+                CHECK_WORKFLOW,
+                &view.repo_id,
+                &view.base_branch,
+                || Ok(default()),
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!("queue: pool of {}'s check: {e}", view.label());
+                default()
+            });
+        assigned.insert(key, pool.clone());
+        pool
+    }
+
+    /// The pool the rules assign a new run of `workflow` on `base_branch` of the repo, else
+    /// `unassigned`.
+    fn assigned_pool(
+        &self,
+        conn: &Connection,
+        workflow: &str,
+        repo_id: &str,
+        base_branch: &str,
+        unassigned: impl FnOnce() -> Result<PoolKey>,
+    ) -> Result<PoolKey> {
         let assigned = resolve(
             conn,
-            queue,
-            CHECK_WORKFLOW,
-            Some(view.repo_id.as_str()),
+            &self.config.queue,
+            workflow,
+            Some(repo_id),
             Runs::Queue,
             self.now(),
         )?;
-        let slug = slug_by_id(conn, &view.repo_id)?;
-        Ok(assigned
-            .key_for_item(&slug, &view.base_branch)
-            .unwrap_or_else(unassigned))
+        let slug = slug_by_id(conn, repo_id)?;
+        match assigned.key_for_item(&slug, base_branch) {
+            Some(pool) => Ok(pool),
+            None => unassigned(),
+        }
     }
 
     /// Another item on `item`'s base whose ticket run completed, which the runner records only
@@ -1738,14 +1781,9 @@ impl ConductorQueueHost {
             RunKind::Merge => merge_workflow(item),
             RunKind::Check | RunKind::Prepare => phase.workflow.as_str(),
         };
-        let repo_id = Some(payload.repo_id.as_str());
-        let queue = &self.config.queue;
-        let assigned = resolve(conn, queue, workflow, repo_id, Runs::Queue, self.now())?;
-        let slug = slug_by_id(conn, &payload.repo_id)?;
-        match assigned.key_for_item(&slug, &payload.base_branch) {
-            Some(pool) => Ok(pool),
-            None => unassigned_pool(conn, payload, kind),
-        }
+        self.assigned_pool(conn, workflow, &payload.repo_id, &payload.base_branch, || {
+            unassigned_pool(conn, payload, kind)
+        })
     }
 
     /// Store on the new run `run_id` the pool that `item` has its place in now. An assignment may
