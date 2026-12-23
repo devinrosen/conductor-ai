@@ -26,10 +26,11 @@ use super::assignments::{list_assignments, places_of, resolve, Assignment, Runs}
 use super::outside::OUTSIDE_PRIORITY;
 use super::pause::parse_length;
 use super::priority::{decode, stage_of, WaiterKey};
-use super::runkon::item::{ConductorItem, AGENT_POOL};
+use super::runkon::item::{ConductorItem, AGENT_POOL, EXTERNAL_POOL};
 use super::runkon::mapping::RunkonItem;
 use super::step_pools::{unpooled_steps, UnpooledStep};
 use super::store::{list_live_items, Stores};
+use super::QueueItem;
 use crate::config::{Config, QueueConfig};
 use crate::db::{connection_db_path, open_database_read_only};
 use crate::error::{ConductorError, Result};
@@ -276,7 +277,9 @@ pub fn full_pool_note(
     let Some(pool) = resolve(conn, config, workflow, repo_id, Runs::Outside, now)?.key() else {
         return Ok(None);
     };
-    let (places, holders) = places_of(conn, config, &pool, now)?;
+    let (Some(places), holders) = places_of(conn, config, &pool, now)? else {
+        return Ok(None);
+    };
     if u32::try_from(holders.len()).is_ok_and(|held| held < places) {
         return Ok(None);
     }
@@ -301,7 +304,7 @@ pub fn full_pool_note(
 }
 
 /// Give the pool or pattern `key` `capacity` places from `now`, for as long as `for_` says (`1h`)
-/// or until it is reset.
+/// or until it is reset. The `external` pool has no size to set.
 pub fn set_pool_size(
     pools: &PoolOps,
     key: &str,
@@ -309,11 +312,11 @@ pub fn set_pool_size(
     for_: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<CapacitySet> {
+    let key = sizable_key(key)?;
     let until = for_
         .map(|length| Ok::<_, ConductorError>(now + Duration::seconds(parse_size_for(length)?)))
         .transpose()?;
     let request = SetCapacity { capacity, until };
-    let key = pool_key(key);
     pools
         .set_capacity(key.id().as_str(), &request, now)
         .map_err(|e| in_words(pools, &key, e, now))
@@ -321,7 +324,7 @@ pub fn set_pool_size(
 
 /// Give the pool or pattern `key` its size from the config back.
 pub fn reset_pool_size(pools: &PoolOps, key: &str, now: DateTime<Utc>) -> Result<CapacityReset> {
-    let key = pool_key(key);
+    let key = sizable_key(key)?;
     pools
         .reset_capacity(key.id().as_str(), now)
         .map_err(|e| in_words(pools, &key, e, now))
@@ -334,6 +337,18 @@ pub fn is_agent_pool(key: &str) -> bool {
 
 fn pool_key(key: &str) -> PoolKey {
     PoolKey::new(key.trim())
+}
+
+/// The pool `key`, unless it is `external`, which has no limit. Refused here and not only by the
+/// store, which doesn't know the pool before a runner or a run recorded it.
+fn sizable_key(key: &str) -> Result<PoolKey> {
+    let key = pool_key(key);
+    if key.as_str() == EXTERNAL_POOL {
+        return Err(ConductorError::InvalidInput(format!(
+            "the pool {EXTERNAL_POOL} has no limit, so its size can't be set"
+        )));
+    }
+    Ok(key)
 }
 
 /// The seconds of a `--for` of a size.
@@ -404,14 +419,48 @@ pub(super) fn live_sizes(views: &[PoolView]) -> Vec<LivePoolSize> {
 /// and merge runs of each live item ([`super::QueueItem::run_ids`]), and the run of its check
 /// that the ticket is ready.
 pub fn queue_items_of_runs(conn: &Connection) -> Result<HashMap<String, String>> {
+    Ok(runs_of_items(&list_live_items(conn)?))
+}
+
+/// [`queue_items_of_runs`] for the items at hand.
+fn runs_of_items(items: &[QueueItem]) -> HashMap<String, String> {
     let mut runs = HashMap::new();
-    for item in list_live_items(conn)? {
+    for item in items {
         let check_run = item.check.as_ref().and_then(|c| c.run_id.clone());
         for run in item.run_ids().into_iter().chain(check_run) {
             runs.entry(run).or_insert_with(|| item.id.clone());
         }
     }
-    Ok(runs)
+    runs
+}
+
+/// The step that waits on something outside for each of `items` whose run, or one below it, has a
+/// place in an external pool of `views` (#4274), by item id. Looks nothing up while no such pool
+/// has a holder.
+pub(super) fn external_steps(
+    conn: &Connection,
+    items: &[QueueItem],
+    views: &[PoolView],
+) -> HashMap<String, String> {
+    let external = views.iter().filter(|view| view.external);
+    let holders: Vec<&Holder> = external
+        .flat_map(|view| &view.holders)
+        .map(|held| &held.holder)
+        .collect();
+    let mut steps = HashMap::new();
+    if holders.is_empty() {
+        return steps;
+    }
+    let runs = runs_of_items(items);
+    let mut seen = HashMap::new();
+    for holder in holders {
+        if let Some(item) = item_of_holder(conn, &runs, &mut seen, holder) {
+            steps
+                .entry(item)
+                .or_insert_with(|| holder.part().to_string());
+        }
+    }
+    steps
 }
 
 /// The queue item `holder` belongs to, given [`queue_items_of_runs`]'s `runs`: a queue item
@@ -521,7 +570,7 @@ mod tests {
 
     use super::*;
     use crate::queue::assignments::{assign, AssignRequest, AssignmentConfig, RunsChoice};
-    use crate::queue::{fill_pool, insert_item, item_id};
+    use crate::queue::{fill_pool, give_step_an_external_place, insert_item, item_id};
     use crate::test_helpers::{insert_test_wf_run, open_test_db_file};
     use crate::tickets::TicketSyncer;
 
@@ -627,6 +676,71 @@ mod tests {
         add_item_ids(&db.conn, &mut list).unwrap();
         assert_eq!(list["pools"][0]["holders"][0]["item_id"], item.as_str());
         assert!(list["pools"][0]["waiters"][0].get("item_id").is_none());
+    }
+
+    /// An item says what its run, or a run below that, waits on outside (#4274), but only while its
+    /// run is under way.
+    #[test]
+    fn an_item_whose_run_holds_an_external_place_says_what_it_waits_on() {
+        use crate::queue::{set_merge_run, set_prepare_run, set_run, set_state};
+        use crate::queue::{snapshot, QueueState};
+
+        let db = sized();
+        for run in ["prep", "merge", "root", "child", "died"] {
+            insert_test_wf_run(&db.conn, run, "w", "running", None);
+        }
+        db.conn
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'root' WHERE id = 'child'",
+                [],
+            )
+            .unwrap();
+        let [preparing, merging, running, failed, idle] =
+            ["41", "42", "43", "44", "45"].map(|n| insert_item(&db.conn, "r1", n));
+        set_prepare_run(&db.conn, &preparing, Some("prep")).unwrap();
+        set_state(&db.conn, &preparing, QueueState::Preparing, None).unwrap();
+        set_merge_run(&db.conn, &merging, Some("merge")).unwrap();
+        set_state(&db.conn, &merging, QueueState::Merging, None).unwrap();
+        set_run(&db.conn, &running, "root").unwrap();
+        set_state(&db.conn, &running, QueueState::Running, None).unwrap();
+        set_run(&db.conn, &failed, "died").unwrap();
+        set_state(&db.conn, &failed, QueueState::Parked, Some("it broke")).unwrap();
+        for (run, step) in [
+            ("prep", "wait-for-pr-checks"),
+            ("merge", "wait-for-merged-checks"),
+            ("child", "my-deploy-wait"),
+            ("died", "wait-for-pr-checks"),
+        ] {
+            give_step_an_external_place(&db.conn, run, step);
+        }
+
+        let entries = snapshot(&db.conn, &Config::default()).unwrap();
+        let entry = |id: &str| entries.iter().find(|e| e.item.id == id).unwrap();
+        for (item, step, detail) in [
+            (
+                &preparing,
+                "wait-for-pr-checks",
+                "waiting on GitHub: wait-for-pr-checks",
+            ),
+            (
+                &merging,
+                "wait-for-merged-checks",
+                "waiting on GitHub: wait-for-merged-checks",
+            ),
+            (
+                &running,
+                "my-deploy-wait",
+                "waiting on an outside source: my-deploy-wait",
+            ),
+        ] {
+            let e = entry(item);
+            assert_eq!(e.waiting_external.as_deref(), Some(step));
+            let shown = crate::queue::display::display(e).detail;
+            assert_eq!(shown.as_deref(), Some(detail));
+        }
+        for item in [&failed, &idle] {
+            assert_eq!(entry(item).waiting_external, None);
+        }
     }
 
     #[test]
@@ -736,8 +850,8 @@ mod tests {
         let typed = " merge:alpha/release/1.2 ";
         let set = set_pool_size(&db.pools, typed, 3, None, db.now).unwrap();
         assert_eq!(set.pools[0].key.as_str(), "merge:alpha/release/1.2");
-        assert_eq!(db.view("merge:alpha/release/1.2").capacity, 3);
-        assert_eq!(db.view("merge:*").capacity, 1);
+        assert_eq!(db.view("merge:alpha/release/1.2").capacity, Some(3));
+        assert_eq!(db.view("merge:*").capacity, Some(1));
 
         let key = "merge:alpha/release/1.2";
         let reset = reset_pool_size(&db.pools, key, db.now).unwrap();
@@ -753,9 +867,9 @@ mod tests {
         let view = db.view("agent");
         let until = view.override_until.unwrap();
         assert_eq!((until - db.now).num_minutes(), 60);
-        assert_eq!((view.capacity, view.default_capacity), (2, Some(1)));
+        assert_eq!((view.capacity, view.default_capacity), (Some(2), Some(1)));
         let after = db.pools.get("agent", until).unwrap();
-        assert_eq!((after.capacity, after.override_capacity), (1, None));
+        assert_eq!((after.capacity, after.override_capacity), (Some(1), None));
 
         for length in ["0m", "soon", "31d", ""] {
             let refused = set_pool_size(&db.pools, "agent", 3, Some(length), db.now);
@@ -765,7 +879,7 @@ mod tests {
             assert!(message.contains("size"), "{message}");
             assert!(!message.contains("pause"), "{message}");
         }
-        assert_eq!(db.view("agent").capacity, 2);
+        assert_eq!(db.view("agent").capacity, Some(2));
     }
 
     #[test]
@@ -790,6 +904,31 @@ mod tests {
         assert!(message.contains("`conductor queue run`"), "{message}");
     }
 
+    /// Also before a runner recorded the pool (#4274).
+    #[test]
+    fn the_external_pool_lists_its_holders_and_has_no_size_to_set() {
+        const REFUSED: &str =
+            "invalid input: the pool external has no limit, so its size can't be set";
+        let db = sized();
+        assert_eq!(db.refused("external"), REFUSED);
+        assert_eq!(list_pools(&db.pools, db.now).unwrap().pools.len(), 3);
+
+        for run in ["r1", "r2"] {
+            give_step_an_external_place(&db.conn, run, "wait-for-pr-checks");
+        }
+        assert_eq!(db.refused(" external "), REFUSED);
+
+        let view = serde_json::to_value(db.view("external")).unwrap();
+        assert_eq!(view["external"], true, "{view}");
+        assert_eq!(view["unlimited"], true, "{view}");
+        assert!(view["capacity"].is_null(), "{view}");
+        assert!(view["override_capacity"].is_null(), "{view}");
+        let holders = view["holders"].as_array().unwrap();
+        assert_eq!(holders.len(), 2, "{view}");
+        assert_eq!(holders[0]["holder"]["step"], "wait-for-pr-checks");
+        assert!(live_sizes(&[db.view("external")]).is_empty());
+    }
+
     #[test]
     fn opening_the_pools_records_no_size() {
         let db = db(&[("agent", 4)]);
@@ -810,7 +949,7 @@ mod tests {
         assert!(place.is_some());
         set_pool_size(&db.pools, "merge:*", 2, None, db.now).unwrap();
         // The lane has the pattern's size, and isn't one that was set itself.
-        assert_eq!(db.view("merge:alpha/main").capacity, 2);
+        assert_eq!(db.view("merge:alpha/main").capacity, Some(2));
         let views = list_pools(&db.pools, db.now).unwrap().pools;
         assert_eq!(
             live_sizes(&views),

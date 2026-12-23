@@ -7,8 +7,9 @@ use serde::Serialize;
 /// depends on, or a changed or removed response field or shape. An additive change the
 /// app can ignore needs no bump. The level only ever increases.
 ///
-/// Level 2 has the pool routes and `pools_changed` (#4038).
-pub const API_LEVEL: u32 = 2;
+/// Level 2 has the pool routes and `pools_changed` (#4038). In level 3 a pool's `capacity` can be
+/// `null`: the `external` pool has no limit (#4274).
+pub const API_LEVEL: u32 = 3;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {

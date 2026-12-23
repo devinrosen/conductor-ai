@@ -67,7 +67,7 @@ fn outside(conn: &Connection, config: &QueueConfig, workflow: &str) -> (String, 
 fn capacity(conn: &Connection, pool: &str) -> Option<u32> {
     let views = Stores::on(conn).unwrap().pool_views(Utc::now()).unwrap();
     let of_pool = views.iter().find(|view| view.key.as_str() == pool);
-    of_pool.map(|view| view.capacity)
+    of_pool.and_then(|view| view.capacity)
 }
 
 #[test]
@@ -358,6 +358,10 @@ fn what_can_not_be_assigned_is_refused_with_a_reason() {
         (request("review-pr", "sim*"), "`*`"),
         (request("review-pr", "merge"), "there is no pool"),
         (request("review-pr", "agent:x"), "there is no pool"),
+        (request("review-pr", "external"), "has no limit"),
+        (queue("external"), "`[resources]`"),
+        (sized("external", 2), "has no limit"),
+        (request("review-pr", "external:x"), "there is no pool"),
         (
             request("review-pr", "merge:{repo}/{base}"),
             "only for `--runs queue`",
@@ -453,6 +457,7 @@ fn config_entries_that_can_not_count_are_refused() {
             "give it one in `[queue.pools]`",
         ),
         (vec![("w", None, Outside, "merge")], "there is no pool"),
+        (vec![("w", None, All, "external")], "has no limit"),
         (
             vec![("w", None, All, "agent"), ("w", None, Queue, "small")],
             "there are two entries",

@@ -1343,9 +1343,11 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_pool_list",
             "The queue's pools, in which runs and queue items take turns: `agent` (agent steps), \
              `check` (ticket checks), one `merge:<repo>/<base>` per merge lane, `compute` (builds \
-             and test suites) and the repos' own. \
+             and test suites), `external` (steps that wait on GitHub's CI or another outside \
+             source) and the repos' own. \
              Each of `pools` has `key` (the name the other pool tools take), `id` (for the web \
-             routes), `is_pattern`, `capacity` (its places now), `default_capacity` (the \
+             routes), `is_pattern`, `capacity` (its places now, null for no limit), `unlimited`, \
+             `external` (its holders wait on an outside source), `default_capacity` (the \
              config's), `override_capacity` and `override_until` (a size set live, null when there \
              is none), `sized_by` (the key or pattern the size comes from), and `holders` and \
              `waiters` (the next one first), each with `label` (its ticket or workflow), `holder` \
@@ -1379,7 +1381,7 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "The pool's `key` from conductor_queue_pool_list: `agent`, \
                      `merge:<repo>/<base>`, or a pattern such as `merge:*`, whose size each pool \
-                     it sizes gets",
+                     it sizes gets. `external` has no limit, so it is refused",
                     true,
                 ),
                 (

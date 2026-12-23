@@ -1022,6 +1022,12 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
         let added = row.split_off(step_columns);
         assert_eq!(added, vec![Value::Null; 4]);
     }
+    // The pool tables of runkon's schema gained `unlimited` and `external`, 0 on every row of 0.36.
+    let spec_columns = before[4][0].len();
+    for row in &mut after[4] {
+        let added = row.split_off(spec_columns);
+        assert_eq!(added, vec![Value::Integer(0); 2]);
+    }
     for ((table, before), after) in KEPT_OF_0_36.iter().zip(&before).zip(&after) {
         assert_eq!(after, before, "{table}");
     }

@@ -10,6 +10,7 @@ use super::check::{self, CheckState};
 use super::parking::{park_kind, ParkKind};
 use super::readiness::{StatusEntry, ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use super::{NeedsPerson, QueueItem, QueueState};
+use crate::pipeline::resources::BASE_EXTERNAL_STEPS;
 use crate::waits::{ResourceWait, Wait};
 
 /// Where an item is, in a small set that every [`QueueState`] (and every way an item is parked)
@@ -317,6 +318,17 @@ fn held_start(i: &QueueItem, reason: &str) -> String {
     }
 }
 
+/// What a step with a place in an external pool waits on (#4274): GitHub for the pipeline base's
+/// checks waits, and something conductor can't name for a repo's own step.
+pub fn external_wait_text(step: &str) -> String {
+    let source = if BASE_EXTERNAL_STEPS.contains(&step) {
+        "GitHub"
+    } else {
+        "an outside source"
+    };
+    format!("waiting on {source}: {step}")
+}
+
 /// What the item waits on, in the words of the `WAITS ON` column of `conductor queue status`;
 /// `None` where that column shows `-`.
 pub fn waits_on(e: &StatusEntry) -> Option<String> {
@@ -408,6 +420,8 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
         }
     } else if let Some(d) = &e.delayed_step {
         format!("{}: {}", d.level.as_str(), d.describe())
+    } else if let Some(step) = &e.waiting_external {
+        external_wait_text(step)
     } else if e.waiting_on.is_empty() {
         match (
             i.state,
@@ -527,6 +541,7 @@ mod tests {
             wait: None,
             run_status: None,
             delayed_step: None,
+            waiting_external: None,
             next_phase: None,
         }
     }
@@ -872,6 +887,53 @@ mod tests {
             d.detail.as_deref(),
             Some("base conflict in a.rs, b.rs: resolved at its turn")
         );
+    }
+
+    #[test]
+    fn a_step_with_an_external_place_says_what_it_waits_on() {
+        use crate::workflow::{DelayLevel, LimitSource, StepDelay, StepLimit};
+
+        for state in [QueueState::Preparing, QueueState::Merging] {
+            let plain = entry(item(state));
+            let mut e = plain.clone();
+            e.waiting_external = Some("wait-for-pr-checks".into());
+            let detail = display(&e).detail;
+            assert_eq!(
+                detail.as_deref(),
+                Some("waiting on GitHub: wait-for-pr-checks")
+            );
+            assert_eq!(shown(&e), shown(&plain), "only the detail changes");
+        }
+
+        // A repo's own step: what it waits on isn't known.
+        let mut e = entry(item(QueueState::Running));
+        e.waiting_external = Some("my-deploy-wait".into());
+        let own = "waiting on an outside source: my-deploy-wait";
+        assert_eq!(display(&e).detail.as_deref(), Some(own));
+
+        // A stalled step still shows its notice.
+        e.delayed_step = Some(StepDelay {
+            level: DelayLevel::Stalled,
+            run_id: "RUN".into(),
+            workflow: "ticket-to-pr".into(),
+            step_id: "s".into(),
+            step_name: "my-deploy-wait".into(),
+            started_at: "2026-12-16T11:00:00Z".into(),
+            elapsed_ms: 41 * 60_000,
+            limit: StepLimit {
+                limit_ms: 2_184_000,
+                source: LimitSource::Repo,
+                p95_ms: Some(1_092_000),
+                samples: 46,
+                repo: Some(("alpha".into(), 46)),
+                min_samples: 20,
+                margin: 2.0,
+                floored: false,
+            },
+            last_change: None,
+        });
+        let detail = display(&e).detail.unwrap();
+        assert!(detail.starts_with("stalled: "), "{detail}");
     }
 
     #[test]

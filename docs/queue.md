@@ -253,7 +253,9 @@ fields stay as they are. Conductor says what a state means; the client decides h
   - `label`: short text for the STATE word `queue status` prints, such as `Preparing to merge`,
     `Ready to merge`, `Waiting on another item` or `Checking the ticket`.
   - `detail`: the WAITS ON text of `queue status` for the same item, from the same function
-    (`queue::display::waits_on`); `null` where the table prints `-`.
+    (`queue::display::waits_on`); `null` where the table prints `-`. While a step of the item's run
+    waits on something outside, it names the step, such as `waiting on GitHub: wait-for-pr-checks`
+    ([The external pool](#the-external-pool)).
   - `tone`: `neutral` (queued, cancelled), `info` (checking, running, merging), `success`
     (approved, done), `attention` (needs you) or `danger` (failed).
   - `icon`: one token of `clock`, `check`, `run`, `merge`, `pool`, `gauge`, `link`, `alert` and
@@ -327,7 +329,8 @@ The pause holds the queue, not its runs: a run in flight goes on to its end.
 
 A pool is a number of places that runs and items take turns in: `agent` (the agent steps of ticket
 runs), `check` (ticket checks: its size is how many run at once), one `merge:<repo>/<base>` for each repo and base, `compute` (builds
-and test suites, [below](#the-compute-pool)) and the pools of the repos' own steps
+and test suites, [below](#the-compute-pool)), `external` (steps that wait on GitHub's CI or another
+outside source, with no limit, [below](#the-external-pool)) and the pools of the repos' own steps
 ([How it is built](#how-it-is-built)). Their sizes come from the config. They can also be changed
 while the runner goes on (#4038):
 
@@ -355,6 +358,7 @@ conductor queue pool reset agent               # back to the config's size
 - **Patterns.** The merge lanes have their size from the pattern `merge:*`. Setting the pattern
   changes every lane without a size of its own. Setting `merge:alpha/main` gives that lane its own,
   until it is reset. `list` says which pattern a size comes from. Quote a pattern in the shell.
+- **`external` has no size.** It has no limit, so `set` and `reset` refuse it.
 - **The pools have to be known.** The first start of the runner records them, `compute` included.
   Before that, and for a misspelled name, `set` and `reset` are refused, with the names there are,
   and `list` shows no pools.
@@ -719,7 +723,8 @@ restart the runner after a change, or the two disagree about which items wait.
 
 `[queue.pools]` can't size the queue's own pools: `agent` is refused because its size is
 `max_concurrent`, and `check` and `merge` have one place unless they are set live. Such a name is an
-error in the config, so every `conductor` command reports it until it is fixed. `compute` isn't one
+error in the config, so every `conductor` command reports it until it is fixed. `external` is
+refused too: it has no limit, so it has no size. `compute` isn't one
 of them: it always exists, and `[queue.pools]` sizes it.
 
 ## How it is built
@@ -756,6 +761,7 @@ and test suites take a place in [`compute`](#the-compute-pool), which has 2 by d
 | Pool | Who takes a place | Size |
 |---|---|---|
 | `compute` | the base's CPU-heavy script steps of a queued run | `[queue.pools] compute`, 2 by default |
+| [`external`](#the-external-pool) | the script steps of a queued run that wait on GitHub's CI or another outside source | no limit |
 
 The states of `queue status` (`pending`, `ready`, `running`, `gated`, `approved`, `preparing`,
 `prepared`, `merging` and so on) are conductor's reading of the phase. They are stored in runkon's
@@ -950,6 +956,33 @@ suspended until one of the first two ends its step.
   `compute` place.
 - **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take no place yet: #4153
   adds `conductor queue pool run` for them.
+
+### The external pool
+
+A step that waits for GitHub's CI does no work on this machine. So that it doesn't look like one that
+does, it takes a place in the built-in `external` pool (#4274). The pool has no limit: every step gets
+a place at once, and nobody waits for one. It only shows who waits on what.
+
+- **Which steps.** The pipeline base's checks waits: `wait-for-merged-checks` and
+  `wait-for-refused-checks` (merge-prepared), `wait-for-pr-checks`, `wait-for-pending-checks`,
+  `wait-for-device-checks`, `wait-for-fix-checks`, `wait-for-note-fix-checks`,
+  `wait-for-rereview-checks` and `wait-for-start-conflict-checks` (prepare-merge), and
+  `wait-for-release-checks` (release). A step that asks GitHub once, or retries a `gh` call, isn't one.
+- **A repo's own steps.** `[resources]` can name the pool, for example `my-deploy-wait = "external"`,
+  and can move one of the steps above to another pool. Which pool wins is as for
+  [`compute`](#the-compute-pool).
+- **What the lists show.** `queue pool list`, `conductor_queue_pool_list` and `GET /api/pools` have the
+  pool with `external: true`, `unlimited: true` and `capacity: null`, and each holder with its step
+  and since when it holds. The queue item reads `waiting on GitHub: <step>` in `queue status` and in
+  `display.detail`, or `waiting on an outside source: <step>` for a repo's own step. A step past its
+  usual time shows its [slow or stalled](#slow-and-stalled-steps) notice instead.
+- **No size, and no workflow.** `queue pool set`, `queue pool reset`, `[queue.pools]` and
+  `queue pool assign` refuse it. An agent step in a pool with no limit would never wait its turn.
+- **The time is recorded** as an `external` wait of the run (`workflow_run_waits`), which the run's
+  working time leaves out.
+- **Runs started outside the queue** take no `external` place, as they take no `[resources]` place. The
+  `release` workflow is such a run, so its `wait-for-release-checks` isn't in the pool.
+- **A run created before the upgrade** keeps the definition it stored, and takes no `external` place.
 
 ### Who gets the next place
 

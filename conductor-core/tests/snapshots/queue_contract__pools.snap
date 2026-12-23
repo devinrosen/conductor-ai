@@ -3,6 +3,7 @@
     {
       "capacity": 1,
       "default_capacity": 2,
+      "external": false,
       "holders": [
         {
           "holder": {
@@ -23,6 +24,7 @@
         "id": "agent",
         "key": "agent"
       },
+      "unlimited": false,
       "waiters": [
         {
           "holder": {
@@ -38,6 +40,7 @@
     {
       "capacity": 1,
       "default_capacity": 1,
+      "external": false,
       "holders": [],
       "id": "check",
       "is_pattern": false,
@@ -48,11 +51,13 @@
         "id": "check",
         "key": "check"
       },
+      "unlimited": false,
       "waiters": []
     },
     {
       "capacity": 1,
       "default_capacity": 1,
+      "external": false,
       "holders": [],
       "id": "merge:*",
       "is_pattern": true,
@@ -63,11 +68,13 @@
         "id": "merge:*",
         "key": "merge:*"
       },
+      "unlimited": false,
       "waiters": []
     },
     {
       "capacity": 1,
       "default_capacity": 1,
+      "external": false,
       "holders": [
         {
           "holder": {
@@ -88,6 +95,7 @@
         "id": "merge:*",
         "key": "merge:*"
       },
+      "unlimited": false,
       "waiters": []
     }
   ]

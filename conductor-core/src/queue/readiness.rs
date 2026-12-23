@@ -24,6 +24,7 @@ use super::after::waiting_after;
 use super::item_wait::item_waits;
 use super::person::{person_request, NeedsPerson};
 use super::pool_wait::{held_merge, item_slot_wait, merge_at_gate, WaitingForSlot};
+use super::pools::external_steps;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::runner_and_start_holds;
 use super::store::{Row, Stores, TicketItems};
@@ -407,6 +408,10 @@ pub struct StatusEntry {
     /// The item's worst step past its usual time, in its own run or one below it (#4003). Worked
     /// out each time, whether or not `queue wait` reported it; the item's state doesn't change.
     pub delayed_step: Option<StepDelay>,
+    /// The step of the item's run, or of one below it, that has a place in an external pool: it
+    /// waits on something outside, such as GitHub's CI (#4274). Only for an item whose run is
+    /// under way. Read from the pools each time, never stored.
+    pub waiting_external: Option<String>,
     /// The phase the item works in next, as runkon's item says; `None` once it has none left.
     /// The runner records a held start under it.
     pub next_phase: Option<PhaseName>,
@@ -1020,6 +1025,7 @@ fn status_entries(
             tracing::warn!("queue pool lookup failed: {e}");
             Vec::new()
         });
+    let mut external = external_steps(conn, &items, &pools);
     let (runner, start_holds) =
         match runner_and_start_holds(conn, now, &crate::process_utils::pid_is_alive) {
             Ok((runner, start_holds)) => (Some(runner), start_holds),
@@ -1083,6 +1089,12 @@ fn status_entries(
             let delayed_step = delayed_steps(conn, &item, &mut delays, now, awake)
                 .into_iter()
                 .next();
+            // A run that died keeps its place until the lease ends: its item's own state counts.
+            let under_way = matches!(
+                item.state,
+                QueueState::Running | QueueState::Preparing | QueueState::Merging
+            );
+            let waiting_external = external.remove(&item.id).filter(|_| under_way);
             StatusEntry {
                 waiting_for_slot,
                 waiting_after: waiting_after(conn, &item),
@@ -1095,6 +1107,7 @@ fn status_entries(
                 wait: None,
                 run_status,
                 delayed_step,
+                waiting_external,
                 next_phase,
             }
         })

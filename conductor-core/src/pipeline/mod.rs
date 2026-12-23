@@ -76,7 +76,7 @@ pub use resolve::{
 pub(crate) use resources::clear_step_resources;
 pub use resources::{
     apply_step_resources, effective_step_resources, resource_call_errors, resource_warnings,
-    step_resources, BASE_COMPUTE_STEPS,
+    step_resources, BASE_COMPUTE_STEPS, BASE_EXTERNAL_STEPS,
 };
 pub use review_reviewers::{read_declared_reviewers, DeclaredReviewer};
 pub use review_state::{
