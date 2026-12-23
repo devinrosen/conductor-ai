@@ -1405,6 +1405,8 @@ pub fn get_step_summaries_and_attempts_for_runs(
 
 type StepSummaries = HashMap<String, WorkflowStepSummary>;
 type StepAttempts = HashMap<String, crate::workflow::StepAttempt>;
+/// A completed step of a run: its name and its start and end times.
+type TimedStep = (String, DateTime<Utc>, DateTime<Utc>);
 
 fn step_summaries_impl(
     conn: &Connection,
@@ -1634,8 +1636,7 @@ pub fn get_completed_run_timelines(
             row.get::<_, String>(3)?,
         ))
     })?;
-    let mut steps_by_run: HashMap<String, Vec<(String, DateTime<Utc>, DateTime<Utc>)>> =
-        HashMap::new();
+    let mut steps_by_run: HashMap<String, Vec<TimedStep>> = HashMap::new();
     for row in rows {
         let (run_id, step_name, started, ended) = row?;
         let times =
