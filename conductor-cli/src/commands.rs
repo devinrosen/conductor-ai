@@ -664,8 +664,8 @@ pub enum PoolCommands {
         /// doesn't run, and the exit code is 75. Without it, it waits as long as it takes
         #[arg(long, value_name = "DURATION")]
         max_wait: Option<String>,
-        /// The command and its arguments, after `--`. The pool list shows them, so pass no
-        /// secrets in them
+        /// The command and its arguments, after `--`. The pool list shows the program's
+        /// name only
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },

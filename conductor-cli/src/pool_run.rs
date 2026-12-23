@@ -15,13 +15,14 @@ use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
+use conductor_core::process_group;
 use conductor_core::queue::pool_run::{
     check_pool_name, parse_max_wait, Caller, Kept, PoolLine, Turn, HOLDER_ENV, KILL_GRACE,
     PLACE_LEASE, POLL_EVERY, RENEW_EVERY,
@@ -51,15 +52,7 @@ fn signalled() -> Option<i32> {
 /// Make SIGINT, SIGTERM and SIGHUP set [`SIGNAL`]. A SIGHUP that was ignored when this process
 /// started (`nohup`) stays ignored.
 fn install_signal_handlers() {
-    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: the handler only changes an atomic, which is async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGTERM, handler);
-        if libc::signal(libc::SIGHUP, handler) == libc::SIG_IGN {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        }
-    }
+    process_group::install_handlers(on_signal, true);
 }
 
 /// A line of conductor's own, on stderr. A closed stderr is no reason to end the command.
@@ -182,7 +175,7 @@ fn run_command(line: &mut PoolLine<'_>, pool: &str, command: &[String]) -> Resul
     if std::io::stdin().is_terminal() {
         cmd.stdin(Stdio::null());
     }
-    die_with_parent(&mut cmd);
+    process_group::die_with_parent(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -242,51 +235,13 @@ fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or(1)
 }
 
-/// Send `signal` to the process group `group`. False when nothing is left in it.
-fn signal_group(group: libc::pid_t, signal: libc::c_int) -> bool {
-    // SAFETY: kill(2) with a negative pid signals that process group; no memory is touched.
-    group > 1 && unsafe { libc::kill(-group, signal) } == 0
-}
-
 /// End the process group of `child` with `signal`, and with SIGKILL what is left of it after
 /// [`KILL_GRACE`].
 fn end_group(child: &mut Child, signal: libc::c_int) {
-    let Ok(group) = libc::pid_t::try_from(child.id()) else {
-        return;
-    };
-    signal_group(group, signal);
-    let deadline = Instant::now() + KILL_GRACE;
-    let mut left = true;
-    while left && Instant::now() < deadline {
-        std::thread::sleep(TICK);
-        // The leader counts as there until it is reaped. The rest of the group may outlive it.
-        let reaped = !matches!(child.try_wait(), Ok(None));
-        left = !reaped || signal_group(group, 0);
-    }
-    if left {
-        signal_group(group, libc::SIGKILL);
-    }
-    if let Err(e) = child.wait() {
+    if let Err(e) = process_group::end_group(child, signal, KILL_GRACE) {
         say(&format!("waiting for the ended command failed: {e}"));
     }
 }
-
-/// On Linux, have the kernel SIGKILL the command when this process dies, even by SIGKILL: its
-/// place lapses then, and the next command would run beside it.
-#[cfg(target_os = "linux")]
-fn die_with_parent(cmd: &mut Command) {
-    // SAFETY: the closure only calls prctl(2), which is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
-}
-
-/// macOS has no equivalent: a command whose wrapper was killed with SIGKILL goes on.
-#[cfg(not(target_os = "linux"))]
-fn die_with_parent(_cmd: &mut Command) {}
 
 #[cfg(test)]
 mod tests {

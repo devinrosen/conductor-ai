@@ -982,9 +982,9 @@ It waits in line, runs the command, gives the place back and exits with the comm
 - **A lost place.** When the machine slept for longer than the lease, somebody else may have got the
   place. The command goes on, a warning says so on stderr, and it stands in line for a place again.
 - **Who sees it.** `queue pool list` and `/api/pools` list the command as a holder or waiter:
-  `ui-test.sh --fast (alpha#41, ticket-to-pr at implement)`, or `ui-test.sh --fast (pid 4242)` outside
+  `ui-test.sh (alpha#41, ticket-to-pr at implement)`, or `ui-test.sh (pid 4242)` outside
   a run. `queue status` prints a line for each, and its JSON has them in `runner.pool_processes`
-  (`pool`, `label`, `has_place`, `since`). **So put no secret in the arguments.**
+  (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its arguments, so a secret in them doesn't show.
 
 Know these limits:
 

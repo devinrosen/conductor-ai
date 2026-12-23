@@ -54,7 +54,7 @@ pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// command, so that one it wraps for the same pool doesn't wait for it.
 pub const HOLDER_ENV: &str = "CONDUCTOR_POOL_HOLDER";
 
-/// The most characters of the command that a holder's label shows.
+/// The most characters of the command's program name that a holder's label shows.
 const LABEL_COMMAND_CHARS: usize = 80;
 
 /// Where a command was started, by its environment.
@@ -336,8 +336,8 @@ fn names<'a>(views: impl Iterator<Item = &'a HolderView>) -> String {
     views.map(describe_holder).collect::<Vec<_>>().join(", ")
 }
 
-/// How the pool list names the holder: `ui-test.sh --fast (alpha#41, ticket-to-pr at implement)`
-/// in a run, `ui-test.sh --fast (pid 4242)` outside.
+/// How the pool list names the holder: `ui-test.sh (alpha#41, ticket-to-pr at implement)`
+/// in a run, `ui-test.sh (pid 4242)` outside.
 fn label(
     conn: &Connection,
     config: &Config,
@@ -364,16 +364,12 @@ fn label(
     }
 }
 
-/// The command on one line, its program without its directory, cut to [`LABEL_COMMAND_CHARS`].
+/// The command's program without its directory. The arguments are left out: the label shows in
+/// `queue status`, the pool list and `/api/pools`, and an argument may be a secret.
 fn shown_command(command: &[String]) -> String {
-    let mut words = command.iter().map(String::as_str);
-    let program = words.next().unwrap_or_default();
+    let program = command.first().map(String::as_str).unwrap_or_default();
     let program = program.rsplit('/').next().unwrap_or(program);
-    let line = std::iter::once(program)
-        .chain(words)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = line.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut chars = program.chars().map(|c| if c.is_control() { ' ' } else { c });
     let shown: String = chars.by_ref().take(LABEL_COMMAND_CHARS).collect();
     if chars.next().is_some() {
         format!("{shown}…")

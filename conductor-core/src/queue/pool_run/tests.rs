@@ -183,7 +183,7 @@ fn two_commands_take_turns() {
     assert_eq!(db.waiters(now), 1);
 
     let who = second.who_has_it(after(now, 5)).unwrap();
-    assert!(who.contains("ui-test.sh --fast (pid 4242)"), "{who}");
+    assert!(who.contains("ui-test.sh (pid 4242)"), "{who}");
     assert!(!who.contains("ahead in line"), "{who}");
 
     first.leave().unwrap();
@@ -331,14 +331,14 @@ fn the_label_says_what_runs_and_for_whom() {
         Holder::Process { label, .. } => label,
         other => panic!("{other:?}"),
     };
-    assert_eq!(label(&caller(None)), "ui-test.sh --fast (pid 4242)");
+    assert_eq!(label(&caller(None)), "ui-test.sh (pid 4242)");
     assert_eq!(
         label(&caller(Some("no-such-run"))),
-        "ui-test.sh --fast (pid 4242)"
+        "ui-test.sh (pid 4242)"
     );
     assert_eq!(
         label(&caller(Some("by-hand"))),
-        "ui-test.sh --fast (ticket-to-pr at implement)"
+        "ui-test.sh (ticket-to-pr at implement)"
     );
 
     // One linked to its ticket names it.
@@ -352,20 +352,23 @@ fn the_label_says_what_runs_and_for_whom() {
         .unwrap();
     assert_eq!(
         label(&caller(Some("ticket-run"))),
-        "ui-test.sh --fast (repo-r1#41, ticket-to-pr at implement)"
+        "ui-test.sh (repo-r1#41, ticket-to-pr at implement)"
     );
 }
 
 #[test]
-fn a_long_command_is_cut_and_stays_on_one_line() {
+fn a_label_shows_the_program_and_no_arguments() {
     let words = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        shown_command(&words(&["/opt/bin/sh", "-c", "a\nb\tc"])),
-        "sh -c a b c"
+        shown_command(&words(&["./test.sh", "--token", "abc123", "PASSWORD=hunter2"])),
+        "test.sh"
     );
+    assert_eq!(shown_command(&words(&["/opt/bin/sh", "-c", "echo secret"])), "sh");
+    assert_eq!(shown_command(&words(&["a
+b	c"])), "a b c");
     let exact = "é".repeat(LABEL_COMMAND_CHARS);
     assert_eq!(shown_command(&words(&[&exact])), exact);
-    let long = shown_command(&words(&[&exact, "more"]));
+    let long = shown_command(&words(&[&format!("{exact}x")]));
     assert_eq!(long, format!("{exact}…"));
 }
 

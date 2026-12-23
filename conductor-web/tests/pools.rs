@@ -140,7 +140,7 @@ async fn a_command_with_a_place_is_listed_with_its_label() {
     let pool = pools.iter().find(|p| p["key"] == "simulator").unwrap();
     let holder = &pool["holders"][0];
     assert_eq!(holder["holder"]["kind"], "process");
-    assert_eq!(holder["label"], "ui-test.sh --fast (pid 4242)");
+    assert_eq!(holder["label"], "ui-test.sh (pid 4242)");
     assert_eq!(pool["capacity"], 1);
 }
 

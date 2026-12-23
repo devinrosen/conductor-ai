@@ -551,7 +551,7 @@ Arguments:
           The pool, as `[resources]` names one, such as `simulator`. One without a size has one place. Not `agent`, `check` or `merge`, which are the queue's own
 
   <COMMAND>...
-          The command and its arguments, after `--`. The pool list shows them, so pass no secrets in them
+          The command and its arguments, after `--`. The pool list shows the program's name only
 
 Options:
       --max-wait <DURATION>
