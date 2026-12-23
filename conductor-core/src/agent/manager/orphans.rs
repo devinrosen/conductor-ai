@@ -14,6 +14,12 @@ const NEVER_STARTED_AFTER_MINS: i64 = 10;
 /// `error` of a `pending` run whose process never took it.
 const NEVER_STARTED_MSG: &str = "the run's process never started it";
 
+/// SQL condition: the agent run of a workflow run has ended. False when that agent run no longer
+/// exists. It looks up the one parent; a list of the ended agent runs would be most of the table.
+const PARENT_RUN_ENDED: &str = "EXISTS (SELECT 1 FROM agent_runs p \
+     WHERE p.id = workflow_runs.parent_run_id \
+       AND p.status IN ('failed', 'completed', 'cancelled'))";
+
 impl<'a> AgentManager<'a> {
     /// Reap one orphaned run.
     ///
@@ -72,10 +78,7 @@ impl<'a> AgentManager<'a> {
                  WHERE status = 'pending' \
                    AND datetime(started_at) <= datetime('now', '-' || :mins || ' minutes') \
                    AND id NOT IN (SELECT value FROM json_each(:queued)) \
-                   AND parent_run_id NOT IN ( \
-                       SELECT id FROM agent_runs \
-                       WHERE status IN ('failed', 'completed', 'cancelled') \
-                   ) \
+                   AND NOT {PARENT_RUN_ENDED} \
                    AND {}",
                 leases.reapable_sql("workflow_runs")
             ),
@@ -163,10 +166,7 @@ impl<'a> AgentManager<'a> {
                  error = :error \
              WHERE status IN ('running', 'waiting', 'pending') \
                AND parent_run_id IS NOT NULL \
-               AND parent_run_id IN ( \
-                   SELECT id FROM agent_runs \
-                   WHERE status IN ('failed', 'completed', 'cancelled') \
-               ) \
+               AND {PARENT_RUN_ENDED} \
                AND {}",
             leases.reapable_sql("workflow_runs")
         );
@@ -1372,5 +1372,121 @@ mod tests {
         let system: Vec<_> = events.iter().filter(|e| e.kind == "system").collect();
         assert_eq!(system.len(), 1);
         assert!(system[0].summary.contains("subprocess exited unexpectedly"));
+    }
+
+    const AGENT_STATUSES: [&str; 6] = [
+        "running",
+        "waiting_for_feedback",
+        "idle",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    const RUN_STATUSES: [&str; 9] = [
+        "pending",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled",
+        "needs_resume",
+        "cancelling",
+        "stopped",
+    ];
+
+    /// Seeds a run of every status for a parent of every status, calls `reap`, and checks that it
+    /// failed only the runs that `reaps(parent status, run status)` names.
+    fn assert_reaps(reap: impl Fn(&AgentManager) -> usize, reaps: impl Fn(&str, &str) -> bool) {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let mut runs = Vec::new();
+        for parent in AGENT_STATUSES {
+            for status in RUN_STATUSES {
+                let id = setup_dead_parent_with_wf_run(&conn, &mgr, parent, status);
+                runs.push((id, parent, status));
+            }
+        }
+        let expected = runs.iter().filter(|(_, p, s)| reaps(p, s)).count();
+        assert!(expected > 0);
+        assert_eq!(reap(&mgr), expected);
+        for (id, parent, status) in &runs {
+            let after = if reaps(parent, status) {
+                "failed"
+            } else {
+                *status
+            };
+            assert_eq!(
+                get_run_status(&conn, id),
+                after,
+                "a {status} run of a {parent} parent"
+            );
+        }
+    }
+
+    fn has_ended(parent: &str) -> bool {
+        ["completed", "failed", "cancelled"].contains(&parent)
+    }
+
+    #[test]
+    fn the_dead_parent_reaper_ends_the_live_runs_of_ended_parents() {
+        for leases in [long_awake(), just_woke()] {
+            assert_reaps(
+                |mgr| {
+                    mgr.reap_workflow_runs_with_dead_parent_gated(leases)
+                        .unwrap()
+                },
+                |parent, status| {
+                    has_ended(parent) && ["pending", "running", "waiting"].contains(&status)
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn the_never_started_reaper_ends_the_pending_runs_of_live_parents() {
+        // Just after a wake nothing is ended; the machine of a test may have woken just now.
+        if super::ExpiredLeases::from_system() == super::ExpiredLeases::Deferred {
+            return;
+        }
+        assert_reaps(
+            |mgr| mgr.fail_runs_that_never_started().unwrap(),
+            |parent, status| !has_ended(parent) && status == "pending",
+        );
+    }
+
+    /// Such a run isn't the dead-parent reaper's, but one that never started is still ended.
+    #[test]
+    fn a_run_whose_parent_no_longer_exists_is_ended_only_when_it_never_started() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let pending = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "pending");
+        let running = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "running");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        for run in [&pending, &running] {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM agent_runs \
+                     WHERE id = (SELECT parent_run_id FROM workflow_runs WHERE id = ?1)",
+                    [run],
+                )
+                .unwrap();
+            assert_eq!(deleted, 1);
+        }
+
+        assert_eq!(
+            mgr.reap_workflow_runs_with_dead_parent_gated(long_awake())
+                .unwrap(),
+            0
+        );
+        assert_eq!(get_run_status(&conn, &pending), "pending");
+        assert_eq!(get_run_status(&conn, &running), "running");
+
+        // Just after a wake nothing is ended; the machine of a test may have woken just now.
+        if super::ExpiredLeases::from_system() == super::ExpiredLeases::Deferred {
+            return;
+        }
+        assert_eq!(mgr.fail_runs_that_never_started().unwrap(), 1);
+        assert_eq!(get_run_status(&conn, &pending), "failed");
+        assert_eq!(get_run_status(&conn, &running), "running");
     }
 }
