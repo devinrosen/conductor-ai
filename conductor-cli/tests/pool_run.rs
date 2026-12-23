@@ -432,10 +432,7 @@ fn the_pool_list_and_the_status_show_who_has_the_place_and_who_waits() {
     };
     let shown = status(&[]);
     assert!(shown.contains("Pool simulator: has a place: sh"), "{shown}");
-    assert!(
-        shown.contains("Pool simulator: waits: echo ("),
-        "{shown}"
-    );
+    assert!(shown.contains("Pool simulator: waits: echo ("), "{shown}");
     let json: Value = serde_json::from_str(&status(&["--json"])).unwrap();
     let processes = json["runner"]["pool_processes"].as_array().unwrap();
     let has_place: Vec<_> = processes.iter().map(|p| p["has_place"].clone()).collect();
