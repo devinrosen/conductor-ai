@@ -38,17 +38,23 @@ fn marketplace_manifest_shape() {
     assert_eq!(plugins[0]["source"], "./plugin");
 }
 
-#[test]
-fn plugin_manifest_version_matches_workspace() {
-    let p = read_json(&plugin_dir().join(".claude-plugin/plugin.json"));
-    assert_eq!(p["name"], "conductor");
-    assert_eq!(
-        p["version"],
-        env!("CARGO_PKG_VERSION"),
-        "bump plugin/.claude-plugin/plugin.json in the release commit"
-    );
-    assert!(p.get("mcpServers").is_none());
-    assert!(!plugin_dir().join(".mcp.json").exists());
+/// Tests that depend on the release's version: the release runs them after the version bump
+/// (docs/development.md, "Tests that depend on the version").
+mod release_version {
+    use super::*;
+
+    #[test]
+    fn plugin_manifest_version_matches_workspace() {
+        let p = read_json(&plugin_dir().join(".claude-plugin/plugin.json"));
+        assert_eq!(p["name"], "conductor");
+        assert_eq!(
+            p["version"],
+            env!("CARGO_PKG_VERSION"),
+            "bump plugin/.claude-plugin/plugin.json in the release commit"
+        );
+        assert!(p.get("mcpServers").is_none());
+        assert!(!plugin_dir().join(".mcp.json").exists());
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 workflow hook-release-version {
   meta {
     title       = "Hook: release version commit (conductor-ai)"
-    description = "conductor-ai's version commit: scripts/release/bump.sh, skipped when the commit is already there. Base hook point of release; not part of the pipeline base."
+    description = "conductor-ai's version commit: scripts/release/bump.sh, skipped when the commit is already there, then the tests that depend on the version. Base hook point of release; not part of the pipeline base."
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Hooks"
@@ -20,5 +20,18 @@ workflow hook-release-version {
     run     = ".conductor/scripts/release-bump"
     env     = { VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
     timeout = 900
+  }
+
+  // The tests in modules named release_version, built at the new version (#4322). A step of its
+  // own, so it also runs when release-bump found the commit already there. A failure stops the
+  // run before push-release.
+  script release-version-checks {
+    run     = ".conductor/scripts/release-version-checks"
+    env     = {
+      VERSION        = "{{version}}"
+      RELEASE_BRANCH = "{{release_branch}}"
+      DRY_RUN        = "{{dry_run}}"
+    }
+    timeout = 1800
   }
 }
