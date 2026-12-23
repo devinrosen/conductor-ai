@@ -325,6 +325,8 @@ conductor workflow resume <run-id> --restart
 conductor workflow resume <run-id> --from-step implement
 ```
 
+A run whose process died can be resumed too, about a minute later, although it still shows as running. A child run is resumed through the root run of its tree. A run that belongs to a queue item is resumed by the queue runner, and only while the item is failed ([Resuming a queue item's run](../queue.md#resuming-a-queue-items-run)).
+
 ## Embedding conductor in a project
 
 If your team wants to run conductor workflows directly from a project repo without setting up the TUI or API server:

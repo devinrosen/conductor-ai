@@ -3,7 +3,10 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::queue::step_pools::StepPools;
-use conductor_core::queue::{answer_held_gate, GateAnswer, GateHolder, RunWaits};
+use conductor_core::queue::{
+    answer_held_gate, resume_run, resumed_by_runner, GateAnswer, GateHolder, ResumeOptions,
+    ResumedRun, RunWaits,
+};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::waits::{ResourceWait, Wait};
@@ -30,7 +33,7 @@ fn parse_after(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 }
 
 /// The CLI's `WorkflowResumeInput` for resuming `id` from the failed step with
-/// no overrides; the Resume handler overrides model, step and restart.
+/// no overrides; the Resume handler takes model, step and restart from what `resume_run` allowed.
 fn cli_resume_input<'a>(
     config: &'a Config,
     id: &'a str,
@@ -1755,17 +1758,6 @@ pub fn handle_workflow(
                 return run_usage_waiter(conn, config, &id, &after);
             }
             let _process_guard = register_foreground_run();
-            let resume_input = conductor_core::workflow::WorkflowResumeInput {
-                model: model.as_deref(),
-                from_step: from_step.as_deref(),
-                restart,
-                ..cli_resume_input(
-                    config,
-                    &id,
-                    conductor_core::workflow::UsageAdmission::Check { force },
-                )
-            };
-
             if restart {
                 println!("Restarting workflow run {id} from the beginning...");
             } else if let Some(ref step) = from_step {
@@ -1773,6 +1765,34 @@ pub fn handle_workflow(
             } else {
                 println!("Resuming workflow run {id}...");
             }
+
+            let options = ResumeOptions {
+                step: from_step,
+                model,
+                runtime: None,
+                restart,
+                force,
+            };
+            let start = match resume_run(conn, config, &id, &options) {
+                Ok(ResumedRun::Caller(start)) => start,
+                Ok(ResumedRun::Runner { item, runner_live }) => {
+                    println!("{}", resumed_by_runner(&item, runner_live));
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("Workflow resume failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if start.run_id != id {
+                println!("Its root run {} is resumed.", start.run_id);
+            }
+            let resume_input = conductor_core::workflow::WorkflowResumeInput {
+                model: start.model.as_deref(),
+                from_step: start.step.as_deref(),
+                restart: start.restart,
+                ..cli_resume_input(config, &start.run_id, start.usage_admission.clone())
+            };
 
             match conductor_core::workflow::resume_workflow(&resume_input) {
                 Ok(result) if result.suspended.is_some() => follow_suspended(conn, &result)?,

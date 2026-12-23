@@ -402,11 +402,16 @@ pub(super) fn tool_resume_run(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::workflow::validate_resume_preconditions;
+    use conductor_core::queue::{resume_run, resumed_by_runner, ResumeOptions, ResumedRun};
+    use conductor_core::workflow::UsageAdmission;
 
     let run_id = require_arg!(args, "run_id");
-    let from_step = get_arg(args, "from_step").map(str::to_string);
-    let model = get_arg(args, "model").map(str::to_string);
+    let options = ResumeOptions {
+        step: get_arg(args, "from_step").map(str::to_string),
+        model: get_arg(args, "model").map(str::to_string),
+        force: get_bool_arg(args, "force"),
+        ..Default::default()
+    };
 
     let conn = &conductor.conn;
     let run = match conductor_core::workflow::get_workflow_run(conn, run_id) {
@@ -415,33 +420,31 @@ pub(super) fn tool_resume_run(
         Err(e) => return tool_err(e),
     };
 
-    if let Err(e) = validate_resume_preconditions(&run.status, false, from_step.as_deref()) {
-        return tool_err(e);
-    }
-    // Refused here too, before usage admission, so the caller gets the refusal at once (#4078).
-    if let Some(refusal) = conductor_core::workflow::dismissed_run_refusal(&run) {
-        return tool_err(refusal);
-    }
-
-    // Usage admission (#3491), checked here and passed on: the probe can take
+    // This includes usage admission (#3491), whose decision is passed on: the probe can take
     // longer than the 2 s this call waits for the child to report a startup error.
-    let usage_admission = match conductor_core::usage::admission::admit_run_resume(
-        conn,
-        &conductor.config,
-        &run,
-        get_bool_arg(args, "force"),
-    ) {
-        Ok(d) => d,
+    let start = match resume_run(conn, &conductor.config, run_id, &options) {
+        Ok(ResumedRun::Caller(start)) => *start,
+        Ok(ResumedRun::Runner { item, runner_live }) => {
+            return tool_ok(resumed_by_runner(&item, runner_live));
+        }
         Err(e) => return tool_err(e),
+    };
+    let root = if start.run_id == run_id {
+        String::new()
+    } else {
+        format!(" through its root run {}", start.run_id)
     };
 
     // The resume runs in its own process on the installed binary (#3124).
     let spec = crate::background::LaunchSpec::Resume {
-        run_id: run_id.to_string(),
-        from_step,
-        model,
+        run_id: start.run_id,
+        from_step: start.step,
+        model: start.model,
         db_path: Some(conductor.conn_db_path()),
-        usage_admission,
+        usage_admission: match start.usage_admission {
+            UsageAdmission::Admitted(decision) => Some(*decision),
+            _ => None,
+        },
         queue: None,
     };
     let launched = match crate::background::launch::launch(&spec) {
@@ -450,7 +453,7 @@ pub(super) fn tool_resume_run(
     };
 
     tool_ok(format!(
-        "Workflow run {} ('{}') is resuming. Use conductor_get_run to check progress.{}",
+        "Workflow run {} ('{}') is resuming{root}. Use conductor_get_run to check progress.{}",
         run_id,
         run.workflow_name,
         launched.build_line()
@@ -1457,11 +1460,47 @@ mod tests {
         assert!(text.contains("cancelled"), "got: {text}");
     }
 
+    /// Give the run a repo to run in and a definition, without which it is refused.
+    fn make_resumable(conductor: &Conductor, run_id: &str) {
+        let source = "workflow test-wf {\n  meta { trigger = \"manual\" targets = [\"repo\"] }\n  \
+                      script check { run = \"check.sh\" }\n}\n";
+        let def = conductor_core::workflow::parse_workflow_str(source, "<test>").unwrap();
+        let snapshot = serde_json::to_string(&def).unwrap();
+        conductor_core::test_helpers::insert_test_repo(&conductor.conn, "r1", "alpha", "/none");
+        conductor
+            .conn
+            .execute(
+                "UPDATE workflow_runs SET repo_id = 'r1', definition_snapshot = ?2 WHERE id = ?1",
+                [run_id, &snapshot],
+            )
+            .unwrap();
+    }
+
+    /// Refused in the reply, not after it said that the run is resuming.
+    #[test]
+    fn test_dispatch_resume_run_that_could_only_fail_is_refused() {
+        use conductor_core::workflow::WorkflowRunStatus;
+        let (f, conductor) = make_test_conductor();
+        let run_id = make_workflow_run_with_status(f.path(), WorkflowRunStatus::Failed);
+        let text = |args: &serde_json::Map<String, Value>| {
+            let result = tool_resume_run(&conductor, args);
+            assert_eq!(result.is_error, Some(true));
+            result.content[0].as_text().unwrap().text.clone()
+        };
+        let mut args = args_with("run_id", &run_id);
+        assert!(text(&args).contains("no registered worktree"));
+
+        make_resumable(&conductor, &run_id);
+        args.insert("from_step".to_string(), Value::String("nope".to_string()));
+        assert!(text(&args).contains("Step 'nope' not found"));
+    }
+
     #[test]
     fn test_dispatch_resume_run_failed() {
         use conductor_core::workflow::WorkflowRunStatus;
         let (_f, conductor) = make_test_conductor();
         let run_id = make_workflow_run_with_status(_f.path(), WorkflowRunStatus::Failed);
+        make_resumable(&conductor, &run_id);
         let args = args_with("run_id", &run_id);
         let result = tool_resume_run(&conductor, &args);
         // Status validation passes for Failed runs — any error must come from setup

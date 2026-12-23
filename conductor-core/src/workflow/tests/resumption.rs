@@ -362,6 +362,32 @@ fn test_resume_workflow_falls_back_to_repo_root_when_worktree_path_missing() {
     );
 }
 
+/// A run whose engine died stays `running`; `resume_run` lets a person resume it, and the engine
+/// has to agree. One with a live engine is still refused.
+#[test]
+fn test_resume_takes_over_a_running_run_whose_engine_died() {
+    let snapshot = serde_json::to_string(&make_empty_workflow()).unwrap();
+    let (_tmp, db_path, run_id, config) =
+        setup_standalone_run(WorkflowRunStatus::Running, Some(&snapshot));
+    let conn = crate::db::open_database(&db_path).unwrap();
+    let hold_until = |lease: &str| {
+        conn.execute(
+            "UPDATE workflow_runs SET owner_token = 'engine', lease_until = datetime('now', ?2) \
+             WHERE id = ?1",
+            [run_id.as_str(), lease],
+        )
+        .unwrap();
+    };
+    let input = make_resume_input(config, &run_id, &db_path, None, false);
+
+    hold_until("+60 seconds");
+    let err = resume_workflow(&input).unwrap_err();
+    assert!(err.to_string().contains("already running"), "got: {err}");
+
+    hold_until("-60 seconds");
+    assert!(resume_workflow(&input).unwrap().all_succeeded);
+}
+
 #[test]
 fn test_set_workflow_run_inputs_round_trip() {
     let conn = setup_db();

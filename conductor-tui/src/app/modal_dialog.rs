@@ -1,5 +1,7 @@
 use conductor_core::issue_source::IssueSourceManager;
+use conductor_core::queue::{resume_run, resumed_by_runner, ResumeError, ResumeOptions, ResumedRun};
 use conductor_core::repo::RepoManager;
+use conductor_core::workflow::{resume_workflow_standalone, WorkflowResumeStandalone};
 use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
 
 use crate::action::Action;
@@ -7,7 +9,54 @@ use crate::state::{ConfirmAction, Modal};
 
 use super::App;
 
+/// Resume the run `run_id` on its own connection to `db`, and follow it until it ends or waits.
+/// Returns what to tell the person. Blocks, so call it from a background thread.
+fn resume_and_follow(
+    config: conductor_core::config::Config,
+    db: std::path::PathBuf,
+    run_id: &str,
+) -> Result<String, ResumeError> {
+    let resumed = {
+        let conn = conductor_core::db::open_database(&db)?;
+        resume_run(&conn, &config, run_id, &ResumeOptions::default())?
+    };
+    let start = match resumed {
+        ResumedRun::Caller(start) => start,
+        ResumedRun::Runner { item, runner_live } => {
+            return Ok(resumed_by_runner(&item, runner_live));
+        }
+    };
+    let result = resume_workflow_standalone(&WorkflowResumeStandalone {
+        usage_admission: start.usage_admission,
+        config,
+        workflow_run_id: start.run_id,
+        model: start.model,
+        runtime: start.runtime,
+        from_step: start.step,
+        restart: start.restart,
+        db_path: Some(db),
+        conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+        shutdown: None,
+        event_sinks: vec![],
+    })?;
+    Ok(if result.all_succeeded {
+        "Workflow resumed and completed successfully".to_string()
+    } else if let Some(wait) = conductor_core::workflow::result_wait(&result) {
+        format!("Workflow resumed; it {wait}")
+    } else if let Some(reason) = conductor_core::workflow::result_stop_reason(&result) {
+        format!("Workflow resumed and stopped: {reason}")
+    } else {
+        "Workflow resumed but finished with failures".to_string()
+    })
+}
+
 impl App {
+    /// The database this app shows, for a thread that opens its own connection.
+    fn db_path(&self) -> std::path::PathBuf {
+        conductor_core::db::connection_db_path(&self.conn)
+            .unwrap_or_else(conductor_core::config::db_path)
+    }
+
     pub(super) fn handle_confirm_yes(&mut self) {
         let modal = std::mem::replace(&mut self.state.modal, Modal::None);
         if let Modal::Confirm { on_confirm, .. } = modal {
@@ -85,12 +134,12 @@ impl App {
                     return;
                 };
                 let run_id = workflow_run_id.clone();
+                let db = self.db_path();
                 self.state.modal = Modal::Progress {
                     message: "Cancelling workflow…".to_string(),
                 };
                 std::thread::spawn(move || {
                     let result = (|| -> anyhow::Result<()> {
-                        let db = conductor_core::config::db_path();
                         let conn = conductor_core::db::open_database(&db)?;
                         conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")
                             .map_err(anyhow::Error::from)
@@ -104,50 +153,13 @@ impl App {
                 let config = self.config.clone();
                 let bg_tx = self.bg_tx.clone();
                 let run_id = workflow_run_id.clone();
+                let db = self.db_path();
 
                 std::thread::spawn(move || {
-                    use conductor_core::workflow::{
-                        resume_workflow_standalone, WorkflowResumeStandalone,
-                    };
-
-                    let params = WorkflowResumeStandalone {
-                        usage_admission: conductor_core::workflow::UsageAdmission::Check {
-                            force: false,
-                        },
-                        config,
-                        workflow_run_id: run_id,
-                        model: None,
-                        runtime: None,
-                        from_step: None,
-                        restart: false,
-                        db_path: None,
-                        conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
-                        shutdown: None,
-                        event_sinks: vec![],
-                    };
-
-                    let result = resume_workflow_standalone(&params);
-
+                    let message = resume_and_follow(config, db, &run_id)
+                        .unwrap_or_else(|e| format!("Resume failed: {e}"));
                     if let Some(ref tx) = bg_tx {
-                        let msg = match result {
-                            Ok(res) => {
-                                if res.all_succeeded {
-                                    "Workflow resumed and completed successfully".to_string()
-                                } else if let Some(wait) =
-                                    conductor_core::workflow::result_wait(&res)
-                                {
-                                    format!("Workflow resumed; it {wait}")
-                                } else if let Some(reason) =
-                                    conductor_core::workflow::result_stop_reason(&res)
-                                {
-                                    format!("Workflow resumed and stopped: {reason}")
-                                } else {
-                                    "Workflow resumed but finished with failures".to_string()
-                                }
-                            }
-                            Err(e) => format!("Resume failed: {e}"),
-                        };
-                        let _ = tx.send(Action::BackgroundSuccess { message: msg });
+                        let _ = tx.send(Action::BackgroundSuccess { message });
                     }
                 });
 
