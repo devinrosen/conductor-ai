@@ -1310,7 +1310,10 @@ impl AppState {
     /// the message has been visible for longer than `timeout`. Returns whether it
     /// cleared a message.
     pub(crate) fn tick_status_message(&mut self, timeout: Duration) -> bool {
-        if self.status_message_at.is_some_and(|at| at.elapsed() > timeout) {
+        if self
+            .status_message_at
+            .is_some_and(|at| at.elapsed() > timeout)
+        {
             self.status_message_at = None;
             return self.status_message.take().is_some();
         }
