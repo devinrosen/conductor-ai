@@ -31,6 +31,9 @@
 //!   line that is in the file at git HEAD ([`HeadFiles`]: its `quote`, looked for in
 //!   `quote_file` and the cited file), and the unverified conditions above hold. A quote found
 //!   at HEAD, or a file git couldn't read, keeps it blocking.
+//! - A carried `open` finding whose cited file changed and whose reply check gave a reason
+//!   reads "partly fixed in <sha>: <reason>" instead of "neither fixed nor answered" (#4289):
+//!   `<sha>` is fetch-previous-round's `last_change`, else HEAD's short sha. It still blocks.
 //! - A finding tagged `decision: N` within 1..decision_count of fetch-plan-decisions only
 //!   disputes a plan decision (#3484) and moves to `decided_findings`, unless it is Security
 //!   or critical.
@@ -84,12 +87,19 @@ const MERGE_WINDOW: f64 = 10.0;
 /// counts as a found quote (the finding keeps blocking).
 pub trait HeadFiles {
     fn read(&self, path: &str) -> Result<Option<String>, String>;
+
+    /// HEAD's short sha, for a partly fixed finding with no `last_change` (#4289); `None`
+    /// when git can't tell.
+    fn short_head(&self) -> Option<String> {
+        None
+    }
 }
 
 /// [`HeadFiles`] from `git show HEAD:<path>` in the current directory, cached per path.
 #[derive(Debug, Default)]
 pub struct GitHead {
     cache: RefCell<BTreeMap<String, Result<Option<String>, String>>>,
+    short: OnceLock<Option<String>>,
 }
 
 impl GitHead {
@@ -121,6 +131,21 @@ impl HeadFiles for GitHead {
             .insert(path.to_string(), got.clone());
         got
     }
+
+    fn short_head(&self) -> Option<String> {
+        self.short.get_or_init(git_short_head).clone()
+    }
+}
+
+/// `git rev-parse --short HEAD` in the current directory, the same length as
+/// fetch-previous-round's `%h`.
+fn git_short_head() -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !sha.is_empty()).then_some(sha)
 }
 
 fn git_show_head(path: &str) -> Result<Option<String>, String> {
@@ -221,6 +246,10 @@ struct Prev {
     downgraded_open: bool,
     /// Why git couldn't read a file for the quote check, when it couldn't (#3866).
     quote_error: Option<String>,
+    /// review-reply-check's status was `open` (#4289).
+    said_open: bool,
+    /// fetch-previous-round says the cited file changed (#4289).
+    file_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +551,8 @@ pub fn aggregate(
             elsewhere,
             downgraded_open,
             quote_error,
+            said_open: status_is("open"),
+            file_changed,
         });
     }
 
@@ -539,6 +570,15 @@ pub fn aggregate(
                             "{CARRY_OPEN} (could not check the quote at HEAD: {})",
                             one_line_reason(e)
                         ),
+                        // The file changed and the reply check says what is left (#4289).
+                        None if c.said_open && c.file_changed && !why.is_empty() => {
+                            let sha = if c.last_change.is_empty() {
+                                head.short_head().unwrap_or_else(|| "HEAD".to_string())
+                            } else {
+                                c.last_change.clone()
+                            };
+                            format!("{CARRY_PARTLY} {sha}: {}", partly_reason(&why))
+                        }
                         None => CARRY_OPEN.to_string(),
                     }
                 } else if why.is_empty() {
@@ -1217,14 +1257,21 @@ fn same_reviewer(x: &str, display: &str) -> bool {
     x == display || (x.starts_with("review-") && reviewer_info(x).name == display)
 }
 
-/// The start of a carried finding's prefix, and the two reasons it gives. `carry_prefix`
+/// The start of a carried finding's prefix, and the three reasons it gives. `carry_prefix`
 /// writes the prefix and `strip_carry` reads it back, both from these.
 const CARRY_HEAD: &str = "Still open from the previous review";
 const CARRY_OPEN: &str = "neither fixed nor answered";
 const CARRY_UNCONFIRMED: &str = "not confirmed fixed";
+/// An `open` finding on a changed file whose reply check gave a reason (#4289), followed by
+/// ` <sha>: <reason>`.
+const CARRY_PARTLY: &str = "partly fixed in";
 
-/// The prefix of a carried finding's message: where it came from and why it is still open
-/// (`how` is [`CARRY_OPEN`], or [`CARRY_UNCONFIRMED`] with an optional parenthesised reason).
+/// The prefix of a carried finding's message: where it came from and why it is still open.
+/// `how` is one of:
+///
+/// - [`CARRY_OPEN`], optionally with a parenthesised note about the quote check;
+/// - [`CARRY_UNCONFIRMED`], with an optional parenthesised reason;
+/// - [`CARRY_PARTLY`] ` <sha>: <reason>`, the reason free of `". "` ([`partly_reason`]).
 fn carry_prefix(carried_from: &str, how: &str) -> String {
     format!("{CARRY_HEAD} ({carried_from}): {how}. ")
 }
@@ -1235,14 +1282,21 @@ pub fn strip_carry(message: &str) -> String {
     static PREFIX: OnceLock<Regex> = OnceLock::new();
     let re = PREFIX.get_or_init(|| {
         Regex::new(&format!(
-            r"^{} \([^)]*\): ({}|{}( \([^()]*\))?)\. ",
+            r"^{} \([^)]*\): ({}|{}( \([^()]*\))?|{} [^ :]+: [^()]*?)\. ",
             regex_lite::escape(CARRY_HEAD),
             regex_lite::escape(CARRY_OPEN),
             regex_lite::escape(CARRY_UNCONFIRMED),
+            regex_lite::escape(CARRY_PARTLY),
         ))
         .expect("valid regex")
     });
     re.replace(message, "").into_owned()
+}
+
+/// A one-line reason for the partly fixed prefix (#4289): each `". "` becomes `"; "` and a
+/// trailing `.` goes, so the prefix still ends at the first `". "` and `strip_carry` removes it.
+fn partly_reason(why: &str) -> String {
+    why.replace(". ", "; ").trim_end_matches('.').to_string()
 }
 
 /// A reply-check reason as display text: one line, without parentheses (so the carried
