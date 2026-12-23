@@ -72,14 +72,15 @@ pub(super) fn gate_request(
         Some(at) => at.clone(),
         None => run_started_at(conn, &step.workflow_run_id)?.unwrap_or_default(),
     };
-    Ok(Some(PersonRequest::new(
+    let request = PersonRequest::new(
         kind,
         subject,
         asker,
         since,
         gate_actions(&step.workflow_run_id, &step.id),
         None,
-    )))
+    );
+    Ok(Some(request.with_gate(&step.workflow_run_id, &step.id)))
 }
 
 fn run_started_at(conn: &Connection, run_id: &str) -> Result<Option<String>> {
@@ -230,7 +231,7 @@ mod tests {
     use super::test_support::{gate, plan_step, queue_item, run};
     use super::*;
     use crate::test_helpers::create_test_conn;
-    use crate::waits::PersonRequestKind;
+    use crate::waits::{PersonRequestKind, RequestGate};
 
     fn requests(conn: &Connection) -> Vec<PersonRequest> {
         GateSource
@@ -284,6 +285,13 @@ mod tests {
         assert_eq!(got[0].kind, PersonRequestKind::ReviewStopped);
         assert_eq!(got[0].subject, subject("root"));
         assert_eq!(got[0].asker, Some(subject("child")));
+        assert_eq!(
+            got[0].gate,
+            Some(RequestGate {
+                run_id: "child".into(),
+                step_id: "stop".into(),
+            })
+        );
     }
 
     /// runkon 0.16+ shows a child's wait on its ancestors: the parent is `waiting` too, with

@@ -54,7 +54,11 @@ already fixed is `closed`: finished, with no PR merged.
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_id`, `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is
   the run to answer, a child run's when the gate is in one, and `step_id` the gate an answer has
-  to name. For an item whose run waits for a place in a pool (see
+  to name. `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` (and
+  `gate-reject`; `ticket` in `conductor_approve_gate` and `conductor_reject_gate`) answers it
+  without the run ID: conductor looks up which of the item's runs, or of their child runs, holds the
+  gate. A refused answer changes nothing and lists every gate that waits in those runs, or says
+  `<repo>#<n> has no gate waiting: it is <state>`. For an item whose run waits for a place in a pool (see
   [Gates and slots](#gates-and-slots)), WAITS ON names the pool and the step:
   `waiting for a free slot (fix-verify)` for an agent step, `waiting for simulator (verify)` for a
   script step with a pool of its own. When a person just answered a gate of the run, it says
@@ -227,7 +231,9 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
   the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
   on runs outside the queue and agent questions (see
-  [What needs you](user-guides/getting-started-cli.md#what-needs-you)).
+  [What needs you](user-guides/getting-started-cli.md#what-needs-you)). A request that a gate asks
+  has a `gate` object with the `run_id` and `step_id` to answer, `null` otherwise; it is the same
+  object in an item's `person_request`.
 
 ## Showing an item: stage and display
 
@@ -1503,7 +1509,8 @@ so a PR a person approved on GitHub meanwhile merges without further ado.
 that input (template 1.9.0, pipeline base 0.31.0). The run then verifies the PR and asks at its
 `human_review` gate, together with any criterion that needs a person. The prompt links the PR and
 names its head and the changed pipeline files. Answer it like any gate: in the iPhone app, the TUI,
-with `conductor workflow gate-approve` or `conductor_approve_gate`.
+with `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` or
+`conductor_approve_gate`.
 
 - **Approve** and the PR merges, with no further step. The item stays `merging` meanwhile, and other
   work passes it ([A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).

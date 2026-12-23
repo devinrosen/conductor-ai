@@ -139,7 +139,7 @@ pub(crate) struct AnswerTarget {
     pub run_id: String,
     pub step_name: String,
     is_gate: bool,
-    is_open: bool,
+    pub is_open: bool,
     status: String,
     pub answered_by: Option<String>,
     approved_at: Option<String>,
