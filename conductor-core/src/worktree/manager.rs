@@ -1743,6 +1743,17 @@ impl<'a> WorktreeManager<'a> {
         )
     }
 
+    /// [`Self::cleanup_merged_worktrees`] for every repo with its `gh` and `git pull` calls
+    /// stubbed, for the tests of other crates.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn cleanup_merged_worktrees_stubbed(
+        &self,
+        merge_check: impl Fn(&str, &[String]) -> std::collections::HashMap<String, MergedPr>,
+        pull_fn: impl Fn(&str, &str) -> std::result::Result<(), String>,
+    ) -> Result<MergedCleanup> {
+        self.cleanup_merged_worktrees_with_merge_check(None, merge_check, pull_fn)
+    }
+
     pub(crate) fn cleanup_merged_worktrees_with_merge_check(
         &self,
         repo_slug: Option<&str>,
@@ -2144,6 +2155,52 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/tmp/epic");
         assert_eq!(calls[0].1, "feat/epic");
+    }
+
+    /// The cleanup holds no write transaction while `gh` or `git` runs (#4305).
+    #[test]
+    fn cleanup_lets_other_connections_write_during_its_subprocesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cleanup.db");
+        let conn = crate::test_helpers::open_test_db_file(&path);
+        let config = crate::config::Config::default();
+        insert_repo(&conn);
+        insert_worktree_with_base(
+            &conn,
+            "wt-sub",
+            "feat/sub-task",
+            "/tmp/sub",
+            "active",
+            "feat/epic",
+        );
+        insert_worktree_with_base(&conn, "wt-base", "feat/epic", "/tmp/epic", "active", "");
+
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writes = std::cell::RefCell::new(Vec::new());
+        let write = |during: &'static str| {
+            other
+                .execute("UPDATE repos SET workspace_dir = ?1", [during])
+                .unwrap_or_else(|e| panic!("a write during the {during} failed: {e}"));
+            writes.borrow_mut().push(during);
+        };
+        let merged = merged_sub_task_check();
+
+        let result = WorktreeManager::new(&conn, &config)
+            .cleanup_merged_worktrees_stubbed(
+                |remote, branches| {
+                    write("merge check");
+                    merged(remote, branches)
+                },
+                |_, _| {
+                    write("pull");
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(result.cleaned, 1);
+        assert_eq!(*writes.borrow(), ["merge check", "pull"]);
     }
 
     #[test]
