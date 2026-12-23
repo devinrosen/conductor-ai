@@ -318,11 +318,11 @@ const PR_OPENED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM workflow_run_steps \
 /// Whether the run `run_id` opened its PR: its `push-and-pr` step completed. A pipeline whose
 /// ticket run names that step otherwise ranks the run as `implement` until it ends.
 pub fn pr_opened(conn: &Connection, run_id: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        PR_OPENED_SQL,
-        params![run_id, PUSH_AND_PR_STEP],
-        |r| r.get(0),
-    )?)
+    Ok(
+        conn.query_row(PR_OPENED_SQL, params![run_id, PUSH_AND_PR_STEP], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// [`rank_key`] of `item` in the phase it is in or starts next, reading its ticket run's steps.
