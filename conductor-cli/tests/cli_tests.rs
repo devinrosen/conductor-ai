@@ -5289,7 +5289,10 @@ fn queue_report_prints_the_milestones_report() {
     };
 
     // It is merged, so the time of the call changes nothing.
-    let (config, now) = (conductor_core::config::Config::default(), chrono::Utc::now());
+    let (config, now) = (
+        conductor_core::config::Config::default(),
+        chrono::Utc::now(),
+    );
     let core = queue::milestone_report(&conn, &config, "alpha", "1.2.0", now).unwrap();
     let core = serde_json::to_value(core.unwrap()).unwrap();
     for (dir, args) in [

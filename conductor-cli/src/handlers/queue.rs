@@ -115,7 +115,9 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 Some(slug) => slug,
                 None => repo_for_dir(conn, config, &std::env::current_dir()?)?
                     .map(|repo| repo.slug)
-                    .context("the current directory is in no registered repo; pass --repo <slug>")?,
+                    .context(
+                        "the current directory is in no registered repo; pass --repo <slug>",
+                    )?,
             };
             let report = queue::milestone_report(conn, config, &repo, &milestone, Utc::now())?
                 .with_context(|| queue::nothing_to_report(&repo, &milestone))?;

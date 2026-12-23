@@ -520,7 +520,16 @@ pub fn insert_merged_ticket(
     ] {
         let at = |min| queued + Duration::minutes(min);
         let (from, to) = (at(from), Some(at(to)));
-        insert_queue_run(conn, id, &worktree, &ticket, workflow, "completed", from, to);
+        insert_queue_run(
+            conn,
+            id,
+            &worktree,
+            &ticket,
+            workflow,
+            "completed",
+            from,
+            to,
+        );
     }
     edit_item(conn, &item, |item| {
         item.state = QueueState::Merged;

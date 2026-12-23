@@ -144,33 +144,105 @@ fn milestone() -> Connection {
     works(&conn, "child-1", "review-rust", 25, 30);
 
     // An automatic gate and a recorded wait for an outside source overlap.
-    run(&conn, "run-2", "2", &t2, "ticket-to-pr", "completed", 20, 50);
+    run(
+        &conn,
+        "run-2",
+        "2",
+        &t2,
+        "ticket-to-pr",
+        "completed",
+        20,
+        50,
+    );
     works(&conn, "run-2", "implement", 20, 22);
     gate(&conn, "run-2", "pr_checks", 36, 42);
     wait(&conn, "run-2", "external", "ci", 40, 44);
     works(&conn, "run-2", "verify", 44, 50);
 
     // The item keeps only the second of its prepare runs.
-    run(&conn, "prepare-1a", "1", &t1, "prepare-merge", "failed", 50, 52);
+    run(
+        &conn,
+        "prepare-1a",
+        "1",
+        &t1,
+        "prepare-merge",
+        "failed",
+        50,
+        52,
+    );
     step(&conn, "prepare-1a", "resolve", "actor", "failed", 50, 52);
-    run(&conn, "prepare-1b", "1", &t1, "prepare-merge", "completed", 60, 64);
+    run(
+        &conn,
+        "prepare-1b",
+        "1",
+        &t1,
+        "prepare-merge",
+        "completed",
+        60,
+        64,
+    );
     works(&conn, "prepare-1b", "resolve", 60, 64);
-    run(&conn, "merge-1", "1", &t1, "merge-prepared", "completed", 64, 70);
+    run(
+        &conn,
+        "merge-1",
+        "1",
+        &t1,
+        "merge-prepared",
+        "completed",
+        64,
+        70,
+    );
     works(&conn, "merge-1", "merge", 64, 70);
 
     // It failed on a usage limit and was resumed.
-    run(&conn, "merge-2", "2", &t2, "verify-and-merge", "completed", 80, 100);
+    run(
+        &conn,
+        "merge-2",
+        "2",
+        &t2,
+        "verify-and-merge",
+        "completed",
+        80,
+        100,
+    );
     works(&conn, "merge-2", "checks", 80, 85);
     wait(&conn, "merge-2", "stopped", "failed", 85, 90);
     usage_wait(&conn, "merge-2", 85, 90);
     works(&conn, "merge-2", "merge", 90, 100);
 
-    run(&conn, "run-3", "3", &t3, "ticket-to-pr", "completed", 110, 120);
+    run(
+        &conn,
+        "run-3",
+        "3",
+        &t3,
+        "ticket-to-pr",
+        "completed",
+        110,
+        120,
+    );
     works(&conn, "run-3", "implement", 110, 120);
-    run(&conn, "merge-3", "3", &t3, "verify-and-merge", "completed", 120, 130);
+    run(
+        &conn,
+        "merge-3",
+        "3",
+        &t3,
+        "verify-and-merge",
+        "completed",
+        120,
+        130,
+    );
     works(&conn, "merge-3", "merge", 120, 130);
 
-    run(&conn, "run-4", "4", &t4, "ticket-to-pr", "cancelled", 40, 45);
+    run(
+        &conn,
+        "run-4",
+        "4",
+        &t4,
+        "ticket-to-pr",
+        "cancelled",
+        40,
+        45,
+    );
     crate::queue::remove_item(&conn, &four).unwrap();
     assert!(crate::queue::get_item(&conn, &four).is_err());
 
@@ -197,8 +269,26 @@ fn milestone() -> Connection {
     insert_blocks_edge(&conn, &t2, &t3);
 
     // Not the milestone's: a ready check, a run a person started, and another base.
-    run(&conn, "check-1", "1", &t1, CHECK_WORKFLOW, "completed", 1, 4);
-    run(&conn, "by-hand", "1", &t1, "iterate-pr", "completed", 101, 105);
+    run(
+        &conn,
+        "check-1",
+        "1",
+        &t1,
+        CHECK_WORKFLOW,
+        "completed",
+        1,
+        4,
+    );
+    run(
+        &conn,
+        "by-hand",
+        "1",
+        &t1,
+        "iterate-pr",
+        "completed",
+        101,
+        105,
+    );
     conn.execute(
         "UPDATE workflow_runs SET started_by = 'outside' WHERE id = 'by-hand'",
         [],
@@ -370,12 +460,39 @@ fn a_hold_covers_a_stretch_but_for_a_minute_at_each_end() {
 fn a_cancelled_run_is_labelled_with_its_last_started_step() {
     let conn = db(at(-60));
     let (item, ticket) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
-    run(&conn, "bare", "1", &ticket, "ticket-to-pr", "cancelled", 0, 10);
-    run(&conn, "stepped", "1", &ticket, "ticket-to-pr", "cancelled", 20, 30);
+    run(
+        &conn,
+        "bare",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "cancelled",
+        0,
+        10,
+    );
+    run(
+        &conn,
+        "stepped",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "cancelled",
+        20,
+        30,
+    );
     works(&conn, "stepped", "plan", 20, 25);
     step(&conn, "stepped", "implement", "actor", "running", 25, 30);
     insert_attempt(&conn, &item, at(45), None);
-    run(&conn, "last", "1", &ticket, "ticket-to-pr", "completed", 40, 41);
+    run(
+        &conn,
+        "last",
+        "1",
+        &ticket,
+        "ticket-to-pr",
+        "completed",
+        40,
+        41,
+    );
 
     let report = report_at(&conn, at(50)).unwrap();
     let labels: Vec<&str> = report.idle.iter().map(|s| s.label.as_str()).collect();
@@ -397,7 +514,14 @@ fn a_milestone_with_nothing_merged_lasts_until_now() {
     let worktree = "wt-1";
     let workflow = "ticket-to-pr";
     insert_queue_run(
-        &conn, "live", worktree, &ticket, workflow, "running", at(10), None,
+        &conn,
+        "live",
+        worktree,
+        &ticket,
+        workflow,
+        "running",
+        at(10),
+        None,
     );
 
     let report = report_at(&conn, at(30)).unwrap();
@@ -452,8 +576,26 @@ fn a_run_from_before_its_starter_was_kept_counts_for_a_queued_ticket() {
     let (_, one) = insert_item_on_base(&conn, "r1", "1", BASE, at(0));
     let (removed, two) = insert_item_on_base(&conn, "r1", "2", BASE, at(0));
     crate::queue::remove_item(&conn, &removed).unwrap();
-    run(&conn, "old-1", "1", &one, "ticket-to-pr", "completed", 0, 10);
-    run(&conn, "old-2", "2", &two, "ticket-to-pr", "completed", 10, 20);
+    run(
+        &conn,
+        "old-1",
+        "1",
+        &one,
+        "ticket-to-pr",
+        "completed",
+        0,
+        10,
+    );
+    run(
+        &conn,
+        "old-2",
+        "2",
+        &two,
+        "ticket-to-pr",
+        "completed",
+        10,
+        20,
+    );
     conn.execute("UPDATE workflow_runs SET started_by = NULL", [])
         .unwrap();
     let report = report_at(&conn, at(30)).unwrap();
