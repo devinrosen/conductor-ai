@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.3.0
+// Generated from template: prepare-merge v1.4.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -71,6 +71,7 @@ workflow prepare-merge {
   // carries each one over as blocking unless it is fixed or answered (#3587), so one still open
   // keeps the recheck from passing even when the new commits have no findings of their own.
   // It also runs for sign-off findings a person answered (#4141): rereview_scope is then \"full\".
+  // The recheck has DEFER_BASE on, so a base that moved meanwhile is left to merge-prepared (#4331).
   if check-pr-ready.needs_rereview {
     call workflow review-pr {
       inputs {
@@ -87,7 +88,7 @@ workflow prepare-merge {
 
     script recheck-after-rereview {
       run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 
@@ -239,8 +240,9 @@ workflow prepare-merge {
   // runs while the agent verifies the same head (#4187): merges into one base run one at a
   // time, and the criteria don't need CI's result. A failing check, or a head that moved during
   // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
-  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so anything that changed during the wait
-  // refuses rather than starting a second round.
+  // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so a changed head, review or check refuses
+  // rather than starting a second round. DEFER_BASE is on: other PRs merge during the wait, and
+  // a base that moved is left to merge-prepared (#4216, #4331).
   if check-pr-ready.checks_pending {
     script wait-for-pending-checks {
       run     = ".conductor/scripts/wait-for-pr-checks"
@@ -250,7 +252,7 @@ workflow prepare-merge {
 
     script recheck-after-checks {
       run = ".conductor/scripts/check-pr-ready"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 
