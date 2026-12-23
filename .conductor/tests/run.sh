@@ -80,6 +80,9 @@ for v in $(compgen -e | grep -E '^(CONDUCTOR|FLOW)_[A-Za-z0-9_]*$' || true); do
   unset "$v"
 done
 unset BASE_BRANCH SCOPE SINCE PRIOR_CONTEXTS PRIOR_OUTPUT FMT_FIX_ALLOW_FAILURE
+# paired-unpatch runs the release suite with its own run's ID set; the cases that need no run ID would
+# find it.
+unset WORKFLOW_RUN_ID
 # verify.wf runs verify.sh per stage with these set (#4115, VERIFY_DEFER #4117); inside verify's
 # test stage they would make every verify.sh case run one stage only.
 unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
