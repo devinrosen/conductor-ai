@@ -18,7 +18,7 @@ Conductor handles that overhead. It gives you one place to see all your repos, w
 - Syncs GitHub issues so your tickets live next to your code, not in a separate browser tab
 - Lets multiple workflows run in parallel without you babysitting them
 
-**Interfaces:** The primary interface is a TUI (terminal UI), with a CLI for scripting. There's also an API server (`conductor-web`), which the iPhone app talks to.
+**Interfaces:** The primary interface is a TUI (terminal UI), with a CLI for scripting. There's also an API server (`conductor server run`), which the iPhone app talks to.
 
 **What it is:** Local-first, no cloud, no account. Runs on your machine, your Claude API key stays yours.
 
@@ -55,12 +55,11 @@ After running `./build.sh`, install the binaries to `~/.cargo/bin`:
 ```bash
 cargo install --path conductor-cli
 cargo install --path conductor-tui
-cargo install --path conductor-web --bin conductor-web
 ```
 
-The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`), so after pulling, reinstall it and reconnect the MCP server (`/mcp` in Claude Code). `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.
+The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`) and the API server (`conductor server run`), so after pulling, reinstall it and reconnect the MCP server (`/mcp` in Claude Code). `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.
 
-To rebuild and reinstall the CLI and TUI from your checkout in one step, run `conductor dev reinstall` (add `--web` to also install the API server, `--check` to only report, `--force` to proceed while workflow runs are active). It then lists the running conductor processes (TUI, MCP servers, web) that still run the old build and need a restart. `conductor dev processes` shows the same list at any time, and `conductor --version` / `conductor-tui --version` print the embedded git commit.
+To rebuild and reinstall the CLI and TUI from your checkout in one step, run `conductor dev reinstall` (add `--check` to only report, `--force` to proceed while workflow runs are active). It then lists the running conductor processes (TUI, MCP servers, API server) that still run the old build and need a restart. `conductor dev processes` shows the same list at any time, and `conductor --version` / `conductor-tui --version` print the embedded git commit.
 
 During development you can skip the install step and use `cargo run --bin <name>` instead (see examples below).
 
@@ -92,11 +91,11 @@ cargo run --bin conductor-tui        # Without installing
 
 ### API server
 
-`conductor-web` serves the `/api` routes and live events (`/api/events`) that the iPhone app uses. It has no pages of its own; the API reference is at `/api/docs`.
+`conductor server run` serves the `/api` routes and live events (`/api/events`) that the iPhone app uses. It has no pages of its own; the API reference is at `/api/docs`.
 
 ```bash
-conductor-web                        # After install
-cargo run --bin conductor-web        # Without installing
+conductor server run                              # After install
+cargo run --bin conductor -- server run           # Without installing
 ```
 
 ## Workflows
@@ -125,7 +124,7 @@ For full details on the DSL grammar, constructs, structured output, and design t
 ## Getting Started
 
 - **CLI** — manage repos, worktrees, and run workflows from the terminal. See [docs/user-guides/getting-started-cli.md](docs/user-guides/getting-started-cli.md).
-- **API server** — run `conductor-web` for the iPhone app, with remote access over Tailscale. See [docs/user-guides/getting-started-web.md](docs/user-guides/getting-started-web.md).
+- **API server** — run `conductor server run` for the iPhone app, with remote access over Tailscale. See [docs/user-guides/getting-started-web.md](docs/user-guides/getting-started-web.md).
 
 ## Configuration
 
@@ -139,9 +138,9 @@ Four crates in a Cargo workspace:
 | Crate | Role |
 |---|---|
 | **conductor-core** | Library with all domain logic (repos, worktrees, tickets, agents, DB) |
-| **conductor-cli** | Thin CLI binary using clap |
+| **conductor-cli** | Thin CLI binary using clap, also the MCP server and the API server |
 | **conductor-tui** | Terminal UI using ratatui + crossterm |
-| **conductor-web** | API server using axum |
+| **conductor-server** | Library with the API server, using axum |
 
 Data lives in `~/.conductor/` — a single SQLite database and per-repo worktree directories. No daemon or background process; the CLI and TUI link directly against `conductor-core`.
 

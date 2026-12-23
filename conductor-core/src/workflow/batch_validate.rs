@@ -8,9 +8,9 @@ use crate::workflow::declared_reviewers::{self, HOOK_WORKFLOW};
 use crate::workflow::placeholder_scan::placeholder_names;
 use crate::workflow::reviewer_convention::reviewer_naming_issues;
 use runkon_flow::dsl::{
-    default_skills_dir, detect_workflow_cycles, make_layered_script_resolver,
-    validate_script_steps, validate_workflow_semantics, AgentRef, ScriptNode, ValidationContext,
-    ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
+    check_script_steps, detect_workflow_cycles, make_layered_script_lookup,
+    validate_workflow_semantics, AgentRef, ResolvedScript, ScriptLookupError, ScriptNode,
+    ValidationContext, ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
 };
 use runkon_flow::lookup::FallbackRoots;
 
@@ -18,6 +18,10 @@ use runkon_flow::lookup::FallbackRoots;
 /// `<<<END_CONDUCTOR_OUTPUT>>>` markers, renamed to `FLOW_OUTPUT` in #2726.
 /// Since runkon-flow 0.6.2-alpha a script that prints them fails its step.
 const LEGACY_OUTPUT_MARKER: &str = "CONDUCTOR_OUTPUT>>>";
+
+/// What a script lookup gives for a `run`: the file the step runs, or `Ok(None)` for a
+/// shell command.
+type ScriptLookupResult = std::result::Result<Option<ResolvedScript>, ScriptLookupError>;
 
 /// A script step or an agent call, as `ordered_steps` yields them.
 enum Step<'a> {
@@ -79,11 +83,12 @@ pub(crate) fn script_nodes(workflow: &WorkflowDef) -> Vec<&ScriptNode> {
 }
 
 /// Report script steps whose script file still prints the legacy
-/// `<<<CONDUCTOR_OUTPUT>>>` block (#3042). Scripts that can't be resolved or
-/// read are skipped: `validate_script_steps` already reports missing ones.
-fn check_legacy_output_markers<F>(workflow: &WorkflowDef, resolver: &F) -> Vec<ValidationError>
+/// `<<<CONDUCTOR_OUTPUT>>>` block (#3042). A shell command has no file to
+/// read, and scripts that can't be found or read are skipped: `check_script_steps`
+/// already reports missing ones.
+fn check_legacy_output_markers<F>(workflow: &WorkflowDef, lookup: &F) -> Vec<ValidationError>
 where
-    F: Fn(&str) -> std::result::Result<std::path::PathBuf, String>,
+    F: Fn(&str) -> ScriptLookupResult,
 {
     ordered_steps(workflow)
         .into_iter()
@@ -92,7 +97,7 @@ where
             Step::Call(_) => None,
         })
         .filter_map(|node| {
-            let (path, contents) = read_script_text(&node.run, resolver)?;
+            let (path, contents) = read_script_text(&node.run, lookup)?;
             contents.contains(LEGACY_OUTPUT_MARKER).then(|| {
                 ValidationError::new(format!(
                     "Script step '{}': {} prints the legacy <<<CONDUCTOR_OUTPUT>>> block, \
@@ -243,16 +248,17 @@ struct ScriptExports {
 }
 
 /// Read a script step's file. `None` for a `run` with a `{{name}}` placeholder
-/// (can't be resolved statically) and for a script that can't be resolved or
-/// read: `validate_script_steps` already reports missing ones.
-fn read_script_text<F>(run: &str, resolver: &F) -> Option<(std::path::PathBuf, String)>
+/// (can't be resolved statically), for a shell command, which has no file to read,
+/// and for a script that can't be found or read: `check_script_steps` already
+/// reports missing ones.
+fn read_script_text<F>(run: &str, lookup: &F) -> Option<(std::path::PathBuf, String)>
 where
-    F: Fn(&str) -> std::result::Result<std::path::PathBuf, String>,
+    F: Fn(&str) -> ScriptLookupResult,
 {
     if !placeholder_names(run).is_empty() {
         return None;
     }
-    let path = resolver(run).ok()?;
+    let path = lookup(run).ok()??.candidate;
     let text = std::fs::read_to_string(&path).ok()?;
     Some((path, text))
 }
@@ -260,9 +266,9 @@ where
 /// Read the keys each script the workflow runs exports, and which of them an
 /// agent's brief can see. A script's export only reaches steps after it (or in
 /// the same loop, on the next iteration).
-fn script_exports<F>(workflow: &WorkflowDef, resolver: &F) -> ScriptExports
+fn script_exports<F>(workflow: &WorkflowDef, lookup: &F) -> ScriptExports
 where
-    F: Fn(&str) -> std::result::Result<std::path::PathBuf, String>,
+    F: Fn(&str) -> ScriptLookupResult,
 {
     let steps = ordered_steps(workflow);
     let mut all = HashSet::new();
@@ -271,7 +277,7 @@ where
         .iter()
         .map(|(step, _)| match step {
             Step::Script(s) => Some(
-                read_script_text(&s.run, resolver)
+                read_script_text(&s.run, lookup)
                     .map(|(_, text)| script_export_keys(&text))
                     .unwrap_or_default(),
             ),
@@ -453,24 +459,19 @@ fn validation_engine(
     super::coordinator::build_validation_engine_with(layers).map_err(|e| e.to_string())
 }
 
-/// Script resolver over the worktree, the repo, the fallback roots (each with its
-/// `.conductor/scripts`) and the default skills dir, like the run's script lookup.
-fn validation_script_resolver(
+/// Script lookup over the worktree, the repo and the fallback roots (each with its
+/// `.conductor/scripts`). It searches the run's layers with the run's rules, so it
+/// doesn't search the skills dir and leaves a shell command alone.
+fn validation_script_lookup(
     wt_path: &str,
     repo_path: &str,
     fallback: &FallbackRoots,
-) -> impl Fn(&str) -> std::result::Result<std::path::PathBuf, String> {
+) -> impl Fn(&str) -> ScriptLookupResult {
     let (wt, repo) = crate::pipeline::lookup_paths(
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     );
-    make_layered_script_resolver(
-        wt,
-        repo,
-        fallback,
-        std::path::Path::new(".conductor"),
-        default_skills_dir().as_deref(),
-    )
+    make_layered_script_lookup(wt, repo, fallback, std::path::Path::new(".conductor"))
 }
 
 /// Validate a batch of workflows against agents, snippets, schemas, cycles,
@@ -501,7 +502,7 @@ where
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     );
-    let script_resolver = validation_script_resolver(wt_path, repo_path, &fallback);
+    let script_lookup = validation_script_lookup(wt_path, repo_path, &fallback);
 
     let make_error = |message: String, hint: Option<String>| -> ValidationError {
         let error = ValidationError::new(message);
@@ -725,11 +726,8 @@ where
             .collect();
 
         // --- Script step validation ---
-        let script_errors = validate_script_steps(workflow, &script_resolver);
-        for err in script_errors {
-            wf_errors.push(err);
-        }
-        wf_errors.extend(check_legacy_output_markers(workflow, &script_resolver));
+        wf_errors.extend(check_script_steps(workflow, &script_lookup).errors);
+        wf_errors.extend(check_legacy_output_markers(workflow, &script_lookup));
 
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
@@ -791,7 +789,7 @@ where
         warnings.extend(unknown_variable_warnings(
             workflow,
             &texts,
-            &script_exports(workflow, &script_resolver),
+            &script_exports(workflow, &script_lookup),
         ));
 
         warnings.extend(unknown_bots.iter().map(|b| BatchValidationWarning {
@@ -850,7 +848,7 @@ pub fn validate_template_sources(
     let registry = super::runkon_bridge::build_rk_validation_registry();
     let ctx = validation_context(&registry, None);
     let engine = validation_engine(None);
-    let script_resolver = validation_script_resolver(wt_path, repo_path, &FallbackRoots::default());
+    let script_lookup = validation_script_lookup(wt_path, repo_path, &FallbackRoots::default());
 
     let entries = defs
         .iter()
@@ -881,7 +879,7 @@ pub fn validate_template_sources(
             warnings.extend(unknown_variable_warnings(
                 def,
                 &[(format!("template {name}"), body.clone(), TextKind::Source)],
-                &script_exports(def, &script_resolver),
+                &script_exports(def, &script_lookup),
             ));
             WorkflowValidationEntry {
                 name: format!("template:{name}"),
@@ -1523,6 +1521,43 @@ mod tests {
             "got: {:?}",
             entry.errors
         );
+    }
+
+    #[test]
+    fn batch_script_named_without_its_ending_is_found_and_read() {
+        let src = r#"workflow script-test {
+            meta { trigger = "manual" targets = ["worktree"] }
+            script detect { run = ".conductor/scripts/detect" }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_script(dir.path(), "detect.sh", "#!/bin/sh\necho hi\n");
+        let entry = run_batch(dir.path(), parse_wf(src));
+        assert!(entry.errors.is_empty(), "got: {:?}", entry.errors);
+
+        // The legacy marker is only reported when the file itself was read.
+        write_script(
+            dir.path(),
+            "detect.sh",
+            "#!/bin/sh\necho '<<<CONDUCTOR_OUTPUT>>>'\n",
+        );
+        let entry = run_batch(dir.path(), parse_wf(src));
+        assert_eq!(entry.errors.len(), 1, "got: {:?}", entry.errors);
+        let message = &entry.errors[0].message;
+        assert!(message.contains("CONDUCTOR_OUTPUT"), "got: {message}");
+        assert!(message.contains("detect.sh"), "got: {message}");
+    }
+
+    #[test]
+    fn batch_shell_command_is_not_a_missing_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = parse_wf(
+            r#"workflow script-test {
+                meta { trigger = "manual" targets = ["worktree"] }
+                script greet { run = "echo hi" }
+            }"#,
+        );
+        let entry = run_batch(dir.path(), wf);
+        assert!(entry.errors.is_empty(), "got: {:?}", entry.errors);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! A page on an attacker's domain whose name DNS rebinding points at 127.0.0.1 is same-origin to
 //! the browser, so CORS doesn't apply to it: without a check of `Host` it could read every
 //! response. So every route, `/health` included, answers only under this machine's names, the
-//! Tailscale names and `[web] hosts`, whether or not a token is configured. A write by a page of
+//! Tailscale names and `[server] hosts`, whether or not a token is configured. A write by a page of
 //! another origin is refused too: CORS only stops a page reading a response, and a "simple" POST
 //! is still sent and run.
 //!
@@ -26,7 +26,7 @@ use crate::origin::localhost_origins;
 
 /// `router` with the layers the server serves it with, innermost first: the token check, then
 /// runkon-http's Host and Origin checks (`RequestChecks` from `config`), with conductor's
-/// `[web] hosts` message on a `foreign_host` refusal, then CORS for the localhost origins on
+/// `[server] hosts` message on a `foreign_host` refusal, then CORS for the localhost origins on
 /// `port`, outermost so a preflight is answered without the token.
 pub fn with_checks<S>(
     router: Router<S>,
@@ -62,8 +62,8 @@ pub(crate) fn host_of(uri: &Uri, headers: &HeaderMap) -> Option<String> {
 
 pub(crate) fn foreign_host_message(host: &str) -> String {
     format!(
-        "this server doesn't answer for the host {host:?}: add it to `[web] hosts` in conductor's \
-         config.toml and restart conductor-web"
+        "this server doesn't answer for the host {host:?}: add it to `[server] hosts` in \
+         conductor's config.toml and restart the server (`conductor server run`)"
     )
 }
 

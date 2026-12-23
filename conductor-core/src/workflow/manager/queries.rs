@@ -1323,8 +1323,8 @@ pub fn find_waiting_gate(
 
 /// List all gate steps currently in `waiting` status across all workflow runs.
 ///
-/// Returns `(step, workflow_name, target_label)` tuples. The TUI and conductor-web pollers
-/// use it for `gate.pending_too_long`, and the web for its `WorkflowGateWaiting` event.
+/// Returns `(step, workflow_name, target_label)` tuples. The TUI and server pollers
+/// use it for `gate.pending_too_long`, and the server for its `WorkflowGateWaiting` event.
 ///
 /// Unlike the shared predicates in `workflow::helpers`, this lists every `waiting` gate type,
 /// `pr_checks` included, answered or not. `gate.waiting` announces only the gates that wait

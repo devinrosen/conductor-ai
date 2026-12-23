@@ -12,7 +12,7 @@ fn crates() -> Vec<CrateDir> {
     vec![
         CrateDir::new("conductor-core", "conductor-core"),
         CrateDir::new("conductor-cli", "conductor-cli"),
-        CrateDir::new("conductor-web", "conductor-web"),
+        CrateDir::new("conductor-server", "conductor-server"),
     ]
 }
 
@@ -159,7 +159,7 @@ fn markdown_only_skips_in_both_modes() {
     );
     // Frontend files are not Rust either.
     assert_eq!(
-        plan(&["conductor-web/frontend/src/App.tsx"], &cfg())
+        plan(&["conductor-server/frontend/src/App.tsx"], &cfg())
             .skip
             .as_deref(),
         Some(SKIP_CARGO)
@@ -303,8 +303,11 @@ fn path_crates_select_their_crates() {
         Some(SKIP_CARGO)
     );
     // Combined with a Rust change: config order, each once.
-    let p = plan(&["pipeline/base.toml", "conductor-web/src/main.rs"], &cfg);
-    assert_eq!(p.crates, paths(&["conductor-core", "conductor-web"]));
+    let p = plan(
+        &["pipeline/base.toml", "conductor-server/src/main.rs"],
+        &cfg,
+    );
+    assert_eq!(p.crates, paths(&["conductor-core", "conductor-server"]));
 }
 
 // --- [path_tests] (#4204) -----------------------------------------------------------------
@@ -319,7 +322,7 @@ fn pt(key: &str, filters: &[(&str, &str)]) -> PathTests {
     }
 }
 
-/// `.conductor` and `pipeline` mapped to filters for core and cli; `docs` to the whole web
+/// `.conductor` and `pipeline` mapped to filters for core and cli; `docs` to the whole server
 /// suite.
 fn pt_cfg() -> VerifyConfig {
     VerifyConfig {
@@ -335,7 +338,7 @@ fn pt_cfg() -> VerifyConfig {
         ],
         path_crates: vec![KeyList {
             key: "docs".to_string(),
-            values: paths(&["conductor-web"]),
+            values: paths(&["conductor-server"]),
         }],
         ..cfg()
     }
@@ -399,11 +402,11 @@ fn path_tests_a_rust_file_in_the_crate_runs_its_whole_suite_and_clippy() {
 fn path_tests_a_path_crates_match_runs_the_whole_suite() {
     let mut c = pt_cfg();
     c.path_tests
-        .push(pt("docs/api", &[("conductor-web", "test(api)")]));
+        .push(pt("docs/api", &[("conductor-server", "test(api)")]));
     let p = plan(&["docs/api/x.md"], &c);
-    assert_eq!(p.crates, paths(&["conductor-web"]));
+    assert_eq!(p.crates, paths(&["conductor-server"]));
     assert!(p.filters.is_empty());
-    assert_eq!(p.clippy_crates(), paths(&["conductor-web"]));
+    assert_eq!(p.clippy_crates(), paths(&["conductor-server"]));
 }
 
 #[test]
@@ -411,7 +414,7 @@ fn path_tests_cargo_files_run_every_crate_whole() {
     let p = plan(&[".conductor/scripts/x.sh", "Cargo.lock"], &pt_cfg());
     assert_eq!(
         p.crates,
-        paths(&["conductor-core", "conductor-cli", "conductor-web"])
+        paths(&["conductor-core", "conductor-cli", "conductor-server"])
     );
     assert!(p.filters.is_empty());
 }
@@ -447,13 +450,13 @@ fn root_cargo_files_select_every_crate() {
         let p = plan(&[f], &cfg());
         assert_eq!(
             p.crates,
-            paths(&["conductor-core", "conductor-cli", "conductor-web"])
+            paths(&["conductor-core", "conductor-cli", "conductor-server"])
         );
     }
     // A crate's own Cargo.toml selects that crate; build.rs is Rust.
     assert_eq!(
-        plan(&["conductor-web/Cargo.toml"], &cfg()).crates,
-        paths(&["conductor-web"])
+        plan(&["conductor-server/Cargo.toml"], &cfg()).crates,
+        paths(&["conductor-server"])
     );
     assert_eq!(
         plan(&["conductor-core/build.rs"], &cfg()).crates,
@@ -518,7 +521,7 @@ fn a_failed_diff_checks_everything() {
     assert!(!p.smoke && p.smokes.is_empty());
     assert_eq!(
         p.crates,
-        paths(&["conductor-core", "conductor-cli", "conductor-web"])
+        paths(&["conductor-core", "conductor-cli", "conductor-server"])
     );
 
     let p = decide(None, &cmd_cfg(), &[], &index());

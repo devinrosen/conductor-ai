@@ -1041,7 +1041,7 @@ assert_exit 0
 assert_jq '.release_milestone == "1.4.1" and .release_merge_method == "rebase"'
 check_first=$(flow_output | jq -r '.release_check_before_merge')
 after=$(flow_output | jq -r '.release_after_merge')
-assert_eq "Test the 1.4.1 build on a real iPhone against a running conductor-web." "$check_first" "check first"
+assert_eq "Test the 1.4.1 build on a real iPhone against a running conductor server." "$check_first" "check first"
 gate VERSION=1.4.1 CHECK_BEFORE_MERGE="$check_first" PRIOR_CONTEXTS='[]'
 assert_jq '.release_gate_prompt | contains("**Check first:** Test the 1.4.1 build on a real iPhone")'
 run_script release-done.sh VERSION=1.4.1 PR_NUMBER=5 MILESTONE=1.4.1 AFTER_MERGE="$after" PRIOR_CONTEXTS='[]' DRY_RUN=false

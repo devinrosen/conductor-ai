@@ -1,6 +1,6 @@
 //! This machine's Tailscale names (#4272): the MagicDNS name and the tailnet IPs that
 //! `tailscale status --json` reports for `Self`. The server adds them, once when it starts, to the
-//! host names the server answers under, beside `[web] hosts`. `[web] tailscale_hosts = false`
+//! host names the server answers under, beside `[server] hosts`. `[server] tailscale_hosts = false`
 //! turns that off.
 //!
 //! A missing, failing, hung or unparseable `tailscale` adds nothing and writes one info line: the
@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use conductor_core::config::WebConfig;
+use conductor_core::config::ServerConfig;
 use runkon_http::HttpConfig;
 use serde::Deserialize;
 
@@ -114,12 +114,12 @@ pub fn tailscale_program() -> PathBuf {
     PathBuf::from("tailscale")
 }
 
-/// The host names from `web`: `[web] hosts`, then, when `[web] tailscale_hosts` is on, this
+/// The host names from `config`: `[server] hosts`, then, when `[server] tailscale_hosts` is on, this
 /// machine's Tailscale names from `program` that aren't there yet. A Tailscale name that can't be
 /// a host is left out with an info line, so it never stops the start.
-pub async fn accepted_hosts(web: &WebConfig, program: &Path) -> Vec<String> {
-    let mut hosts = web.hosts.clone();
-    if !web.tailscale_hosts {
+pub async fn accepted_hosts(config: &ServerConfig, program: &Path) -> Vec<String> {
+    let mut hosts = config.hosts.clone();
+    if !config.tailscale_hosts {
         return hosts;
     }
     for name in tailscale_hosts(program).await {
@@ -179,8 +179,8 @@ mod tests {
             path
         }
 
-        fn web(hosts: &[&str], tailscale_hosts: bool) -> WebConfig {
-            WebConfig {
+        fn server(hosts: &[&str], tailscale_hosts: bool) -> ServerConfig {
+            ServerConfig {
                 hosts: hosts.iter().map(|host| host.to_string()).collect(),
                 tailscale_hosts,
             }
@@ -205,7 +205,7 @@ mod tests {
             let confused = stub(dir.path(), "echo 'not json'");
             assert!(tailscale_hosts(&confused).await.is_empty());
 
-            let config = web(&["proxy.example.com"], true);
+            let config = server(&["proxy.example.com"], true);
             assert_eq!(
                 accepted_hosts(&config, &missing).await,
                 ["proxy.example.com"]
@@ -216,7 +216,7 @@ mod tests {
         async fn the_names_follow_web_hosts_once() {
             let dir = tempfile::tempdir().unwrap();
             let program = stub(dir.path(), &format!("cat <<'EOF'\n{STATUS}\nEOF"));
-            let config = web(&["proxy.example.com", "MAC.example.ts.net"], true);
+            let config = server(&["proxy.example.com", "MAC.example.ts.net"], true);
             assert_eq!(
                 accepted_hosts(&config, &program).await,
                 [
@@ -234,7 +234,7 @@ mod tests {
             let marker = dir.path().join("ran");
             let script = format!("touch '{}'\ncat <<'EOF'\n{STATUS}\nEOF", marker.display());
             let program = stub(dir.path(), &script);
-            let config = web(&["proxy.example.com"], false);
+            let config = server(&["proxy.example.com"], false);
             assert_eq!(
                 accepted_hosts(&config, &program).await,
                 ["proxy.example.com"]
