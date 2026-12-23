@@ -135,6 +135,45 @@ echo repo > "$REPO/scripts/x.py"; echo base > "$BASE/scripts/x.sh"
 base_caller x
 assert_exit 0; assert_eq "$REPO/scripts/x.py" "$STDOUT" "resolved path"
 
+# The engine's list of script endings (#4162), as a repo with `[scripts] extensions = ["kts"]`
+# gets it.
+KTS_LIST="sh bash py kts"
+
+case_begin "with kts in RUNKON_SCRIPT_EXTENSIONS the repo's pr-body.kts beats the base's pr-body.sh"
+make_layers
+echo repo > "$REPO/scripts/pr-body.kts"; echo base > "$BASE/scripts/pr-body.sh"
+resolve pr-body "RUNKON_SCRIPT_EXTENSIONS=$KTS_LIST" "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$REPO/scripts/pr-body.kts" "$STDOUT" "resolved path"
+export RUNKON_SCRIPT_EXTENSIONS="$KTS_LIST"
+base_caller pr-body
+unset RUNKON_SCRIPT_EXTENSIONS
+assert_exit 0; assert_eq "$REPO/scripts/pr-body.kts" "$STDOUT" "resolved path from a base caller"
+
+case_begin "with RUNKON_SCRIPT_EXTENSIONS unset or empty the built-in list applies"
+make_layers
+echo repo > "$REPO/scripts/x.kts"; echo base > "$BASE/scripts/x.sh"
+echo repo > "$REPO/scripts/y.py"; echo base > "$BASE/scripts/y.sh"
+resolve x "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "unset: .kts is ignored"
+resolve y "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$REPO/scripts/y.py" "$STDOUT" "unset: .py is found"
+resolve x RUNKON_SCRIPT_EXTENSIONS= "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "empty: .kts is ignored"
+resolve y RUNKON_SCRIPT_EXTENSIONS= "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$REPO/scripts/y.py" "$STDOUT" "empty: .py is found"
+
+case_begin "a set RUNKON_SCRIPT_EXTENSIONS replaces the built-in list"
+make_layers
+echo repo > "$REPO/scripts/x.rb"; echo base > "$BASE/scripts/x.sh"
+resolve x "RUNKON_SCRIPT_EXTENSIONS=$KTS_LIST" "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
+case_begin "an ending with whitespace never matches two neighbours in the list"
+make_layers
+echo repo > "$REPO/scripts/x.bash py"; echo base > "$BASE/scripts/x.sh"
+resolve x "RUNKON_SCRIPT_EXTENSIONS=$KTS_LIST" "CONDUCTOR_PIPELINE_REPO=$REPO" "CONDUCTOR_PIPELINE_BASE=$BASE"
+assert_exit 0; assert_eq "$BASE/scripts/x.sh" "$STDOUT" "resolved path"
+
 case_begin "a base caller falls back to its own x.sh with no repo override"
 make_layers
 echo base > "$BASE/scripts/x.sh"
