@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use runkon_queue::{RunnerInfo, RunnerRecord, RunnerStore as _, StartHold};
+use runkon_queue::{RunnerInfo, RunnerRecord, RunnerStore as _};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,7 @@ pub struct RunnerStatus {
     pub stop_requested_at: Option<String>,
     // Ticket runs (starts and `queue retry --from-step` resumes) are held until this time, by
     // any usage refusal. A refused merge also holds merges, which this doesn't say (#3875): the
-    // approved item shows it as the reason its start is held ([`runner_and_start_holds`]).
+    // approved item shows it as the reason its start is held (`ResourceWait::StartHeld`).
     // A plain comment: the API schema is unchanged.
     pub admission_hold_until: Option<String>,
     pub admission_message: Option<String>,
@@ -241,17 +241,6 @@ pub fn runner_status_with(
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
 ) -> Result<RunnerStatus> {
-    Ok(runner_and_start_holds(conn, now, alive)?.0)
-}
-
-/// [`runner_status_with`], and the items whose start the runner holds, with its reasons, from the
-/// same record. Only a running runner holds any: one that was killed leaves its reasons behind,
-/// with a lease that lasts a while longer.
-pub(super) fn runner_and_start_holds(
-    conn: &Connection,
-    now: DateTime<Utc>,
-    alive: &dyn Fn(u32) -> bool,
-) -> Result<(RunnerStatus, Vec<StartHold>)> {
     let stores = Stores::on(conn)?;
     let record = stores.queue.runner()?;
     let notes = read_notes(conn)?;
@@ -267,14 +256,10 @@ pub(super) fn runner_and_start_holds(
         outside_runner: outside_runner_with(conn, now, alive)?,
         ..RunnerStatus::default()
     };
-    let mut start_holds = Vec::new();
     if let Some(record) = record {
         show_record(&mut status, &record, now, alive);
-        if status.running {
-            start_holds = record.start_holds_at(now).to_vec();
-        }
     }
-    Ok((status, start_holds))
+    Ok(status)
 }
 
 fn show_record(

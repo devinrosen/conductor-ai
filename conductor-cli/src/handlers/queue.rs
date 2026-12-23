@@ -61,8 +61,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             println!("{}", render_add_report(&report));
         }
         QueueCommands::Status { json, all, color } => {
-            let entries = queue::refresh(conn, config, &GhMergeLookup::new())?;
-            let runner = runner::runner_status(conn)?;
+            let read = queue::refresh_queue(conn, config, &GhMergeLookup::new())?;
+            let (entries, runner) = (read.entries, read.runner?);
             if json {
                 println!(
                     "{}",
@@ -1084,7 +1084,6 @@ mod tests {
             run_status: None,
             delayed_step: None,
             waiting_external: None,
-            next_phase: None,
         })
     }
 

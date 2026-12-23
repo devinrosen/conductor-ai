@@ -104,6 +104,31 @@ pub const UNSET_IN_STATUS: &[&str] = &[
     UNSET_IN_DELAY[2],
 ];
 
+/// [`UNSET_IN_STATUS`] for `GET /api/queue`, whose items have those fields in their `detail`
+/// (#4147), and the fields of runkon's own that no seeded item or runner has.
+pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
+    "items[].attempts",
+    "items[].base_conflict",
+    "items[].claim",
+    "items[].detail.check.settling_until",
+    "items[].detail.delayed_step.last_change_at",
+    "items[].detail.delayed_step.last_change_secs",
+    "items[].detail.delayed_step.p95_secs",
+    "items[].detail.person_request.claim.by.name",
+    "items[].detail.wait.person.claim.by.name",
+    "items[].park.being_fixed.by",
+    "items[].phase.resume",
+    "items[].phase.step.gate.approvals_needed",
+    "items[].phase.step.gate.options",
+    "items[].wait.by",
+    "items[].wait.gate.approvals_needed",
+    "items[].wait.gate.options",
+    "items[].wait.place_in_line",
+    // Conductor keeps its usage hold in its own notes: `runner_status.admission_hold_until`.
+    "runner.holds",
+    "runner.stopped_at",
+];
+
 /// The fields that the delayed step of [`EPSILON_SLOW`] doesn't have: it is a script, which shows
 /// no progress, and has no history to give a p95.
 pub const UNSET_IN_DELAY: [&str; 3] = [
@@ -721,6 +746,77 @@ pub fn mark_settling(conn: &Connection, item_id: &str, until: &str) {
             Ok(())
         })
         .unwrap();
+}
+
+/// Put [`RUNNING`] at an open gate of a run that its ticket run called, as no golden shows
+/// (#4147). Returns the called run's ID and the gate's step ID.
+pub fn child_gate(conn: &Connection, fixture: &QueueFixture) -> (String, String) {
+    let item = queue::get_item(conn, fixture.item(RUNNING)).unwrap();
+    let (run, step) = (crate::new_id(), crate::new_id());
+    insert_test_wf_run(conn, &run, "iterate-pr", "waiting", None);
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?2 WHERE id = ?1",
+        [&run, &item.workflow_run_id.unwrap()],
+    )
+    .unwrap();
+    insert_test_pushback_gate(
+        conn,
+        &step,
+        &run,
+        1,
+        "2026-01-01T00:30:00Z",
+        "waiting",
+        None,
+        None,
+        None,
+    );
+    queue::set_state(conn, &item.id, QueueState::Gated, None).unwrap();
+    (run, step)
+}
+
+/// The run ID and step ID of every `waiting_gate` in `value`, at any depth. Panics when one lacks
+/// either: they are what answers a gate.
+pub fn waiting_gates(value: &Value) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    match value {
+        Value::Array(items) => found.extend(items.iter().flat_map(waiting_gates)),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "waiting_gate" && !value.is_null() {
+                    let id = |name: &str| match value[name].as_str() {
+                        Some(id) if !id.is_empty() => id.to_string(),
+                        _ => panic!("a waiting gate has no {name}: {value}"),
+                    };
+                    found.push((id("run_id"), id("step_id")));
+                }
+                found.extend(waiting_gates(value));
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// Assert that `value`, a queue seeded with [`seed`] and [`child_gate`], has its three waiting
+/// gates with the IDs that answer them: [`GATED`]'s, [`MERGE_GATED`]'s and `in_child`.
+pub fn assert_gates_can_be_answered(
+    surface: &str,
+    value: &Value,
+    fixture: &QueueFixture,
+    in_child: &(String, String),
+) {
+    let gates = waiting_gates(value);
+    assert_eq!(gates.len(), 3, "{surface}: {gates:?}");
+    assert!(gates.contains(in_child), "{surface}: {gates:?}");
+    for label in [GATED, MERGE_GATED] {
+        let step = format!("<gate {label}>");
+        assert!(
+            gates
+                .iter()
+                .any(|(_, id)| fixture.names.get(id) == Some(&step)),
+            "{surface} has no gate of {label}: {gates:?}"
+        );
+    }
 }
 
 /// Leave the runner record as a runner that exited does: no process holds the claim.

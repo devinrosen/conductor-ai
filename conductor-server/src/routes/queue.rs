@@ -1,38 +1,21 @@
-//! The milestone queue: its status (#3817), the retry of a failed item (#3848), moving an
-//! item before or after another (#4023), and pausing and resuming the queue (#4040). Adding and
-//! removing items stay with the CLI and MCP.
+//! The milestone queue: a milestone's report (#4250), the retry of a failed item (#3848), moving
+//! an item before or after another (#4023), and pausing and resuming the queue (#4040). The queue
+//! itself is shown by [`crate::queue_reads`]. Adding and removing items stay with the CLI and MCP.
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::Json;
+use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::{self, runner, QueueReport, QueueStatus, RetryAction, RetryRequest};
+use conductor_core::queue::{
+    self, runner, ItemFilter, QueueReport, QueueStatus, RetryAction, RetryRequest,
+};
+use conductor_core::workflow::StepLimits;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::state::AppState;
-
-#[utoipa::path(
-    get,
-    path = "/api/queue",
-    responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. Each item has a `stage` from a closed set and a `display` (`label`, `detail`, `tone`, `icon`): a client shows an item whose `state` it doesn't know by those, and matches a run to its item through `active_run_id` and `run_ids`. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
-        (status = 500, description = "Internal error", body = ErrorResponse),
-    ),
-    tag = "queue",
-)]
-/// Show the milestone queue: the runner's state and the unfinished items.
-///
-/// The fields of `conductor queue status --json`, read from the database alone: a request never
-/// asks GitHub and changes nothing. So `waiting_on[].reason` is always `not_merged`, and readiness
-/// is what the queue runner or `conductor queue status` last stored.
-pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus>, ApiError> {
-    let config = state.config.read().await.clone();
-    // Its own connection: the shared one can be locked by a background job that runs git or gh.
-    let db_path = state.db_path.clone();
-    let status = tokio::task::spawn_blocking(move || queue_status(&db_path, &config)).await??;
-    Ok(Json(status))
-}
 
 /// Which milestone to report on.
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -68,7 +51,7 @@ pub async fn get_queue_report(
     Query(query): Query<QueueReportQuery>,
 ) -> Result<Json<QueueReport>, ApiError> {
     let config = state.config.read().await.clone();
-    // Its own connection, as in `get_queue`.
+    // Its own connection: the shared one can be locked by a background job that runs git or gh.
     let db_path = state.db_path.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<QueueReport, ApiError> {
         let conn = conductor_core::db::open_database(&db_path)?;
@@ -80,7 +63,7 @@ pub async fn get_queue_report(
     Ok(Json(report))
 }
 
-/// What a retry should do. Send an option of the item's `retry` in `/api/queue`.
+/// What a retry should do. Send an option of the item's `detail.retry` in `/api/queue`.
 #[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRetryRequest {
@@ -145,9 +128,9 @@ pub struct QueueRetryResponse {
 )]
 /// Retry a failed item of the milestone queue, or close one its run found already fixed.
 ///
-/// Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a
-/// retry can do. The request starts no run itself: the queue runner does. `close_as_fixed` closes
-/// the GitHub issue before it records anything.
+/// Only requests from localhost are accepted. `detail.retry` of the item in `/api/queue` lists
+/// what a retry can do. The request starts no run itself: the queue runner does. `close_as_fixed`
+/// closes the GitHub issue before it records anything.
 pub async fn retry_queue_item(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(state): State<AppState>,
@@ -166,7 +149,7 @@ pub async fn retry_queue_item(
     };
     let request = RetryRequest::new(req.action, req.from_step).map_err(invalid)?;
 
-    // Its own connection, as in `get_queue`.
+    // Its own connection, as in `get_queue_report`.
     let db_path = state.db_path.clone();
     let response = tokio::task::spawn_blocking(move || -> CoreResult<QueueRetryResponse> {
         let conn = conductor_core::db::open_database(&db_path)?;
@@ -219,7 +202,7 @@ pub struct QueueMoveRequest {
         description = "`{\"before\": \"<item_id>\"}`, `{\"after\": \"<item_id>\"}`, `{\"first\": true}` or `{\"last\": true}`",
     ),
     responses(
-        (status = 200, description = "The item moved; the new queue, as `GET /api/queue` returns it", body = QueueStatus),
+        (status = 200, description = "The item moved; the new queue, as `conductor queue status --json` prints it, without the finished items", body = QueueStatus),
         (status = 400, description = "Nothing moved: a malformed body, an unknown field, more or fewer than one of `before`, `after`, `first` and `last`, an anchor that isn't queued or is the item itself, or not called from localhost", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
@@ -258,7 +241,7 @@ pub async fn move_queue_item(
     .into_place(|id| Ok((id.to_string(), id.to_string())))?;
 
     let config = state.config.read().await.clone();
-    // Its own connection, as in `get_queue`.
+    // Its own connection, as in `get_queue_report`.
     let db_path = state.db_path.clone();
     let status = tokio::task::spawn_blocking(move || -> Result<QueueStatus, ApiError> {
         let conn = conductor_core::db::open_database(&db_path)?;
@@ -272,8 +255,7 @@ pub async fn move_queue_item(
             });
         }
         queue::move_items_to(&conn, &[item_id], &place)?;
-        let entries = queue::snapshot(&conn, &config)?;
-        Ok(QueueStatus::new(&entries, &runner::runner_status(&conn)?))
+        Ok(shown(&conn, &config)?)
     })
     .await??;
     // No event: the queue watcher sends `queue_changed`.
@@ -295,14 +277,17 @@ pub struct QueuePauseRequest {
     pub let_merges_finish: bool,
 }
 
-/// The queue as `GET /api/queue` returns it, on its own connection.
-fn queue_status(
-    db_path: &std::path::Path,
-    config: &conductor_core::config::Config,
-) -> CoreResult<QueueStatus> {
+/// The runner's state and the unfinished items, as `conductor queue status --json` prints them, on
+/// a connection of its own.
+fn queue_status(db_path: &std::path::Path, config: &Config) -> CoreResult<QueueStatus> {
     let conn = conductor_core::db::open_database(db_path)?;
-    let entries = queue::snapshot(&conn, config)?;
-    Ok(QueueStatus::new(&entries, &runner::runner_status(&conn)?))
+    shown(&conn, config)
+}
+
+fn shown(conn: &Connection, config: &Config) -> CoreResult<QueueStatus> {
+    let limits = &mut StepLimits::default();
+    let read = queue::read_queue(conn, config, ItemFilter::Open, limits)?;
+    Ok(QueueStatus::new(&read.entries, &read.runner?))
 }
 
 #[utoipa::path(
@@ -314,7 +299,7 @@ fn queue_status(
         description = "The reason, the length and whether merges finish; the body may be left out",
     ),
     responses(
-        (status = 200, description = "The queue is paused; the queue, as `GET /api/queue` returns it, with the pause in `runner.pause`", body = QueueStatus),
+        (status = 200, description = "The queue is paused; the queue, as `conductor queue status --json` prints it without the finished items, with the pause in `runner.pause`", body = QueueStatus),
         (status = 400, description = "Nothing changed: a malformed body, an unknown field, a reason over 200 characters, a `for` that can't be read or is zero or over 30 days, or not called from localhost", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -354,7 +339,7 @@ pub async fn pause_queue(
     };
 
     let config = state.config.read().await.clone();
-    // Its own connection, as in `get_queue`.
+    // Its own connection, as in `get_queue_report`.
     let db_path = state.db_path.clone();
     let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
         {
@@ -372,7 +357,7 @@ pub async fn pause_queue(
     post,
     path = "/api/queue/resume",
     responses(
-        (status = 200, description = "The queue isn't paused (also when it wasn't); the queue, as `GET /api/queue` returns it, with `runner.pause` null", body = QueueStatus),
+        (status = 200, description = "The queue isn't paused (also when it wasn't); the queue, as `conductor queue status --json` prints it without the finished items, with `runner.pause` null", body = QueueStatus),
         (status = 400, description = "Not called from localhost; nothing changed", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
@@ -388,7 +373,7 @@ pub async fn resume_queue(
 ) -> Result<Json<QueueStatus>, ApiError> {
     super::ensure_loopback(peer, "queue resume")?;
     let config = state.config.read().await.clone();
-    // Its own connection, as in `get_queue`.
+    // Its own connection, as in `get_queue_report`.
     let db_path = state.db_path.clone();
     let status = tokio::task::spawn_blocking(move || -> CoreResult<QueueStatus> {
         {

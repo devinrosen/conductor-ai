@@ -13,6 +13,7 @@ pub mod openapi;
 pub mod origin;
 pub mod pool_assignments;
 pub mod pools;
+pub mod queue_reads;
 pub mod reaper;
 pub mod routes;
 pub mod server;

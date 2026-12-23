@@ -170,6 +170,15 @@ impl<'c> Stores<'c> {
         Ok(Some(read_row(conn, &self.queue, item, None, answer)?))
     }
 
+    /// The row of `item`, which the caller has read already.
+    pub(super) fn read(
+        &self,
+        conn: &Connection,
+        item: RunkonItem,
+    ) -> std::result::Result<Row, ReadError> {
+        read_row(conn, &self.queue, item, None, AnswerFrom::Store)
+    }
+
     /// Every pool at `now`, for the queue's own rules: the holders have no names of their tickets
     /// ([`open_pools`](super::pools::open_pools) gives them).
     pub(crate) fn pool_views(&self, now: DateTime<Utc>) -> Result<Vec<PoolView>> {
@@ -430,12 +439,11 @@ pub(super) fn ticket_facts(
         _ if !uses_answer(item) => None,
         AnswerFrom::Unused => None,
         AnswerFrom::List(answers) => answers.get(ticket)?,
-        AnswerFrom::Store => store
-            .remembered(ticket, &CHECK_PHASE.into())
-            .map_err(|e| ReadError::Failed(e.into()))?
-            .map(|r| from_remembered(&r))
-            .transpose()
-            .map_err(ReadError::Unreadable)?,
+        // Read as a list of one, so that an answer that can't be read is the item's own error
+        // and not a failure of the store.
+        AnswerFrom::Store => Answers::read_all(store, std::iter::once(item))
+            .map_err(ReadError::Failed)?
+            .get(ticket)?,
     };
     Ok(RowFacts {
         names,

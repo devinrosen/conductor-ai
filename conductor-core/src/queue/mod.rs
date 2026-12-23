@@ -57,6 +57,9 @@
 //!
 //! [`report`] says how long a milestone took and where the time went (#4250). It only reads.
 //!
+//! [`ops`] lists the queue: it is runkon-ops' host for the reads (#4147), and has the one reader,
+//! [`read_queue`], behind `queue status`, the MCP tools and the API server.
+//!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
 //! person request or a resource, and whether it needs a person derives from that request.
 //!
@@ -90,6 +93,7 @@ pub mod follow_up;
 pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
+pub mod ops;
 pub mod outside;
 pub mod parking;
 pub mod pause;
@@ -131,6 +135,7 @@ pub use gate_answer::{
 };
 pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
+pub use ops::{read_queue, ItemFilter, QueueRead};
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use pause::{
     pause_queue, read_pause, read_pause_at, resume_queue, PauseRequest, QueuePause,
@@ -142,8 +147,8 @@ pub use person::{
 pub(crate) use pool_wait::waits_for_place;
 pub use pool_wait::WaitingForSlot;
 pub use readiness::{
-    evaluate, refresh, run_lag, snapshot, snapshot_with_limits, GhMergeLookup, MergeLookup,
-    Readiness, StatusEntry, WaitingForMerge, WaitingOn,
+    evaluate, refresh, refresh_queue, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness,
+    StatusEntry, WaitingForMerge, WaitingOn,
 };
 pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,
@@ -1611,7 +1616,6 @@ impl From<&StatusEntry> for QueueStatusItem {
             delayed_step,
             // Shown in `display.detail`.
             waiting_external: _,
-            next_phase: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let stage = display::stage(e);
