@@ -94,6 +94,7 @@ pub mod pause;
 pub mod person;
 pub(crate) mod pool_wait;
 pub mod pools;
+pub mod priority;
 pub mod readiness;
 pub mod retry;
 pub mod run_wait;

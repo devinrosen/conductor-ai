@@ -19,7 +19,10 @@ use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::assignments::{
     self, AssignRequest, Assigned, Assignment, RunsChoice, Source, Unassigned,
 };
-use conductor_core::queue::pools::{self, HolderView, LivePoolSize, PoolOverview, PoolView};
+use conductor_core::queue::pools::{
+    self, HolderView, LivePoolSize, PoolOverview, PoolView, WaiterRank,
+};
+use conductor_core::queue::priority::WaiterKey;
 use conductor_core::queue::runner::{self, RunnerStatus, StopWithdrawn};
 use conductor_core::queue::step_pools::UnpooledStep;
 use conductor_core::queue::{self, QueueItem};
@@ -363,12 +366,16 @@ pub fn render_pools(pools: &[PoolView]) -> String {
                 queue run`)."
             .to_string();
     }
-    pools.iter().map(render_pool).collect::<Vec<_>>().join("\n")
+    pools
+        .iter()
+        .map(|pool| render_pool(pool, &[]))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// `queue pool list` (#4086): [`render_pools`], with the workflows that use each pool, then those
-/// whose pool nobody has used yet and those that take no place, then the running steps in no pool
-/// (#4189).
+/// `queue pool list` (#4086): [`render_pools`], with each waiter's rank and stage (#4227) and the
+/// workflows that use each pool, then those whose pool nobody has used yet and those that take no
+/// place, then the running steps in no pool (#4189).
 pub fn render_overview(overview: &PoolOverview) -> String {
     let used_by = |key: &str| -> Vec<&Assignment> {
         let uses = |a: &&Assignment| a.pool.as_deref().is_some_and(|pool| shown_key(pool) == key);
@@ -380,7 +387,7 @@ pub fn render_overview(overview: &PoolOverview) -> String {
         lines.push(render_pools(pools));
     }
     for pool in pools {
-        lines.push(render_pool(pool));
+        lines.push(render_pool(pool, &overview.waiter_ranks));
         lines.extend(used_by(pool.key.as_str()).into_iter().map(describe_use));
     }
     let mut unused: Vec<String> = overview
@@ -459,7 +466,8 @@ pub fn unassign_pool(
     assignments::unassign(conn, &config.queue, workflow, repo, runs, Utc::now())
 }
 
-fn render_pool(pool: &PoolView) -> String {
+/// A pool, its holders and its waiters, each waiter with where it stands among `ranks`.
+fn render_pool(pool: &PoolView, ranks: &[WaiterRank]) -> String {
     let each = if pool.is_pattern { " each" } else { "" };
     let mut out = format!(
         "{}: {}{each} ({})",
@@ -467,12 +475,28 @@ fn render_pool(pool: &PoolView) -> String {
         places(pool.capacity),
         size_source(pool)
     );
-    for (what, holders) in [("has a place", &pool.holders), ("waits", &pool.waiters)] {
-        for holder in holders {
-            out.push_str(&format!("\n  {what}: {}", describe_holder(holder)));
-        }
+    for holder in &pool.holders {
+        out.push_str(&format!("\n  has a place: {}", describe_holder(holder)));
+    }
+    for waiter in &pool.waiters {
+        let rank = ranks
+            .iter()
+            .find(|r| r.pool == pool.key.as_str() && r.holder == waiter.holder);
+        let stands = rank.map(describe_rank).unwrap_or_default();
+        out.push_str(&format!("\n  waits: {}{stands}", describe_holder(waiter)));
     }
     out
+}
+
+/// `, rank 0 (merge)`, `, outside` or `, gate`: where a waiter stands in line (#4227).
+fn describe_rank(rank: &WaiterRank) -> String {
+    match (rank.key, rank.rank) {
+        (Some(key @ (WaiterKey::Outside | WaiterKey::Gate)), _) => format!(", {key}"),
+        (Some(key), Some(n)) => format!(", rank {n} ({key})"),
+        (None, Some(n)) => format!(", rank {n}"),
+        (Some(key), None) => format!(", {key}"),
+        (None, None) => String::new(),
+    }
 }
 
 /// Where `pool`'s size comes from: the config, or set live, and by which pattern.
@@ -925,6 +949,70 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_list_shows_where_each_waiter_stands() {
+        use conductor_core::queue::priority::{combine, RankKey};
+        let (_dir, conn) = pools_db();
+        let queue = Config::default().queue;
+        let mut overview = pools::pool_overview(&conn, &queue, Utc::now()).unwrap();
+        let agent = overview
+            .pools
+            .pools
+            .iter()
+            .find(|pool| pool.key.as_str() == "agent")
+            .unwrap();
+        let waiter = agent.waiters[0].holder.clone();
+        let holder = agent.holders[0].holder.clone();
+        let ranks = &overview.waiter_ranks;
+        assert_eq!(ranks.len(), 1, "{ranks:?}");
+        assert_eq!(
+            (ranks[0].pool.as_str(), &ranks[0].holder),
+            ("agent", &waiter)
+        );
+
+        let rank = |key: Option<WaiterKey>, rank: Option<u8>| WaiterRank {
+            pool: "agent".into(),
+            holder: waiter.clone(),
+            priority: combine(rank.unwrap_or(0), 4),
+            rank,
+            key,
+        };
+        for (stands, says) in [
+            (
+                rank(Some(WaiterKey::Rank(RankKey::Merge)), Some(0)),
+                ", rank 0 (merge)",
+            ),
+            (
+                rank(Some(WaiterKey::Rank(RankKey::Implement)), Some(3)),
+                ", rank 3 (implement)",
+            ),
+            // A long wait moved it up: the rank is the one it has, the key its stage.
+            (
+                rank(Some(WaiterKey::Rank(RankKey::Implement)), Some(2)),
+                ", rank 2 (implement)",
+            ),
+            (rank(Some(WaiterKey::Outside), None), ", outside"),
+            (rank(Some(WaiterKey::Gate), None), ", gate"),
+            (rank(None, Some(1)), ", rank 1"),
+        ] {
+            overview.waiter_ranks = vec![stands];
+            let text = render_overview(&overview);
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("  waits: "))
+                .unwrap_or_else(|| panic!("no waiter in {text}"));
+            assert!(line.ends_with(says), "{says:?} at the end of {line:?}");
+        }
+        // A rank of another pool, or of another holder, isn't this waiter's.
+        let mut other = rank(Some(WaiterKey::Gate), None);
+        other.pool = "check".into();
+        let mut stranger = rank(Some(WaiterKey::Gate), None);
+        stranger.holder = holder;
+        overview.waiter_ranks = vec![other, stranger];
+        let text = render_overview(&overview);
+        assert!(!text.contains(", gate"), "{text}");
+    }
+
+    #[test]
     fn only_a_size_of_the_agents_pool_comes_with_the_usage_reading() {
         let (_dir, conn) = pools_db();
         let (text, probes) = set(&conn, "merge:alpha/main", 2, Some("1h"));
@@ -988,6 +1076,7 @@ mod tests {
                 unpooled: Vec::new(),
             },
             assignments: Vec::new(),
+            waiter_ranks: Vec::new(),
         };
         assert!(!render_overview(&overview).contains("Unpooled"));
         overview.pools.unpooled = vec![step(Some("alpha"), Some("41")), step(None, None)];

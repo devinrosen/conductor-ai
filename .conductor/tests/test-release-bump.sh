@@ -208,6 +208,26 @@ assert_stderr_contains "min_conductor 0.10.0 is above 0.9.0"
 assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
 assert_eq "" "$(git status --porcelain)" "tree status"
 
+case_begin "min_conductor compares the whole version: 0.24.0 is above 0.24.0-alpha (#4294)"
+new_workspace
+printf 'min_conductor = "0.24.0"\n' >> "$BASE"
+git commit -q -am "min"
+head=$(git rev-parse HEAD)
+run_bump 0.24.0-alpha
+assert_exit 1
+assert_stderr_contains "min_conductor 0.24.0 is above 0.24.0-alpha"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "min_conductor below a pre-release: 0.23.0 lets 0.24.0-alpha through (#4294)"
+new_workspace
+printf 'min_conductor = "0.23.0"\n' >> "$BASE"
+git commit -q -am "min"
+run_bump 0.24.0-alpha
+assert_exit 0
+assert_eq "release: 0.24.0-alpha" "$(git log -1 --format=%s)" "subject"
+assert_eq 'version = "0.24.0-alpha"' "$(grep '^version' "$BASE")" "pipeline base version keeps the suffix"
+
 case_begin "a raise line with an uncommitted base.toml edit: exit 1, nothing else changes"
 new_workspace
 printf '%s\nmin_conductor = "0.1.0"\n' "$RAISE_LINE" >> "$BASE"

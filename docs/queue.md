@@ -607,6 +607,13 @@ stall_repeat_minutes = 30   # how often `queue wait` reports a step that stays s
 compute = 2          # builds and test suites; 2 places when it isn't listed
 simulator = 1        # 0 counts as 1; any other pool that isn't listed has one place
 
+[queue.priority]     # who gets the next free place: see "Who gets the next place"
+merge = 0            # ranks 0-9, lower first
+prepare = 1
+review = 2
+implement = 3
+max_wait = "30m"     # a waiter older than this moves up one rank; "0" turns it off
+
 [[queue.pool_assignments]]  # the pool that a workflow's runs use
 workflow = "review-pr"      # or "*" for every workflow without an entry of its own
 pool = "agent"              # one of the queue's own pools, one of [queue.pools], or "none"
@@ -619,6 +626,9 @@ auto_resume_limit = 3  # how often the runner resumes a run whose engine died; 0
 [repos.my-repo]
 queue_check = false  # don't check this repo's tickets before they start (default: checked)
 start_during_merges = true  # start ready items while a merge into their base is pending (default: off)
+
+[repos.my-repo.queue.priority]  # this repo's ranks, key by key over [queue.priority]
+review = 1
 ```
 
 The `stall_*` keys are for [slow and stalled steps](#slow-and-stalled-steps). `queue wait` and `queue
@@ -626,8 +636,8 @@ status` read them, not the runner, so a change applies from the next command or 
 reads the config when it starts. A margin below 1, a 0 in any other of them, or a
 `stall_min_samples` above `stall_max_samples` is an error in the config.
 
-The runner reads the rest of `[queue]`, `[queue.pools]`, `[[queue.pool_assignments]]` and `auto_resume_limit` when
-it starts: stop it and start it again after a change. `conductor-web` and the MCP server read them when
+The runner reads the rest of `[queue]`, `[queue.pools]`, `[queue.priority]` (and each repo's),
+`[[queue.pool_assignments]]` and `auto_resume_limit` when it starts: stop it and start it again after a change. `conductor-web` and the MCP server read them when
 they start too. To change a size without a restart, set it
 [live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool is assigned
 live the same way ([Which workflows use which pool](#which-workflows-use-which-pool)). A pool taken
@@ -785,9 +795,10 @@ free is **suspended**: its process ends, the run is `waiting`, and the queue run
 has its place. So more than `max_concurrent` items can be `running` or `gated`, with at most that many
 agents at work.
 
-- **Places go by queue order.** When one is free, the waiting run or `ready` item that comes first in
-  the queue gets it, and a `queue move` meanwhile counts. The order in which gates were answered
-  doesn't matter.
+- **Places go by stage, then queue order.** When one is free, the waiting run or `ready` item whose
+  ticket is closest to merging gets it, and among those of one stage the one that comes first in the
+  queue; a `queue move` meanwhile counts. The order in which gates were answered doesn't matter. See
+  [Who gets the next place](#who-gets-the-next-place).
 - **The answer to a gate and its note are recorded straight away** (#3801). A ticket run goes on to
   its next agent step, and waits there if no slot is free. When the pool is full at the time of the
   answer, the reply to it (CLI, MCP, API and TUI) says that the run is waiting for a slot.
@@ -863,6 +874,66 @@ suspended until one of the first two ends its step.
   `compute` place.
 - **Agents' tool calls,** such as the `cargo test` of `fix-verify`'s agent, take no place yet: #4153
   adds `conductor queue pool run` for them.
+
+### Who gets the next place
+
+When several runs wait for the same pool, the next free place goes to the one whose ticket is closest
+to merging (#4227), in every pool: `agent`, `compute`, `check`, a repo's own. A merge frees its lane,
+moves the base of every approved PR and ends a milestone sooner, so it is worth more than a ticket
+that is starting. Each waiter has the rank of its item's stage, lower first:
+
+| Key | Rank | Who |
+|---|---|---|
+| `merge` | 0 | the merge phase: `verify-and-merge`, or `merge-prepared` |
+| `prepare` | 1 | `prepare-merge` |
+| `review` | 2 | a ticket run once its PR is open, and `iterate-pr` |
+| `implement` | 3 | a ticket run before its PR, and ready checks |
+
+- **Two kinds of waiter go first.** A run started outside the queue, because a person waits for it
+  ([Runs outside the queue in a pool](#runs-outside-the-queue-in-a-pool)), and a run answered at a
+  gate that waits for the place it gave back there. The ranks order everything after them.
+- **Within a rank, the queue's order.** A waiter's priority is `rank << 32 | position`, so the rank
+  decides and then the item's position (a position past 2³² − 1 counts as that). Waiters of the same
+  priority go in the order in which they started to wait.
+- **An open PR.** A ticket run counts as `review` from the poll after its `push-and-pr` step
+  completed, or when its item already has a PR (a retry after the PR was opened). A pipeline that
+  names that step otherwise ranks its ticket runs as `implement` until they end.
+- **Re-ranked on each poll.** The runner asks again for each waiter at every poll, and changes its
+  priority only when the answer changed. So a run whose PR opens while it waits moves up, and a
+  `queue move` counts.
+- **A long wait moves up one rank.** A waiter that has waited longer than `max_wait` (30 minutes by
+  default) gets the rank one lower than its stage's, never below 0. It moves up once, however long it
+  waits. `max_wait = "0"` turns that off.
+- **A holder is never preempted.** The ranks only order the waiters: a run with a place keeps it
+  until its step ends.
+
+The ranks and `max_wait` can be set in `~/.conductor/config.toml`, for every repo under
+`[queue.priority]` and for one under `[repos.<slug>.queue.priority]`:
+
+```toml
+[queue.priority]
+merge = 0
+prepare = 1
+review = 2
+implement = 3
+max_wait = "30m"   # "0" turns the move-up off
+
+[repos.my-repo.queue.priority]
+review = 1         # only this key; the others come from [queue.priority]
+```
+
+Each key of a repo's table overrides that key only. A key set in neither table has the default
+above. A rank is a whole number 0-9, and `max_wait` is `"0"` or a whole number with `s`, `m` or `h`.
+An unknown key, a rank outside 0-9 or a `max_wait` that can't be read is an error in the config that
+names the table and the key, so every `conductor` command reports it until it is fixed. The runner
+reads the tables when it starts.
+
+`conductor queue pool list` shows where each waiter stands: `waits: alpha#7 (ticket-to-pr) at verify
+since …, rank 3 (implement)`, `…, outside` or `…, gate`. The rank is the one the waiter has now,
+after any move-up, and the key its stage, so an `implement` waiter that waited long shows
+`rank 2 (implement)`. `--json` and `conductor_queue_pool_list` have it in `waiter_ranks`: each with
+`pool`, `holder`, `priority`, `rank` (null for `outside` and `gate`) and `key`. Tests:
+`conductor-core/src/queue/runkon/host_tests/acceptance/priority.rs`.
 
 ### Giving the agent slot back during long tool calls
 

@@ -393,7 +393,7 @@ Usage: conductor queue pool list [OPTIONS]
 
 Options:
       --json
-          Output JSON: `pools` and `unpooled`, as in `GET /api/pools`, and `assignments`, as in `GET /api/pool-assignments`
+          Output JSON: `pools` and `unpooled`, as in `GET /api/pools`, `assignments`, as in `GET /api/pool-assignments`, and `waiter_ranks`, where each waiter stands in line
 
   -h, --help
           Print help
