@@ -729,6 +729,12 @@ fn load_poll_data(
         let all_steps_by_run =
             conductor_core::workflow::get_steps_for_runs(conn, &active_est_run_id_refs)
                 .unwrap_or_default();
+        // The waits don't count in the time a run has spent so far.
+        let waits_by_run = conductor_core::workflow::load_run_waits_or_none(
+            conn,
+            &active_est_run_id_refs,
+            chrono::Utc::now(),
+        );
 
         // Each workflow's history comes from the poller's cache, loaded on a miss. A failed
         // load is used empty for this load and not cached, so the next load retries it.
@@ -754,6 +760,7 @@ fn load_poll_data(
                 steps,
                 estimation::extract_llm_estimate_ms(steps),
                 &run.started_at,
+                conductor_core::workflow::waits_of(&waits_by_run, &run.id),
             );
             if let Some(est) = estimate.remaining {
                 estimates.insert(run.id.clone(), est);

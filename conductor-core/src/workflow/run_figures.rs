@@ -28,18 +28,21 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
+use runkon_stats::interval::{clip, total};
+use runkon_stats::{rank_percent, Interval};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::constants::TERMINAL_RUN_STATUSES_SQL;
 use super::helpers::person_gate_sql;
 use super::run_stats::tree_cost;
 use super::types::{ConductorWorkflowRun, RunWaitsSoFar};
+use super::working_time::working_ms;
 use super::{WorkflowRun, WorkflowRunStatus};
 use crate::db::{immediate, query_collect};
 use crate::error::{ConductorError, Result};
 
 /// Fewer comparison runs than this give no percentile.
-const MIN_COMPARISON_RUNS: i64 = 20;
+const MIN_COMPARISON_RUNS: usize = 20;
 
 /// A run is compared with the runs that started in this many days before it. Runs that ended
 /// longer ago are not looked for by [`record_missing`] and [`backfill`].
@@ -536,12 +539,54 @@ fn active_ms(conn: &Connection, run: &EndedRun, sources: WaitSources) -> Result<
     let Some(waits) = read_waits(&run.id, &stored) else {
         return Ok(None);
     };
-    let waits = waits
+    let waits = close_waits(waits, end);
+    Ok(Some(working_ms(Interval::new(start, end), &waits)))
+}
+
+/// `waits` as intervals. One that is still open ends at `end`.
+fn close_waits(waits: Vec<Wait>, end: DateTime<Utc>) -> Vec<Interval> {
+    waits
         .into_iter()
-        .map(|(from, to)| (from, to.unwrap_or(end)))
-        .collect();
-    let active = (end - start) - time_covered(waits, start, end);
-    Ok(Some(active.num_milliseconds().max(0)))
+        .map(|(from, to)| Interval::new(from, to.unwrap_or(end)))
+        .collect()
+}
+
+/// The waits that the working time of each run in `run_ids` leaves out (see [`load_waits`]), by
+/// run ID, with one query for all of them. A wait that is still open ends at `now`. A run that
+/// never waited has no entry, and neither has one whose waits can't be read, which is logged.
+pub fn load_run_waits(
+    conn: &Connection,
+    run_ids: &[&str],
+    now: DateTime<Utc>,
+) -> Result<HashMap<String, Vec<Interval>>> {
+    if run_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(load_waits(conn, run_ids, WaitSources::All)?
+        .into_iter()
+        .filter_map(|(id, stored)| {
+            let waits = read_waits(&id, &stored)?;
+            Some((id, close_waits(waits, now)))
+        })
+        .collect())
+}
+
+/// [`load_run_waits`] for a caller that must not fail on it: an error is logged and the result
+/// is no waits at all, so the figures are worked out without them.
+pub fn load_run_waits_or_none(
+    conn: &Connection,
+    run_ids: &[&str],
+    now: DateTime<Utc>,
+) -> HashMap<String, Vec<Interval>> {
+    load_run_waits(conn, run_ids, now).unwrap_or_else(|e| {
+        tracing::warn!("load_run_waits failed: {e}");
+        HashMap::new()
+    })
+}
+
+/// The waits of `run_id` in a map from [`load_run_waits`]: none when it has no entry.
+pub fn waits_of<'a>(waits: &'a HashMap<String, Vec<Interval>>, run_id: &str) -> &'a [Interval] {
+    waits.get(run_id).map(Vec::as_slice).unwrap_or_default()
 }
 
 /// Set `waits_so_far` on the runs that are in progress, with one query for all of them. An error
@@ -580,37 +625,19 @@ fn waits_so_far(start: DateTime<Utc>, waits: &[Wait]) -> RunWaitsSoFar {
         .filter(|(_, to)| to.is_none())
         .map(|(from, _)| (*from).max(start))
         .min();
-    let ended = waits
+    let ended: Vec<Interval> = waits
         .iter()
-        .filter_map(|(from, to)| Some((*from, (*to)?)))
+        .filter_map(|(from, to)| Some(Interval::new(*from, (*to)?)))
         .collect();
     let until = waiting_since.unwrap_or(DateTime::<Utc>::MAX_UTC);
     RunWaitsSoFar {
-        waited_ms: Some(time_covered(ended, start, until).num_milliseconds()),
+        waited_ms: Some(total(&clip(&ended, Interval::new(start, until))).num_milliseconds()),
         waiting_since: waiting_since.map(|since| since.to_rfc3339()),
     }
 }
 
-/// How much of `start..end` the intervals cover. Time in several of them counts once.
-pub(crate) fn time_covered(
-    mut intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-) -> Duration {
-    intervals.sort();
-    let mut covered = Duration::zero();
-    let mut counted_to = start;
-    for (from, to) in intervals {
-        let (from, to) = (from.max(counted_to), to.min(end));
-        if from < to {
-            covered += to - from;
-            counted_to = to;
-        }
-    }
-    covered
-}
-
-/// The share of comparison runs below this one on each measure, 0 to 100. The comparison runs
+/// How this run ranks among the comparison runs on each measure: the share of them below it, in
+/// whole percent, where one with the same value counts half ([`rank_percent`]). Those runs
 /// are the others of the same workflow and kind (root or child) that finished, aren't dry runs,
 /// started in the 30 days up to this run's start and have a value for the measure.
 fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
@@ -623,11 +650,10 @@ fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
     // Stored times differ in format, so `datetime()` decides. The plain comparison with a day is
     // wide enough for every format and time zone, and lets the index narrow the rows down.
     let day = |d: DateTime<Utc>| d.format("%Y-%m-%d").to_string();
-    let (costs, cheaper, durations, shorter) = conn.query_row(
+    let rows: Vec<(Option<f64>, Option<i64>)> = query_collect(
+        conn,
         &format!(
-            "SELECT COUNT(tree_cost_usd), SUM(tree_cost_usd < :cost), \
-                    COUNT(active_duration_ms), SUM(active_duration_ms < :active) \
-             FROM workflow_runs \
+            "SELECT tree_cost_usd, active_duration_ms FROM workflow_runs \
              WHERE workflow_name = :workflow \
                AND started_at >= :from_day AND started_at < :until_day \
                AND datetime(started_at) >= datetime(:started_at, '-{WINDOW_DAYS} days') \
@@ -638,8 +664,6 @@ fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
             current = current_figures_sql()
         ),
         named_params! {
-            ":cost": m.cost_usd,
-            ":active": m.active_ms,
             ":workflow": run.workflow_name,
             ":from_day": day(start - Duration::days(WINDOW_DAYS + 1)),
             ":until_day": day(start + Duration::days(2)),
@@ -647,30 +671,47 @@ fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
             ":is_root": run.is_root,
             ":id": run.id,
         },
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-            ))
-        },
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // `lower` is NULL when this run has no value to compare.
-    let percentile = |runs: i64, lower: Option<i64>| {
-        lower
-            .filter(|_| runs >= MIN_COMPARISON_RUNS)
-            .map(|lower| 100.0 * lower as f64 / runs as f64)
-    };
+    let costs: Vec<f64> = rows.iter().filter_map(|(cost, _)| *cost).collect();
+    let durations: Vec<i64> = rows.iter().filter_map(|(_, active)| *active).collect();
     Ok(Percentiles {
-        cost: percentile(costs, cheaper),
-        duration: percentile(durations, shorter),
+        cost: m.cost_usd.and_then(|cost| rank_among(cost, &costs)),
+        duration: m
+            .active_ms
+            .and_then(|active| rank_among(active, &durations)),
     })
+}
+
+/// `None` with fewer than [`MIN_COMPARISON_RUNS`] others.
+fn rank_among<T: PartialOrd>(value: T, others: &[T]) -> Option<f64> {
+    if others.len() < MIN_COMPARISON_RUNS {
+        return None;
+    }
+    rank_percent(&value, others).map(f64::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_of_is_the_runs_waits_or_none() {
+        let wait = Interval::new(
+            DateTime::from_timestamp(1_796_200_000, 0).unwrap(),
+            DateTime::from_timestamp(1_796_200_060, 0).unwrap(),
+        );
+        let map = HashMap::from([("r1".to_string(), vec![wait])]);
+        assert_eq!(waits_of(&map, "r1"), &[wait]);
+        assert!(waits_of(&map, "r2").is_empty());
+    }
+
+    #[test]
+    fn load_run_waits_or_none_is_empty_when_the_load_fails() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // No tables: the query fails and the result is no waits.
+        assert!(load_run_waits_or_none(&conn, &["r1"], Utc::now()).is_empty());
+    }
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
     use crate::workflow::types::RunFigures;
     use crate::workflow::{
@@ -1056,6 +1097,32 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_waits_of_several_runs_are_loaded_together() {
+        let conn = setup_db();
+        for id in ["live", "never", "bad"] {
+            run_in_progress(&conn, id, 0, None);
+        }
+        ended_run(&conn, "past", 0, 60, None);
+        let spans = |waits: &[(i64, i64)]| -> Vec<Interval> {
+            let time = |min| WorkflowRun::parse_stored_time(&at(min)).unwrap();
+            waits
+                .iter()
+                .map(|(from, to)| Interval::new(time(*from), time(*to)))
+                .collect()
+        };
+        gate(&conn, "past", "human_approval", 5, Some(10));
+        wait(&conn, "live", "external", 20, None);
+        wait_since(&conn, "bad", "pool", "soon", None);
+
+        let now = WorkflowRun::parse_stored_time(&at(90)).unwrap();
+        let waits = load_run_waits(&conn, &["past", "live", "never", "bad"], now).unwrap();
+        assert_eq!(waits.len(), 2, "{waits:?}");
+        assert_eq!(waits["past"], spans(&[(5, 10)]));
+        assert_eq!(waits["live"], spans(&[(20, 90)]), "open until now");
+        assert!(load_run_waits(&conn, &[], now).unwrap().is_empty());
+    }
+
     thread_local! {
         static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1155,8 +1222,8 @@ mod tests {
         run_of(&conn, "r", 11);
         assert_eq!(percentiles(&recorded(&conn, "r")), (None, None));
         comparison_run(&conn, 20);
-        // Ten of twenty are lower. The one that ties isn't.
-        assert_eq!(percentiles(&recorded(&conn, "r")), (Some(50.0), Some(50.0)));
+        // Ten of twenty are lower, and the one that ties counts half: 52.5, rounded.
+        assert_eq!(percentiles(&recorded(&conn, "r")), (Some(53.0), Some(53.0)));
     }
 
     #[test]
@@ -1266,7 +1333,7 @@ mod tests {
     fn the_ranking_reads_only_the_index() {
         let conn = setup_db();
         let sql = format!(
-            "EXPLAIN QUERY PLAN SELECT COUNT(tree_cost_usd), SUM(active_duration_ms < 1) \
+            "EXPLAIN QUERY PLAN SELECT tree_cost_usd, active_duration_ms \
              FROM workflow_runs WHERE workflow_name = 'wf' AND started_at >= '2026' \
                AND started_at < '2027' AND (parent_workflow_run_id IS NULL) = 1 \
                AND status IN ('completed') AND dry_run = 0 AND id != 'r' \

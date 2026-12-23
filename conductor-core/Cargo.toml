@@ -18,7 +18,8 @@ runkon-pool = { version = "0.23.0-alpha", features = ["sqlite"] }
 runkon-queue = { version = "0.23.0-alpha", features = ["sqlite"] }
 # What a person does with the pools (`queue::pools`).
 runkon-ops = "0.23.0-alpha"
-# Run times and waits of a set of runs (`queue::report`).
+# Percentiles, ranks and time intervals (`workflow::{estimation, run_figures, step_delay}`), and
+# the run times and waits of a set of runs (`queue::report`).
 runkon-stats = "0.23.0-alpha"
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
