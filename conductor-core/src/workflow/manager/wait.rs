@@ -565,7 +565,9 @@ pub(crate) fn person_gates_in_tree(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
-    let sql = person_gates_query(RUN_TREE_CTE, "s.workflow_run_id IN (SELECT id FROM tree)");
+    // `+s`: look the steps up by run, not by status (#4339).
+    let in_tree = "s.workflow_run_id IN (SELECT id FROM tree)";
+    let sql = person_gates_query(RUN_TREE_CTE, in_tree, "+s");
     query_person_gates(conn, &sql, named_params![":root": run_id])
 }
 
@@ -582,7 +584,8 @@ pub(crate) fn person_gates_outside(
              SELECT c.id FROM workflow_runs c JOIN skipped k ON c.parent_workflow_run_id = k.id
            )";
     let roots = serde_json::json!(skip_roots).to_string();
-    let sql = person_gates_query(cte, "s.workflow_run_id NOT IN (SELECT id FROM skipped)");
+    let outside = "s.workflow_run_id NOT IN (SELECT id FROM skipped)";
+    let sql = person_gates_query(cte, outside, "s");
     query_person_gates(conn, &sql, named_params! { ":roots": roots })
 }
 
@@ -593,7 +596,7 @@ pub(crate) fn person_gates_outside(
 pub fn list_person_waiting_gates(
     conn: &Connection,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String, Option<String>)>> {
-    let sql = person_gates_query("", "1 = 1");
+    let sql = person_gates_query("", "1 = 1", "s");
     crate::db::query_collect(
         conn,
         &sql,
@@ -603,9 +606,10 @@ pub fn list_person_waiting_gates(
 }
 
 /// The one query for gates that wait for a person ([`waits_for_person_sql`]): `cte` is the
-/// `WITH` clause and `scope_where` the condition that picks the runs. Oldest first. Columns
-/// are those `waiting_gate_step_row_mapper` reads.
-fn person_gates_query(cte: &str, scope_where: &str) -> String {
+/// `WITH` clause and `scope_where` the condition that picks the runs. `step` is the steps' alias
+/// `s` in the gate's conditions, or `+s` to keep SQLite off the status index. Oldest first.
+/// Columns are those `waiting_gate_step_row_mapper` reads.
+fn person_gates_query(cte: &str, scope_where: &str, step: &str) -> String {
     format!(
         "{cte}
          SELECT {cols}, r.workflow_name, r.target_label
@@ -615,7 +619,7 @@ fn person_gates_query(cte: &str, scope_where: &str) -> String {
            AND {waits}
          ORDER BY datetime(s.started_at), s.position",
         cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        waits = waits_for_person_sql("s", "r"),
+        waits = waits_for_person_sql(step, "r"),
     )
 }
 

@@ -339,6 +339,7 @@ fn agent_run_of<'a>(role: &str, child_run_id: Option<&'a str>) -> Option<&'a str
 /// The steps at work in `root` and the runs below it. One whose agent waits for a person is left
 /// out. A step that needs a pool place gets its row only once it has one.
 fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
+    // `+s.status`: look the steps up by run, not by status (#4339).
     query_collect(
         conn,
         &format!(
@@ -349,7 +350,7 @@ fn running_steps(conn: &Connection, root: &str) -> Result<Vec<RunningStep>> {
              JOIN workflow_runs r ON r.id = s.workflow_run_id \
              LEFT JOIN repos p ON p.id = r.repo_id \
              WHERE r.id IN (SELECT id FROM tree) AND r.status = 'running' \
-               AND s.status = 'running' AND s.role IN ({WORKING_ROLES_SQL}) \
+               AND +s.status = 'running' AND s.role IN ({WORKING_ROLES_SQL}) \
                AND s.started_at IS NOT NULL \
                AND NOT EXISTS (SELECT 1 FROM agent_runs a WHERE a.id = s.child_run_id \
                                AND a.status = 'waiting_for_feedback') \

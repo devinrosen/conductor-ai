@@ -16,6 +16,8 @@ cargo test -p conductor-core <test_name>  # a single test by name
 
 cargo test --workspace         # Full suite: run before pushing
 
+scripts/check-query-plans.sh   # Query plans of all SQL the tests run (CI gate): docs/development.md, "Query plan check"
+
 cargo clippy --workspace --all-targets -- -D warnings  # Lint (CI gate)
 cargo fmt --all                # Auto-format
 cargo fmt --all --check        # Check formatting (CI gate)

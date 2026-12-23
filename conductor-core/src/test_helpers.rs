@@ -143,6 +143,7 @@ pub fn create_test_conn_fk_off() -> Connection {
     copy_template_into(&mut conn);
     // The bundled SQLite may default foreign_keys to ON, so turn it off explicitly.
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    db::install_profilers(&mut conn);
     conn
 }
 
@@ -955,8 +956,9 @@ pub fn create_file_test_db() -> (Connection, String) {
     let db_path = tmpdir.join(format!("conductor_test_{}.db", nonce));
     let path_str = db_path.to_string_lossy().to_string();
     seed_test_db_file(&db_path);
-    let conn = Connection::open(&db_path).unwrap();
+    let mut conn = Connection::open(&db_path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    db::install_profilers(&mut conn);
     (conn, path_str)
 }
 

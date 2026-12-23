@@ -141,7 +141,8 @@ jobs:
 
   # The tests are built once (Test Build) and run in two halves (Test (1/2), Test (2/2)) from
   # the nextest archive; the job named Test, the required check, passes only when the build
-  # succeeded and both halves passed or were skipped (#4234).
+  # succeeded and both halves passed or were skipped (#4234). The halves also record the SQL
+  # they run, and Test waits for Query Plans, which checks its query plans (#4340).
   test-build:
     name: Test Build
     needs: [changes]
@@ -149,6 +150,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       has_tests: ${{ steps.select.outputs.has_tests }}
+      full: ${{ steps.select.outputs.full }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: needs.changes.outputs.rust == 'true'
@@ -184,11 +186,27 @@ jobs:
           echo "cargo nextest archive ${pkgs[*]}"
           cargo nextest archive "${pkgs[@]}" --archive-file nextest-archive.tar.zst
           echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          # Every crate's tests run, so Query Plans can tell a stale exception.
+          if [ ${#pkgs[@]} -eq 8 ]; then echo "full=true" >> "$GITHUB_OUTPUT"; fi
+          # The archive of conductor-core's tests built check-query-plans too. Otherwise build it
+          # with the same packages, so that few crates are compiled again.
+          if [ "$CORE" != true ]; then
+            cargo build "${pkgs[@]}" -p conductor-core --features conductor-core/test-helpers \
+              --bin check-query-plans
+          fi
+          cp target/debug/check-query-plans .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.select.outputs.has_tests == 'true'
         with:
           name: nextest-archive
           path: nextest-archive.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.select.outputs.has_tests == 'true'
+        with:
+          name: check-query-plans
+          path: check-query-plans
           retention-days: 1
           if-no-files-found: error
 
@@ -213,30 +231,80 @@ jobs:
         with:
           name: nextest-archive
       - name: cargo nextest run (partition ${{ matrix.partition }}/2)
-        run: >-
-          cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap .
-          --partition hash:${{ matrix.partition }}/2
+        run: |
+          export CONDUCTOR_SQL_RECORD_DIR="$RUNNER_TEMP/sql-records"
+          mkdir -p "$CONDUCTOR_SQL_RECORD_DIR"
+          cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . \
+            --partition hash:${{ matrix.partition }}/2
+      # Each test process wrote a file of its own, so there are thousands.
+      - name: Join the recorded SQL
+        run: |
+          find "$RUNNER_TEMP/sql-records" -name '*.jsonl' -exec cat {} + \
+            | LC_ALL=C sort -u > "sql-records-${{ matrix.partition }}.jsonl"
+          wc -l "sql-records-${{ matrix.partition }}.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sql-records-${{ matrix.partition }}
+          path: sql-records-${{ matrix.partition }}.jsonl
+          retention-days: 1
+          if-no-files-found: error
+
+  # Fails on a statement whose plan reads all of a big table (#4340). Not a required check of its
+  # own: Test waits for it.
+  query-plans:
+    name: Query Plans
+    needs: [test-build, test-partition]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The check reads the exceptions and the string literals of the sources.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: check-query-plans
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: sql-records-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/sql-records
+      - name: Check the query plans of the recorded SQL
+        env:
+          FULL: ${{ needs.test-build.outputs.full }}
+        run: |
+          full=()
+          if [ "$FULL" = true ]; then full=(--full); fi
+          chmod +x "$RUNNER_TEMP/bin/check-query-plans"
+          status=0
+          "$RUNNER_TEMP/bin/check-query-plans" --records "$RUNNER_TEMP/sql-records" \
+            --exceptions conductor-core/query-plan-exceptions.toml --sources . --verbose \
+            "${full[@]}" > report.txt || status=$?
+          cat report.txt
+          tail -n 1 report.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   test:
     name: Test
-    needs: [changes, test-build, test-partition]
+    needs: [changes, test-build, test-partition, query-plans]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # A matrix job's result is failure when any leg fails, cancelled when any leg is
       # cancelled, skipped when its `if` was false (no crate to test) and success otherwise.
-      - name: Both halves passed or were skipped
+      - name: Both halves and the query plans passed or were skipped
         env:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.test-build.result }}
           HALVES: ${{ needs.test-partition.result }}
+          PLANS: ${{ needs.query-plans.result }}
         run: |
-          echo "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/2, 2/2): $HALVES"
+          echo "Detect Changes: $CHANGES, Test Build: $BUILD, Test (1/2, 2/2): $HALVES, Query Plans: $PLANS"
           ok() { [ "$1" = success ] || [ "$1" = skipped ]; }
           [ "$CHANGES" = success ] || { echo "Detect Changes did not succeed"; exit 1; }
           [ "$BUILD" = success ] || { echo "Test Build did not succeed"; exit 1; }
           ok "$HALVES" || { echo "a test partition failed or was cancelled"; exit 1; }
+          ok "$PLANS" || { echo "Query Plans failed or was cancelled"; exit 1; }
 
   validate-workflows:
     name: Validate Workflows
