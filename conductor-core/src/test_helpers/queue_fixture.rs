@@ -799,7 +799,7 @@ pub fn pause(conn: &Connection) {
     queue::pause_queue(conn, &request, Utc::now()).unwrap();
     size_pools(conn);
     let simulator = PoolKey::new("simulator");
-    let process = Holder::process("01PROCESS", "ui-test.sh --fast (pid 4242)");
+    let process = Holder::process("01PROCESS", "ui-test.sh (pid 4242)");
     queue::fill_pool(conn, &simulator, &process);
     queue::runner::request_stop(conn).unwrap();
     queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));

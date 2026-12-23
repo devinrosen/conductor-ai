@@ -378,7 +378,7 @@ fn a_full_pool_gives_up_after_max_wait() {
     assert_eq!(out.status.code(), Some(75));
     let said = text(&out.stderr);
     // Who has the place, and that the command didn't run.
-    assert!(said.contains("sh -c"), "{said}");
+    assert!(said.contains("sh (pid "), "{said}");
     assert!(said.contains("--max-wait"), "{said}");
     assert_eq!(text(&out.stdout), "");
     assert!(!home.path("ran").exists());
@@ -417,13 +417,13 @@ fn the_pool_list_and_the_status_show_who_has_the_place_and_who_waits() {
     let holder = &pool["holders"][0];
     assert_eq!(holder["holder"]["kind"], "process");
     let label = holder["label"].as_str().unwrap();
-    assert!(label.starts_with("sh -c"), "{label}");
+    assert!(label.starts_with("sh (pid "), "{label}");
     assert!(
         label.ends_with(&format!("(pid {})", first.pid())),
         "{label}"
     );
     let waiter = pool["waiters"][0]["label"].as_str().unwrap();
-    assert_eq!(waiter, "echo second (ticket-to-pr at implement)");
+    assert_eq!(waiter, "echo (ticket-to-pr at implement)");
 
     let status = |args: &[&str]| {
         let mut cmd = conductor_cmd(home.dir.path());
@@ -433,7 +433,7 @@ fn the_pool_list_and_the_status_show_who_has_the_place_and_who_waits() {
     let shown = status(&[]);
     assert!(shown.contains("Pool simulator: has a place: sh"), "{shown}");
     assert!(
-        shown.contains("Pool simulator: waits: echo second"),
+        shown.contains("Pool simulator: waits: echo ("),
         "{shown}"
     );
     let json: Value = serde_json::from_str(&status(&["--json"])).unwrap();
