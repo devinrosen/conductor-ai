@@ -15,7 +15,7 @@ use crate::checks::with_checks;
 use crate::events::ConductorEvent;
 use crate::fallback::app_router;
 use crate::state::AppState;
-use crate::{pool_assignments, pools, tailscale};
+use crate::{pool_assignments, pools, reaper, tailscale};
 
 /// The options of `conductor server run`.
 #[derive(Debug, Default)]
@@ -149,214 +149,8 @@ async fn serve(options: Options) -> Result<()> {
     let Conductor { conn, config } = conductor;
     let state = AppState::new(conn, config, db_path(), 64);
 
-    // Spawn a background task that periodically reaps orphaned runs,
-    // stale worktrees, and detects agent run terminal transitions for
-    // notifications. Uses spawn_blocking to avoid blocking the tokio
-    // runtime with synchronous DB queries and subprocess calls.
-    let reaper_state = state.clone();
-    let reaper_config = state.config.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(30),
-        );
-        let mut seen_agent_statuses: std::collections::HashMap<
-            String,
-            conductor_core::agent::AgentRunStatus,
-        > = std::collections::HashMap::new();
-        let mut agent_initialized = false;
-        let mut seen_workflow_statuses: std::collections::HashMap<
-            String,
-            conductor_core::workflow::WorkflowRunStatus,
-        > = std::collections::HashMap::new();
-        let mut workflow_initialized = false;
-        loop {
-            interval.tick().await;
-            let db = reaper_state.db.clone();
-            let cfg = reaper_config.clone();
-            let mut seen = std::mem::take(&mut seen_agent_statuses);
-            let mut init = agent_initialized;
-            let mut wf_seen = std::mem::take(&mut seen_workflow_statuses);
-            let mut wf_init = workflow_initialized;
-            let result = tokio::task::spawn_blocking(move || {
-                let conn = db.blocking_lock();
-                let mgr = AgentManager::new(&conn);
-                mgr.reap_orphaned_runs()?;
-                mgr.dismiss_expired_feedback_requests()?;
-                let cfg = cfg.blocking_read();
-                let wt_mgr = conductor_core::worktree::WorktreeManager::new(&conn, &cfg);
-                wt_mgr.reap_stale_worktrees()?;
-                if cfg.general.auto_cleanup_merged_branches {
-                    match wt_mgr.cleanup_merged_worktrees(None) {
-                        Ok(r) if r.cleaned > 0 => {
-                            let n = r.cleaned;
-                            tracing::info!("Auto-cleaned {n} merged worktree(s)")
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
-                    }
-                }
-                conductor_core::workflow::reap_orphaned_workflow_runs(&conn)?;
-                conductor_core::workflow::reap_orphaned_script_steps(&conn)?;
-                match conductor_core::workflow::reap_finalization_stuck_workflow_runs(&conn, 60) {
-                    Ok(n) if n > 0 => {
-                        tracing::info!("Reaper finalized {n} stuck workflow run(s)")
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("reap_finalization_stuck_workflow_runs failed: {e}")
-                    }
-                }
-                if cfg.general.stale_workflow_minutes > 0 {
-                    match conductor_core::workflow::reap_stale_workflow_runs(
-                        &conn,
-                        cfg.general.stale_workflow_minutes as i64,
-                    ) {
-                        Ok(reaped) if !reaped.is_empty() => {
-                            tracing::info!("Reaped {} stale workflow run(s)", reaped.len());
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("reap_stale_workflow_runs failed: {e}"),
-                    }
-                }
-
-                // Detect agent run terminal transitions and fire notifications.
-                let latest_runs = mgr.latest_runs_by_worktree()?;
-                let worktrees = wt_mgr.list(None, false)?;
-                let wt_slugs: std::collections::HashMap<&str, &str> = worktrees
-                    .iter()
-                    .map(|wt| (wt.id.as_str(), wt.slug.as_str()))
-                    .collect();
-                let runs_iter = latest_runs.iter().map(|(wt_id, run)| {
-                    let slug = wt_slugs.get(wt_id.as_str()).copied();
-                    (slug, run)
-                });
-                let transitions = crate::notify::detect_agent_terminal_transitions(
-                    runs_iter, &mut seen, &mut init,
-                );
-                for t in &transitions {
-                    crate::notify::fire_agent_run_notification(
-                        &conn,
-                        &cfg.notifications,
-                        cfg.notify_hooks(),
-                        Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
-                        &crate::notify::AgentRunNotificationArgs {
-                            run_id: &t.run_id,
-                            worktree_slug: t.worktree_slug.as_deref(),
-                            succeeded: t.succeeded,
-                            error_msg: t.error_msg.as_deref(),
-                            repo_slug: &t.repo_slug,
-                            branch: &t.branch,
-                            duration_ms: t.duration_ms,
-                            ticket_url: None,
-                        },
-                    );
-                }
-
-                // Detect workflow run terminal transitions and fire notifications.
-                let workflow_runs = conductor_core::workflow::list_all_workflow_runs(&conn, 200)?;
-                let wf_transitions = crate::notify::detect_workflow_terminal_transitions(
-                    workflow_runs.iter(),
-                    &mut wf_seen,
-                    &mut wf_init,
-                );
-                for t in &wf_transitions {
-                    let wf_ctx = crate::notify::NotificationCtx {
-                        conn: &conn,
-                        config: &cfg.notifications,
-                        hooks: cfg.notify_hooks(),
-                        dedup_store: Arc::new(
-                            conductor_core::notify::SqliteDedupStore::default_db(),
-                        ),
-                    };
-                    crate::notify::fire_workflow_notification(
-                        &wf_ctx,
-                        &crate::notify::WorkflowNotificationArgs {
-                            run_id: &t.run_id,
-                            workflow_name: &t.workflow_name,
-                            target_label: t.target_label.as_deref(),
-                            succeeded: t.succeeded,
-                            parent_workflow_run_id: t.parent_workflow_run_id.as_deref(),
-                            repo_slug: &t.repo_slug,
-                            branch: &t.branch,
-                            duration_ms: t.duration_ms,
-                            ticket_url: None,
-                            error: t.error.as_deref(),
-                            repo_id: t.repo_id.as_deref(),
-                            worktree_id: t.worktree_id.as_deref(),
-                        },
-                    );
-                }
-
-                // Fire cost/duration spike notifications for completed root runs.
-                {
-                    let run_by_id: std::collections::HashMap<
-                        &str,
-                        &conductor_core::workflow::ConductorWorkflowRun,
-                    > = workflow_runs.iter().map(|r| (r.id.as_str(), r)).collect();
-                    for t in &wf_transitions {
-                        if let Some(run) = run_by_id.get(t.run_id.as_str()) {
-                            conductor_core::notify::fire_spike_notifications(
-                                &conn,
-                                &cfg.notifications,
-                                cfg.notify_hooks(),
-                                Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
-                                t,
-                                &run.run,
-                            );
-                        }
-                    }
-                }
-
-                // Fire gate-pending-too-long notifications.
-                {
-                    let waiting_steps =
-                        conductor_core::workflow::list_all_waiting_gate_steps(&conn)?;
-                    let now = chrono::Utc::now();
-                    for (step, workflow_name, target_label) in &waiting_steps {
-                        if let Some(ref started_at_str) = step.started_at {
-                            let pending_ms =
-                                conductor_core::notify::gate_pending_ms(started_at_str, now);
-                            let (rs, br) =
-                                conductor_core::notify::parse_target_label(target_label.as_deref());
-                            crate::notify::fire_gate_pending_too_long_notification(
-                                &conn,
-                                &cfg.notifications,
-                                cfg.notify_hooks(),
-                                Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
-                                &crate::notify::GatePendingTooLongArgs {
-                                    step_id: &step.id,
-                                    step_name: &step.step_name,
-                                    workflow_run_id: &step.workflow_run_id,
-                                    workflow_name,
-                                    target_label: target_label.as_deref(),
-                                    pending_ms,
-                                    duration_ms: None,
-                                    repo_slug: rs,
-                                    branch: br,
-                                    repo_id: None,
-                                    worktree_id: None,
-                                },
-                            );
-                        }
-                    }
-                }
-
-                Ok::<_, conductor_core::error::ConductorError>((seen, init, wf_seen, wf_init))
-            })
-            .await;
-            match result {
-                Ok(Ok((new_seen, new_init, new_wf_seen, new_wf_init))) => {
-                    seen_agent_statuses = new_seen;
-                    agent_initialized = new_init;
-                    seen_workflow_statuses = new_wf_seen;
-                    workflow_initialized = new_wf_init;
-                }
-                Ok(Err(e)) => tracing::warn!("periodic reaper failed: {e}"),
-                Err(join_err) => tracing::warn!("periodic reaper panicked: {join_err}"),
-            }
-        }
-    });
+    // Every 30 seconds: reap orphaned runs and stale worktrees, and notify about ended runs.
+    reaper::spawn(state.clone());
 
     // Spawn a 2-second background poller that emits AgentStep SSE events for
     // each new agent_run_events row written by running CLI agents.
@@ -461,9 +255,13 @@ async fn serve(options: Options) -> Result<()> {
     // by other processes, fires their hooks and emits them on the EventBus (drives SSE). It
     // also emits an event when the milestone queue or a pool assignment changed, and starts the
     // process that serves runs waiting for a pool place when none is running.
+    //
+    // It has its own connection, kept between ticks: a hook of a trusted repo runs `git`, and
+    // the API must not wait for that on the shared one (#4305).
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut own_conn: Option<rusqlite::Connection> = None;
         let mut detector = crate::db_events::DbEventDetector::default();
         let mut queue_watcher = crate::db_events::QueueWatcher::default();
         let mut pool_keeper = crate::db_events::PoolKeeper::default();
@@ -477,17 +275,38 @@ async fn serve(options: Options) -> Result<()> {
         );
         loop {
             interval.tick().await;
-            let db = db_event_state.db.clone();
-            let events_bus = db_event_state.events.clone();
             let db_path = db_event_state.db_path.clone();
+            // `None` on the first tick, and after a tick that panicked. A failed open skips the
+            // tick and keeps what the detectors have seen.
+            let conn = match own_conn.take() {
+                Some(conn) => conn,
+                None => {
+                    let path = db_path.clone();
+                    let opened = tokio::task::spawn_blocking(move || {
+                        conductor_core::db::open_database(&path)
+                    })
+                    .await;
+                    match opened {
+                        Ok(Ok(conn)) => conn,
+                        Ok(Err(e)) => {
+                            tracing::warn!("db event detector can't open the database: {e}");
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!("db event detector panicked opening the database: {e}");
+                            continue;
+                        }
+                    }
+                }
+            };
+            let events_bus = db_event_state.events.clone();
             let cfg = db_event_state.config.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let conn = db.blocking_lock();
                 // Apply hook events that were spooled while the database was busy,
                 // so a drained PermissionRequest notifies on this same tick.
                 conductor_core::session::spool::drain_for_db(&conn, &db_path);
                 let now = chrono::Utc::now();
-                // Bounded by the small server per-tick byte budget: the shared connection is held here.
+                // Bounded by the small server per-tick byte budget, so the events below aren't late.
                 transcript_ingester.poll(&conn, now);
                 let cfg = cfg.blocking_read();
                 idle_notifier.poll(
@@ -508,6 +327,7 @@ async fn serve(options: Options) -> Result<()> {
                 let queue_res = queue_watcher.poll(&conn, &cfg);
                 let pool_res = pool_keeper.poll(&conn, &cfg, now);
                 (
+                    conn,
                     detector,
                     queue_watcher,
                     pool_keeper,
@@ -521,7 +341,8 @@ async fn serve(options: Options) -> Result<()> {
             })
             .await;
             match result {
-                Ok((d, q, k, p, n, t, res, queue_res, pool_res)) => {
+                Ok((c, d, q, k, p, n, t, res, queue_res, pool_res)) => {
+                    own_conn = Some(c);
                     detector = d;
                     queue_watcher = q;
                     pool_keeper = k;
