@@ -39,6 +39,15 @@ Before queuing, write and check each ticket against [Writing tickets the pipelin
    It prints `base: release/X.Y.Z (the milestone's release branch)` first. Without step 1's branch on origin it refuses, adds nothing and names the `git push` that cuts it; `--base <branch>` chooses another base. `--base main` is refused while the release branch exists, unless `--force-base`. Check `base_branch` in the result. An item queued against the wrong base can be taken out with `conductor queue remove` before its check or run starts, and added again.
 6. **Start the runner** (`conductor queue run`; it reports itself if it already runs), then watch with `conductor queue wait --repo conductor-ai --json`. Each ticket gets its ready check first: a ticket held as not ready lists its questions, answered with a comment on the issue.
 
+## Pairing with a runkon milestone
+
+A conductor milestone that uses unreleased runkon work is paired with the runkon milestone holding it, so that runkon publishes only what conductor has built and run. [`paired-release`](releasing.md#paired-release) checks the pairing first, and runkon's own release checks it again. Set it up when the milestones are planned:
+
+- **The `Pairs with` line.** The conductor milestone's description says `Pairs with runkon X.Y.Z-alpha`, with exactly that wording and the whole version. Without it both checks refuse.
+- **Every runkon issue is used.** Each issue in the runkon milestone, open or closed, blocks an issue in the paired conductor milestone, with GitHub's own "blocked by" link (step 2 above). An issue nobody here uses gets a conductor ticket that uses it, or moves to a later runkon milestone.
+- **`no-host-use`** is the label, on the runkon issue, for one that changes no published crate (CI, docs, release scripts). It needs no conductor issue.
+- **`allow_unvalidated`** is an input of `paired-release`: the numbers of runkon issues a person lets through this once, for example `--input allow_unvalidated="12 13"`. It excuses only those. An open issue in the conductor milestone, or an open PR into its release branch, still refuses the release.
+
 ## Changing a milestone
 
 A milestone's contents change as tickets are checked and split. Keep the version rule true while they do ([Choosing the version](#choosing-the-version)): a patch release takes fixes and small improvements, nothing that needs a migration or breaks something.
