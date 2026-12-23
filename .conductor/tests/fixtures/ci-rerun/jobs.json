@@ -1,0 +1,488 @@
+{
+  "jobs": [
+    {
+      "id": 158236978509,
+      "name": "Detect Changes",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:31:50Z",
+          "completed_at": "2026-12-23T02:31:52Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:31:52Z",
+          "completed_at": "2026-12-23T02:31:54Z"
+        },
+        {
+          "name": "Run dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:31:54Z",
+          "completed_at": "2026-12-23T02:31:55Z"
+        },
+        {
+          "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:31:55Z",
+          "completed_at": "2026-12-23T02:31:55Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:31:55Z",
+          "completed_at": "2026-12-23T02:31:55Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226510,
+      "name": "Test Build",
+      "status": "completed",
+      "conclusion": "failure",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:07Z",
+          "completed_at": "2026-12-23T02:32:10Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:10Z",
+          "completed_at": "2026-12-23T02:32:11Z"
+        },
+        {
+          "name": "Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:11Z",
+          "completed_at": "2026-12-23T02:32:20Z"
+        },
+        {
+          "name": "Run taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:20Z",
+          "completed_at": "2026-12-23T02:32:21Z"
+        },
+        {
+          "name": "cargo nextest archive (changed crates)",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-23T02:32:21Z",
+          "completed_at": "2026-12-23T02:35:22Z"
+        },
+        {
+          "name": "Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:35:22Z",
+          "completed_at": "2026-12-23T02:35:22Z"
+        },
+        {
+          "name": "Post Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:35:22Z",
+          "completed_at": "2026-12-23T02:35:22Z"
+        },
+        {
+          "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:35:22Z",
+          "completed_at": "2026-12-23T02:35:22Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:35:22Z",
+          "completed_at": "2026-12-23T02:35:22Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226547,
+      "name": "Format",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:07Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:09Z"
+        },
+        {
+          "name": "Run rustup component add rustfmt",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:09Z",
+          "completed_at": "2026-12-23T02:32:10Z"
+        },
+        {
+          "name": "Run cargo fmt --all --check",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:10Z",
+          "completed_at": "2026-12-23T02:32:16Z"
+        },
+        {
+          "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:16Z",
+          "completed_at": "2026-12-23T02:32:16Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:16Z",
+          "completed_at": "2026-12-23T02:32:16Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226568,
+      "name": "Pipeline Scripts",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:21Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Build conductor",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Install rustfmt",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Run taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Ensure sqlite3",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Run pipeline script tests (parallel, -j = nproc)",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Fetch the released pipeline base (smoke of the action)",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Check the fetched base",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:23Z",
+          "completed_at": "2026-12-23T02:32:23Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226612,
+      "name": "Clippy",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:09Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:09Z",
+          "completed_at": "2026-12-23T02:32:11Z"
+        },
+        {
+          "name": "Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:11Z",
+          "completed_at": "2026-12-23T02:32:17Z"
+        },
+        {
+          "name": "Run rustup component add clippy",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:17Z",
+          "completed_at": "2026-12-23T02:32:17Z"
+        },
+        {
+          "name": "Run cargo clippy --workspace --all-targets -- -D warnings",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:17Z",
+          "completed_at": "2026-12-23T02:33:46Z"
+        },
+        {
+          "name": "Post Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:33:46Z",
+          "completed_at": "2026-12-23T02:33:47Z"
+        },
+        {
+          "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:33:47Z",
+          "completed_at": "2026-12-23T02:33:47Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:33:47Z",
+          "completed_at": "2026-12-23T02:33:47Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226627,
+      "name": "Pipeline Base",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:06Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Build conductor",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Install rustfmt",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Ensure sqlite3",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run test-pipeline-base.sh with the nested base suite",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        }
+      ]
+    },
+    {
+      "id": 158237226721,
+      "name": "Validate Workflows",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:05Z",
+          "completed_at": "2026-12-23T02:32:06Z"
+        },
+        {
+          "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:06Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Run Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Validate workflows",
+          "status": "completed",
+          "conclusion": "skipped",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:32:08Z",
+          "completed_at": "2026-12-23T02:32:08Z"
+        }
+      ]
+    },
+    {
+      "id": 158237228829,
+      "name": "Schema Diagram Count",
+      "status": "completed",
+      "conclusion": "skipped",
+      "steps": []
+    },
+    {
+      "id": 158237228918,
+      "name": "Schema Diagram Sync",
+      "status": "completed",
+      "conclusion": "skipped",
+      "steps": []
+    },
+    {
+      "id": 158239066989,
+      "name": "Test",
+      "status": "completed",
+      "conclusion": "failure",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:35:36Z",
+          "completed_at": "2026-12-23T02:35:36Z"
+        },
+        {
+          "name": "Both halves passed or were skipped",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-23T02:35:36Z",
+          "completed_at": "2026-12-23T02:35:38Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-23T02:35:38Z",
+          "completed_at": "2026-12-23T02:35:38Z"
+        }
+      ]
+    },
+    {
+      "id": 158239069130,
+      "name": "Test (${{ matrix.partition }}/2)",
+      "status": "completed",
+      "conclusion": "skipped",
+      "steps": []
+    }
+  ]
+}
