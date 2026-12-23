@@ -376,14 +376,16 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
     })))
 }
 
+/// `+status`: the unary `+` keeps SQLite off the status index, which would read every completed
+/// step in the database (#4339).
+const RECORDED_SQL: &str = "SELECT markers_out FROM workflow_run_steps \
+     WHERE workflow_run_id = :run AND step_name = :step AND position > :pos \
+       AND role = :role AND +status = 'completed' \
+       AND datetime(started_at) >= datetime(:since)";
+
 /// Did the run post this acceptance on the PR?
 fn recorded(conn: &Connection, gate: &GateRow) -> Result<bool> {
-    let mut stmt = conn.prepare(
-        "SELECT markers_out FROM workflow_run_steps \
-         WHERE workflow_run_id = :run AND step_name = :step AND position > :pos \
-           AND role = :role AND status = 'completed' \
-           AND datetime(started_at) >= datetime(:since)",
-    )?;
+    let mut stmt = conn.prepare(RECORDED_SQL)?;
     let rows = stmt.query_map(
         named_params! {
             ":run": gate.run_id,
@@ -1067,5 +1069,10 @@ mod tests {
             is_refused(acceptance_in_tree(&conn, "nope").unwrap(), false),
             NO_GATE
         );
+    }
+
+    #[test]
+    fn the_record_step_is_looked_up_by_run() {
+        crate::test_helpers::assert_steps_looked_up_by_run(&setup_db(), RECORDED_SQL);
     }
 }

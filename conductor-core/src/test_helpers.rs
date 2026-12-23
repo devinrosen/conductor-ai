@@ -356,6 +356,33 @@ pub fn setup_db() -> Connection {
     conn
 }
 
+/// Asserts that `sql` looks up `workflow_run_steps` by run and not by status, on a database
+/// without statistics, as conductor's are (#4339). The parameters of `sql` stay unbound: the plan
+/// doesn't depend on them.
+pub fn assert_steps_looked_up_by_run(conn: &Connection, sql: &str) {
+    let has_statistics: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!has_statistics, "the database has statistics");
+
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let plan: Vec<String> = stmt
+        .raw_query()
+        .mapped(|r| r.get(3))
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let uses = |index: &str| plan.iter().any(|l| l.contains(index));
+    assert!(uses("idx_workflow_run_steps_run "), "{sql}: {plan:?}");
+    assert!(
+        !uses("idx_workflow_run_steps_status_gate"),
+        "{sql}: {plan:?}"
+    );
+}
+
 /// runkon's wake counter (`runkon_wake`), which a write raises when it can let queue work start.
 pub fn wake_count(conn: &Connection) -> i64 {
     conn.query_row("SELECT count FROM runkon_wake WHERE id = 1", [], |r| {
