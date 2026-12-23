@@ -20,7 +20,7 @@ use crate::workflow::estimation::{
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
 use crate::workflow::run_figures::{
-    current_figures_sql, fill_waits_so_far, load_run_waits, RANKED_RUN_STATUSES,
+    current_figures_sql, fill_waits_so_far, load_run_waits, waits_of, RANKED_RUN_STATUSES,
 };
 use crate::workflow::working_time::working_ms;
 use rusqlite::Connection;
@@ -1652,7 +1652,7 @@ pub fn get_completed_run_timelines(
     Ok(runs
         .iter()
         .map(|run| {
-            let waits = waits.get(&run.id).map(Vec::as_slice).unwrap_or_default();
+            let waits = waits_of(&waits, &run.id);
             let offset_ms = |to| working_ms(Interval::new(run.started, to), waits);
             CompletedRunTimeline {
                 ended_ms: offset_ms(run.ended),

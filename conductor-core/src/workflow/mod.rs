@@ -166,7 +166,7 @@ pub use output_excerpt::{
     step_gave_up_on_transient, step_has_output_error, step_output_error_excerpt,
     GH_RETRY_GAVE_UP_MARKER, STDERR_EXCERPT_LINES,
 };
-pub use run_figures::load_run_waits;
+pub use run_figures::{load_run_waits, load_run_waits_or_none, waits_of};
 pub use runkon_flow::traits::persistence::{
     FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
     StepUpdate, WorkflowPersistence,

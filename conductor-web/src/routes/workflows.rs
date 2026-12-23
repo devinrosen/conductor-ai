@@ -571,12 +571,11 @@ pub async fn list_all_workflow_runs_handler(
     let no_history = WorkflowHistory::default();
     // The waits don't count in the time a run has spent so far. The estimates do without them
     // rather than fail the list.
-    let waits_by_run =
-        conductor_core::workflow::load_run_waits(&db, &active_run_ids, chrono::Utc::now())
-            .unwrap_or_else(|e| {
-                tracing::warn!("load_run_waits failed: {e}");
-                HashMap::new()
-            });
+    let waits_by_run = conductor_core::workflow::load_run_waits_or_none(
+        &db,
+        &active_run_ids,
+        chrono::Utc::now(),
+    );
 
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
@@ -648,10 +647,7 @@ pub async fn list_all_workflow_runs_handler(
                     &run_steps,
                     plan_estimates.get(&run.id).copied(),
                     &run.started_at,
-                    waits_by_run
-                        .get(&run.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
+                    conductor_core::workflow::waits_of(&waits_by_run, &run.id),
                 );
                 let step_ests = history.step_estimates();
                 (

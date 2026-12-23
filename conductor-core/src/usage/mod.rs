@@ -45,13 +45,24 @@ pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-/// The value at the position of the shared median ([`runkon_stats::median`], which takes whole
-/// numbers): the lower middle one for an even count. `None` when there are no values.
-fn middle_value(mut values: Vec<f64>) -> Option<f64> {
-    values.sort_by(f64::total_cmp);
-    let positions: Vec<i64> = (0..).take(values.len()).collect();
-    let middle = usize::try_from(runkon_stats::median(&positions)?).ok()?;
-    values.get(middle).copied()
+/// The shared median ([`runkon_stats::median`], which takes whole numbers) of decimal values.
+/// Each value goes in as the whole number that orders the same way (the bit pattern of
+/// [`f64::total_cmp`]) and the median comes back out as that value unchanged, so nothing is
+/// rounded and the rule (the lower middle one for an even count) stays runkon's. `None` when
+/// there are no values.
+fn middle_value(values: Vec<f64>) -> Option<f64> {
+    // Flipping the low bits of a negative number's pattern makes whole-number order match
+    // `f64::total_cmp`; flipping again gives the value back.
+    fn order_key(bits: i64) -> i64 {
+        bits ^ (((bits >> 63) as u64) >> 1) as i64
+    }
+    let mut keys: Vec<i64> = values
+        .into_iter()
+        .map(|v| order_key(v.to_bits() as i64))
+        .collect();
+    keys.sort_unstable();
+    let key = runkon_stats::median(&keys)?;
+    Some(f64::from_bits(order_key(key) as u64))
 }
 
 /// A reading less than this many seconds after a run's newest row updates that
@@ -431,6 +442,15 @@ pub fn render_usage_text(report: &UsageReport, now: DateTime<Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn middle_value_is_the_shared_median_without_rounding() {
+        assert_eq!(super::middle_value(vec![]), None);
+        assert_eq!(super::middle_value(vec![0.3]), Some(0.3));
+        assert_eq!(super::middle_value(vec![0.9, 0.1, 0.5]), Some(0.5));
+        assert_eq!(super::middle_value(vec![0.4, 0.1, 0.3, 0.2]), Some(0.2));
+        assert_eq!(super::middle_value(vec![-1.5, 2.5, -0.5]), Some(-0.5));
+    }
+
     use super::*;
     use crate::test_helpers::create_test_conn_fk_off as create_test_conn;
     use serde_json::json;

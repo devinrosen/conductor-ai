@@ -532,6 +532,24 @@ pub fn load_run_waits(
         .collect())
 }
 
+/// [`load_run_waits`] for a caller that must not fail on it: an error is logged and the result
+/// is no waits at all, so the figures are worked out without them.
+pub fn load_run_waits_or_none(
+    conn: &Connection,
+    run_ids: &[&str],
+    now: DateTime<Utc>,
+) -> HashMap<String, Vec<Interval>> {
+    load_run_waits(conn, run_ids, now).unwrap_or_else(|e| {
+        tracing::warn!("load_run_waits failed: {e}");
+        HashMap::new()
+    })
+}
+
+/// The waits of `run_id` in a map from [`load_run_waits`]: none when it has no entry.
+pub fn waits_of<'a>(waits: &'a HashMap<String, Vec<Interval>>, run_id: &str) -> &'a [Interval] {
+    waits.get(run_id).map(Vec::as_slice).unwrap_or_default()
+}
+
 /// Set `waits_so_far` on the runs that are in progress, with one query for all of them. An error
 /// is logged and leaves the fields empty, because they must never fail a run lookup.
 pub(super) fn fill_waits_so_far(conn: &Connection, runs: &mut [ConductorWorkflowRun]) {
@@ -637,6 +655,24 @@ fn rank_among<T: PartialOrd>(value: T, others: &[T]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_of_is_the_runs_waits_or_none() {
+        let wait = Interval::new(
+            DateTime::from_timestamp(1_796_200_000, 0).unwrap(),
+            DateTime::from_timestamp(1_796_200_060, 0).unwrap(),
+        );
+        let map = HashMap::from([("r1".to_string(), vec![wait])]);
+        assert_eq!(waits_of(&map, "r1"), &[wait]);
+        assert!(waits_of(&map, "r2").is_empty());
+    }
+
+    #[test]
+    fn load_run_waits_or_none_is_empty_when_the_load_fails() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // No tables: the query fails and the result is no waits.
+        assert!(load_run_waits_or_none(&conn, &["r1"], Utc::now()).is_empty());
+    }
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step, setup_db};
     use crate::workflow::types::RunFigures;
     use crate::workflow::{
