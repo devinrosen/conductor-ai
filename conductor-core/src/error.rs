@@ -147,6 +147,10 @@ pub enum ConductorError {
     #[error("{}", .0.message)]
     QueueRetryRefused(Box<crate::queue::RetryRefusal>),
 
+    /// The server's service couldn't be installed, restarted or read (#4325).
+    #[error("{0}")]
+    Service(String),
+
     #[error("notification error: {0}")]
     Notification(String),
 
@@ -229,6 +233,7 @@ impl ConductorError {
             Self::Git(_) => 30,
             Self::GhCli(_) => 31,
             Self::TicketSync(_) => 32,
+            Self::Service(_) => 34,
             Self::Config(_) => 40,
             Self::AgentConfig(_) => 41,
             Self::Schema(_) => 42,
@@ -282,6 +287,7 @@ mod tests {
             ConductorError::Git(SubprocessFailure::from_message("git", "err".into())),
             ConductorError::GhCli(SubprocessFailure::from_message("gh", "err".into())),
             ConductorError::TicketSync("sync".into()),
+            ConductorError::Service("service".into()),
             ConductorError::Config("cfg".into()),
             ConductorError::AgentConfig("acfg".into()),
             ConductorError::Schema("schema".into()),

@@ -111,7 +111,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: SessionCommands,
     },
-    /// The API server behind the iPhone app: run it, or print its token
+    /// The API server behind the iPhone app: run it, install it as a service, or print its token
     Server {
         #[command(subcommand)]
         command: ServerCommands,
@@ -155,13 +155,52 @@ pub enum GithubCommands {
 
 #[derive(Subcommand)]
 pub enum ServerCommands {
-    /// Serve the API in the foreground on CONDUCTOR_HOST:CONDUCTOR_PORT (127.0.0.1:3000 by
-    /// default)
+    /// Serve the API in the foreground, on 127.0.0.1:3000 by default
     Run {
+        /// IP address to bind. Wins over CONDUCTOR_HOST [default: 127.0.0.1]
+        #[arg(long, value_name = "IP")]
+        host: Option<std::net::IpAddr>,
+        /// Port to listen on. Wins over CONDUCTOR_PORT [default: 3000]
+        #[arg(long)]
+        port: Option<u16>,
         /// Start with a server token on a non-loopback address without a TLS terminator
         #[arg(long)]
         allow_plain_http: bool,
     },
+    /// Run the server as a launchd user agent: now, at every login, and again when it exits
+    /// (macOS)
+    ///
+    /// Writes ~/Library/LaunchAgents/com.devinrosen.conductor-server.plist, starts the agent and
+    /// waits until it answers /health. It replaces an agent with that name, also one set up by
+    /// hand, and refuses while another conductor server runs.
+    ///
+    /// The agent stores the options, a PATH with gh, git, claude and tmux, and CONDUCTOR_HOME when
+    /// it is set, but no other variable. Installing again without the options goes back to the
+    /// defaults. The server's token stays in its file (`conductor server token`).
+    ///
+    /// The agent runs only while you are logged in on the Mac.
+    Install {
+        /// IP address to bind [default: 127.0.0.1]
+        #[arg(long, value_name = "IP")]
+        host: Option<std::net::IpAddr>,
+        /// Port to listen on [default: 3000]
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        /// Start with a server token on a non-loopback address without a TLS terminator
+        #[arg(long)]
+        allow_plain_http: bool,
+    },
+    /// Stop the launchd agent and remove it. The log and the token stay
+    Uninstall,
+    /// Show whether the launchd agent is installed and running, its address, build and log
+    Status {
+        /// Print the status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the launchd agent, and wait up to 30 seconds until the new server answers
+    /// /health. When it doesn't, this fails with the end of its log
+    Restart,
     /// Print the server's API token, creating it (~/.conductor/server-token, mode 0600) on first
     /// use. The server requires it as a bearer token on every route but /health
     Token {
@@ -1565,12 +1604,42 @@ mod tests {
         }
     }
 
+    fn server_command(args: &[&str]) -> Result<ServerCommands, clap::Error> {
+        let argv = ["conductor", "server"].iter().chain(args);
+        match Cli::try_parse_from(argv)?.command {
+            Commands::Server { command } => Ok(command),
+            _ => panic!("expected server"),
+        }
+    }
+
+    #[test]
+    fn server_run_and_install_take_an_address() {
+        let given = ["--host", "::1", "--port", "4000"];
+        for name in ["run", "install"] {
+            let args: Vec<&str> = std::iter::once(name).chain(given).collect();
+            let (host, port) = match server_command(&args).unwrap() {
+                ServerCommands::Run { host, port, .. } => (host, port),
+                ServerCommands::Install { host, port, .. } => (host, port),
+                _ => panic!("expected {name}"),
+            };
+            assert_eq!(host, Some("::1".parse().unwrap()), "{name}");
+            assert_eq!(port, Some(4000), "{name}");
+            assert!(server_command(&[name, "--host", "localhost"]).is_err());
+        }
+        // A free port is a new one at every start, which no client could find.
+        assert!(server_command(&["run", "--port", "0"]).is_ok());
+        assert!(server_command(&["install", "--port", "0"]).is_err());
+    }
+
     /// The `--allow-plain-http` of `conductor server run` with `args`.
     fn server_run_args(args: &[&str]) -> Result<bool, clap::Error> {
         let argv = ["conductor", "server", "run"].iter().chain(args);
         match Cli::try_parse_from(argv)?.command {
             Commands::Server {
-                command: ServerCommands::Run { allow_plain_http },
+                command:
+                    ServerCommands::Run {
+                        allow_plain_http, ..
+                    },
             } => Ok(allow_plain_http),
             _ => panic!("expected server run"),
         }
