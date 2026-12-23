@@ -80,7 +80,10 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketInput, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
-use crate::workflow::{DelayLevel, LimitSource, StepDelay, WaitGateSummary, WorkflowRunStatus};
+use crate::workflow::step_delay::RunningStep;
+use crate::workflow::{
+    DelayLevel, LimitSource, StepDelay, StepProgress, WaitGateSummary, WorkflowRunStatus,
+};
 
 pub mod after;
 pub mod already_fixed;
@@ -1415,6 +1418,10 @@ pub struct QueueStatusItem {
     /// item, or `running` on a `gated` item whose gate was answered, means the runner hasn't
     /// recorded what the run did yet.
     pub run_status: Option<WorkflowRunStatus>,
+    /// The step at work in the item's own run (`active_run_id`) or a run below it (#4123); `null`
+    /// when none is, such as at a gate or while the run waits for a place in a pool. Of several at
+    /// once, one that reported progress goes first, then the latest started.
+    pub running_step: Option<QueueStatusRunningStep>,
     /// The step of the item's run, or of a run below it, that takes longer than usual in its repo
     /// (#4003); the worst one when there are several, `null` when there is none. `state` and
     /// `needs_person` don't change for it.
@@ -1546,13 +1553,35 @@ pub struct QueueStatusSlot {
     pub answered_gate: Option<String>,
 }
 
+/// The step that an item's run is at (#4123).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusRunningStep {
+    /// The run that has the step (a child's, maybe).
+    pub run_id: String,
+    /// That run's workflow.
+    pub workflow: String,
+    pub step_id: String,
+    pub step_name: String,
+    /// `script`, or `actor` or `reviewer` for an agent.
+    pub role: String,
+    pub started_at: String,
+    /// What a script says it is doing, such as `UI tests`, 43 of 74. `null` for an agent, and for
+    /// a script that reports nothing. For display only.
+    pub progress: Option<StepProgress>,
+    /// When a script last printed something; `null` for an agent.
+    pub last_output_at: Option<String>,
+}
+
 /// A running step that is past its limit, also in `queue wait` (#4003). Time the step waited for
 /// a place in a pool, a usage limit or a person doesn't count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusDelay {
-    /// `slow` is past its limit. `stalled` is an agent step that has also made no progress for
-    /// `[queue] stall_floor_minutes`; a script step is never `stalled`.
+    /// `slow` is past its limit. `stalled` is a step that has also made no progress for
+    /// `[queue] stall_floor_minutes`: an agent without an event or a line in its log, or a script
+    /// that reported progress and printed nothing since. A script that never reported progress is
+    /// only ever `slow`.
     pub level: DelayLevel,
     /// The run that has the step (a child's, maybe).
     pub run_id: String,
@@ -1572,8 +1601,8 @@ pub struct QueueStatusDelay {
     pub p95_secs: Option<i64>,
     /// How many runs `limit_source` had; for the default, the too few in all repos.
     pub samples: usize,
-    /// When the agent last made progress: an event or a line in its log. `null` for a script,
-    /// whose output shows only when it ends.
+    /// When the step last made progress: an agent's event or a line in its log, or the last output
+    /// of a script that reported progress. `null` for any other script.
     pub last_change_at: Option<String>,
     /// How long ago that was, leaving out time the machine slept just before now.
     pub last_change_secs: Option<i64>,
@@ -1614,6 +1643,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             wait,
             run_status,
             delayed_step,
+            running_step,
             // Shown in `display.detail`.
             waiting_external: _,
         } = e;
@@ -1686,6 +1716,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             merge_run_id,
             prepare_run_id,
             run_status: run_status.clone(),
+            running_step: running_step.as_ref().map(QueueStatusRunningStep::from),
             delayed_step: delayed_step.as_ref().map(QueueStatusDelay::from),
             sign_off,
             parked_from,
@@ -1793,6 +1824,33 @@ impl From<&WaitingForSlot> for QueueStatusSlot {
             pool,
             step,
             answered_gate,
+        }
+    }
+}
+
+impl From<&RunningStep> for QueueStatusRunningStep {
+    fn from(s: &RunningStep) -> Self {
+        let RunningStep {
+            id,
+            run_id,
+            workflow,
+            repo: _,
+            name,
+            role,
+            started_at,
+            child_run_id: _,
+            progress,
+            last_output_at,
+        } = s.clone();
+        QueueStatusRunningStep {
+            run_id,
+            workflow,
+            step_id: id,
+            step_name: name,
+            role,
+            started_at,
+            progress,
+            last_output_at,
         }
     }
 }

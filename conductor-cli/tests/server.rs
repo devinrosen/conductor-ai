@@ -3,29 +3,16 @@
 //! answers, the token file of an older conductor moving over, the rotation of the service's log, and
 //! the service commands against a fake `launchctl`.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 mod common;
+use common::server::{fetch, get, start_server, status_of, Running, TIMEOUT};
 use common::{apply_fixed_env, conductor_cmd};
 
 conductor_core::isolate_test_home!();
-
-/// How long a server may take to refuse a start, or to answer after one.
-const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A started process, killed when the test is done with it, however it ends.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// Start `conductor server run` in `home` with `env`, which has to fail. Returns what it says.
 fn refused_start(home: &Path, env: &[(&str, &str)]) -> String {
@@ -70,34 +57,6 @@ fn put_token(home: &Path, name: &str, token: &str) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     path
-}
-
-/// `GET path` with `token`: a reader of the response's status line and what follows it.
-fn get(port: u16, path: &str, token: Option<&str>) -> std::io::Result<BufReader<TcpStream>> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n"
-    )?;
-    Ok(BufReader::new(stream))
-}
-
-/// The status code of `GET path`, and everything after the status line.
-fn fetch(port: u16, path: &str, token: Option<&str>) -> (String, String) {
-    let mut reader = get(port, path, token).unwrap();
-    let status = status_of(&mut reader);
-    let mut rest = String::new();
-    reader.read_to_string(&mut rest).unwrap();
-    (status, rest)
-}
-
-/// The status code on the response's first line.
-fn status_of(reader: &mut impl BufRead) -> String {
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    line.split(' ').nth(1).unwrap_or_default().to_string()
 }
 
 #[test]
@@ -226,36 +185,9 @@ fn server_token_warns_about_an_old_token_file_beside_the_new_one() {
 #[test]
 fn server_run_answers_with_the_token_of_an_older_conductor() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.toml"),
-        "[server]\ntailscale_hosts = false\n",
-    )
-    .unwrap();
     let old = put_token(home.path(), "web-token", "paired");
 
-    // Free when asked; the server binds it a moment later.
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let child = conductor_cmd(home.path())
-        .args(["server", "run"])
-        .env("CONDUCTOR_PORT", port.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start conductor server run");
-    let mut running = Running(child);
-    let deadline = Instant::now() + TIMEOUT;
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if let Some(status) = running.0.try_wait().unwrap() {
-            panic!("conductor server run exited: {status}");
-        }
-        assert!(Instant::now() < deadline, "the server doesn't listen");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (running, port) = start_server(home.path());
 
     let (status, health) = fetch(port, "/health", None);
     assert_eq!(status, "200", "{health}");
@@ -444,7 +376,7 @@ fn the_service_is_installed_restarted_and_removed() {
     assert_eq!(status()["installed"], false);
     assert!(run(&["uninstall"]).contains("isn't installed"));
 
-    let port = TcpListener::bind(("127.0.0.1", 0))
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
         .unwrap()
         .local_addr()
         .unwrap()

@@ -1,3 +1,4 @@
+use conductor_core::workflow::StepProgress;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -30,6 +31,16 @@ pub enum ConductorEvent {
         run_id: String,
         step_id: String,
         status: String,
+    },
+    /// A running script step reported other progress (#4123), at most once every 2 seconds for a
+    /// step.
+    #[serde(rename = "workflow_step_progress")]
+    WorkflowStepProgress {
+        run_id: String,
+        step_id: String,
+        step_name: String,
+        progress: StepProgress,
+        last_output_at: Option<String>,
     },
     #[serde(rename = "workflow_gate_waiting")]
     WorkflowGateWaiting {
@@ -64,6 +75,7 @@ impl ConductorEvent {
             Self::FeedbackSubmitted { .. } => "feedback_submitted",
             Self::WorkflowRunStatusChanged { .. } => "workflow_run_status_changed",
             Self::WorkflowStepStatusChanged { .. } => "workflow_step_status_changed",
+            Self::WorkflowStepProgress { .. } => "workflow_step_progress",
             Self::WorkflowGateWaiting { .. } => "workflow_gate_waiting",
             Self::AgentStep { .. } => "agent_step",
             Self::QueueChanged {} => "queue_changed",
@@ -163,6 +175,26 @@ mod tests {
                 json!({"run_id": "r", "step_id": "s", "status": "failed"}),
             ),
             (
+                ConductorEvent::WorkflowStepProgress {
+                    run_id: "r".into(),
+                    step_id: "s".into(),
+                    step_name: "verify".into(),
+                    progress: StepProgress {
+                        doing: "UI tests".into(),
+                        done: Some(43),
+                        total: Some(74),
+                    },
+                    last_output_at: Some("2026-12-23T12:00:00Z".into()),
+                },
+                json!({
+                    "run_id": "r",
+                    "step_id": "s",
+                    "step_name": "verify",
+                    "progress": {"doing": "UI tests", "done": 43, "total": 74},
+                    "last_output_at": "2026-12-23T12:00:00Z",
+                }),
+            ),
+            (
                 ConductorEvent::WorkflowGateWaiting {
                     run_id: "r".into(),
                     step_id: "s".into(),
@@ -231,6 +263,16 @@ mod tests {
                     status: "".into(),
                 },
                 "workflow_step_status_changed",
+            ),
+            (
+                ConductorEvent::WorkflowStepProgress {
+                    run_id: "".into(),
+                    step_id: "".into(),
+                    step_name: "".into(),
+                    progress: StepProgress::default(),
+                    last_output_at: None,
+                },
+                "workflow_step_progress",
             ),
             (
                 ConductorEvent::WorkflowGateWaiting {

@@ -1083,6 +1083,7 @@ mod tests {
             wait: None,
             run_status: None,
             delayed_step: None,
+            running_step: None,
             waiting_external: None,
         })
     }
@@ -1216,7 +1217,7 @@ mod tests {
 
     #[test]
     fn status_text_shows_a_slow_and_a_stalled_step() {
-        use conductor_core::workflow::step_delay::LastChange;
+        use conductor_core::workflow::step_delay::{ChangeKind, LastChange};
         use conductor_core::workflow::{DelayLevel, LimitSource, StepDelay, StepLimit};
 
         let mut e = entry(QueueState::Running, None);
@@ -1239,6 +1240,7 @@ mod tests {
                 floored: false,
             },
             last_change: Some(LastChange {
+                kind: ChangeKind::Agent,
                 at: Utc::now(),
                 age_ms: 14 * 60_000,
             }),

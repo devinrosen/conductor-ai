@@ -54,6 +54,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "pending",
@@ -146,6 +147,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "pending",
@@ -261,6 +263,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "ready",
@@ -355,6 +358,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "ready",
@@ -444,6 +448,7 @@
           "<run alpha#5>"
         ],
         "run_status": "running",
+        "running_step": null,
         "sign_off": null,
         "stage": "running",
         "state": "running",
@@ -558,6 +563,7 @@
           "<run alpha#6>"
         ],
         "run_status": "waiting",
+        "running_step": null,
         "sign_off": null,
         "stage": "needs_you",
         "state": "gated",
@@ -705,6 +711,7 @@
           "<run alpha#7>"
         ],
         "run_status": "waiting",
+        "running_step": null,
         "sign_off": null,
         "stage": "running",
         "state": "running",
@@ -804,6 +811,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "approved",
         "state": "approved",
@@ -896,6 +904,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": "given",
         "stage": "approved",
         "state": "approved",
@@ -1001,6 +1010,7 @@
           "<merge run alpha#10>"
         ],
         "run_status": "running",
+        "running_step": null,
         "sign_off": null,
         "stage": "merging",
         "state": "merging",
@@ -1117,6 +1127,7 @@
           "<merge run alpha#11>"
         ],
         "run_status": "waiting",
+        "running_step": null,
         "sign_off": null,
         "stage": "needs_you",
         "state": "merging",
@@ -1300,6 +1311,7 @@
           "<run alpha#14>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "failed",
         "state": "parked",
@@ -1478,6 +1490,7 @@
           "<merge run alpha#15>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "failed",
         "state": "parked",
@@ -1636,6 +1649,7 @@
           "<merge run alpha#16>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": "needed",
         "stage": "needs_you",
         "state": "parked",
@@ -1772,6 +1786,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "parked",
@@ -1906,6 +1921,7 @@
           "<run alpha#18>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "needs_you",
         "state": "parked",
@@ -2093,6 +2109,7 @@
         },
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "needs_you",
         "state": "parked",
@@ -2238,6 +2255,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "approved",
         "state": "parked",
@@ -2375,6 +2393,7 @@
           "<run alpha#21>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "failed",
         "state": "parked",
@@ -2525,6 +2544,7 @@
           "<run alpha#22>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "pending",
@@ -2657,6 +2677,7 @@
           "<run beta#1>"
         ],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "failed",
         "state": "parked",
@@ -2794,6 +2815,7 @@
           "<run gamma#1>"
         ],
         "run_status": "running",
+        "running_step": null,
         "sign_off": null,
         "stage": "running",
         "state": "running",
@@ -2884,6 +2906,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "pending",
@@ -2985,6 +3008,7 @@
         "retry": null,
         "run_ids": [],
         "run_status": null,
+        "running_step": null,
         "sign_off": null,
         "stage": "queued",
         "state": "parked",
@@ -3091,6 +3115,16 @@
           "<run epsilon#1>"
         ],
         "run_status": "running",
+        "running_step": {
+          "last_output_at": null,
+          "progress": null,
+          "role": "script",
+          "run_id": "<run epsilon#1>",
+          "started_at": "<time>",
+          "step_id": "<slow step epsilon#1>",
+          "step_name": "verify",
+          "workflow": "ticket-to-pr"
+        },
         "sign_off": null,
         "stage": "running",
         "state": "running",

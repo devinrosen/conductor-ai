@@ -469,13 +469,17 @@ impl ActiveStepPools {
     }
 
     /// `active_step: <name> (pool: <pool>)` for each running or waiting step of `run_id`, with
-    /// `none` for a step in no pool.
+    /// `none` for a step in no pool, and `, progress: <line>` for a script that reports it (#4123).
     pub(crate) fn lines(&self, conn: &rusqlite::Connection, run_id: &str) -> String {
         let steps = self.steps.get(run_id).into_iter().flatten();
         steps
             .map(|step| {
                 let pool = step_pool_name(conn, self.pools.as_ref(), step);
-                format!("active_step: {} (pool: {pool})\n", step.step_name)
+                let progress =
+                    conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
+                        .map(|line| format!(", progress: {line}"))
+                        .unwrap_or_default();
+                format!("active_step: {} (pool: {pool}{progress})\n", step.step_name)
             })
             .collect()
     }
@@ -662,6 +666,10 @@ fn format_run_detail(
         if is_active_step(step) {
             let pool = step_pool_name(conn, pools.as_ref(), step);
             out.push_str(&format!("    pool: {pool}\n"));
+        }
+        if let Some(line) = conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
+        {
+            out.push_str(&format!("    progress: {line}\n"));
         }
         // Reads the step's log, so only for running agent steps.
         if let Some(progress) =

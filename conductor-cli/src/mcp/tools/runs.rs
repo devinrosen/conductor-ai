@@ -2891,5 +2891,22 @@ mod tests {
         let text = result_text(&detail);
         assert!(text.contains("  lint [running]"), "{text}");
         assert!(text.contains("\n    pool: none\n"), "{text}");
+        assert!(!text.contains("progress:"), "{text}");
+
+        // Once the script reports progress, both show it (#4123).
+        conn.execute(
+            "UPDATE workflow_run_steps SET last_output_at = '2026-12-23T12:00:00Z', \
+             progress = '{\"doing\":\"UI tests\",\"done\":43,\"total\":74}' WHERE id = ?1",
+            [&step],
+        )
+        .unwrap();
+        let line = "progress: UI tests · 43 of 74 (last output ";
+        let text = result_text(&tool_get_run(&conductor, &args));
+        assert!(text.contains(&format!("\n    {line}")), "{text}");
+        let text = result_text(&tool_list_runs(&conductor, &serde_json::Map::new()));
+        assert!(
+            text.contains(&format!("active_step: lint (pool: none, {line}")),
+            "{text}"
+        );
     }
 }
