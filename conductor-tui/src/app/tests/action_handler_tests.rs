@@ -3757,3 +3757,156 @@ fn refresh_without_run_steps_keeps_cache() {
     )));
     assert!(app.state.data.workflow_run_steps.contains_key("run-1"));
 }
+
+// ── redraws on ticks and resizes (#4319) ──────────────────────────────
+
+/// Make the last redraw look `secs` seconds old.
+fn backdate_last_redraw(app: &mut App, secs: u64) {
+    app.last_redraw_at = std::time::Instant::now() - std::time::Duration::from_secs(secs);
+}
+
+#[test]
+fn tick_with_nothing_time_dependent_asks_for_no_redraw() {
+    let mut app = make_app();
+    assert!(!app.update(Action::Tick));
+    backdate_last_redraw(&mut app, 120);
+    assert!(!app.update(Action::Tick));
+}
+
+#[test]
+fn tick_redraws_a_running_agents_elapsed_time_once_per_interval() {
+    let mut app = app_with_latest_run(conductor_core::agent::AgentRunStatus::Running, "claude");
+    app.state.view = View::WorktreeDetail;
+    backdate_last_redraw(&mut app, 1);
+    assert!(app.update(Action::Tick));
+    // That redraw restarted the interval.
+    assert!(!app.update(Action::Tick));
+}
+
+#[test]
+fn any_redraw_restarts_the_clock_interval() {
+    let mut app = app_with_latest_run(conductor_core::agent::AgentRunStatus::Running, "claude");
+    app.state.view = View::WorktreeDetail;
+    backdate_last_redraw(&mut app, 1);
+    assert!(app.update(Action::Resize));
+    assert!(!app.update(Action::Tick));
+}
+
+#[test]
+fn tick_redraws_for_a_status_message_only_when_it_expires() {
+    let mut app = make_app();
+    app.state.status_message = Some("hello".into());
+    app.state.status_message_at = Some(std::time::Instant::now());
+    backdate_last_redraw(&mut app, 120);
+    assert!(!app.update(Action::Tick));
+    assert_eq!(app.state.status_message.as_deref(), Some("hello"));
+
+    app.state.status_message_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+    assert!(app.update(Action::Tick));
+    assert!(app.state.status_message.is_none());
+    assert!(!app.update(Action::Tick));
+}
+
+#[test]
+fn tick_does_not_redraw_a_static_progress_modal() {
+    let mut app = make_app();
+    app.state.modal = Modal::Progress {
+        message: "Pushing branch…".into(),
+    };
+    backdate_last_redraw(&mut app, 120);
+    assert!(!app.update(Action::Tick));
+}
+
+#[test]
+fn resize_asks_for_a_redraw() {
+    let mut app = make_app();
+    assert!(app.update(Action::Resize));
+}
+
+// What `clock_redraw_interval` finds on each screen.
+
+fn needs_you_row() -> crate::state::NeedsYouRow {
+    crate::state::NeedsYouRow {
+        label: "gate",
+        subject: "repo#1".into(),
+        asks: "approve".into(),
+        claim_note: None,
+        since: "2026-01-01T00:00:00Z".into(),
+        target: crate::state::NeedsYouTarget::Failed("not looked up".into()),
+    }
+}
+
+#[test]
+fn clock_redraw_interval_is_none_for_a_default_state() {
+    assert_eq!(make_app().state.clock_redraw_interval(), None);
+}
+
+#[test]
+fn clock_redraw_interval_is_seconds_only_for_a_running_agent_on_worktree_detail() {
+    use conductor_core::agent::AgentRunStatus;
+    let mut app = app_with_latest_run(AgentRunStatus::Running, "claude");
+    app.state.view = View::WorktreeDetail;
+    // The shorter interval wins over the Needs you rows beside it.
+    app.state.needs_you.rows.push(needs_you_row());
+    assert_eq!(
+        app.state.clock_redraw_interval(),
+        Some(crate::state::SECONDS_TEXT_REDRAW)
+    );
+
+    app.state.needs_you.rows.clear();
+    app.state.view = View::Dashboard;
+    assert_eq!(app.state.clock_redraw_interval(), None);
+
+    for status in [AgentRunStatus::Completed, AgentRunStatus::Idle] {
+        let mut app = app_with_latest_run(status, "claude");
+        app.state.view = View::WorktreeDetail;
+        assert_eq!(app.state.clock_redraw_interval(), None, "{status}");
+    }
+}
+
+#[test]
+fn clock_redraw_interval_is_minutes_for_visible_needs_you_rows() {
+    let mut app = make_app();
+    app.state.needs_you.rows.push(needs_you_row());
+    for view in [View::Dashboard, View::RepoDetail, View::WorktreeDetail] {
+        app.state.view = view;
+        assert_eq!(
+            app.state.clock_redraw_interval(),
+            Some(crate::state::MINUTES_TEXT_REDRAW)
+        );
+    }
+
+    app.state.view = View::Settings;
+    assert_eq!(app.state.clock_redraw_interval(), None);
+
+    app.state.view = View::Dashboard;
+    app.state.workflow_column_visible = false;
+    assert_eq!(app.state.clock_redraw_interval(), None);
+}
+
+#[test]
+fn clock_redraw_interval_is_minutes_for_a_usage_limit_on_run_detail() {
+    use conductor_core::workflow::{UsageLimitState, WorkflowRunStatus};
+    let mut run = super::make_test_run("run-1");
+    run.run.status = WorkflowRunStatus::Failed;
+    run.run.error = Some("You've hit your 5-hour limit".into());
+    let mut app = make_app();
+    app.state.view = View::WorkflowRunDetail;
+    app.state.selected_workflow_run_id = Some("run-1".into());
+    app.state.data.workflow_runs = vec![run];
+    assert_eq!(app.state.clock_redraw_interval(), None);
+
+    app.state.data.workflow_runs[0].usage_limit = Some(UsageLimitState {
+        resume_after: "2026-01-01T05:00:00Z".into(),
+        waiter_pid: None,
+        auto_resumes: 0,
+    });
+    assert_eq!(
+        app.state.clock_redraw_interval(),
+        Some(crate::state::MINUTES_TEXT_REDRAW)
+    );
+
+    app.state.view = View::Dashboard;
+    assert_eq!(app.state.clock_redraw_interval(), None);
+}
