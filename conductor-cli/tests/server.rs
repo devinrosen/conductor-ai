@@ -3,7 +3,7 @@
 //! answers, the token file of an older conductor moving over, the rotation of the service's log, and
 //! the service commands against a fake `launchctl`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

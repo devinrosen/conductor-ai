@@ -2494,7 +2494,7 @@ fn an_item_shows_its_running_step() {
             [],
         )
         .unwrap();
-    let id = f.id("alpha#1");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
     set_run(&f.conn, &id, "root").unwrap();
     set_state(&f.conn, &id, QueueState::Running, None).unwrap();
     let now = Utc::now();
