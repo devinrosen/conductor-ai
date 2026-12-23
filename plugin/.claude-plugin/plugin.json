@@ -1,6 +1,6 @@
 {
   "name": "conductor",
-  "version": "0.40.1",
+  "version": "0.41.0",
   "description": "Report interactive Claude Code sessions in conductor worktrees to conductor (RFC 021), review a session's workflow runs with /conductor-postmortem, stop, clear or unpause the milestone queue with /conductor-queue-reset, and watch the queue and handle what needs a person with /conductor-queue-watch",
   "author": { "name": "Devin Rosen" },
   "homepage": "https://github.com/devinrosen/conductor-ai",

@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.40.1"
+version = "0.41.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
@@ -36,8 +36,8 @@ version = "0.40.1"
 # Set to "0.39.0" since the 0.39.0 release: verify.wf runs the stages, and its summary (conductor pipeline verify --summary) reads only the current round's stage results, in the order they ran (#4115; an older conductor can count an earlier round's stage result).
 # Set to "0.39.0" since the 0.39.0 release: verify.sh passes --defer to conductor pipeline verify for VERIFY_DEFER, which verify.wf's verify-device and device-pending.sh set (#4117; with an older conductor verify.sh warns and runs the device stage after every round of review fixes instead of deferring it).
 # Set to "0.40.0" since the 0.40.0 release: the [review] rereview_after_conflict key (#4211), which an older conductor's pipeline.toml parser refuses.
-# Raise it to "0.41.0" with the 0.41.0 release: pr-body.sh calls conductor workflow diagram through workflow-diagrams.sh (#4283; with an older conductor the PR body has no Workflow diagrams section), and the [pr_body] workflow_diagrams key, which an older conductor's pipeline.toml parser refuses.
-min_conductor = "0.40.0"
+# Set to "0.41.0" since the 0.41.0 release: pr-body.sh calls conductor workflow diagram through workflow-diagrams.sh (#4283; with an older conductor the PR body has no Workflow diagrams section), and the [pr_body] workflow_diagrams key, which an older conductor's pipeline.toml parser refuses.
+min_conductor = "0.41.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
