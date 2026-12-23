@@ -1,11 +1,12 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conductor_core::agent::AgentManager;
-use conductor_core::config::{db_path, load_config};
+use conductor_core::config::{db_path, load_config, Config};
 use conductor_core::db::open_database;
 use conductor_core::error::ConductorError;
 use conductor_core::github;
@@ -14,256 +15,516 @@ use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
 use conductor_core::tickets::{TicketInput, TicketSyncer};
+use conductor_core::workflow::WorkflowHistory;
 use conductor_core::worktree::WorktreeManager;
 use rusqlite::Connection;
 
 use crate::action::{Action, DataRefreshedPayload, WorkflowDataPayload};
 use crate::event::BackgroundSender;
 
-pub(crate) struct PollResult {
-    pub action: Action,
-    pub config: conductor_core::config::Config,
-    pub conn: rusqlite::Connection,
-}
-
 // Workflow terminal transition detection is now in conductor_core::notify::detect_workflow_terminal_transitions.
 
-/// Spawn the DB poller thread. Polls every `interval` and sends DataRefreshed events.
+/// The longest the data poller goes without a load while nothing changes.
+///
+/// Some of what a load returns depends on the clock or the process table, not only on the
+/// database: the time-left estimates of running runs, a queue runner whose process died (it
+/// commits nothing), and the live turn counts read from agent logs. A load runs at least this
+/// often so they don't freeze on screen.
+pub const MAX_DATA_STALENESS: Duration = Duration::from_secs(60);
+
+/// How often the data poller reaps orphaned runs and stale worktrees, in seconds.
+const REAP_INTERVAL_SECS: i64 = 30;
+
+/// The data poller's state: one long-lived connection and what the last good load saw.
+///
+/// A poll is skipped, with no queries, while `PRAGMA data_version` (other connections'
+/// commits), `Connection::total_changes` (this connection's own writes) and the selected
+/// worktree are unchanged since the last good load, and that load is under
+/// [`MAX_DATA_STALENESS`] old.
+pub struct DataPoller {
+    conn: Connection,
+    /// The selected worktree of the last good load; `None` before the first one.
+    last_worktree: Option<Option<String>>,
+    last_data_version: Option<i64>,
+    /// `total_changes()` right after the last good load, so a later write on this
+    /// connection, which `data_version` doesn't count, makes the next poll load.
+    last_total_changes: u64,
+    last_load_at: Option<Instant>,
+    /// Each workflow's history for the time estimates, valid for `history_version`.
+    history: HashMap<String, WorkflowHistory>,
+    history_version: Option<i64>,
+    /// Unix seconds of the last reap.
+    last_reap: i64,
+    /// Number of loads attempted.
+    loads: u64,
+    /// Number of workflow histories loaded.
+    history_loads: u64,
+}
+
+impl DataPoller {
+    pub fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            last_worktree: None,
+            last_data_version: None,
+            last_total_changes: 0,
+            last_load_at: None,
+            history: HashMap::new(),
+            history_version: None,
+            last_reap: 0,
+            loads: 0,
+            history_loads: 0,
+        }
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    #[cfg(test)]
+    pub fn loads(&self) -> u64 {
+        self.loads
+    }
+
+    #[cfg(test)]
+    pub fn history_loads(&self) -> u64 {
+        self.history_loads
+    }
+
+    /// The work done on every tick whether or not anything changed: the session spool drain,
+    /// and at most every [`REAP_INTERVAL_SECS`] the reapers. `db` is this connection's path.
+    pub fn housekeeping(&mut self, db: &Path, config: &Config) {
+        let conn = &self.conn;
+        // Apply interactive-session hook events spooled while the database was
+        // busy (#3160). Every tick; a `read_dir` when there is nothing to do.
+        conductor_core::session::spool::drain_for_db(conn, db);
+
+        // Reap orphaned runs whose subprocess PID is no longer live and clean up
+        // stale worktrees whose artifacts persist on disk after merge/abandon.
+        // Throttled to avoid subprocess liveness checks on every poll tick.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if now - self.last_reap < REAP_INTERVAL_SECS {
+            return;
+        }
+        self.last_reap = now;
+        let agent_mgr = AgentManager::new(conn);
+        let wt_mgr = WorktreeManager::new(conn, config);
+        if let Err(e) = agent_mgr.reap_orphaned_runs() {
+            tracing::warn!("reap_orphaned_runs failed: {e}");
+        }
+        if let Err(e) = agent_mgr.dismiss_expired_feedback_requests() {
+            tracing::warn!("dismiss_expired_feedback_requests failed: {e}");
+        }
+        if let Err(e) = wt_mgr.reap_stale_worktrees() {
+            tracing::warn!("reap_stale_worktrees failed: {e}");
+        }
+        if config.general.auto_cleanup_merged_branches {
+            match wt_mgr.cleanup_merged_worktrees(None) {
+                Ok(r) if r.cleaned > 0 => {
+                    tracing::info!("Auto-cleaned {} merged worktree(s)", r.cleaned)
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
+            }
+        }
+        // recover_stuck_steps_from_db opens its own write connection internally,
+        // so the read `conn` and the write path don't deadlock on the same mutex
+        // inside SqliteWorkflowPersistence. Surfaces open_database failures as
+        // tracing::warn! instead of swallowing them silently.
+        match conductor_core::workflow::recover_stuck_steps_from_db(conn, db) {
+            Ok(n) if n > 0 => tracing::debug!("Recovered {n} stuck workflow step(s)"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("recover_stuck_steps_from_db failed: {e}"),
+        }
+        match conductor_core::workflow::reap_orphaned_workflow_runs(conn) {
+            Ok(n) if n > 0 => tracing::debug!("Reaped {n} orphaned workflow run(s)"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reap_orphaned_workflow_runs failed: {e}"),
+        }
+        match conductor_core::workflow::reap_orphaned_script_steps(conn) {
+            Ok(n) if n > 0 => tracing::debug!("Reaped {n} orphaned script step(s)"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reap_orphaned_script_steps failed: {e}"),
+        }
+        match conductor_core::workflow::reap_finalization_stuck_workflow_runs(conn, 60) {
+            Ok(n) if n > 0 => {
+                tracing::info!("Reaper finalized {n} stuck workflow run(s)")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reap_finalization_stuck_workflow_runs failed: {e}"),
+        }
+    }
+
+    /// Load the dashboard data, or return `None` without a query when nothing changed since
+    /// the last good load (see [`DataPoller`]). A failed load also returns `None`, and the
+    /// next poll retries it.
+    pub fn poll(
+        &mut self,
+        selected_worktree_id: Option<String>,
+        config: &Config,
+        now: Instant,
+    ) -> Option<Box<DataRefreshedPayload>> {
+        // Read the version before loading, so a commit that lands during the load
+        // still shows up as a change on the next poll.
+        let data_version = read_data_version(&self.conn);
+
+        let fresh = self
+            .last_load_at
+            .is_some_and(|at| now.saturating_duration_since(at) < MAX_DATA_STALENESS);
+        let unchanged = fresh
+            && self.last_worktree.as_ref() == Some(&selected_worktree_id)
+            && data_version.is_some()
+            && data_version == self.last_data_version
+            && self.conn.total_changes() == self.last_total_changes;
+        if unchanged {
+            return None;
+        }
+
+        // The history changes only when a run completes, which another connection commits.
+        if data_version.is_none() || data_version != self.history_version {
+            self.history.clear();
+            self.history_version = data_version;
+        }
+
+        self.loads += 1;
+        let loaded = load_poll_data(
+            &self.conn,
+            config,
+            selected_worktree_id.clone(),
+            &mut self.history,
+            &mut self.history_loads,
+        );
+        match loaded {
+            Ok(payload) => {
+                self.last_worktree = Some(selected_worktree_id);
+                self.last_data_version = data_version;
+                self.last_total_changes = self.conn.total_changes();
+                self.last_load_at = Some(now);
+                Some(Box::new(payload))
+            }
+            Err(e) => {
+                // Don't record the failed load: the next poll must retry it, and the UI
+                // keeps its last good data.
+                tracing::warn!("data poll failed, will retry: {e}");
+                self.last_data_version = None;
+                None
+            }
+        }
+    }
+}
+
+/// Read `PRAGMA data_version`, which changes when another connection commits. Callers read
+/// it before loading. A failed read returns `None`, which they treat as "changed" so the
+/// poll loads anyway.
+fn read_data_version(conn: &Connection) -> Option<i64> {
+    match conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
+            None
+        }
+    }
+}
+
+/// The notification inputs of the last good load, kept for the ticks that skip the load.
+#[derive(Default)]
+struct NotifyInputs {
+    pending_feedback_requests: Vec<conductor_core::agent::FeedbackRequest>,
+    waiting_gate_steps: Vec<WaitingGateRow>,
+    person_gate_steps: Vec<WaitingGateRow>,
+}
+
+/// The data poller thread's state between ticks, apart from the [`DataPoller`].
+struct TickState {
+    seen: HashMap<String, conductor_core::workflow::WorkflowRunStatus>,
+    // On the first load `seen` is empty, so every pre-existing terminal run would
+    // look like a fresh transition. Skip notifications until the map is seeded.
+    initialized: bool,
+    /// Fires `feedback.requested` and `gate.waiting`, and remembers which items it handled.
+    pending_notifier: conductor_core::notify::PendingNotifier,
+    /// `session.idle` queries the DB itself and remembers which idle periods it handled.
+    session_idle_notifier: conductor_core::notify::SessionIdleNotifier,
+    /// Reads interactive session transcripts for cost/token metrics and denied
+    /// permissions (RFC 021 §9, §11). Keeps a denial-scan cursor between ticks.
+    transcript_ingester: conductor_core::session::TranscriptIngester,
+    /// Agent run terminal transition tracking (similar to workflow transitions).
+    seen_agent_statuses: HashMap<String, conductor_core::agent::AgentRunStatus>,
+    agent_initialized: bool,
+    /// Incremental turn-counting state: run_id → (byte_offset, turn_count).
+    /// Keyed by run ID (not worktree ID) so that a new run on the same
+    /// worktree starts with a fresh offset instead of inheriting a stale one.
+    turn_state: HashMap<String, (u64, i64)>,
+    notify_inputs: NotifyInputs,
+    /// Shared by every notification of a tick, built once.
+    dedup_store: Arc<conductor_core::notify::SqliteDedupStore>,
+}
+
+impl TickState {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            initialized: false,
+            pending_notifier: conductor_core::notify::PendingNotifier::new(),
+            session_idle_notifier: conductor_core::notify::SessionIdleNotifier::new(),
+            transcript_ingester: conductor_core::session::TranscriptIngester::new(),
+            seen_agent_statuses: HashMap::new(),
+            agent_initialized: false,
+            turn_state: HashMap::new(),
+            notify_inputs: NotifyInputs::default(),
+            dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
+        }
+    }
+
+    /// Compute live turn counts incrementally, reusing byte offsets from
+    /// the previous load so only newly-appended log bytes are parsed.
+    fn fill_live_turns(&mut self, payload: &mut DataRefreshedPayload) {
+        use conductor_core::agent::{count_turns_incremental, AgentRunStatus};
+
+        let mut live_turns = HashMap::new();
+        let mut live_run_ids = HashSet::new();
+        for (wt_id, run) in &payload.latest_agent_runs {
+            if run.status == AgentRunStatus::Running {
+                if let Some(ref path) = run.log_file {
+                    let (prev_offset, prev_count) =
+                        self.turn_state.get(&run.id).copied().unwrap_or((0, 0));
+                    let (new_offset, new_count) =
+                        count_turns_incremental(path, prev_offset, prev_count);
+                    self.turn_state
+                        .insert(run.id.clone(), (new_offset, new_count));
+                    live_turns.insert(wt_id.clone(), new_count);
+                    live_run_ids.insert(run.id.clone());
+                }
+            }
+        }
+        // Prune entries for runs that are no longer active.
+        self.turn_state
+            .retain(|run_id, _| live_run_ids.contains(run_id));
+
+        payload.live_turns_by_worktree = live_turns;
+    }
+
+    /// Fire the notifications a load can trigger: workflow and agent run terminal
+    /// transitions and cost/duration spikes. They only change when the database does.
+    fn fire_load_notifications(
+        &mut self,
+        conn: &Connection,
+        config: &Config,
+        payload: &DataRefreshedPayload,
+    ) {
+        let all_runs = payload
+            .latest_workflow_runs_by_worktree
+            .values()
+            .chain(payload.active_non_worktree_workflow_runs.iter());
+        let transitions = conductor_core::notify::detect_workflow_terminal_transitions(
+            all_runs,
+            &mut self.seen,
+            &mut self.initialized,
+        );
+        let dedup_store = self.dedup_store.clone();
+        // Build a run_id → ConductorWorkflowRun lookup for spike detection.
+        let run_by_id: HashMap<&str, &conductor_core::workflow::ConductorWorkflowRun> = payload
+            .latest_workflow_runs_by_worktree
+            .values()
+            .chain(payload.active_non_worktree_workflow_runs.iter())
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+
+        for t in transitions {
+            let wf_ctx = crate::notify::NotificationCtx {
+                conn,
+                config: &config.notifications,
+                hooks: config.notify_hooks(),
+                dedup_store: dedup_store.clone(),
+            };
+            crate::notify::fire_workflow_notification(
+                &wf_ctx,
+                &crate::notify::WorkflowNotificationArgs {
+                    run_id: &t.run_id,
+                    workflow_name: &t.workflow_name,
+                    target_label: t.target_label.as_deref(),
+                    succeeded: t.succeeded,
+                    parent_workflow_run_id: t.parent_workflow_run_id.as_deref(),
+                    repo_slug: &t.repo_slug,
+                    branch: &t.branch,
+                    duration_ms: t.duration_ms,
+                    ticket_url: None,
+                    error: t.error.as_deref(),
+                    repo_id: t.repo_id.as_deref(),
+                    worktree_id: t.worktree_id.as_deref(),
+                },
+            );
+
+            // Fire cost/duration spike notifications for completed root runs.
+            if let Some(run) = run_by_id.get(t.run_id.as_str()) {
+                conductor_core::notify::fire_spike_notifications(
+                    conn,
+                    &config.notifications,
+                    config.notify_hooks(),
+                    dedup_store.clone(),
+                    &t,
+                    &run.run,
+                );
+            }
+        }
+
+        // Detect agent run terminal transitions and fire notifications.
+        // Build worktree_id → slug lookup for notification text.
+        let wt_slugs: HashMap<&str, &str> = payload
+            .worktrees
+            .iter()
+            .map(|wt| (wt.id.as_str(), wt.slug.as_str()))
+            .collect();
+        let runs_iter = payload.latest_agent_runs.iter().map(|(wt_id, run)| {
+            let slug = wt_slugs.get(wt_id.as_str()).copied();
+            (slug, run)
+        });
+        let transitions = conductor_core::notify::detect_agent_terminal_transitions(
+            runs_iter,
+            &mut self.seen_agent_statuses,
+            &mut self.agent_initialized,
+        );
+        for t in transitions {
+            crate::notify::fire_agent_run_notification(
+                conn,
+                &config.notifications,
+                config.notify_hooks(),
+                dedup_store.clone(),
+                &crate::notify::AgentRunNotificationArgs {
+                    run_id: &t.run_id,
+                    worktree_slug: t.worktree_slug.as_deref(),
+                    succeeded: t.succeeded,
+                    error_msg: t.error_msg.as_deref(),
+                    repo_slug: &t.repo_slug,
+                    branch: &t.branch,
+                    duration_ms: t.duration_ms,
+                    ticket_url: None,
+                },
+            );
+        }
+    }
+
+    /// The work of every tick, whether the load ran or was skipped: the transcript ingest,
+    /// then the notifications that depend on the clock, from the last loaded inputs.
+    fn fire_tick_notifications(&mut self, conn: &Connection, config: &Config) {
+        // Ingest before notifications so a denial that moves a session to idle
+        // can notify on this tick. This is the poller thread, not the UI thread.
+        self.transcript_ingester.poll(conn, chrono::Utc::now());
+
+        let dedup_store = self.dedup_store.clone();
+        let inputs = &self.notify_inputs;
+
+        // Fire feedback.requested and gate.waiting for items that started
+        // waiting; conductor-web's poller shares the claims.
+        self.pending_notifier.poll(
+            conn,
+            &config.notifications,
+            config.notify_hooks(),
+            chrono::Utc::now(),
+            &inputs.pending_feedback_requests,
+            &inputs.person_gate_steps,
+        );
+
+        // Fire session.idle for interactive sessions idle past the delay.
+        self.session_idle_notifier.poll(
+            conn,
+            &config.notifications,
+            config.notify_hooks(),
+            dedup_store.clone(),
+            chrono::Utc::now(),
+        );
+
+        // Fire gate-pending-too-long notifications for any gate step that has
+        // been waiting past the configured threshold.
+        let now = chrono::Utc::now();
+        for (step, workflow_name, target_label) in &inputs.waiting_gate_steps {
+            if let Some(ref started_at_str) = step.started_at {
+                let pending_ms = conductor_core::notify::gate_pending_ms(started_at_str, now);
+                let (rs, br) = conductor_core::notify::parse_target_label(target_label.as_deref());
+                crate::notify::fire_gate_pending_too_long_notification(
+                    conn,
+                    &config.notifications,
+                    config.notify_hooks(),
+                    dedup_store.clone(),
+                    &crate::notify::GatePendingTooLongArgs {
+                        step_id: &step.id,
+                        step_name: &step.step_name,
+                        workflow_run_id: &step.workflow_run_id,
+                        workflow_name,
+                        target_label: target_label.as_deref(),
+                        pending_ms,
+                        duration_ms: None,
+                        repo_slug: rs,
+                        branch: br,
+                        repo_id: None,
+                        worktree_id: None,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Spawn the DB poller thread. Every `interval` it does the housekeeping, then loads the
+/// dashboard data and sends `DataRefreshed` unless nothing changed (see [`DataPoller`]).
+/// `db_path` is the caller's database, never the default home's.
 pub fn spawn_db_poller(
     tx: BackgroundSender,
+    db_path: PathBuf,
     interval: Duration,
     selected_worktree_id: Arc<Mutex<Option<String>>>,
 ) {
-    use std::collections::{HashMap, HashSet};
-
     thread::spawn(move || {
-        let mut seen: HashMap<String, conductor_core::workflow::WorkflowRunStatus> = HashMap::new();
-        // On the first poll `seen` is empty, so every pre-existing terminal run would
-        // look like a fresh transition. Skip notifications until the map is seeded.
-        let mut initialized = false;
-        // Fires `feedback.requested` and `gate.waiting`, and remembers which items it handled.
-        let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
-        // `session.idle` queries the DB itself and remembers which idle periods it handled.
-        let mut session_idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
-        // Reads interactive session transcripts for cost/token metrics and denied
-        // permissions (RFC 021 §9, §11). Keeps a denial-scan cursor between ticks.
-        let mut transcript_ingester = conductor_core::session::TranscriptIngester::new();
-        // Agent run terminal transition tracking (similar to workflow transitions).
-        let mut seen_agent_statuses: HashMap<String, conductor_core::agent::AgentRunStatus> =
-            HashMap::new();
-        let mut agent_initialized = false;
-        // Incremental turn-counting state: run_id → (byte_offset, turn_count).
-        // Keyed by run ID (not worktree ID) so that a new run on the same
-        // worktree starts with a fresh offset instead of inheriting a stale one.
-        let mut turn_state: HashMap<String, (u64, i64)> = HashMap::new();
+        let mut poller: Option<DataPoller> = None;
+        let mut state = TickState::new();
         loop {
             thread::sleep(interval);
             let sel_wt = selected_worktree_id
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if let Some(PollResult {
-                mut action,
-                config,
-                conn,
-            }) = poll_data(sel_wt)
-            {
-                // Compute live turn counts incrementally, reusing byte offsets from
-                // the previous tick so only newly-appended log bytes are parsed.
-                if let Action::DataRefreshed(ref mut payload) = action {
-                    use conductor_core::agent::{count_turns_incremental, AgentRunStatus};
-
-                    let mut live_turns = HashMap::new();
-                    let mut live_run_ids = HashSet::new();
-                    for (wt_id, run) in &payload.latest_agent_runs {
-                        if run.status == AgentRunStatus::Running {
-                            if let Some(ref path) = run.log_file {
-                                let (prev_offset, prev_count) =
-                                    turn_state.get(&run.id).copied().unwrap_or((0, 0));
-                                let (new_offset, new_count) =
-                                    count_turns_incremental(path, prev_offset, prev_count);
-                                turn_state.insert(run.id.clone(), (new_offset, new_count));
-                                live_turns.insert(wt_id.clone(), new_count);
-                                live_run_ids.insert(run.id.clone());
-                            }
-                        }
-                    }
-                    // Prune entries for runs that are no longer active.
-                    turn_state.retain(|run_id, _| live_run_ids.contains(run_id));
-
-                    payload.live_turns_by_worktree = live_turns;
-
-                    // Ingest before notifications so a denial that moves a session to idle
-                    // can notify on this tick. This is the poller thread, not the UI thread.
-                    transcript_ingester.poll(&conn, chrono::Utc::now());
-
-                    // Reuse the connection returned by poll_data() — no need to open a
-                    // second connection just for notification claims.
-                    // Always pass the connection so dedup and hooks can run even when
-                    // desktop/Slack notifications are disabled.
-                    let claim_conn = Some(conn);
-
-                    let all_runs = payload
-                        .latest_workflow_runs_by_worktree
-                        .values()
-                        .chain(payload.active_non_worktree_workflow_runs.iter());
-                    let transitions = conductor_core::notify::detect_workflow_terminal_transitions(
-                        all_runs,
-                        &mut seen,
-                        &mut initialized,
-                    );
-                    if let Some(ref conn) = claim_conn {
-                        let dedup_store =
-                            Arc::new(conductor_core::notify::SqliteDedupStore::default_db());
-                        // Build a run_id → ConductorWorkflowRun lookup for spike detection.
-                        let run_by_id: HashMap<
-                            &str,
-                            &conductor_core::workflow::ConductorWorkflowRun,
-                        > = payload
-                            .latest_workflow_runs_by_worktree
-                            .values()
-                            .chain(payload.active_non_worktree_workflow_runs.iter())
-                            .map(|r| (r.id.as_str(), r))
-                            .collect();
-
-                        for t in transitions {
-                            let wf_ctx = crate::notify::NotificationCtx {
-                                conn,
-                                config: &config.notifications,
-                                hooks: config.notify_hooks(),
-                                dedup_store: dedup_store.clone(),
-                            };
-                            crate::notify::fire_workflow_notification(
-                                &wf_ctx,
-                                &crate::notify::WorkflowNotificationArgs {
-                                    run_id: &t.run_id,
-                                    workflow_name: &t.workflow_name,
-                                    target_label: t.target_label.as_deref(),
-                                    succeeded: t.succeeded,
-                                    parent_workflow_run_id: t.parent_workflow_run_id.as_deref(),
-                                    repo_slug: &t.repo_slug,
-                                    branch: &t.branch,
-                                    duration_ms: t.duration_ms,
-                                    ticket_url: None,
-                                    error: t.error.as_deref(),
-                                    repo_id: t.repo_id.as_deref(),
-                                    worktree_id: t.worktree_id.as_deref(),
-                                },
-                            );
-
-                            // Fire cost/duration spike notifications for completed root runs.
-                            if let Some(run) = run_by_id.get(t.run_id.as_str()) {
-                                conductor_core::notify::fire_spike_notifications(
-                                    conn,
-                                    &config.notifications,
-                                    config.notify_hooks(),
-                                    dedup_store.clone(),
-                                    &t,
-                                    &run.run,
-                                );
-                            }
-                        }
-
-                        // Fire feedback.requested and gate.waiting for items that started
-                        // waiting; conductor-web's poller shares the claims.
-                        pending_notifier.poll(
-                            conn,
-                            &config.notifications,
-                            config.notify_hooks(),
-                            chrono::Utc::now(),
-                            &payload.pending_feedback_requests,
-                            &payload.person_gate_steps,
+            if poller.is_none() {
+                // Retry the open on every tick: a transient error such as SQLITE_BUSY must
+                // not end data refreshes for the whole session.
+                match open_database(&db_path) {
+                    Ok(conn) => poller = Some(DataPoller::new(conn)),
+                    Err(e) => {
+                        tracing::warn!(
+                            "data poller could not open {}, will retry: {e}",
+                            db_path.display()
                         );
-
-                        // Fire session.idle for interactive sessions idle past the delay.
-                        session_idle_notifier.poll(
-                            conn,
-                            &config.notifications,
-                            config.notify_hooks(),
-                            dedup_store.clone(),
-                            chrono::Utc::now(),
-                        );
-
-                        // Fire gate-pending-too-long notifications for any gate step that has
-                        // been waiting past the configured threshold.
-                        {
-                            let now = chrono::Utc::now();
-                            for (step, workflow_name, target_label) in &payload.waiting_gate_steps {
-                                if let Some(ref started_at_str) = step.started_at {
-                                    let pending_ms = conductor_core::notify::gate_pending_ms(
-                                        started_at_str,
-                                        now,
-                                    );
-                                    let (rs, br) = conductor_core::notify::parse_target_label(
-                                        target_label.as_deref(),
-                                    );
-                                    crate::notify::fire_gate_pending_too_long_notification(
-                                        conn,
-                                        &config.notifications,
-                                        config.notify_hooks(),
-                                        dedup_store.clone(),
-                                        &crate::notify::GatePendingTooLongArgs {
-                                            step_id: &step.id,
-                                            step_name: &step.step_name,
-                                            workflow_run_id: &step.workflow_run_id,
-                                            workflow_name,
-                                            target_label: target_label.as_deref(),
-                                            pending_ms,
-                                            duration_ms: None,
-                                            repo_slug: rs,
-                                            branch: br,
-                                            repo_id: None,
-                                            worktree_id: None,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-
-                        // Detect agent run terminal transitions and fire notifications.
-                        {
-                            // Build worktree_id → slug lookup for notification text.
-                            let wt_slugs: HashMap<&str, &str> = payload
-                                .worktrees
-                                .iter()
-                                .map(|wt| (wt.id.as_str(), wt.slug.as_str()))
-                                .collect();
-
-                            let runs_iter = payload.latest_agent_runs.iter().map(|(wt_id, run)| {
-                                let slug = wt_slugs.get(wt_id.as_str()).copied();
-                                (slug, run)
-                            });
-                            let transitions =
-                                conductor_core::notify::detect_agent_terminal_transitions(
-                                    runs_iter,
-                                    &mut seen_agent_statuses,
-                                    &mut agent_initialized,
-                                );
-                            for t in transitions {
-                                crate::notify::fire_agent_run_notification(
-                                    conn,
-                                    &config.notifications,
-                                    config.notify_hooks(),
-                                    dedup_store.clone(),
-                                    &crate::notify::AgentRunNotificationArgs {
-                                        run_id: &t.run_id,
-                                        worktree_slug: t.worktree_slug.as_deref(),
-                                        succeeded: t.succeeded,
-                                        error_msg: t.error_msg.as_deref(),
-                                        repo_slug: &t.repo_slug,
-                                        branch: &t.branch,
-                                        duration_ms: t.duration_ms,
-                                        ticket_url: None,
-                                    },
-                                );
-                            }
-                        }
+                        continue;
                     }
                 }
-                if !tx.send(action) {
+            }
+            let Some(poller) = poller.as_mut() else {
+                continue;
+            };
+            let config = load_config().unwrap_or_else(|e| {
+                tracing::warn!("config parse error (using defaults): {e}");
+                Config::default()
+            });
+
+            poller.housekeeping(&db_path, &config);
+            let loaded = poller.poll(sel_wt, &config, Instant::now());
+            if let Some(mut payload) = loaded {
+                state.fill_live_turns(&mut payload);
+                state.fire_load_notifications(poller.conn(), &config, &payload);
+                // Only the notifiers read these, so move them out rather than copy them.
+                state.notify_inputs = NotifyInputs {
+                    pending_feedback_requests: std::mem::take(
+                        &mut payload.pending_feedback_requests,
+                    ),
+                    waiting_gate_steps: std::mem::take(&mut payload.waiting_gate_steps),
+                    person_gate_steps: std::mem::take(&mut payload.person_gate_steps),
+                };
+                if !tx.send(Action::DataRefreshed(payload)) {
                     break;
                 }
             }
+            state.fire_tick_notifications(poller.conn(), &config);
         }
     });
 }
@@ -350,96 +611,32 @@ fn build_fallback_events(
     fallback
 }
 
-/// Poll all data from the database. Returns a DataRefreshed action, the loaded config, and the
-/// open DB connection so the caller can reuse it (e.g. for notification claims) without opening
-/// a second connection on the same tick.
+/// Load the dashboard data on `conn`. Returns the error of the first query the dashboard
+/// can't do without that fails.
 ///
 /// `selected_worktree_id` scopes the agent-event query to the currently-viewed
-/// worktree only, preventing a full table scan on every tick.
-pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
-    let db = db_path();
-    let conn = open_database(&db).ok()?;
-    let config = load_config().unwrap_or_else(|e| {
-        tracing::warn!("config parse error (using defaults): {e}");
-        conductor_core::config::Config::default()
-    });
-
-    let repo_mgr = RepoManager::new(&conn, &config);
-    let wt_mgr = WorktreeManager::new(&conn, &config);
-    let ticket_syncer = TicketSyncer::new(&conn);
-    let agent_mgr = AgentManager::new(&conn);
-
-    // Apply interactive-session hook events spooled while the database was
-    // busy (#3160). Every tick; a `read_dir` when there is nothing to do.
-    conductor_core::session::spool::drain_for_db(&conn, &db);
-
-    // Reap orphaned runs whose subprocess PID is no longer live and clean up
-    // stale worktrees whose artifacts persist on disk after merge/abandon.
-    // Throttle to at most once every 30 seconds to avoid subprocess liveness
-    // checks on every poll tick.
-    {
-        static LAST_REAP: AtomicI64 = AtomicI64::new(0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        if now - LAST_REAP.load(Ordering::Relaxed) >= 30 {
-            LAST_REAP.store(now, Ordering::Relaxed);
-            if let Err(e) = agent_mgr.reap_orphaned_runs() {
-                tracing::warn!("reap_orphaned_runs failed: {e}");
-            }
-            if let Err(e) = agent_mgr.dismiss_expired_feedback_requests() {
-                tracing::warn!("dismiss_expired_feedback_requests failed: {e}");
-            }
-            if let Err(e) = wt_mgr.reap_stale_worktrees() {
-                tracing::warn!("reap_stale_worktrees failed: {e}");
-            }
-            if config.general.auto_cleanup_merged_branches {
-                match wt_mgr.cleanup_merged_worktrees(None) {
-                    Ok(r) if r.cleaned > 0 => {
-                        tracing::info!("Auto-cleaned {} merged worktree(s)", r.cleaned)
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("cleanup_merged_worktrees failed: {e}"),
-                }
-            }
-            // recover_stuck_steps_from_db opens its own write connection internally,
-            // so the read `conn` and the write path don't deadlock on the same mutex
-            // inside SqliteWorkflowPersistence. Surfaces open_database failures as
-            // tracing::warn! instead of swallowing them silently.
-            match conductor_core::workflow::recover_stuck_steps_from_db(&conn, &db) {
-                Ok(n) if n > 0 => tracing::debug!("Recovered {n} stuck workflow step(s)"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("recover_stuck_steps_from_db failed: {e}"),
-            }
-            match conductor_core::workflow::reap_orphaned_workflow_runs(&conn) {
-                Ok(n) if n > 0 => tracing::debug!("Reaped {n} orphaned workflow run(s)"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("reap_orphaned_workflow_runs failed: {e}"),
-            }
-            match conductor_core::workflow::reap_orphaned_script_steps(&conn) {
-                Ok(n) if n > 0 => tracing::debug!("Reaped {n} orphaned script step(s)"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("reap_orphaned_script_steps failed: {e}"),
-            }
-            match conductor_core::workflow::reap_finalization_stuck_workflow_runs(&conn, 60) {
-                Ok(n) if n > 0 => {
-                    tracing::info!("Reaper finalized {n} stuck workflow run(s)")
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("reap_finalization_stuck_workflow_runs failed: {e}"),
-            }
-        }
-    }
-
-    let repos = repo_mgr.list().ok()?;
-    let worktrees = wt_mgr.list(None, true).ok()?;
-    let tickets = ticket_syncer.list(None).ok()?;
+/// worktree only, preventing a full table scan on every load. `history` holds each
+/// workflow's history for the time estimates; a workflow missing from it is loaded and
+/// counted in `history_loads`.
+fn load_poll_data(
+    conn: &Connection,
+    config: &Config,
+    selected_worktree_id: Option<String>,
+    history: &mut HashMap<String, WorkflowHistory>,
+    history_loads: &mut u64,
+) -> Result<DataRefreshedPayload, ConductorError> {
+    let repo_mgr = RepoManager::new(conn, config);
+    let wt_mgr = WorktreeManager::new(conn, config);
+    let ticket_syncer = TicketSyncer::new(conn);
+    let agent_mgr = AgentManager::new(conn);
+    let repos = repo_mgr.list()?;
+    let worktrees = wt_mgr.list(None, true)?;
+    let tickets = ticket_syncer.list(None)?;
     let ticket_labels = ticket_syncer.get_all_labels().unwrap_or_default();
     let ticket_dependencies = ticket_syncer.get_all_dependencies().unwrap_or_default();
     let latest_agent_runs = agent_mgr.latest_runs_by_worktree().unwrap_or_default();
     let takeover_links =
-        conductor_core::session::takeover::takeover_links(&conn).unwrap_or_default();
+        conductor_core::session::takeover::takeover_links(conn).unwrap_or_default();
     let ticket_agent_totals = agent_mgr.totals_by_ticket_all().unwrap_or_default();
     let completed_token_totals_by_worktree = agent_mgr.totals_by_worktree().unwrap_or_default();
 
@@ -465,8 +662,8 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
     // Using list_root_workflow_runs ensures the parent run wins the per-worktree slot
     // rather than a concurrently-active child sub-workflow run.
     // Fetch recent runs sorted DESC; the first entry per worktree_id wins.
-    let mut latest_workflow_runs_by_worktree = std::collections::HashMap::new();
-    for run in conductor_core::workflow::list_root_workflow_runs(&conn, 100).unwrap_or_default() {
+    let mut latest_workflow_runs_by_worktree = HashMap::new();
+    for run in conductor_core::workflow::list_root_workflow_runs(conn, 100).unwrap_or_default() {
         // Skip ephemeral runs (no registered worktree) — they have no worktree
         // entry to display inline indicators for.
         if let Some(ref wt_id) = run.worktree_id {
@@ -478,7 +675,7 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
 
     // Fetch active non-worktree workflow runs (repo/ticket-targeted).
     let active_non_worktree_workflow_runs =
-        conductor_core::workflow::list_active_non_worktree_workflow_runs(&conn, 50)
+        conductor_core::workflow::list_active_non_worktree_workflow_runs(conn, 50)
             .unwrap_or_default();
 
     // Collect IDs of active runs to fetch current step summaries in a single batch query.
@@ -500,7 +697,7 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
     let active_run_id_refs: Vec<&str> = active_run_ids.iter().map(|s| s.as_str()).collect();
     let (workflow_step_summaries, workflow_current_step_attempts) =
         conductor_core::workflow::get_step_summaries_and_attempts_for_runs(
-            &conn,
+            conn,
             &active_run_id_refs,
         )
         .unwrap_or_else(|e| {
@@ -513,7 +710,7 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
         use conductor_core::workflow::estimation;
         use conductor_core::workflow::{ConductorWorkflowRun, WorkflowRunStatus};
 
-        let mut estimates = std::collections::HashMap::new();
+        let mut estimates = HashMap::new();
         let active_runs: Vec<&ConductorWorkflowRun> = latest_workflow_runs_by_worktree
             .values()
             .chain(active_non_worktree_workflow_runs.iter())
@@ -530,23 +727,30 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
         let active_est_run_id_refs: Vec<&str> =
             active_est_run_ids.iter().map(|s| s.as_str()).collect();
         let all_steps_by_run =
-            conductor_core::workflow::get_steps_for_runs(&conn, &active_est_run_id_refs)
+            conductor_core::workflow::get_steps_for_runs(conn, &active_est_run_id_refs)
                 .unwrap_or_default();
 
-        // Cache each workflow's history to avoid redundant queries.
-        let mut history_cache = std::collections::HashMap::new();
-
+        // Each workflow's history comes from the poller's cache, loaded on a miss. A failed
+        // load is used empty for this load and not cached, so the next load retries it.
+        let empty_history = WorkflowHistory::default();
         for run in &active_runs {
             let name = run.workflow_name.as_str();
-            let history = history_cache.entry(name).or_insert_with(|| {
-                conductor_core::workflow::load_workflow_history(&conn, name).unwrap_or_default()
-            });
+            if !history.contains_key(name) {
+                *history_loads += 1;
+                match conductor_core::workflow::load_workflow_history(conn, name) {
+                    Ok(h) => {
+                        history.insert(name.to_string(), h);
+                    }
+                    Err(e) => tracing::warn!("load_workflow_history({name}) failed: {e}"),
+                }
+            }
+            let wf_history = history.get(name).unwrap_or(&empty_history);
 
             let steps = all_steps_by_run
                 .get(&run.id)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            let estimate = history.estimate_run(
+            let estimate = wf_history.estimate_run(
                 steps,
                 estimation::extract_llm_estimate_ms(steps),
                 &run.started_at,
@@ -561,15 +765,15 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
     // Only run notification-specific queries when a notification sink is configured:
     // desktop/Slack (`[notifications] enabled`) or at least one `[[notify.hooks]]` entry.
     let (pending_feedback_requests, waiting_gate_steps, person_gate_steps) =
-        load_notification_queries(&conn, &config);
+        load_notification_queries(conn, config);
 
     // Live turn counts are computed incrementally by the background loop caller.
     // Return an empty map here; the loop merges in the incremental state.
-    let live_turns_by_worktree = std::collections::HashMap::new();
+    let live_turns_by_worktree = HashMap::new();
 
-    let needs_you = crate::state::load_needs_you(&conn, &config);
+    let needs_you = crate::state::load_needs_you(conn, config);
 
-    let action = Action::DataRefreshed(Box::new(DataRefreshedPayload {
+    Ok(DataRefreshedPayload {
         repos,
         worktrees,
         tickets,
@@ -591,11 +795,6 @@ pub fn poll_data(selected_worktree_id: Option<String>) -> Option<PollResult> {
         workflow_run_estimates,
         completed_token_totals_by_worktree,
         needs_you,
-    }));
-    Some(PollResult {
-        action,
-        config,
-        conn,
     })
 }
 
@@ -931,16 +1130,7 @@ impl WorkflowPoller {
 
         // Read the version before loading, so a commit that lands during the load
         // still shows up as a change on the next timed poll.
-        let data_version = match self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!("reading PRAGMA data_version failed, loading anyway: {e}");
-                None
-            }
-        };
+        let data_version = read_data_version(&self.conn);
 
         let unchanged = !immediate
             && self.last_scope.as_ref() == Some(&scope)
@@ -1164,8 +1354,7 @@ impl Drop for PrFetchGuard {
 /// with the results (or an empty list if `gh` is unavailable).
 ///
 /// A static in-flight guard prevents concurrent `gh` subprocesses when the
-/// user navigates quickly between repos (same pattern as the `LAST_REAP` guard
-/// used for orphan reaping above). The guard is RAII so a thread panic cannot
+/// user navigates quickly between repos. The guard is RAII so a thread panic cannot
 /// leave the flag stuck `true`.
 pub fn spawn_pr_fetch_once(tx: BackgroundSender, remote_url: String, repo_id: String) {
     if PR_FETCH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
@@ -1702,5 +1891,149 @@ mod tests {
                 .expect("no WorkflowDataRefreshed from the poller thread");
             assert!(matches!(action, Action::WorkflowDataRefreshed(_)));
         }
+    }
+
+    // ── data poller ───────────────────────────────────────────────────
+
+    /// A data poller on a temp-file database, a second connection to the same file, and the dir.
+    fn data_poller_with_other_conn() -> (DataPoller, rusqlite::Connection, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        let poller_conn = conductor_core::test_helpers::open_test_db_file(&path);
+        let other = open_database(&path).unwrap();
+        (DataPoller::new(poller_conn), other, dir)
+    }
+
+    fn default_config() -> conductor_core::config::Config {
+        conductor_core::config::Config::default()
+    }
+
+    #[test]
+    fn data_poll_unchanged_skips() {
+        let (mut poller, _other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        assert!(poller.poll(None, &config, now).is_some());
+        assert_eq!(poller.loads(), 1);
+
+        assert!(poller.poll(None, &config, now).is_none());
+        assert!(poller.poll(None, &config, now).is_none());
+        assert_eq!(poller.loads(), 1);
+    }
+
+    #[test]
+    fn data_poll_loads_after_commit_on_other_connection() {
+        let (mut poller, other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        poller.poll(None, &config, now).unwrap();
+
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr1", "wf", "running", None);
+        assert!(poller.poll(None, &config, now).is_some());
+        assert_eq!(poller.loads(), 2);
+        // Nothing has changed since that load.
+        assert!(poller.poll(None, &config, now).is_none());
+        assert_eq!(poller.loads(), 2);
+    }
+
+    #[test]
+    fn data_poll_loads_on_selected_worktree_change() {
+        let (mut poller, _other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        poller.poll(None, &config, now).unwrap();
+
+        let payload = poller.poll(Some("wt1".into()), &config, now).unwrap();
+        assert_eq!(payload.worktree_agent_events_id.as_deref(), Some("wt1"));
+        assert!(poller.poll(Some("wt1".into()), &config, now).is_none());
+        assert!(poller.poll(Some("wt2".into()), &config, now).is_some());
+        assert!(poller.poll(None, &config, now).is_some());
+        assert_eq!(poller.loads(), 4);
+    }
+
+    #[test]
+    fn data_poll_loads_after_own_write() {
+        let (mut poller, _other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        poller.poll(None, &config, now).unwrap();
+
+        // `data_version` doesn't count this connection's own commits.
+        conductor_core::test_helpers::insert_test_wf_run(
+            poller.conn(),
+            "wr1",
+            "wf",
+            "running",
+            None,
+        );
+        assert!(poller.poll(None, &config, now).is_some());
+        assert_eq!(poller.loads(), 2);
+        assert!(poller.poll(None, &config, now).is_none());
+    }
+
+    #[test]
+    fn data_poll_reloads_when_stale() {
+        let (mut poller, _other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        poller.poll(None, &config, now).unwrap();
+
+        let almost = now + MAX_DATA_STALENESS - Duration::from_secs(1);
+        assert!(poller.poll(None, &config, almost).is_none());
+        let stale = now + MAX_DATA_STALENESS;
+        assert!(poller.poll(None, &config, stale).is_some());
+        assert_eq!(poller.loads(), 2);
+        // The staleness is measured from the latest load.
+        assert!(poller.poll(None, &config, stale).is_none());
+    }
+
+    #[test]
+    fn data_poll_failed_load_retries() {
+        let (mut poller, other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        let now = Instant::now();
+        poller.poll(None, &config, now).unwrap();
+
+        // Break the tickets query: the load must fail and send nothing.
+        other
+            .execute_batch("ALTER TABLE tickets RENAME TO tickets_gone")
+            .unwrap();
+        assert!(poller.poll(None, &config, now).is_none());
+        assert_eq!(poller.loads(), 2);
+        // The failure is not recorded as a good load: the next poll tries again.
+        assert!(poller.poll(None, &config, now).is_none());
+        assert_eq!(poller.loads(), 3);
+        other
+            .execute_batch("ALTER TABLE tickets_gone RENAME TO tickets")
+            .unwrap();
+        assert!(poller.poll(None, &config, now).is_some());
+        assert_eq!(poller.loads(), 4);
+    }
+
+    #[test]
+    fn workflow_history_cached_until_data_version_changes() {
+        let (mut poller, other, _dir) = data_poller_with_other_conn();
+        let config = default_config();
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr1", "wf", "running", None);
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr2", "wf", "running", None);
+        let now = Instant::now();
+
+        poller.poll(None, &config, now).unwrap();
+        assert_eq!(poller.history_loads(), 1, "one load for both runs of wf");
+
+        // Reloads with nothing committed keep the cached history.
+        poller.poll(Some("wt1".into()), &config, now).unwrap();
+        poller
+            .poll(Some("wt1".into()), &config, now + MAX_DATA_STALENESS)
+            .unwrap();
+        assert_eq!(poller.loads(), 3);
+        assert_eq!(poller.history_loads(), 1);
+
+        // A commit on another connection drops it.
+        conductor_core::test_helpers::insert_test_wf_run(&other, "wr3", "other-wf", "failed", None);
+        poller
+            .poll(Some("wt1".into()), &config, now + MAX_DATA_STALENESS)
+            .unwrap();
+        assert_eq!(poller.history_loads(), 2);
     }
 }

@@ -241,10 +241,10 @@ assert_no_marker approved
 assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
 assert_jq '.blocking_findings[0].message | startswith("Still open from the previous review") and (contains("neither fixed nor answered") | not)'
 
-case_begin "an open finding quoting a line at HEAD on the same change still blocks, neither fixed nor answered"
+case_begin "an open finding quoting a line at HEAD on the same change still blocks, partly fixed in its last change (#4289)"
 uv_round "Test Coverage" warning open "fn parse() {"
 assert_no_marker approved
-assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("neither fixed nor answered"))'
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("partly fixed in '"${b3:0:7}"': the diff is truncated"))'
 
 case_begin "an open finding without a quote on the same change: possibly fixed, not blocking (#3866)"
 uv_round "Test Coverage" warning open
