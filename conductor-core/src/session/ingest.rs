@@ -255,13 +255,16 @@ struct MetricsCandidate {
     offset: u64,
 }
 
+/// The literal `transcript_path IS NOT NULL` is what lets SQLite use the partial index
+/// `idx_agent_runs_transcript` (migration 111) instead of reading every agent run.
+const METRICS_CANDIDATES_SQL: &str =
+    "SELECT id, transcript_path, COALESCE(transcript_offset, 0), status, ended_at \
+     FROM agent_runs WHERE runtime = ?1 AND transcript_path IS NOT NULL \
+     AND status IN ('idle', 'completed', 'failed') ORDER BY started_at, id";
+
 fn metrics_candidates(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<MetricsCandidate>> {
     let cutoff = now - Duration::hours(RECENT_END_HOURS);
-    let mut stmt = conn.prepare(
-        "SELECT id, transcript_path, COALESCE(transcript_offset, 0), status, ended_at \
-         FROM agent_runs WHERE runtime = ?1 AND transcript_path IS NOT NULL \
-         AND status IN ('idle', 'completed', 'failed') ORDER BY started_at, id",
-    )?;
+    let mut stmt = conn.prepare(METRICS_CANDIDATES_SQL)?;
     let rows = stmt.query_map(params![INTERACTIVE_RUNTIME], |r| {
         Ok((
             MetricsCandidate {
@@ -879,6 +882,20 @@ mod tests {
         )
         .unwrap();
         assert!(metrics_candidates(&conn, now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn candidates_are_found_through_the_transcript_index() {
+        let conn = setup_db();
+        let sql = format!("EXPLAIN QUERY PLAN {METRICS_CANDIDATES_SQL}");
+        let plan: Vec<String> =
+            crate::db::query_collect(&conn, &sql, [INTERACTIVE_RUNTIME], |r| r.get(3)).unwrap();
+        let search = "SEARCH agent_runs USING INDEX idx_agent_runs_transcript";
+        assert!(plan.iter().any(|l| l.contains(search)), "{plan:?}");
+        assert!(
+            !plan.iter().any(|l| l.starts_with("SCAN agent_runs")),
+            "{plan:?}"
+        );
     }
 
     fn waiting(created_at: &str) -> (Connection, tempfile::TempDir, std::path::PathBuf) {
