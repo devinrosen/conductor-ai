@@ -22,6 +22,8 @@ pub mod review_acceptance;
 pub mod review_report;
 pub(crate) mod run_figures;
 pub mod run_stats;
+#[cfg(test)]
+mod stats_snapshot;
 pub use helpers::{format_waiting_on, gate_type_or_name, is_gate_step, is_waiting_gate};
 pub(crate) mod item_provider;
 pub(crate) mod manager;
@@ -47,6 +49,7 @@ mod step_attempts;
 pub mod step_delay;
 pub(crate) mod step_log;
 pub(crate) mod types;
+pub(crate) mod working_time;
 
 // Re-export batch validation from the workflow layer (not DSL).
 pub use batch_validate::{
@@ -165,11 +168,13 @@ pub use output_excerpt::{
     step_gave_up_on_transient, step_has_output_error, step_output_error_excerpt,
     GH_RETRY_GAVE_UP_MARKER, STDERR_EXCERPT_LINES,
 };
+pub use run_figures::{load_run_waits, load_run_waits_or_none, waits_of};
 pub use runkon_flow::traits::persistence::{
     FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
     StepUpdate, WorkflowPersistence,
 };
 pub use runkon_flow::types::FanOutItemRow;
+pub use runkon_stats::Interval;
 pub(crate) use smoke::find_failed_step;
 pub use smoke::{
     failed_step_gave_up_on_transient, failed_step_message, smoke_run_workflow, SmokeOutcome,

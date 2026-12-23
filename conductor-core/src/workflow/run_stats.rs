@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
+use runkon_stats::Interval;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::Value;
@@ -178,7 +179,7 @@ fn parse_ts(s: Option<&str>) -> Option<DateTime<Utc>> {
 }
 
 fn ms_between(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<i64> {
-    Some((b? - a?).num_milliseconds().max(0))
+    Some(Interval::new(a?, b?).duration().num_milliseconds())
 }
 
 pub(crate) fn parse_output(raw: Option<String>, run_id: &str, step_name: &str) -> Option<Value> {

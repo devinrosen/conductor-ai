@@ -110,18 +110,6 @@ pub struct AdmissionDecision {
     pub message: String,
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = v.len();
-    if n == 0 {
-        0.0
-    } else if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
-    }
-}
-
 /// Cost and duration of one completed run's whole tree: the agent runs of every
 /// workflow run in it. Agents are matched by the `parent_run_id` the workflow
 /// runs create them under, and the workflow's own parent agent row (which
@@ -191,9 +179,11 @@ fn sample_runs(
 }
 
 fn size_from(samples: &[(f64, i64)], source: RunSizeSource) -> RunSize {
+    let mut durations: Vec<i64> = samples.iter().map(|s| s.1).collect();
+    durations.sort_unstable();
     RunSize {
-        cost_usd: median(samples.iter().map(|s| s.0).collect()),
-        duration_secs: median(samples.iter().map(|s| s.1 as f64).collect()) as i64,
+        cost_usd: super::middle_value(samples.iter().map(|s| s.0).collect()).unwrap_or(0.0),
+        duration_secs: runkon_stats::median(&durations).unwrap_or(0),
         samples: samples.len(),
         source,
     }
@@ -797,11 +787,12 @@ mod tests {
             (s.source, s.cost_usd, s.samples),
             (RunSizeSource::Repo, 4.0, 3)
         );
-        // r3 has no runs: all repos' median of [2,4,6,10,20,30] = 8.
+        // r3 has no runs: all repos' median of [2,4,6,10,20,30] = 6, the lower
+        // middle one.
         let s = run_size(&conn, &cfg.usage, "wf", Some("r3")).unwrap();
         assert_eq!(
             (s.source, s.cost_usd, s.samples),
-            (RunSizeSource::AllRepos, 8.0, 6)
+            (RunSizeSource::AllRepos, 6.0, 6)
         );
         // Unknown workflow: the default.
         let s = run_size(&conn, &cfg.usage, "other", Some("r1")).unwrap();
