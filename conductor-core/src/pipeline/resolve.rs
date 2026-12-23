@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use runkon_flow::dsl::ScriptExtensions;
 use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
 use super::base::{
@@ -29,6 +30,7 @@ use super::base::{
     BASE_DIR_ENV,
 };
 use super::pin::{compare_versions, read_pin};
+use super::script_extensions::script_extensions;
 use super::{read_repo_tree, script_override_candidates};
 use crate::error::{ConductorError, Result};
 
@@ -72,6 +74,10 @@ pub struct RunPipeline {
     /// Repo files (relative to `.conductor/`) that shadow a file of the base, whether or not
     /// their content differs. Sorted.
     pub overrides: Vec<String>,
+    /// The script endings the run finds scripts by: the default list plus the repo's `[scripts]
+    /// extensions` (#4162), read when the run, child run or resume starts. Set with or without
+    /// a base; not recorded on the run.
+    pub script_extensions: ScriptExtensions,
 }
 
 /// The root a pipeline lookup searches as its "repo" layer. In a separate worktree that has
@@ -162,6 +168,14 @@ impl RunPipeline {
         Self::default()
     }
 
+    /// The pipeline of a run whose repo pins no base: the repo's script endings still apply.
+    fn without_base(working_dir: &Path, repo_path: &Path) -> Result<Self> {
+        Ok(Self {
+            script_extensions: script_extensions(working_dir, repo_path)?,
+            ..Self::none()
+        })
+    }
+
     /// The version a run in `working_dir` pins: the worktree's `pipeline.toml`, else the
     /// repo's. An invalid file is an error, never a silent fallback.
     pub fn pinned_version(working_dir: &Path, repo_path: &Path) -> Result<Option<String>> {
@@ -211,7 +225,7 @@ impl RunPipeline {
                 release_url,
                 download,
             ),
-            None => Ok(Self::none()),
+            None => Self::without_base(working_dir, repo_path),
         }
     }
 
@@ -335,7 +349,7 @@ impl RunPipeline {
         download: Downloader<'_>,
     ) -> Result<Self> {
         let Some(version) = version else {
-            return Ok(Self::none());
+            return Self::without_base(working_dir, repo_path);
         };
         let base = locate_with(
             override_dir,
@@ -379,11 +393,13 @@ impl RunPipeline {
         let base: ResolvedBase = base.into();
         let fallback = FallbackRoots::new([base.path.clone()])
             .map_err(|e| ConductorError::Workflow(format!("pipeline base unusable: {e}")))?;
-        let overrides = overrides_of(&base.path, working_dir, repo_path)?;
+        let script_extensions = script_extensions(working_dir, repo_path)?;
+        let overrides = overrides_of(&base.path, working_dir, repo_path, &script_extensions)?;
         Ok(Self {
             base: Some(base),
             fallback,
             overrides,
+            script_extensions,
         })
     }
 
@@ -812,7 +828,12 @@ fn locate_with(
 /// `scripts/verify.sh`, see [`script_override_candidates`]). Each layer is matched on its own,
 /// and two files for one base script are both listed: the run's step lookup reports that when
 /// a step uses the script, so a run that never does isn't stopped here.
-fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Result<Vec<String>> {
+fn overrides_of(
+    base_path: &Path,
+    working_dir: &Path,
+    repo_path: &Path,
+    extensions: &ScriptExtensions,
+) -> Result<Vec<String>> {
     let base_files = keys_of(base_path)?;
     let mut layers = vec![keys_of(working_dir)?];
     if !repo_layer_is_worktree(working_dir, repo_path) {
@@ -821,7 +842,12 @@ fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Resul
     let mut found = BTreeSet::new();
     for mine in &layers {
         for key in &base_files {
-            found.extend(script_override_candidates(key, &base_files, mine));
+            found.extend(script_override_candidates(
+                key,
+                &base_files,
+                mine,
+                extensions,
+            ));
         }
     }
     Ok(found.into_iter().collect())
@@ -1179,6 +1205,60 @@ mod tests {
     }
 
     #[test]
+    fn script_extensions_are_set_with_and_without_a_base() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(cache.path(), "9.9.9", &[("scripts/b.sh", "b")]);
+        let wt = repo(None, &[("scripts/b.kts", "mine")]);
+        let write_toml = |text: &str| {
+            std::fs::write(wt.path().join(".conductor/pipeline.toml"), text).unwrap();
+        };
+        let resolve = || {
+            RunPipeline::resolve_in(
+                wt.path(),
+                wt.path(),
+                FetchPolicy::CacheOnly,
+                cache.path(),
+                "http://unused",
+                &no_download,
+            )
+        };
+        let recorded = |version: Option<&str>| {
+            RunPipeline::from_recorded_in(
+                version,
+                None,
+                wt.path(),
+                wt.path(),
+                FetchPolicy::CacheOnly,
+                cache.path(),
+                "http://unused",
+                &no_download,
+            )
+        };
+
+        write_toml("[scripts]\nextensions = [\"kts\"]\n");
+        for rp in [resolve().unwrap(), recorded(None).unwrap()] {
+            assert!(rp.base.is_none());
+            assert_eq!(rp.script_extensions.extras(), ["kts"]);
+        }
+
+        write_toml("base = \"9.9.9\"\n[scripts]\nextensions = [\"kts\"]\n");
+        for rp in [resolve().unwrap(), recorded(Some("9.9.9")).unwrap()] {
+            assert_eq!(rp.script_extensions.extras(), ["kts"]);
+            assert_eq!(rp.overrides, ["scripts/b.kts"]);
+        }
+
+        write_toml("base = \"9.9.9\"\n");
+        assert!(resolve().unwrap().overrides.is_empty());
+
+        // An invalid key refuses a start, a child run and a resume.
+        write_toml("base = \"9.9.9\"\n[scripts]\nextensions = [\"*\"]\n");
+        for result in [resolve(), recorded(None), recorded(Some("9.9.9"))] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("[scripts] extensions"), "{err}");
+        }
+    }
+
+    #[test]
     fn from_recorded_fetches_a_deleted_cache_again() {
         let cache = tempfile::tempdir().unwrap();
         let tar = super::super::base::tests::good_tarball("9.9.9");
@@ -1443,6 +1523,11 @@ mod pin_follower_tests {
 mod worktree_layer_tests {
     use super::*;
 
+    /// [`overrides_of`] with the default script endings.
+    fn default_overrides_of(base: &Path, working_dir: &Path, repo_path: &Path) -> Vec<String> {
+        overrides_of(base, working_dir, repo_path, &ScriptExtensions::default()).unwrap()
+    }
+
     fn tree(pin: Option<&str>, files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
@@ -1503,13 +1588,13 @@ mod worktree_layer_tests {
             ],
         );
         assert_eq!(
-            overrides_of(&base, wt.path(), checkout.path()).unwrap(),
+            default_overrides_of(&base, wt.path(), checkout.path()),
             vec!["scripts/b.py".to_string()]
         );
         // Two files for one script are both recorded, not an error.
         let two = tree(None, &[("scripts/b.py", "mine"), ("scripts/b.sh", "mine")]);
         assert_eq!(
-            overrides_of(&base, two.path(), checkout.path()).unwrap(),
+            default_overrides_of(&base, two.path(), checkout.path()),
             vec!["scripts/b.py".to_string(), "scripts/b.sh".to_string()]
         );
     }
@@ -1529,13 +1614,13 @@ mod worktree_layer_tests {
         );
         let wt = tree(None, &[("scripts/b.sh", "mine")]);
         assert_eq!(
-            overrides_of(&base, wt.path(), checkout.path()).unwrap(),
+            default_overrides_of(&base, wt.path(), checkout.path()),
             vec!["scripts/b.sh".to_string()]
         );
         // Without a `.conductor/` of its own, the checkout's files count.
         let bare = tempfile::tempdir().unwrap();
         assert_eq!(
-            overrides_of(&base, bare.path(), checkout.path()).unwrap(),
+            default_overrides_of(&base, bare.path(), checkout.path()),
             vec!["scripts/a.sh".to_string(), "scripts/b.sh".to_string()]
         );
     }

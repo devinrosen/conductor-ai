@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use runkon_flow::dsl::ScriptExtensions;
 use serde::Deserialize;
 
 use super::cache_ttl::CacheTtl;
 use super::queue_config::QueueConfig;
 use super::resources::validate_resources;
 use super::review_reviewers::{validate_reviewers, DeclaredReviewer};
+use super::script_extensions::parse_script_extensions;
 use crate::error::{ConductorError, Result};
 
 /// Path of the pin file relative to a repo root.
@@ -43,6 +45,17 @@ struct PipelineConfig {
     /// keys are step names, so any key is allowed inside the table.
     #[serde(default)]
     resources: BTreeMap<String, String>,
+    /// `[scripts]`: the script endings the repo adds (#4162).
+    scripts: Option<ScriptsConfig>,
+}
+
+/// `[scripts]` in `pipeline.toml` (#4162).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptsConfig {
+    /// `[scripts] extensions`: endings added to runkon's default list, without the dot.
+    #[serde(default)]
+    extensions: Vec<String>,
 }
 
 impl PipelineConfig {
@@ -58,6 +71,7 @@ impl PipelineConfig {
             || self.release.is_some()
             || self.queue.is_some()
             || !self.resources.is_empty()
+            || self.scripts.is_some()
     }
 }
 
@@ -251,6 +265,8 @@ pub struct PipelineToml {
     pub queue: Option<QueueConfig>,
     /// `[resources]`: step name → pool.
     pub resources: BTreeMap<String, String>,
+    /// The default script endings plus `[scripts] extensions`.
+    pub script_extensions: ScriptExtensions,
 }
 
 /// Where a repo's pin file lives.
@@ -314,6 +330,9 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     }
     validate_resources(&config.resources)
         .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
+    let extras = config.scripts.as_ref().map(|s| s.extensions.as_slice());
+    let script_extensions = parse_script_extensions(extras.unwrap_or_default())
+        .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
@@ -335,6 +354,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         release: config.release,
         queue: config.queue,
         resources: config.resources,
+        script_extensions,
     })
 }
 
@@ -519,6 +539,32 @@ mod tests {
     #[test]
     fn invalid_toml_names_the_file() {
         assert!(err_of("base = = 1").contains("pipeline.toml"));
+    }
+
+    #[test]
+    fn script_extensions_are_added_to_the_default_list() {
+        let parse = |text: &str| parse_pipeline_toml(text, "t").unwrap().script_extensions;
+        // A file with only `[scripts]` needs no `base`.
+        let exts = parse("[scripts]\nextensions = [\"kts\", \"SH\"]\n");
+        assert_eq!(exts.extras(), ["kts"]);
+        assert!(exts.contains("sh") && exts.contains("kts"));
+        for text in ["base = \"0.24.0\"\n", "[scripts]\n"] {
+            assert_eq!(parse(text), ScriptExtensions::default(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bad_script_extension_is_refused_and_named() {
+        for bad in ["", ".kts", "a/b", "k ts", "*", "k,ts"] {
+            let msg = err_of(&format!("[scripts]\nextensions = [\"kts\", \"{bad}\"]\n"));
+            assert!(msg.contains("pipeline.toml"), "{bad}: {msg}");
+            assert!(msg.contains("`[scripts] extensions`"), "{bad}: {msg}");
+            let named = msg.contains(&format!("'{bad}'")) || msg.contains(&format!("\"{bad}\""));
+            assert!(named, "{bad}: {msg}");
+            assert!(msg.contains("adds"), "{bad}: {msg}");
+        }
+        let msg = err_of("[scripts]\nextension = [\"kts\"]\n");
+        assert!(msg.contains("extension"), "{msg}");
     }
 
     #[test]
