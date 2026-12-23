@@ -4,7 +4,6 @@ use super::*;
 use crate::queue::pools;
 use crate::queue::runkon::item::CHECK_POOL;
 use crate::queue::runkon::mapping::keep_edited_during_check;
-use crate::queue::snapshot;
 use crate::queue::store::Stores;
 use crate::waits::{ResourceWait, Wait};
 
@@ -57,13 +56,6 @@ impl Fixture {
     /// The items whose check was launched, in the order they were.
     fn checked_items(&self) -> Vec<String> {
         self.check_launches().into_iter().map(|l| l.item).collect()
-    }
-
-    /// What `queue status` says item `n` waits on. It reads another connection than the runner's.
-    fn shown_wait(&self, n: usize) -> Option<Wait> {
-        let id = self.item(n).id;
-        let entries = snapshot(&self.conn, &self.config).unwrap();
-        entries.into_iter().find(|e| e.item.id == id).unwrap().wait
     }
 
     pub(super) fn passes_check(&self) {
