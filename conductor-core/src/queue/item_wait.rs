@@ -318,8 +318,8 @@ impl WaitSource for QueueItemSource<'_> {
 mod tests {
     use super::*;
     use crate::queue::person::person_request;
-    use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
     use crate::queue::readiness::ItemFacts;
+    use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
     use crate::queue::runkon::item::{
         phases, ticket_blockers, CHECK_PHASE, MERGE_PHASE, RUN_PHASE,
     };

@@ -440,11 +440,7 @@ impl State<'_> {
             waiting_on: shared.waiting_on[at].clone(),
             waiting_for_merge: shared.merge_ahead(conn, self.config, &item),
             waiting_after: waiting_after(conn, &item),
-            waiting_external: shared
-                .external
-                .get(&item.id)
-                .filter(|_| under_way)
-                .cloned(),
+            waiting_external: shared.external.get(&item.id).filter(|_| under_way).cloned(),
             waiting_gate,
             waiting_for_slot,
             retry,

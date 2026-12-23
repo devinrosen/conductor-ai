@@ -196,7 +196,13 @@ async fn get_queue_item() {
     let (_, all) = server
         .json("GET", "/api/queue?items=all", LOCALHOST, "")
         .await;
-    for label in [fx::READY, fx::GATED, fx::FAILED, fx::RETRY_AFTER, fx::MERGED] {
+    for label in [
+        fx::READY,
+        fx::GATED,
+        fx::FAILED,
+        fx::RETRY_AFTER,
+        fx::MERGED,
+    ] {
         let id = server.fixture.item(label);
         let path = format!("/api/queue/{id}");
         let (status, item) = server.json("GET", &path, LOCALHOST, "").await;
@@ -331,12 +337,7 @@ async fn runkons_changes_of_the_queue_are_not_served() {
             405,
         ),
         ("DELETE", "/api/queue/pause".to_string(), json!({}), 405),
-        (
-            "POST",
-            "/api/queue/runner/stop".to_string(),
-            json!({}),
-            404,
-        ),
+        ("POST", "/api/queue/runner/stop".to_string(), json!({}), 404),
         (
             "POST",
             "/api/queue/runner/cancel-stop".to_string(),

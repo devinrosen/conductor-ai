@@ -53,9 +53,12 @@ fn queue_requests_never_run_gh() {
     let state_conn = conductor_core::db::open_database(&db_path).unwrap();
     let http = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
     let queue_routes = queue_reads::router(open_pools(&db_path).unwrap(), http, None);
-    let app = app_router()
-        .merge(queue_routes)
-        .with_state(AppState::new(state_conn, config.clone(), db_path, 16));
+    let app = app_router().merge(queue_routes).with_state(AppState::new(
+        state_conn,
+        config.clone(),
+        db_path,
+        16,
+    ));
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         for _ in 0..3 {
             let request = Request::get("/api/queue")

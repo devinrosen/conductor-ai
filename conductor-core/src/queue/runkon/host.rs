@@ -1721,8 +1721,8 @@ impl ConductorQueueHost {
         view: &QueueItem,
         now: DateTime<Utc>,
     ) -> HostResult<Option<String>> {
-        let pool = phase_pool(conn, &self.config.queue, item, phase, self.now())
-            .map_err(host_error)?;
+        let pool =
+            phase_pool(conn, &self.config.queue, item, phase, self.now()).map_err(host_error)?;
         let pools = Stores::on(conn)
             .and_then(|stores| stores.pool_views(now))
             .map_err(host_error)?;
