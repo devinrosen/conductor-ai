@@ -5301,7 +5301,13 @@ fn workflow_gate_commands_refuse_an_answer_by_ticket_that_names_no_waiting_gate(
             .stderr(predicate::str::contains(says));
         }
         for args in [
-            &[run_id.as_str(), "--ticket", "alpha#1", "--step-id", "gate-1"][..],
+            &[
+                run_id.as_str(),
+                "--ticket",
+                "alpha#1",
+                "--step-id",
+                "gate-1",
+            ][..],
             &["--step-id", "gate-1"][..],
         ] {
             gate_command(home.path(), command, args)

@@ -13,9 +13,9 @@ use runkon_ops::PoolView;
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
-use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
+use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
 use super::{resolve_item, QueueItem, QueueState};
 use crate::db::{immediate, query_collect};
