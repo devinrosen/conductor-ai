@@ -55,7 +55,7 @@ impl Db {
 
     fn agent_places(&self) -> u32 {
         let agent = self.pools().get("agent", chrono::Utc::now()).unwrap();
-        agent.capacity
+        agent.capacity.expect("the agents' pool has a size")
     }
 
     /// The pool of `review-pr` runs started outside the queue.
@@ -425,6 +425,44 @@ async fn the_pool_list_names_the_queue_item_of_a_holder_and_a_waiter() {
         for entry in one[side].as_array().unwrap() {
             assert!(entry.get("item_id").is_none(), "{one}");
         }
+    }
+}
+
+/// The `external` pool (#4274) is listed with its holder and its item, and has no size to set.
+#[tokio::test]
+async fn the_external_pool_is_listed_and_its_size_can_not_be_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conductor.db");
+    let conn = open_test_db_file(&path);
+    let fixture = fx::seed(&conn);
+    let item = fixture.item(fx::RUNNING).to_string();
+    let run = conductor_core::queue::get_item(&conn, &item).unwrap();
+    let run = run.workflow_run_id.unwrap();
+    conductor_core::queue::give_step_an_external_place(&conn, &run, "wait-for-pr-checks");
+    let state = AppState::new(conn, Config::default(), path, 64);
+    let db = Db { dir, state };
+    let addr = db.serve(&[], None).await;
+
+    let url = format!("http://{addr}/api/pools");
+    let list: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    let pools = list["pools"].as_array().unwrap();
+    let pool = pools.iter().find(|pool| pool["key"] == "external");
+    let pool = pool.unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(pool["external"], true, "{pool}");
+    assert_eq!(pool["unlimited"], true, "{pool}");
+    assert!(pool["capacity"].is_null(), "{pool}");
+    let holder = &pool["holders"][0];
+    assert_eq!(holder["holder"]["step"], "wait-for-pr-checks", "{pool}");
+    assert_eq!(holder["item_id"], item.as_str(), "{pool}");
+
+    let capacity = format!("{url}/external/capacity");
+    let client = reqwest::Client::new();
+    let set = client.put(&capacity).json(&json!({"capacity": 3}));
+    for request in [set, client.delete(&capacity)] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 422);
+        let refused: Value = response.json().await.unwrap();
+        assert_eq!(refused["code"], "pool_unlimited", "{refused}");
     }
 }
 

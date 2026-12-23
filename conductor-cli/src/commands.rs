@@ -575,7 +575,8 @@ pub enum PoolCommands {
     /// latest usage reading
     Set {
         /// The pool, as `queue pool list` shows it: `agent`, `merge:<repo>/<base>`, or a
-        /// pattern such as `merge:*` (quote it), whose size each pool it sizes gets
+        /// pattern such as `merge:*` (quote it), whose size each pool it sizes gets. `external`
+        /// has no limit, so its size can't be set
         pool: String,
         /// The number of places. 0 holds the pool: nobody gets a new place. (Only in the config
         /// does 0 count as 1)

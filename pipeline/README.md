@@ -636,7 +636,10 @@ verify-device = "simulator"
   names `verify` and not `verify-device` while the `verify` workflow that applies has a
   `verify-device` step.
 - **The pool** is any name without whitespace, `*` or `{{…}}`. `check` and `merge` are the queue's own
-  and are refused. `agent` is allowed, for a script that must not run beside an agent. Its size is
+  and are refused. `agent` is allowed, for a script that must not run beside an agent, and so is
+  `external`, for a step that waits on something outside (`my-deploy-wait = "external"`): it has no
+  limit, and shows the step as waiting
+  ([docs/queue.md](../docs/queue.md#the-external-pool)). Any other pool's size is
   `[queue.pools]` in the user's `~/.conductor/config.toml`, one place by default
   ([docs/queue.md](../docs/queue.md#a-pool-for-a-repos-own-step)).
 - **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for `[models]`:
@@ -660,12 +663,19 @@ otherwise: `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-devic
 `synced-suites`, `fixed-suites` and `resolved-suites`
 ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
+The base's steps that wait for CI checks take a place in the `external` pool, which has no limit
+(#4274): `wait-for-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
+`wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-fix-checks`,
+`wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and
+`wait-for-release-checks` ([docs/queue.md](../docs/queue.md#the-external-pool)).
+
 - **Overriding.** A repo's `[resources]` entry wins over a default, and a workflow file's own
   `resource` wins over both. A repo whose tests need the simulator sets `verify-device = "simulator"`. To
   let a step run with no place at all, rename the step in an override; a step can't be given "no
   pool" in `[resources]`.
-- **Not in the base files.** The defaults live in conductor (0.37.3 or later), not in the `.wf`
-  files, so that a repo's `[resources]` can still win. An older conductor takes no `compute` place,
+- **Not in the base files.** The defaults live in conductor (0.37.3 or later, and 0.42.0 or later for
+  `external`), not in the `.wf` files, so that a repo's `[resources]` can still win. An older
+  conductor takes no such place,
   and no `min_conductor` raise is needed.
 - **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
   repo without those steps gets no warning for the defaults.

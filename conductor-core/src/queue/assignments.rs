@@ -22,7 +22,8 @@ use super::check::CHECK_WORKFLOW;
 use super::pause::parse_length;
 use super::pools::{set_pool_size, HolderView, PoolOps};
 use super::runkon::item::{
-    is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, MERGE_POOL,
+    is_reserved_pool, pool_name_problem, pool_specs, AGENT_POOL, CHECK_POOL, EXTERNAL_POOL,
+    MERGE_POOL,
 };
 use super::runner::{MERGE_PREPARED_WORKFLOW, MERGE_WORKFLOW};
 use super::store::Stores;
@@ -341,6 +342,14 @@ fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
     if let Some(problem) = pool_name_problem(pool) {
         return Err(format!("the pool name {pool:?} {problem}"));
     }
+    // It has no limit, so agent steps in it would all run at once.
+    if pool == EXTERNAL_POOL {
+        return Err(format!(
+            "the pool `{EXTERNAL_POOL}` has no limit and is for script steps that wait on something \
+             outside, so no workflow's runs can use it; name such a step in `[resources]` of the \
+             repo's .conductor/pipeline.toml"
+        ));
+    }
     let key = PoolKey::new(pool);
     let plain = pool.replace(REPO_PART, "").replace(BASE_PART, "");
     if plain != pool {
@@ -361,7 +370,7 @@ fn check_pool(pool: &str, runs: RunsChoice) -> std::result::Result<(), String> {
             "the pool name {pool:?} has braces; only {REPO_PART} and {BASE_PART} mean something"
         ));
     }
-    // Each merge pool has a scope, and the other two have none.
+    // Each merge pool has a scope, and the queue's other pools have none.
     let has_scope = key.scope().is_some_and(|scope| !scope.is_empty());
     let exists = match key.name() {
         MERGE_POOL => has_scope,
@@ -859,19 +868,21 @@ pub(crate) fn created_size(conn: &Connection, pool: &PoolKey) -> Result<Option<u
         .optional()?)
 }
 
-/// How many places `pool` has at `now`, and who has them. One that nobody has used or sized yet
-/// has its own size ([`own_spec`]), or one place. The holders' labels don't name tickets.
+/// How many places `pool` has at `now` (`None`: no limit), and who has them. One that nobody has
+/// used or sized yet has its own size ([`own_spec`]), or one place. The holders' labels don't name tickets.
 pub(super) fn places_of(
     conn: &Connection,
     config: &QueueConfig,
     pool: &PoolKey,
     now: DateTime<Utc>,
-) -> Result<(u32, Vec<HolderView>)> {
+) -> Result<(Option<u32>, Vec<HolderView>)> {
     let views = Stores::on(conn)?.pool_views(now)?;
     Ok(match views.into_iter().find(|view| view.key == *pool) {
         Some(view) => (view.capacity, view.holders),
         None => (
-            own_spec(conn, config, pool)?.map_or(1, |spec| spec.capacity),
+            own_spec(conn, config, pool)?.map_or(Some(1), |spec| {
+                (!spec.is_unlimited()).then_some(spec.capacity)
+            }),
             Vec::new(),
         ),
     })
@@ -898,12 +909,13 @@ fn merge_warnings(
         return Ok(Vec::new());
     };
     let key = PoolKey::new(pool);
-    let (places, _) = places_of(conn, config, &key, now)?;
-    if places <= 1 {
-        return Ok(Vec::new());
-    }
+    let has = match places_of(conn, config, &key, now)?.0 {
+        Some(0 | 1) => return Ok(Vec::new()),
+        Some(n) => places(n),
+        None => "no limit".to_string(),
+    };
     Ok(vec![format!(
-        "the pool {pool} has {places} places, so two PRs can merge into the same base at the same \
+        "the pool {pool} has {has}, so two PRs can merge into the same base at the same \
          time; give merges a pool with one place to prevent that"
     )])
 }

@@ -318,7 +318,7 @@ impl PoolStore for RunPoolStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::item::{merge_pool, pool_specs};
+    use super::super::item::{merge_pool, pool_specs, EXTERNAL_POOL};
     use super::*;
 
     fn config(pools: &[(&str, u32)]) -> QueueConfig {
@@ -354,11 +354,8 @@ mod tests {
 
     fn size(db: &Path, pool: &PoolKey) -> Option<u32> {
         let store = SqlitePoolStore::open(db, Vec::new()).unwrap();
-        let status = store.status(Utc::now()).unwrap().into_iter();
-        status
-            .filter(|s| s.pool == *pool)
-            .map(|s| s.capacity)
-            .next()
+        let mut status = store.status(Utc::now()).unwrap().into_iter();
+        status.find(|s| s.pool == *pool)?.capacity
     }
 
     #[test]
@@ -404,6 +401,29 @@ mod tests {
         assert!(!next("check-plan"));
         store.reset_capacity(&agent, Utc::now()).unwrap();
         assert!(next("check-plan"));
+    }
+
+    /// `external` has no limit (#4274), also when a run asks before a runner recorded it.
+    #[test]
+    fn everyone_who_asks_for_the_external_pool_has_a_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let unstarted = dir.path().join("conductor.db");
+        drop(crate::test_helpers::open_test_db_file(&unstarted));
+        let (_dir, started) = started(&config(&[]));
+        let external = PoolKey::new(EXTERNAL_POOL);
+        for db in [&unstarted, &started] {
+            let store = RunPoolStore::open(db, &config(&[])).unwrap();
+            for run in ["r1", "r2", "r3", "r4", "r5"] {
+                assert!(take(&store, &external, run).unwrap(), "{run}");
+            }
+            let status = store.status(Utc::now()).unwrap();
+            let status = status.iter().find(|s| s.pool == external).unwrap();
+            assert!(status.external && status.unlimited, "{status:?}");
+            assert_eq!((status.capacity, status.places.len()), (None, 5));
+            // A runner that starts leaves it as it is.
+            start(db, &config(&[]));
+            assert!(take(&store, &external, "r6").unwrap());
+        }
     }
 
     #[test]

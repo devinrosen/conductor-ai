@@ -37,10 +37,14 @@ pub(crate) const MERGE_POOL: &str = "merge";
 pub const COMPUTE_POOL: &str = "compute";
 /// The places of the [`COMPUTE_POOL`] when `[queue.pools]` doesn't size it.
 pub const DEFAULT_COMPUTE_PLACES: u32 = 2;
+/// The pool of the script steps that wait on something outside, such as GitHub's CI (#4274). It
+/// has no limit, so nobody waits for a place: it shows who waits on what. It is reserved, as
+/// nothing sizes it, but `[resources]` may name it.
+pub const EXTERNAL_POOL: &str = "external";
 
-/// Whether `pool` is one of the queue's own pools, which no setting but the queue's sizes.
+/// Whether `pool` is one of the queue's own pools, which `[queue.pools]` can't size.
 pub(crate) fn is_reserved_pool(pool: &PoolKey) -> bool {
-    matches!(pool.name(), AGENT_POOL | CHECK_POOL | MERGE_POOL)
+    matches!(pool.name(), AGENT_POOL | CHECK_POOL | MERGE_POOL | EXTERNAL_POOL)
 }
 
 /// Why a setting can't name a pool `name`, if it can't.
@@ -353,8 +357,8 @@ pub fn plan(check: Option<CheckState>) -> Vec<PhaseName> {
 }
 
 /// The size of each pool: one place for the checks unless it is set live, `max_concurrent`
-/// ticket runs, one merge at a time per repo and base branch, the `compute` pool, and what
-/// `[queue.pools]` says.
+/// ticket runs, one merge at a time per repo and base branch, the `compute` pool, the
+/// `external` pool with no limit, and what `[queue.pools]` says.
 pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
     let compute = PoolKey::new(COMPUTE_POOL);
     let mut specs = vec![
@@ -362,6 +366,7 @@ pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
         PoolSpec::new(AGENT_POOL, config.max_concurrent.max(1)),
         PoolSpec::new(PoolKey::scoped(MERGE_POOL, "*"), 1),
         PoolSpec::new(compute.clone(), pool_size(config, &compute)),
+        PoolSpec::new(EXTERNAL_POOL, 0).external(),
     ];
     specs.extend(
         config

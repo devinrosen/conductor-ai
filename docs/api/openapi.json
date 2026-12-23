@@ -2216,10 +2216,13 @@
         "description": "A pool, or a pattern that sizes pools, as a person sees it.",
         "properties": {
           "capacity": {
-            "description": "The number of places: the override if there is one, else the default. 0 when nothing\nsizes the pool any more. There may be more holders than this.",
+            "description": "The number of places: the override if there is one, else the default. 0 when nothing\nsizes the pool any more, and `None` (`null`) when the pool is unlimited. There may be\nmore holders than this.",
             "format": "int32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "default_capacity": {
             "description": "The configured size of the key or pattern in `sized_by`.",
@@ -2229,6 +2232,10 @@
               "integer",
               "null"
             ]
+          },
+          "external": {
+            "description": "The pool is external (and so unlimited): its holders wait on an outside source, such\nas a pull request's checks. A host may label it \"Waiting on outside sources\".",
+            "type": "boolean"
           },
           "holders": {
             "description": "Who has a place, ordered by kind and id.",
@@ -2277,6 +2284,10 @@
               }
             ]
           },
+          "unlimited": {
+            "description": "The pool has no limit: every holder gets a place at once, and nobody waits. Its size\ncan't be set.",
+            "type": "boolean"
+          },
           "waiters": {
             "description": "Who waits for a place, the next one first.",
             "items": {
@@ -2289,7 +2300,6 @@
           "id",
           "key",
           "is_pattern",
-          "capacity",
           "holders",
           "waiters"
         ],
@@ -5723,6 +5733,13 @@
                       "ids": [],
                       "message": "what is wrong, for a person"
                     }
+                  },
+                  "pool_unlimited": {
+                    "value": {
+                      "code": "pool_unlimited",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
                   }
                 },
                 "schema": {
@@ -5929,6 +5946,13 @@
                   "invalid_until": {
                     "value": {
                       "code": "invalid_until",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "pool_unlimited": {
+                    "value": {
+                      "code": "pool_unlimited",
                       "ids": [],
                       "message": "what is wrong, for a person"
                     }

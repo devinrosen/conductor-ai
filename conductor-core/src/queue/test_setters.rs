@@ -13,7 +13,8 @@ use runkon_queue::{
 };
 
 use super::runkon::item::{
-    plan, ticket_blockers, ConductorItem, MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE,
+    plan, ticket_blockers, ConductorItem, EXTERNAL_POOL, MAX_ATTEMPTS, MERGE_PHASE, PREPARE_PHASE,
+    RUN_PHASE,
 };
 use super::runkon::mapping::{add_prepare, has_prepare};
 use super::runner::{read_notes, runner_info, write_notes};
@@ -366,6 +367,19 @@ pub fn fill_pool(conn: &Connection, pool: &PoolKey, holder: &Holder) {
 /// The step `step` of the run `run_id` has a place in the pool `pool`, which has room for one.
 pub fn give_step_a_place(conn: &Connection, pool: &str, run_id: &str, step: &str) {
     fill_pool(conn, &PoolKey::new(pool), &Holder::run(run_id, step));
+}
+
+/// The step `step` of the run `run_id` has a place in the `external` pool (#4274), which has no
+/// limit.
+pub fn give_step_an_external_place(conn: &Connection, run_id: &str, step: &str) {
+    // SAFETY: as in `Stores::on`.
+    let shared = unsafe { Connection::from_handle(conn.handle()) }.unwrap();
+    let spec = PoolSpec::new(EXTERNAL_POOL, 0).external();
+    let store = SqlitePoolStore::open_checked(Arc::new(Mutex::new(shared)), vec![spec]).unwrap();
+    let holder = Holder::run(run_id, step);
+    let pool = PoolKey::new(EXTERNAL_POOL);
+    let place = store.acquire(&pool, &holder, 0, Duration::hours(4), Utc::now());
+    assert!(place.unwrap().is_some(), "an unlimited pool has a place");
 }
 
 /// The run `run_id` is suspended before `step` until `pool` has a free place, and stands in its
