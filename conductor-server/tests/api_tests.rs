@@ -145,6 +145,25 @@ async fn test_unknown_api_route_returns_json_404() {
 }
 
 #[tokio::test]
+async fn test_api_docs_serves_swagger_ui() {
+    let base = spawn_test_server().await;
+
+    // Redirects to `/api/docs/`, which reqwest follows.
+    let resp = reqwest::get(format!("{base}/api/docs")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.url().path(), "/api/docs/");
+    let page = resp.text().await.unwrap();
+    assert!(page.contains("swagger-ui-bundle.js"), "page: {page}");
+
+    // The assets are built in too, not only the page.
+    let resp = reqwest::get(format!("{base}/api/docs/swagger-ui-bundle.js"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.bytes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_root_returns_plain_404() {
     let base = spawn_test_server().await;
 

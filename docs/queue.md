@@ -1714,6 +1714,29 @@ second try failed for another reason).
 The count and the time are kept in the runkon item's payload (`transient_retries`,
 `transient_retry_at`), so they needed no migration.
 
+### A CI check that failed on a download or network error
+
+A required check can fail for the same kind of reason inside CI, with nothing wrong in the PR
+(#4304). Before the merge steps (`check-pr-ready`, and every step that runs `wait-for-pr-checks`)
+refuse on a failing required check, they look at the failed jobs of its GitHub Actions run. When every one of
+them failed on an infrastructure error, the step runs `gh run rerun <run> --failed` and waits for
+the checks again, so the item isn't parked.
+
+- **What counts:** a line in the failed step's log with a failed or broken download, a DNS,
+  connection or TLS error, an HTTP 429 or 5xx, or a lost runner. A job that failed only because
+  a job it needs failed is judged by that other job.
+- **What never counts:** a log with a test failure or a compile error, even next to such a line; a
+  log with no known error; a check that isn't a GitHub Actions job.
+- **Once per head commit.** A run that is above attempt 1, whoever reran it, isn't rerun.
+- **It waits for the run to finish first,** because GitHub doesn't rerun a run in progress.
+- **When the log can't be read or GitHub refuses the rerun,** the check refuses as before, with a
+  `Note:` in the step's stderr saying why. A dry run reruns nothing.
+
+The step's context names the job, the matched line and the rerun. When the rerun fails too, the item
+is parked with `required check failing on <sha>: <names> (rerun once after an infrastructure error)`.
+The patterns and the permission a rerun needs are in
+[pipeline/README.md](../pipeline/README.md#rerunning-a-check-that-failed-on-infrastructure).
+
 The other wait that needs no person while an item stays in its place is `base_conflict`, with the
 files of a conflict a base check found: the item's own merge run resolves it at its turn
 ([Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).

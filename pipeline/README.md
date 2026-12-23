@@ -504,6 +504,39 @@ pr_checks = false   # true (the default): wait for checks to register
 - It needs base 0.30.0 or later and the binary from the same release: older binaries refuse a
   `pipeline.toml` with a `[ci]` table, so upgrade every installed binary before committing one.
 
+## Rerunning a check that failed on infrastructure
+
+verify-and-merge reruns a failing required check once when it failed on an infrastructure error
+rather than on the PR (#4304). `check-pr-ready.sh` and `wait-for-pr-checks.sh` do it through
+`lib-ci-rerun.sh`: they read the failed jobs of the check's GitHub Actions run, run
+`gh run rerun <run> --failed` once that run has finished, and wait for the checks again.
+
+Every failed job of the run, required or not, must have a line in its failed steps' log (or its
+failure annotations) that matches `CI_INFRA_RE`, the one list of patterns in the library:
+
+| Group | Examples |
+|---|---|
+| a failed or broken download | `failed to download`, `spurious network error`, `InvalidArchive`, `unexpected EOF`, curl's network exit codes |
+| DNS | `could not resolve host`, `no such host`, `ENOTFOUND` |
+| connection and TLS | connection reset, refused or timed out, `i/o timeout`, `TLS handshake` |
+| HTTP 429 and 5xx | `HTTP 503`, `returned error: 502`, `429 Too Many Requests`; never a bare number |
+| a lost runner | `lost communication with the server`, `received a shutdown signal` |
+
+- **A test failure or a compile error always wins.** A log that matches `CI_REAL_FAILURE_RE` (rustc,
+  cargo test, nextest, rustfmt, TypeScript, C-style compilers, Go, Xcode, jest, pytest) is never
+  rerun, whatever else it holds. Lines about `localhost` don't count as infrastructure errors.
+- **`needs`:** a job that failed only because a job it needs failed, such as one that collects the
+  results of others, is judged by that job. The `needs` come from the workflow file at the head; a
+  job of a reusable workflow isn't matched and stops the rerun.
+- **Once per head commit:** a run above attempt 1 is never rerun, whoever reran it.
+- **Never rerun:** a check that isn't a GitHub Actions job, a log that can't be read, and anything
+  in a dry run. The check then refuses as it would without this.
+- **Permission:** the `gh` login the steps run with needs write access to the repo's Actions
+  (`actions: write` for a fine-grained token or an app). Without it GitHub refuses the rerun, and
+  the check refuses with a note saying so.
+- **No setting turns it off:** it acts only on a check that would have stopped the merge. The wait's
+  45 minutes cover the first round and the rerun together.
+
 ## Workflow diagrams in the PR: `[pr_body] workflow_diagrams`
 
 A PR the pipeline opens (`push-and-pr.sh`) gets a `## Workflow diagrams` section, after

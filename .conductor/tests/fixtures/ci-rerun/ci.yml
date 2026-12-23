@@ -1,0 +1,49 @@
+# The jobs of conductor-ai's CI that matter to lib-ci-rerun.sh, trimmed; `needs` in each form it reads.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Not a job name
+        run: echo ok
+
+  test-build:
+    name: "Test Build" # quoted, with a comment
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          cargo nextest archive
+
+  test-partition:
+    name: Test (${{ matrix.partition }}/2)
+    needs: [test-build]
+    runs-on: ubuntu-latest
+
+  test:
+    name: Test
+    needs:
+      - changes
+      - test-build
+      # A comment in the list.
+      - test-partition
+    if: always()
+    runs-on: ubuntu-latest
+
+  report:
+    needs: [
+      test,
+      changes
+    ]
+    runs-on: ubuntu-latest
+
+  clippy:
+    name: Clippy
+    needs: [changes]
+    runs-on: ubuntu-latest
