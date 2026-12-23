@@ -1,85 +1,50 @@
+//! Running the API server: `conductor server run`.
+
 use std::sync::Arc;
 
 use anyhow::Result;
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::queue::pools::{open_pools, ChangeWatcher};
+use conductor_core::server_token;
 use conductor_core::Conductor;
-
-use conductor_core::web_token;
-use conductor_web::auth::check_bind;
-use conductor_web::checks::with_checks;
-use conductor_web::events::ConductorEvent;
-use conductor_web::fallback::app_router;
-use conductor_web::state::AppState;
-use conductor_web::{pool_assignments, pools, tailscale};
 use runkon_http::LiveUpdates;
 
-/// A plain function, not `#[tokio::main]`: the environment may only change before the
-/// runtime starts its worker threads.
-fn main() -> Result<()> {
-    let options = match parse_args(std::env::args().skip(1)) {
-        Ok(Some(options)) => options,
-        Ok(None) => {
-            print!("{USAGE}");
-            return Ok(());
-        }
-        Err(e) => {
-            eprintln!("conductor-web: {e}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-    };
-    conductor_core::config::drop_redundant_db_path_env();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(serve(options))
+use crate::auth::check_bind;
+use crate::checks::with_checks;
+use crate::events::ConductorEvent;
+use crate::fallback::app_router;
+use crate::state::AppState;
+use crate::{pool_assignments, pools, tailscale};
+
+/// The options of `conductor server run`.
+#[derive(Debug, Default)]
+pub struct Options {
+    /// Start with a server token on a non-loopback address without a TLS terminator.
+    pub allow_plain_http: bool,
 }
 
-const USAGE: &str = "\
-Usage: conductor-web [--allow-plain-http]
-
-Serves the conductor API on CONDUCTOR_HOST:CONDUCTOR_PORT (127.0.0.1:3000 by default).
-
-Options:
-  --allow-plain-http  Start with a web token on a non-loopback address without a TLS terminator
-  -h, --help          Print this help
-";
-
-/// The command-line options of conductor-web.
-struct Options {
-    allow_plain_http: bool,
-}
-
-/// The options in `args`, `None` for `--help`, or an error naming an unknown argument.
-fn parse_args(
-    args: impl IntoIterator<Item = String>,
-) -> std::result::Result<Option<Options>, String> {
-    let mut options = Options {
-        allow_plain_http: false,
-    };
-    for arg in args {
-        match arg.as_str() {
-            "--allow-plain-http" => options.allow_plain_http = true,
-            "-h" | "--help" => return Ok(None),
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok(Some(options))
-}
-
-async fn serve(options: Options) -> Result<()> {
-    conductor_core::build_info::init(conductor_core::git_build_info!());
-
+/// Serve the API until the process ends: `conductor server run`.
+///
+/// A plain function, not an async one: the caller's environment may only change before the
+/// runtime starts its worker threads, and only this command starts a runtime for the server. It
+/// installs the server's log subscriber, so the caller must not have installed one.
+pub fn run(options: Options) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(options))
+}
 
+async fn serve(options: Options) -> Result<()> {
     // Check the bind address against the token before opening the database, so a refused
-    // start has no side effects.
+    // start leaves no database behind.
     let host: std::net::IpAddr = std::env::var("CONDUCTOR_HOST")
         .unwrap_or_else(|_| "127.0.0.1".to_string())
         .parse()
@@ -88,26 +53,30 @@ async fn serve(options: Options) -> Result<()> {
         .unwrap_or_else(|_| "3000".to_string())
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid CONDUCTOR_PORT: {e}"))?;
-    let token = web_token::load_configured(
-        std::env::var_os(web_token::ENV_VAR),
-        &web_token::token_path(),
-    )?;
+    server_token::refuse_old_env(std::env::var_os(server_token::OLD_ENV_VAR))?;
+    let token_file = server_token::resolve_file(conductor_core::config::conductor_dir())?;
+    if let Some(warning) = &token_file.warning {
+        tracing::warn!("{warning}");
+    }
+    let token =
+        server_token::load_configured(std::env::var_os(server_token::ENV_VAR), &token_file.path)?;
     let bind_check = check_bind(host, token.is_some(), options.allow_plain_http)
         .map_err(|e| anyhow::anyhow!(e))?;
     bind_check.log(host);
 
     let conductor = Conductor::open()?;
-    let web_hosts =
-        tailscale::accepted_hosts(&conductor.config.web, &tailscale::tailscale_program()).await;
-    let http_config = pools::http_config(host, port, &web_hosts).map_err(|e| anyhow::anyhow!(e))?;
+    let server_hosts =
+        tailscale::accepted_hosts(&conductor.config.server, &tailscale::tailscale_program()).await;
+    let http_config =
+        pools::http_config(host, port, &server_hosts).map_err(|e| anyhow::anyhow!(e))?;
     tracing::info!(
         "Accepted host names: {}",
-        pools::host_names(host, &web_hosts)
+        pools::host_names(host, &server_hosts)
             .collect::<Vec<_>>()
             .join(", ")
     );
     let _process_guard = conductor_core::process_registry::register_or_warn(
-        conductor_core::process_registry::ProcessKind::Web,
+        conductor_core::process_registry::ProcessKind::Server,
     );
 
     // Reap orphaned agent runs on startup.
@@ -262,16 +231,16 @@ async fn serve(options: Options) -> Result<()> {
                     let slug = wt_slugs.get(wt_id.as_str()).copied();
                     (slug, run)
                 });
-                let transitions = conductor_web::notify::detect_agent_terminal_transitions(
+                let transitions = crate::notify::detect_agent_terminal_transitions(
                     runs_iter, &mut seen, &mut init,
                 );
                 for t in &transitions {
-                    conductor_web::notify::fire_agent_run_notification(
+                    crate::notify::fire_agent_run_notification(
                         &conn,
                         &cfg.notifications,
                         cfg.notify_hooks(),
                         Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
-                        &conductor_web::notify::AgentRunNotificationArgs {
+                        &crate::notify::AgentRunNotificationArgs {
                             run_id: &t.run_id,
                             worktree_slug: t.worktree_slug.as_deref(),
                             succeeded: t.succeeded,
@@ -286,13 +255,13 @@ async fn serve(options: Options) -> Result<()> {
 
                 // Detect workflow run terminal transitions and fire notifications.
                 let workflow_runs = conductor_core::workflow::list_all_workflow_runs(&conn, 200)?;
-                let wf_transitions = conductor_web::notify::detect_workflow_terminal_transitions(
+                let wf_transitions = crate::notify::detect_workflow_terminal_transitions(
                     workflow_runs.iter(),
                     &mut wf_seen,
                     &mut wf_init,
                 );
                 for t in &wf_transitions {
-                    let wf_ctx = conductor_web::notify::NotificationCtx {
+                    let wf_ctx = crate::notify::NotificationCtx {
                         conn: &conn,
                         config: &cfg.notifications,
                         hooks: cfg.notify_hooks(),
@@ -300,9 +269,9 @@ async fn serve(options: Options) -> Result<()> {
                             conductor_core::notify::SqliteDedupStore::default_db(),
                         ),
                     };
-                    conductor_web::notify::fire_workflow_notification(
+                    crate::notify::fire_workflow_notification(
                         &wf_ctx,
-                        &conductor_web::notify::WorkflowNotificationArgs {
+                        &crate::notify::WorkflowNotificationArgs {
                             run_id: &t.run_id,
                             workflow_name: &t.workflow_name,
                             target_label: t.target_label.as_deref(),
@@ -350,12 +319,12 @@ async fn serve(options: Options) -> Result<()> {
                                 conductor_core::notify::gate_pending_ms(started_at_str, now);
                             let (rs, br) =
                                 conductor_core::notify::parse_target_label(target_label.as_deref());
-                            conductor_web::notify::fire_gate_pending_too_long_notification(
+                            crate::notify::fire_gate_pending_too_long_notification(
                                 &conn,
                                 &cfg.notifications,
                                 cfg.notify_hooks(),
                                 Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
-                                &conductor_web::notify::GatePendingTooLongArgs {
+                                &crate::notify::GatePendingTooLongArgs {
                                     step_id: &step.id,
                                     step_name: &step.step_name,
                                     workflow_run_id: &step.workflow_run_id,
@@ -495,9 +464,9 @@ async fn serve(options: Options) -> Result<()> {
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-        let mut detector = conductor_web::db_events::DbEventDetector::default();
-        let mut queue_watcher = conductor_web::db_events::QueueWatcher::default();
-        let mut pool_keeper = conductor_web::db_events::PoolKeeper::default();
+        let mut detector = crate::db_events::DbEventDetector::default();
+        let mut queue_watcher = crate::db_events::QueueWatcher::default();
+        let mut pool_keeper = crate::db_events::PoolKeeper::default();
         // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
         let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
         // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
@@ -518,7 +487,7 @@ async fn serve(options: Options) -> Result<()> {
                 // so a drained PermissionRequest notifies on this same tick.
                 conductor_core::session::spool::drain_for_db(&conn, &db_path);
                 let now = chrono::Utc::now();
-                // Bounded by the small web per-tick byte budget: the shared connection is held here.
+                // Bounded by the small server per-tick byte budget: the shared connection is held here.
                 transcript_ingester.poll(&conn, now);
                 let cfg = cfg.blocking_read();
                 idle_notifier.poll(
@@ -528,7 +497,7 @@ async fn serve(options: Options) -> Result<()> {
                     Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
                     now,
                 );
-                let res = conductor_web::db_events::poll_pending(
+                let res = crate::db_events::poll_pending(
                     &mut detector,
                     &mut pending_notifier,
                     &conn,
@@ -581,9 +550,9 @@ async fn serve(options: Options) -> Result<()> {
                 Err(e) => {
                     // notification_log dedup prevents duplicates with a fresh detector.
                     tracing::warn!("db event detector panicked: {e}");
-                    detector = conductor_web::db_events::DbEventDetector::default();
-                    queue_watcher = conductor_web::db_events::QueueWatcher::default();
-                    pool_keeper = conductor_web::db_events::PoolKeeper::default();
+                    detector = crate::db_events::DbEventDetector::default();
+                    queue_watcher = crate::db_events::QueueWatcher::default();
+                    pool_keeper = crate::db_events::PoolKeeper::default();
                     pending_notifier = conductor_core::notify::PendingNotifier::new();
                     idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
                     transcript_ingester =
@@ -677,31 +646,8 @@ fn compute_step_events(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_step_events, parse_args};
+    use super::compute_step_events;
     use conductor_core::agent::{AgentRun, AgentRunEvent, AgentRunStatus};
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn parse_args_accepts_the_flag_and_help() {
-        assert!(!parse_args(args(&[])).unwrap().unwrap().allow_plain_http);
-        assert!(
-            parse_args(args(&["--allow-plain-http"]))
-                .unwrap()
-                .unwrap()
-                .allow_plain_http
-        );
-        assert!(parse_args(args(&["--help"])).unwrap().is_none());
-        assert!(parse_args(args(&["-h"])).unwrap().is_none());
-    }
-
-    #[test]
-    fn parse_args_refuses_an_unknown_argument() {
-        let err = parse_args(args(&["--tls"])).err().unwrap();
-        assert!(err.contains("--tls"), "{err}");
-    }
 
     fn make_run(id: &str) -> AgentRun {
         AgentRun {
@@ -818,6 +764,3 @@ mod tests {
         assert_eq!(new_tracker["run1"], ("ev1".to_string(), 1));
     }
 }
-
-#[cfg(test)]
-conductor_core::isolate_test_home!();

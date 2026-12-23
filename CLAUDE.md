@@ -7,10 +7,10 @@ Guidance for Claude Code in this repository: the commands, the rules and the con
 ```bash
 cargo build                    # Build all crates
 cargo build --release          # Release build
-cargo build --bin conductor    # One binary: conductor, conductor-tui or conductor-web
+cargo build --bin conductor    # One binary: conductor or conductor-tui
 
 # Progressive testing: only test what you touched (much faster dev loop)
-cargo test -p conductor-core              # or conductor-cli, conductor-tui, conductor-web
+cargo test -p conductor-core              # or conductor-cli, conductor-tui, conductor-server
 cargo test -p conductor-core --lib agent  # one module within a crate
 cargo test -p conductor-core <test_name>  # a single test by name
 
@@ -31,9 +31,9 @@ There is no Makefile or justfile. Each worktree has its own `target/`. Sharing c
 **Conductor** is a multi-repo orchestration tool: it manages git repos, worktrees, tickets and AI agent runs locally with SQLite. Layers, runkon crates, how a run executes and the database tables are in [docs/architecture.md](docs/architecture.md).
 
 - **conductor-core:** library crate with all domain logic. Everything lives here.
-- **conductor-cli:** thin binary wrapping core with clap subcommands. The installed `conductor` is also the MCP server.
+- **conductor-cli:** thin binary wrapping core with clap subcommands. The installed `conductor` is also the MCP server and the API server (`conductor server run`).
 - **conductor-tui:** TUI binary using ratatui and crossterm.
-- **conductor-web:** axum API server, the `/api` routes and live events behind the iPhone app. It serves no pages.
+- **conductor-server:** library crate with the axum API server, the `/api` routes and live events behind the iPhone app. It serves no pages.
 
 The `runkon-*` workflow engine crates come from crates.io and live in [runkon/runkon](https://github.com/runkon/runkon).
 
@@ -77,7 +77,7 @@ Background: [Test isolation](docs/development.md#test-isolation).
 
 ### Schema compatibility
 
-A binary refuses to open a database whose schema version is newer than it knows. That covers conductor's own schema and those of runkon-queue and runkon-pool, which keep tables in the same file with versions of their own. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, web server and the `conductor` that workflow script steps call.
+A binary refuses to open a database whose schema version is newer than it knows. That covers conductor's own schema and those of runkon-queue and runkon-pool, which keep tables in the same file with versions of their own. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, API server and the `conductor` that workflow script steps call.
 
 - **Never run a new-migration branch's build against the real home.** A branch that only moves to a runkon with a newer schema is one too. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([it wins](docs/architecture.md#schema-compatibility)).
 - Upgrade all installed binaries together.
@@ -152,7 +152,7 @@ Read the matching section of [pipeline/README.md](pipeline/README.md) before cha
 - **To start a run and watch it** from a session or script, run `conductor workflow run <wf> <repo> <worktree> --wait --json` as one background command. A target flag (`--pr`, `--repo`, `--workflow-run` or `--ticket`) can stand in for `<repo> <worktree>`, and inside a worktree both may be left out ([reference](docs/cli/workflow.md#conductor-workflow-run)). Its first stdout line is `{"run_id":"<id>"}`, then it waits and exits like `conductor workflow wait <id> --json` (0-4; 71 when usage admission refuses and no run exists). Don't copy a run ID from `--background` or `conductor_run_workflow` into a separate `workflow wait`.
 - **A GitHub issue filed after the last ticket sync** isn't known to conductor yet. Run a full `conductor_sync_tickets` (syncing that single ticket fails) before passing its number as `ticket_id`.
 - JS dependency auto-install detects the package manager by lockfile: bun > pnpm > yarn > npm.
-- **After changing a route, parameter or response** in `conductor-web`, run `cargo run --bin gen-api-docs` and commit `docs/api/` ([details](docs/development.md#generated-api-reference)).
+- **After changing a route, parameter or response** in `conductor-server`, run `cargo run --bin gen-api-docs` and commit `docs/api/` ([details](docs/development.md#generated-api-reference)).
 - **After changing a command, argument or its help text** in `conductor-cli`, run `cargo run --bin gen-cli-docs` and commit `docs/cli/` ([details](docs/development.md#generated-cli-reference)).
 - Ticket upserts use `ON CONFLICT DO UPDATE` on `(repo_id, source_type, source_id)` for idempotency.
 

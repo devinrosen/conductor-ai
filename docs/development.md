@@ -14,7 +14,6 @@ cargo build                     # Build all crates
 cargo build --release           # Release build
 cargo build --bin conductor     # Build CLI only
 cargo build --bin conductor-tui # Build TUI only
-cargo build --bin conductor-web # Build the API server only
 
 cargo test                      # Run all tests
 cargo test --lib github         # Run specific module tests
@@ -53,7 +52,7 @@ The first worktree pays the full compile cost, and later ones pull unchanged cra
 
 ### The scripts' shared target directory
 
-`build.sh`, `restart.sh`, `install-cli.sh`, `install-web.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
+`build.sh`, `restart.sh`, `install-cli.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
 
 Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-target.sh`:
 
@@ -120,7 +119,7 @@ Rulesets:
 
 ## Generated API reference
 
-`docs/api/openapi.json` (the web API's OpenAPI document) and `docs/api/routes.md` (a one-page route table) are generated from the route code in `conductor-web`. Never edit them by hand.
+`docs/api/openapi.json` (the API's OpenAPI document) and `docs/api/routes.md` (a one-page route table) are generated from the route code in `conductor-server`. Never edit them by hand.
 
 Regenerate and commit them after changing a route, its parameters, bodies or responses, or the doc comment of a handler or of a type in the API. Some of those types are in `conductor-core`.
 
@@ -128,7 +127,7 @@ Regenerate and commit them after changing a route, its parameters, bodies or res
 cargo run --bin gen-api-docs
 ```
 
-- **When they are out of date,** a `conductor-web` test fails and names the command.
+- **When they are out of date,** a `conductor-server` test fails and names the command.
 - **On a merge conflict** in these files, resolve the code first, then regenerate them instead of merging by hand.
 - **A release doesn't change them:** the committed document has a placeholder version. The one a server returns has conductor's version.
 
@@ -138,7 +137,7 @@ Other tests fail when a route in the router isn't documented, or lacks a summary
 
 `GET /health` tells a client which server it talks to: `release` is the conductor release version (for example `0.34.2`), and `api` is the API level, an integer the iPhone app compares against the minimum it needs. `version` is the short git SHA of the build, kept for existing readers; it is not the release version.
 
-The level is `API_LEVEL` in `conductor-web/src/routes/health.rs`. Bump it by one in the same PR as any change the app must know about: a new route it depends on, or a changed or removed response field or shape. An additive change the app can ignore needs no bump. The level only ever increases.
+The level is `API_LEVEL` in `conductor-server/src/routes/health.rs`. Bump it by one in the same PR as any change the app must know about: a new route it depends on, or a changed or removed response field or shape. An additive change the app can ignore needs no bump. The level only ever increases.
 
 ## Generated CLI reference
 
@@ -167,7 +166,7 @@ The milestone queue's outward shapes are a contract: the iPhone app, scripts, no
 |---|---|
 | `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them, the list of the pools, and the workflows assigned to them |
 | `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold, pool set, reset, assign and unassign), with refusals |
-| `conductor-web/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
+| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, `POST /api/queue/{item_id}/retry` with its refusals, `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
 
 A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The list of the pools has one golden, also there: `conductor queue pool list --json`, `conductor_queue_pool_list` and `GET /api/pools` are compared with it. So has the list of the assignments, with `GET /api/pool-assignments`. These tests only compare: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
@@ -181,7 +180,7 @@ When a change of the output is intended, update the files and review the diff:
 ```bash
 UPDATE_GOLDEN=1 cargo test -p conductor-core --test queue_contract
 UPDATE_GOLDEN=1 cargo test -p conductor-cli --test queue_contract
-UPDATE_GOLDEN=1 cargo test -p conductor-web --test queue_contract
+UPDATE_GOLDEN=1 cargo test -p conductor-server --test queue_contract
 ```
 
 The parts of [#3915](https://github.com/devinrosen/conductor-ai/issues/3915) that move the queue onto `runkon-queue` must not change the golden files. They change how the fixture writes its rows instead.

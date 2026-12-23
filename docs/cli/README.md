@@ -25,7 +25,7 @@ Commands:
   dev            Development utilities
   notifications  Manage notification hooks (alias: notify) [aliases: notify]
   session        Interactive Claude Code sessions: open, resume or focus one in tmux
-  web            conductor-web settings
+  server         The API server behind the iPhone app: run it, or print its token
   github         GitHub helpers: check text before it is posted
   help           Print this message or the help of the given subcommand(s)
 
@@ -54,5 +54,5 @@ Options:
 | [`conductor dev`](dev.md) |  | Development utilities |
 | [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |
 | [`conductor session`](session.md) |  | Interactive Claude Code sessions: open, resume or focus one in tmux |
-| [`conductor web`](web.md) |  | conductor-web settings |
+| [`conductor server`](server.md) |  | The API server behind the iPhone app: run it, or print its token |
 | [`conductor github`](github.md) |  | GitHub helpers: check text before it is posted |

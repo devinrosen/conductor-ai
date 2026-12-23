@@ -82,9 +82,9 @@ impl Authorizer for PoolAccess {
             token,
         ) {
             Ok(()) => Ok(Actor::new("web")),
-            Err(CallRefusal::NoToken) => {
-                Err(Denied::unauthenticated("this server needs its web token"))
-            }
+            Err(CallRefusal::NoToken) => Err(Denied::unauthenticated(
+                "this server needs its server token",
+            )),
             Err(CallRefusal::NotLocal) => Err(Denied::forbidden(NOT_LOCAL_MESSAGE)),
         }
     }
@@ -102,7 +102,7 @@ pub fn host_names(bind: IpAddr, hosts: &[String]) -> impl Iterator<Item = String
 }
 
 /// Under which host names the routes answer on a server bound to `bind`: this machine's, the
-/// bind address when it is a single one, and `hosts` (`[web] hosts`). Pages that the server on
+/// bind address when it is a single one, and `hosts` (`[server] hosts`). Pages that the server on
 /// `port` serves may make changes.
 ///
 /// Refused, with a message that names the setting, when one of `hosts` can't be a host.
@@ -113,7 +113,7 @@ pub fn http_config(bind: IpAddr, port: u16, hosts: &[String]) -> Result<HttpConf
     HttpConfig::default()
         .with_hosts(names)
         .and_then(|config| config.with_origins(origins))
-        .map_err(|e: ConfigError| format!("`[web] hosts` in config.toml: {e}"))
+        .map_err(|e: ConfigError| format!("`[server] hosts` in config.toml: {e}"))
 }
 
 /// The pool routes over `pools`, which need `token` when there is one. The running steps in no
@@ -255,7 +255,7 @@ mod tests {
     fn an_entry_that_is_no_host_is_refused_by_its_setting() {
         for bad in ["https://mac.example.ts.net", "*.ts.net", "", "mac/x"] {
             let error = config("127.0.0.1", &[bad]).unwrap_err();
-            assert!(error.contains("`[web] hosts`"), "{error}");
+            assert!(error.contains("`[server] hosts`"), "{error}");
             assert!(error.contains(&format!("{bad:?}")), "{error}");
         }
     }

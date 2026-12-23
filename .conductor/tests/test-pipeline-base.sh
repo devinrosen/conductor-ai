@@ -246,8 +246,8 @@ fi
 for brief in plan implement implement-ticket address-reviews fix-verify fix-precheck complete-plan lint-fix-impl; do
   b="$ex/.conductor/agents/$brief.md"
   if [ ! -f "$b" ]; then fail "$brief.md is not in the base"; continue; fi
-  if grep -qiE 'cargo|conductor-(core|cli|tui|web)/' "$b"; then
-    fail "$brief.md names cargo or a conductor-ai path: $(grep -niE 'cargo|conductor-(core|cli|tui|web)/' "$b" | head -2)"
+  if grep -qiE 'cargo|conductor-(core|cli|tui|server)/' "$b"; then
+    fail "$brief.md names cargo or a conductor-ai path: $(grep -niE 'cargo|conductor-(core|cli|tui|server)/' "$b" | head -2)"
   fi
   # a commit-subject example is a code span ending in "(#...)", not a prose issue reference
   if grep -qE '\(#[^)]*\)`' "$b"; then

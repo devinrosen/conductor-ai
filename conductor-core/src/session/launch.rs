@@ -2,7 +2,7 @@
 //! main checkout (#3763), in tmux (RFC 021 §5, #3158).
 //!
 //! [`open_session`] is the single entry point behind `conductor session open`, the
-//! `conductor_open_session` MCP tool, the TUI `C` key and conductor-web's
+//! `conductor_open_session` MCP tool, the TUI `C` key and the server's
 //! `POST /api/repos/{id}/sessions`. Everything that touches tmux goes through the [`Tmux`]
 //! trait, so tests need neither tmux nor `claude`.
 

@@ -12,7 +12,7 @@
 //! `y` is a maximum, not a promise: conditional repeats may never run. A step that can run
 //! only once gets no entry. Every run, child runs included, is labelled from its own
 //! `definition_snapshot` and its own rows, so a child workflow is counted separately from
-//! its caller. The TUI, conductor-web, `conductor workflow wait` and the MCP tools all read
+//! its caller. The TUI, the server, `conductor workflow wait` and the MCP tools all read
 //! labels from here so they agree.
 
 use std::collections::{BTreeSet, HashMap};

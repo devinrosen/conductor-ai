@@ -142,7 +142,7 @@ Conductor launches sessions as well as observing them (#3158). One core function
 - a TUI key on a worktree ("open session");
 - `conductor session open <repo> [<worktree>] [--new] [--prompt <text> | --prompt-file <path|->] [--window <name>] [--no-focus] [--json]`;
 - an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view;
-- two loopback-only conductor-web routes (#3764), for the iOS app. `POST /api/repos/{id}/sessions` opens the main checkout, or the worktree given as `worktree_id`, and never switches tmux focus. It returns a `state` (`started`, `resumed` or `live`), a `handle` and the session's Remote Control URL. `GET /api/sessions/{handle}` returns the URL again.
+- two loopback-only routes of the conductor server (#3764), for the iOS app. `POST /api/repos/{id}/sessions` opens the main checkout, or the worktree given as `worktree_id`, and never switches tmux focus. It returns a `state` (`started`, `resumed` or `live`), a `handle` and the session's Remote Control URL. `GET /api/sessions/{handle}` returns the URL again.
 
 **The Remote Control URL** is null until Remote Control connects, usually a few seconds after launch, so the client polls the GET route. Conductor reads it on request from Claude Code's `<claude dir>/sessions/<pid>.json` (`https://claude.ai/code/<bridgeSessionId>`) and stores nothing. That file is undocumented, so a missing or unexpected one means "no link yet", never an error. The handle is the Claude process (`<pid>-<start time>`), not the folder, because several sessions can share a folder, and not the run, because the run row doesn't exist until the session hook fires.
 
@@ -399,7 +399,7 @@ Not yet observed: a denied permission (probably no `PostToolUse`, so `Stop` and 
 
 ### Spike C: hook → database → TUI (2026-11-02)
 
-A throwaway `conductor session hook` subcommand (`conductor-cli/src/handlers/session.rs`) and a `--settings` file (`spike/rfc021/session-hooks.json`) wired to the release binary. Neither is merged; both are preserved in commit `4e5d5ab9` of #3166. It reads the hook payload on stdin, resolves the worktree by the longest active worktree path that contains `cwd`, and upserts an `agent_runs` row with `runtime = 'interactive'` keyed by `session_id`, with the hook's parent PID (claude, confirmed with `ps`) in `subprocess_pid`. No migration. Haiku sessions ran in a separate tmux session against a copy of the real database (schema 86). The TUI and `conductor-web` ran against the same copy, unmodified.
+A throwaway `conductor session hook` subcommand (`conductor-cli/src/handlers/session.rs`) and a `--settings` file (`spike/rfc021/session-hooks.json`) wired to the release binary. Neither is merged; both are preserved in commit `4e5d5ab9` of #3166. It reads the hook payload on stdin, resolves the worktree by the longest active worktree path that contains `cwd`, and upserts an `agent_runs` row with `runtime = 'interactive'` keyed by `session_id`, with the hook's parent PID (claude, confirmed with `ps`) in `subprocess_pid`. No migration. Haiku sessions ran in a separate tmux session against a copy of the real database (schema 86). The TUI and the API server ran against the same copy, unmodified.
 
 Mapping as built:
 
