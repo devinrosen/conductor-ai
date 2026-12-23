@@ -32,9 +32,12 @@ pub struct InstallOptions {
     pub allow_plain_http: bool,
 }
 
+/// Reads one environment variable; `None` when it is unset.
+type VarReader = Box<dyn Fn(&str) -> Option<OsString>>;
+
 /// The process that installs the service.
 pub struct Caller {
-    var: Box<dyn Fn(&str) -> Option<OsString>>,
+    var: VarReader,
     home: PathBuf,
     conductor_dir: PathBuf,
     current_exe: PathBuf,
