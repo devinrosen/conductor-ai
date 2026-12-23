@@ -152,7 +152,7 @@ cargo run --bin gen-cli-docs
 
 - **When they are out of date,** the `cli_docs::tests::committed_files_are_current` test in `conductor-cli` fails and names the command. It also fails on a page whose command is gone; the generator deletes such pages.
 - **On a merge conflict** in these files, resolve the code first, then regenerate them instead of merging by hand.
-- **A release doesn't change them:** the pages don't contain the version.
+- **A release doesn't change them:** the pages don't contain the version. They can't contain a later version with the same major number either, because the release with that number would fail. In a help text's example, use a neutral version such as `1.2.0`.
 - **Hidden commands and options** (`session hook`, `workflow launch-detached` and the like) are left out, as `--help` leaves them out.
 
 ## Generated workflow diagrams
@@ -194,6 +194,14 @@ Tests never touch the real conductor home (`~/.conductor`).
 - **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
 - **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::open_test_db_file(path)` (a fresh temp file). Both copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
 - **Tests that spawn the `conductor` binary** build the command with `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`. It clears the environment and pins `PATH` to `/usr/bin:/bin`, so output doesn't depend on which tools (`gh`, `tmux`, `claude`) or variables (`TMUX`, `CLAUDE_PID`, `CONDUCTOR_DB_PATH`) the developer has. A test that needs a variable sets it explicitly. Without this, a test can pass locally and fail only in CI.
+
+## Tests that depend on the version
+
+A test whose result can change when the release raises the version goes in a module named `release_version`, inside the file's `tests` module or at the top level of a `tests/*.rs` file. Examples are a test that compares a file with `CARGO_PKG_VERSION`, or one that refuses the version in generated docs.
+
+The `release` workflow runs the whole suite before `bump.sh` raises the version, then runs every test in a `release_version` module again on the release commit, before the push (`release-version-checks.sh`, [Release workflow](releasing.md#release-workflow)). It selects them by the module's name, so a new test there joins by itself. Without this, such a test first fails in the release PR's CI ([#4322](https://github.com/devinrosen/conductor-ai/issues/4322)).
+
+conductor-core's `tests_reading_the_version_are_in_release_version` test fails when a test file reads `CARGO_PKG_VERSION` outside such a module, in a test function or a helper. It skips the code above `#[cfg(test)]` in `src` files, `build_info::VERSION`, and the files in its `SELF_COMPARING` list, whose helpers only compare the build's version with itself.
 
 ## Test time limit
 

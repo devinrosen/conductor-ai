@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use conductor_core::agent::AgentRunStatus;
 use conductor_core::github::GithubPr;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::Ticket;
@@ -18,6 +19,14 @@ use super::{
     WorkflowRunDetailFocus, WorkflowRunRow, WorkflowsFocus, WorktreeDetailFocus,
 };
 use crate::theme::Theme;
+
+/// How old a drawn screen may get while it shows a time in seconds. Ticks are 200 ms apart, so
+/// 900 ms falls due on the fifth tick, about once a second; an exact second would sometimes
+/// slip to the sixth tick and skip a value.
+pub const SECONDS_TEXT_REDRAW: Duration = Duration::from_millis(900);
+
+/// How old a drawn screen may get while it shows a time in minutes.
+pub const MINUTES_TEXT_REDRAW: Duration = Duration::from_secs(10);
 
 pub struct AppState {
     pub view: View,
@@ -1252,16 +1261,65 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Called on each tick: clears `status_message` (and `status_message_at`) if
-    /// the message has been visible for longer than `timeout`.
-    #[allow(dead_code)]
-    pub(crate) fn tick_status_message(&mut self, timeout: Duration) {
-        if let Some(at) = self.status_message_at {
-            if at.elapsed() > timeout {
-                self.status_message = None;
-                self.status_message_at = None;
-            }
+    /// How often the current screen must be redrawn because it shows text that follows the
+    /// clock, or `None` when time alone changes nothing on it.
+    ///
+    /// Ticks redraw only by this answer. Anything new that renders the current time, or an
+    /// animation, must be added here, or it freezes until the next action.
+    pub fn clock_redraw_interval(&self) -> Option<Duration> {
+        if self.shows_running_agent_time() {
+            Some(SECONDS_TEXT_REDRAW)
+        } else if self.shows_needs_you_waits() || self.shows_usage_limit_countdown() {
+            Some(MINUTES_TEXT_REDRAW)
+        } else {
+            None
         }
+    }
+
+    /// Worktree detail shows how long its running agent has worked, in seconds.
+    fn shows_running_agent_time(&self) -> bool {
+        self.view == View::WorktreeDetail
+            && self
+                .selected_worktree_id
+                .as_ref()
+                .and_then(|id| self.data.latest_agent_runs.get(id))
+                .is_some_and(|run| run.status == AgentRunStatus::Running)
+    }
+
+    /// The Needs you rows in the workflow column show how long each has waited, in minutes.
+    fn shows_needs_you_waits(&self) -> bool {
+        matches!(
+            self.view,
+            View::Dashboard | View::RepoDetail | View::WorktreeDetail
+        ) && self.workflow_column_visible
+            && !self.needs_you.rows.is_empty()
+    }
+
+    /// Run detail's error pane shows the time left until a usage limit resets, in minutes.
+    fn shows_usage_limit_countdown(&self) -> bool {
+        self.view == View::WorkflowRunDetail
+            && self.selected_run_has_error()
+            && self
+                .selected_workflow_run_id
+                .as_ref()
+                .and_then(|id| self.data.workflow_runs.iter().find(|r| &r.id == id))
+                .is_some_and(|run| run.usage_limit.is_some())
+    }
+
+    /// Called on each tick: clears `status_message` (and `status_message_at`) if
+    /// the message has been visible for longer than `timeout`. Returns whether it
+    /// cleared a message.
+    // The only caller is in `app`, which the library target leaves out (see `lib.rs`).
+    #[allow(dead_code)]
+    pub(crate) fn tick_status_message(&mut self, timeout: Duration) -> bool {
+        if self
+            .status_message_at
+            .is_some_and(|at| at.elapsed() > timeout)
+        {
+            self.status_message_at = None;
+            return self.status_message.take().is_some();
+        }
+        false
     }
 
     /// Updates `status_message_at` to reflect a change in `status_message` presence.

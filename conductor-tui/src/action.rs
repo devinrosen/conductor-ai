@@ -521,8 +521,10 @@ pub enum Action {
     #[allow(dead_code)]
     SettingsToggleBool,
 
-    // Timer tick — also triggers workflow data refresh on workflow views
+    /// Timer tick: housekeeping, and a redraw only when text on screen follows the clock.
     Tick,
+    /// The terminal was resized: redraw at the new size.
+    Resize,
 
     // No-op (unhandled key)
     None,
