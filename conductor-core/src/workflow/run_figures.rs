@@ -620,7 +620,9 @@ fn rank(conn: &Connection, run: &EndedRun, m: Measures) -> Result<Percentiles> {
     let durations: Vec<i64> = rows.iter().filter_map(|(_, active)| *active).collect();
     Ok(Percentiles {
         cost: m.cost_usd.and_then(|cost| rank_among(cost, &costs)),
-        duration: m.active_ms.and_then(|active| rank_among(active, &durations)),
+        duration: m
+            .active_ms
+            .and_then(|active| rank_among(active, &durations)),
     })
 }
 

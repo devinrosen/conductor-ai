@@ -1638,8 +1638,8 @@ pub fn get_completed_run_timelines(
         HashMap::new();
     for row in rows {
         let (run_id, step_name, started, ended) = row?;
-        let times = WorkflowRun::parse_stored_time(&started)
-            .zip(WorkflowRun::parse_stored_time(&ended));
+        let times =
+            WorkflowRun::parse_stored_time(&started).zip(WorkflowRun::parse_stored_time(&ended));
         if let Some((started, ended)) = times {
             steps_by_run
                 .entry(run_id)

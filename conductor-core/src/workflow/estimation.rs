@@ -611,7 +611,7 @@ mod tests {
         // Use a start time 5 minutes ago
         let start = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
         let remaining = estimated_remaining_ms(600_000, &start, &[]); // 10 min total
-                                                                 // Should be roughly 5 minutes remaining (300_000 ms), allow 2s tolerance
+                                                                      // Should be roughly 5 minutes remaining (300_000 ms), allow 2s tolerance
         assert!(
             remaining > 298_000 && remaining < 302_000,
             "got {remaining}"
