@@ -1,4 +1,4 @@
-//! The pool routes (#4038), the pool assignments (#4086) and the queue's reads (#4147) as `main.rs`
+//! The pool routes (#4038), the pool assignments (#4086) and the queue's routes (#4147, #4148) as `main.rs`
 //! mounts them: who may call them, under which host names, and the `pools_changed` event. runkon's
 //! own tests cover what the pool routes do, and `queue_contract.rs` what the queue's answer.
 
@@ -18,7 +18,7 @@ use conductor_server::checks::with_checks;
 use conductor_server::events::ConductorEvent;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools, queue_reads};
+use conductor_server::{pool_assignments, pools, queue_routes};
 use http_body_util::BodyExt;
 use reqwest::{Method, StatusCode};
 use runkon_http::LiveUpdates;
@@ -30,6 +30,7 @@ conductor_core::isolate_test_home!();
 const TOKEN: &str = "test-token-4038";
 const AGENT: &str = "/api/pools/agent/capacity";
 const ASSIGNMENTS: &str = "/api/pool-assignments";
+const PAUSE: &str = "/api/queue/pause";
 const TAILSCALE_HOST: &str = "mac.example.ts.net";
 
 /// A database with the pools of the contract fixture, and the server's state on it.
@@ -79,7 +80,7 @@ impl Db {
         let config = pools::http_config(bind, port, &hosts).unwrap();
         let routes = pools::router(self.pools(), &self.state.db_path, config.clone(), token)
             .merge(pool_assignments::router(token))
-            .merge(queue_reads::router(self.pools(), config.clone(), token));
+            .merge(queue_routes::router(self.pools(), config.clone(), token));
         let app = app_router().merge(routes);
         with_checks(app, &config, token.map(str::to_string), port).with_state(self.state.clone())
     }
@@ -261,7 +262,7 @@ async fn the_queues_reads_need_the_token_and_a_known_host() {
 async fn the_queue_router_alone_needs_the_token_too() {
     let db = Db::new();
     let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
-    let app = queue_reads::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
+    let app = queue_routes::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
     let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
     for (auth, expected) in [("Bearer wrong", 401), ("Bearer test-token-4038", 200)] {
         let mut request = Request::builder()
@@ -273,6 +274,118 @@ async fn the_queue_router_alone_needs_the_token_too() {
         request.extensions_mut().insert(ConnectInfo(other));
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), expected, "{auth}");
+    }
+}
+
+/// The reply of `app` to a pause of the queue, and to a retry that conductor has a route of its own
+/// for, asked with `headers` from `peer`.
+async fn change_queue(
+    app: &Router,
+    item: &str,
+    peer: Option<SocketAddr>,
+    headers: &[(&str, &str)],
+) -> [(StatusCode, String); 2] {
+    let pause = Request::builder().method(Method::PUT).uri(PAUSE);
+    let retry = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/queue/{item}/fix-from-note"));
+    let mut replies = Vec::new();
+    for mut request in [pause, retry] {
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"reason": "release"}).to_string()))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        replies.push((status, String::from_utf8(body.to_vec()).unwrap()));
+    }
+    replies.try_into().unwrap()
+}
+
+/// With a token, whoever has it may change the queue, from any machine. Without one only this
+/// machine may, unlike a read.
+#[tokio::test]
+async fn a_queue_change_needs_the_token_or_this_machine() {
+    let db = Db::new();
+    let paused = || {
+        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+        conductor_core::queue::read_pause(&conn).unwrap().is_some()
+    };
+    let here: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    let host = ("host", "localhost:3000");
+
+    let open = db.app(3000, &[], None);
+    for peer in [Some(other), None] {
+        for (status, body) in change_queue(&open, &db.item, peer, &[host]).await {
+            assert_eq!(status, 403, "{peer:?}: {body}");
+            assert!(body.contains("is only permitted from localhost"), "{body}");
+        }
+    }
+
+    let guarded = db.app(3000, &[], Some(TOKEN));
+    for auth in [None, Some("Bearer wrong")] {
+        let mut headers = vec![host];
+        headers.extend(auth.map(|auth| ("authorization", auth)));
+        for peer in [here, other] {
+            for (status, body) in change_queue(&guarded, &db.item, Some(peer), &headers).await {
+                assert_eq!(status, 401, "{auth:?} from {peer}: {body}");
+            }
+        }
+    }
+    assert!(!paused());
+
+    let right = format!("Bearer {TOKEN}");
+    let cases: [(&Router, SocketAddr, &[(&str, &str)]); 2] = [
+        (&open, here, &[host]),
+        (&guarded, other, &[host, ("authorization", right.as_str())]),
+    ];
+    for (app, peer, headers) in cases {
+        let [pause, retry] = change_queue(app, &db.item, Some(peer), headers).await;
+        assert_eq!(pause.0, 200, "from {peer}: {}", pause.1);
+        // Allowed too, and then refused: the item is at a gate, not failed.
+        assert_eq!(retry.0, 409, "from {peer}: {}", retry.1);
+        assert!(paused(), "from {peer}");
+        let conn = conductor_core::db::open_database(&db.state.db_path).unwrap();
+        conductor_core::queue::resume_queue(&conn, chrono::Utc::now()).unwrap();
+    }
+}
+
+/// The token doesn't open a host name the server doesn't have.
+#[tokio::test]
+async fn a_queue_change_needs_a_known_host() {
+    let db = Db::new();
+    let other: SocketAddr = "192.168.1.100:4000".parse().unwrap();
+    let right = format!("Bearer {TOKEN}");
+    let app = db.app(3000, &[TAILSCALE_HOST], Some(TOKEN));
+    for (host, expected) in [("evil.example", [403, 403]), (TAILSCALE_HOST, [200, 409])] {
+        let headers = [("host", host), ("authorization", right.as_str())];
+        let replies = change_queue(&app, &db.item, Some(other), &headers).await;
+        for ((status, body), expected) in replies.into_iter().zip(expected) {
+            assert_eq!(status, expected, "{host}: {body}");
+            let refused = body.contains("foreign_host");
+            assert_eq!(refused, expected == 403, "{host}: {body}");
+        }
+    }
+}
+
+/// The queue's router asks for the token on its own changes too, when nothing in front of it does.
+#[tokio::test]
+async fn the_queue_router_alone_guards_the_changes_too() {
+    let db = Db::new();
+    let config = pools::http_config([127, 0, 0, 1].into(), 3000, &[]).unwrap();
+    let app = queue_routes::router(db.pools(), config, Some(TOKEN)).with_state(db.state.clone());
+    let here: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let wrong = [("host", "localhost"), ("authorization", "Bearer wrong")];
+    for (status, body) in change_queue(&app, &db.item, Some(here), &wrong).await {
+        assert_eq!(status, 401, "{body}");
     }
 }
 

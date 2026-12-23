@@ -1,11 +1,12 @@
 //! The outward shapes of the milestone queue in the web API (#4017): `GET /api/queue` and one item
-//! of it (#4147), the retry route with its refusals, the pool routes (#4038) and the
-//! `queue_changed` and `pools_changed` events, over one fixture database, against golden files in
-//! `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
+//! of it (#4147), the changes of the queue with their refusals (#4148), the pool routes (#4038) and
+//! the `queue_changed` and `pools_changed` events, over one fixture database, against golden files
+//! in `tests/snapshots/`. See *Queue contract goldens* in `docs/development.md`.
 //!
-//! Two refusals have no golden: `queue_item_changed`, which only a race gives
-//! (`contract_two_queue_retries_at_once_take_effect_once` in `api_tests.rs` covers it), and the
-//! 502 of `close_as_fixed`, whose text comes from `gh`. Both have the body of the ones here.
+//! A change answers with the item as `GET /api/queue` has it, so the tests compare the two and
+//! there is no golden of it. Two refusals have none either: `queue_item_changed`, which only a race
+//! gives, and the 502 of `close-as-fixed`, whose text comes from `gh`. Both have the body of the
+//! ones here.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -19,11 +20,13 @@ use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher};
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::golden::{assert_every_field_seen, Goldens};
 use conductor_core::test_helpers::queue_fixture::{self as fx, QueueFixture};
-use conductor_core::test_helpers::{database_of_0_35, open_test_db_file};
+use conductor_core::test_helpers::{
+    database_of_0_35, insert_test_pushback_gate, open_test_db_file,
+};
 use conductor_server::db_events::QueueWatcher;
 use conductor_server::fallback::app_router;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools, queue_reads};
+use conductor_server::{pool_assignments, pools, queue_routes};
 use http_body_util::BodyExt;
 use runkon_http::LiveUpdates;
 use rusqlite::Connection;
@@ -87,12 +90,12 @@ impl<F> Server<F> {
         let bind = [127, 0, 0, 1].into();
         let config = pools::http_config(bind, 4000, &[]).unwrap();
         let pool_ops = open_pools(&self.state.db_path).unwrap();
-        let queue_routes = queue_reads::router(pool_ops.clone(), config.clone(), None);
+        let queue = queue_routes::router(pool_ops.clone(), config.clone(), None);
         let pool_routes = pools::router(pool_ops, &self.state.db_path, config, None)
             .merge(pool_assignments::router(None));
         app_router()
             .merge(pool_routes)
-            .merge(queue_routes)
+            .merge(queue)
             .with_state(self.state.clone())
             .oneshot(request)
             .await
@@ -275,87 +278,217 @@ async fn every_waiting_gate_has_its_run_and_step() {
     fx::assert_gates_can_be_answered("GET /api/queue", &queue, &server.fixture, &in_child);
 }
 
-/// runkon's routes that change the queue skip conductor's rules, so none of them is served: the
-/// ones conductor has a route for go to that one.
-#[tokio::test]
-async fn runkons_changes_of_the_queue_are_not_served() {
-    let server = Server::new();
-    let stored = || -> Vec<String> {
-        let mut rows = Vec::new();
-        for table in [
-            "runkon_queue_items",
-            "runkon_queue_parks",
-            "runkon_queue_after",
-            "runkon_queue_runner",
-        ] {
-            let mut stmt = server
-                .conn
-                .prepare(&format!("SELECT * FROM {table}"))
-                .unwrap();
-            let columns = stmt.column_count();
-            let mut found = stmt.query([]).unwrap();
-            while let Some(row) = found.next().unwrap() {
-                let values: Vec<_> = (0..columns).map(|i| row.get_ref_unwrap(i)).collect();
-                rows.push(format!("{table}: {values:?}"));
-            }
+/// Every row of the queue and of its runner, as text.
+fn stored(conn: &Connection) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in [
+        "runkon_queue_items",
+        "runkon_queue_parks",
+        "runkon_queue_after",
+        "runkon_queue_runner",
+    ] {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = stmt.column_count();
+        let mut found = stmt.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<_> = (0..columns).map(|i| row.get_ref_unwrap(i)).collect();
+            rows.push(format!("{table}: {values:?}"));
         }
-        rows
-    };
-    let before = stored();
-    let id = server.fixture.item(fx::FAILED);
-    let other = server.fixture.item(fx::READY);
-    let items = json!({"items": [id]});
-    for (method, path, body, expected) in [
-        ("POST", "/api/queue".to_string(), json!({"items": []}), 405),
-        ("POST", "/api/queue/move".to_string(), items.clone(), 405),
-        ("POST", "/api/queue/remove".to_string(), items, 405),
-        // Conductor's own route, which doesn't know runkon's option.
+    }
+    rows
+}
+
+impl Server {
+    /// Change the queue from this machine. Panics unless the change is made.
+    async fn change(&self, method: &str, path: &str, body: Value) -> Value {
+        let body = body.to_string();
+        let (status, body) = self.json(method, path, LOCALHOST, &body).await;
+        assert_eq!(status, 200, "{method} {path}: {body}");
+        // The fixture's runner is live.
+        assert_eq!(body["runner_live"], true, "{method} {path}: {body}");
+        body
+    }
+
+    /// Ask for a change that is refused with `code`, and changes nothing.
+    async fn refused(&self, method: &str, path: &str, body: Value, status: u16, code: &str) {
+        let before = stored(&self.conn);
+        let case = format!("{method} {path} {body}");
+        let body = body.to_string();
+        let (got, body) = self.json(method, path, LOCALHOST, &body).await;
+        assert_eq!(got, status, "{case}: {body}");
+        assert_eq!(body["code"], code, "{case}: {body}");
+        assert!(body["message"].is_string(), "{case}: {body}");
+        assert_eq!(stored(&self.conn), before, "{case}");
+    }
+
+    /// The path of the item `label`, followed by `change`.
+    fn item_path(&self, label: &str, change: &str) -> String {
+        format!("/api/queue/{}{change}", self.fixture.item(label))
+    }
+
+    /// The item `label`, as the queue shows it now.
+    async fn item(&self, label: &str) -> Value {
+        let path = self.item_path(label, "");
+        let (status, item) = self.json("GET", &path, LOCALHOST, "").await;
+        assert_eq!(status, 200, "{item}");
+        item
+    }
+}
+
+/// The IDs of every item, in queue order.
+fn order(conn: &Connection) -> Vec<String> {
+    let items = queue::list_items(conn).unwrap();
+    items.into_iter().map(|item| item.id).collect()
+}
+
+#[tokio::test]
+async fn runkons_changes_of_the_queue_are_served() {
+    let server = Server::new();
+    let [failed, ready] = [fx::FAILED, fx::READY].map(|label| server.fixture.item(label));
+
+    // The merged-PR check of this ticket asks GitHub nothing.
+    let ticket = json!({"repo": "alpha", "ticket": fx::UNQUEUED[1], "base": "main"});
+    let add = json!({"items": [ticket]});
+    let added = server.change("POST", "/api/queue", add.clone()).await;
+    assert_eq!(added["items"][0]["already_queued"], false, "{added}");
+    let new = &added["items"][0]["item"];
+    assert_eq!(new["detail"]["ticket"], fx::UNQUEUED[1], "{added}");
+    assert_eq!(new["detail"]["workflow"], "ticket-to-pr", "{added}");
+    assert_eq!(new["id"], order(&server.conn).last().unwrap().as_str());
+    let again = server.change("POST", "/api/queue", add).await;
+    assert_eq!(again["items"][0]["already_queued"], true, "{again}");
+    assert_eq!(again["items"][0]["item"]["id"], new["id"]);
+
+    let place = json!({"items": [failed, ready], "place": "last"});
+    let moved = server.change("POST", "/api/queue/move", place).await;
+    let now = order(&server.conn);
+    assert_eq!(moved["order"], json!(now));
+    assert_eq!(now[now.len() - 2..], [failed, ready]);
+
+    let path = server.item_path(fx::FAILED, "/after");
+    let held = server.change("POST", &path, json!({"other": ready})).await;
+    let item = &held["item"];
+    assert_eq!(item, &server.item(fx::FAILED).await);
+    assert!(item["park"].is_null(), "{item}");
+    assert_eq!(item["detail"]["waiting_after"]["item_id"], ready, "{item}");
+
+    let path = server.item_path(fx::BEING_FIXED, "/fixing");
+    let cleared = server.change("DELETE", &path, json!({})).await;
+    assert_eq!(cleared["cleared"], true, "{cleared}");
+    assert!(cleared["item"]["detail"]["being_fixed"].is_null());
+
+    let items = json!({"items": [server.fixture.item(fx::BEING_FIXED), failed]});
+    let removed = server.change("POST", "/api/queue/remove", items).await;
+    let labels = [&removed["items"][0], &removed["items"][1]].map(|item| &item["label"]);
+    assert_eq!(labels, [fx::BEING_FIXED, fx::FAILED]);
+    // As it was: its detail is there, although the item is gone.
+    assert_eq!(removed["items"][1]["detail"]["id"], failed, "{removed}");
+    assert!(!order(&server.conn).contains(&failed.to_string()));
+
+    let pause = json!({"reason": "release", "allow": "started_runs_and_finish_phases"});
+    let paused = server.change("PUT", "/api/queue/pause", pause).await;
+    assert_eq!(paused["pause"]["reason"], "release", "{paused}");
+    let in_force = queue::read_pause(&server.conn).unwrap().unwrap();
+    assert!(in_force.let_merges_finish);
+    let resumed = server.change("DELETE", "/api/queue/pause", json!({})).await;
+    assert_eq!(resumed["cleared"]["reason"], "release", "{resumed}");
+    assert!(queue::read_pause(&server.conn).unwrap().is_none());
+
+    let runner = |change: &str| format!("/api/queue/runner/{change}");
+    server.change("POST", &runner("drop-holds"), json!({})).await;
+    server.change("POST", &runner("stop"), json!({})).await;
+    let path = runner("cancel-stop");
+    let kept = server.change("POST", &path, json!({})).await;
+    assert_eq!(kept["withdrawn"], true, "{kept}");
+}
+
+#[tokio::test]
+async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
+    let server = Server::new();
+    let id = |label: &str| server.fixture.item(label);
+    let unknown = conductor_core::new_id();
+    let ticket = json!({"repo": "alpha", "ticket": fx::UNQUEUED[1], "base": "main"});
+    let items = |labels: &[&str]| json!({"items": labels.iter().map(|l| id(l)).collect::<Vec<_>>()});
+
+    let (add, moves, remove) = ("/api/queue", "/api/queue/move", "/api/queue/remove");
+    let typo = json!({"items": [{"repo": "alpha", "ticket": "1", "typo": 1}]});
+    // One ticket that can't be added keeps the other out too.
+    let one_unknown = json!({"items": [ticket, {"repo": "alpha", "ticket": "no-such"}]});
+    let far = json!({"items": [ticket], "place": {"after": unknown}});
+    for (path, body, status, code) in [
+        (add, json!({}), 422, "invalid_body"),
+        (add, typo, 422, "invalid_request"),
+        (add, one_unknown, 422, "invalid_request"),
+        (add, far, 404, "anchor_not_found"),
+        (moves, items(&[fx::READY]), 422, "invalid_body"),
+        (
+            moves,
+            json!({"items": [unknown], "place": "first"}),
+            404,
+            "item_not_found",
+        ),
+        (remove, json!({"items": ["nope"]}), 422, "invalid_item_id"),
+        (
+            remove,
+            items(&[fx::FAILED, fx::RUNNING]),
+            409,
+            "item_in_flight",
+        ),
+        // Its merge may start.
+        (remove, items(&[fx::APPROVED]), 409, "not_allowed"),
+    ] {
+        server.refused("POST", path, body, status, code).await;
+    }
+
+    let after = |other: &str| json!({"other": id(other)});
+    let note = json!({"note": "n", "until": "2099-01-01T00:00:00Z"});
+    for (method, label, change, body, status, code) in [
+        // One that merged already, and the item itself.
         (
             "POST",
-            format!("/api/queue/{id}/retry"),
-            json!({"option": {"option": "run_phase_again"}}),
+            fx::FAILED,
+            "/after",
+            after(fx::MERGED),
             422,
+            "invalid_after",
         ),
         (
             "POST",
-            format!("/api/queue/{id}/after"),
-            json!({"item": other}),
-            404,
+            fx::FAILED,
+            "/after",
+            after(fx::FAILED),
+            422,
+            "invalid_after",
         ),
-        ("DELETE", format!("/api/queue/{id}/after"), json!({}), 404),
+        // Conductor has no such changes.
         (
             "POST",
-            format!("/api/queue/{id}/fixing"),
-            json!({"note": "n", "until": "2099-01-01T00:00:00Z"}),
-            404,
+            fx::READY,
+            "/after",
+            after(fx::RUNNING),
+            409,
+            "not_allowed",
         ),
-        ("DELETE", format!("/api/queue/{id}/fixing"), json!({}), 404),
         (
-            "PUT",
-            "/api/queue/pause".to_string(),
-            json!({"reason": "r"}),
-            405,
-        ),
-        ("DELETE", "/api/queue/pause".to_string(), json!({}), 405),
-        ("POST", "/api/queue/runner/stop".to_string(), json!({}), 404),
-        (
-            "POST",
-            "/api/queue/runner/cancel-stop".to_string(),
+            "DELETE",
+            fx::RETRY_AFTER,
+            "/after",
             json!({}),
-            404,
+            409,
+            "not_allowed",
         ),
+        ("POST", fx::FAILED, "/fixing", note, 409, "not_allowed"),
         (
-            "POST",
-            "/api/queue/runner/drop-holds".to_string(),
+            "DELETE",
+            fx::READY,
+            "/fixing",
             json!({}),
-            404,
+            409,
+            "item_not_parked",
         ),
     ] {
-        let response = server
-            .send(method, &path, LOCALHOST, &body.to_string())
-            .await;
-        assert_eq!(response.status().as_u16(), expected, "{method} {path}");
-        assert_eq!(stored(), before, "{method} {path}");
+        let path = server.item_path(label, change);
+        server.refused(method, &path, body, status, code).await;
     }
 }
 
@@ -398,92 +531,205 @@ async fn get_queue_of_a_database_of_0_35() {
     );
 }
 
-/// One retry on a fresh database.
-struct Retry {
+/// Every option that the queue shows for an item is one that the retry route takes, and none is the
+/// first of them.
+#[tokio::test]
+async fn retry_queue_item() {
+    for (label, nth, action) in [
+        (fx::FAILED, Some(0), "resume"),
+        (fx::FAILED, Some(1), "start_over"),
+        (fx::FAILED, None, "resume"),
+        (fx::MERGE_FAILED, Some(0), "merge_again"),
+        (fx::MERGE_FAILED, None, "merge_again"),
+        (fx::ALREADY_FIXED, Some(1), "start_over"),
+        (fx::NOT_READY, None, "check_again"),
+        (fx::BEING_FIXED, None, "start_over"),
+    ] {
+        let server = Server::new();
+        let parked = server.item(label).await;
+        let offered = &parked["detail"]["retry"]["options"];
+        let shown = &offered[nth.unwrap_or(0)];
+        assert_eq!(shown["action"], action, "{label}: {offered}");
+        let body = match nth {
+            Some(_) => json!({"option": shown["option"]}),
+            None => json!({}),
+        };
+        let path = server.item_path(label, "/retry");
+        let retried = server.change("POST", &path, body).await;
+        let item = &retried["item"];
+        assert_eq!(item, &server.item(label).await, "{label}");
+        assert!(item["park"].is_null(), "{label}: {item}");
+        assert!(item["detail"]["parked_reason"].is_null(), "{label}: {item}");
+        assert!(item["detail"]["retry"].is_null(), "{label}: {item}");
+        // Only a resume keeps the ticket's run.
+        let run = &item["detail"]["workflow_run_id"];
+        assert_eq!(run.is_string(), action == "resume", "{label}: {item}");
+    }
+}
+
+/// One refused change of an item, on a fresh database.
+struct Refused {
     golden: &'static str,
     /// The item's label in the fixture; `None` for an ID no item has.
     item: Option<&'static str>,
-    body: &'static str,
+    change: &'static str,
+    body: Value,
     peer: &'static str,
     status: u16,
 }
 
-fn retry(golden: &'static str, item: &'static str, body: &'static str, status: u16) -> Retry {
-    Retry {
+#[tokio::test]
+async fn refused_retries() {
+    let case = |golden, item, change, status| Refused {
         golden,
         item: Some(item),
-        body,
+        change,
+        body: json!({}),
         peer: LOCALHOST,
         status,
-    }
-}
-
-#[tokio::test]
-async fn retry_queue_item() {
-    let mut goldens = goldens();
+    };
+    let (retry, note, close) = ("retry", "fix-from-note", "close-as-fixed");
+    let no_step = json!({"option": "resume_from", "run_id": "RUN", "step": "nope"});
     let cases = [
-        retry(
-            "retry-start-over",
-            fx::FAILED,
-            r#"{"action":"start_over"}"#,
-            200,
-        ),
-        retry("retry-resume", fx::FAILED, r#"{"action":"resume"}"#, 200),
-        retry("retry-merge-again", fx::MERGE_FAILED, "", 200),
-        retry("retry-check-again", fx::NOT_READY, "", 200),
-        Retry {
+        Refused {
             item: None,
-            ..retry("retry-not-found", "", "", 404)
+            ..case("retry-not-found", "", retry, 404)
         },
-        retry("retry-not-failed", fx::RUNNING, "", 409),
-        retry("retry-waiting", fx::DEPENDENT, "", 409),
-        retry("retry-needs-sign-off", fx::SIGN_OFF, "", 409),
-        retry(
-            "retry-unavailable",
-            fx::FAILED,
-            r#"{"action":"merge_again"}"#,
-            409,
-        ),
-        retry(
-            "retry-bad-body",
-            fx::FAILED,
-            r#"{"fromstep":"verify"}"#,
-            422,
-        ),
-        retry(
-            "retry-bad-step",
-            fx::FAILED,
-            r#"{"action":"start_over","from_step":"verify"}"#,
-            422,
-        ),
-        Retry {
+        case("retry-not-failed", fx::RUNNING, retry, 409),
+        case("retry-waiting", fx::DEPENDENT, retry, 409),
+        case("retry-needs-sign-off", fx::SIGN_OFF, retry, 409),
+        Refused {
+            body: json!({"option": {"option": "close_as_done"}}),
+            ..case("retry-unavailable", fx::FAILED, retry, 409)
+        },
+        Refused {
+            body: json!({"option": no_step}),
+            ..case("retry-bad-step", fx::FAILED, retry, 409)
+        },
+        // The recommended one closes the issue too, which this route doesn't.
+        case("retry-close", fx::ALREADY_FIXED, retry, 409),
+        Refused {
             peer: OTHER_MACHINE,
-            ..retry("retry-not-localhost", fx::FAILED, "", 400)
+            ..case("retry-not-localhost", fx::FAILED, retry, 403)
+        },
+        Refused {
+            item: None,
+            ..case("fix-from-note-not-found", "", note, 404)
+        },
+        case("fix-from-note-not-failed", fx::RUNNING, note, 409),
+        case("fix-from-note-waiting", fx::DEPENDENT, note, 409),
+        case("fix-from-note-needs-sign-off", fx::SIGN_OFF, note, 409),
+        case("fix-from-note-unavailable", fx::FAILED, note, 409),
+        case("close-as-fixed-unavailable", fx::FAILED, close, 409),
+        Refused {
+            peer: OTHER_MACHINE,
+            ..case("close-as-fixed-not-localhost", fx::ALREADY_FIXED, close, 403)
         },
     ];
-    let mut done = Vec::new();
+    let mut goldens = goldens();
     for case in cases {
         let server = Server::new();
         goldens.know(&server.fixture.names);
+        let before = stored(&server.conn);
         let id = match case.item {
             Some(label) => server.fixture.item(label).to_string(),
             None => conductor_core::new_id(),
         };
-        let path = format!("/api/queue/{id}/retry");
-        let (status, body) = server.json("POST", &path, case.peer, case.body).await;
+        let mut body = case.body;
+        if body["option"]["run_id"] == "RUN" {
+            let item = queue::get_item(&server.conn, &id).unwrap();
+            body["option"]["run_id"] = json!(item.workflow_run_id);
+        }
+        let path = format!("/api/queue/{id}/{}", case.change);
+        let body = body.to_string();
+        let (status, body) = server.json("POST", &path, case.peer, &body).await;
         assert_eq!(status, case.status, "{}: {body}", case.golden);
         goldens.check(
             case.golden,
-            &format!("POST /api/queue/{{item_id}}/retry ({})", case.golden),
+            &format!("POST /api/queue/{{item_id}}/{} ({})", case.change, case.golden),
             &json!({"status": status, "body": body}),
         );
-        if status == 200 {
-            done.push(body);
-        }
+        assert_eq!(stored(&server.conn), before, "{}", case.golden);
+    }
+    goldens.finish();
+
+    let server = Server::new();
+    let path = server.item_path(fx::FAILED, "/retry");
+    for body in [
+        json!({"fromstep": "verify"}),
+        json!({"option": {"option": "again"}}),
+        // The body of the route before #4148.
+        json!({"action": "start_over"}),
+    ] {
+        server
+            .refused("POST", &path, body, 422, "invalid_body")
+            .await;
+    }
+}
+
+/// The two retries that runkon has no option for.
+#[tokio::test]
+async fn conductors_own_retries() {
+    let mut goldens = goldens();
+    let server = Server::new();
+    goldens.know(&server.fixture.names);
+
+    // A ticket of another tracker, so that no issue is closed on GitHub.
+    let fixed = queue::get_item(&server.conn, server.fixture.item(fx::ALREADY_FIXED)).unwrap();
+    server
+        .conn
+        .execute(
+            "UPDATE tickets SET source_type = 'jira' WHERE id = ?1",
+            [&fixed.ticket_id],
+        )
+        .unwrap();
+
+    // A person rejected its gate with a note.
+    let noted = queue::get_item(&server.conn, server.fixture.item(fx::MERGE_FAILED)).unwrap();
+    let prepare = noted.prepare_run_id.unwrap();
+    let at = "2026-01-01T00:30:00Z";
+    insert_test_pushback_gate(
+        &server.conn,
+        "rejected-gate",
+        &prepare,
+        1,
+        at,
+        "failed",
+        Some("someone"),
+        Some(at),
+        Some("say why in the log"),
+    );
+    queue::edit_item(&server.conn, &noted.id, |item| {
+        item.parked_reason = Some("not merged: rejected at human_review".to_string());
+    })
+    .unwrap();
+    let parked = server.item(fx::MERGE_FAILED).await;
+    let offered = &parked["detail"]["retry"]["options"][0];
+    assert_eq!(offered["action"], "fix_from_note");
+    assert!(offered["option"].is_null(), "{offered}");
+
+    let mut done = Vec::new();
+    for (label, change, state) in [
+        (fx::ALREADY_FIXED, "close-as-fixed", QueueState::Closed),
+        (fx::MERGE_FAILED, "fix-from-note", QueueState::Approved),
+    ] {
+        let path = server.item_path(label, &format!("/{change}"));
+        // Without a body, as documented.
+        let (status, body) = server.json("POST", &path, LOCALHOST, "").await;
+        assert_eq!(status, 200, "{change}: {body}");
+        goldens.check(
+            change,
+            &format!("POST /api/queue/{{item_id}}/{change}"),
+            &json!({"status": status, "body": body}),
+        );
+        let item = queue::get_item(&server.conn, server.fixture.item(label)).unwrap();
+        assert_eq!(item.state, state, "{change}");
+        assert_eq!(item.fix_from_note.is_some(), change == "fix-from-note");
+        done.push(body);
     }
     goldens.finish();
     let done: Vec<&Value> = done.iter().collect();
-    assert_every_field_seen("POST /api/queue/{item_id}/retry", &done, &[]);
+    assert_every_field_seen("the two retries", &done, &["unparked"]);
 }
 
 /// The next event of an `/api/events` body, as its `event` and `data` lines give it.

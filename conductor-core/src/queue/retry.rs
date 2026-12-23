@@ -1,5 +1,5 @@
-//! Retrying a failed queue item (#3497, #3848): what a retry can do ([`retry_plan`]) and doing
-//! it ([`retry_item`] for the CLI and MCP, [`retry_item_by_id`] for the web API).
+//! Retrying a failed queue item (#3497, #3848): what a retry can do ([`retry_plan`]), what it is
+//! refused for, and what it changes of an item. Doing one is in [`super::change`].
 //!
 //! An item whose run found its ticket already fixed (#3891) is retried the same way: closing it
 //! as fixed ([`RetryAction::CloseAsFixed`], which closes the GitHub issue through an
@@ -16,20 +16,17 @@
 //! again with the gate's prompt and the note as inputs, and fixes the PR before its checks. The
 //! note is read from the gate step ([`rejected_gate_note`]), so it is stored nowhere new.
 //!
-//! A retry can also wait for another item to merge first ([`retry_item_after`], #3877): the
-//! checks and the wait are in [`super::after`]. A retry ends a being-fixed mark.
+//! A retry can also wait for another item to merge first
+//! ([`retry_item_after`](super::retry_item_after), #3877): the rules are in [`super::after`]. A
+//! retry ends a being-fixed mark.
 
-use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::check::CheckState;
-use super::parking::{self, park_kind, ParkKind};
-use super::store::Stores;
-use super::{
-    clear_park, find_item, get_item, list_live_items, resolve_item, ParkedFrom, QueueItem,
-    QueueState,
-};
+use super::parking::{park_kind, ParkKind};
+use super::runkon::mapping::runkon_option;
+use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 use crate::github::parse_github_remote;
 use crate::workflow::WorkflowStepStatus;
@@ -103,6 +100,37 @@ pub struct RetryOption {
     pub from_step: Option<String>,
     /// What it does, in a sentence for a person.
     pub description: String,
+    /// The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for
+    /// `close_as_fixed` and `fix_from_note`, which have a route each.
+    #[cfg_attr(feature = "openapi", schema(schema_with = sent_option_schema))]
+    pub option: Option<runkon_queue::RetryOption>,
+}
+
+/// `option` refers to runkon's `RetryOption`, which the API's document has as `RunkonRetryOption`:
+/// this module's has the plain name.
+#[cfg(feature = "openapi")]
+fn sent_option_schema() -> utoipa::openapi::schema::Schema {
+    use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Type};
+    let option = OneOfBuilder::new()
+        .item(ObjectBuilder::new().schema_type(Type::Null))
+        .item(utoipa::openapi::Ref::from_schema_name("RunkonRetryOption"))
+        .description(Some(
+            "The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for \
+             `close_as_fixed` and `fix_from_note`, which have a route each.",
+        ));
+    option.build().into()
+}
+
+impl RetryOption {
+    /// `action`, whose [`option`](Self::option) [`retry_plan`] fills in.
+    fn new(action: RetryAction, from_step: Option<String>, description: impl Into<String>) -> Self {
+        RetryOption {
+            action,
+            from_step,
+            description: description.into(),
+            option: None,
+        }
+    }
 }
 
 /// What a retry of a failed item can do.
@@ -272,8 +300,6 @@ pub struct RetryOutcome {
     /// The label of the item the retry waits for (`queue retry --after`, #3877). The retry is
     /// recorded, and the runner applies it once that item merges.
     pub after: Option<String>,
-    /// That item had already merged: the runner applies the retry at its next poll.
-    pub after_done: bool,
 }
 
 impl RetryOutcome {
@@ -309,17 +335,10 @@ impl RetryOutcome {
         } else {
             " Its worktree gets the new base first."
         };
-        if self.after_done {
-            format!(
-                "{after} already merged, so {label} is retried at the runner's next poll: \
-                 {what}.{base_sync}{follow_up}"
-            )
-        } else {
-            format!(
-                "{label} is pending and waits for {after} to merge, then {what}.{base_sync} If \
-                 {after} fails or leaves the queue, {label} is failed again.{follow_up}"
-            )
-        }
+        format!(
+            "{label} is pending and waits for {after} to merge, then {what}.{base_sync} If \
+             {after} fails or leaves the queue, {label} is failed again.{follow_up}"
+        )
     }
 
     /// [`Self::message`] for [`RetryAction::CloseAsFixed`].
@@ -373,6 +392,18 @@ fn lane(item: &QueueItem) -> ParkedFrom {
 /// What a retry of `item` can do, or `None` unless the item failed or its run found it already
 /// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
+    let mut plan = plan_of(conn, item)?;
+    let run = item.workflow_run_id.as_deref();
+    for o in plan.iter_mut().flat_map(|plan| &mut plan.options) {
+        o.option = match o.action {
+            RetryAction::CloseAsFixed | RetryAction::FixFromNote => None,
+            action => Some(runkon_option(action, o.from_step.as_deref(), run)),
+        };
+    }
+    Ok(plan)
+}
+
+fn plan_of(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
     match park_kind(item) {
         // A retry of an item being fixed ends the mark (#3877). One the runner retries itself
         // (#4265) runs its merge again at once.
@@ -381,14 +412,13 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         // A settling item (#4220) is checked again at once, as a not-ready one.
         Some(ParkKind::NotReady | ParkKind::Settling) => {
             return Ok(Some(RetryPlan {
-                options: vec![RetryOption {
-                    action: RetryAction::CheckAgain,
-                    from_step: None,
-                    description: "Checks the ticket again, even if it didn't change. Editing or \
-                                  commenting on the ticket checks it again too, and `conductor \
-                                  queue approve` starts it anyway."
-                        .to_string(),
-                }],
+                options: vec![RetryOption::new(
+                    RetryAction::CheckAgain,
+                    None,
+                    "Checks the ticket again, even if it didn't change. Editing or commenting on \
+                     the ticket checks it again too, and `conductor queue approve` starts it \
+                     anyway.",
+                )],
             }))
         }
         _ => return Ok(None),
@@ -396,43 +426,37 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
     if lane(item) == ParkedFrom::Merge {
         let mut options = Vec::new();
         if rejected_gate_note(conn, item)?.is_some() {
-            options.push(RetryOption {
-                action: RetryAction::FixFromNote,
-                from_step: None,
-                description: "Has an agent make the change the person's note at the gate asks \
-                              for, then builds, tests, pushes and reviews it, runs the merge \
-                              checks again and asks at the gate again if needed."
-                    .to_string(),
-            });
+            options.push(RetryOption::new(
+                RetryAction::FixFromNote,
+                None,
+                "Has an agent make the change the person's note at the gate asks for, then \
+                 builds, tests, pushes and reviews it, runs the merge checks again and asks at \
+                 the gate again if needed.",
+            ));
         }
-        options.push(RetryOption {
-            action: RetryAction::MergeAgain,
-            from_step: None,
-            description: "Runs the merge checks again and merges the PR if they pass.".to_string(),
-        });
+        options.push(RetryOption::new(
+            RetryAction::MergeAgain,
+            None,
+            "Runs the merge checks again and merges the PR if they pass.",
+        ));
         return Ok(Some(RetryPlan { options }));
     }
     let mut options = Vec::new();
     if item.state == QueueState::Parked {
         if let Some(step) = resume_step(conn, item)? {
-            options.push(RetryOption {
-                action: RetryAction::Resume,
-                description: format!(
-                    "Resumes the run from step {step}. Earlier finished steps are kept."
-                ),
-                from_step: Some(step),
-            });
+            let what = format!("Resumes the run from step {step}. Earlier finished steps are kept.");
+            options.push(RetryOption::new(RetryAction::Resume, Some(step), what));
         }
     }
-    options.push(RetryOption {
-        action: RetryAction::StartOver,
-        from_step: None,
-        description: if has_worktree(conn, item)? {
-            "Starts the ticket over with a new run in the same worktree.".to_string()
+    options.push(RetryOption::new(
+        RetryAction::StartOver,
+        None,
+        if has_worktree(conn, item)? {
+            "Starts the ticket over with a new run in the same worktree."
         } else {
-            "Starts the ticket over with a new run.".to_string()
+            "Starts the ticket over with a new run."
         },
-    });
+    ));
     Ok(Some(RetryPlan { options }))
 }
 
@@ -519,17 +543,12 @@ fn already_fixed_plan(conn: &Connection, item: &QueueItem) -> Result<RetryPlan> 
     };
     Ok(RetryPlan {
         options: vec![
-            RetryOption {
-                action: RetryAction::CloseAsFixed,
-                from_step: None,
-                description: close.to_string(),
-            },
-            RetryOption {
-                action: RetryAction::StartOver,
-                from_step: None,
-                description: "Starts the ticket over with a new run, for when it isn't fixed."
-                    .to_string(),
-            },
+            RetryOption::new(RetryAction::CloseAsFixed, None, close),
+            RetryOption::new(
+                RetryAction::StartOver,
+                None,
+                "Starts the ticket over with a new run, for when it isn't fixed.",
+            ),
         ],
     })
 }
@@ -568,7 +587,7 @@ pub(super) fn retry_plan_or_none(conn: &Connection, item: &QueueItem) -> Option<
 ///
 /// Always a step of the item's own run, because a resume takes no other: for a failure in a
 /// child run it is the `workflow:<name>` step that called it.
-fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
+pub(super) fn resume_step(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
     let run_id = match resumable_run(conn, item) {
         Ok(run_id) => run_id,
         Err(ConductorError::QueueRetryRefused(_)) => return Ok(None),
@@ -636,7 +655,7 @@ fn has_worktree(conn: &Connection, item: &QueueItem) -> Result<bool> {
 
 /// Refuse a resume from `step` that the runner couldn't do: see [`resumable_run`], and the run
 /// must have a step with that name.
-fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()> {
+pub(super) fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()> {
     let run_id = resumable_run(conn, item)?;
     let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
     if !steps.iter().any(|s| s.step_name == step) {
@@ -648,70 +667,8 @@ fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()
     Ok(())
 }
 
-/// Re-queue the failed item that `spec` names (`conductor queue retry` and
-/// `conductor_queue_retry`), doing what `request` asks.
-///
-/// - An item its run parked (or a legacy `failed` one) starts a fresh run (`pending`; readiness
-///   makes it `ready`), or with `from_step` resumes the parked run from that step (`ready`, the
-///   runner does the resume through its admission check and cap).
-/// - An item the merge lane parked goes back to `approved`: it prepares its PR again with
-///   `prepare-merge` (#4217), or reruns `verify-and-merge` in a repo without `merge-prepared`.
-///   `from_step` doesn't apply to it.
-/// - An item whose run found its ticket already fixed (#3891) is closed as fixed with
-///   [`RetryRequest::CloseAsFixed`]: `closer` closes its GitHub issue, then it becomes `closed`.
-///   Without that request it starts over.
-/// - An item that waits behind another one is refused (retry that one), and so is one that
-///   needs a sign-off (`queue approve`).
-///
-/// The item's dependents parked behind it go back to `pending` and become `ready` once it
-/// merges, or at once when it is closed as fixed.
-pub fn retry_item(
-    conn: &Connection,
-    spec: &str,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-) -> Result<RetryOutcome> {
-    retry_item_after(conn, spec, request, closer, None)
-}
-
-/// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
-/// queue item `after` names to merge: the item becomes `pending`, and the runner applies the
-/// retry once that item is done ([`super::after`]).
-pub fn retry_item_after(
-    conn: &Connection,
-    spec: &str,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-    after: Option<&str>,
-) -> Result<RetryOutcome> {
-    let item = resolve_item(conn, spec)?;
-    check_failed(conn, &item)?;
-    let (action, step) = choose_action(conn, &item, request)?;
-    match after {
-        Some(after) => super::after::retry_after(conn, &item, action, step, after),
-        None => retry_chosen(conn, &item, action, step, closer),
-    }
-}
-
-/// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
-/// doesn't apply to the item (any more), so it never does something else than was asked.
-pub fn retry_item_by_id(
-    conn: &Connection,
-    item_id: &str,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-) -> Result<RetryOutcome> {
-    let item = find_item(conn, item_id)?.ok_or_else(|| {
-        refusal(
-            RetryRefusalReason::NotFound,
-            format!("queue item {item_id} not found; it may have been removed from the queue"),
-        )
-    })?;
-    retry_loaded(conn, &item, request, closer)
-}
-
 /// Refuse an item that didn't fail (or wasn't found already fixed).
-fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
+pub(super) fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
         Some(
@@ -795,7 +752,7 @@ fn rerun_workflow(item: &QueueItem) -> &'static str {
 
 /// The action `request` asks for, with the step to resume from. A refusal when it doesn't apply
 /// to the failed `item`.
-fn choose_action(
+pub(super) fn choose_action(
     conn: &Connection,
     item: &QueueItem,
     request: &RetryRequest,
@@ -870,7 +827,7 @@ fn choose_action(
 
 /// Apply `action` to `item`: the state it goes to and the runs it forgets. `step` is what a
 /// resume resumes from.
-fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
+pub(super) fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
     // Only the retry that asks for it fixes from a note.
     item.fix_from_note = None;
     match action {
@@ -911,67 +868,6 @@ fn apply_action(item: &mut QueueItem, action: RetryAction, step: Option<&str>) {
     clear_park(item);
 }
 
-/// Whether `item` is still the parked one that was read as `seen`. `updated_at` also tells apart
-/// an item that was retried and failed again.
-pub(super) fn still_parked(item: &QueueItem, seen: &QueueItem) -> bool {
-    matches!(item.state, QueueState::Parked | QueueState::Failed)
-        && item.updated_at == seen.updated_at
-}
-
-/// Do the retry `action` (from [`choose_action`]) on `item` as it was read.
-fn retry_chosen(
-    conn: &Connection,
-    item: &QueueItem,
-    action: RetryAction,
-    step: Option<String>,
-    closer: &dyn IssueCloser,
-) -> Result<RetryOutcome> {
-    let issue_closed = if action == RetryAction::CloseAsFixed {
-        close_issue(conn, item, closer)?
-    } else {
-        false
-    };
-    let unparked = unparked_labels(conn, item)?;
-    // Forgotten first: a verdict that still matched would only hold the ticket again.
-    if action == RetryAction::CheckAgain {
-        super::check::delete_verdict(conn, &item.ticket_id)?;
-    }
-    // Of two retries, or a retry and the runner, only the first takes effect.
-    Stores::on(conn)?.update_view(conn, &item.id, Utc::now(), |now| {
-        if !still_parked(now, item) {
-            let closed = if issue_closed {
-                " Its issue was closed on GitHub, but the item wasn't; remove it with \
-                 `conductor queue remove` if it is done."
-            } else {
-                ""
-            };
-            return Err(refusal(
-                RetryRefusalReason::Changed,
-                format!(
-                    "{} changed while it was being retried; check the queue again.{closed}",
-                    item.label()
-                ),
-            ));
-        }
-        apply_action(now, action, step.as_deref());
-        Ok(())
-    })?;
-    // The retry is recorded. The runner reconciles on every poll too, so a busy database here
-    // must not report it as failed.
-    if let Err(e) = parking::reconcile_parked(conn) {
-        tracing::warn!("releasing the items behind {}: {e}", item.label());
-    }
-    Ok(RetryOutcome {
-        item: get_item(conn, &item.id)?,
-        action,
-        unparked,
-        resume_from_step: step,
-        issue_closed,
-        after: None,
-        after_done: false,
-    })
-}
-
 /// The labels of the items parked behind `item`, which go back to `pending` when it is retried.
 pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec<String>> {
     Ok(list_live_items(conn)?
@@ -981,21 +877,6 @@ pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec
         })
         .map(QueueItem::label)
         .collect())
-}
-
-/// Retry `item` as it was read. Refused when it changed since.
-///
-/// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
-/// nothing; the item is then closed by the same guarded write as any retry.
-pub(super) fn retry_loaded(
-    conn: &Connection,
-    item: &QueueItem,
-    request: &RetryRequest,
-    closer: &dyn IssueCloser,
-) -> Result<RetryOutcome> {
-    check_failed(conn, item)?;
-    let (action, step) = choose_action(conn, item, request)?;
-    retry_chosen(conn, item, action, step, closer)
 }
 
 /// Close the item's GitHub issue as completed, with a comment linking the evidence. True when

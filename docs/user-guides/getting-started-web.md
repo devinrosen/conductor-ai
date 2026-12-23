@@ -145,7 +145,7 @@ An item has two waits. `detail.wait` is the one conductor shows, so read that on
 
 - **`?items=all`** also lists the finished items. The default is `open`; any other value is a 422 `invalid_query`.
 - **`GET /api/queue/{item_id}`** returns one item as the list has it, open or finished. An ID no item has is a 404 `item_not_found`, and one that isn't an item's ID a 422 `invalid_item_id`.
-- **Errors** of both have the body of the pool routes: `code`, `message` and `ids`. A queue that can't be read is a 500 `failed`, never a shorter list.
+- **Errors** of both, and of the changes below, have the body of the pool routes: `code`, `message` and `ids`. A queue that can't be read is a 500 `failed`, never a shorter list.
 
 The fields named below are in `detail`. It differs from `conductor queue status --json` in three ways:
 
@@ -157,7 +157,7 @@ When an item or the runner's state changes, `/api/events` sends `queue_changed` 
 
 An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people in those words.
 
-To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does. A failed item that a person marked as being fixed (`conductor queue fixing`) keeps the state `parked` with `needs_person` false and a `being_fixed` object (`note`, `since`, `until`): show it as waiting, with the note. A `pending` item with a `waiting_after` object (`repo`, `ticket`, `state`, `action`, `from_step`) waits for that item to merge, then the runner retries it (`conductor queue retry --after`). The API can't set either; both are `null` otherwise.
+To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does. A failed item that a person marked as being fixed (`conductor queue fixing`) keeps the state `parked` with `needs_person` false and a `being_fixed` object (`note`, `since`, `until`): show it as waiting, with the note. A `pending` item with a `waiting_after` object (`repo`, `ticket`, `state`, `action`, `from_step`) waits for that item to merge, then the runner retries it (`conductor queue retry --after`, or the route `after` below). The API can't mark an item as being fixed. Both are `null` otherwise.
 
 Each `running`, `merging` and `gated` item also has a `run_status`, the status of its own run (its `verify-and-merge` run while `merging`); it is `null` for other states. Only the queue runner changes `state`, so with the runner stopped an item can stay `running` or `merging` after its run ended. A terminal `run_status` (`completed`, `failed`, `cancelled`, `stopped`) on such an item, or `running` on a `gated` one, means the runner hasn't recorded it yet: show that, and check `runner_status.running`.
 
@@ -167,24 +167,38 @@ Each failed item has a `retry` object whose `options` say what a retry can do, t
 
 ```json
 {"options": [
-  {"action": "resume", "from_step": "verify", "description": "Resumes the run from step verify. Earlier finished steps are kept."},
-  {"action": "start_over", "from_step": null, "description": "Starts the ticket over with a new run in the same worktree."}
+  {"action": "resume", "from_step": "verify", "description": "Resumes the run from step verify. Earlier finished steps are kept.",
+   "option": {"option": "resume_from", "run_id": "01K...", "step": "verify"}},
+  {"action": "start_over", "from_step": null, "description": "Starts the ticket over with a new run in the same worktree.",
+   "option": {"option": "run_phase_again"}}
 ]}
 ```
 
-`POST /api/queue/{item_id}/retry` retries the item. Like a gate answer, it is accepted only from localhost (400 otherwise). Send the `action` and `from_step` of the option the person confirmed:
+`POST /api/queue/{item_id}/retry` retries the item. Send the `option` of the entry the person confirmed:
 
 ```json
-{"action": "resume", "from_step": "verify"}
+{"option": {"option": "resume_from", "run_id": "01K...", "step": "verify"}}
 ```
 
-- **No body, or `{}`,** does what `conductor queue retry <ticket>` does: it runs the merge checks again for an item that failed in the merge, and starts any other ticket over.
-- **`close_as_fixed`** is offered, first, for an item whose run found its ticket already fixed on the base (`state` `parked` with an `already_fixed` object; `needs_person` is true). It closes the GitHub issue as completed with a link to the evidence comment and makes the item `closed` at once, so the items waiting on it become ready. `start_over` is the other option, for a person who disagrees. If the issue can't be closed, nothing changes and the answer is a 502.
-- **`fix_from_note`** is offered, first, for an item whose merge stopped at the `human_review` gate a person rejected with a note (`parked_from` `merge`, the `parked_reason` has `rejected at human_review: <note>`). The merge runs again and first has an agent make the change the note asks for, then builds, tests, pushes and reviews it; the person is asked at the gate again if a criterion still needs them. `merge_again` is the other option. A rejection without a note doesn't offer it, and sending it then is a 409 `queue_retry_unavailable` ("the rejection has no note to fix from").
-- **`resume` without `from_step`** takes the recommended step, and `from_step` alone means `resume`. An unknown field, or a `from_step` with another action, is a 422.
-- **The answer** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close_as_fixed` closed the GitHub issue), `from_step`, `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person. The route only records the retry. With no queue runner nothing starts until `conductor queue run` on the Mac, and `message` says so.
+- **`{}`** takes the recommended option. That can be a resume, where `conductor queue retry <ticket>` without an option starts the ticket over.
+- **An entry whose `option` is `null`** has a route of its own, which takes no body:
+  - **`close_as_fixed`: `POST /api/queue/{item_id}/close-as-fixed`.** It is offered, first, for an item whose run found its ticket already fixed on the base (`state` `parked` with an `already_fixed` object; `needs_person` is true). It closes the GitHub issue as completed with a link to the evidence comment and makes the item `closed` at once, so the items waiting on it become ready. `start_over` is the other option, for a person who disagrees. If the issue can't be closed, nothing changes and the answer is a 502.
+  - **`fix_from_note`: `POST /api/queue/{item_id}/fix-from-note`.** It is offered, first, for an item whose merge stopped at the `human_review` gate a person rejected with a note (`parked_from` `merge`, the `parked_reason` has `rejected at human_review: <note>`). The merge runs again and first has an agent make the change the note asks for, then builds, tests, pushes and reviews it; the person is asked at the gate again if a criterion still needs them. `merge_again` is the other option. A rejection without a note doesn't offer it, and sending it then is a 409 `queue_retry_unavailable` ("the rejection has no note to fix from").
+- **The answer of `retry`** has the `item` as the queue has it now, and `runner_live`. The route only records the retry: with no queue runner nothing starts until `conductor queue run` on the Mac.
+- **The answer of the other two** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close-as-fixed` closed the GitHub issue), `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person.
 
-A refused retry changes nothing. `error` is the sentence to show, and `code` says why:
+A refused retry changes nothing. `retry` answers with `code`, `message` and `ids`:
+
+| Status | `code` | Why |
+|---|---|---|
+| 404 | `item_not_found` | no queue item has this ID |
+| 409 | `item_not_parked` | the item didn't fail, was already retried, or waits behind another item |
+| 409 | `option_not_offered` | the option doesn't apply now, or the item needs `conductor queue approve` |
+| 409 | `not_allowed` | conductor refuses it, such as a resume from a step the run doesn't have, or `close_as_done` on `retry`; `message` says why |
+| 409 | `changed_meanwhile` | another process kept writing the item: fetch the queue again |
+| 422 | `invalid_item_id`, `invalid_body` | the ID or the body can't be read |
+
+`close-as-fixed` and `fix-from-note` answer with `error`, the sentence to show, and a `code`:
 
 | Status | `code` | Why |
 |---|---|---|
@@ -192,9 +206,40 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 | 409 | `queue_item_not_failed` | the item is in another state, for example because it was already retried |
 | 409 | `queue_item_waiting` | it waits behind another item, which `error` names |
 | 409 | `queue_item_needs_sign_off` | it needs `conductor queue approve` |
-| 409 | `queue_retry_unavailable` | the action or step doesn't apply (such as `close_as_fixed` for an item that wasn't found already fixed), or the run can't be resumed |
-| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close_as_fixed` the issue may already be closed, which `error` says |
-| 502 | (none) | `close_as_fixed` couldn't close the GitHub issue; nothing changed |
+| 409 | `queue_retry_unavailable` | the action doesn't apply, such as `close-as-fixed` for an item that wasn't found already fixed |
+| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close-as-fixed` the issue may already be closed, which `error` says |
+| 502 | (none) | `close-as-fixed` couldn't close the GitHub issue; nothing changed |
+
+#### Changing the queue
+
+Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `conductor queue`:
+
+| Route | Body | What it does |
+|---|---|---|
+| `POST /api/queue` | `{"items": [{"repo": "alpha", "ticket": "12"}], "place": "last"}` | Adds tickets as one block. Each item can have `base`, `workflow`, `milestone`, `force`, `force_base` and `check`; `place` can be left out. When one is refused, none is added |
+| `POST /api/queue/move` | `{"items": ["<item_id>"], "place": "last"}` | Moves items as one block |
+| `POST /api/queue/remove` | `{"items": ["<item_id>"]}` | Removes items, all or none |
+| `POST /api/queue/{item_id}/retry` | `{"option": ...}` | Retries a failed item ([above](#retrying-a-failed-item)) |
+| `POST /api/queue/{item_id}/after` | `{"other": "<item_id>", "option": ...}` | Retries a failed item once another one merged |
+| `DELETE /api/queue/{item_id}/fixing` | none | Ends the mark that a failed item is being fixed |
+| `PUT /api/queue/pause` | `{"reason": "release", "until": "2026-12-20T18:00:00Z", "allow": "started_runs"}` | Pauses the queue |
+| `DELETE /api/queue/pause` | none | Ends the pause |
+| `POST /api/queue/runner/stop`, `/cancel-stop`, `/drop-holds` | none | Stops the runner, withdraws that, or makes it ask for the usage again |
+
+- **`place`** is `"first"`, `"last"`, `{"before": "<item_id>"}`, `{"after": "<item_id>"}` or `{"before_unstarted": {"preparatory": ["check"]}}`. The last one is what `conductor queue move --first` does: `"first"` goes ahead of the items that started too.
+- **A pause** needs a `reason`, of at most 200 characters. `until` is at most 30 days ahead, and can be left out. `allow` is `nothing` when left out, which also keeps a run whose gate was answered from going on. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`.
+- **`POST /api/queue/{item_id}/fixing` and `DELETE /api/queue/{item_id}/after`** are always refused with `not_allowed`: mark an item with `conductor queue fixing`, and hold a merge with `conductor queue hold`.
+- **Who may change the queue:** without a server token, only this machine. With one, whoever sends it, from any machine under a [name the server has](#host-names). A refused caller gets a 403, or a 401 for a missing or wrong token.
+- **The answer** has what changed and `runner_live`, not the whole queue. A body needs `Content-Type: application/json`.
+
+The routes of 0.42 are gone:
+
+| Until 0.42 | Now |
+|---|---|
+| `POST /api/queue/{item_id}/retry` with `{"action", "from_step"}` | the same path with `{"option"}`, `close-as-fixed` or `fix-from-note` |
+| `POST /api/queue/{item_id}/move` with `{"before"}`, `{"after"}`, `{"first"}` or `{"last"}` | `POST /api/queue/move` with `{"items", "place"}` |
+| `POST /api/queue/pause` with `{"reason", "for", "let_merges_finish"}` | `PUT /api/queue/pause` with `{"reason", "until", "allow"}` |
+| `POST /api/queue/resume` | `DELETE /api/queue/pause` |
 
 ### The pools
 
@@ -223,7 +268,7 @@ Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it 
 | `web_launchd_label` for `upgrade-remote.sh` | `server_launchd_label` |
 | kind `web` in `conductor dev processes` | `server` |
 
-`CONDUCTOR_HOST`, `CONDUCTOR_PORT` and the `/api` routes are the same.
+`CONDUCTOR_HOST`, `CONDUCTOR_PORT` and the `/api` routes are the same, but for those that [change the queue](#changing-the-queue).
 
 - **The token moves by itself.** The first `conductor server run` or `conductor server token` renames the file, so paired phones stay signed in. If both files exist, `server-token` is used and a warning names the other, which you can delete.
 - **The config section you rename yourself.** With a setting in `[web]`, every command that reads the config stops with an error that names the file and the line. An empty `[web]`, which older versions wrote when they saved the config, still loads with a warning; delete it.

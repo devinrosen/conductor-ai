@@ -1,0 +1,12 @@
+{
+  "body": {
+    "action": "close_as_fixed",
+    "issue_closed": false,
+    "item_id": "<item alpha#18>",
+    "message": "Closed alpha#18 as already fixed: its ticket isn't on GitHub, so close it in its tracker, and the item is finished.",
+    "runner_running": true,
+    "status": "retrying",
+    "unparked": []
+  },
+  "status": 200
+}

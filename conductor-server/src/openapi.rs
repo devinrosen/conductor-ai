@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use utoipa::openapi::extensions::ExtensionsBuilder;
-use utoipa::openapi::path::Operation;
+use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::schema::{
     AdditionalProperties, ArrayBuilder, ArrayItems, ObjectBuilder, OneOfBuilder, Schema, Type,
 };
@@ -12,6 +12,7 @@ use utoipa::{Modify, OpenApi, ToSchema};
 use conductor_core::queue::ops::{queue_to_describe, ItemDetail};
 use conductor_core::queue::pools::pools_to_describe;
 use conductor_core::queue::runner::RunnerStatus;
+use conductor_core::queue::QueueStatusItem;
 use conductor_core::queue::step_pools::UnpooledStep;
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
@@ -21,7 +22,6 @@ use conductor_core::workflow::{
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
 use crate::api_docs::LOCALHOST_ONLY;
-use crate::queue_reads;
 
 /// The introduction of the document: who may call the API, and what errors look like.
 const DESCRIPTION: &str = "\
@@ -35,7 +35,9 @@ or Caddy in front of it.
 
 **Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
 from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
-localhost, so the requests it forwards are accepted.
+localhost, so the requests it forwards are accepted. The operations that change the queue \
+(under `/api/queue`) do so only while the server has no token: with one, a request that brings it \
+may come from any machine.
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
@@ -49,9 +51,10 @@ OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code i
 framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
 with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and \
-those that show the queue (`GET /api/queue` and `GET /api/queue/{item_id}`) have an `ErrorBody` \
-instead: decide by its `code`, show its `message`, and find what it is about in \
-`ids`.";
+those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: \
+decide by its `code`, show its `message`, and find what it is about in `ids`. Three queue routes \
+are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed` and \
+`fix-from-note` of an item.";
 
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
@@ -63,7 +66,7 @@ instead: decide by its `code`, show its `message`, and find what it is about in 
         title = "Conductor API",
         description = DESCRIPTION
     ),
-    modifiers(&BearerAuth, &PoolRoutes, &QueueReads),
+    modifiers(&BearerAuth, &PoolRoutes, &QueueRoutes),
     paths(
         // Health
         crate::routes::health::health,
@@ -83,12 +86,10 @@ instead: decide by its `code`, show its `message`, and find what it is about in 
         crate::routes::agents::get_agent_run_timeline,
         crate::routes::agents::get_agent_run_feedback_by_run_id,
         crate::routes::agents::submit_feedback,
-        // Milestone queue; the list and one item are runkon's, added below
+        // Milestone queue; the others are runkon's, added below
         crate::routes::queue::get_queue_report,
-        crate::routes::queue::retry_queue_item,
-        crate::routes::queue::move_queue_item,
-        crate::routes::queue::pause_queue,
-        crate::routes::queue::resume_queue,
+        crate::routes::queue::close_queue_item_as_fixed,
+        crate::routes::queue::fix_queue_item_from_note,
         // Which workflows use which pool; the pools themselves are runkon's, added below
         crate::pool_assignments::list_assignments,
         crate::pool_assignments::assign,
@@ -127,6 +128,9 @@ instead: decide by its `code`, show its `message`, and find what it is about in 
         ResourceWait,
         // `unpooled` in `GET /api/pools`, which conductor adds to runkon's `PoolList`.
         UnpooledStep,
+        // `runner_status` and an item's `detail`, which conductor adds to runkon's queue.
+        RunnerStatus,
+        QueueStatusItem,
         crate::routes::workflows::ActiveStep,
     ))
 )]
@@ -239,20 +243,19 @@ fn add_unpooled(openapi: &mut utoipa::openapi::OpenApi) {
     list.required.push("unpooled".to_string());
 }
 
-/// Adds runkon's description of the routes that show the queue, as [`queue_reads::router`] serves
-/// them.
-struct QueueReads;
+/// Adds runkon's description of the queue's routes, as [`crate::queue_routes::router`] serves them.
+struct QueueRoutes;
 
 /// The start of a reference to a schema.
 const SCHEMAS: &str = "#/components/schemas/";
 
-/// The operations [`queue_reads::router`] mounts for a request, over an empty queue.
-fn queue_routes() -> runkon_http::Ops {
+/// The operations [`crate::queue_routes::router`] mounts for a request, over an empty queue.
+fn queue_operations() -> runkon_http::Ops {
     let queue = queue_to_describe().expect("an empty database in memory opens");
     runkon_http::Ops::from(pools_to_describe()).with_queue(queue)
 }
 
-/// What `GET` of [`queue_reads::LIST`] does, beyond runkon's one line.
+/// What `GET` of [`crate::queue_routes::LIST`] does, beyond runkon's one line.
 const LIST_DESCRIPTION: &str = "\
 The queue's items in order, without the finished ones unless `items=all`, read from the database \
 alone: a request never asks GitHub and changes nothing. The `queue_changed` event on \
@@ -268,28 +271,97 @@ An item has two waits. `detail.wait` is the one conductor shows. `wait` is runko
 terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the \
 runner as there. `detail.wait` and `runner_status.running` check its process.";
 
-/// What `GET` of [`queue_reads::ITEM`] does, beyond runkon's one line.
-const ITEM_DESCRIPTION: &str = "\
-The item as the list has it, also once it is finished.";
+/// What the operation at `path`, as runkon names it, does in conductor beyond runkon's one line.
+fn queue_description(method: &str, path: &str) -> Option<&'static str> {
+    Some(match (method, path) {
+        ("get", "/queue") => LIST_DESCRIPTION,
+        ("get", "/queue/{item}") => "The item as the list has it, also once it is finished.",
+        ("post", "/queue") => {
+            "\
+Each item is a ticket that conductor has synced. By default they go behind every item. A ticket \
+that is in the queue already is left out and listed in `already_queued`. When one is refused, none \
+is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR \
+merged or whose finished item is still in the queue, and a base that doesn't fit the ticket's \
+milestone. The check that a PR merged asks GitHub. Same as `conductor queue add`, which skips the \
+tickets it refuses and adds the others."
+        }
+        ("post", "/queue/move") => {
+            "\
+`place` is `\"first\"`, `\"last\"`, `{\"before\": \"<item id>\"}`, `{\"after\": \"<item id>\"}` or \
+`{\"before_unstarted\": {\"preparatory\": [\"check\"]}}`. The last one is what `conductor queue move \
+--first` does: behind the items that started, and an item whose ticket is only being checked \
+didn't start. `\"first\"` goes ahead of the started ones too. The order matters only for \
+items that haven't started."
+        }
+        ("post", "/queue/remove") => {
+            "\
+Refused with `item_in_flight` while a run of the item, or the check of its ticket, hasn't ended: \
+wait for it, or cancel it. Refused with `not_allowed` for an approved or prepared item whose merge \
+may start, and for one whose run stopped at the usage limit and will be resumed. The answer has \
+each item as it was. Same as `conductor queue remove`."
+        }
+        ("post", "/queue/{item}/retry") => {
+            "\
+Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of \
+`park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or \
+`fix-from-note`. The queue runner picks the retry up; `runner_live` says \
+whether one is there. An item that waits for a sign-off offers no option. Unlike this route, \
+`conductor queue retry` without an option starts a ticket over that could be resumed."
+        }
+        ("post", "/queue/{item}/after") => {
+            "\
+Retry a failed item once `other` merged, with `option` as in a retry. An `other` that already \
+merged is refused with `invalid_after`: retry the item instead. An item that didn't fail is \
+refused with `not_allowed`: `conductor queue hold` holds its merge. Same as `conductor queue \
+retry --after`."
+        }
+        ("delete", "/queue/{item}/after") => {
+            "\
+Conductor always refuses this with `not_allowed`. `conductor queue hold` sets and clears the hold \
+of an item's merge."
+        }
+        ("post", "/queue/{item}/fixing") => {
+            "\
+Conductor always refuses this with `not_allowed`. Use `conductor queue fixing`, which limits the \
+note and the time."
+        }
+        ("delete", "/queue/{item}/fixing") => "Same as `conductor queue fixing --clear`.",
+        ("put", "/queue/pause") => {
+            "\
+Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 \
+characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. \
+`allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered \
+from getting a place. `conductor queue pause` sends `started_runs`, and \
+`started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before."
+        }
+        _ => return None,
+    })
+}
 
-impl Modify for QueueReads {
+/// The operations of `item`, each with its method in lower case.
+fn operations_of(item: &mut PathItem) -> impl Iterator<Item = (&'static str, &mut Operation)> {
+    [
+        ("get", &mut item.get),
+        ("post", &mut item.post),
+        ("put", &mut item.put),
+        ("delete", &mut item.delete),
+    ]
+    .into_iter()
+    .filter_map(|(method, operation)| Some((method, operation.as_mut()?)))
+}
+
+impl Modify for QueueRoutes {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        let mut runkon = runkon_http::openapi::with_changes(&queue_routes());
+        let mut runkon = runkon_http::openapi::with_changes(&queue_operations());
         let paths = std::mem::take(&mut runkon.paths.paths);
         for (path, mut item) in paths {
-            let (path, description) = match path.as_str() {
-                "/queue" => (queue_reads::LIST, LIST_DESCRIPTION),
-                "/queue/{item}" => (queue_reads::ITEM, ITEM_DESCRIPTION),
-                _ => continue,
-            };
-            // Only the reads are served.
-            item.post = None;
-            item.put = None;
-            item.delete = None;
-            item.patch = None;
-            if let Some(operation) = &mut item.get {
+            // The pools' are described above, and the event stream is conductor's own.
+            if path != "/queue" && !path.starts_with("/queue/") {
+                continue;
+            }
+            for (method, operation) in operations_of(&mut item) {
                 operation.tags = Some(vec!["queue".to_string()]);
-                operation.description = Some(description.to_string());
+                operation.description = queue_description(method, &path).map(str::to_string);
                 // The token check in front of every route answers first, with an empty body.
                 operation.responses.responses.remove("401");
                 for parameter in operation.parameters.iter_mut().flatten() {
@@ -297,8 +369,13 @@ impl Modify for QueueReads {
                         parameter.name = "item_id".to_string();
                     }
                 }
+                if method != "get" {
+                    let mark = ExtensionsBuilder::new().add(LOCALHOST_ONLY, true).build();
+                    operation.extensions = Some(mark);
+                }
             }
-            runkon.paths.paths.insert(path.to_string(), item);
+            let path = format!("/api{}", path.replace("{item}", "{item_id}"));
+            runkon.paths.paths.insert(path, item);
         }
 
         let own = openapi.components.get_or_insert_with(Default::default);
@@ -327,8 +404,8 @@ impl Modify for QueueReads {
                     (name, schema)
                 })
                 .collect();
-            let operations = runkon.paths.paths.values_mut();
-            for operation in operations.filter_map(|item| item.get.as_mut()) {
+            let paths = runkon.paths.paths.values_mut();
+            for (_, operation) in paths.flat_map(operations_of) {
                 each_reference_of(operation, &mut rename);
             }
             keep_reached(&mut runkon);
@@ -340,6 +417,12 @@ impl Modify for QueueReads {
 
 /// Call `visit` with the name of each schema that `operation` refers to, which it may change.
 fn each_reference_of(operation: &mut Operation, visit: &mut dyn FnMut(&mut String)) {
+    let body = operation.request_body.iter_mut();
+    for content in body.flat_map(|body| body.content.values_mut()) {
+        if let Some(schema) = &mut content.schema {
+            each_reference(schema, visit);
+        }
+    }
     for response in operation.responses.responses.values_mut() {
         let RefOr::T(response) = response else {
             continue;
@@ -403,8 +486,8 @@ fn keep_reached(doc: &mut utoipa::openapi::OpenApi) {
     };
     let mut found = Vec::new();
     let mut note = |name: &mut String| found.push(name.clone());
-    let operations = doc.paths.paths.values_mut();
-    for operation in operations.filter_map(|item| item.get.as_mut()) {
+    let paths = doc.paths.paths.values_mut();
+    for (_, operation) in paths.flat_map(operations_of) {
         each_reference_of(operation, &mut note);
     }
     let mut reached = BTreeSet::new();
@@ -418,7 +501,8 @@ fn keep_reached(doc: &mut utoipa::openapi::OpenApi) {
     components.schemas.retain(|name, _| reached.contains(name));
 }
 
-/// What [`queue_reads::router`] adds to runkon's queue, and that an item's `detail` may be null.
+/// What [`crate::queue_routes::router`] adds to runkon's queue, and that an item's `detail` may be
+/// null.
 fn add_queue_fields(openapi: &mut utoipa::openapi::OpenApi) {
     let Some(components) = &mut openapi.components else {
         return;
@@ -467,9 +551,17 @@ mod tests {
         path == "/api/pools" || path.starts_with("/api/pools/")
     }
 
-    /// The routes that show the queue, which are runkon's.
-    fn is_queue_read(method: &str, path: &str) -> bool {
-        method == "get" && [queue_reads::LIST, queue_reads::ITEM].contains(&path)
+    /// The queue's routes that are conductor's own.
+    const OWN_QUEUE_PATHS: [&str; 3] = [
+        "/api/queue/report",
+        "/api/queue/{item_id}/close-as-fixed",
+        "/api/queue/{item_id}/fix-from-note",
+    ];
+
+    /// The queue's routes that are runkon's.
+    fn is_runkon_queue_path(path: &str) -> bool {
+        let of_queue = path == queue_routes::LIST || path.starts_with("/api/queue/");
+        of_queue && !OWN_QUEUE_PATHS.contains(&path)
     }
 
     /// What the document leaves out about its operations, one line per problem.
@@ -509,7 +601,7 @@ mod tests {
                     }
                     let is_error = status.starts_with('4') || status.starts_with('5');
                     // runkon's routes have its error body.
-                    let is_runkon = is_pool_path(op.path) || is_queue_read(op.method, op.path);
+                    let is_runkon = is_pool_path(op.path) || is_runkon_queue_path(op.path);
                     let error = if is_runkon {
                         "ErrorBody"
                     } else {
@@ -665,15 +757,17 @@ mod tests {
             .partition(|(_, path)| is_pool_path(path));
         let (queue, documented): (BTreeSet<_>, BTreeSet<_>) = documented
             .into_iter()
-            .partition(|(method, path)| is_queue_read(method, path));
-        // `queue_reads::router` mounts these two, by the same constants.
-        assert_eq!(queue.len(), 2, "{queue:?}");
+            .partition(|(_, path)| is_runkon_queue_path(path));
         let mut served = routes_in(include_str!("routes/mod.rs")).unwrap();
         served.extend(routes_in(include_str!("pool_assignments.rs")).unwrap());
+        let (_, retries) = include_str!("routes/queue.rs")
+            .split_once("fn retries()")
+            .unwrap();
+        served.extend(routes_in(&first_function(retries)).unwrap());
         assert_eq!(
             served, documented,
-            "left: the routers in routes/mod.rs and pool_assignments.rs, right: the paths in \
-             openapi.rs"
+            "left: the routers in routes/mod.rs, routes/queue.rs and pool_assignments.rs, right: \
+             the paths in openapi.rs"
         );
 
         // `pools::router` forwards every path under `/api/pools` to runkon's router, which is
@@ -686,6 +780,45 @@ mod tests {
             .map(|op| (op.method.to_string(), format!("/api{}", op.path)))
             .collect();
         assert_eq!(served, pools, "left: runkon's routes, right: ours");
+
+        // `queue_routes::router` does the same with every path under `/api/queue`.
+        let runkon =
+            serde_json::to_value(runkon_http::openapi::with_changes(&queue_operations())).unwrap();
+        let served: BTreeSet<(String, String)> = operations(&runkon)
+            .filter(|op| op.path.starts_with("/queue"))
+            .map(|op| {
+                let path = op.path.replace("{item}", "{item_id}");
+                (op.method.to_string(), format!("/api{path}"))
+            })
+            .collect();
+        assert!(served.len() > 2, "{served:?}");
+        assert_eq!(served, queue, "left: runkon's queue routes, right: ours");
+    }
+
+    /// `source` up to the end of its first function.
+    fn first_function(source: &str) -> String {
+        let end = source.find("\n}\n").expect("a function ends");
+        source[..end + 3].to_string()
+    }
+
+    #[test]
+    fn queue_changes_are_marked_as_they_are_served() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let queue = operations(&doc)
+            .filter(|op| op.path == queue_routes::LIST || op.path.starts_with("/api/queue/"));
+        let mut changes = 0;
+        for op in queue {
+            let name = format!("{} {}", op.method, op.path);
+            assert_eq!(op.value["tags"], json!(["queue"]), "{name}");
+            assert!(op.value["responses"].get("401").is_none(), "{name}");
+            assert_eq!(
+                op.value[LOCALHOST_ONLY] == true,
+                op.method != "get",
+                "{name}"
+            );
+            changes += usize::from(op.method != "get");
+        }
+        assert_eq!(changes, 15);
     }
 
     /// `GET /api/pools` has conductor's `unpooled` beside runkon's `pools` (#4189).
@@ -800,7 +933,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueView");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 19] = [
+        let expected: [(&str, &[&str]); 17] = [
             (
                 "QueueView",
                 &[
@@ -821,7 +954,6 @@ mod tests {
                 &["pool", "capacity", "default_capacity", "until"],
             ),
             ("PoolProcess", &["pool", "label", "has_place", "since"]),
-            ("QueueStatus", &["runner", "items", "in_flight"]),
             (
                 "RunnerStatus",
                 &[
@@ -837,7 +969,19 @@ mod tests {
                 "QueuePause",
                 &["reason", "since", "until", "let_merges_finish"],
             ),
-            ("QueuePauseRequest", &["reason", "for", "let_merges_finish"]),
+            (
+                "AddRequest",
+                &[
+                    "repo",
+                    "ticket",
+                    "base",
+                    "workflow",
+                    "milestone",
+                    "force",
+                    "force_base",
+                    "check",
+                ],
+            ),
             (
                 "QueueStatusItem",
                 &[
@@ -903,15 +1047,17 @@ mod tests {
             ("BeingFixed", &["note", "since", "until"]),
             ("QueueStatusBlocker", &["repo", "ticket", "reason"]),
             ("RetryPlan", &["options"]),
-            ("RetryOption", &["action", "from_step", "description"]),
-            ("QueueRetryRequest", &["action", "from_step"]),
+            (
+                "RetryOption",
+                &["action", "from_step", "description", "option"],
+            ),
             (
                 "QueueRetryResponse",
                 &[
                     "status",
                     "item_id",
                     "action",
-                    "from_step",
+                    "issue_closed",
                     "unparked",
                     "runner_running",
                     "message",
@@ -926,14 +1072,16 @@ mod tests {
         }
     }
 
-    /// The queue's routes are the two reads, with their schemas beside conductor's of the same
-    /// name.
+    /// The queue's routes have runkon's schemas, beside conductor's of the same name.
     #[test]
-    fn the_queue_reads_keep_runkons_schemas_apart() {
+    fn the_queue_routes_keep_runkons_schemas_apart() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        for (path, parameter) in [(queue_reads::LIST, "items"), (queue_reads::ITEM, "item_id")] {
+        for (path, parameter, served) in [
+            (queue_routes::LIST, "items", &["get", "post"][..]),
+            (queue_routes::ITEM, "item_id", &["get"]),
+        ] {
             let methods: Vec<&String> = doc["paths"][path].as_object().unwrap().keys().collect();
-            assert_eq!(methods, ["get"], "{path}");
+            assert_eq!(methods, served, "{path}");
             let get = &doc["paths"][path]["get"];
             assert_eq!(get["tags"], json!(["queue"]), "{path}");
             assert!(get["responses"].get("401").is_none(), "{path}");
@@ -961,8 +1109,28 @@ mod tests {
             ["#/components/schemas/RunnerStatus"]
         );
 
-        // Those of the changes, which aren't served, are left out.
-        for name in ["AddItems", "NoAdd", "Added", "Changes"] {
+        // The option a retry takes is runkon's, also where conductor's own option names it.
+        assert_eq!(
+            refs(&schemas["RetryItem"]),
+            ["#/components/schemas/RunkonRetryOption"]
+        );
+        assert_eq!(
+            refs(&schemas["RetryOption"]["properties"]["option"]),
+            ["#/components/schemas/RunkonRetryOption"]
+        );
+        let options = schemas["RunkonRetryOption"].to_string();
+        assert!(options.contains("resume_from"), "{options}");
+
+        // A ticket to add is conductor's.
+        let body = &doc["paths"][queue_routes::LIST]["post"]["requestBody"];
+        assert_eq!(refs(body), ["#/components/schemas/AddItems"]);
+        assert_eq!(
+            refs(&schemas["AddItems"]["properties"]["items"]),
+            ["#/components/schemas/AddRequest"]
+        );
+
+        // Those of the routes that aren't served are left out.
+        for name in ["NoAdd", "Changes"] {
             assert!(schemas.get(name).is_none(), "{name}");
         }
     }

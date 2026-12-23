@@ -67,16 +67,41 @@ pub(crate) fn may_call(
     Ok(())
 }
 
-/// [`may_call`] for runkon's routes: the pools' here and the queue's ([`crate::queue_reads`]).
+pub(crate) const QUEUE_NOT_LOCAL_MESSAGE: &str = "without a server token, a queue change is only \
+    permitted from localhost; set one with `conductor server token`";
+
+/// Who may see and change the queue: whoever has the token, from any machine, when there is one.
+/// Without one a change comes only from this machine: otherwise anyone who can reach the server
+/// could change the queue.
+pub(crate) fn may_call_queue(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    is_read: bool,
+    token: Option<&BearerToken>,
+) -> Result<(), CallRefusal> {
+    may_call(headers, extensions, is_read || token.is_some(), token)
+}
+
+/// The rules of runkon's routes: [`may_call`] for the pools' here, and [`may_call_queue`] for the
+/// queue's ([`crate::queue_routes`]).
 #[derive(Clone)]
 pub(crate) struct WebAccess {
     token: Option<Arc<BearerToken>>,
+    to_queue: bool,
 }
 
 impl WebAccess {
-    pub(crate) fn new(token: Option<&str>) -> Self {
+    fn to_pools(token: Option<&str>) -> Self {
         WebAccess {
             token: token.map(|token| Arc::new(BearerToken::new(token))),
+            to_queue: false,
+        }
+    }
+
+    pub(crate) fn to_queue(token: Option<&str>) -> Self {
+        WebAccess {
+            to_queue: true,
+            ..Self::to_pools(token)
         }
     }
 }
@@ -84,17 +109,21 @@ impl WebAccess {
 impl Authorizer for WebAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
         let token = self.token.as_deref();
-        match may_call(
-            &request.headers,
-            &request.extensions,
-            action.is_read(),
-            token,
-        ) {
+        let (headers, extensions) = (&request.headers, &request.extensions);
+        let reads = action.is_read();
+        let (allowed, not_local) = if self.to_queue {
+            let allowed = may_call_queue(headers, extensions, reads, token);
+            (allowed, QUEUE_NOT_LOCAL_MESSAGE)
+        } else {
+            let allowed = may_call(headers, extensions, reads, token);
+            (allowed, NOT_LOCAL_MESSAGE)
+        };
+        match allowed {
             Ok(()) => Ok(Actor::new("web")),
             Err(CallRefusal::NoToken) => Err(Denied::unauthenticated(
                 "this server needs its server token",
             )),
-            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(NOT_LOCAL_MESSAGE)),
+            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(not_local)),
         }
     }
 }
@@ -131,7 +160,7 @@ pub fn router<S>(pools: PoolOps, db: &Path, config: HttpConfig, token: Option<&s
 where
     S: Clone + Send + Sync + 'static,
 {
-    let access = WebAccess::new(token);
+    let access = WebAccess::to_pools(token);
     let routes: Router = Router::new()
         .nest("/api", runkon_http::with_changes(pools, config, access))
         .fallback(not_found);

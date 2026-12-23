@@ -1,0 +1,7 @@
+{
+  "body": {
+    "code": "queue_retry_unavailable",
+    "error": "alpha#14 didn't fail in its merge, so there is no gate note to fix from"
+  },
+  "status": 409
+}

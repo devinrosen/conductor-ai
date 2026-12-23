@@ -447,15 +447,16 @@ pub enum QueueCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Remove tickets from the queue (refused while a run, gate or merge is in flight)
+    /// Remove tickets from the queue (refused while a run, gate, merge or ticket check is in
+    /// flight)
     Remove {
         /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         #[arg(required = true)]
         tickets: Vec<String>,
     },
     /// Remove every pending, ready, failed or waiting item (or only one repo's). Items whose
-    /// run, gate or merge is in flight are kept and listed; finished items are kept. Without
-    /// --yes, shows what would be removed and removes nothing
+    /// run, gate, merge or ticket check is in flight are kept and listed; finished items are
+    /// kept. Without --yes, shows what would be removed and removes nothing
     Clear {
         /// Clear only this repo's items [default: every repo]
         #[arg(long, value_name = "SLUG")]
@@ -540,7 +541,8 @@ pub enum QueueCommands {
         #[arg(long, conflicts_with_all = ["close_as_fixed", "start_over", "after"])]
         fix_from_note: bool,
         /// Wait for this queued ticket to merge (or be closed as fixed) first: the item is
-        /// pending until then, and needs a person again if that ticket fails or leaves the queue
+        /// pending until then, and needs a person again if that ticket fails or leaves the queue.
+        /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
     },

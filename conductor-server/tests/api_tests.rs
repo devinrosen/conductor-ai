@@ -18,7 +18,7 @@ use conductor_server::checks::with_checks;
 use conductor_server::fallback::app_router;
 use conductor_server::openapi::ApiDoc;
 use conductor_server::state::AppState;
-use conductor_server::{pool_assignments, pools, queue_reads};
+use conductor_server::{pool_assignments, pools, queue_routes};
 
 /// Spawn a test server on a random port and return the base URL.
 async fn spawn_test_server() -> String {
@@ -46,7 +46,7 @@ fn runkon_routes(
     let pool_ops = open_pools(db).unwrap();
     pools::router(pool_ops.clone(), db, config.clone(), token)
         .merge(pool_assignments::router(token))
-        .merge(queue_reads::router(pool_ops, config.clone(), token))
+        .merge(queue_routes::router(pool_ops, config.clone(), token))
 }
 
 /// A running test server and the database it serves.
@@ -1794,11 +1794,17 @@ async fn contract_queue_says_what_a_retry_can_do() {
                 "action": "resume",
                 "from_step": "check",
                 "description": "Resumes the run from step check. Earlier finished steps are kept.",
+                "option": {
+                    "option": "resume_from",
+                    "run_id": failed["workflow_run_id"],
+                    "step": "check",
+                },
             },
             {
                 "action": "start_over",
                 "from_step": null,
                 "description": "Starts the ticket over with a new run in the same worktree.",
+                "option": {"option": "run_phase_again"},
             },
         ])
     );
@@ -1807,52 +1813,34 @@ async fn contract_queue_says_what_a_retry_can_do() {
     assert!(waiting["retry"].is_null());
 }
 
+/// The run of the item a retry is asked for, in the bodies below.
+const ITS_RUN: &str = "ITS_RUN";
+
 /// Each request leaves the same row as `conductor queue retry` (`queue::retry_item`) does.
 #[tokio::test]
 async fn contract_queue_retry_does_what_the_cli_does() {
-    // (the item failed in the merge, body, the CLI's --from-step, action, from_step)
+    let again = r#"{"option":{"option":"run_phase_again"}}"#;
+    // (the item failed in the merge, body, the CLI's --from-step)
     let cases = [
-        (false, "", None, "start_over", Value::Null),
-        (false, "{}", None, "start_over", Value::Null),
-        (false, "null", None, "start_over", Value::Null),
+        (false, again, None),
         (
             false,
-            r#"{"action":"start_over"}"#,
-            None,
-            "start_over",
-            Value::Null,
-        ),
-        (
-            false,
-            r#"{"action":"resume","from_step":"check"}"#,
+            r#"{"option":{"option":"resume_from","run_id":"ITS_RUN","step":"check"}}"#,
             Some("check"),
-            "resume",
-            json!("check"),
         ),
+        // The step it failed at.
         (
             false,
-            r#"{"action":"resume"}"#,
+            r#"{"option":{"option":"resume_from","run_id":"ITS_RUN","step":null}}"#,
             Some("check"),
-            "resume",
-            json!("check"),
         ),
-        (
-            false,
-            r#"{"from_step":"check"}"#,
-            Some("check"),
-            "resume",
-            json!("check"),
-        ),
-        (true, "", None, "merge_again", Value::Null),
-        (
-            true,
-            r#"{"action":"merge_again"}"#,
-            None,
-            "merge_again",
-            Value::Null,
-        ),
+        // The recommended option, the first that the queue shows.
+        (false, "{}", Some("check")),
+        (false, r#"{"option":null}"#, Some("check")),
+        (true, "{}", None),
+        (true, again, None),
     ];
-    for (in_merge, body, cli_step, action, from_step) in cases {
+    for (in_merge, body, cli_step) in cases {
         let case = format!("merge: {in_merge}, body: {body:?}");
         let seed = |conn: &Connection| {
             let (item, _) = seed_failed_item(conn);
@@ -1863,34 +1851,13 @@ async fn contract_queue_retry_does_what_the_cli_does() {
         let server = TestServer::spawn(seed).await;
         let conn = server.conn();
         let items = queue::list_items(&conn).unwrap();
-        let (status, reply) = post_retry(&server.base, &items[0].id, body).await;
+        let body = body.replace(ITS_RUN, items[0].workflow_run_id.as_deref().unwrap());
+        let (status, reply) = post_retry(&server.base, &items[0].id, &body).await;
         assert_eq!(status, 200, "{case}: {reply}");
-        assert_keys(
-            &reply,
-            &[&[
-                "status",
-                "item_id",
-                "action",
-                "issue_closed",
-                "from_step",
-                "unparked",
-                "runner_running",
-                "message",
-            ]],
-        );
-        assert_eq!(reply["status"], "retrying", "{case}");
-        assert_eq!(reply["item_id"], items[0].id.as_str(), "{case}");
-        assert_eq!(reply["action"], action, "{case}");
-        assert_eq!(reply["issue_closed"], false, "{case}");
-        assert_eq!(reply["from_step"], from_step, "{case}");
-        assert_eq!(reply["unparked"], json!(["test-repo#2"]), "{case}");
-        assert_eq!(reply["runner_running"], false, "{case}");
-        assert_eq!(reply["issue_closed"], false, "{case}");
-        let message = reply["message"].as_str().unwrap();
-        assert!(
-            message.contains("test-repo#1") && message.contains("isn't running"),
-            "{case}: {message}"
-        );
+        assert_keys(&reply, &[&["item", "runner_live"]]);
+        assert_eq!(reply["runner_live"], false, "{case}");
+        let url = format!("{}/api/queue/{}", server.base, items[0].id);
+        assert_eq!(reply["item"], get_json(url).await.1, "{case}");
 
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
@@ -1914,16 +1881,17 @@ async fn contract_two_queue_retries_at_once_take_effect_once() {
     })
     .await;
     let id = queue::list_items(&server.conn()).unwrap()[0].id.clone();
+    let again = r#"{"option":{"option":"run_phase_again"}}"#;
     let (a, b) = tokio::join!(
-        post_retry(&server.base, &id, ""),
-        post_retry(&server.base, &id, "")
+        post_retry(&server.base, &id, again),
+        post_retry(&server.base, &id, again)
     );
     let (done, refused) = if a.0 == 200 { (a, b) } else { (b, a) };
     assert_eq!(done.0, 200, "{}", done.1);
     assert_eq!(refused.0, 409, "{}", refused.1);
     let code = refused.1["code"].as_str().unwrap();
     assert!(
-        ["queue_item_changed", "queue_item_not_failed"].contains(&code),
+        ["changed_meanwhile", "item_not_parked"].contains(&code),
         "{code}"
     );
     let item = queue::get_item(&server.conn(), &id).unwrap();
@@ -1939,37 +1907,53 @@ async fn contract_refused_queue_retry_has_a_code_and_changes_nothing() {
     let conn = server.conn();
     let items = queue::list_items(&conn).unwrap();
     let (failed, waiting) = (items[0].id.as_str(), items[1].id.as_str());
+    let its_run = items[0].workflow_run_id.as_deref().unwrap();
 
-    let refused = async |id: &str, body: &str, status: u16, code: Option<&str>| {
+    let refused = async |id: &str, body: &str, status: u16, code: &str| {
         let before = whole_row(&conn, id);
-        let (got, reply) = post_retry(&server.base, id, body).await;
+        let body = body.replace(ITS_RUN, its_run);
+        let (got, reply) = post_retry(&server.base, id, &body).await;
         assert_eq!(got, status, "{body}: {reply}");
-        assert_eq!(reply["code"].as_str(), code, "{body}: {reply}");
-        assert!(reply["error"].is_string(), "{reply}");
+        assert_eq!(reply["code"], code, "{body}: {reply}");
+        assert!(reply["message"].is_string(), "{reply}");
         assert_eq!(whole_row(&conn, id), before, "{body}");
-        reply["error"].as_str().unwrap().to_string()
     };
 
-    let message = refused(waiting, "", 409, Some("queue_item_waiting")).await;
-    assert!(message.contains("test-repo#1"), "{message}");
-    for body in [
-        r#"{"action":"merge_again"}"#,
-        r#"{"action":"resume","from_step":"nope"}"#,
+    refused(waiting, "{}", 409, "item_not_parked").await;
+    for (body, code) in [
+        (
+            r#"{"option":{"option":"close_as_done"}}"#,
+            "option_not_offered",
+        ),
+        // runkon's own way to go back to the first phase, which conductor doesn't offer.
+        (
+            r#"{"option":{"option":"start_over"}}"#,
+            "option_not_offered",
+        ),
+        (
+            r#"{"option":{"option":"resume_from","run_id":"another","step":"check"}}"#,
+            "option_not_offered",
+        ),
+        (
+            r#"{"option":{"option":"resume_from","run_id":"ITS_RUN","step":"nope"}}"#,
+            "not_allowed",
+        ),
     ] {
-        refused(failed, body, 409, Some("queue_retry_unavailable")).await;
+        refused(failed, body, 409, code).await;
     }
-    for body in [
-        "{",
-        r#"{"fromstep":"check"}"#,
-        r#"{"action":"again"}"#,
-        r#"{"from_step":""}"#,
-        r#"{"action":"start_over","from_step":"check"}"#,
+    for (body, status, code) in [
+        ("", 400, "malformed_body"),
+        ("{", 400, "malformed_body"),
+        (r#"{"fromstep":"check"}"#, 422, "invalid_body"),
+        (r#"{"option":{"option":"again"}}"#, 422, "invalid_body"),
+        // The body of the route before #4148.
+        (r#"{"action":"start_over"}"#, 422, "invalid_body"),
     ] {
-        refused(failed, body, 422, None).await;
+        refused(failed, body, status, code).await;
     }
 
     queue::set_sign_off(&conn, failed, Some(queue::SignOff::Needed)).unwrap();
-    refused(failed, "", 409, Some("queue_item_needs_sign_off")).await;
+    refused(failed, "{}", 409, "option_not_offered").await;
     queue::set_sign_off(&conn, failed, None).unwrap();
 
     for state in QueueState::ALL {
@@ -1981,53 +1965,85 @@ async fn contract_refused_queue_retry_has_a_code_and_changes_nothing() {
             continue;
         }
         queue::set_state(&conn, failed, state, None).unwrap();
-        refused(failed, "", 409, Some("queue_item_not_failed")).await;
+        refused(failed, "{}", 409, "item_not_parked").await;
     }
 
     // The ID must be the item's own: a ticket number could be another repo's.
-    for id in ["nope", "1"] {
-        let (status, reply) = post_retry(&server.base, id, "").await;
-        assert_eq!(status, 404, "{reply}");
-        assert_eq!(reply["code"], "queue_item_not_found");
+    let unknown = conductor_core::new_id();
+    for (id, expected, code) in [
+        ("nope", 422, "invalid_item_id"),
+        ("1", 422, "invalid_item_id"),
+        (unknown.as_str(), 404, "item_not_found"),
+    ] {
+        let (status, reply) = post_retry(&server.base, id, "{}").await;
+        assert_eq!(status, expected, "{reply}");
+        assert_eq!(reply["code"], code);
     }
 }
 
-/// Like a gate answer, a retry from another machine is refused with a 400.
-#[tokio::test]
-async fn contract_queue_retry_from_another_machine_changes_nothing() {
+/// The app over the database file `db`, with no token.
+fn app_over(db: &Path, conn: Connection) -> axum::Router {
+    let state = AppState::new(conn, Config::default(), db.to_path_buf(), 64);
+    app_router()
+        .merge(runkon_routes(db, &http_config(3000, &[]), None))
+        .with_state(state)
+}
+
+/// The status of `app`'s reply to a request with `body` from another machine.
+async fn status_for_another_machine(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> u16 {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
     use tower::ServiceExt;
 
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost:3000")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(other_machine));
+    let response = app.clone().oneshot(request).await.unwrap();
+    response.status().as_u16()
+}
+
+/// Like a gate answer, a retry from another machine is refused, the queue's with a 403.
+#[tokio::test]
+async fn contract_queue_retry_from_another_machine_changes_nothing() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let (item, _) = seed_failed_item(&conn);
     let before = whole_row(&conn, &item);
-    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
-    let app = app_router().with_state(state);
-    for path in [
-        format!("/api/queue/{item}/retry"),
-        "/api/workflows/runs/nope/gate/reject".to_string(),
+    let app = app_over(tmp.path(), conn);
+    for (path, expected) in [
+        (format!("/api/queue/{item}/retry"), 403),
+        (format!("/api/queue/{item}/fix-from-note"), 403),
+        (format!("/api/queue/{item}/close-as-fixed"), 403),
+        ("/api/workflows/runs/nope/gate/reject".to_string(), 400),
     ] {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri(&path)
-            .body(Body::empty())
-            .unwrap();
-        let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
-        request.extensions_mut().insert(ConnectInfo(other_machine));
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), 400, "{path}");
+        let status = status_for_another_machine(&app, "POST", &path, &json!({})).await;
+        assert_eq!(status, expected, "{path}");
     }
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(whole_row(&conn, &item), before);
 }
 
-/// POST `body` as it is to the move route of `item_id`.
-async fn post_move(base: &str, item_id: &str, body: &str) -> (u16, Value) {
+/// Send `body` as it is to `/api/queue/<what>`.
+async fn send_to_queue(
+    base: &str,
+    method: reqwest::Method,
+    what: &str,
+    body: &str,
+) -> (u16, Value) {
     let resp = reqwest::Client::new()
-        .post(format!("{base}/api/queue/{item_id}/move"))
+        .request(method, format!("{base}/api/queue/{what}"))
         .header("content-type", "application/json")
         .body(body.to_string())
         .send()
@@ -2036,10 +2052,21 @@ async fn post_move(base: &str, item_id: &str, body: &str) -> (u16, Value) {
     (resp.status().as_u16(), resp.json().await.unwrap())
 }
 
+/// Ask for a move with `body` as it is.
+async fn post_move(base: &str, body: &str) -> (u16, Value) {
+    send_to_queue(base, reqwest::Method::POST, "move", body).await
+}
+
 /// Seed the repo and queue tickets 1, 2 and 3; returns their item ids in that order.
 fn seed_three_queued(conn: &Connection) -> Vec<String> {
     seed_repo_and_worktree(conn);
     queue_tickets(conn, &["1", "2", "3"])
+}
+
+/// The IDs of the queue's items, in queue order.
+fn queued_ids(conn: &Connection) -> Vec<String> {
+    let items = queue::list_items(conn).unwrap();
+    items.into_iter().map(|i| i.id).collect()
 }
 
 /// The ticket numbers of the queue, in queue order.
@@ -2052,44 +2079,30 @@ fn queued_tickets(conn: &Connection) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn contract_queue_move_reorders_and_returns_the_queue() {
+async fn contract_queue_move_reorders_and_returns_the_order() {
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);
     })
     .await;
     let conn = server.conn();
-    let ids: Vec<String> = queue::list_items(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
-    let shown = |v: &Value| -> Vec<Value> {
-        let items = v["items"].as_array().unwrap();
-        items.iter().map(|i| i["ticket"].clone()).collect()
-    };
-    let (status, body) =
-        post_move(&server.base, &ids[2], &json!({"after": ids[0]}).to_string()).await;
+    let ids = queued_ids(&conn);
+    let body = json!({"items": [ids[2]], "place": {"after": ids[0]}});
+    let (status, body) = post_move(&server.base, &body.to_string()).await;
     assert_eq!(status, 200, "{body}");
-    // As `conductor queue status --json` has them.
-    assert_keys(&body, &[&["runner", "items", "in_flight"]]);
-    assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
+    assert_keys(&body, &[&["order", "runner_live"]]);
+    assert_eq!(body["order"], json!([ids[0], ids[2], ids[1]]));
+    assert_eq!(body["runner_live"], false);
     assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
     let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
-    let again: Vec<Value> = details(&again)
-        .into_iter()
-        .map(|item| item["ticket"].clone())
-        .collect();
-    assert_eq!(again, shown(&body));
+    let again: Vec<&Value> = details(&again).into_iter().map(|i| &i["ticket"]).collect();
+    assert_eq!(again, ["1", "3", "2"]);
 
-    let (status, body) = post_move(
-        &server.base,
-        &ids[1],
-        &json!({"before": ids[0]}).to_string(),
-    )
-    .await;
+    // Several go as one block, in the order given.
+    let body = json!({"items": [ids[1], ids[2]], "place": {"before": ids[0]}});
+    let (status, body) = post_move(&server.base, &body.to_string()).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(shown(&body), [json!("2"), json!("1"), json!("3")]);
-    assert_eq!(queued_tickets(&conn), ["2", "1", "3"]);
+    assert_eq!(body["order"], json!([ids[1], ids[2], ids[0]]));
+    assert_eq!(queued_tickets(&conn), ["2", "3", "1"]);
 }
 
 #[tokio::test]
@@ -2099,41 +2112,80 @@ async fn contract_queue_move_unknown_item_is_404() {
     })
     .await;
     let conn = server.conn();
-    let anchor = queue::list_items(&conn).unwrap()[0].id.clone();
-    let (status, reply) =
-        post_move(&server.base, "nope", &json!({"after": anchor}).to_string()).await;
-    assert_eq!(status, 404, "{reply}");
-    assert!(reply["error"].is_string(), "{reply}");
-    assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
+    let anchor = &queued_ids(&conn)[0];
+    let unknown = conductor_core::new_id();
+    for (body, code) in [
+        (
+            json!({"items": [unknown], "place": {"after": anchor}}),
+            "item_not_found",
+        ),
+        (
+            json!({"items": [anchor], "place": {"after": unknown}}),
+            "anchor_not_found",
+        ),
+    ] {
+        let (status, reply) = post_move(&server.base, &body.to_string()).await;
+        assert_eq!(status, 404, "{reply}");
+        assert_eq!(reply["code"], code, "{reply}");
+        assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
+    }
+}
+
+/// Send each of `bodies` to the move route, which refuses it with the status and code beside it.
+async fn assert_moves_refused(bodies: &[(Value, u16, &str)], server: &TestServer) {
+    for (body, expected, code) in bodies {
+        // A text is sent as it is.
+        let text = match body {
+            Value::String(text) => text.clone(),
+            body => body.to_string(),
+        };
+        let (status, reply) = post_move(&server.base, &text).await;
+        assert_eq!(status, *expected, "{text}: {reply}");
+        assert_eq!(reply["code"], *code, "{text}: {reply}");
+        assert_eq!(queued_tickets(&server.conn()), ["1", "2", "3"], "{text}");
+    }
 }
 
 #[tokio::test]
-async fn contract_queue_move_bad_body_is_400() {
+async fn contract_queue_move_bad_body_is_refused() {
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);
     })
     .await;
-    let conn = server.conn();
-    let ids: Vec<String> = queue::list_items(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
+    let ids = queued_ids(&server.conn());
+    let items = [&ids[2]];
     let bodies = [
-        "".to_string(),
-        "{".to_string(),
-        "{}".to_string(),
-        json!({"before": ids[0], "after": ids[1]}).to_string(),
-        json!({"after": ids[0], "typo": 1}).to_string(),
-        json!({"after": "01NOTAQUEUEITEM0000000000"}).to_string(),
-        json!({"after": ids[2]}).to_string(),
+        (json!(""), 400, "malformed_body"),
+        (json!("{"), 400, "malformed_body"),
+        (json!({}), 422, "invalid_body"),
+        (json!({"items": items}), 422, "invalid_body"),
+        (
+            json!({"items": items, "place": "last", "typo": 1}),
+            422,
+            "invalid_body",
+        ),
+        (
+            json!({"items": items, "place": {"after": "nope"}}),
+            422,
+            "invalid_body",
+        ),
+        (
+            json!({"items": ["nope"], "place": "last"}),
+            422,
+            "invalid_item_id",
+        ),
+        (
+            json!({"items": items, "place": {"after": ids[2]}}),
+            422,
+            "invalid_placement",
+        ),
+        (
+            json!({"items": [], "place": "last"}),
+            422,
+            "invalid_placement",
+        ),
     ];
-    for body in bodies {
-        let (status, reply) = post_move(&server.base, &ids[2], &body).await;
-        assert_eq!(status, 400, "{body}: {reply}");
-        assert!(reply["error"].is_string(), "{body}: {reply}");
-        assert_eq!(queued_tickets(&conn), ["1", "2", "3"], "{body}");
-    }
+    assert_moves_refused(&bodies, &server).await;
 }
 
 #[tokio::test]
@@ -2143,97 +2195,66 @@ async fn contract_queue_move_first_and_last() {
     })
     .await;
     let conn = server.conn();
-    let ids: Vec<String> = queue::list_items(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
-    // A started item keeps its place under `first`.
+    let ids = queued_ids(&conn);
     queue::set_state(&conn, &ids[0], queue::QueueState::Running, None).unwrap();
-    let shown = |v: &Value| -> Vec<Value> {
-        v["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| i["ticket"].clone())
-            .collect()
-    };
 
-    let (status, body) =
-        post_move(&server.base, &ids[2], &json!({"first": true}).to_string()).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
-    assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
-
-    let (status, body) = post_move(&server.base, &ids[0], &json!({"last": true}).to_string()).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(shown(&body), [json!("3"), json!("2"), json!("1")]);
-    assert_eq!(queued_tickets(&conn), ["3", "2", "1"]);
+    // A started item keeps its place under `conductor queue move --first`, not under `first`.
+    let first_waiting = json!({"before_unstarted": {"preparatory": ["check"]}});
+    for (item, place, order) in [
+        (&ids[2], first_waiting, ["1", "3", "2"]),
+        (&ids[0], json!("last"), ["3", "2", "1"]),
+        (&ids[0], json!("first"), ["1", "3", "2"]),
+        (&ids[1], json!("first"), ["2", "1", "3"]),
+    ] {
+        let body = json!({"items": [item], "place": place});
+        let (status, reply) = post_move(&server.base, &body.to_string()).await;
+        assert_eq!(status, 200, "{body}: {reply}");
+        assert_eq!(queued_tickets(&conn), order, "{body}");
+    }
 }
 
 #[tokio::test]
-async fn contract_queue_move_two_placements_is_400() {
+async fn contract_queue_move_two_placements_is_refused() {
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);
     })
     .await;
-    let conn = server.conn();
-    let ids: Vec<String> = queue::list_items(&conn)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
+    let ids = queued_ids(&server.conn());
     let bodies = [
-        json!({"first": true, "last": true}).to_string(),
-        json!({"first": true, "after": ids[0]}).to_string(),
-        json!({"last": true, "before": ids[0]}).to_string(),
-        json!({"first": "yes"}).to_string(),
-    ];
-    for body in bodies {
-        let (status, reply) = post_move(&server.base, &ids[2], &body).await;
-        assert_eq!(status, 400, "{body}: {reply}");
-        assert!(reply["error"].is_string(), "{body}: {reply}");
-        assert_eq!(queued_tickets(&conn), ["1", "2", "3"], "{body}");
-    }
+        json!({"before": ids[0], "after": ids[1]}),
+        json!({"first": true, "last": true}),
+        json!({"first": true, "after": ids[0]}),
+        json!(["first", "last"]),
+    ]
+    .map(|place| {
+        let body = json!({"items": [ids[2]], "place": place});
+        (body, 422, "invalid_body")
+    });
+    assert_moves_refused(&bodies, &server).await;
 }
 
-/// Like a retry, a move from another machine is refused with a 400.
+/// Like a retry, a move from another machine is refused with a 403.
 #[tokio::test]
 async fn contract_queue_move_from_another_machine_changes_nothing() {
-    use axum::body::Body;
-    use axum::extract::ConnectInfo;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     let ids = seed_three_queued(&conn);
-    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
-    let app = app_router().with_state(state);
-    let mut request = Request::builder()
-        .method("POST")
-        .uri(format!("/api/queue/{}/move", ids[2]))
-        .header("content-type", "application/json")
-        .body(Body::from(json!({"before": ids[0]}).to_string()))
-        .unwrap();
-    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
-    request.extensions_mut().insert(ConnectInfo(other_machine));
-    let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), 400);
+    let app = app_over(tmp.path(), conn);
+    let body = json!({"items": [ids[2]], "place": "first"});
+    let status = status_for_another_machine(&app, "POST", "/api/queue/move", &body).await;
+    assert_eq!(status, 403);
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(queued_tickets(&conn), ["1", "2", "3"]);
 }
 
-/// POST `body` as it is to `/api/queue/<what>` (`pause` or `resume`).
-async fn post_queue(base: &str, what: &str, body: &str) -> (u16, Value) {
-    let resp = reqwest::Client::new()
-        .post(format!("{base}/api/queue/{what}"))
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap();
-    (resp.status().as_u16(), resp.json().await.unwrap())
+/// Pause the queue with `body` as it is.
+async fn put_pause(base: &str, body: &str) -> (u16, Value) {
+    send_to_queue(base, reqwest::Method::PUT, "pause", body).await
+}
+
+/// End the queue's pause.
+async fn delete_pause(base: &str) -> (u16, Value) {
+    send_to_queue(base, reqwest::Method::DELETE, "pause", "").await
 }
 
 #[tokio::test]
@@ -2287,78 +2308,84 @@ async fn contract_queue_pause_and_resume_round_trip() {
         seed_three_queued(conn);
     })
     .await;
-    let (status, body) = post_queue(
-        &server.base,
-        "pause",
-        &json!({"reason": "release", "for": "2h"}).to_string(),
-    )
-    .await;
+    let until = chrono::Utc::now() + chrono::Duration::hours(2);
+    let body = json!({"reason": "release", "until": until, "allow": "started_runs"});
+    let (status, body) = put_pause(&server.base, &body.to_string()).await;
     assert_eq!(status, 200, "{body}");
-    // As `conductor queue status --json` has them.
-    assert_keys(&body, &[&["runner", "items", "in_flight"]]);
-    let pause = &body["runner"]["pause"];
+    assert_keys(&body, &[&["pause", "runner_live"]]);
+    assert_eq!(body["pause"]["reason"], "release", "{body}");
+    assert_eq!(body["pause"]["allow"], "started_runs", "{body}");
+    assert_eq!(body["runner_live"], false);
+    let (_, shown) = get_json(format!("{}/api/queue", server.base)).await;
+    let pause = &shown["runner_status"]["pause"];
     assert_eq!(pause["reason"], "release");
     assert_eq!(pause["let_merges_finish"], false);
     assert!(
         pause["since"].is_string() && pause["until"].is_string(),
         "{pause}"
     );
-    let (_, again) = get_json(format!("{}/api/queue", server.base)).await;
-    assert_eq!(&again["runner_status"]["pause"], pause);
     assert_eq!(
-        again["items"][0]["detail"]["wait"]["resource"]["kind"],
+        shown["items"][0]["detail"]["wait"]["resource"]["kind"],
         "queue_paused"
     );
 
-    // No body pauses with nothing given, replacing the pause.
-    let (status, body) = post_queue(&server.base, "pause", "").await;
+    // Another one replaces the pause, its end too.
+    let (status, body) = put_pause(&server.base, r#"{"reason":"later"}"#).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["runner"]["pause"]["reason"].is_null(), "{body}");
-    assert!(body["runner"]["pause"]["until"].is_null(), "{body}");
+    assert_eq!(body["pause"]["reason"], "later", "{body}");
+    assert!(body["pause"]["until"].is_null(), "{body}");
 
-    let (status, body) = post_queue(&server.base, "resume", "").await;
+    let (status, body) = delete_pause(&server.base).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["runner"]["pause"].is_null(), "{body}");
-    assert_ne!(body["items"][0]["wait"]["resource"]["kind"], "queue_paused");
+    assert_keys(&body, &[&["cleared", "runner_live"]]);
+    assert_eq!(body["cleared"]["reason"], "later", "{body}");
+    let (_, shown) = get_json(format!("{}/api/queue", server.base)).await;
+    assert!(shown["runner_status"]["pause"].is_null(), "{shown}");
+    assert_ne!(
+        shown["items"][0]["detail"]["wait"]["resource"]["kind"],
+        "queue_paused"
+    );
     // Resuming a queue that isn't paused changes nothing.
-    let (status, body) = post_queue(&server.base, "resume", "").await;
+    let (status, body) = delete_pause(&server.base).await;
     assert_eq!(status, 200, "{body}");
-    assert!(body["runner"]["pause"].is_null());
+    assert!(body["cleared"].is_null(), "{body}");
 }
 
 #[tokio::test]
-async fn contract_queue_pause_bad_body_is_400() {
+async fn contract_queue_pause_bad_body_is_refused() {
     let server = TestServer::spawn(|conn| {
         seed_three_queued(conn);
     })
     .await;
-    let long = "x".repeat(201);
-    let bodies = [
-        "{".to_string(),
-        json!({"typo": 1}).to_string(),
-        json!({"for": "soon"}).to_string(),
-        json!({"for": "0m"}).to_string(),
-        json!({"for": "31d"}).to_string(),
-        json!({"reason": long}).to_string(),
-        json!({"let_merges_finish": "yes"}).to_string(),
+    let after = |days: i64| chrono::Utc::now() + chrono::Duration::days(days);
+    let cases = [
+        (json!({}), "invalid_body"),
+        (json!({"reason": "r", "typo": 1}), "invalid_body"),
+        (json!({"reason": "r", "until": "soon"}), "invalid_body"),
+        (json!({"reason": "r", "allow": "yes"}), "invalid_body"),
+        // The body of the route before #4148.
+        (json!({"reason": "r", "for": "2h"}), "invalid_body"),
+        (json!({"reason": "r", "until": after(-1)}), "invalid_pause"),
+        (json!({"reason": "r", "until": after(31)}), "invalid_pause"),
+        (json!({"reason": "x".repeat(201)}), "invalid_pause"),
     ];
-    for body in bodies {
-        let (status, reply) = post_queue(&server.base, "pause", &body).await;
-        assert_eq!(status, 400, "{body}: {reply}");
-        assert!(reply["error"].is_string(), "{body}: {reply}");
+    let mut cases: Vec<(String, u16, &str)> = cases
+        .into_iter()
+        .map(|(body, code)| (body.to_string(), 422, code))
+        .collect();
+    cases.push(("{".to_string(), 400, "malformed_body"));
+    for (body, expected, code) in cases {
+        let (status, reply) = put_pause(&server.base, &body).await;
+        assert_eq!(status, expected, "{body}: {reply}");
+        assert_eq!(reply["code"], code, "{body}: {reply}");
         let pause = queue::read_pause(&server.conn()).unwrap();
         assert!(pause.is_none(), "{body}");
     }
 }
 
-/// Like a move, a pause or resume from another machine is refused with a 400.
+/// Like a move, a pause or resume from another machine is refused with a 403.
 #[tokio::test]
 async fn contract_queue_pause_from_another_machine_changes_nothing() {
-    use axum::body::Body;
-    use axum::extract::ConnectInfo;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     seed_three_queued(&conn);
@@ -2371,22 +2398,11 @@ async fn contract_queue_pause_from_another_machine_changes_nothing() {
         chrono::Utc::now(),
     )
     .unwrap();
-    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
-    let app = app_router().with_state(state);
-    for (path, body) in [
-        ("/api/queue/pause", json!({"reason": "other"}).to_string()),
-        ("/api/queue/resume", String::new()),
-    ] {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
-        request.extensions_mut().insert(ConnectInfo(other_machine));
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), 400, "{path}");
+    let app = app_over(tmp.path(), conn);
+    let other = json!({"reason": "other"});
+    for (method, body) in [("PUT", other), ("DELETE", json!({}))] {
+        let status = status_for_another_machine(&app, method, "/api/queue/pause", &body).await;
+        assert_eq!(status, 403, "{method}");
     }
     let conn = conductor_core::db::open_database(tmp.path()).unwrap();
     assert_eq!(queue::read_pause(&conn).unwrap(), Some(held));
@@ -2409,15 +2425,16 @@ async fn contract_queue_reports_in_flight() {
 
     // An approved item counts only while its merge can start.
     queue::set_state(&conn, &first, QueueState::Approved, None).unwrap();
-    let (_, body) = post_queue(&server.base, "pause", "{}").await;
-    assert_eq!(body["in_flight"], false, "{body}");
-    let (_, body) = post_queue(
-        &server.base,
-        "pause",
-        &json!({"let_merges_finish": true}).to_string(),
-    )
-    .await;
-    assert_eq!(body["in_flight"], true, "{body}");
+    for (allow, in_flight) in [
+        ("started_runs", false),
+        ("started_runs_and_finish_phases", true),
+    ] {
+        let body = json!({"reason": "release", "allow": allow});
+        let (status, body) = put_pause(&server.base, &body.to_string()).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, body) = get_json(format!("{}/api/queue", server.base)).await;
+        assert_eq!(body["in_flight"], in_flight, "{allow}: {body}");
+    }
 }
 
 // ── The route list ───────────────────────────────────────────────────
@@ -2434,10 +2451,21 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/queue"),
     ("get", "/api/queue/{item_id}"),
     ("get", "/api/queue/report"),
+    ("post", "/api/queue"),
+    ("post", "/api/queue/move"),
+    ("post", "/api/queue/remove"),
     ("post", "/api/queue/{item_id}/retry"),
-    ("post", "/api/queue/{item_id}/move"),
-    ("post", "/api/queue/pause"),
-    ("post", "/api/queue/resume"),
+    ("post", "/api/queue/{item_id}/close-as-fixed"),
+    ("post", "/api/queue/{item_id}/fix-from-note"),
+    ("post", "/api/queue/{item_id}/after"),
+    ("delete", "/api/queue/{item_id}/after"),
+    ("post", "/api/queue/{item_id}/fixing"),
+    ("delete", "/api/queue/{item_id}/fixing"),
+    ("put", "/api/queue/pause"),
+    ("delete", "/api/queue/pause"),
+    ("post", "/api/queue/runner/stop"),
+    ("post", "/api/queue/runner/cancel-stop"),
+    ("post", "/api/queue/runner/drop-holds"),
     ("get", "/api/pools"),
     ("get", "/api/pools/{pool}"),
     ("put", "/api/pools/{pool}/capacity"),
@@ -2518,7 +2546,7 @@ async fn kept_routes_are_served() {
 }
 
 /// The document's `x-localhost-only` marks are on exactly the routes that refuse a request from
-/// another machine.
+/// another machine, on a server without a token.
 #[tokio::test]
 async fn localhost_only_marks_match_the_server() {
     use axum::body::Body;
@@ -2573,9 +2601,9 @@ async fn localhost_only_marks_match_the_server() {
             "{method} {path}: left: refused, right: marked {LOCALHOST_ONLY}"
         );
         if refused {
-            // The pool routes are runkon's, which answers a refused caller with a 403. The
-            // assignments beside them do the same.
-            let expected = if path.starts_with("/api/pool") {
+            // The pool and queue routes are runkon's, which answers a refused caller with a 403.
+            // Conductor's own beside them do the same.
+            let expected = if path.starts_with("/api/pool") || path.starts_with("/api/queue") {
                 403
             } else {
                 400
@@ -2617,9 +2645,8 @@ async fn documented_errors_match_the_server() {
     const RESUME: &str = "/api/workflows/runs/{id}/resume";
     const APPROVE: &str = "/api/workflows/runs/{id}/gate/approve";
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
-    const RETRY: &str = "/api/queue/{item_id}/retry";
-    const MOVE: &str = "/api/queue/{item_id}/move";
-    const PAUSE: &str = "/api/queue/pause";
+    const CLOSE_ITEM: &str = "/api/queue/{item_id}/close-as-fixed";
+    const FIX_ITEM: &str = "/api/queue/{item_id}/fix-from-note";
     const ANSWER: &str = r#"{"response":"x"}"#;
     const STEP: &str = r#"{"step_id":"nope"}"#;
 
@@ -2674,12 +2701,8 @@ async fn documented_errors_match_the_server() {
         (REJECT, &[run], JSON, STEP, 409, JSON),
         (REJECT, &["nope"], JSON, STEP, 404, JSON),
         (REJECT, &[run], JSON, "{", 422, JSON),
-        (RETRY, &["nope"], JSON, "", 404, JSON),
-        (RETRY, &["nope"], JSON, "{", 422, JSON),
-        (MOVE, &["nope"], JSON, r#"{"after":"nope"}"#, 404, JSON),
-        (MOVE, &["nope"], JSON, "{", 400, JSON),
-        (PAUSE, &[], JSON, "{", 400, JSON),
-        (PAUSE, &[], JSON, r#"{"for":"soon"}"#, 400, JSON),
+        (CLOSE_ITEM, &["nope"], JSON, "", 404, JSON),
+        (FIX_ITEM, &["nope"], JSON, "", 404, JSON),
     ];
 
     /// `path` with its parameters replaced by `ids`, in order.
@@ -2729,7 +2752,7 @@ async fn documented_errors_match_the_server() {
             let refused_answer = path == APPROVE || path == REJECT;
             if refused_answer && body.get("code").is_some() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if (path == RETRY && status != 422) || (path == RESUME && status == 409) {
+            } else if path == CLOSE_ITEM || path == FIX_ITEM || (path == RESUME && status == 409) {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);
@@ -2793,31 +2816,66 @@ async fn documented_assignment_errors_match_the_server() {
     }
 }
 
-/// The same for the routes that show the queue, whose errors have runkon's body.
+/// The same for the queue's routes that are runkon's, whose errors have its body.
 #[tokio::test]
-async fn documented_queue_read_errors_match_the_server() {
+async fn documented_queue_errors_match_the_server() {
     const LIST: &str = "/api/queue";
     const ITEM: &str = "/api/queue/{item_id}";
+    const RETRY: &str = "/api/queue/{item_id}/retry";
+    const PAUSE: &str = "/api/queue/pause";
     let server = TestServer::spawn(|_| {}).await;
     let client = reqwest::Client::new();
-    let get = |path: &str| client.get(format!("{}{path}", server.base));
+    let url = |path: &str| format!("{}{path}", server.base);
+    let get = |path: &str| client.get(url(path));
+    let post = |path: &str, body: Value| client.post(url(path)).json(&body);
+    let put = |path: &str, body: Value| client.put(url(path)).json(&body);
     let unknown = format!("/api/queue/{}", conductor_core::new_id());
+    let retry = format!("{unknown}/retry");
+    let far = json!({"reason": "r", "until": "2199-01-01T00:00:00Z"});
+    let ticket = json!({"items": [{"repo": "nope", "ticket": "1"}]});
     let doc = api_document();
-    for (path, request, status, code) in [
-        (LIST, get("/api/queue?items=some"), 422, "invalid_query"),
+    for (method, path, request, status, code) in [
         (
+            "get",
+            LIST,
+            get("/api/queue?items=some"),
+            422,
+            "invalid_query",
+        ),
+        (
+            "get",
             LIST,
             get(LIST).header("host", "example.com"),
             403,
             "foreign_host",
         ),
-        (ITEM, get("/api/queue/nope"), 422, "invalid_item_id"),
-        (ITEM, get(&unknown), 404, "item_not_found"),
+        ("get", ITEM, get("/api/queue/nope"), 422, "invalid_item_id"),
+        ("get", ITEM, get(&unknown), 404, "item_not_found"),
+        ("post", LIST, post(LIST, json!({})), 422, "invalid_body"),
+        ("post", LIST, post(LIST, ticket), 422, "invalid_request"),
+        (
+            "post",
+            LIST,
+            client.post(url(LIST)).body("{}"),
+            415,
+            "unsupported_media_type",
+        ),
+        ("post", RETRY, post(&retry, json!({})), 404, "item_not_found"),
+        ("put", PAUSE, put(PAUSE, far), 422, "invalid_pause"),
+        (
+            "delete",
+            PAUSE,
+            client
+                .delete(url(PAUSE))
+                .header(FOREIGN_ORIGIN.0, FOREIGN_ORIGIN.1),
+            403,
+            "foreign_origin",
+        ),
     ] {
-        let case = format!("{path}: {request:?}");
+        let case = format!("{method} {path}: {request:?}");
         let response = request.send().await.unwrap();
         assert_eq!(response.status().as_u16(), status, "{case}");
-        let documented = &doc["paths"][path]["get"]["responses"][status.to_string()];
+        let documented = &doc["paths"][path][method]["responses"][status.to_string()];
         assert!(
             documented["content"]["application/json"].is_object(),
             "{case}"
@@ -2994,7 +3052,9 @@ async fn removed_methods_on_kept_paths_answer_405() {
         ("POST", "/api/repos/r1/worktrees"),
         ("DELETE", "/api/worktrees/w1"),
         ("POST", "/api/workflows/runs"),
-        ("POST", "/api/queue"),
+        // The queue's routes of 0.42, whose changes have other methods now (#4148).
+        ("POST", "/api/queue/pause"),
+        ("POST", "/api/queue/resume"),
     ] {
         let resp = client
             .request(method.parse().unwrap(), format!("{}{path}", server.base))
@@ -3003,6 +3063,12 @@ async fn removed_methods_on_kept_paths_answer_405() {
             .unwrap();
         assert_eq!(resp.status(), 405, "{method} {path}");
     }
+
+    let moved = format!("{}/api/queue/some-item/move", server.base);
+    let (status, body) = post_json(moved, json!({"first": true})).await;
+    assert_eq!(status, 404, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("no such API route"), "{body}");
 }
 
 // ── Bearer token ────────────────────────────────────────────────────────
@@ -3115,6 +3181,15 @@ async fn post_with_headers(
     req.send().await.unwrap()
 }
 
+/// End the queue's pause on `server`, with the given extra headers.
+async fn resume_with_headers(server: &TestServer, headers: &[(&str, &str)]) -> reqwest::Response {
+    let mut req = reqwest::Client::new().delete(format!("{}/api/queue/pause", server.base));
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    req.send().await.unwrap()
+}
+
 /// A gate-approve path for the server's one seeded waiting run.
 fn gate_approve_path(server: &TestServer) -> String {
     let run_id: String = server
@@ -3157,7 +3232,7 @@ const CROSS_SITE: (&str, &str) = ("sec-fetch-site", "cross-site");
 async fn cross_origin_queue_resume_is_refused() {
     for header in [FOREIGN_ORIGIN, CROSS_SITE] {
         let (server, pause) = spawn_paused().await;
-        let resp = post_with_headers(&server, "/api/queue/resume", json!({}), &[header]).await;
+        let resp = resume_with_headers(&server, &[header]).await;
         assert_cross_origin_refused(resp).await;
         assert_eq!(
             queue::read_pause(&server.conn()).unwrap(),
@@ -3213,16 +3288,11 @@ async fn gate_approve_from_a_localhost_origin_or_no_origin_passes() {
 async fn same_origin_queue_resume_passes() {
     let (server, _) = spawn_paused().await;
     let origin = server.base.clone();
-    let resp = post_with_headers(
-        &server,
-        "/api/queue/resume",
-        json!({}),
-        &[
-            ("origin", origin.as_str()),
-            ("sec-fetch-site", "same-origin"),
-        ],
-    )
-    .await;
+    let headers = [
+        ("origin", origin.as_str()),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    let resp = resume_with_headers(&server, &headers).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(queue::read_pause(&server.conn()).unwrap(), None);
 }
@@ -3246,7 +3316,7 @@ async fn cross_origin_reads_are_unaffected() {
 async fn cross_origin_write_is_refused_with_the_right_token() {
     let server = TestServer::spawn_with_token(TEST_TOKEN).await;
     let resp = reqwest::Client::new()
-        .post(format!("{}/api/queue/resume", server.base))
+        .delete(format!("{}/api/queue/pause", server.base))
         .bearer_auth(TEST_TOKEN)
         .header(CROSS_SITE.0, CROSS_SITE.1)
         .send()

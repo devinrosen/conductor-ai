@@ -142,6 +142,114 @@
         ],
         "description": "A running or waiting step of a run, with the pool it is in (#4189)."
       },
+      "AddItems": {
+        "description": "The items to add, each one of the host's add requests, and where they go: by default behind every item.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AddRequest"
+            },
+            "type": "array"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Placement"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "AddRequest": {
+        "additionalProperties": false,
+        "description": "A ticket to add to the queue: what `POST /api/queue` takes for each item.",
+        "properties": {
+          "base": {
+            "description": "The branch the PR targets. Without it, the milestone's release branch when `milestone` is\ngiven, else the repo's default branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "check": {
+            "description": "Check that the ticket is ready before it starts: `true` when left out. A repo whose\n`queue_check` setting is off never checks.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "force": {
+            "description": "Queue the ticket even if other tickets name it as their umbrella.",
+            "type": "boolean"
+          },
+          "force_base": {
+            "description": "Target the default branch even if the milestone has a release branch.",
+            "type": "boolean"
+          },
+          "milestone": {
+            "description": "The ticket's milestone (`X.Y.Z`), which chooses the base: its branch `release/X.Y.Z`. The\nticket is refused when origin has no such branch and no `base` is given, and when `base` is\nthe default branch although it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The slug of the ticket's repo.",
+            "type": "string"
+          },
+          "ticket": {
+            "description": "The ticket's number, or its ID in conductor.",
+            "type": "string"
+          },
+          "workflow": {
+            "description": "The workflow that works on the ticket. Without it, `ticket-to-pr`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repo",
+          "ticket"
+        ],
+        "type": "object"
+      },
+      "Added": {
+        "description": "What adding did: per request, in the order given, its item.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AddedItem"
+            },
+            "type": "array"
+          },
+          "runner_live": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "runner_live"
+        ],
+        "type": "object"
+      },
+      "AddedItem": {
+        "description": "One request's item, and whether it was in the queue already.",
+        "properties": {
+          "already_queued": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/ItemView"
+          }
+        },
+        "required": [
+          "item",
+          "already_queued"
+        ],
+        "type": "object"
+      },
       "AdmissionDecision": {
         "properties": {
           "admitted": {
@@ -841,6 +949,26 @@
           "note",
           "since",
           "until"
+        ],
+        "type": "object"
+      },
+      "BeingFixedCleared": {
+        "description": "The item after its being-fixed mark was cleared, and whether it had one.",
+        "properties": {
+          "cleared": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/ItemView"
+          },
+          "runner_live": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item",
+          "cleared",
+          "runner_live"
         ],
         "type": "object"
       },
@@ -1814,6 +1942,19 @@
         ],
         "type": "object"
       },
+      "HoldsDropped": {
+        "description": "What [`QueueOps::drop_holds`] did.",
+        "properties": {
+          "runner_live": {
+            "description": "Whether a runner was live to ask. With none, nothing changed: a runner starts with no\nholds.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runner_live"
+        ],
+        "type": "object"
+      },
       "IdKind": {
         "description": "What a [`RefusedId`] names. A release may add kinds.",
         "enum": [
@@ -1851,6 +1992,22 @@
           "from",
           "to",
           "label"
+        ],
+        "type": "object"
+      },
+      "ItemChanged": {
+        "description": "The item after the change, and whether a runner is live to act on it.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemView"
+          },
+          "runner_live": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "item",
+          "runner_live"
         ],
         "type": "object"
       },
@@ -2154,6 +2311,69 @@
         "required": [
           "pool",
           "capacity"
+        ],
+        "type": "object"
+      },
+      "MarkBeingFixed": {
+        "additionalProperties": false,
+        "description": "What [`QueueOps::mark_being_fixed`] marks. Who is fixing it isn't part of it: that is the\ncaller.\n\nUnknown fields are refused when it is deserialized, so a request can't name someone.",
+        "properties": {
+          "note": {
+            "description": "What is being done.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the mark runs out.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note",
+          "until"
+        ],
+        "type": "object"
+      },
+      "MoveItems": {
+        "additionalProperties": false,
+        "description": "The body of a move: the items, in the order they are to be in, and where they go.",
+        "properties": {
+          "items": {
+            "description": "The items' ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "place": {
+            "$ref": "#/components/schemas/Placement",
+            "description": "Where they go."
+          }
+        },
+        "required": [
+          "items",
+          "place"
+        ],
+        "type": "object"
+      },
+      "Moved": {
+        "description": "What [`QueueOps::move_items`] did.",
+        "properties": {
+          "order": {
+            "description": "Every item's id, done ones too, in the queue's new order.",
+            "items": {
+              "$ref": "#/components/schemas/ItemId"
+            },
+            "type": "array"
+          },
+          "runner_live": {
+            "description": "Whether a runner is live, which order matters to.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "order",
+          "runner_live"
         ],
         "type": "object"
       },
@@ -2612,6 +2832,50 @@
           "started_runs_and_finish_phases"
         ],
         "type": "string"
+      },
+      "PauseRequest": {
+        "additionalProperties": false,
+        "description": "What [`QueueOps::pause`] sets.\n\nUnknown fields are refused when it is deserialized: a misspelled `until` would otherwise\npause until someone resumes.",
+        "properties": {
+          "allow": {
+            "$ref": "#/components/schemas/PauseAllow",
+            "description": "What may still go on."
+          },
+          "reason": {
+            "description": "Why, for the people who see the queue.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When it lifts by itself, or `None` to hold until resumed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Paused": {
+        "description": "What [`QueueOps::pause`] did.",
+        "properties": {
+          "pause": {
+            "$ref": "#/components/schemas/Pause",
+            "description": "The pause in force, as stored."
+          },
+          "runner_live": {
+            "description": "Whether a runner is live to hold back. A runner that starts later is paused too.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pause",
+          "runner_live"
+        ],
+        "type": "object"
       },
       "PersonRequest": {
         "allOf": [
@@ -3103,6 +3367,76 @@
           }
         ]
       },
+      "Placement": {
+        "description": "Where a block of items goes in the queue.\n\nThe block keeps the order it is given in, and every other item keeps its relative\norder. Order only decides which unclaimed item is lined up and granted next: moving a\nblock ahead of a claimed or running item changes nothing for that item, which keeps its\nclaim, its run and any pool place it holds.",
+        "oneOf": [
+          {
+            "description": "Directly before this item.",
+            "properties": {
+              "before": {
+                "$ref": "#/components/schemas/ItemId",
+                "description": "Directly before this item."
+              }
+            },
+            "required": [
+              "before"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Directly after this item.",
+            "properties": {
+              "after": {
+                "$ref": "#/components/schemas/ItemId",
+                "description": "Directly after this item."
+              }
+            },
+            "required": [
+              "after"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Ahead of every other item, started ones too. Position is also the priority for pool\nplaces, so the block takes the next free place ahead of an item that is halfway.",
+            "enum": [
+              "first"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Behind every other item (where [`QueueStore::enqueue`](crate::QueueStore::enqueue)\nputs an item with no position).",
+            "enum": [
+              "last"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Directly ahead of the first item in the queue that hasn't started\n([`QueueItem::has_started`](crate::QueueItem::has_started)), so ahead of every item\nthat hasn't; [`Last`](Self::Last) when there is none. Build it with\n[`Phases::before_unstarted`](crate::Phases::before_unstarted).\n\nThe store finds that item in the same atomic step as the write, so an item the runner\nclaims meanwhile is seen either before its claim or after it. Started items ahead of\nthat point stay ahead of the block. One that stands behind an unstarted item ends up\nbehind the block.\n\nThe item is found before the block is taken out: when it is one of the items placed,\nthe block goes where it stood. A started item among the items placed moves with them.",
+            "properties": {
+              "before_unstarted": {
+                "description": "Directly ahead of the first item in the queue that hasn't started\n([`QueueItem::has_started`](crate::QueueItem::has_started)), so ahead of every item\nthat hasn't; [`Last`](Self::Last) when there is none. Build it with\n[`Phases::before_unstarted`](crate::Phases::before_unstarted).\n\nThe store finds that item in the same atomic step as the write, so an item the runner\nclaims meanwhile is seen either before its claim or after it. Started items ahead of\nthat point stay ahead of the block. One that stands behind an unstarted item ends up\nbehind the block.\n\nThe item is found before the block is taken out: when it is one of the items placed,\nthe block goes where it stood. A started item among the items placed moves with them.",
+                "properties": {
+                  "preparatory": {
+                    "description": "The phases that don't count as a start.",
+                    "items": {
+                      "$ref": "#/components/schemas/PhaseName"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "preparatory"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "before_unstarted"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PoolAssignRequest": {
         "additionalProperties": false,
         "description": "Which pool the runs of a workflow get.",
@@ -3406,37 +3740,8 @@
         ],
         "type": "object"
       },
-      "QueueMoveRequest": {
-        "additionalProperties": false,
-        "description": "Where to move the item: give exactly one of `before`, `after`, `first` and `last`.",
-        "properties": {
-          "after": {
-            "description": "Put the item directly after this queue item (`id` in `/api/queue`).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "before": {
-            "description": "Put the item directly before this queue item (`id` in `/api/queue`).",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "first": {
-            "description": "Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,\napproved, preparing, prepared and merging items keep their places. `false` counts as\nabsent.",
-            "type": "boolean"
-          },
-          "last": {
-            "description": "Put the item behind every item. `false` counts as absent.",
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
       "QueuePause": {
-        "description": "A pause in force: `conductor queue pause`, `conductor_queue_pause` or `POST /api/queue/pause`.",
+        "description": "A pause in force: `conductor queue pause`, `conductor_queue_pause` or `PUT /api/queue/pause`.",
         "properties": {
           "let_merges_finish": {
             "description": "Approved items still merge while paused, so the queue drains. Without it they wait too.",
@@ -3465,31 +3770,6 @@
           "since",
           "let_merges_finish"
         ],
-        "type": "object"
-      },
-      "QueuePauseRequest": {
-        "additionalProperties": false,
-        "description": "How to pause the queue. Every field may be left out, and so may the body.",
-        "properties": {
-          "for": {
-            "description": "End the pause by itself after this long: `30m`, `2h`, `1d` (at most 30 days). Without it\nthe pause lasts until `POST /api/queue/resume`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "let_merges_finish": {
-            "description": "Still merge approved items while paused, so the queue drains. Without it they wait too.",
-            "type": "boolean"
-          },
-          "reason": {
-            "description": "Why the queue is paused, at most 200 characters.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
         "type": "object"
       },
       "QueueReport": {
@@ -3562,46 +3842,15 @@
         ],
         "type": "object"
       },
-      "QueueRetryRequest": {
-        "additionalProperties": false,
-        "description": "What a retry should do. Send an option of the item's `detail.retry` in `/api/queue`.",
-        "properties": {
-          "action": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/RetryAction",
-                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready. `check_again`, for an item its check held as not ready (`check.state` `held`),\nchecks the ticket again; it is the only action such an item takes, and also what it does\nwithout one. `fix_from_note`, for an item whose merge stopped at the `human_review` gate a\nperson rejected with a note, runs the merge again and first has an agent make the change\nthe note asks for; it is refused when the rejection has no note."
-              }
-            ]
-          },
-          "from_step": {
-            "description": "The step to resume the run from, only with the action `resume` (or alone, which means\n`resume`). Without it, `resume` takes the recommended step.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "QueueRetryResponse": {
+        "description": "What `close-as-fixed` or `fix-from-note` did.",
         "properties": {
           "action": {
             "$ref": "#/components/schemas/RetryAction",
-            "description": "What the retry does."
-          },
-          "from_step": {
-            "description": "The step the run resumes from; `null` unless `action` is `resume`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "What the retry does: `close_as_fixed` or `fix_from_note`."
           },
           "issue_closed": {
-            "description": "`close_as_fixed` closed the ticket's GitHub issue. False for any other action, and for a\nticket of another tracker, which a person closes there.",
+            "description": "The ticket's GitHub issue was closed. False for `fix_from_note`, and for a ticket of another\ntracker, which a person closes there.",
             "type": "boolean"
           },
           "item_id": {
@@ -3671,32 +3920,6 @@
           "cancelled"
         ],
         "type": "string"
-      },
-      "QueueStatus": {
-        "description": "The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and\n`GET /api/queue` return them. An absent value is `null`, never a missing key.",
-        "properties": {
-          "in_flight": {
-            "description": "True while anything is still under way: an item is `running` or `merging`, its ticket\ncheck is running (`check.state` `checking`), or an `approved` one can still merge (its\nmerge isn't held after another item, and the queue isn't paused or its pause lets merges\nfinish). A `gated` item doesn't count: it waits for a person. A script waits for this to be false\nto know a paused queue has drained (#4040).",
-            "type": "boolean"
-          },
-          "items": {
-            "description": "In queue order.",
-            "items": {
-              "$ref": "#/components/schemas/QueueStatusItem"
-            },
-            "type": "array"
-          },
-          "runner": {
-            "$ref": "#/components/schemas/RunnerStatus",
-            "description": "The runner, and the queue pause in force (`runner.pause`, #4040)."
-          }
-        },
-        "required": [
-          "runner",
-          "items",
-          "in_flight"
-        ],
-        "type": "object"
       },
       "QueueStatusAfter": {
         "description": "The item a `retry --after` waits for, or that an item's merge is held after (`queue hold\n--after`).",
@@ -4351,6 +4574,42 @@
         ],
         "type": "object"
       },
+      "RemoveItems": {
+        "additionalProperties": false,
+        "description": "The body of a removal: the items, all of which go, or none.",
+        "properties": {
+          "items": {
+            "description": "The items' ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "Removed": {
+        "description": "The items removed, as they were.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ItemView"
+            },
+            "type": "array"
+          },
+          "runner_live": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "runner_live"
+        ],
+        "type": "object"
+      },
       "Repo": {
         "properties": {
           "allow_agent_issue_creation": {
@@ -4838,6 +5097,30 @@
         },
         "type": "object"
       },
+      "Resumed": {
+        "description": "What [`QueueOps::resume`] did.",
+        "properties": {
+          "cleared": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Pause",
+                "description": "The pause cleared, or `None` when none held."
+              }
+            ]
+          },
+          "runner_live": {
+            "description": "Whether a runner is live to start work again.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runner_live"
+        ],
+        "type": "object"
+      },
       "RetryAction": {
         "description": "What a retry does with a failed item.",
         "enum": [
@@ -4849,6 +5132,24 @@
           "fix_from_note"
         ],
         "type": "string"
+      },
+      "RetryItem": {
+        "additionalProperties": false,
+        "description": "The body of a retry.",
+        "properties": {
+          "option": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonRetryOption",
+                "description": "One of the options the park offers, or `None` for the recommended one, the first."
+              }
+            ]
+          }
+        },
+        "type": "object"
       },
       "RetryOption": {
         "description": "One thing a retry of an item can do.",
@@ -4865,6 +5166,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "option": {
+            "description": "The `option` that `POST /api/queue/{item_id}/retry` takes for it. `null` for `close_as_fixed` and `fix_from_note`, which have a route each.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonRetryOption"
+              }
             ]
           }
         },
@@ -5648,6 +5960,31 @@
         ],
         "type": "object"
       },
+      "SetAfter": {
+        "additionalProperties": false,
+        "description": "The body of an `after` hold.",
+        "properties": {
+          "option": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonRetryOption",
+                "description": "For a parked item, the retry option applied once `other` is done, or `None` for the\nrecommended one. Not for an item that isn't parked."
+              }
+            ]
+          },
+          "other": {
+            "description": "The id of the item to wait for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "other"
+        ],
+        "type": "object"
+      },
       "SetCapacity": {
         "additionalProperties": false,
         "description": "What [`PoolOps::set_capacity`] sets.\n\nUnknown fields are refused when it is deserialized: a misspelled `until` would otherwise\nset a size that never ends.",
@@ -5795,6 +6132,37 @@
         "required": [
           "assignment",
           "command"
+        ],
+        "type": "object"
+      },
+      "StopAsked": {
+        "description": "What [`QueueOps::stop_runner`] did.",
+        "properties": {
+          "runner_live": {
+            "description": "Whether a runner was live to ask. With none, nothing changed.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "runner_live"
+        ],
+        "type": "object"
+      },
+      "StopCancelled": {
+        "description": "What [`QueueOps::cancel_stop`] did.",
+        "properties": {
+          "runner_live": {
+            "description": "Whether a runner is live.",
+            "type": "boolean"
+          },
+          "withdrawn": {
+            "description": "Whether a stop was withdrawn. `false` when none was asked for, or no runner is live.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "withdrawn",
+          "runner_live"
         ],
         "type": "object"
       },
@@ -6856,7 +7224,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those that show the queue (`GET /api/queue` and `GET /api/queue/{item_id}`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`) do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Three queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed` and `fix-from-note` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -7979,62 +8347,893 @@
         "tags": [
           "queue"
         ]
-      }
-    },
-    "/api/queue/pause": {
+      },
       "post": {
-        "description": "Only requests from localhost are accepted. Runs in flight keep going, and the queue runner\nstill records the ones that end, resumes runs after a usage limit or a dead engine and keeps\nits claim, but starts no ticket run and no ticket check, and no merge unless\n`let_merges_finish` is set. The pause is stored: it holds with no runner running and outlasts\na runner restart. Pausing a paused queue replaces the pause. Same as `conductor queue pause`.",
-        "operationId": "pause_queue",
+        "description": "Each item is a ticket that conductor has synced. By default they go behind every item. A ticket that is in the queue already is left out and listed in `already_queued`. When one is refused, none is added: the code is `not_allowed` for an umbrella ticket (unless `force`), a ticket whose PR merged or whose finished item is still in the queue, and a base that doesn't fit the ticket's milestone. The check that a PR merged asks GitHub. Same as `conductor queue add`, which skips the tickets it refuses and adds the others.",
+        "operationId": "queue.add",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/QueuePauseRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/AddItems"
               }
             }
           },
-          "description": "The reason, the length and whether merges finish; the body may be left out"
+          "required": true
         },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QueueStatus"
+                  "$ref": "#/components/schemas/Added"
                 }
               }
             },
-            "description": "The queue is paused; the queue, as `conductor queue status --json` prints it without the finished items, with the pause in `runner.pause`"
+            "description": "Done"
           },
           "400": {
             "content": {
               "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Nothing changed: a malformed body, an unknown field, a reason over 200 characters, a `for` that can't be read or is zero or over 30 days, or not called from localhost"
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "anchor_not_found": {
+                    "value": {
+                      "code": "anchor_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_placement": {
+                    "value": {
+                      "code": "invalid_placement",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_request": {
+                    "value": {
+                      "code": "invalid_request",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           },
           "500": {
             "content": {
               "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Internal error"
+            "description": "Internal Server Error"
           }
         },
-        "summary": "Pause the milestone queue without stopping its runner.",
+        "summary": "Add items, made by the host from its own requests, as one block",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/move": {
+      "post": {
+        "description": "`place` is `\"first\"`, `\"last\"`, `{\"before\": \"<item id>\"}`, `{\"after\": \"<item id>\"}` or `{\"before_unstarted\": {\"preparatory\": [\"check\"]}}`. The last one is what `conductor queue move --first` does: behind the items that started, and an item whose ticket is only being checked didn't start. `\"first\"` goes ahead of the started ones too. The order matters only for items that haven't started.",
+        "operationId": "queue.move",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveItems"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Moved"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "anchor_not_found": {
+                    "value": {
+                      "code": "anchor_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_placement": {
+                    "value": {
+                      "code": "invalid_placement",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Move items as one block, in the order given",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/pause": {
+      "delete": {
+        "operationId": "queue.resume",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resumed"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Clear the pause",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      },
+      "put": {
+        "description": "Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered from getting a place. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before.",
+        "operationId": "queue.pause",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Paused"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_pause": {
+                    "value": {
+                      "code": "invalid_pause",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Pause the runner: nothing new starts but what the pause allows",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/remove": {
+      "post": {
+        "description": "Refused with `item_in_flight` while a run of the item, or the check of its ticket, hasn't ended: wait for it, or cancel it. Refused with `not_allowed` for an approved or prepared item whose merge may start, and for one whose run stopped at the usage limit and will be resumed. The answer has each item as it was. Same as `conductor queue remove`.",
+        "operationId": "queue.remove",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveItems"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Removed"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_in_flight": {
+                    "value": {
+                      "code": "item_in_flight",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Remove items, all or none; not one whose run hasn't ended",
         "tags": [
           "queue"
         ],
@@ -8118,43 +9317,241 @@
         ]
       }
     },
-    "/api/queue/resume": {
+    "/api/queue/runner/cancel-stop": {
       "post": {
-        "description": "Only requests from localhost are accepted. Same as `conductor queue resume`.",
-        "operationId": "resume_queue",
+        "operationId": "queue.cancel_stop",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QueueStatus"
+                  "$ref": "#/components/schemas/StopCancelled"
                 }
               }
             },
-            "description": "The queue isn't paused (also when it wasn't); the queue, as `conductor queue status --json` prints it without the finished items, with `runner.pause` null"
+            "description": "Done"
           },
-          "400": {
+          "403": {
             "content": {
               "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Not called from localhost; nothing changed"
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "stop_already_delivered": {
+                    "value": {
+                      "code": "stop_already_delivered",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
               "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Internal error"
+            "description": "Internal Server Error"
           }
         },
-        "summary": "End the milestone queue's pause: the runner's next poll starts the next item.",
+        "summary": "Withdraw a stop the runner wasn't told of yet",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/runner/drop-holds": {
+      "post": {
+        "operationId": "queue.drop_holds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldsDropped"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Ask the live runner to drop its holds on pools and ask the host again",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/runner/stop": {
+      "post": {
+        "operationId": "queue.stop_runner",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StopAsked"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Ask the live runner to stop at its next poll; runs go on",
         "tags": [
           "queue"
         ],
@@ -8277,13 +9674,182 @@
         ]
       }
     },
-    "/api/queue/{item_id}/move": {
-      "post": {
-        "description": "`first` means ahead of every item not yet started, not ahead of the whole queue.\n\nOnly requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated, preparing or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
-        "operationId": "move_queue_item",
+    "/api/queue/{item_id}/after": {
+      "delete": {
+        "description": "Conductor always refuses this with `not_allowed`. `conductor queue hold` sets and clears the hold of an item's merge.",
+        "operationId": "queue.release_after",
         "parameters": [
           {
-            "description": "Queue item ID (`id` in `/api/queue`)",
+            "description": "The id of a queue item, as `id` in an item gives it",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemChanged"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_done": {
+                    "value": {
+                      "code": "item_done",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_parked": {
+                    "value": {
+                      "code": "item_parked",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "no_after_hold": {
+                    "value": {
+                      "code": "no_after_hold",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Release an item from its hold on another now",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      },
+      "post": {
+        "description": "Retry a failed item once `other` merged, with `option` as in a retry. An `other` that already merged is refused with `invalid_after`: retry the item instead. An item that didn't fail is refused with `not_allowed`: `conductor queue hold` holds its merge. Same as `conductor queue retry --after`.",
+        "operationId": "queue.set_after",
+        "parameters": [
+          {
+            "description": "The id of a queue item, as `id` in an item gives it",
             "in": "path",
             "name": "item_id",
             "required": true,
@@ -8296,11 +9862,10 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/QueueMoveRequest"
+                "$ref": "#/components/schemas/SetAfter"
               }
             }
           },
-          "description": "`{\"before\": \"<item_id>\"}`, `{\"after\": \"<item_id>\"}`, `{\"first\": true}` or `{\"last\": true}`",
           "required": true
         },
         "responses": {
@@ -8308,54 +9873,232 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QueueStatus"
+                  "$ref": "#/components/schemas/ItemChanged"
                 }
               }
             },
-            "description": "The item moved; the new queue, as `conductor queue status --json` prints it, without the finished items"
+            "description": "Done"
           },
           "400": {
             "content": {
               "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Nothing moved: a malformed body, an unknown field, more or fewer than one of `before`, `after`, `first` and `last`, an anchor that isn't queued or is the item itself, or not called from localhost"
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
           },
           "404": {
             "content": {
               "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "No queue item has this ID"
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_done": {
+                    "value": {
+                      "code": "item_done",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_not_parked": {
+                    "value": {
+                      "code": "item_not_parked",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "option_not_offered": {
+                    "value": {
+                      "code": "option_not_offered",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_after": {
+                    "value": {
+                      "code": "invalid_after",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           },
           "500": {
             "content": {
               "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Internal error"
+            "description": "Internal Server Error"
           }
         },
-        "summary": "Move a milestone queue item before or after another, first or last, and renumber the queue.",
+        "summary": "Hold an item until another is done; a parked one is retried then",
         "tags": [
           "queue"
         ],
         "x-localhost-only": true
       }
     },
-    "/api/queue/{item_id}/retry": {
+    "/api/queue/{item_id}/close-as-fixed": {
       "post": {
-        "description": "Only requests from localhost are accepted. `detail.retry` of the item in `/api/queue` lists\nwhat a retry can do. The request starts no run itself: the queue runner does. `close_as_fixed`\ncloses the GitHub issue before it records anything.",
-        "operationId": "retry_queue_item",
+        "description": "For an item whose `detail.retry` offers `close_as_fixed`. The issue is closed as completed first,\nwith a link to the evidence. Then the item is finished (state `closed`), and the items waiting on\nit become ready. Takes no body. Same as `conductor queue retry --close-as-fixed`.",
+        "operationId": "close_queue_item_as_fixed",
         "parameters": [
           {
             "description": "Queue item ID (`id` in `/api/queue`)",
@@ -8367,23 +10110,6 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/QueueRetryRequest"
-                  }
-                ]
-              }
-            }
-          },
-          "description": "What the retry should do; the body may be left out"
-        },
         "responses": {
           "200": {
             "content": {
@@ -8393,9 +10119,9 @@
                 }
               }
             },
-            "description": "The retry is recorded, and the queue runner picks it up; or, for `close_as_fixed`, the issue is closed and the item is `closed`. `message` says what happens, also when no runner is running"
+            "description": "The issue is closed and the item is `closed`. `message` says what happens now"
           },
-          "400": {
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -8403,7 +10129,7 @@
                 }
               }
             },
-            "description": "Not called from localhost"
+            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
           },
           "404": {
             "content": {
@@ -8423,17 +10149,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, such as `close_as_fixed` for an item that wasn't found already fixed, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again; after `close_as_fixed` the issue may already be closed, which `error` says)"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Malformed request body, an unknown field, or a `from_step` that doesn't fit the action; nothing changed"
+            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (its run didn't find it already fixed) or `queue_item_changed` (it changed meanwhile: fetch the queue again; the issue may already be closed, which `error` says)"
           },
           "500": {
             "content": {
@@ -8453,10 +10169,715 @@
                 }
               }
             },
-            "description": "`close_as_fixed` couldn't close the GitHub issue; nothing changed"
+            "description": "The GitHub issue couldn't be closed; nothing changed"
           }
         },
-        "summary": "Retry a failed item of the milestone queue, or close one its run found already fixed.",
+        "summary": "Close an item whose run found its ticket already fixed, and the ticket's GitHub issue.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/{item_id}/fix-from-note": {
+      "post": {
+        "description": "For an item whose `detail.retry` offers `fix_from_note`: its merge stopped at the `human_review`\ngate. The merge runs again and first has an agent make the change the note asks for. The queue\nrunner starts it. Takes no body. Same as `conductor queue retry --fix-from-note`.",
+        "operationId": "fix_queue_item_from_note",
+        "parameters": [
+          {
+            "description": "Queue item ID (`id` in `/api/queue`)",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueRetryResponse"
+                }
+              }
+            },
+            "description": "The retry is recorded, and the queue runner picks it up. `message` says what happens, also when no runner is running"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No queue item has this ID (`code` is `queue_item_not_found`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (no person rejected its gate with a note) or `queue_item_changed` (it changed meanwhile: fetch the queue again)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Fix a PR from the note a person rejected its gate with, then run its merge again.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/{item_id}/fixing": {
+      "delete": {
+        "description": "Same as `conductor queue fixing --clear`.",
+        "operationId": "queue.clear_being_fixed",
+        "parameters": [
+          {
+            "description": "The id of a queue item, as `id` in an item gives it",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeingFixedCleared"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_not_parked": {
+                    "value": {
+                      "code": "item_not_parked",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Clear a parked item's being-fixed mark",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      },
+      "post": {
+        "description": "Conductor always refuses this with `not_allowed`. Use `conductor queue fixing`, which limits the note and the time.",
+        "operationId": "queue.mark_being_fixed",
+        "parameters": [
+          {
+            "description": "The id of a queue item, as `id` in an item gives it",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkBeingFixed"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemChanged"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_not_parked": {
+                    "value": {
+                      "code": "item_not_parked",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "invalid_until": {
+                    "value": {
+                      "code": "invalid_until",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Mark a parked item as being fixed by the caller, until a time",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/{item_id}/retry": {
+      "post": {
+        "description": "Send the `option` of an entry of the item's `detail.retry.options`, or none for the first of `park.options`. An entry whose `option` is null has a route of its own: `close-as-fixed` or `fix-from-note`. The queue runner picks the retry up; `runner_live` says whether one is there. An item that waits for a sign-off offers no option. Unlike this route, `conductor queue retry` without an option starts a ticket over that could be resumed.",
+        "operationId": "queue.retry",
+        "parameters": [
+          {
+            "description": "The id of a queue item, as `id` in an item gives it",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryItem"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemChanged"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "malformed_body": {
+                    "value": {
+                      "code": "malformed_body",
+                      "ids": [],
+                      "message": "the body isn't valid JSON"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  },
+                  "foreign_origin": {
+                    "value": {
+                      "code": "foreign_origin",
+                      "ids": [],
+                      "message": "a page of that origin may not make changes here"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "changed_meanwhile": {
+                    "value": {
+                      "code": "changed_meanwhile",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "item_not_parked": {
+                    "value": {
+                      "code": "item_not_parked",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "not_allowed": {
+                    "value": {
+                      "code": "not_allowed",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  },
+                  "option_not_offered": {
+                    "value": {
+                      "code": "option_not_offered",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "body_too_large": {
+                    "value": {
+                      "code": "body_too_large",
+                      "ids": [],
+                      "message": "the body is too large"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Payload Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "unsupported_media_type": {
+                    "value": {
+                      "code": "unsupported_media_type",
+                      "ids": [],
+                      "message": "the body must be application/json"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_body": {
+                    "value": {
+                      "code": "invalid_body",
+                      "ids": [],
+                      "message": "the body doesn't have the right fields"
+                    }
+                  },
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Retry a parked item, with an option its park offers or the recommended one",
         "tags": [
           "queue"
         ],

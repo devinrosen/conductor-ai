@@ -1,0 +1,623 @@
+//! Changing the queue (#4148): what `conductor queue`, the MCP queue tools and the API server's own
+//! routes call. Each function finds the items it is given, makes the change with runkon's
+//! [`QueueOps`](runkon_ops::QueueOps), and says what runkon refused in conductor's words.
+//!
+//! runkon's routes of the API server make the same changes with the same operations
+//! ([`super::ops::SettledQueue`]). What conductor adds to a write is in [`super::ops_store`].
+//!
+//! Two changes have no operation of runkon's and write to the store themselves: a sign-off
+//! ([`approve_item`](super::approve_item)) and a merge hold ([`super::hold`]).
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use runkon_ops::{IdKind, OpError, RefusalCode};
+use runkon_queue::{ItemId, QueueStore as _};
+use rusqlite::Connection;
+use serde::Serialize;
+
+use super::after::{mark_for, wait_target};
+use super::commands::{in_flight, in_flight_error};
+use super::ops::{command, CommandOps, ResolvedAdd};
+use super::retry::{
+    check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels, IssueCloser,
+    RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
+};
+use super::runkon::item::phases;
+use super::runkon::mapping::runkon_option;
+use super::runner::{note_stopped, read_notes, runner_status};
+use super::store::{not_found, Row, Stores};
+use super::{
+    find_item, find_repo, get_item, list_items, pick_item, resolve_item, AddPlacement, AddReport,
+    CheckState, PauseRequest, Placement, QueueItem, QueuePause, QueuePlace, Skipped,
+};
+use crate::config::Config;
+use crate::error::{ConductorError, Result};
+use crate::repo::Repo;
+use crate::tickets::Ticket;
+
+/// How often a clear is tried again when an item changed while it was decided.
+const CLEAR_TRIES: usize = 20;
+
+// ---------------------------------------------------------------------------------------
+// runkon's refusals in conductor's words
+// ---------------------------------------------------------------------------------------
+
+/// The items that `error` is about.
+fn items_of(error: &OpError) -> Vec<&str> {
+    let ids = error.refusal().map(|r| r.ids.as_slice());
+    ids.unwrap_or_default()
+        .iter()
+        .filter(|id| id.kind == IdKind::Item)
+        .map(|id| id.id.as_str())
+        .collect()
+}
+
+/// `error`, with a missing item in the words every command uses for it. A refusal of conductor's
+/// own rules has its words already.
+fn in_words(error: OpError) -> ConductorError {
+    let missing = matches!(
+        error.refusal().map(|r| r.code),
+        Some(RefusalCode::ItemNotFound | RefusalCode::AnchorNotFound | RefusalCode::InvalidItemId)
+    );
+    match items_of(&error).first().filter(|_| missing) {
+        Some(id) => not_found(id),
+        None => error.into(),
+    }
+}
+
+/// Whether `error` says that the item isn't any more what it was when it was read.
+fn has_changed(error: &OpError) -> bool {
+    matches!(
+        error.refusal().map(|r| r.code),
+        Some(
+            RefusalCode::ChangedMeanwhile
+                | RefusalCode::ItemNotParked
+                | RefusalCode::ItemNotFound
+                | RefusalCode::ItemDone
+        )
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// Adding and moving
+// ---------------------------------------------------------------------------------------
+
+/// Append `tickets` (all in `repo`) to the queue as `pending` items.
+///
+/// A ticket that already has an item is skipped as `already queued`. Everything else is inserted
+/// at the end, in the order given, in one step. Deciding that a ticket's PR already merged needs
+/// GitHub, so [`enqueue`](super::enqueue) filters those out first. The items aren't checked before
+/// they start; [`add_items_checked`] checks them.
+pub fn add_items(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+) -> Result<AddReport> {
+    add_items_checked(conn, repo, tickets, base_branch, workflow, false)
+}
+
+/// [`add_items`], with `check`: the runner checks each new item's ticket is ready before it
+/// starts it (#3872), unless the ticket already has a worktree or a PR.
+pub fn add_items_checked(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
+) -> Result<AddReport> {
+    add_items_at(conn, repo, tickets, base_branch, workflow, check, None)
+}
+
+/// [`add_items_checked`], with `at`: the new items go, as one block in the order given, where
+/// `at` says ([`QueuePlace`]) instead of at the end. They are stored there in one step, so an
+/// anchor that is no longer queued fails the add and adds nothing. A placement is reported in
+/// [`AddReport::placed`], `last` included, though the end is where an add puts its items anyway.
+pub fn add_items_at(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
+    at: Option<&QueuePlace>,
+) -> Result<AddReport> {
+    let mut report = AddReport::default();
+    let mut queued: HashSet<String> = Stores::on(conn)?
+        .queue
+        .list()?
+        .iter()
+        .filter_map(|i| i.payload["ticket_id"].as_str().map(str::to_string))
+        .collect();
+    let already_queued = |ticket: &Ticket| Skipped {
+        ticket: format!("{}#{}", repo.slug, ticket.source_id),
+        reason: "already queued".into(),
+    };
+    let mut adding: Vec<&Ticket> = Vec::new();
+    for ticket in tickets {
+        if queued.insert(ticket.id.clone()) {
+            adding.push(ticket);
+        } else {
+            report.skipped.push(already_queued(ticket));
+        }
+    }
+    let place = match at {
+        Some(at) => runkon_place(at)?,
+        None => runkon_queue::Placement::Last,
+    };
+    if adding.is_empty() {
+        return Ok(report);
+    }
+    let requests = adding
+        .iter()
+        .map(|ticket| ResolvedAdd {
+            repo_id: repo.id.clone(),
+            ticket_id: ticket.id.clone(),
+            base_branch: base_branch.to_string(),
+            workflow: workflow.to_string(),
+            check,
+        })
+        .collect();
+    let stored = command(conn, None, None)?
+        .add(requests, place, Utc::now())
+        .map_err(in_words)?;
+    for (ticket, stored) in adding.into_iter().zip(stored.items) {
+        if stored.already_queued {
+            // Someone else queued the ticket since the queue was read: the ticket is its key.
+            report.skipped.push(already_queued(ticket));
+            continue;
+        }
+        let item = get_item(conn, &stored.item.id.to_string())?;
+        if item.check_state() == Some(CheckState::Due) {
+            report.checking.push(item.label());
+        }
+        report.added.push(item);
+    }
+    if let (Some(at), false) = (at, report.added.is_empty()) {
+        report.placed = Some(AddPlacement {
+            placement: at.name(),
+            anchor: at.anchor_label().map(str::to_string),
+        });
+    }
+    Ok(report)
+}
+
+/// `place` as runkon-queue's. `first` goes ahead of the first item not yet started, which the store
+/// finds in the step that writes. So started items that were ahead of it stay ahead.
+fn runkon_place(place: &QueuePlace) -> Result<runkon_queue::Placement> {
+    Ok(match place {
+        QueuePlace::Anchor(anchor) => {
+            let id: ItemId = anchor
+                .item_id
+                .parse()
+                .map_err(|_| not_found(&anchor.item_id))?;
+            match anchor.placement {
+                Placement::Before => runkon_queue::Placement::Before(id),
+                Placement::After => runkon_queue::Placement::After(id),
+            }
+        }
+        QueuePlace::First => phases().before_unstarted(),
+        QueuePlace::Last => runkon_queue::Placement::Last,
+    })
+}
+
+/// Move `item_ids`, as one block in the order given, to `place` ([`QueuePlace`]), in one step of the
+/// store: a runner that polls meanwhile sees the whole move or none of it. A repeated id counts
+/// once. Refused when the anchor is one of the moved items or an id isn't queued. Order matters
+/// only for items not yet started.
+pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace) -> Result<()> {
+    let mut block: Vec<&str> = Vec::with_capacity(item_ids.len());
+    for id in item_ids {
+        if !block.contains(&id.as_str()) {
+            block.push(id);
+        }
+    }
+    if block.is_empty() {
+        return Err(ConductorError::InvalidInput(
+            "name at least one queue item to move".into(),
+        ));
+    }
+    if let QueuePlace::Anchor(a) = place {
+        if block.contains(&a.item_id.as_str()) {
+            return Err(ConductorError::InvalidInput(
+                "cannot move a queue item relative to itself".into(),
+            ));
+        }
+    }
+    command(conn, None, None)?
+        .move_items(&block, runkon_place(place)?, Utc::now())
+        .map_err(in_words)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Removing
+// ---------------------------------------------------------------------------------------
+
+/// Delete a queue item. Refused while a run, gate or merge is in flight for it, its ticket's check
+/// included: cancel the run first. An item whose own run has ended (cancelled, completed, stopped,
+/// or failed with no resume coming; a run whose engine died is resumed by the runner, so it hasn't)
+/// is removed whatever its stored state, even with the runner stopped and before it notices (#3952).
+/// An item a live runner starts meanwhile is kept and the call fails. Returns the removed item.
+pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
+    let item = get_item(conn, item_id)?;
+    remove_all(conn, std::slice::from_ref(&item))?;
+    Ok(item)
+}
+
+/// Remove the items `specs` name (see [`resolve_item`]). They all go in one step, so a typo, an
+/// in-flight item or an item a runner starts meanwhile fails the call and removes nothing. An item
+/// whose own run has ended is removed whatever its stored state (see [`remove_item`]). A spec naming
+/// an item another spec already named is ignored.
+pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
+    let items = list_items(conn)?;
+    let mut chosen: Vec<QueueItem> = Vec::new();
+    for spec in specs {
+        let item = pick_item(&items, spec)?;
+        if !chosen.iter().any(|c| c.id == item.id) {
+            chosen.push(item);
+        }
+    }
+    remove_all(conn, &chosen)?;
+    Ok(chosen)
+}
+
+/// Remove `items`, all or none.
+fn remove_all(conn: &Connection, items: &[QueueItem]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let Err(error) = try_remove(conn, items)? else {
+        return Ok(());
+    };
+    let code = error.refusal().map(|r| r.code);
+    let in_flight = items_of(&error).first().map(|id| id.to_string());
+    Err(match (code, in_flight) {
+        // Read again: a runner may have started it since.
+        (Some(RefusalCode::ItemInFlight), Some(id)) => in_flight_error(conn, &get_item(conn, &id)?)?,
+        (Some(RefusalCode::ChangedMeanwhile), _) => kept_changing(),
+        _ => in_words(error),
+    })
+}
+
+fn try_remove(conn: &Connection, items: &[QueueItem]) -> Result<std::result::Result<(), OpError>> {
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let removed = command(conn, None, None)?.remove(&ids, Utc::now());
+    Ok(removed.map(|_| ()))
+}
+
+fn kept_changing() -> ConductorError {
+    ConductorError::Workflow(
+        "the queue kept changing while items were removed; nothing was removed, try again".into(),
+    )
+}
+
+/// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
+/// it, as `queue remove` judges it. Finished (merged or closed) items are history: a clear keeps
+/// them and doesn't list them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ClearReport {
+    /// Nothing was deleted: `removed` lists what a clear would remove.
+    pub dry_run: bool,
+    /// In queue order.
+    pub removed: Vec<QueueItem>,
+    /// In queue order.
+    pub in_flight: Vec<QueueItem>,
+}
+
+/// `conductor queue clear` and `conductor_queue_clear`: clear the queue, or only the items of
+/// the repo with slug `repo`. With `dry_run`, only report what that would remove.
+///
+/// It removes every pending, ready, parked or failed item, and every active one whose own run has
+/// ended, as `queue remove` does, even with the runner stopped. Items whose run, gate or merge is in
+/// flight are kept and reported, and so is one whose ticket is being checked. An item that starts
+/// meanwhile is kept too.
+pub fn clear(
+    conn: &Connection,
+    config: &Config,
+    repo: Option<&str>,
+    dry_run: bool,
+) -> Result<ClearReport> {
+    let repo_id = match repo {
+        Some(slug) => Some(find_repo(conn, config, slug)?.id),
+        None => None,
+    };
+    // What a try found in flight stays in the queue.
+    let mut refused: HashSet<String> = HashSet::new();
+    for _ in 0..CLEAR_TRIES {
+        let mut rows: Vec<Row> = Stores::on(conn)?.open_rows(conn)?;
+        rows.retain(|row| {
+            !row.view.state.is_finished() && repo_id.as_ref().is_none_or(|r| row.view.repo_id == *r)
+        });
+        let mut report = ClearReport {
+            dry_run,
+            ..ClearReport::default()
+        };
+        for row in rows {
+            if refused.contains(&row.view.id) || in_flight(conn, &row)? {
+                report.in_flight.push(row.view);
+            } else {
+                report.removed.push(row.view);
+            }
+        }
+        if dry_run || report.removed.is_empty() {
+            return Ok(report);
+        }
+        let Err(error) = try_remove(conn, &report.removed)? else {
+            return Ok(report);
+        };
+        match error.refusal().map(|r| r.code) {
+            Some(RefusalCode::ItemInFlight | RefusalCode::NotAllowed) => {
+                refused.extend(items_of(&error).into_iter().map(str::to_string));
+            }
+            // Read the queue again.
+            Some(RefusalCode::ChangedMeanwhile | RefusalCode::ItemNotFound) => {}
+            _ => return Err(in_words(error)),
+        }
+    }
+    Err(kept_changing())
+}
+
+// ---------------------------------------------------------------------------------------
+// Retrying
+// ---------------------------------------------------------------------------------------
+
+/// Re-queue the failed item that `spec` names (`conductor queue retry` and
+/// `conductor_queue_retry`), doing what `request` asks.
+///
+/// - An item its run parked starts a fresh run (`pending`; readiness makes it `ready`), or with
+///   `from_step` resumes the parked run from that step (`ready`, the runner does the resume through
+///   its admission check and cap).
+/// - An item the merge lane parked goes back to `approved`: it prepares its PR again with
+///   `prepare-merge` (#4217), or reruns `verify-and-merge` in a repo without `merge-prepared`.
+///   `from_step` doesn't apply to it.
+/// - An item whose run found its ticket already fixed (#3891) is closed as fixed with
+///   [`RetryRequest::CloseAsFixed`]: `closer` closes its GitHub issue, then it becomes `closed`.
+///   Without that request it starts over.
+/// - An item that waits behind another one is refused (retry that one), and so is one that
+///   needs a sign-off (`queue approve`).
+///
+/// The item's dependents parked behind it go back to `pending` and become `ready` once it
+/// merges, or at once when it is closed as fixed.
+pub fn retry_item(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+) -> Result<RetryOutcome> {
+    retry_item_after(conn, spec, request, closer, None)
+}
+
+/// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
+/// queue item `after` names to merge: the item becomes `pending`, and the runner applies the
+/// retry once that item is done ([`super::after`]).
+pub fn retry_item_after(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+) -> Result<RetryOutcome> {
+    retry_loaded(conn, &resolve_item(conn, spec)?, request, closer, after)
+}
+
+/// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
+/// doesn't apply to the item (any more), so it never does something else than was asked.
+pub fn retry_item_by_id(
+    conn: &Connection,
+    item_id: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+) -> Result<RetryOutcome> {
+    let item = find_item(conn, item_id)?.ok_or_else(|| {
+        refusal(
+            RetryRefusalReason::NotFound,
+            format!("queue item {item_id} not found; it may have been removed from the queue"),
+        )
+    })?;
+    retry_loaded(conn, &item, request, closer, None)
+}
+
+/// Retry `item` as it was read. Refused when it changed since: of two retries, or a retry and the
+/// runner, only the first takes effect.
+///
+/// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
+/// nothing; the item is then closed by the same guarded write as any retry.
+pub(super) fn retry_loaded(
+    conn: &Connection,
+    item: &QueueItem,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+) -> Result<RetryOutcome> {
+    check_failed(conn, item)?;
+    let (action, step) = choose_action(conn, item, request)?;
+    let option = runkon_option(action, step.as_deref(), item.workflow_run_id.as_deref());
+    let target = after
+        .map(|spec| wait_target(conn, item, action, spec))
+        .transpose()?;
+    let issue_closed = action == RetryAction::CloseAsFixed && close_issue(conn, item, closer)?;
+    let unparked = unparked_labels(conn, item)?;
+    let ops = command(conn, Some(item), Some(action))?;
+    let retried = match &target {
+        Some(target) => ops.set_after(&item.id, &target.id, Some(option), Utc::now()),
+        None => ops.retry(&item.id, Some(option), Utc::now()),
+    };
+    retried.map_err(|e| not_retried(item, action, issue_closed, e))?;
+    Ok(RetryOutcome {
+        item: get_item(conn, &item.id)?,
+        action,
+        unparked,
+        resume_from_step: step,
+        issue_closed,
+        after: target.map(|target| target.label()),
+    })
+}
+
+/// Why the retry of `item`, which conductor's own checks allowed, wasn't made.
+fn not_retried(
+    item: &QueueItem,
+    action: RetryAction,
+    issue_closed: bool,
+    error: OpError,
+) -> ConductorError {
+    let label = item.label();
+    match error.refusal() {
+        Some(r) if r.code == RefusalCode::OptionNotOffered && action == RetryAction::Resume => {
+            unavailable(format!(
+                "{label}'s run has no unfinished step to resume from; start the ticket over instead"
+            ))
+        }
+        Some(r) if r.code == RefusalCode::InvalidAfter => {
+            unavailable(format!("{label} can't wait for that item: {}", r.message))
+        }
+        Some(r) if has_changed(&error) || r.code == RefusalCode::OptionNotOffered => {
+            let closed = if issue_closed {
+                " Its issue was closed on GitHub, but the item wasn't; remove it with \
+                 `conductor queue remove` if it is done."
+            } else {
+                ""
+            };
+            refusal(
+                RetryRefusalReason::Changed,
+                format!("{label} changed while it was being retried; check the queue again.{closed}"),
+            )
+        }
+        _ => in_words(error),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Being fixed
+// ---------------------------------------------------------------------------------------
+
+/// Mark the failed item `spec` names as being fixed, with `note`, for `hours` from `now` (`queue
+/// fixing`, `conductor_queue_fixing`). Marking a marked item again replaces the note and restarts
+/// the clock. What it refuses is in [`super::after`].
+pub fn mark_fixing(
+    conn: &Connection,
+    spec: &str,
+    note: &str,
+    hours: Option<u32>,
+    now: DateTime<Utc>,
+) -> Result<QueueItem> {
+    let (item, mark) = mark_for(conn, spec, note, hours, now)?;
+    let marked = command(conn, Some(&item), None)?.mark_being_fixed(&item.id, &mark, None, now);
+    marked.map_err(|e| {
+        if has_changed(&e) {
+            ConductorError::InvalidInput(format!(
+                "{} changed while it was being marked; check the queue again",
+                item.label()
+            ))
+        } else {
+            in_words(e)
+        }
+    })?;
+    get_item(conn, &item.id)
+}
+
+/// Remove the being-fixed mark of the item `spec` names (`queue fixing --clear`). The item is
+/// failed again and needs a person; no notification is sent, since a person did it.
+pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
+    let item = resolve_item(conn, spec)?;
+    if item.being_fixed.is_none() {
+        return Err(ConductorError::InvalidInput(format!(
+            "{} isn't marked as being fixed",
+            item.label()
+        )));
+    }
+    let cleared = command(conn, None, None)?.clear_being_fixed(&item.id, Utc::now());
+    match cleared {
+        // Retried meanwhile, which ended the mark.
+        Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::ItemNotParked) => {}
+        cleared => {
+            cleared.map_err(in_words)?;
+        }
+    }
+    get_item(conn, &item.id)
+}
+
+// ---------------------------------------------------------------------------------------
+// The runner: pause, stop and holds
+// ---------------------------------------------------------------------------------------
+
+/// The operations for a change that isn't about one item.
+fn on_queue(conn: &Connection) -> Result<CommandOps<'_>> {
+    command(conn, None, None)
+}
+
+/// Pause the queue at `now`, replacing any pause already in force (its reason, length and
+/// merge setting; `since` starts again). Returns the stored pause.
+pub fn pause_queue(
+    conn: &Connection,
+    request: &PauseRequest,
+    now: DateTime<Utc>,
+) -> Result<QueuePause> {
+    let request = request.to_runkon(now)?;
+    let paused = on_queue(conn)?.pause(&request, now).map_err(|e| {
+        let limit = e
+            .refusal()
+            .and_then(|r| r.message.strip_prefix("invalid pause: "));
+        match limit {
+            Some(why) => ConductorError::InvalidInput(why.to_string()),
+            None => in_words(e),
+        }
+    })?;
+    Ok(QueuePause::from_runkon(&paused.pause))
+}
+
+/// End the pause. Returns the pause that was in force at `now`, `None` when there was none (an
+/// expired one is deleted too).
+pub fn resume_queue(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {
+    let resumed = on_queue(conn)?.resume(now).map_err(in_words)?;
+    Ok(resumed.cleared.as_ref().map(QueuePause::from_runkon))
+}
+
+/// Ask the live runner to stop starting items and exit, and keep that the queue is stopped.
+/// Returns its PID, or `None` when no runner is live (then no stop is pending for the next one).
+pub fn request_stop(conn: &Connection) -> Result<Option<u32>> {
+    let status = runner_status(conn)?;
+    let Some(pid) = status.pid.filter(|_| status.running) else {
+        // A runner that was killed still has its lease, so runkon would take it for a live one.
+        note_stopped(conn, Utc::now())?;
+        return Ok(None);
+    };
+    let asked = on_queue(conn)?.stop_runner(Utc::now()).map_err(in_words)?;
+    Ok(asked.runner_live.then_some(pid))
+}
+
+/// What `conductor queue run` did about a live runner's pending stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWithdrawn {
+    /// None was pending, or it was withdrawn: the runner goes on.
+    GoesOn,
+    /// The runner was told already and is exiting.
+    Exiting,
+}
+
+/// Withdraw a stop the live runner hasn't been told of yet (`queue run` on a live runner does
+/// this).
+pub fn withdraw_stop(conn: &Connection) -> Result<StopWithdrawn> {
+    match on_queue(conn)?.cancel_stop(Utc::now()) {
+        Ok(cancelled) if cancelled.runner_live => Ok(StopWithdrawn::GoesOn),
+        Ok(_) => Ok(StopWithdrawn::Exiting),
+        Err(e) if e.refusal().map(|r| r.code) == Some(RefusalCode::StopAlreadyDelivered) => {
+            Ok(StopWithdrawn::Exiting)
+        }
+        Err(e) => Err(in_words(e)),
+    }
+}
+
+/// Clear the usage hold, so the next launch of either kind is checked again (`queue run` does
+/// this). It forces nothing: the check still decides. Returns whether a hold was set.
+pub fn clear_holds(conn: &Connection) -> Result<bool> {
+    let held = read_notes(conn)?.hold_until.is_some();
+    on_queue(conn)?.drop_holds(Utc::now()).map_err(in_words)?;
+    Ok(held)
+}
+
+#[cfg(test)]
+mod tests;

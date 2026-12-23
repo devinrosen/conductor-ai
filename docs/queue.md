@@ -136,9 +136,8 @@ already fixed is `closed`: finished, with no PR merged.
   the queue with conductor's fields beside it (#4147): an item's fields that this page names are in
   the item's `detail`, and those of `runner` in `runner_status`. `?items=all` adds the finished
   items, and `GET /api/queue/{item_id}` returns one item, open or finished.
-  `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
-  [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
-  the order bullet below).
+  The API can also add, move, remove and retry items, pause the queue and stop the runner
+  ([routes](user-guides/getting-started-web.md#changing-the-queue)).
 - **Base** (#4146). `conductor queue add <repo> --milestone X.Y.Z` (MCP `conductor_queue_add`
   with `milestone`) targets the milestone's release branch, `release/X.Y.Z`, when `--base` is
   left out and that branch is on origin (asked with `git ls-remote`, so a branch cut elsewhere
@@ -165,20 +164,19 @@ already fixed is `closed`: finished, with no PR merged.
   `conductor queue move <ticket>... --before|--after <ticket>` (MCP `conductor_queue_move`, with
   `ticket`, one or several, and `before` or `after`) moves one or several tickets as a block, in
   the order given. Both refuse a move relative to one of the moved tickets, a ticket that isn't
-  queued, and both or neither of before and after. `POST /api/queue/{item_id}/move` (localhost
-  only) takes `{"before": "<item_id>"}` or `{"after": "<item_id>"}` with item ids from
-  `GET /api/queue`, and returns the new queue as `queue status --json` does; an unknown item id is
-  a 404 and a bad body, or an anchor that isn't queued or is the item itself, a 400. The queue
+  queued, and both or neither of before and after. `POST /api/queue/move` does the same with item
+  ids: `{"items": ["<item_id>"], "place": {"before": "<item_id>"}}`, or `{"after": ...}`. The queue
   watcher sends `queue_changed` for the new order. Order matters only for items not yet started:
   moving a running, gated or merging item changes nothing until it is retried, and the runner's
   ready check still runs before any start.
 
   Two more placements need no anchor ticket (#4036). `--first` (MCP `first: true`, route
-  `{"first": true}`) puts the tickets, as one block in the order given, directly ahead of the
+  `"place": {"before_unstarted": {"preparatory": ["check"]}}`) puts the tickets, as one block in the order given, directly ahead of the
   first item not yet started, which means `pending` or `ready`. Items that have started (running,
   gated, approved, merging) keep their places, and so do parked, failed and finished ones; a
   parked item ahead of that point stays ahead after its retry. When no other pending or ready
-  item is left, the block goes at the end. `--last` (MCP `last: true`, route `{"last": true}`)
+  item is left, the block goes at the end. The route's plain `"first"` goes ahead of the started
+  items too. `--last` (MCP `last: true`, route `"place": "last"`)
   puts the block behind every item; for `queue add` that is the default, so `--last` only makes
   it explicit. Both work with `queue add` and `queue move`, the MCP tools and, for `move`, the
   route. Exactly one of `before`, `after`, `first` and `last` may be given (at most one for an
@@ -188,15 +186,16 @@ already fixed is `closed`: finished, with no PR merged.
   `{"placement": "last"}`, with no `anchor`. A ticket placed first still gets its ready check
   before it starts and still waits on its blockers (`waits on` in `queue status`).
 - `conductor queue remove <ticket>...` removes items, all or none. It is refused while an item's
-  run, gate or merge is in flight (cancel the run first). An item whose own run has ended
+  run, gate or merge is in flight (cancel the run first), and while its ticket is being checked
+  (wait for the check, or cancel its run; #4148). An item whose own run has ended
   (cancelled, failed with no resume coming, completed, stopped) can be removed at once, even with
   the runner stopped and before it moves the item. A run whose engine died hasn't ended: start
   the runner to resume it (see [After a restart](#after-a-restart)), then cancel it. An
   `approved` item whose merge is held (`queue hold`) hasn't started its merge, so it can be
   removed.
 - `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
-  and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
-  are kept and listed (cancel the run first to remove one). An item whose own run has ended is
+  and waiting item (only that repo's with `--repo`). Items whose run, gate, merge or ticket check is
+  in flight are kept and listed (cancel the run first to remove one). An item whose own run has ended is
   removed, as with `queue remove`, even with the runner stopped. Finished items are kept. Without
   `--yes` it only shows what would be removed. `--json` prints `removed`, `in_flight` and
   `dry_run`. A removed failed item's worktree stays, as with `queue remove`.
@@ -322,9 +321,8 @@ going; the queue stops starting new work.
   in flight returns `nothing_to_run` (0), listing them with the cause `paused` and `next:
   conductor queue resume`.
 - **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`) and
-  `conductor_queue_resume`; `POST /api/queue/pause` (body `{"reason", "for",
-  "let_merges_finish"}`, each optional) and `POST /api/queue/resume`, localhost only, which return
-  the queue as `queue status --json` does, without the finished items.
+  `conductor_queue_resume`; `PUT` and `DELETE /api/queue/pause`
+  ([body](user-guides/getting-started-web.md#changing-the-queue)).
 
 | | `queue pause` | `queue stop` |
 |---|---|---|
@@ -809,6 +807,24 @@ which pool an item would use. Neither answer asks GitHub: `queue status` does th
 An item whose stored data can't be read is left out and logged, and the API lists it without a
 `detail`. Any other failure fails the whole read, so a part of the queue is never shown as all of it.
 `queue wait` has its own loop, because it reports events and not waits.
+
+**Changing the queue** (#4148). `queue add`, `move`, `remove`, `clear`, `retry`, `fixing`, `pause`,
+`resume` and `stop`, their MCP tools and the API's routes go through `runkon-ops` too. runkon makes
+the change in one fenced write, reads the item again when another process wrote it meanwhile (5
+tries), and refuses what it knows: an item whose run hasn't ended, an option that a park doesn't
+offer, a cycle. Conductor adds, in `conductor-core/src/queue/`:
+
+- **What it refuses itself** (`may` in `ops.rs`): an approved item whose merge may start isn't
+  removed, a resume needs a step its run has, a retry can't wait for an item that needs a person.
+- **How a ticket becomes an item** (`new_item` in `ops.rs`): the umbrella rule, the check that its PR
+  didn't merge, the milestone's base, and whether it is checked first.
+- **Its part of a retry** (`ops_store.rs`): the runs the item forgets, the step it resumes from, the
+  phase a merge goes back to and the items it releases, in the same write. A parked item's
+  `park.options` are the retries of its `retry` object.
+- **Its words** (`change.rs`), which the CLI and the MCP tools show for a refusal.
+
+Two changes are conductor's alone: `queue hold --after`, because runkon can only hold the phase that
+starts next and not the merge, and `queue approve`.
 
 The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` tables in
 `conductor.db` ([tables](architecture.md#database)).
@@ -1644,7 +1660,9 @@ The retried item's dependents go back to `pending` and become `ready` once it me
 
 **What a retry can do.** Each failed item in `queue status --json`, `queue wait --json`, their MCP
 tools and `GET /api/queue` has a `retry` object (`null` for any other item). Its `options` each
-have an `action`, a `from_step` and a `description` for a person, the recommended one first:
+have an `action`, a `from_step`, a `description` for a person and the `option` that the API's retry
+route takes for it (`null` for `close_as_fixed` and `fix_from_note`, which have a route each). The
+recommended one is first:
 
 | The item | `options` |
 |---|---|
@@ -1665,7 +1683,7 @@ When a person rejects the `human_review` gate of `prepare-merge` (or `verify-and
 note saying what to change, `merge_again` would only stop at the same gate on the same head. So
 the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue retry <ticket>
 --fix-from-note`, `conductor_queue_retry` with `action` `fix_from_note` and `POST
-/api/queue/{item_id}/retry` with `{"action":"fix_from_note"}` do it:
+/api/queue/{item_id}/fix-from-note` do it:
 
 - The item goes back to `approved`, as for `merge_again`, and the runner starts `prepare-merge`
   again (`verify-and-merge` in a repo without the split) with two more inputs: `person_note`, the
@@ -1692,12 +1710,11 @@ the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue 
 A bare `conductor queue retry` of such an item still runs the merge again: it never starts an
 agent round nobody asked for.
 
-**From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retry, from
-localhost only, like a gate answer. Without a body it does what `queue retry` does. With an option's
-`action` and `from_step` it does that, or refuses when it no longer applies
-([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
-retry: the runner, which has to be running on the Mac, starts it. `close_as_fixed` is the
-exception: it closes the issue and the item at once.
+**From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retries. It takes
+an entry's `option`, or without one does the recommended retry, and refuses one that no longer
+applies ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only
+records the retry: the runner, which has to be running on the Mac, starts it. `POST
+/api/queue/{item_id}/close-as-fixed` closes the issue and the item at once.
 
 ### A transient GitHub error
 
@@ -1805,8 +1822,9 @@ runner starts it only once `<other>` merged, so the base has that change.
 item itself, a ticket that can't merge before the item (a cycle: it waits on the item through
 other `--after` waits or `blocks` edges, which the message lists), a ticket that needs a person
 now (retry it, approve it or mark it as being fixed first) and together with `--close-as-fixed`.
-A ticket that already merged is accepted: the runner retries at its next poll. A waiting item
-can't be retried again; remove it from the queue to drop the retry.
+A ticket that already merged is refused too (#4148): retry the item without `--after`. The runner
+doesn't merge the new base into its worktree before such a retry. A waiting item can't be retried
+again; remove it from the queue to drop the retry.
 
 **`conductor queue fixing <ticket> --note <text> [--for <hours>]`** (MCP: `conductor_queue_fixing`)
 marks a failed item as being fixed, for 4 hours unless `--for` says otherwise (1 to 24). The note
@@ -1886,8 +1904,8 @@ marker, or by a plan that set `already_fixed` with no step after it.
 
 A person decides:
 
-- **`conductor queue retry <ticket> --close-as-fixed`** (`action` `close_as_fixed` in MCP and
-  `POST /api/queue/{item_id}/retry`, the recommended option) closes the GitHub issue as completed,
+- **`conductor queue retry <ticket> --close-as-fixed`** (`action` `close_as_fixed` in MCP, `POST
+  /api/queue/{item_id}/close-as-fixed`, the recommended option) closes the GitHub issue as completed,
   with a comment that links the evidence, then makes the item `closed`. If the issue can't be
   closed, nothing changes. A ticket outside GitHub isn't closed: the message says to close it in
   its tracker. A `closed` item is finished and keeps its `already_fixed` object. It counts as done
@@ -1981,7 +1999,7 @@ verdict.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
 - **Check it again** without a change: `conductor queue retry <ticket>` (`action`
-  `check_again` in MCP and `POST /api/queue/{item_id}/retry`). It forgets the verdict and checks
+  `check_again` in MCP, `POST /api/queue/{item_id}/retry` with `{}`). It forgets the verdict and checks
   the ticket once more, at once: it doesn't wait for `recheck_after_seconds`, also while a
   change settles. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are refused for
   a held ticket.

@@ -27,7 +27,8 @@ pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiE
 
 /// The routes for the iPhone app, plus `/health`, without those of the pools, which are runkon's
 /// ([`crate::pools::router`]) or have their rules ([`crate::pool_assignments::router`]), and
-/// those that show the queue, which are runkon's too ([`crate::queue_reads::router`]). A new
+/// those of the queue but its report, which are runkon's too or have the queue's rules
+/// ([`crate::queue_routes::router`]). A new
 /// route also needs an entry in `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`. After any change to a route, its
 /// parameters or its responses, run `cargo run --bin gen-api-docs` and commit `docs/api/`.
 pub fn api_router() -> Router<AppState> {
@@ -63,12 +64,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
             post(agents::submit_feedback),
         )
-        // Milestone queue; `queue_reads` has the list and one item
+        // Milestone queue; `queue_routes` has the queue itself and its changes
         .route("/api/queue/report", get(queue::get_queue_report))
-        .route("/api/queue/{item_id}/retry", post(queue::retry_queue_item))
-        .route("/api/queue/{item_id}/move", post(queue::move_queue_item))
-        .route("/api/queue/pause", post(queue::pause_queue))
-        .route("/api/queue/resume", post(queue::resume_queue))
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
         // Workflows
