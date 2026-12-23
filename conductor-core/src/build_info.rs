@@ -133,91 +133,43 @@ mod tests {
     /// How a test reads the version. Split, so that this file's own tests don't contain it.
     const VERSION_ENV: &str = concat!("CARGO_PKG", "_VERSION");
 
-    /// The test functions in `source` that contain [`VERSION_ENV`] outside a
-    /// `mod release_version` block. It reads lines, not syntax: rustfmt closes a block at the
-    /// indentation of the line that opened it.
-    fn version_tests_outside_module(source: &str) -> Vec<String> {
-        let mut found = Vec::new();
-        // The line that closes the `release_version` module or the test function being read.
+    /// The lines of `tests` that read [`VERSION_ENV`] outside a `mod release_version` block, a
+    /// test function or a helper alike. It reads lines, not syntax: rustfmt closes the block at
+    /// the indentation of the line that opened it.
+    fn version_reads_outside_module(tests: &str) -> Vec<String> {
+        let mut reads = Vec::new();
         let mut module_end: Option<String> = None;
-        let mut test: Option<(String, String)> = None;
-        let mut after_test_attribute = false;
-        for line in source.lines() {
+        for line in tests.lines() {
             let text = line.trim_start();
-            let closing = format!("{}}}", &line[..line.len() - text.len()]);
             if let Some(end) = &module_end {
                 if line == end {
                     module_end = None;
                 }
-            } else if let Some((name, end)) = &test {
-                if line.contains(VERSION_ENV) && found.last() != Some(name) {
-                    found.push(name.clone());
-                }
-                if line == end {
-                    test = None;
-                }
             } else if text == "mod release_version {" {
-                module_end = Some(closing);
-            } else if text.starts_with("#[test]") || text.starts_with("#[tokio::test") {
-                after_test_attribute = true;
-            } else if after_test_attribute && !text.starts_with("//") {
-                let Some((_, rest)) = text.split_once("fn ") else {
-                    continue;
-                };
-                after_test_attribute = false;
-                // An empty body is closed on the same line.
-                if !text.ends_with('}') {
-                    let name = rest.split(['(', '<']).next().unwrap_or(rest);
-                    test = Some((name.to_string(), closing));
-                }
+                module_end = Some(format!("{}}}", &line[..line.len() - text.len()]));
+            } else if line.contains(VERSION_ENV) {
+                reads.push(text.to_string());
             }
         }
-        found
+        reads
     }
 
     #[test]
-    fn version_tests_are_found_only_outside_the_module() {
+    fn version_reads_are_found_only_outside_the_module() {
         let read = format!("    assert_eq!(v, env!(\"{VERSION_ENV}\"));");
-        let source = |lines: &[&str]| lines.join("\n");
-
-        let hit = source(&["#[test]", "#[cfg(unix)]", "fn hit() {", &read, "}"]);
-        assert_eq!(version_tests_outside_module(&hit), ["hit"]);
-        let hit = source(&[
-            "#[tokio::test(flavor = \"multi_thread\")]",
-            "async fn hit() {",
-            &read,
-            "}",
-        ]);
-        assert_eq!(version_tests_outside_module(&hit), ["hit"]);
-
-        let indented = format!("    {read}");
-        let in_module = [
-            "mod release_version {",
-            "    #[test]",
-            "    fn fine() {",
-            &indented,
-            "    }",
-            "}",
-        ];
-        assert!(version_tests_outside_module(&source(&in_module)).is_empty());
-        // The module's end is seen: a test after it counts again.
-        let mut after = in_module.to_vec();
-        after.extend(["#[test]", "fn hit() {", &read, "}"]);
-        assert_eq!(version_tests_outside_module(&source(&after)), ["hit"]);
-
-        let helper = source(&[
-            "#[test]",
-            "fn empty() {}",
-            "#[test]",
-            "fn fine() {",
-            "    helper();",
-            "}",
-            "fn helper() {",
-            &read,
-            "}",
-        ]);
-        assert!(version_tests_outside_module(&helper).is_empty());
+        let module = ["mod release_version {", &format!("    {read}"), "}"];
+        assert!(version_reads_outside_module(&module.join("\n")).is_empty());
+        // The module's end is seen: a read after it counts again, in a helper too.
+        let mut after = module.to_vec();
+        after.extend(["fn helper() {", &read, "}"]);
+        assert_eq!(
+            version_reads_outside_module(&after.join("\n")),
+            [read.trim()]
+        );
     }
+
+    /// Files that read the version in a helper, which compares the build's version with itself.
+    const SELF_COMPARING: &[&str] = &["conductor-cli/tests/cli_tests.rs"];
 
     fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
         // Not every crate has a `tests` directory.
@@ -256,15 +208,24 @@ mod tests {
         files.sort();
         let mut problems = Vec::new();
         for file in files {
+            if SELF_COMPARING.iter().any(|f| file.ends_with(f)) {
+                continue;
+            }
             let source = std::fs::read_to_string(&file).expect("read a source file");
-            for test in version_tests_outside_module(&source) {
-                problems.push(format!("{}: {test}", file.display()));
+            // In `src`, the code above the test module is the build's own use of the version.
+            let tests = if file.components().any(|c| c.as_os_str() == "tests") {
+                source.as_str()
+            } else {
+                source.split_once("#[cfg(test)]").map_or("", |(_, t)| t)
+            };
+            for read in version_reads_outside_module(tests) {
+                problems.push(format!("{}: {read}", file.display()));
             }
         }
         assert!(
             problems.is_empty(),
-            "these tests read {VERSION_ENV} outside a `mod release_version` block, so the release \
-             wouldn't run them after it raises the version. Move each into one \
+            "these lines read {VERSION_ENV} outside a `mod release_version` block, so the release \
+             wouldn't run them after it raises the version. Move each test into one \
              (docs/development.md, \"Tests that depend on the version\").\n{}",
             problems.join("\n")
         );

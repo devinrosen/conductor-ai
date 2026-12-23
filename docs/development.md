@@ -201,7 +201,7 @@ A test whose result can change when the release raises the version goes in a mod
 
 The `release` workflow runs the whole suite before `bump.sh` raises the version, then runs every test in a `release_version` module again on the release commit, before the push (`release-version-checks.sh`, [Release workflow](releasing.md#release-workflow)). It selects them by the module's name, so a new test there joins by itself. Without this, such a test first fails in the release PR's CI ([#4322](https://github.com/devinrosen/conductor-ai/issues/4322)).
 
-conductor-core's `tests_reading_the_version_are_in_release_version` test fails when a test function reads `CARGO_PKG_VERSION` outside such a module. It doesn't look at helper functions, or at `build_info::VERSION`: a test that only compares the build's version with itself can stay where it is.
+conductor-core's `tests_reading_the_version_are_in_release_version` test fails when a test file reads `CARGO_PKG_VERSION` outside such a module, in a test function or a helper. It skips the code above `#[cfg(test)]` in `src` files, `build_info::VERSION`, and the files in its `SELF_COMPARING` list, whose helpers only compare the build's version with itself.
 
 ## Test time limit
 
