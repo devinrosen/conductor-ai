@@ -2534,7 +2534,8 @@ mod active_tests {
         assert_eq!(step("s2")["last_output_at"], "2026-12-23T11:59:48Z");
         assert_eq!(step("s2")["pool"], "compute");
         assert!(step("s3")["progress"].is_null());
-        assert!(step("s3")["pool"].is_null());
+        // A run's pool covers each of its active steps, so the pool is the run's.
+        assert_eq!(step("s3")["pool"], "compute");
         assert!(step("s1").get("pool").is_none(), "it ended");
 
         let now = "2026-12-23T12:00:00Z".parse().unwrap();
