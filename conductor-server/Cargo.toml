@@ -1,15 +1,10 @@
 [package]
-name = "conductor-web"
+name = "conductor-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "REST API server for Conductor"
-default-run = "conductor-web"
-
-[[bin]]
-name = "conductor-web"
-path = "src/main.rs"
+description = "REST API server for Conductor, run by `conductor server run`"
 
 [[bin]]
 name = "gen-api-docs"

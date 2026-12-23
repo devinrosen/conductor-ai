@@ -13,7 +13,7 @@
 
 ## Problem
 
-Conductor can be operated via TUI, CLI, the iPhone app (through conductor-web), and MCP. MCP is the primary external API for agents and MCP-aware clients. The remaining gap is **callers that can't speak MCP**:
+Conductor can be operated via TUI, CLI, the iPhone app (through the conductor server), and MCP. MCP is the primary external API for agents and MCP-aware clients. The remaining gap is **callers that can't speak MCP**:
 
 - **Slack slash commands** — must reply in Slack's response shape, verify Slack's HMAC signature
 - **Generic webhooks** — GitHub, GitLab, custom internal systems that can only POST JSON
@@ -48,7 +48,7 @@ Only the HTTP adapter layer for non-MCP callers. Two concrete shapes, not mutual
 
 ### 1. Purpose-built adapters (per integration)
 
-Purpose-built adapters live in `conductor-web/src/routes/` and call MCP tools internally. Each adapter is fit-for-purpose: it speaks the caller's protocol (Slack slash, webhook signature scheme, CI-friendly shell response) and maps to one or more MCP calls.
+Purpose-built adapters live in `conductor-server/src/routes/` and call MCP tools internally. Each adapter is fit-for-purpose: it speaks the caller's protocol (Slack slash, webhook signature scheme, CI-friendly shell response) and maps to one or more MCP calls.
 
 ```
 POST /slack/slash/command        — a new Slack handler that calls MCP
@@ -83,14 +83,14 @@ This is cheaper to build than many purpose-built adapters but has worse ergonomi
 
 4. **Webhook signature schemes.** Each purpose-built adapter handles its own signature scheme (Slack HMAC, GitHub HMAC, etc.). No generic verification layer in v1.
 
-5. **Relationship to conductor-web routes.** These adapters live alongside existing conductor-web routes but use the token auth path. Clear naming convention (`/api/ext/...` vs. `/api/...`) avoids accidental coupling.
+5. **Relationship to the server's routes.** These adapters live alongside the server's existing routes but use the token auth path. Clear naming convention (`/api/ext/...` vs. `/api/...`) avoids accidental coupling.
 
 ---
 
 ## Non-Goals
 
 - **A parallel REST API that duplicates MCP tools.** Use MCP if you can speak MCP.
-- **Hosted / cloud relay.** All adapters run inside the user's local conductor-web process. RFC 013 (mobile push) is the only case where conductor-operated cloud infrastructure is on the table.
+- **Hosted / cloud relay.** All adapters run inside the user's local conductor server process. RFC 013 (mobile push) is the only case where conductor-operated cloud infrastructure is on the table.
 - **Scoped permission model beyond read/write.** Out of scope for v1.
 
 ---

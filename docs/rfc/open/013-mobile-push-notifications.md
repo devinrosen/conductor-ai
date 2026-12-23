@@ -27,7 +27,7 @@ The conductor iOS app needs real-time, actionable push notifications — particu
 Conductor publishes a hosted relay service (`push.conductor.ai`) that holds the APNs certificate for the conductor iOS app. Self-hosted conductor instances send notification events to this relay via a simple authenticated HTTP call. The relay fans them out to all registered iOS devices for that instance.
 
 ```
-[conductor-web on laptop]
+[conductor server on laptop]
         │
         │  POST /notifications/send
         │  Authorization: Bearer <instance-api-key>
@@ -54,9 +54,9 @@ A push-it deployment with:
 
 No changes to push-it's core delivery logic. The only additions needed are instance-scoped authentication and a provisioning API for new instances to self-register.
 
-#### 2. conductor-web: push relay integration
+#### 2. conductor server: push relay integration
 
-When a `push_relay` config block is present, conductor-web fires push events to the relay in addition to running local hooks.
+When a `push_relay` config block is present, the conductor server fires push events to the relay in addition to running local hooks.
 
 ```toml
 # ~/.conductor/config.toml
@@ -136,14 +136,14 @@ The iOS app sends its APNs token directly to the relay. There is no additional p
 
 Connecting a phone to a self-hosted conductor instance:
 
-1. User opens conductor-web Settings → "Add Mobile Device"
-2. conductor-web generates a short-lived pairing token (UUID, 10-minute TTL) and displays a QR code encoding:
+1. User opens the conductor server's Settings → "Add Mobile Device"
+2. The conductor server generates a short-lived pairing token (UUID, 10-minute TTL) and displays a QR code encoding:
    ```json
    { "instance_id": "<ulid>", "relay_url": "https://push.conductor.ai", "pairing_token": "<uuid>" }
    ```
 3. User scans QR code with conductor iOS app
-4. iOS app exchanges the pairing token for the `instance-id` (conductor-web validates the token) and registers its APNs device token with the relay
-5. conductor-web confirms pairing — device now appears in Settings under "Mobile Devices"
+4. iOS app exchanges the pairing token for the `instance-id` (the conductor server validates the token) and registers its APNs device token with the relay
+5. The conductor server confirms pairing — device now appears in Settings under "Mobile Devices"
 
 The pairing token is single-use and scoped to a short window, so no long-lived credentials are ever transferred via QR code.
 
@@ -173,7 +173,7 @@ Priority mapping (same as the ntfy hook):
 
 ---
 
-### conductor-web Integration
+### Conductor server integration
 
 ```rust
 // conductor-core/src/push_relay.rs
@@ -250,7 +250,7 @@ In practice, self-hosting the relay only makes sense for organizations building 
 | `[push_relay]` config block in conductor-core | Config struct + parse |
 | `fire_push_relay()` in notify.rs | ~50 lines |
 | APNs device token registration in iOS app | iOS SDK call + relay POST |
-| QR code pairing flow | conductor-web Settings page + iOS app |
+| QR code pairing flow | conductor server Settings page + iOS app |
 | `conductor://` deep link handling | iOS app URL scheme registration |
 | Deep link routing in iOS app | Per-event navigation |
 

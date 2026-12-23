@@ -1516,7 +1516,7 @@ fn downstream_conductor_ai() {
             "conductor-core",
             "conductor-cli",
             "conductor-tui",
-            "conductor-web"
+            "conductor-server"
         ]))
     );
     assert_eq!(c.templates, "conductor-core/templates");
@@ -1538,13 +1538,13 @@ fn downstream_conductor_ai() {
                 "conductor-core",
                 "conductor-cli",
                 "conductor-tui",
-                "conductor-web"
+                "conductor-server"
             ]
         ),]
     );
     // #4244: a pipeline-only change runs the listed tests, not the whole suites.
     let keys: Vec<&str> = c.path_tests.iter().map(|p| p.key.as_str()).collect();
-    assert_eq!(keys, vec![".conductor", "pipeline"]);
+    assert_eq!(keys, vec![".conductor", "pipeline", "conductor-server"]);
 }
 
 #[test]

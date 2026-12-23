@@ -6,14 +6,14 @@ Checks that come from CI: formatting, clippy, the workspace tests and workflow v
 
 ## Build
 
-- `cargo build --bin conductor`, and `cargo build --bin conductor-web` when `conductor-web/` changed.
-- Use `target/debug/conductor` and `target/debug/conductor-web` from this worktree. Never the installed `conductor` in `~/.cargo/bin`, and never `install-cli.sh`, `cargo install` or `conductor dev reinstall`.
+- `cargo build --bin conductor`. It holds the API server too (`conductor-server/`).
+- Use `target/debug/conductor` from this worktree. Never the installed `conductor` in `~/.cargo/bin`, and never `install-cli.sh`, `cargo install` or `conductor dev reinstall`.
 
 ## Exercise what the issue names
 
 - **CLI:** run the commands the issue names through `target/debug/conductor`.
 - **MCP tools:** start `target/debug/conductor mcp serve` and drive it over stdio with JSON-RPC (`initialize`, then `tools/call`), or use the CLI equivalent when there is one.
-- **Web:** start `target/debug/conductor-web` with `CONDUCTOR_PORT` set to a spare port (not 3000, and not a port already in use), hit the endpoints with `curl`, then kill it.
+- **API server:** start `target/debug/conductor server run` with `CONDUCTOR_PORT` set to a spare port (not 3000, and not a port already in use), hit the endpoints with `curl`, then kill it.
 - **Validation:** when workflow validation changed, run `target/debug/conductor workflow validate` with the branch binary.
 
 ## Data safety

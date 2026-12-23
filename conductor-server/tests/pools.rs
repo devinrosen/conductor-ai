@@ -13,11 +13,11 @@ use conductor_core::config::Config;
 use conductor_core::queue::pools::{open_pools, set_pool_size, ChangeWatcher, PoolOps};
 use conductor_core::test_helpers::open_test_db_file;
 use conductor_core::test_helpers::queue_fixture as fx;
-use conductor_web::checks::with_checks;
-use conductor_web::events::ConductorEvent;
-use conductor_web::fallback::app_router;
-use conductor_web::state::AppState;
-use conductor_web::{pool_assignments, pools};
+use conductor_server::checks::with_checks;
+use conductor_server::events::ConductorEvent;
+use conductor_server::fallback::app_router;
+use conductor_server::state::AppState;
+use conductor_server::{pool_assignments, pools};
 use http_body_util::BodyExt;
 use reqwest::{Method, StatusCode};
 use runkon_http::LiveUpdates;
@@ -271,7 +271,7 @@ async fn another_host_name_needs_web_hosts() {
     assert_eq!(body["code"], "foreign_host");
     assert_eq!(body["ids"], json!([]));
     let message = body["message"].as_str().unwrap();
-    for part in [TAILSCALE_HOST, "`[web] hosts`", "restart"] {
+    for part in [TAILSCALE_HOST, "`[server] hosts`", "restart"] {
         assert!(message.contains(part), "{part:?} in {message}");
     }
     assert_eq!(db.agent_places(), 1);
@@ -290,7 +290,7 @@ async fn another_host_name_needs_web_hosts() {
 }
 
 /// With `tailscale status --json` naming this machine, the pool routes answer under that name
-/// without a `[web] hosts` entry, and still refuse another one.
+/// without a `[server] hosts` entry, and still refuse another one.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_tailscale_name_needs_no_web_hosts() {
@@ -303,8 +303,8 @@ async fn the_tailscale_name_needs_no_web_hosts() {
     );
     std::fs::write(&stub, format!("#!/bin/sh\ncat <<'EOF'\n{status}\nEOF\n")).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let web = conductor_core::config::WebConfig::default();
-    let hosts = conductor_web::tailscale::accepted_hosts(&web, &stub).await;
+    let config = conductor_core::config::ServerConfig::default();
+    let hosts = conductor_server::tailscale::accepted_hosts(&config, &stub).await;
     assert_eq!(hosts, [TAILSCALE_HOST, "100.64.0.1"]);
 
     let db = Db::new();

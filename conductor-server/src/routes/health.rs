@@ -1,7 +1,7 @@
 use axum::Json;
 use serde::Serialize;
 
-/// The level of the web API, which the iPhone app compares against the minimum it needs.
+/// The level of the API, which the iPhone app compares against the minimum it needs.
 ///
 /// Bump it by one in the same PR as any change the app must know about: a new route it
 /// depends on, or a changed or removed response field or shape. An additive change the

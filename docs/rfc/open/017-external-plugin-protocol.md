@@ -274,7 +274,7 @@ run = "~/.conductor/hooks/ticket-sync-notify.sh"
 # Update an external dashboard when a repo is registered
 [[notify.hooks]]
 on = "repo.registered"
-url = "https://internal.corp/conductor-webhook"
+url = "https://internal.corp/hooks/conductor"
 headers = { "Authorization" = "$CORP_WEBHOOK_TOKEN" }
 ```
 

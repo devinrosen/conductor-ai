@@ -11,8 +11,8 @@ use conductor_core::config::Config;
 use conductor_core::queue::{self, GhMergeLookup, QueueState};
 use conductor_core::test_helpers::{insert_blocks_edge, insert_test_repo, make_ticket};
 use conductor_core::tickets::TicketSyncer;
-use conductor_web::fallback::app_router;
-use conductor_web::state::AppState;
+use conductor_server::fallback::app_router;
+use conductor_server::state::AppState;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 

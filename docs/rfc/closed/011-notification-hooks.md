@@ -137,7 +137,7 @@ All events include a common base set. Event-specific fields are additive.
 | `run_id` | string | ULID of the workflow or agent run |
 | `label` | string | Repo label / target |
 | `timestamp` | string | ISO 8601 |
-| `url` | string | Deep link into conductor-web (if running) |
+| `url` | string | Deep link into the conductor server (if running) |
 
 **`workflow_run.completed` / `workflow_run.failed`:**
 
@@ -327,7 +327,7 @@ Hooks are fire-and-forget (spawned threads). Failures are logged as warnings and
 **Crate dependencies removed:** `notify-rust`, `web-push`, `p256`, `hmac`, `sha2`, `base64` (from web crate).
 
 **What stays unchanged:**
-- In-app notification bell and panel in conductor-web (intrinsic to Conductor UX)
+- In-app notification bell and panel in the conductor server (intrinsic to Conductor UX)
 - `NotificationManager` and `notifications` SQLite table
 - `notification_log` deduplication table and logic
 - `NotificationSeverity` enum and in-app notification creation
@@ -455,5 +455,5 @@ Steps 1–4 land as a single PR. Steps 5–8 are a follow-on cleanup PR. Steps 9
 
 - Inbound webhooks / remote control (the Slack slash command handler)
 - Hook retries or backoff (user's script responsibility)
-- A hook editor UI in conductor-web
+- A hook editor UI in the conductor server
 - Any new notification channels — that's the point
