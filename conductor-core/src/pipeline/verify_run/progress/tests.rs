@@ -27,11 +27,7 @@ impl Sink {
 /// A reporter with the real intervals, its sink and the time it starts at.
 fn reporter() -> (Reporter, Sink, Instant) {
     let sink = Sink::default();
-    (
-        Reporter::new(Box::new(sink.clone())),
-        sink,
-        Instant::now(),
-    )
+    (Reporter::new(Box::new(sink.clone())), sink, Instant::now())
 }
 
 fn at(t0: Instant, millis: u64) -> Instant {
