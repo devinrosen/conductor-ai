@@ -21,7 +21,7 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore as _};
 use runkon_queue::{ResumeReason, RunResume, RunStart, RunnerStore as _};
 use rusqlite::{named_params, Connection};
 
-use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL, COMPUTE_POOL};
+use super::super::item::{merge_pool, AGENT_POOL, CHECK_POOL, COMPUTE_POOL, EXTERNAL_POOL};
 use super::super::pool_store::RunPoolStore;
 use super::super::run_loop::{self, Started};
 use super::super::{DriverReport, QueueDriver, QueueLauncher, RunRequest};
@@ -902,7 +902,11 @@ impl World {
     fn assert_pools_fit(&self) {
         let mut over = self.over.borrow_mut();
         for status in self.engines.pools.status(self.now.get()).unwrap() {
-            let capacity = usize::try_from(status.capacity).unwrap();
+            // An unlimited pool fits any number.
+            let Some(capacity) = status.capacity else {
+                continue;
+            };
+            let capacity = usize::try_from(capacity).unwrap();
             let taken = status.places.len();
             let allowed = over.get(&status.pool).copied().unwrap_or(capacity);
             assert!(taken <= capacity.max(allowed), "{status:?}");
@@ -1258,7 +1262,7 @@ fn two_at_once(for_: Option<&str>) -> (World, [String; 3], [String; 2]) {
 /// once both are done.
 fn assert_back_to_one(w: &World, ids: &[String; 3], runs: &[String; 2]) {
     w.settle();
-    assert_eq!(w.engines.pool(&agent_pool()).unwrap().capacity, 1);
+    assert_eq!(w.engines.pool(&agent_pool()).unwrap().capacity, Some(1));
     assert!(runs.iter().all(|run| w.engines.has_place(run)));
 
     w.engines.leave(&runs[0]);
@@ -1554,7 +1558,7 @@ fn a_third_verify_waits_for_a_compute_place() {
     assert!(!w.engines.enter_pool(&three, "verify", Some(&compute)));
     w.settle();
 
-    assert_eq!(w.engines.pool(&compute).unwrap().capacity, 2);
+    assert_eq!(w.engines.pool(&compute).unwrap().capacity, Some(2));
     let mut both = vec![one.clone(), two.clone()];
     both.sort();
     assert_eq!(sorted_holders(&w, &compute), both);
@@ -1655,6 +1659,60 @@ fn a_merge_that_waits_for_compute_goes_on_when_a_verify_ends() {
     w.engines.finish(&merge);
     w.settle();
     assert_eq!(w.item(&merges).state, QueueState::Merged);
+}
+
+/// Five runs wait on GitHub at once, each with a place in the `external` pool (#4274): it has no
+/// limit, so nobody waits for one. A merge there keeps its merge place.
+#[test]
+fn five_runs_hold_an_external_place_at_once() {
+    let w = World::new(5);
+    let external = PoolKey::new(EXTERNAL_POOL);
+    let ids = ["1", "2", "3", "4", "5"].map(|n| w.add(n));
+    w.settle();
+    let mut runs = ids.each_ref().map(|id| w.run_of(id));
+    for run in &runs {
+        let entered = w
+            .engines
+            .enter_pool(run, "wait-for-pr-checks", Some(&external));
+        assert!(entered, "{run}");
+    }
+    w.settle();
+
+    let status = w.engines.pool(&external).unwrap();
+    assert!(status.external && status.waiters.is_empty(), "{status:?}");
+    assert_eq!(status.capacity, None);
+    runs.sort();
+    assert_eq!(sorted_holders(&w, &external), runs);
+    assert_eq!(w.engines.holders(&agent_pool()), Vec::<String>::new());
+    let says = |id: &str| crate::queue::display::waits_on(&w.entry(id));
+    for id in &ids {
+        assert!(w.engines.is_live(&w.run_of(id)));
+        let text = says(id);
+        assert_eq!(
+            text.as_deref(),
+            Some("waiting on GitHub: wait-for-pr-checks")
+        );
+    }
+
+    let merges = &ids[0];
+    w.finish_run(merges);
+    w.settle();
+    let merge = w.merge_run_of(merges);
+    assert!(w
+        .engines
+        .enter_pool(&merge, "wait-for-merged-checks", Some(&external)));
+    w.settle();
+    let lane = merge_pool("alpha", "main");
+    assert_eq!(w.engines.holders(&lane), [merges.as_str()]);
+    assert_eq!(w.engines.holders(&external).len(), 5);
+    let text = says(merges);
+    assert_eq!(
+        text.as_deref(),
+        Some("waiting on GitHub: wait-for-merged-checks")
+    );
+    w.engines.finish(&merge);
+    w.settle();
+    assert_eq!(w.item(merges).state, QueueState::Merged);
 }
 
 /// A run started by hand neither waits for a slot nor takes one, also when the runner resumes it.

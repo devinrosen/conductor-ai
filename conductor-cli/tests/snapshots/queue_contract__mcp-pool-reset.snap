@@ -6,6 +6,7 @@
         {
           "capacity": 2,
           "default_capacity": 2,
+          "external": false,
           "holders": [
             {
               "holder": {
@@ -26,6 +27,7 @@
             "id": "agent",
             "key": "agent"
           },
+          "unlimited": false,
           "waiters": [
             {
               "holder": {

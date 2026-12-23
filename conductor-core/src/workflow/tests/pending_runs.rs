@@ -564,6 +564,33 @@ fn a_wait_for_an_agent_place_is_one_pool_wait_and_not_working_time() {
     assert!((minute..30 * minute).contains(&active), "{active} ms");
 }
 
+/// A step in the `external` pool (#4274) runs at once, and runkon records its time as one wait on
+/// an outside source. Nobody sized the pool.
+#[test]
+fn a_step_in_the_external_pool_is_one_external_wait() {
+    let e = env();
+    verify_in_a_pool(&e, e.ws.path());
+    std::fs::write(
+        e.ws.path().join(crate::pipeline::pin::PIN_FILE),
+        "[resources]\nverify = \"external\"\n",
+    )
+    .unwrap();
+    std::fs::write(e.ws.path().join("go"), "").unwrap();
+    let run_id = create_pending_run(&params(&e, VERIFY_STEP)).unwrap();
+    let store = SqlitePoolStore::open(&e.db_path, Vec::new()).unwrap();
+    store.migrate().unwrap();
+
+    let waits = drive_pending_run(&pending(&e, &run_id, Some(PoolKey::new("agent")))).unwrap();
+    assert!(waits.expect("the run is driven").suspended.is_none());
+    assert_eq!(verifies_started(&e), 1);
+    let external = ("external".to_string(), "external".to_string(), true);
+    assert_eq!(waits_of(&e, &run_id), [external]);
+    let status = store.status(Utc::now()).unwrap();
+    let pool = status.iter().find(|s| s.pool.as_str() == "external");
+    let pool = pool.expect("the run recorded the pool");
+    assert!(pool.external && pool.places.is_empty(), "{pool:?}");
+}
+
 /// The snapshot of a run has the pool, and is the definition as it is without `[resources]`.
 #[test]
 fn only_a_repo_with_resources_gets_another_definition_snapshot() {

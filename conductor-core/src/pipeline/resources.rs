@@ -15,6 +15,9 @@
 //! The pipeline base's CPU-heavy script steps ([`BASE_COMPUTE_STEPS`]) take a place in the
 //! `compute` pool by default (#4189). Those defaults sit below the repo's `[resources]`, which sit
 //! below a workflow file's own `resource`: [`effective_step_resources`].
+//!
+//! Its steps that wait for GitHub's CI ([`BASE_EXTERNAL_STEPS`]) take a place in the `external`
+//! pool the same way (#4274). That pool has no limit: it shows who waits on what.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -25,7 +28,9 @@ use runkon_pool::PoolKey;
 use super::pin::{read_pipeline_toml, PIN_FILE};
 use super::resolve::layered_pipeline_setting;
 use crate::error::Result;
-use crate::queue::runkon::item::{is_reserved_pool, pool_name_problem, AGENT_POOL, COMPUTE_POOL};
+use crate::queue::runkon::item::{
+    is_reserved_pool, pool_name_problem, AGENT_POOL, COMPUTE_POOL, EXTERNAL_POOL,
+};
 
 /// The pipeline base's CPU-heavy script steps: builds, lints and test suites. Each takes a place
 /// in the `compute` pool unless the repo's `[resources]` or the workflow file names another
@@ -50,9 +55,30 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "resolved-suites",
 ];
 
+/// The pipeline base's script steps that only wait for CI checks on GitHub. Each takes a place in
+/// the `external` pool unless the repo's `[resources]` or the workflow file names another
+/// ([`effective_step_resources`]).
+///
+/// `recheck-after-checks` isn't one: it runs with `WAIT_FOR_CHECKS=false` and doesn't wait.
+pub const BASE_EXTERNAL_STEPS: &[&str] = &[
+    // merge-prepared.wf
+    "wait-for-merged-checks",
+    "wait-for-refused-checks",
+    // prepare-merge.wf
+    "wait-for-pr-checks",
+    "wait-for-pending-checks",
+    "wait-for-device-checks",
+    "wait-for-fix-checks",
+    "wait-for-note-fix-checks",
+    "wait-for-rereview-checks",
+    "wait-for-start-conflict-checks",
+    // release.wf
+    "wait-for-release-checks",
+];
+
 /// Refuse an empty step name and a pool that a step can't name. `agent` may be named, for a
-/// script that must not run beside an agent; the queue's other pools belong to its phases. The
-/// caller adds the file to the error.
+/// script that must not run beside an agent, and `external`, for one that waits on something
+/// outside; the queue's other pools belong to its phases. The caller adds the file to the error.
 pub(super) fn validate_resources(
     resources: &BTreeMap<String, String>,
 ) -> std::result::Result<(), String> {
@@ -62,7 +88,9 @@ pub(super) fn validate_resources(
         }
         let problem = if pool.contains("{{") {
             Some("has a `{{variable}}`: name one pool")
-        } else if pool != AGENT_POOL && is_reserved_pool(&PoolKey::new(pool.as_str())) {
+        } else if ![AGENT_POOL, EXTERNAL_POOL].contains(&pool.as_str())
+            && is_reserved_pool(&PoolKey::new(pool.as_str()))
+        {
             Some("is the queue's own pool, which a step can't take a place in")
         } else {
             pool_name_problem(pool)
@@ -84,8 +112,8 @@ pub fn step_resources(working_dir: &Path, repo_path: &Path) -> Result<BTreeMap<S
 }
 
 /// The pools a run's script steps take a place in, by step name: the base defaults
-/// ([`BASE_COMPUTE_STEPS`] in `compute`), with the repo's `[resources]` ([`step_resources`]) over
-/// them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
+/// ([`BASE_COMPUTE_STEPS`] in `compute`, [`BASE_EXTERNAL_STEPS`] in `external`), with the repo's
+/// `[resources]` ([`step_resources`]) over them. A workflow file's own `resource` still wins, in [`apply_step_resources`]. An invalid
 /// `pipeline.toml` is an error.
 pub fn effective_step_resources(
     working_dir: &Path,
@@ -96,11 +124,14 @@ pub fn effective_step_resources(
     Ok(resources)
 }
 
-/// [`BASE_COMPUTE_STEPS`], each in the `compute` pool.
+/// [`BASE_COMPUTE_STEPS`], each in the `compute` pool, and [`BASE_EXTERNAL_STEPS`], each in the
+/// `external` one.
 fn base_step_resources() -> BTreeMap<String, String> {
-    BASE_COMPUTE_STEPS
-        .iter()
-        .map(|step| (step.to_string(), COMPUTE_POOL.to_string()))
+    let compute = BASE_COMPUTE_STEPS.iter().map(|step| (step, COMPUTE_POOL));
+    let external = BASE_EXTERNAL_STEPS.iter().map(|step| (step, EXTERNAL_POOL));
+    compute
+        .chain(external)
+        .map(|(step, pool)| (step.to_string(), pool.to_string()))
         .collect()
 }
 
@@ -368,9 +399,15 @@ mod tests {
         let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let effective = || effective_step_resources(wt.path(), repo.path()).unwrap();
         let defaults = effective();
-        assert_eq!(defaults.len(), BASE_COMPUTE_STEPS.len());
+        assert_eq!(
+            defaults.len(),
+            BASE_COMPUTE_STEPS.len() + BASE_EXTERNAL_STEPS.len()
+        );
         for step in BASE_COMPUTE_STEPS {
             assert_eq!(defaults[*step], COMPUTE_POOL, "{step}");
+        }
+        for step in BASE_EXTERNAL_STEPS {
+            assert_eq!(defaults[*step], EXTERNAL_POOL, "{step}");
         }
 
         // The repo's own table wins over a default and adds its own names.
@@ -399,9 +436,64 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_moves_a_checks_wait_and_maps_its_own_step_to_external() {
+        let (repo, wt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_fixture(
+            repo.path(),
+            PIN_FILE,
+            "[resources]\nwait-for-pr-checks = \"board\"\nmy-deploy-wait = \"external\"\n",
+        );
+        let table = effective_step_resources(wt.path(), repo.path()).unwrap();
+        assert_eq!(table["wait-for-pr-checks"], "board");
+        assert_eq!(table["my-deploy-wait"], EXTERNAL_POOL);
+        assert_eq!(table["wait-for-merged-checks"], EXTERNAL_POOL);
+
+        // And a workflow file's own `resource` wins over both.
+        let mut def = def(
+            "script wait-for-merged-checks { run = \"w.sh\" resource = \"x\" }\n \
+             script my-deploy-wait { run = \"d.sh\" }",
+        );
+        apply_step_resources(&mut def, &table);
+        assert_eq!(
+            pools(&def.body),
+            [
+                ("wait-for-merged-checks".to_string(), Some("x".to_string())),
+                (
+                    "my-deploy-wait".to_string(),
+                    Some(EXTERNAL_POOL.to_string())
+                ),
+            ]
+        );
+    }
+
+    /// A new checks wait in the base has to be added to the list, and one that goes, removed.
+    #[test]
+    fn the_external_steps_are_the_checks_waits_of_the_base_workflows() {
+        let dir = format!("{}/../.conductor/workflows", env!("CARGO_MANIFEST_DIR"));
+        let mut names = StepNames::default();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "wf") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                let name = path.display().to_string();
+                names.add(&runkon_flow::dsl::parse_workflow_str(&src, &name).unwrap());
+            }
+        }
+        let waits: BTreeSet<&str> = names
+            .scripts
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("wait-for-") && name.ends_with("-checks"))
+            .collect();
+        let listed: BTreeSet<&str> = BASE_EXTERNAL_STEPS.iter().copied().collect();
+        assert_eq!(listed, waits);
+        assert_eq!(listed.len(), BASE_EXTERNAL_STEPS.len(), "each once");
+    }
+
+    #[test]
     fn bad_names_are_refused() {
         let check = |step: &str, pool: &str| validate_resources(&table(&[(step, pool)]));
-        for ok in ["simulator", "agent", "ios:simulator"] {
+        for ok in ["simulator", "agent", "external", "ios:simulator"] {
             check("verify", ok).unwrap();
         }
         for bad in [
@@ -413,6 +505,7 @@ mod tests {
             "merge",
             "merge:r/main",
             "agent:x",
+            "external:x",
         ] {
             let e = check("verify", bad).unwrap_err();
             assert!(e.contains("[resources] verify"), "{bad}: {e}");
