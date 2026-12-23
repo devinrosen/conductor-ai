@@ -243,8 +243,9 @@ behaves as before.
 `run = ".conductor/scripts/verify"`. The base's files keep their names (`verify.sh`). In each
 layer a script named this way is the file `verify` when there is one, otherwise the one file
 `verify.<ending>` whose ending is a script ending (`sh`, `bash`, `py`, `rb`, `js`, `ts` and
-the rest of runkon's `SCRIPT_ENDINGS`), so backups and data files (`verify.sh.bak`,
-`verify.md`) never match. The first layer with a match wins, so a repo's `verify.py` replaces
+the rest of runkon's `SCRIPT_ENDINGS`, plus the ones the repo adds with
+[`[scripts] extensions`](#more-script-extensions-scripts-extensions)), so backups and data files
+(`verify.sh.bak`, `verify.md`) never match. The first layer with a match wins, so a repo's `verify.py` replaces
 the base's `verify.sh`. Its first line picks the interpreter and it needs its executable bit,
 like any script step.
 
@@ -733,6 +734,42 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
   and no `min_conductor` raise is needed.
 - **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
   repo without those steps gets no warning for the defaults.
+
+## More script extensions: `[scripts] extensions`
+
+A repo can override a base script in any language on runkon's list of script endings (*Scripts in any
+language* in [Layered resolution](#layered-resolution)). A repo that uses another language adds its
+extension (#4162):
+
+```toml
+# .conductor/pipeline.toml
+[scripts]
+extensions = ["kts"]
+```
+
+The repo's `pr-body.kts` then replaces the base's `pr-body.sh`, both for a workflow's
+`run = ".conductor/scripts/pr-body"` and for a script that runs `lib_path pr-body`. Its first line
+picks the interpreter and it needs its executable bit, like any script step.
+
+- **It only adds.** The default list always applies, and the key can't remove from it. The list stays
+  an allowlist so that a stray file, such as the `verify.sh-E` that `sed -i -E` leaves behind on
+  macOS, never counts as a script.
+- **What an extension looks like.** Without its dot (`kts`, not `.kts`), and only ASCII letters, digits,
+  `_` and `-`. Case doesn't matter, and one that is on the default list already is accepted. Any other
+  value is refused with an error that names it, as an invalid `pipeline.toml` is.
+- **Where it applies.** Runs, `conductor workflow validate` (the detect script of
+  `[[review.reviewers]]` included), `conductor pipeline drift` and `bump`, the run's recorded
+  overrides, and `lib_path`. Two files for one script in one layer are an error, also when one has an
+  added extension.
+- **Which file.** The worktree's `pipeline.toml` when it has one, else the repo's, as for `[models]`.
+- **When it is read.** When a run, a child run or a resume starts. A key that a run's own step adds
+  applies to child runs started after it and to a resume, not to later steps of that same run. An
+  invalid file refuses the start, the child run or the resume.
+- **Script steps get the whole list** in `RUNKON_SCRIPT_EXTENSIONS`, separated by spaces. A script run
+  by hand, or a repo's own fixture test, uses the default list unless it sets the variable.
+- A `pipeline.toml` with only a `[scripts]` table (no `base`) is allowed.
+- It needs conductor 0.43.0 or later: older binaries refuse a `pipeline.toml` with a `[scripts]`
+  table, so upgrade every installed binary before committing one. No base script depends on it.
 
 ## Review delivery
 
@@ -1569,8 +1606,10 @@ names both, and the first folder with a match wins. A NAME with an ending (`lib-
 `pr-body.sh`) is found by that exact name. When a base script looks up a name without an
 ending, the repo's folder is searched before the base script's own, so a repo's `pr-body.py`
 (or `pr-body.sh`) replaces the base's `pr-body.sh` for every base script that runs it, as it
-does for a `run` step. `lib_path`'s list of endings is a copy of
-runkon's `SCRIPT_ENDINGS`.
+does for a `run` step. The script endings are the run's, which `lib_path` reads from
+`$RUNKON_SCRIPT_EXTENSIONS`: runkon's `SCRIPT_ENDINGS` plus the repo's
+[`[scripts] extensions`](#more-script-extensions-scripts-extensions). When the variable is unset (an
+older engine, or a script run by hand) it uses its own copy of `SCRIPT_ENDINGS`.
 
 A repo override of a script then needs no copies of the libraries it loads: use the same
 bootstrap and `lib_path`. A library the repo does keep overrides the base's only for scripts
