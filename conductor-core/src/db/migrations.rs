@@ -5588,7 +5588,10 @@ mod tests {
         let runkon = Connection::open_in_memory().unwrap();
         runkon_flow::create_canonical_schema(&runkon).unwrap();
         assert_eq!(columns_of(conn, TABLE), columns_of(&runkon, TABLE));
-        assert_eq!(foreign_keys_of(conn, TABLE), foreign_keys_of(&runkon, TABLE));
+        assert_eq!(
+            foreign_keys_of(conn, TABLE),
+            foreign_keys_of(&runkon, TABLE)
+        );
         assert_eq!(indexes_of(conn, TABLE), indexes_of(&runkon, TABLE));
         assert_eq!(count(conn, FLOW_VERSION), count(&runkon, FLOW_VERSION));
         let recorded = |conn: &Connection| -> String {
