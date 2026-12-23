@@ -479,10 +479,7 @@ impl ActiveStepPools {
                     conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
                         .map(|line| format!(", progress: {line}"))
                         .unwrap_or_default();
-                format!(
-                    "active_step: {} (pool: {pool}{progress})\n",
-                    step.step_name
-                )
+                format!("active_step: {} (pool: {pool}{progress})\n", step.step_name)
             })
             .collect()
     }
@@ -670,8 +667,7 @@ fn format_run_detail(
             let pool = step_pool_name(conn, pools.as_ref(), step);
             out.push_str(&format!("    pool: {pool}\n"));
         }
-        if let Some(line) =
-            conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
+        if let Some(line) = conductor_core::workflow::script_progress_line(step, chrono::Utc::now())
         {
             out.push_str(&format!("    progress: {line}\n"));
         }

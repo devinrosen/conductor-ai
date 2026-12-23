@@ -71,8 +71,12 @@ pub(crate) fn progress_line_with_clock(
     last_output_at: Option<&str>,
 ) -> Option<String> {
     let text = progress_text(progress);
-    let at = output_time(last_output_at)
-        .map(|at| format!("last output {}", at.with_timezone(&Local).format("%H:%M:%S")));
+    let at = output_time(last_output_at).map(|at| {
+        format!(
+            "last output {}",
+            at.with_timezone(&Local).format("%H:%M:%S")
+        )
+    });
     (!text.is_empty()).then(|| with_note(text, at))
 }
 
@@ -160,7 +164,10 @@ mod tests {
     #[test]
     fn each_shape_of_progress_has_its_text() {
         for (reported, text) in [
-            (progress("UI tests", Some(43), Some(74)), "UI tests · 43 of 74"),
+            (
+                progress("UI tests", Some(43), Some(74)),
+                "UI tests · 43 of 74",
+            ),
             (progress("UI tests", Some(43), None), "UI tests · 43 done"),
             (progress("UI tests", None, Some(74)), "UI tests"),
             (progress("UI tests", None, None), "UI tests"),

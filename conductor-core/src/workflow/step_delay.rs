@@ -1299,7 +1299,10 @@ mod tests {
         let delay = f.delay();
         assert_eq!(delay.level, DelayLevel::Stalled);
         let change = delay.last_change.unwrap();
-        assert_eq!((change.kind, change.age_ms), (ChangeKind::Output, min(14.0)));
+        assert_eq!(
+            (change.kind, change.age_ms),
+            (ChangeKind::Output, min(14.0))
+        );
         assert_eq!(
             delay.describe(),
             "verify 60 min, limit 45 min (the default; 0 runs in all repos, under 20), no output \

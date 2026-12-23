@@ -178,7 +178,10 @@ mod tests {
                         ..
                     } => {
                         assert_eq!((run_id.as_str(), step_name.as_str()), ("run1", "verify"));
-                        assert_eq!((progress.doing.as_str(), progress.total), ("UI tests", Some(74)));
+                        assert_eq!(
+                            (progress.doing.as_str(), progress.total),
+                            ("UI tests", Some(74))
+                        );
                         (step_id, progress.done.unwrap())
                     }
                     other => panic!("unexpected event {other:?}"),

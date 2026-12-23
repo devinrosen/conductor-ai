@@ -33,7 +33,9 @@ const REPORTER: &str = r#"workflow reporter {
 /// Reports 43 of 74, then 44 once the file `go` is there, and goes on until it is killed.
 fn report_script(pid: &Path, go: &Path) -> String {
     let line = |done: u32| {
-        format!("echo '<<<PROGRESS>>> {{\"doing\": \"UI tests\", \"done\": {done}, \"total\": 74}}'")
+        format!(
+            "echo '<<<PROGRESS>>> {{\"doing\": \"UI tests\", \"done\": {done}, \"total\": 74}}'"
+        )
     };
     format!(
         "#!/bin/sh\necho $$ > '{}'\n{}\nwhile [ ! -e '{}' ]; do sleep 0.1; done\n{}\nsleep 600\n",
@@ -109,8 +111,8 @@ fn a_scripts_progress_is_the_same_everywhere_and_a_change_sends_an_event() {
     let line = "progress: UI tests · 43 of 74 (last output ";
     let text = run_show(home.path(), &run_id, &[]);
     assert!(text.contains(line), "{text}");
-    let reply = Mcp::start(conductor_cmd(home.path()))
-        .call("conductor_get_run", json!({"run_id": run_id}));
+    let reply =
+        Mcp::start(conductor_cmd(home.path())).call("conductor_get_run", json!({"run_id": run_id}));
     let text = reply["content"][0].as_str().unwrap();
     assert!(text.contains(line), "{text}");
 
