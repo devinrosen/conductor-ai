@@ -339,8 +339,10 @@ assert_stderr_contains "FLOW_STOP: release: scripts/release/bump.sh 0.32.0 refus
 # The real bump.sh, since the stop reason depends on it keeping every entry on one `error:` line.
 case_begin "release-bump: unpublished crates stop the run, with every entry in the stop reason"
 new_repo
-mkdir -p scripts/release a/src plugin/.claude-plugin pipeline .cargo
+mkdir -p scripts/release .conductor/scripts a/src plugin/.claude-plugin pipeline .cargo
 cp "$REPO_ROOT/scripts/release/bump.sh" scripts/release/bump.sh
+# bump.sh sources the version lib from the checkout it sits in.
+cp "$REPO_ROOT/.conductor/scripts/lib-version.sh" .conductor/scripts/lib-version.sh
 GIT_URL=https://example.invalid/runkon
 printf '[workspace]\nmembers = ["a"]\nresolver = "2"\n\n[workspace.package]\nversion = "0.31.0"\n\n[patch.crates-io]\np1 = { git = "%s" }\n' "$GIT_URL" > Cargo.toml
 printf '[patch.crates-io]\np2 = { git = "%s" }\n' "$GIT_URL" > .cargo/config.toml

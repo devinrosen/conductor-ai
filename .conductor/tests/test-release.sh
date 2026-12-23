@@ -355,6 +355,28 @@ assert_stderr_contains "not a release/<version> branch"
 ready VERSION=1.2.3
 assert_exit 0
 
+case_begin "check-release-ready: a pre-release branch is accepted, its suffix kept (#4294)"
+for v in 0.24.0-alpha 1.2.3-rc.1 1.2; do
+  new_release "release/$v"
+  ready BASE_BRANCH="release/$v"
+  assert_exit 0
+  assert_jq ".release_version == \"$v\" and .release_branch == \"release/$v\" and .release_milestone == \"$v\""
+done
+new_release release/0.24.0-alpha
+ready BASE_BRANCH=release/0.24.0-alpha VERSION=0.24.0-alpha
+assert_exit 0
+ready BASE_BRANCH=release/0.24.0-alpha VERSION=0.24.0
+assert_exit 1
+assert_stderr_contains "the version input 0.24.0 doesn't match the release branch release/0.24.0-alpha"
+
+case_begin "check-release-ready: an empty suffix, build metadata or no version refuses (#4294)"
+new_release release/1.2.3
+for b in release/0.24.0- release/0.24.0+build release/alpha; do
+  ready BASE_BRANCH="$b"
+  assert_exit 1
+  assert_stderr_contains "the release branch '$b' doesn't end in a version (X.Y, X.Y.Z or X.Y.Z-<pre-release>)"
+done
+
 case_begin "check-release-ready: every reason is reported at once"
 new_release release/1.2.3
 echo '[{"number": 5, "title": "Open"}]' > "$STUB/open_issues.json"
@@ -544,6 +566,14 @@ digest=$(cat "$(flow_output | jq -r '.release_changes_file')")
 case "$digest" in *"From the release PR #3 (release: 1.2.2)"*"old notes"*) ;; *) fail "no previous PR body: $digest" ;; esac
 case "$digest" in *"No tests ran: this repo has no \`hook-release-test\`."*) ;; *) fail "no no-tests line: $digest" ;; esac
 
+case_begin "fetch-release-changes: a pre-release version keeps its suffix in the header and file names (#4294)"
+new_release release/0.24.0-alpha
+run_script fetch-release-changes.sh RELEASE_BRANCH=release/0.24.0-alpha DEFAULT_BRANCH=main VERSION=0.24.0-alpha \
+  REPO=o/r PRIOR_CONTEXTS='[]' PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB"
+assert_exit 0
+assert_jq '(.release_changes_file | endswith("release-changes-0.24.0-alpha.md")) and (.release_notes_file | endswith("release-notes-0.24.0-alpha.md"))'
+assert_eq "# Changes in 0.24.0-alpha" "$(head -1 "$(flow_output | jq -r '.release_changes_file')")" "digest header"
+
 # ---------------------------------------------------------------- open-release-pr.sh
 
 open_pr() { # [ENV=VAL...]
@@ -623,6 +653,20 @@ assert_stderr_contains 'Merge with "Squash and merge"'
 open_pr NOTES_FILE=
 assert_exit 1
 assert_stderr_contains "no release notes"
+
+case_begin "open-release-pr: a pre-release version keeps its suffix in the title (#4294)"
+new_release release/0.24.0-alpha
+NOTES_ALPHA=$(scratch_dir)/notes.md
+printf 'runkon 0.24.0-alpha does things.\n' > "$NOTES_ALPHA"
+HEAD_SHA=$(git rev-parse HEAD)
+echo "{\"number\": 91, \"url\": \"https://github.com/o/r/pull/91\", \"headRefOid\": \"$HEAD_SHA\"}" > "$STUB/created_pr.json"
+open_pr NOTES_FILE="$NOTES_ALPHA" RELEASE_BRANCH=release/0.24.0-alpha VERSION=0.24.0-alpha
+assert_exit 0
+assert_marker release_pr_created
+case "$(cat "$STUB/created")" in
+  *"--title release: 0.24.0-alpha"*"base=main head=release/0.24.0-alpha"*) ;;
+  *) fail "pr create args: $(cat "$STUB/created")" ;;
+esac
 
 # ---------------------------------------------------------------- release-gate-prompt.sh
 

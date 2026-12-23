@@ -478,7 +478,7 @@ fn a_usage_refusal_holds_the_merge_and_leaves_the_item_approved() {
 
 impl Fixture {
     /// What `queue status` says item `n` waits on. It reads another connection than the runner's.
-    fn shown_wait(&self, n: usize) -> Option<Wait> {
+    pub(super) fn shown_wait(&self, n: usize) -> Option<Wait> {
         let id = self.item(n).id;
         let entries = snapshot(&self.conn, &self.config).unwrap();
         entries.into_iter().find(|e| e.item.id == id).unwrap().wait

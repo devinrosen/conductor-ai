@@ -6,7 +6,8 @@
 # chore-release-X.Y.Z --from release/X.Y.Z`), so BASE_BRANCH ({{feature_base_branch}}) is the
 # release branch. The checks, in order:
 #   1. BASE_BRANCH is release/<version>; VERSION, when given, equals that suffix. A version is
-#      X.Y or X.Y.Z (digits).
+#      X.Y, X.Y.Z or X.Y.Z-<pre-release> (0.24.0-alpha, 1.2.3-rc.1; no +build metadata), as
+#      lib-version.sh's release_version_valid checks (#4294). The suffix is kept everywhere.
 #   2. The milestone queue has no item of this repo (REPO_SLUG) on the release branch in any
 #      state but merged, closed or cancelled: one not merged yet would be left out of the
 #      release, and one in flight would race the release commit. Items of other repos and other
@@ -46,6 +47,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-release-config.sh)"
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)"
+# shellcheck source=lib-version.sh
+source "$(lib_path lib-version.sh)"
 
 refuse() { printf 'FLOW_STOP: release not ready: %s\n' "$(release_flat "$*")" >&2; exit 1; }
 fail() { printf 'release: %s\n' "$(release_flat "$*")" >&2; exit 1; }
@@ -72,8 +75,8 @@ case "${BASE_BRANCH}" in
   release/*) BRANCH_VERSION="${BASE_BRANCH#release/}" ;;
   *) refuse "the run's base branch is '${BASE_BRANCH:-unknown}', not a release/<version> branch; run it in a worktree made with --from release/<version>" ;;
 esac
-[[ "${BRANCH_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] \
-  || refuse "the release branch '${BASE_BRANCH}' doesn't end in a version (X.Y or X.Y.Z)"
+release_version_valid "${BRANCH_VERSION}" \
+  || refuse "the release branch '${BASE_BRANCH}' doesn't end in a version (X.Y, X.Y.Z or X.Y.Z-<pre-release>)"
 if [ -n "${VERSION}" ] && [ "${VERSION}" != "${BRANCH_VERSION}" ]; then
   refuse "the version input ${VERSION} doesn't match the release branch ${BASE_BRANCH}"
 fi

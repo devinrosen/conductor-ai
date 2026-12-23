@@ -352,8 +352,9 @@ pub fn plan(check: Option<CheckState>) -> Vec<PhaseName> {
         .expect("the check phase exists and is optional")
 }
 
-/// The size of each pool: one check at a time, `max_concurrent` ticket runs, one merge at a
-/// time per repo and base branch, the `compute` pool, and what `[queue.pools]` says.
+/// The size of each pool: one place for the checks unless it is set live, `max_concurrent`
+/// ticket runs, one merge at a time per repo and base branch, the `compute` pool, and what
+/// `[queue.pools]` says.
 pub fn pool_specs(config: &QueueConfig) -> Vec<PoolSpec> {
     let compute = PoolKey::new(COMPUTE_POOL);
     let mut specs = vec![
