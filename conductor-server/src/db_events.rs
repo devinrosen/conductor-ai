@@ -2,7 +2,7 @@
 //!
 //! Feedback requests and gate steps are written to SQLite by other processes (headless agents,
 //! MCP tools, the workflow engine, the session hook) and never reach the in-process
-//! [`EventBus`](crate::events::EventBus). The web server polls the database and emits the
+//! [`EventBus`](crate::events::EventBus). The server polls the database and emits the
 //! matching bus events, which drive SSE. The same tick fires the
 //! `feedback.requested` and `gate.waiting` hooks, through the notifier the TUI also uses.
 //!
@@ -119,7 +119,7 @@ pub fn poll_pending(
 
 impl DbEventDetector {
     /// List the pending items and return their new events. A test convenience over
-    /// [`Self::poll_items`]; the web loop calls [`poll_pending`], which also fires hooks.
+    /// [`Self::poll_items`]; the server loop calls [`poll_pending`], which also fires hooks.
     #[cfg(test)]
     pub fn poll(&mut self, conn: &Connection, now: DateTime<Utc>) -> Result<Vec<ConductorEvent>> {
         let p = list_pending(conn)?;
@@ -478,7 +478,7 @@ mod tests {
         cfg
     }
 
-    /// One tick of the web loop with fresh state, as after a start.
+    /// One tick of the server loop with fresh state, as after a start.
     fn tick(conn: &Connection, cfg: &conductor_core::config::Config) -> Vec<ConductorEvent> {
         poll_pending(
             &mut DbEventDetector::default(),

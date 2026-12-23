@@ -1,3 +1,6 @@
+//! The API server behind the iPhone app: the `/api` routes and live events. `conductor server
+//! run` runs it ([`server::run`]).
+
 pub mod api_docs;
 pub mod auth;
 pub mod checks;
@@ -11,6 +14,7 @@ pub mod origin;
 pub mod pool_assignments;
 pub mod pools;
 pub mod routes;
+pub mod server;
 pub mod state;
 pub mod tailscale;
 

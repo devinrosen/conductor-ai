@@ -69,7 +69,7 @@ Which binaries fire which notification functions, which call `HookRunner::fire_w
 ```mermaid
 graph LR
     TUI["conductor-tui\n(background poll thread)"]
-    WEB["conductor-web\n(tokio background task)"]
+    WEB["conductor server run\n(tokio background task)"]
     CLI["conductor-cli\n(management + worktree commands)"]
 
     FWN["fire_workflow_notification()"]
@@ -265,8 +265,8 @@ erDiagram
 **Write sequence:**
 
 1. `notification_log` — written via `INSERT OR IGNORE` inside `SqliteDedupStore::try_claim`. Composite PK `(entity_id, event_type)` is the cross-process lock. If a row already exists for `(run_id, "workflow_run.completed")`, the second caller's insert returns 0 rows and `fire_with_dedup` skips hook execution entirely.
-2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so the TUI and conductor-web can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
-3. conductor-web's live events (SSE) claim their own `web_event.*` event types, so hooks and live events never suppress each other.
+2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so the TUI and the server can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
+3. The server's live events (SSE) claim their own `web_event.*` event types, so hooks and live events never suppress each other.
 
 **Indexes** (migration `046_notifications.sql`):
 - `idx_notification_log` on `notification_log(entity_id, event_type)` — dedup lookup
@@ -696,7 +696,7 @@ delay_secs = 30     # default; 0 fires immediately
 
 ---
 
-`feedback.requested` and `gate.waiting` hooks fire from the TUI and conductor-web poll loops, whether or not `[notifications] enabled` is set. Either one is enough; with both running, each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
+`feedback.requested` and `gate.waiting` hooks fire from the TUI and server poll loops, whether or not `[notifications] enabled` is set. Either one is enough; with both running, each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
 
 `gate.waiting` covers only the gates that wait for a person: a `human_approval` or `human_review` gate that is waiting, unanswered, in a run that hasn't ended, including the runs of queue items (#3928). The wait model behind `conductor needs-you` uses the same test. A `pr_checks`, `pr_approval` or quality gate waits on a resource and sends no `gate.waiting`, so the legacy `[notifications.workflows]` keys `on_gate_ci` and `on_gate_pr_review` no longer affect it. The title names what the person is asked (`Conductor — Gate Waiting: Plan decisions`), and the `kind` and `asks` fields carry it.
 

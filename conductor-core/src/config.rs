@@ -119,7 +119,7 @@ pub struct NotificationConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows: Option<WorkflowNotificationConfig>,
     /// Base URL used to build deep links in notification events (e.g.
-    /// `https://conductor.myhost.ts.net`). conductor-web serves no pages, so set it
+    /// `https://conductor.myhost.ts.net`). conductor's API server serves no pages, so set it
     /// only when something else answers these links. Trailing slash is trimmed
     /// automatically. When set, workflow completion/failure notifications include a
     /// `url` field of the form `{web_url}/repos/{repo_id}/worktrees/{worktree_id}/workflows/runs/{run_id}`.
@@ -417,9 +417,9 @@ pub struct Config {
     /// `[queue]`: the milestone queue runner (#3495).
     #[serde(default)]
     pub queue: QueueConfig,
-    /// `[web]`: the web API server, `conductor-web`.
+    /// `[server]`: the API server, `conductor server run`.
     #[serde(default)]
-    pub web: WebConfig,
+    pub server: ServerConfig,
     /// Named runtime configurations for non-Claude agent runtimes (RFC 007).
     /// The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -430,15 +430,16 @@ pub struct Config {
     pub repos: HashMap<String, RepoUserSettings>,
 }
 
-/// `[web]` in `~/.conductor/config.toml`: the web API server. It reads them when it starts.
+/// `[server]` in `~/.conductor/config.toml`: the API server, which reads it when it starts. Until
+/// 0.42 the section was `[web]` ([`refuse_old_server_section`]).
 ///
 /// ```toml
-/// [web]
+/// [server]
 /// hosts = ["proxy.example.com"]
 /// tailscale_hosts = false
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebConfig {
+pub struct ServerConfig {
     /// More host names under which the pool routes (`/api/pools`) answer, such as a proxy's or a
     /// custom name. Always allowed: `localhost`, `127.0.0.1`, `[::1]`, the address the server is
     /// bound to and, unless `tailscale_hosts` is off, this machine's Tailscale name and tailnet
@@ -454,7 +455,7 @@ pub struct WebConfig {
     pub tailscale_hosts: bool,
 }
 
-impl Default for WebConfig {
+impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             hosts: Vec::new(),
@@ -1542,6 +1543,93 @@ fn migrate_custom_models_into_claude_runtime(config: &mut Config) -> bool {
     true
 }
 
+/// Refuse the `[web]` section of an older conductor, now `[server]`, with the file and the line to
+/// change. Its settings would otherwise be ignored without a word.
+///
+/// A section without a setting loads, with a warning: conductor's own save used to write an empty
+/// one. So does one with only `[web.push]`, of the browser push that is gone (#3805).
+fn refuse_old_server_section(
+    raw: &toml::Value,
+    contents: &str,
+    path: &std::path::Path,
+) -> Result<()> {
+    let Some(web) = raw.get("web") else {
+        return Ok(());
+    };
+    let has_settings = web
+        .as_table()
+        .is_none_or(|table| table.keys().any(|key| key != "push"));
+    if !has_settings {
+        tracing::warn!(
+            "the [web] section of {} is no longer used and can be removed",
+            path.display()
+        );
+        return Ok(());
+    }
+    let line = old_server_section_line(contents);
+    let at = line.map_or(String::new(), |n| format!(":{n}"));
+    let on_line = line.map_or(String::new(), |n| format!(" on line {n}"));
+    let fix = if raw.get("server").is_some() {
+        format!("move the settings of [web]{on_line} into the [server] section, which exists too")
+    } else {
+        format!("rename it{on_line}")
+    };
+    Err(ConductorError::Config(format!(
+        "{}{at}: the [web] section is now [server]; {fix}",
+        path.display()
+    )))
+}
+
+/// The line, from 1, where the `[web]` settings of `contents` start: a header of the table or of
+/// one in it, or a top-level `web.key = …` or `web = { … }`. `web.push` doesn't count.
+fn old_server_section_line(contents: &str) -> Option<usize> {
+    let mut in_table = false;
+    // The delimiter of the multi-line string the current line starts in.
+    let mut multi_line: Option<&str> = None;
+    for (i, line) in contents.lines().enumerate() {
+        if let Some(delimiter) = multi_line {
+            if line.contains(delimiter) {
+                multi_line = None;
+            }
+            continue;
+        }
+        let text = line.trim_start();
+        if text.starts_with('#') {
+            continue;
+        }
+        let is_header = text.starts_with('[');
+        if (is_header || !in_table) && names_web_settings(text.trim_start_matches('[')) {
+            return Some(i + 1);
+        }
+        in_table |= is_header;
+        multi_line = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|delimiter| line.matches(delimiter).count() % 2 == 1);
+    }
+    None
+}
+
+/// Whether the dotted key at the start of `text` is `web` or something in it but `web.push`.
+fn names_web_settings(text: &str) -> bool {
+    /// What follows the key `name`, bare or quoted, at the start of `text`.
+    fn after_key<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let text = text.trim_start();
+        let rest = ["\"", "'", ""].into_iter().find_map(|quote| {
+            text.strip_prefix(quote)?
+                .strip_prefix(name)?
+                .strip_prefix(quote)
+        })?;
+        let rest = rest.trim_start();
+        rest.starts_with(['.', ']', '=']).then_some(rest)
+    }
+    match after_key(text, "web") {
+        Some(rest) => rest
+            .strip_prefix('.')
+            .is_none_or(|key| after_key(key, "push").is_none()),
+        None => false,
+    }
+}
+
 fn load_config_from(path: &std::path::Path) -> Result<Config> {
     if !path.exists() {
         return Ok(Config::default());
@@ -1552,6 +1640,7 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     // Before the typed parse, so that an error names the table and the key (#4227).
     validate_priority_tables(&raw)?;
+    refuse_old_server_section(&raw, &contents, path)?;
     let mut config: Config =
         toml::from_str(&contents).map_err(|e| ConductorError::Config(e.to_string()))?;
     config.queue.validate_pools()?;
@@ -2473,22 +2562,91 @@ mod tests {
     }
 
     #[test]
-    fn web_hosts_are_read_and_empty_by_default() {
-        assert!(load_text("").unwrap().web.hosts.is_empty());
-        let config = load_text("[web]\nhosts = [\"mac.example.ts.net\"]\n").unwrap();
-        assert_eq!(config.web.hosts, ["mac.example.ts.net"]);
+    fn server_hosts_are_read_and_empty_by_default() {
+        assert!(load_text("").unwrap().server.hosts.is_empty());
+        let config = load_text("[server]\nhosts = [\"mac.example.ts.net\"]\n").unwrap();
+        assert_eq!(config.server.hosts, ["mac.example.ts.net"]);
         // Browser push is gone; its section may still be there.
         let config = load_text("[web.push]\nvapid_subject = \"mailto:me\"\n").unwrap();
-        assert!(config.web.hosts.is_empty());
+        assert!(config.server.hosts.is_empty());
+    }
+
+    /// The error of a config file with `text`, which has to name the file.
+    fn old_section_error(text: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let err = load_config_from(&path).unwrap_err().to_string();
+        let file = path.display().to_string();
+        assert!(err.contains(&file), "{err}");
+        err.replace(&file, "FILE")
     }
 
     #[test]
-    fn web_tailscale_hosts_is_on_by_default_and_can_be_turned_off() {
-        assert!(load_text("").unwrap().web.tailscale_hosts);
-        assert!(Config::default().web.tailscale_hosts);
-        assert!(WebConfig::default().tailscale_hosts);
-        let config = load_text("[web]\ntailscale_hosts = false\n").unwrap();
-        assert!(!config.web.tailscale_hosts);
+    fn an_old_web_section_with_settings_is_refused_naming_the_file_and_line() {
+        for (text, line) in [
+            ("[web]\nhosts = [\"a.example\"]\n", 1),
+            (
+                "[general]\nsync_interval_minutes = 5\n\n  [ web ] # server\ntailscale_hosts = false\n",
+                4,
+            ),
+            ("[\"web\"]\nhosts = []\n", 1),
+            ("# [web]\nweb.hosts = [\"a.example\"]\n", 2),
+            ("\nweb = { tailscale_hosts = false }\n", 2),
+            // The retired push settings aren't what has to change.
+            ("[web.push]\nx = 1\n\n[web]\nhosts = []\n", 4),
+            // Neither a key of another table nor text in a string is the section.
+            (
+                "[other]\nweb = 1\ntext = \"\"\"\n[web]\n\"\"\"\n[web]\nhosts = []\n",
+                6,
+            ),
+        ] {
+            let err = old_section_error(text);
+            let expected = format!(
+                "FILE:{line}: the [web] section is now [server]; rename it on line {line}"
+            );
+            assert!(err.contains(&expected), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_old_web_section_beside_the_new_one_says_to_move_the_settings() {
+        let err = old_section_error("[server]\nhosts = []\n\n[web]\nhosts = [\"a.example\"]\n");
+        assert!(err.contains("FILE:4: "), "{err}");
+        assert!(err.contains("into the [server] section"), "{err}");
+        assert!(!err.contains("rename it"), "{err}");
+    }
+
+    /// Conductor 0.42 wrote a bare `[web]` on every save, so that one must not lock anyone out.
+    #[test]
+    fn an_empty_old_web_section_loads_and_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[web]\n\n[server]\nhosts = [\"a.example\"]\n").unwrap();
+        let config = load_config_from(&path).unwrap();
+        assert_eq!(config.server.hosts, ["a.example"]);
+        save_config_to(&config, &path).unwrap();
+        let config = load_config_from(&path).unwrap();
+        assert_eq!(config.server.hosts, ["a.example"]);
+    }
+
+    #[test]
+    fn a_saved_config_has_no_old_web_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        save_config_to(&Config::default(), &path).unwrap();
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("web").is_none(), "{saved}");
+        load_config_from(&path).unwrap();
+    }
+
+    #[test]
+    fn server_tailscale_hosts_is_on_by_default_and_can_be_turned_off() {
+        assert!(load_text("").unwrap().server.tailscale_hosts);
+        assert!(Config::default().server.tailscale_hosts);
+        assert!(ServerConfig::default().tailscale_hosts);
+        let config = load_text("[server]\ntailscale_hosts = false\n").unwrap();
+        assert!(!config.server.tailscale_hosts);
     }
 
     #[test]

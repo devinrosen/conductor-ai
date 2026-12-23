@@ -1,10 +1,10 @@
-%% API surface of conductor-web: the routes the iPhone app calls (#3805)
+%% API surface of conductor server run: the routes the iPhone app calls (#3805)
 graph LR
     subgraph Client["API Client"]
         APP["iPhone app"]
     end
 
-    subgraph API["conductor-web API (axum)"]
+    subgraph API["conductor server API (axum)"]
         subgraph RepoAPI["Repos & Worktrees"]
             R1["GET /api/repos"]
             R2["GET /api/repos/{id}/worktrees"]

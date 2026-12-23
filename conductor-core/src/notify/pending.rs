@@ -268,7 +268,7 @@ mod tests {
         WorkflowStepStatus,
     };
 
-    /// One database file with two connections, standing for the TUI and conductor-web.
+    /// One database file with two connections, standing for the TUI and conductor's server.
     struct Fixture {
         dir: tempfile::TempDir,
         tui: Connection,

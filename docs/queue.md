@@ -130,7 +130,7 @@ already fixed is `closed`: finished, with no PR merged.
     `closed`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
-- `GET /api/queue` in `conductor-web` returns the same fields for the iPhone app, without the
+- `GET /api/queue` of `conductor server run` returns the same fields for the iPhone app, without the
   finished items and from the database alone, so `waiting_on` and readiness can lag behind GitHub
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
@@ -308,7 +308,7 @@ going; the queue stops starting new work.
   `approved` one while merges wait) says `the queue pause (`conductor queue resume`)` in WAITS ON.
   The JSON (`--json`, `conductor_queue_status`, `GET /api/queue`) has it as `runner.pause`
   (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
-  "reason", "until"}}`. The web server's `queue_changed` event fires on a pause and a resume.
+  "reason", "until"}}`. The API server's `queue_changed` event fires on a pause and a resume.
 - **`in_flight`.** The status JSON's `in_flight` is true while an item is `running` or
   `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
   held with `queue hold --after`, and the queue isn't paused or its pause lets merges finish).
@@ -719,12 +719,12 @@ review = 1
 ```
 
 The `stall_*` keys are for [slow and stalled steps](#slow-and-stalled-steps). `queue wait` and `queue
-status` read them, not the runner, so a change applies from the next command or MCP call; the web server
+status` read them, not the runner, so a change applies from the next command or MCP call; the API server
 reads the config when it starts. A margin below 1, a 0 in any other of them, or a
 `stall_min_samples` above `stall_max_samples` is an error in the config.
 
 The runner reads the rest of `[queue]`, `[queue.pools]`, `[queue.priority]` (and each repo's),
-`[[queue.pool_assignments]]` and `auto_resume_limit` when it starts: stop it and start it again after a change. `conductor-web` and the MCP server read them when
+`[[queue.pool_assignments]]` and `auto_resume_limit` when it starts: stop it and start it again after a change. The API server and the MCP server read them when
 they start too. To change a size without a restart, set it
 [live](#changing-a-pools-size-live), which wins over the config until it is reset. A pool is assigned
 live the same way ([Which workflows use which pool](#which-workflows-use-which-pool)). A pool taken
@@ -791,7 +791,7 @@ The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` 
 
 **What wakes the runner** (#4130). The runner polls as soon as something is written that can let
 work start: a run ends or suspends for a place, a place is given back, a gate is answered (from the
-CLI, MCP, the web API or the TUI), an item is added, retried, moved or let go from a hold
+CLI, MCP, the API or the TUI), an item is added, retried, moved or let go from a hold
 (`queue hold --clear` too), a pause or a usage hold is cleared, a pool is resized, or
 `queue stop` is asked. Each of these raises a counter in the database (`runkon_wake`) in the same
 transaction as the write, and the runner reads it ten times a second while it waits. Two polls
@@ -1157,12 +1157,12 @@ give_back_slot_after = "2m"
 ## After a restart
 
 A run whose engine died, in a reboot or a crash, is resumed by the queue runner, and by nothing
-else: the TUI and the web server don't resume runs any more (#4021). Start the runner after a reboot
+else: the TUI and the API server don't resume runs any more (#4021). Start the runner after a reboot
 (`conductor queue run`). Until then a dead run stays as it is, `running` or `waiting`;
 `conductor workflow wait` reports it as stalled, and `conductor workflow resume` resumes it by hand.
 
 - **Runs started outside the queue** are resumed too, while the runner runs. They take places only in
-  the pool they started with, if any. After a reboot `conductor-web` and `conductor workflow wait`
+  the pool they started with, if any. After a reboot the API server and `conductor workflow wait`
   see to it that one that waited for a place goes on, also without the queue's runner.
 - **When.** Once the leases of the run and of its child runs have run out, so one death is one resume.
 - **How often.** At most `[general] auto_resume_limit` times (3 by default). After that the run is
@@ -1496,7 +1496,7 @@ retried, and fails after 3 attempts.
 check before the merge, the run asks at its `human_review` gate, with what to check in the
 prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). A sign-off is
 asked in the same gate. The
-`gate.waiting` notification is sent by the TUI and `conductor-web`, not by the queue runner, so
+`gate.waiting` notification is sent by the TUI and the API server, not by the queue runner, so
 one of them must be running for it to arrive.
 
 ### Sign-off
@@ -1520,7 +1520,7 @@ with `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` o
   commit stops the merge, and so does a base conflict whose resolution changed a review-pipeline
   file. The item fails, and `queue retry` asks again
   ([details](workflow/verify-and-merge.md#sign-off)).
-- **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and `conductor-web` send
+- **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and the API server send
   it, so one of them must be running; `queue status` and `queue wait` show the gate either way.
 - Approving at `iterate-pr`'s review stop or pushback gate accepts findings. It isn't this sign-off.
 
@@ -1666,7 +1666,7 @@ the item's `retry.options` list `fix_from_note` first (#4251). `conductor queue 
 A bare `conductor queue retry` of such an item still runs the merge again: it never starts an
 agent round nobody asked for.
 
-**From the app.** `POST /api/queue/{item_id}/retry` in `conductor-web` does the same retry, from
+**From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retry, from
 localhost only, like a gate answer. Without a body it does what `queue retry` does. With an option's
 `action` and `from_step` it does that, or refuses when it no longer applies
 ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
@@ -2019,7 +2019,7 @@ tables (#4021), and 0.36.0 drops the old ones (#4033). The first 0.35.x binary t
    `sqlite3 ~/.conductor/conductor.db ".backup '$HOME/.conductor/conductor-0.34.db'"`. A plain copy of
    the file misses what is still in `conductor.db-wal`.
 4. **Upgrade all binaries together,** as for any migration
-   ([schema compatibility](architecture.md#schema-compatibility)), restart `conductor-web` and the TUI,
+   ([schema compatibility](architecture.md#schema-compatibility)), restart the API server and the TUI,
    and reconnect the MCP server.
 5. **Start the runner:** `conductor queue run`, then `conductor queue resume`.
 

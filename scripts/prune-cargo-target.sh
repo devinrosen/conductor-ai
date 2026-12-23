@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prune-cargo-target.sh — delete old build units from the shared cargo target dir's debug/
-# profile (#3685). build.sh, restart.sh, install-cli.sh, install-web.sh and trace.sh share
+# profile (#3685). build.sh, restart.sh, install-cli.sh and trace.sh share
 # CARGO_TARGET_DIR=~/.conductor/cargo-target (#2271), and without this nothing ever removes
 # an old build from it: it reached 27 GB, one set of artifacts per version and feature
 # combination. build.sh runs it before `cargo build`, so restart.sh gets it too.

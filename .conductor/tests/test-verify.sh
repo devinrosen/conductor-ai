@@ -25,7 +25,7 @@ case "$1" in
     list="conductor-core conductor-core
 conductor-cli conductor-cli
 conductor-tui conductor-tui
-conductor-web conductor-web"
+conductor-server conductor-server"
     [ -f "$CARGO_STUB_DIR/crates" ] && list=$(cat "$CARGO_STUB_DIR/crates")
     printf '%s\n' "$list" | jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}'
     exit 0
@@ -154,7 +154,7 @@ export PATH="$STUB_DIR/bin:$PATH"
 # conductor-ai's .conductor/verify.toml (written here, so the packaged base, which
 # leaves the real file out, still passes this test). REPO_CONFIG="" means no file.
 CONDUCTOR_AI_CONFIG='conductor = "cargo run -q --bin conductor --"
-crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"]
 templates = "conductor-core/templates"
 
 [features]
@@ -354,7 +354,7 @@ assert_exit 0
 assert_no_markers
 assert_stderr_contains "could not find the merge base with no-such-branch"
 assert_stderr_contains "; checking every crate"
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui", "cargo nextest -p conductor-web"]'
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui", "cargo nextest -p conductor-server"]'
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "pass" "$(check_status)" "script tests status"
 assert_jq '[.checks[] | select(.name == "workflow smokes")][0] | .status == "skipped" and .summary == "not run: could not list the changed files"'

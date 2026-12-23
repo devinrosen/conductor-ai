@@ -392,7 +392,7 @@ A fresh session is launched with `claude --name <slug>`, so you can recognise it
 
 Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
 
-conductor-web can open a session too, for clients such as the iOS app. Both routes accept only requests from the same machine (`tailscale serve` works):
+The API server (`conductor server run`) can open a session too, for clients such as the iOS app. Both routes accept only requests from the same machine (`tailscale serve` works):
 
 ```bash
 # {} opens the main checkout; "prompt", "new_session" and "window" are optional

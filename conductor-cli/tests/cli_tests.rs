@@ -5992,12 +5992,12 @@ fn needs_you_lists_every_open_request() {
 }
 
 #[test]
-fn web_token_creates_once_then_rotates() {
+fn server_token_creates_once_then_rotates() {
     let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("web-token");
+    let path = home.path().join("server-token");
 
     let first = conductor_cmd(home.path())
-        .args(["web", "token"])
+        .args(["server", "token"])
         .output()
         .unwrap();
     assert!(first.status.success(), "{first:?}");
@@ -6012,14 +6012,14 @@ fn web_token_creates_once_then_rotates() {
     }
 
     let second = conductor_cmd(home.path())
-        .args(["web", "token"])
+        .args(["server", "token"])
         .output()
         .unwrap();
     assert!(second.status.success(), "{second:?}");
     assert_eq!(String::from_utf8(second.stdout).unwrap().trim(), first);
 
     let rotated = conductor_cmd(home.path())
-        .args(["web", "token", "--rotate"])
+        .args(["server", "token", "--rotate"])
         .output()
         .unwrap();
     assert!(rotated.status.success(), "{rotated:?}");

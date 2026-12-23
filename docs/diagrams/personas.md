@@ -13,7 +13,7 @@
 **Entry points:**
 - TUI (`conductor-tui`) — primary interactive interface; keyboard-driven dashboard and worktree detail views
 - CLI (`conductor`) — one-shot and scripted commands (`worktree create`, `workflow run`, `agent launch`, etc.)
-- iPhone app — through the `conductor-web` API server, with a real-time SSE event stream
+- iPhone app — through the API server (`conductor server run`), with a real-time SSE event stream
 **Goals:**
 - Move from ticket → branch → PR with minimal context-switching
 - Delegate implementation and review tasks to AI agents while retaining final approval

@@ -19,7 +19,7 @@ const DESCRIPTION: &str = "\
 REST API for the Conductor multi-repo orchestration tool.
 
 **Access.** By default the server listens on 127.0.0.1 only and has no login. When the server \
-has a token configured (`conductor web token`, or `CONDUCTOR_WEB_TOKEN`), every route but \
+has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but \
 `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty \
 body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` \
 or Caddy in front of it.
@@ -30,8 +30,8 @@ localhost, so the requests it forwards are accepted.
 
 **Host names.** Every route, `/health` included, answers only under this machine's names: its \
 loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and \
-tailnet IPs (read when the server starts) unless `[web] tailscale_hosts = false`, and those in \
-`[web] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is \
+tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in \
+`[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is \
 `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and \
 OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is \
 `foreign_origin`, from every route.

@@ -8,7 +8,7 @@
 //! for `conductor queue run`. It ends when no such run waits, or when a queue runner is live.
 //!
 //! [`ensure_server`] starts it. Whoever may find a run waiting calls that: the run itself, the
-//! queue's runner when it stops, a process that follows the run, and the web server.
+//! queue's runner when it stops, a process that follows the run, and the API server.
 //!
 //! A run in a temporary checkout can't be resumed. It waits in its own process instead, with the
 //! same place in line, and takes its place itself once it is next. When that process is killed

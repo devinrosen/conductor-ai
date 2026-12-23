@@ -1,5 +1,5 @@
 //! One queue database with an item in every state the queue shows (#4017), for the golden tests
-//! of its outward shapes in `conductor-core`, `conductor-cli` and `conductor-web`.
+//! of its outward shapes in `conductor-core`, `conductor-cli` and `conductor-server`.
 //!
 //! [`seed_items`] queues the items and puts each in its state, and [`seed`] adds a live runner. A
 //! change of how the queue stores its items changes those two, never the golden files.
