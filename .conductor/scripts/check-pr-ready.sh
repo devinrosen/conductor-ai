@@ -136,6 +136,15 @@
 # script again with WAIT_FOR_CHECKS=false (and AUTO_REREVIEW=false), so a check that is still
 # pending then refuses. A base merge takes priority over checks_pending: it replaces the head.
 #
+# A failing required check whose failed jobs all hit an infrastructure error (a download, DNS,
+# connection, TLS, HTTP 429 or 5xx error, or a lost runner) is rerun once instead of refused (#4304,
+# lib-ci-rerun.sh), never in a dry run. It then counts as still running, so checks_pending or a
+# later step's wait covers it; a run that hasn't finished yet is rerun by that wait. With
+# WAIT_FOR_CHECKS=false and no later wait, this script runs wait-for-pr-checks itself, last, and
+# goes on when the checks pass; a check that is only pending still refuses there. The context names
+# the job, the matched line and the rerun. When the rerun fails too, the refusal adds "(rerun once
+# after an infrastructure error)".
+#
 # On success emits pr_ready (or base_merged, base_conflicts, needs_rereview or checks_pending) plus pr_number,
 # pr_title, pr_url, base_branch, head_sha, base_deferred ("true" or "false"), review_withheld
 # ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
@@ -167,6 +176,8 @@ source "$(lib_path lib-git-retry.sh)"
 source "$(lib_path lib-base-merge.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
+# shellcheck source=lib-ci-rerun.sh
+source "$(lib_path lib-ci-rerun.sh)"
 # shellcheck source=lib-review-pipeline.sh
 source "$(lib_path lib-review-pipeline.sh)"
 # shellcheck source=lib-review-delivery.sh
@@ -421,7 +432,7 @@ find_merged_from() {
 emit() {
   find_merged_from
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
+    --arg marker "$1" --arg sha "$2" --arg ctx "$3${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
     --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" \
     --arg scope "${6:-incremental}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
@@ -462,6 +473,7 @@ BASE_DEFERRED=false
 STALE_BASE_MERGE=""
 STALE_REREVIEW=""
 CHECKS_PENDING=""
+WAIT_FOR_RERUN=""
 PENDING=""
 # CONFIRM (a boolean input) and AUTO_REREVIEW (an input with a default) always have a
 # value when the workflow's inputs resolve. The engine turns an unresolved placeholder
@@ -723,8 +735,14 @@ if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
   echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
 else
   FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
-  [ -z "${FAILING}" ] || refuse "required check failing: ${FAILING}"
-  PENDING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ")')
+  if [ -n "${FAILING}" ]; then
+    # An infrastructure error gets one rerun (#4304, header); the check then counts as pending.
+    if ! is_true "${DRY_RUN}"; then
+      ci_rerun_failing "$(printf '%s' "${CHECKS}" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')" "${PR_HEAD}"
+    fi
+    [ "${CI_RERUN_VERDICT}" = "wait" ] || refuse "required check failing: ${FAILING}${CI_RERUN_SUFFIX}"
+  fi
+  PENDING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pending" or .bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
   if [ -n "${PENDING}" ]; then
     if [ -n "${STALE_BASE_MERGE}" ]; then
       echo "Note: required checks still running (${PENDING}); wait-for-pr-checks waits for them." >&2
@@ -733,6 +751,8 @@ else
     elif is_true "${WAIT_FOR_CHECKS}"; then
       CHECKS_PENDING=1
       echo "Note: required checks still running (${PENDING}); wait-for-pending-checks waits for them." >&2
+    elif [ -n "${FAILING}" ]; then
+      WAIT_FOR_RERUN=1
     else
       refuse "required checks still running: ${PENDING}"
     fi
@@ -879,13 +899,24 @@ if [ -n "${CHECKS_PENDING}" ]; then
   exit 0
 fi
 
+if [ -n "${WAIT_FOR_RERUN}" ]; then
+  # No later step waits for the rerun (#4304, header). A refusal there ends this script, with its
+  # FLOW_STOP line last on stderr.
+  echo "Note: waiting for the rerun of the required checks (${PENDING})." >&2
+  WAIT_SCRIPT=$(lib_path wait-for-pr-checks) || fail "could not find wait-for-pr-checks to wait for the rerun"
+  export PR_NUMBER
+  REQUIRED_CHECKS="${REQUIRED_NAMES}" WAIT_ALL_CHECKS=false ON_FAIL=refuse DRY_RUN=false \
+    lib_run "${WAIT_SCRIPT}" >/dev/null || exit 1
+fi
+
 find_merged_from
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" --arg from "${MERGED_FROM}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
-  --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
+  --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" \
+  --arg rerun "${CI_RERUN_CONTEXT:+ ${CI_RERUN_CONTEXT}.}" '
   {markers: ["pr_ready"], rereview_since: "", rereview_scope: "incremental", base_deferred: $deferred,
    pr_url: $url, review_withheld: $withheld, withheld_files: $files,
-   context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
+   context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).\($rerun)",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,
    conflict_files: ""}
   + (if $from != "" then {merged_from: $from} else {} end)' \

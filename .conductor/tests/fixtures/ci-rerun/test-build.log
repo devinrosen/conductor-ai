@@ -1,0 +1,89 @@
+﻿2026-12-23T02:32:07.8330752Z Current runner version: '2.338.2'
+2026-12-23T02:32:07.8369367Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+2026-12-23T02:32:07.8370309Z ##[endgroup]
+2026-12-23T02:32:07.8371330Z ##[group]GITHUB_TOKEN Permissions
+2026-12-23T02:32:07.8373623Z Contents: read
+2026-12-23T02:32:07.8374158Z Metadata: read
+2026-12-23T02:32:07.8374723Z ##[endgroup]
+2026-12-23T02:32:07.8376989Z Secret source: Actions
+2026-12-23T02:32:07.8377922Z Cache mode: write
+2026-12-23T02:32:07.8378561Z Prepare workflow directory
+2026-12-23T02:32:07.8775681Z Prepare all required actions
+2026-12-23T02:32:07.8849011Z Getting action download info
+2026-12-23T02:32:21.1383359Z ##[group]Run pkgs=()
+2026-12-23T02:32:21.1383667Z [36;1mpkgs=()[0m
+2026-12-23T02:32:21.1383958Z [36;1mif [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi[0m
+2026-12-23T02:32:21.1384360Z [36;1mif [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi[0m
+2026-12-23T02:32:21.1384900Z [36;1mif [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi[0m
+2026-12-23T02:32:21.1385267Z [36;1mif [ "$WEB" = true ]; then pkgs+=(-p conductor-web); fi[0m
+2026-12-23T02:32:21.1385631Z [36;1mif [ "$RUST" != true ] || [ ${#pkgs[@]} -eq 0 ]; then[0m
+2026-12-23T02:32:21.1386007Z [36;1m  echo "No crate tests to run for this change set."[0m
+2026-12-23T02:32:21.1386358Z [36;1m  echo "has_tests=false" >> "$GITHUB_OUTPUT"[0m
+2026-12-23T02:32:21.1386649Z [36;1m  exit 0[0m
+2026-12-23T02:32:21.1386851Z [36;1mfi[0m
+2026-12-23T02:32:21.1387092Z [36;1mecho "cargo nextest archive ${pkgs[*]}"[0m
+2026-12-23T02:32:21.1387578Z [36;1mcargo nextest archive "${pkgs[@]}" --archive-file nextest-archive.tar.zst[0m
+2026-12-23T02:32:21.1387998Z [36;1mecho "has_tests=true" >> "$GITHUB_OUTPUT"[0m
+2026-12-23T02:32:21.1414296Z shell: /usr/bin/bash -e {0}
+2026-12-23T02:32:21.1414596Z env:
+2026-12-23T02:32:21.1414832Z   CARGO_TERM_COLOR: always
+2026-12-23T02:32:21.1415096Z   CACHE_ON_FAILURE: false
+2026-12-23T02:32:21.1415346Z   CARGO_INCREMENTAL: 0
+2026-12-23T02:32:21.1415564Z   RUST: true
+2026-12-23T02:32:21.1415762Z   CORE: true
+2026-12-23T02:32:21.1415947Z   CLI: true
+2026-12-23T02:32:21.1416131Z   TUI: true
+2026-12-23T02:32:21.1416312Z   WEB: true
+2026-12-23T02:32:21.1416496Z ##[endgroup]
+2026-12-23T02:32:21.1858817Z cargo nextest archive -p conductor-core -p conductor-cli -p conductor-tui -p conductor-web
+2026-12-23T02:32:22.3297374Z [1m[92m    Updating[0m crates.io index
+2026-12-23T02:32:23.5612182Z [1m[92m   Compiling[0m proc-macro2 v1.0.106
+2026-12-23T02:32:23.5613351Z [1m[92m   Compiling[0m unicode-ident v1.0.24
+2026-12-23T02:32:23.5614089Z [1m[92m   Compiling[0m cfg-if v1.0.4
+2026-12-23T02:32:23.5684534Z [1m[92m   Compiling[0m pin-project-lite v0.2.17
+2026-12-23T02:32:25.0832293Z [1m[92m   Compiling[0m aho-corasick v1.1.4
+2026-12-23T02:32:25.3029185Z [1m[92m   Compiling[0m find-msvc-tools v0.1.9
+2026-12-23T02:32:25.9544650Z [1m[92m   Compiling[0m pkg-config v0.3.33
+2026-12-23T02:32:26.1546933Z [1m[92m   Compiling[0m cc v1.2.61
+2026-12-23T02:32:26.4263216Z [1m[92m   Compiling[0m num-traits v0.2.19
+2026-12-23T02:32:27.7882957Z [1m[92m   Compiling[0m parking_lot_core v0.9.12
+2026-12-23T02:32:28.0108903Z [1m[92m   Compiling[0m parking_lot v0.12.5
+2026-12-23T02:32:28.2973141Z [1m[92m   Compiling[0m regex-automata v0.4.14
+2026-12-23T02:33:48.8847063Z [1m[92m   Compiling[0m insta v1.47.2
+2026-12-23T02:35:22.4062227Z [1m[91merror[0m: failed to run custom build command for `utoipa-swagger-ui v9.0.2`
+2026-12-23T02:35:22.4063061Z 
+2026-12-23T02:35:22.4063229Z Caused by:
+2026-12-23T02:35:22.4064418Z   process didn't exit successfully: `/home/runner/work/conductor-ai/conductor-ai/target/debug/build/utoipa-swagger-ui/16b215b4fe0bc885/out/build_script_build` (exit status: 101)
+2026-12-23T02:35:22.4065791Z   --- stdout
+2026-12-23T02:35:22.4066323Z   OUT_DIR: /home/runner/work/conductor-ai/conductor-ai/target/debug/build/utoipa-swagger-ui/77299a9176d9b3f2/out
+2026-12-23T02:35:22.4067704Z   SWAGGER_UI_DOWNLOAD_URL: https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.17.14.zip
+2026-12-23T02:35:22.4068688Z   cargo:rerun-if-env-changed=SWAGGER_UI_DOWNLOAD_URL
+2026-12-23T02:35:22.4069834Z   start download to : "/home/runner/work/conductor-ai/conductor-ai/target/debug/build/utoipa-swagger-ui/77299a9176d9b3f2/out/v5.17.14.zip"
+2026-12-23T02:35:22.4070963Z   reqwest feature: Err(NotPresent)
+2026-12-23T02:35:22.4071529Z   trying to download using `curl` system package
+2026-12-23T02:35:22.4071918Z 
+2026-12-23T02:35:22.4072081Z   --- stderr
+2026-12-23T02:35:22.4072299Z 
+2026-12-23T02:35:22.4073249Z   thread 'main' (5201) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/utoipa-swagger-ui-9.0.2/build.rs:219:51:
+2026-12-23T02:35:22.4074537Z   failed to open downloaded Swagger UI: InvalidArchive("Could not find EOCD")
+2026-12-23T02:35:22.4075419Z   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-12-23T02:35:22.4076892Z [1m[33mwarning[0m[1m: unused dependency `notify`[0m
+2026-12-23T02:35:22.4077582Z   [1m[94m--> [0mconductor-core/Cargo.toml:32:1
+2026-12-23T02:35:22.4078161Z    [1m[94m|[0m
+2026-12-23T02:35:22.4078635Z [1m[94m32[0m [1m[94m|[0m notify = "6"
+2026-12-23T02:35:22.4079255Z    [1m[94m|[0m [1m[33m^^^^^^^^^^^^[0m
+2026-12-23T02:35:22.4079747Z    [1m[94m|[0m
+2026-12-23T02:35:22.4089177Z    [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+2026-12-23T02:35:22.4090230Z [1m[96mhelp[0m: consider removing the dependency on `notify`
+2026-12-23T02:35:22.4091179Z [1m[33mwarning[0m: `conductor-core` (manifest) generated 1 warning
+2026-12-23T02:35:22.4368503Z [31;1merror[0m: command `[1m/home/runner/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo '--color=always' test --no-run '--message-format=json-render-diagnostics' '--package=conductor-core' '--package=conductor-cli' '--package=conductor-tui' '--package=conductor-web'[0m` exited with code [1m101[0m
+2026-12-23T02:35:22.4389078Z ##[error]Process completed with exit code 101.
+2026-12-23T02:35:22.4517565Z Post job cleanup.
+2026-12-23T02:35:22.5383279Z [command]/usr/bin/git version
+2026-12-23T02:35:22.5423446Z git version 2.56.1
+2026-12-23T02:35:22.5463727Z Temporarily overriding HOME='/home/runner/work/_temp/1d62e83b-c887-4e4c-a71b-9a2e8f7e3dff' before making global git config changes
+2026-12-23T02:35:22.5465500Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-23T02:35:22.5468311Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/conductor-ai/conductor-ai
+2026-12-23T02:35:22.6670510Z Evaluate and set job outputs
+2026-12-23T02:35:22.6677901Z Cleaning up orphan processes
+2026-12-23T02:35:22.6976919Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

@@ -37,6 +37,13 @@
 # checks_failed and failed_checks (the comma-separated names) and exits 0, so that merge-prepared
 # can end with "prepare again" instead of a stop. Unreadable gh output, a bad input and a PR head
 # that never matches the local head still fail or refuse as before.
+#
+# A required check that failed on an infrastructure error (a download, DNS, connection, TLS, HTTP
+# 429 or 5xx error, or a lost runner) is rerun once before any of that (#4304, lib-ci-rerun.sh):
+# the script reruns the failed jobs once their run has finished, and polls on. WAIT_TIMEOUT covers
+# the whole wait, rerun included: at the timeout a check that still waits for its rerun counts as
+# failing, and one that was rerun as still running. The context names the job, the matched line and
+# the rerun. A refusal or report after it adds "(rerun once after an infrastructure error)".
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -46,6 +53,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
+# shellcheck source=lib-ci-rerun.sh
+source "$(lib_path lib-ci-rerun.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -87,18 +96,38 @@ case "${ON_FAIL:=refuse}" in
 esac
 
 emit() { # CONTEXT [CHECK_RESULTS_JSON]
-  jq -n --arg c "$1" --argjson r "${2:-null}" \
+  jq -n --arg c "$1${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --argjson r "${2:-null}" \
     '{markers: ["checks_green"], context: $c} + (if $r == null then {} else {check_results: $r} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
 # checks_failed NAMES REASON — a required check failed or didn't finish: refuse, or with
-# ON_FAIL=report emit checks_failed and failed_checks and exit 0.
+# ON_FAIL=report emit checks_failed and failed_checks and exit 0. The reason says when the checks
+# were rerun; the rerun's matched line goes only in the report's context, never in a refusal.
 checks_failed() {
-  [ "${ON_FAIL}" = "report" ] || refuse "$2"
-  jq -n --arg c "$2" --arg f "$1" '{markers: ["checks_failed"], context: $c, failed_checks: $f}' \
+  [ "${ON_FAIL}" = "report" ] || refuse "$2${CI_RERUN_SUFFIX}"
+  jq -n --arg c "$2${CI_RERUN_SUFFIX}${CI_RERUN_CONTEXT:+; ${CI_RERUN_CONTEXT}}" --arg f "$1" '{markers: ["checks_failed"], context: $c, failed_checks: $f}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
   exit 0
+}
+
+# rerun_or_fail NAMES CHECKS_JSON — required checks are failing (CHECKS_JSON: [{name, bucket,
+# link}]). Returns when they were or will be rerun, for another poll; otherwise ends the script.
+rerun_or_fail() {
+  local n
+  ci_rerun_failing "$2" "${LOCAL_HEAD}"
+  if [ "${CI_RERUN_VERDICT}" = "wait" ]; then
+    if ! ${TIMED_OUT}; then
+      LAST="$1"
+      # GitHub can leave a check out while its rerun is queued: named, it is waited for.
+      while IFS= read -r n; do
+        case ",${REQUIRED_CHECKS}," in *",${n},"*) ;; *) REQUIRED_CHECKS="${REQUIRED_CHECKS:+${REQUIRED_CHECKS},}${n}" ;; esac
+      done <<< "$(jq -r '.[].name' <<< "$2")"
+      return 0
+    fi
+    [ -z "${CI_RERUN_SUFFIX}" ] || checks_failed "$1" "required checks still running on ${SHORT} after ${ELAPSED}s: $1"
+  fi
+  checks_failed "$1" "required check failing on ${SHORT}: $1"
 }
 
 if [ "${DRY_RUN}" = "true" ]; then
@@ -125,7 +154,7 @@ base_runs_no_ci() { # WHAT_ISN'T_WAITED_FOR
   ${NO_CI}
 }
 
-# describe_all — ALL_CHECKS as {results, required_failing, required_waiting, names, failed_note,
+# describe_all — ALL_CHECKS as {results, required_failing, required_failing_checks, required_waiting, names, failed_note,
 # unfinished_note}.
 # results is check_results; a name in CHECKS or REQUIRED_CHECKS is required and is kept out of its
 # failed and unfinished lists. The notes are what the context says about the others.
@@ -151,6 +180,7 @@ describe_all() {
           unfinished: ($unfinished | map({name, link}))
         },
         required_failing: (map(select(.state == "failed" and .required)) | names),
+        required_failing_checks: (map(select(.state == "failed" and .required)) | map({name, bucket, link})),
         required_waiting: (map(select(.state == "unfinished" and .required)) | names),
         names: (map(.name) | sort),
         failed_note: (if ($failed | length) == 0 then "" else "; failing, not required: " + ($failed | listed) end),
@@ -180,7 +210,11 @@ while :; do
     read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
     add_unregistered_required "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"
     FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
-    [ -z "${FAILING}" ] || checks_failed "${FAILING}" "required check failing on ${SHORT}: ${FAILING}"
+    if [ -n "${FAILING}" ]; then
+      rerun_or_fail "${FAILING}" "$(printf '%s' "${CHECKS}" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')"
+      sleep "${POLL_INTERVAL}"
+      continue
+    fi
     # Pending: reported not passing, or named before the merge and not passing yet.
     WAITING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket != "pass" and .bucket != "skipping") | .name] | join(", ")')
     PASSED=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pass" or .bucket == "skipping") | .name] | join("\n")')
@@ -239,7 +273,11 @@ while :; do
       ALL=$(describe_all) || fail "could not parse the checks of PR #${PR_NUMBER}"
       # A required check can have been re-run since the read above.
       FAILING=$(field '.required_failing')
-      [ -z "${FAILING}" ] || checks_failed "${FAILING}" "required check failing on ${SHORT}: ${FAILING}"
+      if [ -n "${FAILING}" ]; then
+        rerun_or_fail "${FAILING}" "$(field '.required_failing_checks | tojson')"
+        sleep "${POLL_INTERVAL}"
+        continue
+      fi
       LAST=$(field '.required_waiting')
       if [ -z "${LAST}" ]; then
         ACCEPT=false
