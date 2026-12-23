@@ -47,6 +47,10 @@
 # Ported from runkon/runkon's scripts/release/bump.sh.
 set -euo pipefail
 
+# The checkout's own lib, next to this script, before the cd (the tests run it in a scratch repo).
+# shellcheck source=../../.conductor/scripts/lib-version.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../.conductor/scripts/lib-version.sh"
+
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
@@ -117,18 +121,10 @@ if [[ -n $min_now ]]; then
     echo "error: invalid min_conductor '$min_now' in $base: expected X.Y.Z" >&2
     exit 1
   fi
-  # Numeric, per-component comparison with the X.Y.Z core of the new version, as in
-  # package-base.sh (sort -V differs between GNU and BSD).
-  IFS=. read -r min_a min_b min_c <<< "$min_now"
-  IFS=. read -r new_a new_b new_c <<< "${new%%-*}"
+  # SemVer precedence on the whole version, suffix included (lib-version.sh, #4294): an
+  # X.Y.Z-<pre> build is older than X.Y.Z, so min_conductor X.Y.Z is above it.
   above=
-  if (( 10#$min_a != 10#$new_a )); then
-    (( 10#$min_a > 10#$new_a )) && above=1
-  elif (( 10#$min_b != 10#$new_b )); then
-    (( 10#$min_b > 10#$new_b )) && above=1
-  elif (( 10#$min_c > 10#$new_c )); then
-    above=1
-  fi
+  [[ $(version_cmp "$min_now" "$new") != 1 ]] || above=1
   if [[ -n $above ]]; then
     echo "error: $base's min_conductor $min_now is above $new; lower it or bump to a later version" >&2
     exit 1

@@ -33,6 +33,8 @@ new_clone() {
   git -C "$clone" config core.hooksPath /dev/null
   mkdir -p "$clone/scripts/release"
   cp "$FINISH" "$clone/scripts/release/finish.sh"
+  mkdir -p "$clone/.conductor/scripts"
+  cp "$REPO_ROOT/.conductor/scripts/lib-version.sh" "$clone/.conductor/scripts/lib-version.sh"
   git -C "$clone" add -A
   git -C "$clone" commit -q -m init
   git -C "$clone" push -q origin main >/dev/null 2>&1 || die "git push failed"
