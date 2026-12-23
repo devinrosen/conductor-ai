@@ -19,9 +19,9 @@ use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::request::Parts;
 use axum::http::{header, Extensions, HeaderMap, Method, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::Router;
+use axum::{Json, Router};
 use conductor_core::db::open_database_read_only;
 use conductor_core::queue::pools::{add_item_ids, PoolOps, Topic};
 use conductor_core::queue::step_pools::{unpooled_steps_now, UnpooledStep};
@@ -30,7 +30,8 @@ use runkon_http::{
 };
 use tower::ServiceExt;
 
-use crate::auth::{bearer_from, BearerToken};
+use crate::auth::{bearer_from, unauthorized, BearerToken};
+use crate::error::ErrorResponse;
 use crate::events::{ConductorEvent, EventBus};
 use crate::fallback::not_found;
 use crate::origin::localhost_origins;
@@ -148,8 +149,30 @@ impl WebAccess {
     }
 
     /// What a [`CallRefusal::NotLocal`] says.
-    pub(crate) fn not_local_message(&self) -> &'static str {
+    fn not_local_message(&self) -> &'static str {
         self.policy.not_local_message()
+    }
+
+    /// The denial of a refusal, for runkon's routes.
+    fn denial(&self, refusal: CallRefusal) -> Denied {
+        match refusal {
+            CallRefusal::NoToken => Denied::unauthenticated("this server needs its server token"),
+            CallRefusal::NotLocal => Denied::forbidden(self.not_local_message()),
+        }
+    }
+
+    /// The response to a refusal, for conductor's own routes: the same statuses and message as
+    /// [`WebAccess::denial`].
+    pub(crate) fn refusal_response(&self, refusal: CallRefusal) -> Response {
+        match refusal {
+            CallRefusal::NoToken => unauthorized(),
+            CallRefusal::NotLocal => {
+                let message = self.not_local_message();
+                tracing::warn!("queue: {message}");
+                let body = ErrorResponse::new(message.to_string());
+                (StatusCode::FORBIDDEN, Json(body)).into_response()
+            }
+        }
     }
 }
 
@@ -157,10 +180,7 @@ impl Authorizer for WebAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
         match self.check(&request.headers, &request.extensions, action.is_read()) {
             Ok(()) => Ok(Actor::new("web")),
-            Err(CallRefusal::NoToken) => Err(Denied::unauthenticated(
-                "this server needs its server token",
-            )),
-            Err(CallRefusal::NotLocal) => Err(Denied::forbidden(self.not_local_message())),
+            Err(refusal) => Err(self.denial(refusal)),
         }
     }
 }

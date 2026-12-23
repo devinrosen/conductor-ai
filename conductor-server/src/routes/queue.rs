@@ -4,18 +4,16 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{self, runner, QueueReport, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::unauthorized;
 use crate::error::{ApiError, ErrorResponse};
-use crate::pools::{CallRefusal, WebAccess};
+use crate::pools::WebAccess;
 use crate::state::AppState;
 
 /// The two retries, which need `token` when there is one, by the rule of the queue's other changes.
@@ -40,13 +38,7 @@ fn retries() -> Router<AppState> {
 async fn check(State(access): State<Arc<WebAccess>>, request: Request, next: Next) -> Response {
     match access.check(request.headers(), request.extensions(), false) {
         Ok(()) => next.run(request).await,
-        Err(CallRefusal::NoToken) => unauthorized(),
-        Err(CallRefusal::NotLocal) => {
-            let message = access.not_local_message();
-            tracing::warn!("queue: {message}");
-            let body = ErrorResponse::new(message.to_string());
-            (StatusCode::FORBIDDEN, Json(body)).into_response()
-        }
+        Err(refusal) => access.refusal_response(refusal),
     }
 }
 
