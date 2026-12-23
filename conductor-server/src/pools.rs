@@ -67,14 +67,23 @@ pub(crate) fn may_call(
     Ok(())
 }
 
-/// [`may_call`] for runkon's routes.
-struct PoolAccess {
-    token: Option<BearerToken>,
+/// [`may_call`] for runkon's routes: the pools' here and the queue's ([`crate::queue_reads`]).
+#[derive(Clone)]
+pub(crate) struct WebAccess {
+    token: Option<Arc<BearerToken>>,
 }
 
-impl Authorizer for PoolAccess {
+impl WebAccess {
+    pub(crate) fn new(token: Option<&str>) -> Self {
+        WebAccess {
+            token: token.map(|token| Arc::new(BearerToken::new(token))),
+        }
+    }
+}
+
+impl Authorizer for WebAccess {
     fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
-        let token = self.token.as_ref();
+        let token = self.token.as_deref();
         match may_call(
             &request.headers,
             &request.extensions,
@@ -122,9 +131,7 @@ pub fn router<S>(pools: PoolOps, db: &Path, config: HttpConfig, token: Option<&s
 where
     S: Clone + Send + Sync + 'static,
 {
-    let access = PoolAccess {
-        token: token.map(BearerToken::new),
-    };
+    let access = WebAccess::new(token);
     let routes: Router = Router::new()
         .nest("/api", runkon_http::with_changes(pools, config, access))
         .fallback(not_found);
@@ -150,8 +157,8 @@ async fn forward(routes: Router, db: Arc<PathBuf>, request: Request) -> Response
     }
 }
 
-/// The largest pool list read, in bytes.
-const LIST_LIMIT: usize = 16 * 1024 * 1024;
+/// The largest list read from runkon, in bytes.
+pub(crate) const LIST_LIMIT: usize = 16 * 1024 * 1024;
 
 /// A pool list that can't be answered.
 fn list_failed(what: &str, e: impl std::fmt::Display) -> Response {

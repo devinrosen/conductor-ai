@@ -130,9 +130,12 @@ already fixed is `closed`: finished, with no PR merged.
     `closed`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
-- `GET /api/queue` of `conductor server run` returns the same fields for the iPhone app, without the
-  finished items and from the database alone, so `waiting_on` and readiness can lag behind GitHub
-  ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
+- `GET /api/queue` of `conductor server run` shows the queue for the iPhone app, from the database
+  alone, so `waiting_on` and readiness can lag behind GitHub
+  ([differences](user-guides/getting-started-web.md#the-milestone-queue)). It is runkon's view of
+  the queue with conductor's fields beside it (#4147): an item's fields that this page names are in
+  the item's `detail`, and those of `runner` in `runner_status`. `?items=all` adds the finished
+  items, and `GET /api/queue/{item_id}` returns one item, open or finished.
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
   [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
   the order bullet below).
@@ -164,7 +167,7 @@ already fixed is `closed`: finished, with no PR merged.
   the order given. Both refuse a move relative to one of the moved tickets, a ticket that isn't
   queued, and both or neither of before and after. `POST /api/queue/{item_id}/move` (localhost
   only) takes `{"before": "<item_id>"}` or `{"after": "<item_id>"}` with item ids from
-  `GET /api/queue`, and returns the new queue in the `GET /api/queue` shape; an unknown item id is
+  `GET /api/queue`, and returns the new queue as `queue status --json` does; an unknown item id is
   a 404 and a bad body, or an anchor that isn't queued or is the item itself, a 400. The queue
   watcher sends `queue_changed` for the new order. Order matters only for items not yet started:
   moving a running, gated or merging item changes nothing until it is retried, and the runner's
@@ -306,8 +309,8 @@ going; the queue stops starting new work.
 - **Where it shows.** `queue status` prints `Queue paused since <since> [until <until>][:
   <reason>]` under the runner line, and each item it holds (a `pending` or `ready` item, and an
   `approved` one while merges wait) says `the queue pause (`conductor queue resume`)` in WAITS ON.
-  The JSON (`--json`, `conductor_queue_status`, `GET /api/queue`) has it as `runner.pause`
-  (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
+  The JSON (`--json`, `conductor_queue_status`) has it as `runner.pause`, and `GET /api/queue` as
+  `runner_status.pause` (`null` when not paused), and those items' `wait` is `{"resource": {"kind": "queue_paused",
   "reason", "until"}}`. The API server's `queue_changed` event fires on a pause and a resume.
 - **`in_flight`.** The status JSON's `in_flight` is true while an item is `running` or
   `merging`, its ticket check is running, or an `approved` one can still merge (its merge isn't
@@ -321,7 +324,7 @@ going; the queue stops starting new work.
 - **MCP and web.** `conductor_queue_pause` (`reason`, `for`, `let_merges_finish`) and
   `conductor_queue_resume`; `POST /api/queue/pause` (body `{"reason", "for",
   "let_merges_finish"}`, each optional) and `POST /api/queue/resume`, localhost only, which return
-  the queue as `GET /api/queue` does.
+  the queue as `queue status --json` does, without the finished items.
 
 | | `queue pause` | `queue stop` |
 |---|---|---|
@@ -381,8 +384,9 @@ conductor queue pool reset agent               # back to the config's size
   `process`.
 - **Where a live size shows.** `queue status` prints a line for each, such as ``Pool agent: 2 places,
   set live until <time>; config: 1 (`conductor queue pool reset agent`)``. The JSON (`--json`,
-  `conductor_queue_status`, `GET /api/queue`) has them in `runner.pools_set_live` (`pool`,
-  `capacity`, `default_capacity`, `until`), empty when there are none.
+  `conductor_queue_status`) has them in `runner.pools_set_live`, and `GET /api/queue` in
+  `runner_status.pools_set_live` (`pool`, `capacity`, `default_capacity`, `until`), empty when there
+  are none.
 - **`capacity` can be `null`** in the pool list, for a pool with `unlimited` or `external` set. No pool
   is either yet.
 - **MCP and web.** `conductor_queue_pool_list`, `conductor_queue_pool_set` and
@@ -783,6 +787,28 @@ binary older than 0.40.0 can't read an item in the `prepare` phase: upgrade all 
 together. The code is in `conductor-core/src/queue/runkon/`:
 `host.rs` answers runkon's questions, `passes.rs` does what it has no question for, `mapping.rs`
 translates an item, and `run_loop.rs` is the runner's process.
+
+**Reading the queue** (#4147). `queue status`, the MCP tools, the TUI and `GET /api/queue` read it
+through `runkon-ops`, in one place: `read_queue` in `conductor-core/src/queue/ops.rs`. runkon lists
+the items and decides the waits that are the queue's own; conductor adds what only it knows and
+words the result (`item_wait.rs`). An item shows one wait, the first of these that applies:
+
+| Wait | Who decides it |
+|---|---|
+| what a person has to answer or fix | conductor |
+| another item it is parked behind, a person who merges the PR, the retry after a transient error | conductor |
+| a blocker held for a person, `queue hold --after`, `queue retry --after`, a merge ahead, its run's place in a pool, its run's usage limit | conductor |
+| open blockers, a conflict with the base, the queue pause | runkon |
+| a stopped runner | conductor, which also checks that the runner's process is there |
+| the usage hold of a `ready` item | conductor, from the runner's notes |
+| a held start | runkon, from the reasons the runner stored |
+| its place in line | conductor, counted over the `ready` items |
+
+runkon answers from its own tables, and asks conductor whether a ticket's blockers are done and
+which pool an item would use. Neither answer asks GitHub: `queue status` does that before the read.
+An item whose stored data can't be read is left out and logged, and the API lists it without a
+`detail`. Any other failure fails the whole read, so a part of the queue is never shown as all of it.
+`queue wait` has its own loop, because it reports events and not waits.
 
 The items, the runner and the pools are in `runkon_queue_*` and `runkon_pool_*` tables in
 `conductor.db` ([tables](architecture.md#database)).

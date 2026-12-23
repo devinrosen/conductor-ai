@@ -228,6 +228,45 @@
         ],
         "type": "string"
       },
+      "After": {
+        "description": "An item's hold on another item.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemId",
+            "description": "The item it waits for."
+          },
+          "since": {
+            "description": "When the hold was set.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "then": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonRetryOption",
+                "description": "What to do when that item is done: the retry option a person chose with the hold,\nor `None` to carry on where the item is."
+              }
+            ]
+          }
+        },
+        "required": [
+          "item",
+          "since"
+        ],
+        "type": "object"
+      },
+      "AfterEnd": {
+        "description": "How a hold ended without the other item finishing.",
+        "enum": [
+          "other_failed",
+          "other_left",
+          "other_needs_person"
+        ],
+        "type": "string"
+      },
       "AgentRun": {
         "description": "A single agent run as conductor persists it.\n\nDefined natively here (not re-exported from runkon-runtimes) so that\nconductor-domain fields (`worktree_id`, `repo_id`,\n`parent_run_id`, `bot_name`, `plan`) and the conductor-only\n`WaitingForFeedback` status stay out of the portable crate. The runtime\nlayer sees a [`runkon_runtimes::RunHandle`] subset; conversion happens at\nthe boundary in [`SqliteHostAdapter`](crate::runtime::adapter::SqliteHostAdapter).",
         "properties": {
@@ -683,6 +722,105 @@
         ],
         "type": "object"
       },
+      "Attempt": {
+        "description": "One failed or expired claim.",
+        "properties": {
+          "claimant": {
+            "$ref": "#/components/schemas/RunkonClaimant",
+            "description": "Who held the claim."
+          },
+          "end": {
+            "$ref": "#/components/schemas/AttemptEnd",
+            "description": "Why it ended."
+          },
+          "ended": {
+            "description": "When it ended.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run attached to the claim, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started": {
+            "description": "When the claim was granted.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claimant",
+          "started",
+          "ended",
+          "end"
+        ],
+        "type": "object"
+      },
+      "AttemptEnd": {
+        "description": "Why an attempt ended.",
+        "oneOf": [
+          {
+            "description": "The claimant ended it as failed.",
+            "properties": {
+              "end": {
+                "enum": [
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "why": {
+                "description": "Why.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "why",
+              "end"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Its lease ran out.",
+            "properties": {
+              "end": {
+                "enum": [
+                  "expired"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "end"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BaseConflict": {
+        "description": "Merging the new base into the item's work conflicts; the host's merge resolves it at the\nitem's turn.",
+        "properties": {
+          "files": {
+            "description": "The conflicting files, in the host's order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "When the host found the conflict.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "files",
+          "since"
+        ],
+        "type": "object"
+      },
       "BeingFixed": {
         "description": "A failed item marked as being fixed (`queue fixing`).",
         "properties": {
@@ -848,6 +986,24 @@
           }
         ]
       },
+      "Blocker": {
+        "description": "One open blocker of an item.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemRef",
+            "description": "What the item depends on."
+          },
+          "label": {
+            "description": "How to show it, in the host's or the queue's words.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item",
+          "label"
+        ],
+        "type": "object"
+      },
       "CapacityReset": {
         "description": "What [`PoolOps::reset_capacity`] did.",
         "properties": {
@@ -930,6 +1086,38 @@
         ],
         "type": "object"
       },
+      "ClaimView": {
+        "description": "A claim on an item. Its token and generation, which fence the claimant's writes, aren't\nshown.",
+        "properties": {
+          "claimant": {
+            "$ref": "#/components/schemas/RunkonClaimant",
+            "description": "Who holds it."
+          },
+          "lease_until": {
+            "description": "The lease holds up to and including this time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the claimant started under it, once attached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "When it was granted.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claimant",
+          "since",
+          "lease_until"
+        ],
+        "type": "object"
+      },
       "Claimant": {
         "description": "Who holds a claim.",
         "oneOf": [
@@ -974,6 +1162,14 @@
             "type": "object"
           }
         ]
+      },
+      "ClaimantKind": {
+        "description": "Whether a claimant is a person or an agent.",
+        "enum": [
+          "person",
+          "agent"
+        ],
+        "type": "string"
       },
       "ConductorWorkflowRun": {
         "allOf": [
@@ -1362,6 +1558,9 @@
         ],
         "type": "object"
       },
+      "GateKind": {
+        "type": "string"
+      },
       "GatePlan": {
         "description": "A waiting gate's plan file.",
         "properties": {
@@ -1417,6 +1616,59 @@
         },
         "required": [
           "step_id"
+        ],
+        "type": "object"
+      },
+      "GateWait": {
+        "description": "A gate a run is waiting at.\n\n`run_id` is the run that owns the gate, which is a descendant when the wait was\ninherited from a child run. `gate_name` is the gate step's `step_name`, and `step_id`\nthe id of its step row, which identifies the gate ([`is_same_gate`](Self::is_same_gate)).\nFor a wait stored without a `step_id`, hosts find the row by `run_id` plus `step_name`\nwith status `waiting`: a run has at most one waiting row per gate, because a gate\nresumed after a takeover reuses its waiting row, and a cancelled run settles its waiting\nrows as `failed`.",
+        "properties": {
+          "approvals_needed": {
+            "description": "For a `pr_approval` gate, the approvals it needs.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gate_name": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/GateKind"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run that owns the gate.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the wait began, as an RFC 3339 UTC timestamp. Orders equal waits.",
+            "type": "string"
+          },
+          "step_id": {
+            "description": "The id of the gate's step row, in the run `run_id`. `None` only in a value stored\nbefore this field existed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run_id",
+          "gate_name",
+          "kind"
         ],
         "type": "object"
       },
@@ -1667,6 +1919,199 @@
         ],
         "type": "object"
       },
+      "ItemId": {
+        "description": "A queue item's id: a ULID the crate makes.",
+        "type": "string"
+      },
+      "ItemRef": {
+        "description": "Something an item depends on: another queue item, which the queue resolves itself, or\nsomething outside the queue (a pull request, an issue in another tracker), which the\nhost resolves through [`QueueHost::blocker`](crate::QueueHost::blocker).",
+        "oneOf": [
+          {
+            "description": "Another item in this queue.",
+            "properties": {
+              "item": {
+                "$ref": "#/components/schemas/ItemId",
+                "description": "Another item in this queue."
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Something the host knows about, named by a kind and an id of the host's choosing.",
+            "properties": {
+              "external": {
+                "description": "Something the host knows about, named by a kind and an id of the host's choosing.",
+                "properties": {
+                  "id": {
+                    "description": "Its id, in the host's terms.",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "description": "What it is, such as `pr` or `issue`.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "external"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ItemView": {
+        "description": "One queue item as a person sees it, with what it waits for. `detail` has the host's own fields.",
+        "properties": {
+          "after": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/After"
+              }
+            ]
+          },
+          "attempts": {
+            "items": {
+              "$ref": "#/components/schemas/Attempt"
+            },
+            "type": "array"
+          },
+          "base_conflict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BaseConflict"
+              }
+            ]
+          },
+          "claim": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ClaimView"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "depends_on": {
+            "items": {
+              "$ref": "#/components/schemas/ItemRef"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "description": "Conductor's fields of the item, as `conductor queue status --json` has them. Null for an item whose stored data can't be read.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusItem"
+              }
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/ItemId"
+          },
+          "label": {
+            "type": "string"
+          },
+          "link": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "max_attempts": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_phase": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhaseName"
+              }
+            ]
+          },
+          "park": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Park"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/PhaseState"
+          },
+          "phases": {
+            "items": {
+              "$ref": "#/components/schemas/PhaseName"
+            },
+            "type": "array"
+          },
+          "position": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "wait": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonWait"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "position",
+          "label",
+          "phases",
+          "phase",
+          "depends_on",
+          "attempts",
+          "max_attempts",
+          "created_at",
+          "updated_at",
+          "detail"
+        ],
+        "type": "object"
+      },
       "LimitSource": {
         "description": "Where a step's limit comes from.",
         "enum": [
@@ -1876,12 +2321,295 @@
         ],
         "type": "object"
       },
+      "Park": {
+        "description": "Why an item is parked and what a person may do about it.",
+        "properties": {
+          "being_fixed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunkonBeingFixed",
+                "description": "A mark that someone is fixing the cause, while it counts."
+              }
+            ]
+          },
+          "options": {
+            "description": "What a person may do, the recommended option first. Never empty.",
+            "items": {
+              "$ref": "#/components/schemas/RunkonRetryOption"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ParkReason",
+            "description": "Why."
+          },
+          "since": {
+            "description": "When the item was parked.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "options",
+          "since"
+        ],
+        "type": "object"
+      },
+      "ParkReason": {
+        "description": "Why an item was parked. Neutral: a host's own reasons (a sign-off, \"already fixed\",\n\"not ready\") go in [`NeedsPerson`](Self::NeedsPerson) with the host's label as `kind`.",
+        "oneOf": [
+          {
+            "description": "A phase's run failed or could not be started.",
+            "properties": {
+              "error": {
+                "description": "What went wrong.",
+                "type": "string"
+              },
+              "phase": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PhaseName",
+                    "description": "The phase, when the item was in one."
+                  }
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "run_id": {
+                "description": "The run that failed or never started, when there was one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "error",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host wants a person to look: a sign-off, a question, a check that can't decide.",
+            "properties": {
+              "kind": {
+                "description": "The host's label for the request, such as `sign_off`.",
+                "type": "string"
+              },
+              "message": {
+                "description": "What the person is asked.",
+                "type": "string"
+              },
+              "phase": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PhaseName",
+                    "description": "The phase, when the item was in one."
+                  }
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "needs_person"
+                ],
+                "type": "string"
+              },
+              "run_id": {
+                "description": "The run that asked, when there was one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "message",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Claims on the item failed or expired `max_attempts` times.",
+            "properties": {
+              "attempts": {
+                "description": "Every attempt, oldest first: who claimed, the run, and why it ended.",
+                "items": {
+                  "$ref": "#/components/schemas/Attempt"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "enum": [
+                  "attempts_exhausted"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempts",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The item waited for another item that failed, left or needs a person.",
+            "properties": {
+              "end": {
+                "$ref": "#/components/schemas/AfterEnd",
+                "description": "How its wait ended."
+              },
+              "item": {
+                "$ref": "#/components/schemas/ItemId",
+                "description": "The other item."
+              },
+              "other_reason": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ParkReason",
+                    "description": "Why the other item was parked when the hold ended. A copy: retrying or removing\nthat item later doesn't change it. It nests when the other item was itself\nparked with `AfterEnded`, keeping at most\n[`MAX_AFTER_REASONS`](Self::MAX_AFTER_REASONS) reasons below this one; the\ndeepest ones in a longer chain are dropped. `None` when the other item left the\nqueue, for a park stored before this field existed, and at that limit.\n\nSerialized as `other_reason`, because `reason` is this enum's tag."
+                  }
+                ]
+              },
+              "reason": {
+                "enum": [
+                  "after_ended"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "item",
+              "end",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A person held the item.",
+            "properties": {
+              "note": {
+                "description": "Why.",
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "held"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "note",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The phase's run died (its engine's lease ran out) more often than the runner's\n`max_resumes` allows, so the runner stopped resuming it and failed it.",
+            "properties": {
+              "last_error": {
+                "description": "Why the host's last attempt to resume it failed, if it did.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "phase": {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase."
+              },
+              "reason": {
+                "enum": [
+                  "run_died"
+                ],
+                "type": "string"
+              },
+              "resumes": {
+                "description": "How many of its resumes counted towards `max_resumes` before the runner gave up:\nall but those after which a run that waited for a person was back at a gate\n([`RunnerConfig::max_resumes`](crate::RunnerConfig::max_resumes)).",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "description": "The run (the root of its run tree).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "phase",
+              "run_id",
+              "resumes",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ParkedFrom": {
         "description": "Which lane parked an item.",
         "enum": [
           "run",
           "merge",
           "dependency"
+        ],
+        "type": "string"
+      },
+      "Pause": {
+        "description": "A pause of the runner: it keeps the queue's books (records ended runs, moves items on,\nrenews and reaps, resumes dead runs) but starts nothing new, except what\n[`allow`](Self::allow) permits. Set with [`RunnerStore::set_paused`].",
+        "properties": {
+          "allow": {
+            "$ref": "#/components/schemas/PauseAllow",
+            "description": "What may still go on."
+          },
+          "reason": {
+            "description": "Why, in the host's words.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When it was set.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "until": {
+            "description": "When it lifts by itself; `None` holds until cleared.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "since"
+        ],
+        "type": "object"
+      },
+      "PauseAllow": {
+        "description": "What may still go on while the runner is paused. Two separate permissions: whether\nsuspended runs that already started go on ([`started_runs`](Self::started_runs)), and\nwhether finishing phases may start ([`finish_phases`](Self::finish_phases)).",
+        "enum": [
+          "nothing",
+          "finish_phases",
+          "started_runs",
+          "started_runs_and_finish_phases"
         ],
         "type": "string"
       },
@@ -2159,6 +2887,222 @@
           }
         ]
       },
+      "PhaseMemo": {
+        "description": "What an item keeps about its current phase, in\n[`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, the\nfailed starts of its run, and whether that run gives its place back at gates. The queue sets\nit; leaving the phase clears it.",
+        "properties": {
+          "fingerprint": {
+            "description": "The fingerprint the phase's run saw when it started, or that of the stored result the\nphase reused. `None` when nothing is remembered for the run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forced": {
+            "description": "A person's retry put the item in this phase: it runs whatever result is stored.",
+            "type": "boolean"
+          },
+          "gate_pool": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PoolKey",
+                "description": "The pool of a run that gives the item's place back while it waits at a gate for a\nperson ([`PhaseDef::yields_at_gates`](crate::PhaseDef::yields_at_gates)). Set when the\nrun starts, and kept for the whole run. `None` for a run that keeps its place."
+              }
+            ]
+          },
+          "parked": {
+            "description": "The item's park is a remembered answer, so the runner checks at each poll whether the\nfingerprint changed.",
+            "type": "boolean"
+          },
+          "starts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StartTries",
+                "description": "The starts of the phase's run, once one of them failed or had to be made again.\n`None` again once the run starts."
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PhaseName": {
+        "description": "The name of a phase, such as `check`, `run` or `finish`.",
+        "type": "string"
+      },
+      "PhaseState": {
+        "description": "Which phase an item is in, and how far it got.",
+        "oneOf": [
+          {
+            "description": "Enqueued; no phase started yet.",
+            "properties": {
+              "state": {
+                "enum": [
+                  "pending"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "In one of its planned phases.",
+            "properties": {
+              "memo": {
+                "$ref": "#/components/schemas/PhaseMemo",
+                "description": "What the queue keeps about the phase: what is\n[remembered](crate::PhaseDef::remembered()) of it, its run's failed starts, and\nthe pool the run gives its place back in at gates."
+              },
+              "name": {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase."
+              },
+              "resume": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ResumeFrom",
+                    "description": "When a person chose to resume, the run and step the next start resumes."
+                  }
+                ]
+              },
+              "run_id": {
+                "description": "The phase's current (or last) run.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "in_phase"
+                ],
+                "type": "string"
+              },
+              "step": {
+                "$ref": "#/components/schemas/PhaseStep",
+                "description": "How far it got."
+              }
+            },
+            "required": [
+              "name",
+              "step",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Finished its last phase, or closed by a person.",
+            "properties": {
+              "at": {
+                "description": "When.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "closed_by_person": {
+                "description": "Whether a person closed it rather than it finishing its phases.",
+                "type": "boolean"
+              },
+              "state": {
+                "enum": [
+                  "done"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "closed_by_person",
+              "at",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PhaseStep": {
+        "description": "How far an item got in its current phase.",
+        "oneOf": [
+          {
+            "description": "Waiting to start: for a blocker, an `after` hold, a pool place, the runner or a\nusage hold ([`Wait`](crate::Wait) says which).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "waiting"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The phase's run is going.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "running"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The phase's run waits at a gate a person answers.",
+            "properties": {
+              "gate": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/GateWait",
+                    "description": "The gate, when the run reported it. Boxed to keep [`PhaseState`] small."
+                  }
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "gated"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The phase is done; [`advance`](QueueItem::advance) moves to the next one.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "done"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "PoolAssignRequest": {
         "additionalProperties": false,
         "description": "Which pool the runs of a workflow get.",
@@ -2225,6 +3169,32 @@
         },
         "required": [
           "assignments"
+        ],
+        "type": "object"
+      },
+      "PoolHold": {
+        "description": "An admission hold the runner keeps on a pool that runs agents: no starts or resumes\nin the pool until it lifts.",
+        "properties": {
+          "pool": {
+            "$ref": "#/components/schemas/PoolKey",
+            "description": "The pool."
+          },
+          "reason": {
+            "description": "Why, in the host's words.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the host said to ask again; `None` holds the pool for the current poll only.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pool",
+          "reason"
         ],
         "type": "object"
       },
@@ -2594,7 +3564,7 @@
       },
       "QueueRetryRequest": {
         "additionalProperties": false,
-        "description": "What a retry should do. Send an option of the item's `retry` in `/api/queue`.",
+        "description": "What a retry should do. Send an option of the item's `detail.retry` in `/api/queue`.",
         "properties": {
           "action": {
             "oneOf": [
@@ -3315,6 +4285,54 @@
         ],
         "type": "object"
       },
+      "QueueView": {
+        "description": "The queue as a person sees it: the runner, and the items.",
+        "properties": {
+          "busy": {
+            "type": "boolean"
+          },
+          "in_flight": {
+            "description": "Whether something of the queue is going: an item is running, preparing or merging, a ticket check is running, or an approved or prepared item can still merge. A paused queue has drained once it is false.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ItemView"
+            },
+            "type": "array"
+          },
+          "pause": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Pause"
+              }
+            ]
+          },
+          "runner": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RunnerView"
+              }
+            ]
+          },
+          "runner_status": {
+            "$ref": "#/components/schemas/RunnerStatus"
+          }
+        },
+        "required": [
+          "busy",
+          "items",
+          "runner_status",
+          "in_flight"
+        ],
+        "type": "object"
+      },
       "RefusedId": {
         "description": "An id a [`Refusal`] is about.",
         "properties": {
@@ -3770,6 +4788,26 @@
           }
         ]
       },
+      "ResumeFrom": {
+        "description": "Where a retried phase resumes: the run to resume and, optionally, the step to resume\nfrom (else the step that stopped it).",
+        "properties": {
+          "run_id": {
+            "description": "The run to resume.",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step to resume from; `None` re-runs the step that stopped the run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "type": "object"
+      },
       "ResumeWorkflowRequest": {
         "properties": {
           "force": {
@@ -3962,6 +5000,426 @@
         },
         "type": "object"
       },
+      "RunkonBeingFixed": {
+        "description": "A mark that someone is fixing what parked an item, until a time.\n\nWhile it counts, the item's [`Wait`](crate::Wait) is\n[`BeingFixed`](crate::Wait::BeingFixed) rather than a person request, and it keeps\nholding the items waiting for it with `after` instead of ending their holds. Once it\nruns out the item is a person request again.",
+        "properties": {
+          "by": {
+            "description": "Who is doing it, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "What is being done.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the mark was set.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "until": {
+            "description": "When it runs out.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note",
+          "since",
+          "until"
+        ],
+        "type": "object"
+      },
+      "RunkonClaimant": {
+        "description": "Who holds or asks for a claim. Identity is the kind and id.",
+        "properties": {
+          "id": {
+            "description": "Its id, in the host's terms.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ClaimantKind",
+            "description": "A person or an agent."
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RunkonPersonRequest": {
+        "description": "What a person is asked to do.",
+        "oneOf": [
+          {
+            "description": "Decide about a parked item.",
+            "properties": {
+              "options": {
+                "description": "The options, the recommended first.",
+                "items": {
+                  "$ref": "#/components/schemas/RunkonRetryOption"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "$ref": "#/components/schemas/ParkReason",
+                "description": "Why it is parked."
+              },
+              "request": {
+                "enum": [
+                  "parked"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "options",
+              "request"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer the gate the item's run waits at.",
+            "properties": {
+              "gate": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/GateWait",
+                    "description": "The gate, when the run reported it."
+                  }
+                ]
+              },
+              "phase": {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase."
+              },
+              "request": {
+                "enum": [
+                  "gate"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "phase",
+              "request"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RunkonRetryOption": {
+        "description": "What a person may do with a parked item.",
+        "oneOf": [
+          {
+            "description": "Resume the phase's run, from `step` or from the step that stopped it.",
+            "properties": {
+              "option": {
+                "enum": [
+                  "resume_from"
+                ],
+                "type": "string"
+              },
+              "run_id": {
+                "description": "The run to resume.",
+                "type": "string"
+              },
+              "step": {
+                "description": "The step to resume from; `None` re-runs the step that stopped the run.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "run_id",
+              "option"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Run the current phase again from its start, in a new run.",
+            "properties": {
+              "option": {
+                "enum": [
+                  "run_phase_again"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "option"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Go back to the first planned phase.",
+            "properties": {
+              "option": {
+                "enum": [
+                  "start_over"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "option"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Close the item as done.",
+            "properties": {
+              "option": {
+                "enum": [
+                  "close_as_done"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "option"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RunkonWait": {
+        "description": "What an item waits for.",
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunkonPersonRequest",
+                "description": "A person must act."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "person"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A person must act."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunkonBeingFixed",
+                "description": "Parked, but someone is fixing the cause until the mark runs out."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "being_fixed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "Parked, but someone is fixing the cause until the mark runs out."
+          },
+          {
+            "description": "Things it depends on that aren't done.",
+            "properties": {
+              "blockers": {
+                "description": "The open blockers.",
+                "items": {
+                  "$ref": "#/components/schemas/Blocker"
+                },
+                "type": "array"
+              },
+              "wait": {
+                "enum": [
+                  "blocker"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "blockers",
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Another item it holds on.",
+            "properties": {
+              "item": {
+                "$ref": "#/components/schemas/ItemId",
+                "description": "The other item."
+              },
+              "wait": {
+                "enum": [
+                  "after"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "item",
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BaseConflict",
+                "description": "Merging the new base into the item's work conflicts; the host's merge resolves it at\nthe item's turn, with no person. The item keeps its place and its turn."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "base_conflict"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "Merging the new base into the item's work conflicts; the host's merge resolves it at\nthe item's turn, with no person. The item keeps its place and its turn."
+          },
+          {
+            "description": "The runner is paused ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)),\nso it doesn't start the item's next phase.",
+            "properties": {
+              "reason": {
+                "description": "Why, in the host's words.",
+                "type": "string"
+              },
+              "since": {
+                "description": "When the pause was set.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "wait": {
+                "enum": [
+                  "paused"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "since",
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host doesn't let the item start its next phase yet\n([`QueueHost::may_start`](crate::QueueHost::may_start)).",
+            "properties": {
+              "reason": {
+                "description": "Why, in the host's words.",
+                "type": "string"
+              },
+              "wait": {
+                "enum": [
+                  "host"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A place in a pool.",
+            "properties": {
+              "place_in_line": {
+                "description": "Its place among the pool's waiters (1 is next), or `None` when it hasn't joined\nthem yet.",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pool": {
+                "$ref": "#/components/schemas/PoolKey",
+                "description": "The pool."
+              },
+              "wait": {
+                "enum": [
+                  "slot"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "pool",
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The runner that starts items is stopped.",
+            "properties": {
+              "wait": {
+                "enum": [
+                  "runner_stopped"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "wait"
+            ],
+            "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UsageHold",
+                "description": "Agent work is held (a usage limit)."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "usage_hold"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "Agent work is held (a usage limit)."
+          }
+        ]
+      },
       "RunnerStatus": {
         "description": "The queue runner's lease and whether its process is live, as `queue status` shows it.",
         "properties": {
@@ -4070,6 +5528,86 @@
         ],
         "type": "object"
       },
+      "RunnerView": {
+        "description": "The runner, as its record in the store says. Its lease's token and generation aren't\nshown.",
+        "properties": {
+          "drop_holds_requested": {
+            "description": "Whether the runner was asked to drop its holds and hasn't beaten since.",
+            "type": "boolean"
+          },
+          "heartbeat_at": {
+            "description": "Its last heartbeat.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "holds": {
+            "description": "The pools it holds back agent work in, as of its last heartbeat. Empty unless live.",
+            "items": {
+              "$ref": "#/components/schemas/PoolHold"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "The runner's id.",
+            "type": "string"
+          },
+          "label": {
+            "description": "The host's label for it, such as a machine name and a pid.",
+            "type": "string"
+          },
+          "lease_until": {
+            "description": "Its lease holds up to and including this time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "live": {
+            "description": "Whether it is live: not released, and its lease holds. A runner that isn't live\nstarts nothing.",
+            "type": "boolean"
+          },
+          "start_holds": {
+            "description": "The items whose start the host holds, with why, as of its last heartbeat. Empty\nunless live.",
+            "items": {
+              "$ref": "#/components/schemas/StartHold"
+            },
+            "type": "array"
+          },
+          "started_at": {
+            "description": "When it took the lease.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "stop_delivered": {
+            "description": "Whether the runner was told of that stop, so it acts on it.",
+            "type": "boolean"
+          },
+          "stop_requested": {
+            "description": "Whether a stop was asked for and not yet seen through.",
+            "type": "boolean"
+          },
+          "stopped_at": {
+            "description": "When it released the lease, if it did.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "live",
+          "started_at",
+          "heartbeat_at",
+          "lease_until",
+          "stop_requested",
+          "stop_delivered",
+          "drop_holds_requested",
+          "holds",
+          "start_holds"
+        ],
+        "type": "object"
+      },
       "Runs": {
         "description": "Who starts the runs an assignment is for.",
         "enum": [
@@ -4150,6 +5688,55 @@
           "live"
         ],
         "type": "string"
+      },
+      "StartHold": {
+        "description": "One item whose start the host holds ([`QueueHost::may_start`](crate::QueueHost::may_start),\nor a failed [`QueueHost::pool`](crate::QueueHost::pool) or\n[`QueueHost::fingerprint`](crate::QueueHost::fingerprint)), as of the runner's last\npoll. See [`Runner::start_holds`](crate::Runner::start_holds), and\n[`RunnerRecord::start_holds_at`] for another process.",
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/ItemId",
+            "description": "The item."
+          },
+          "phase": {
+            "$ref": "#/components/schemas/PhaseName",
+            "description": "The phase it waits to start."
+          },
+          "reason": {
+            "description": "Why, in the host's words, or the text of the error: from `pool`, `may_start` or\n`fingerprint`, or from the store when it couldn't read a remembered result.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item",
+          "phase",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "StartTries": {
+        "description": "How starting a phase's run has gone while no engine has taken it. Stored with the item, so\nanother runner goes on from it.",
+        "properties": {
+          "at": {
+            "description": "When the run was last started. Truncated to whole microseconds.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "failed": {
+            "description": "How many starts of the run failed. Apart from the item's attempts; at `max_attempts`\nthe runner parks the item.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settled": {
+            "description": "Whether the last start is dealt with already, because it returned an error or was\ncounted as timed out. The grace after it then counts nothing.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "failed",
+          "settled",
+          "at"
+        ],
+        "type": "object"
       },
       "StepLogResponse": {
         "description": "A step's log, as text.",
@@ -4409,6 +5996,27 @@
           "run_id",
           "step",
           "since"
+        ],
+        "type": "object"
+      },
+      "UsageHold": {
+        "description": "A hold on agent work.",
+        "properties": {
+          "reason": {
+            "description": "Why, in the host's words.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When it lifts, if known.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -5248,7 +6856,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those that show the queue (`GET /api/queue` and `GET /api/queue/{item_id}`) have an `ErrorBody` instead: decide by its `code`, show its `message`, and find what it is about in `ids`.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -6273,31 +7881,101 @@
     },
     "/api/queue": {
       "get": {
-        "description": "The fields of `conductor queue status --json`, read from the database alone: a request never\nasks GitHub and changes nothing. So `waiting_on[].reason` is always `not_merged`, and readiness\nis what the queue runner or `conductor queue status` last stored.",
-        "operationId": "get_queue",
+        "description": "The queue's items in order, without the finished ones unless `items=all`, read from the database alone: a request never asks GitHub and changes nothing. The `queue_changed` event on `/api/events` says when to fetch it again.\n\nEach item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is always `not_merged`, and readiness is what the queue runner or `conductor queue status` last stored.\n\nAn item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the runner as there. `detail.wait` and `runner_status.running` check its process.",
+        "operationId": "queue.list",
+        "parameters": [
+          {
+            "description": "`open` for the items that aren't done, the default, or `all`",
+            "in": "query",
+            "name": "items",
+            "required": false,
+            "schema": {
+              "default": "open",
+              "enum": [
+                "open",
+                "all"
+              ],
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/QueueStatus"
+                  "$ref": "#/components/schemas/QueueView"
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. `runner.pause` is the queue pause in force, null when the queue isn't paused; `in_flight` is true while an item is running, preparing or merging, a ticket check is running, or an approved or prepared one can still merge. Each item has a `stage` from a closed set and a `display` (`label`, `detail`, `tone`, `icon`): a client shows an item whose `state` it doesn't know by those, and matches a run to its item through `active_run_id` and `run_ids`. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_query": {
+                    "value": {
+                      "code": "invalid_query",
+                      "ids": [],
+                      "message": "the query string has a wrong value"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
           },
           "500": {
             "content": {
               "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             },
-            "description": "Internal error"
+            "description": "Internal Server Error"
           }
         },
-        "summary": "Show the milestone queue: the runner's state and the unfinished items.",
+        "summary": "The runner, and the queue's items with what each waits for",
         "tags": [
           "queue"
         ]
@@ -6333,7 +8011,7 @@
                 }
               }
             },
-            "description": "The queue is paused; the queue, as `GET /api/queue` returns it, with the pause in `runner.pause`"
+            "description": "The queue is paused; the queue, as `conductor queue status --json` prints it without the finished items, with the pause in `runner.pause`"
           },
           "400": {
             "content": {
@@ -6453,7 +8131,7 @@
                 }
               }
             },
-            "description": "The queue isn't paused (also when it wasn't); the queue, as `GET /api/queue` returns it, with `runner.pause` null"
+            "description": "The queue isn't paused (also when it wasn't); the queue, as `conductor queue status --json` prints it without the finished items, with `runner.pause` null"
           },
           "400": {
             "content": {
@@ -6481,6 +8159,122 @@
           "queue"
         ],
         "x-localhost-only": true
+      }
+    },
+    "/api/queue/{item_id}": {
+      "get": {
+        "description": "The item as the list has it, also once it is finished.",
+        "operationId": "queue.get",
+        "parameters": [
+          {
+            "description": "The id of a queue item, as `id` in an item gives it",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemView"
+                }
+              }
+            },
+            "description": "Done"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "forbidden": {
+                    "value": {
+                      "code": "forbidden",
+                      "ids": [],
+                      "message": "you may not do this"
+                    }
+                  },
+                  "foreign_host": {
+                    "value": {
+                      "code": "foreign_host",
+                      "ids": [],
+                      "message": "this server doesn't answer for that host"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "item_not_found": {
+                    "value": {
+                      "code": "item_not_found",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "invalid_item_id": {
+                    "value": {
+                      "code": "invalid_item_id",
+                      "ids": [],
+                      "message": "what is wrong, for a person"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "examples": {
+                  "failed": {
+                    "value": {
+                      "code": "failed",
+                      "ids": [],
+                      "message": "something went wrong on the server; its log says what"
+                    }
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "One queue item, open or done, with what it waits for",
+        "tags": [
+          "queue"
+        ]
       }
     },
     "/api/queue/{item_id}/move": {
@@ -6518,7 +8312,7 @@
                 }
               }
             },
-            "description": "The item moved; the new queue, as `GET /api/queue` returns it"
+            "description": "The item moved; the new queue, as `conductor queue status --json` prints it, without the finished items"
           },
           "400": {
             "content": {
@@ -6560,7 +8354,7 @@
     },
     "/api/queue/{item_id}/retry": {
       "post": {
-        "description": "Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a\nretry can do. The request starts no run itself: the queue runner does. `close_as_fixed` closes\nthe GitHub issue before it records anything.",
+        "description": "Only requests from localhost are accepted. `detail.retry` of the item in `/api/queue` lists\nwhat a retry can do. The request starts no run itself: the queue runner does. `close_as_fixed`\ncloses the GitHub issue before it records anything.",
         "operationId": "retry_queue_item",
         "parameters": [
           {

@@ -115,6 +115,26 @@ fn queue_status_json() {
     );
 }
 
+/// A gate is answered by its run and step IDs, so each one shown has both, wherever it is: in the
+/// item's own run, in a run that one called, or in the run that merges its PR.
+#[test]
+fn every_waiting_gate_has_its_run_and_step() {
+    let home = Home::new();
+    let in_child = fx::child_gate(&home.conn, &home.fixture);
+    let status = home.queue_json(&["status", "--json"], 0);
+    let surface = "conductor queue status --json";
+    fx::assert_gates_can_be_answered(surface, &status, &home.fixture, &in_child);
+
+    let reply = Mcp::start(home.command()).call("conductor_queue_status", json!({}));
+    let status = &reply["content"][0];
+    fx::assert_gates_can_be_answered(
+        "MCP conductor_queue_status",
+        status,
+        &home.fixture,
+        &in_child,
+    );
+}
+
 /// `(golden, repo, exit code)` of each `queue wait` outcome. The last needs a stopped runner.
 const WAITS: [(&str, &str, i32); 6] = [
     ("gate-waiting", "alpha", 4),
