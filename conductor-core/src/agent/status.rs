@@ -24,8 +24,12 @@ pub enum AgentRunStatus {
     Cancelled,
 }
 
-/// SQL list of the statuses for which `AgentRun::is_active()` is true. Keep in
+/// SQL list of the statuses for which [`AgentRunStatus::is_active`] is true. Keep in
 /// sync with `is_active()` (a unit test asserts they agree); use in `status IN {..}`.
+///
+/// The partial index `idx_agent_runs_active` (migration 112) has the same list as its predicate,
+/// and SQLite uses it only for a statement that repeats it. So a change here needs a migration
+/// that rebuilds the index; without one the query plan check fails.
 pub const ACTIVE_STATUSES_SQL: &str = "('running', 'waiting_for_feedback', 'idle')";
 
 impl AgentRunStatus {
@@ -39,6 +43,12 @@ impl AgentRunStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
+    }
+
+    /// Whether a run of this status hasn't ended: running, waiting for feedback, or an idle
+    /// interactive session whose process is still alive.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::WaitingForFeedback | Self::Idle)
     }
 }
 

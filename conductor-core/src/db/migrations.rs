@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 111;
+pub const LATEST_SCHEMA_VERSION: u32 = 112;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -335,7 +335,8 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_runkon_flow_schema_7(conn)?;
     add_runkon_flow_schema_8(conn)?;
     add_runkon_flow_schema_9(conn)?;
-    add_transcript_index(conn)
+    add_transcript_index(conn)?;
+    add_run_list_indexes(conn)
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -355,6 +356,28 @@ fn apply_migration(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Migration 112: the indexes of the statements that read all agent runs or workflow runs (#4348).
+/// Only a partial schema (in a test) lacks a table or a column, and it gets none of them.
+fn add_run_list_indexes(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 112, |tx| {
+        let mut indexable = column_exists(tx, "workflow_runs", "started_at")?;
+        for column in [
+            "status",
+            "started_at",
+            "ended_at",
+            "cost_usd",
+            "runtime",
+            "parent_run_id",
+        ] {
+            indexable &= column_exists(tx, "agent_runs", column)?;
+        }
+        if indexable {
+            tx.execute_batch(include_str!("migrations/112_run_list_indexes.sql"))?;
+        }
+        Ok(())
+    })
 }
 
 /// Migration 111: the index that finds the sessions with a transcript without reading all of
@@ -5787,6 +5810,119 @@ mod tests {
         .unwrap();
         run(&conn).expect("111 must tolerate agent_runs without runtime/transcript_path");
         assert!(!index_exists(&conn, "idx_agent_runs_transcript"));
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+    // ── Migration 112 (run list indexes) ────────────────────────────────────
+
+    /// `(table, index, partial, columns)` of the indexes migration 112 adds.
+    const INDEXES_112: [(&str, &str, bool, &str); 5] = [
+        (
+            "agent_runs",
+            "idx_agent_runs_active",
+            true,
+            "status,started_at",
+        ),
+        ("agent_runs", "idx_agent_runs_cost_ended", true, "ended_at"),
+        ("agent_runs", "idx_agent_runs_started", false, "started_at"),
+        (
+            "agent_runs",
+            "idx_agent_runs_takeover",
+            true,
+            "runtime,started_at",
+        ),
+        (
+            "workflow_runs",
+            "idx_workflow_runs_started",
+            false,
+            "started_at",
+        ),
+    ];
+
+    fn assert_schema_112(conn: &Connection) {
+        for (table, name, partial, columns) in INDEXES_112 {
+            let index = indexes_of(conn, table)
+                .into_iter()
+                .find(|(n, ..)| n == name);
+            assert_eq!(
+                index,
+                Some((name.to_string(), false, partial, columns.to_string()))
+            );
+        }
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_112_makes_the_indexes_in_a_new_database() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 112) };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema_112(&conn);
+    }
+
+    #[test]
+    fn test_migration_112_adds_the_indexes_to_a_database_of_0_42_0() {
+        const TABLES: [&str; 3] = ["agent_runs", "workflow_runs", "workflow_run_steps"];
+        let schema = |conn: &Connection| -> Vec<(String, Option<String>)> {
+            crate::db::query_collect(
+                conn,
+                "SELECT name, sql FROM sqlite_master ORDER BY type, name",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert_eq!(read_schema_version(&conn).unwrap(), 110);
+        for (_, name, ..) in INDEXES_112 {
+            assert!(!index_exists(&conn, name), "{name}");
+        }
+        let rows_before = TABLES.map(|t| rows_of(&conn, t, "*"));
+        assert_eq!(rows_before.each_ref().map(Vec::len), [4, 2, 2]);
+        let schema_before = schema(&conn);
+
+        run(&conn).expect("112 must migrate a database of 0.42.0");
+        assert_schema_112(&conn);
+        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+        // It drops nothing.
+        let schema_after = schema(&conn);
+        for object in &schema_before {
+            assert!(schema_after.contains(object), "{object:?}");
+        }
+
+        // Again with the indexes there, and with one missing.
+        set_version(&conn, 111);
+        run(&conn).expect("112 must tolerate what is there");
+        assert_schema_112(&conn);
+        assert_eq!(schema(&conn), schema_after);
+        conn.execute_batch("DROP INDEX idx_agent_runs_started;")
+            .unwrap();
+        set_version(&conn, 111);
+        run(&conn).expect("112 must add what is missing");
+        assert_schema_112(&conn);
+        assert_eq!(schema(&conn), schema_after);
+        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+    }
+
+    #[test]
+    fn test_migration_112_skips_when_columns_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO _conductor_meta VALUES ('schema_version', '111');
+             CREATE TABLE agent_runs (id TEXT PRIMARY KEY, status TEXT, started_at TEXT);",
+        )
+        .unwrap();
+        run(&conn).expect("112 must tolerate a schema without workflow_runs");
+        for (_, name, ..) in INDEXES_112 {
+            assert!(!index_exists(&conn, name), "{name}");
+        }
         assert_eq!(
             read_schema_version(&conn).unwrap(),
             LATEST_SCHEMA_VERSION as i64

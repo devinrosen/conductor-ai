@@ -114,10 +114,7 @@ impl AgentRun {
     /// Returns true if this run is currently active (running, waiting for
     /// feedback, or an idle interactive session whose process is still alive).
     pub fn is_active(&self) -> bool {
-        matches!(
-            self.status,
-            AgentRunStatus::Running | AgentRunStatus::WaitingForFeedback | AgentRunStatus::Idle
-        )
+        self.status.is_active()
     }
 
     /// Returns true if this is an interactive session between turns (RFC 021).

@@ -439,17 +439,20 @@ pub struct TakeoverLink {
 }
 
 /// Every takeover link, for showing the relation in both directions.
+///
+/// The runtime is a literal, not a parameter: SQLite uses the partial index
+/// `idx_agent_runs_takeover` (migration 112) only when it can see that the predicate matches.
 pub fn takeover_links(conn: &Connection) -> Result<Vec<TakeoverLink>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT i.id, i.parent_run_id, i.status, \
                 (SELECT MAX(s.step_name) FROM workflow_run_steps s \
                  WHERE s.child_run_id = i.parent_run_id) \
          FROM agent_runs i \
-         WHERE i.runtime = ?1 AND i.parent_run_id IS NOT NULL \
-         ORDER BY i.started_at, i.id",
-    )?;
+         WHERE i.runtime = '{RUNTIME_INTERACTIVE}' AND i.parent_run_id IS NOT NULL \
+         ORDER BY i.started_at, i.id"
+    ))?;
     let links = stmt
-        .query_map([RUNTIME_INTERACTIVE], |r| {
+        .query_map([], |r| {
             Ok(TakeoverLink {
                 interactive_run_id: r.get(0)?,
                 headless_run_id: r.get(1)?,
