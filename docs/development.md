@@ -80,6 +80,7 @@ Each runkon milestone is tried in conductor before runkon publishes it: conducto
   2. Check that every `runkon-*` entry in `Cargo.lock` names the same commit, and that no other crate moved.
   3. Run the full suite (`cargo test --workspace`).
   4. Commit `Cargo.lock`, with the code the newer commit needs.
+- **To add a runkon crate that conductor doesn't use yet,** give it a line in `[patch.crates-io]` like the others, and add its package entry to `Cargo.lock` by hand, at the commit the other `runkon-*` entries name. Cargo would lock the head of the branch for it instead, and can move unrelated crates.
 - **Never run such a build against the real home.** The branch can have migrations of runkon's own tables, and conductor's migration of the workflow tables to match, and the installed binaries then refuse the database. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([queue.md](queue.md#running-a-build-from-a-branch-with-a-new-migration), [Schema compatibility](architecture.md#schema-compatibility)). Before such a branch merges, check a copy of a real database backup with its build in a scratch home.
 - **A gap found in runkon** is filed there, in the milestone of the branch.
 - **No release can be cut meanwhile:** `scripts/release/bump.sh` refuses a `[patch]` section ([releasing.md](releasing.md)).

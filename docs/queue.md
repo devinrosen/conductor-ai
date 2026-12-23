@@ -571,8 +571,9 @@ that never comes. So each running step is compared with how long it usually take
 - **`slow`** is a step past its limit. **`stalled`** is an agent step past its limit that has also
   made no progress for `stall_floor_minutes`: no agent event, and nothing written to its log. A
   script's output shows only when it ends, so a script is only ever `slow`.
-- **Waiting doesn't count.** Time spent waiting for a place in a pool, a usage limit or a person is
-  in neither the step's time nor its history, and a step that waits for a person isn't reported.
+- **Waiting doesn't count.** Time spent waiting for a place in a pool, an outside source, a usage
+  limit or a person is in neither the step's time nor its history, and a step that waits for a person
+  isn't reported.
 - **One hang gives one report.** A `call workflow` step isn't checked itself, only the steps of the
   child run, and the report names the inner step and its run.
 - **The machine's sleep** is never taken for a stall. It does count in a step's time so far, so a
