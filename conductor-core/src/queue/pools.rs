@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(label(None, None, None), None);
     }
 
-    use runkon_pool::{PoolSpec, PoolStore as _};
+    use runkon_pool::PoolSpec;
 
     use super::*;
     use crate::queue::assignments::{assign, AssignRequest, AssignmentConfig, RunsChoice};
