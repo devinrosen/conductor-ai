@@ -57,5 +57,5 @@ runkon-flow = { version = "0.24.0-alpha", features = ["test-utils"] }
 # runkon's store conformance suite (flow_store_conformance!). Not on crates.io, so it comes from
 # git: from the branch the root Cargo.toml's `[patch.crates-io]` names while there is a patch, else
 # from the tag of the runkon release the other crates are at.
-runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v0.24.0-alpha" }
+runkon-test-support = { git = "https://github.com/runkon/runkon", branch = "release/0.25.0-alpha" }
 mockito = "0.32"
