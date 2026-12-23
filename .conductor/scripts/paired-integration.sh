@@ -9,10 +9,12 @@
 #    directory, `cargo update -p <library>-flow --precise <commit>` moves the lock there, and every
 #    <library>-* package taken from git must then name that commit.
 # 3. The conductor database is copied (paired_db_snapshot, read-only on the real one) with
-#    config.toml into a scratch home. Everything below runs with CONDUCTOR_HOME there and
-#    CONDUCTOR_DB_PATH unset, so the build never opens the real database. In the copy, the run's
-#    worktree row points at the temporary worktree, so the smokes find a registered worktree, and
-#    unfinished runs are marked cancelled, so nothing takes them for its own.
+#    config.toml into a scratch home. Everything below except the workspace tests runs with
+#    CONDUCTOR_HOME there and CONDUCTOR_DB_PATH unset. The tests run with both unset, so each test
+#    process makes its own temporary home, as in CI. Either way the build never opens the real
+#    database. In the copy, the run's worktree row points at the temporary worktree, so the smokes
+#    find a registered worktree, and unfinished runs are marked cancelled, so nothing takes them for
+#    its own.
 # 4. The checks: build, clippy, the workspace tests, the migration of the copy (it opens, has the
 #    build's schema versions and passes integrity_check) and the release smokes
 #    (release-test-smokes.sh). A failed build ends the list; otherwise all of them run, so that the
@@ -151,7 +153,8 @@ reset_home() {
 reset_home || paired_fail "could not copy the database into the scratch home"
 
 # in_host COMMAND… — run in the temporary worktree with the scratch home. Nothing that runs the
-# integration build may be started any other way.
+# integration build may be started any other way. The workspace tests start through it too, but drop
+# its CONDUCTOR_HOME (check_tests).
 BIN="${TARGET}/debug/conductor"
 in_host() {
   ( cd "${HOST_WT}" && env -u CONDUCTOR_DB_PATH -u DRY_RUN -u CONDUCTOR_DRY_RUN \
@@ -234,6 +237,9 @@ check_clippy() {
 check_tests() {
   local rc=0 name names="${1:-}" failed expr=""
   local -a exact=()
+  # Each test process then makes its own temporary home, as in CI. With a shared one, tests that run
+  # at the same time see each other's files (#4315).
+  local -a own_home=(env -u CONDUCTOR_HOME -u CONDUCTOR_DB_PATH)
   if [ -n "${names}" ]; then
     while IFS= read -r name; do
       [ -n "${name}" ] || continue
@@ -243,13 +249,13 @@ check_tests() {
     done <<< "${names}"
   fi
   if [ -n "${USE_NEXTEST}" ] && [ -n "${names}" ]; then
-    run_logged "tests that failed" cargo nextest run --workspace --no-fail-fast --no-tests=pass -E "${expr}" || rc=$?
+    run_logged "tests that failed" "${own_home[@]}" cargo nextest run --workspace --no-fail-fast --no-tests=pass -E "${expr}" || rc=$?
   elif [ -n "${USE_NEXTEST}" ]; then
-    run_logged tests cargo nextest run --workspace --no-fail-fast || rc=$?
+    run_logged tests "${own_home[@]}" cargo nextest run --workspace --no-fail-fast || rc=$?
   elif [ -n "${names}" ]; then
-    run_logged "tests that failed" cargo test --workspace --no-fail-fast -- --exact "${exact[@]}" || rc=$?
+    run_logged "tests that failed" "${own_home[@]}" cargo test --workspace --no-fail-fast -- --exact "${exact[@]}" || rc=$?
   else
-    run_logged tests cargo test --workspace --no-fail-fast || rc=$?
+    run_logged tests "${own_home[@]}" cargo test --workspace --no-fail-fast || rc=$?
   fi
   [ "${rc}" -ne 0 ] || return 0
   failed=$(paired_failed_tests "${OUT}")
