@@ -3,30 +3,9 @@
 
 use super::*;
 
-/// A sink the test can read.
-#[derive(Clone, Default)]
-struct Sink(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Sink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Sink {
-    /// What was printed since the last call.
-    fn take(&self) -> String {
-        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
-    }
-}
-
 /// A reporter with the real intervals, its sink and the time it starts at.
-fn reporter() -> (Reporter, Sink, Instant) {
-    let sink = Sink::default();
+fn reporter() -> (Reporter, SharedSink, Instant) {
+    let sink = SharedSink::default();
     (Reporter::new(Box::new(sink.clone())), sink, Instant::now())
 }
 

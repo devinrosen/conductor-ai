@@ -10,6 +10,7 @@ use runkon_flow::dsl::ScriptExtensions;
 use serde_json::{json, Value};
 
 use super::exec::{self, Ended, Spec};
+use super::progress::SharedSink;
 use super::result::{compact_json, flow_output_json, Common, Recorder, StageStatus};
 use super::schema::{self, Misfit, ScriptSource};
 use super::store::{self, Got, Store};
@@ -1871,20 +1872,6 @@ fn run_jobs_follow_the_compute_size_the_caller_passes() {
 
 // --- progress (#4329) -----------------------------------------------------------------------
 
-/// A sink for the progress lines that the test can read.
-#[derive(Clone, Default)]
-struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Run the test stage of a scratch repo whose `[commands] test` is `cmds` (TOML literal strings),
 /// printing every change at once: the result and the progress lines.
 fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
@@ -1896,7 +1883,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
     );
     sc.write("src/x.c", "int x = 1;\n");
     sc.commit("commands");
-    let lines = Lines::default();
+    let lines = SharedSink::default();
     let mut progress = Reporter::new(Box::new(lines.clone()));
     progress.min_gap = Duration::ZERO;
     let opts = VerifyOptions {
@@ -1913,7 +1900,7 @@ fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
         VerifyOutcome::Result(r) => *r,
         other => panic!("verify ended {other:?}"),
     };
-    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let text = lines.take();
     (result, text.lines().map(str::to_string).collect())
 }
 
@@ -1957,7 +1944,7 @@ fn the_spool_keeps_a_commands_progress_lines() {
     let d = tempfile::tempdir().unwrap();
     let log = d.path().join("out.log");
     let cmd = r#"echo one; echo '<<<PROGRESS>>> {"doing":"x"}' >&2; printf two"#;
-    let lines = Lines::default();
+    let lines = SharedSink::default();
     let mut progress = Reporter::new(Box::new(lines.clone()));
     progress.min_gap = Duration::ZERO;
     progress.start("check", Instant::now());
@@ -1968,7 +1955,7 @@ fn the_spool_keeps_a_commands_progress_lines() {
         std::fs::read_to_string(&log).unwrap(),
         format!("one\n{own}two")
     );
-    let printed = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let printed = lines.take();
     assert_eq!(
         printed,
         format!("<<<PROGRESS>>> {{\"doing\":\"check\"}}\n{own}")

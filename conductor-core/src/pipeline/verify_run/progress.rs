@@ -251,5 +251,30 @@ impl Reporter {
     }
 }
 
+/// A sink for the progress lines that a test can read, shared by the tests of this module and of
+/// `verify_run`.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl Write for SharedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl SharedSink {
+    /// What was printed since the last call.
+    pub(super) fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests;
