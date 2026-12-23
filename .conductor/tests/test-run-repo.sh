@@ -78,6 +78,17 @@ EXIT=$?
 assert_exit 0
 assert_stdout_contains "passed: 1, failed: 0"
 
+case_begin "a calling step's WORKFLOW_RUN_ID doesn't reach the tests"
+t=$(scratch_dir)
+cat > "$t/test-run-id.sh" <<'EOF2'
+#!/usr/bin/env bash
+[ -z "${WORKFLOW_RUN_ID+set}" ] && echo "PASS  unset" || echo "FAIL  set"
+EOF2
+STDOUT=$(WORKFLOW_RUN_ID=01CALLER bash "$RUN_SH" "$t/test-run-id.sh" 2>&1)
+EXIT=$?
+assert_exit 0
+assert_stdout_contains "passed: 1, failed: 0"
+
 # Parallel runs (#3689).
 
 # make_files NAME BODY [NAME BODY ...] — a scratch repo whose .conductor/tests holds a test file
