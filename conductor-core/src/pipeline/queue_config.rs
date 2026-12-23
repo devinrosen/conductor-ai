@@ -101,7 +101,7 @@ impl QueueConfig {
 
 /// A duration written as a whole number and a unit: `s`, `m` or `h` (`"90s"`, `"2m"`, `"1h"`).
 /// No space, no fraction, no other unit.
-fn parse_duration(value: &str) -> Option<Duration> {
+pub(crate) fn parse_duration(value: &str) -> Option<Duration> {
     let (digits, unit_secs) = [("s", 1), ("m", 60), ("h", 3600)]
         .into_iter()
         .find_map(|(unit, secs)| value.strip_suffix(unit).map(|digits| (digits, secs)))?;

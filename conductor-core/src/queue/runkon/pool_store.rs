@@ -47,6 +47,14 @@ enum User {
     Runner(Mutex<Connection>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each [`PoolStore::set_priority`] a [`RunPoolStore`] was asked on this thread: the pool, the
+    /// holder and the priority. The tests' runner polls on the test's own thread.
+    pub(crate) static SET_PRIORITIES: std::cell::RefCell<Vec<(PoolKey, Holder, i64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// How often a run that waits in its own process looks whether something serves it.
 const SERVER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -268,6 +276,12 @@ impl PoolStore for RunPoolStore {
         priority: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
+        #[cfg(test)]
+        SET_PRIORITIES.with(|asked| {
+            asked
+                .borrow_mut()
+                .push((pool.clone(), holder.clone(), priority))
+        });
         self.inner.set_priority(pool, holder, priority, now)
     }
 

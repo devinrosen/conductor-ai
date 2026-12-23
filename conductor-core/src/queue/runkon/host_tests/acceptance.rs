@@ -56,6 +56,7 @@ use crate::workflow::{
 use crate::worktree::{Worktree, WorktreeManager};
 
 mod assigned_pools;
+mod priority;
 
 /// An engine's lease on its run, as in [`runkon_flow::types::WorkflowExecConfig`].
 const LEASE_SECS: i64 = 30;
