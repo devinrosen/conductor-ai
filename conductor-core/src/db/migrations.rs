@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 110;
+pub const LATEST_SCHEMA_VERSION: u32 = 111;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -334,13 +334,13 @@ fn run_own(conn: &Connection) -> Result<()> {
     drop_old_queue_tables(conn)?;
     add_runkon_flow_schema_7(conn)?;
     add_runkon_flow_schema_8(conn)?;
-    add_runkon_flow_schema_9(conn)
+    add_runkon_flow_schema_9(conn)?;
+    add_transcript_index(conn)
 }
 
-/// Runs `body` as the migration to `version` of the workflow tables: one transaction that
-/// checks the version again, as another process may have the database open, and records the
-/// version at its end.
-fn apply_flow_migration(
+/// Runs `body` as the migration to `version`: one transaction that checks the version again, as
+/// another process may have the database open, and records the version at its end.
+fn apply_migration(
     conn: &Connection,
     version: u32,
     body: impl FnOnce(&Connection) -> Result<()>,
@@ -357,6 +357,23 @@ fn apply_flow_migration(
     Ok(())
 }
 
+/// Migration 111: the index that finds the sessions with a transcript without reading all of
+/// `agent_runs` (#4320). Only a partial schema (in a test) lacks the table or the columns.
+fn add_transcript_index(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 111, |tx| {
+        let mut indexable = true;
+        for column in ["runtime", "status", "transcript_path"] {
+            indexable &= column_exists(tx, "agent_runs", column)?;
+        }
+        if indexable {
+            tx.execute_batch(include_str!(
+                "migrations/111_agent_runs_transcript_index.sql"
+            ))?;
+        }
+        Ok(())
+    })
+}
+
 /// Migration 110: what runkon-flow's schema version 9 adds to the workflow tables (#4286), the
 /// `workflow_run_waits` table. Conductor had one of that name since migration 104, in another
 /// shape, so it is rebuilt with its rows, and its usage-limit waits, which runkon-flow doesn't
@@ -364,7 +381,7 @@ fn apply_flow_migration(
 /// already in the new shape is kept, and only what is missing is added. Only a partial schema
 /// (in a test) lacks `workflow_runs`.
 fn add_runkon_flow_schema_9(conn: &Connection) -> Result<()> {
-    apply_flow_migration(conn, 110, |tx| {
+    apply_migration(conn, 110, |tx| {
         if table_exists(tx, "workflow_runs")? {
             let sql = include_str!("migrations/110_runkon_flow_schema_9.sql");
             if column_exists(tx, "workflow_run_waits", "workflow_run_id")? {
@@ -403,7 +420,7 @@ fn without_old_shape_parts(sql: &str) -> String {
 /// checks the version again, as 108. Every statement is `IF NOT EXISTS` or `OR IGNORE`, so a
 /// half-applied run finishes. Only a partial schema (in a test) lacks `workflow_runs`.
 fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
-    apply_flow_migration(conn, 109, |tx| {
+    apply_migration(conn, 109, |tx| {
         if table_exists(tx, "workflow_runs")? {
             tx.execute_batch(include_str!("migrations/109_runkon_flow_schema_8.sql"))?;
         }
@@ -418,7 +435,7 @@ fn add_runkon_flow_schema_8(conn: &Connection) -> Result<()> {
 /// so a half-applied run finishes. Only a partial schema (in a test) lacks the workflow tables or
 /// the columns the indexes are on.
 fn add_runkon_flow_schema_7(conn: &Connection) -> Result<()> {
-    apply_flow_migration(conn, 108, |tx| {
+    apply_migration(conn, 108, |tx| {
         let sql = include_str!("migrations/108_runkon_flow_schema_7.sql");
         if table_exists(tx, "workflow_run_steps")? {
             add_missing_columns(tx, "workflow_run_steps", sql)?;
@@ -5704,5 +5721,75 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         run(&conn).unwrap();
         assert_schema_110(&conn);
+    }
+
+    // ── Migration 111 (transcript index) ────────────────────────────────────
+
+    fn assert_schema_111(conn: &Connection) {
+        let index = indexes_of(conn, "agent_runs")
+            .into_iter()
+            .find(|(name, ..)| name == "idx_agent_runs_transcript");
+        assert_eq!(
+            index,
+            Some((
+                "idx_agent_runs_transcript".to_string(),
+                false,
+                true,
+                "runtime,status".to_string()
+            ))
+        );
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_111_makes_the_index_in_a_new_database() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 111) };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema_111(&conn);
+    }
+
+    #[test]
+    fn test_migration_111_adds_the_index_to_a_database_of_0_41_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_41_0(&dir.path().join("conductor.db"));
+        assert!(!index_exists(&conn, "idx_agent_runs_transcript"));
+        let runs_before = rows_of(&conn, "agent_runs", "*");
+        assert!(!runs_before.is_empty());
+
+        run(&conn).expect("111 must migrate a database of 0.41.0");
+        assert_schema_111(&conn);
+        assert_eq!(rows_of(&conn, "agent_runs", "*"), runs_before);
+
+        // Again with the index there, and with it missing.
+        set_version(&conn, 110);
+        run(&conn).expect("111 must tolerate what is there");
+        assert_schema_111(&conn);
+        conn.execute_batch("DROP INDEX idx_agent_runs_transcript;")
+            .unwrap();
+        set_version(&conn, 110);
+        run(&conn).expect("111 must add what is missing");
+        assert_schema_111(&conn);
+        assert_eq!(rows_of(&conn, "agent_runs", "*"), runs_before);
+    }
+
+    #[test]
+    fn test_migration_111_skips_when_columns_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO _conductor_meta VALUES ('schema_version', '110');
+             CREATE TABLE agent_runs (id TEXT PRIMARY KEY, status TEXT);",
+        )
+        .unwrap();
+        run(&conn).expect("111 must tolerate agent_runs without runtime/transcript_path");
+        assert!(!index_exists(&conn, "idx_agent_runs_transcript"));
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 }
