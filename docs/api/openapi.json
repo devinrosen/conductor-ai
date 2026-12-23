@@ -7826,7 +7826,7 @@
                 }
               }
             },
-            "description": "Workflow run not found"
+            "description": "Workflow run not found, or the log recorded for an ended script step is gone"
           },
           "500": {
             "content": {
