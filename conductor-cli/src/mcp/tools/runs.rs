@@ -461,7 +461,9 @@ pub(super) fn tool_get_step_log(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::workflow::{render_step_log, resolve_step_log_target, StepLogMode};
+    use conductor_core::workflow::{
+        get_step_by_id, render_step_log, resolve_step_log_target, StepLogMode,
+    };
 
     let run_id = require_arg!(args, "run_id");
     let step_name = require_arg!(args, "step_name");
@@ -474,7 +476,7 @@ pub(super) fn tool_get_step_log(
         Ok(t) => t,
         Err(e) => return tool_err(e),
     };
-    match render_step_log(&target, mode) {
+    match render_step_log(&target, mode, |id| get_step_by_id(&conductor.conn, id)) {
         Ok(text) => tool_ok(text),
         Err(e) => tool_err(e),
     }
@@ -2030,6 +2032,33 @@ mod tests {
             .unwrap_or("");
         assert!(text.contains("left no log"), "{text}");
         std::fs::remove_file(log).ok();
+    }
+
+    #[test]
+    fn test_get_step_log_of_running_script_without_a_file_yet() {
+        let (f, conductor) = make_test_conductor();
+        let (run_id, step_id) = make_run_with_step(f.path(), "verify");
+        let dir = tempfile::tempdir().unwrap();
+        let conn = conductor_core::db::open_database(f.path()).expect("open db");
+        conn.execute(
+            "UPDATE workflow_run_steps SET role = 'script', status = 'running', \
+             output_file = ?1 WHERE id = ?2",
+            rusqlite::params![dir.path().join("verify.log").to_string_lossy(), step_id],
+        )
+        .unwrap();
+
+        let mut args = args_with("run_id", &run_id);
+        args.insert("step_name".to_string(), Value::String("verify".to_string()));
+        let result = tool_get_step_log(&conductor, &args);
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(
+            text.contains("Script step 'verify' has no log yet: it is still running."),
+            "{text}"
+        );
     }
 
     #[test]
