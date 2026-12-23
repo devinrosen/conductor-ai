@@ -694,3 +694,81 @@ fn a_models_override_sets_the_model_while_the_brief_stays_the_bases() {
     let err = step(&config, "implement", None).unwrap_err().to_string();
     assert!(err.contains("pipeline.toml"), "{err}");
 }
+
+/// A script that notes `name` in the worktree's `ran.txt` and succeeds.
+fn noting_script(name: &str) -> String {
+    let rest = OK_SCRIPT.trim_start_matches("#!/bin/sh\n");
+    format!("#!/bin/sh\necho {name} >> ran.txt\n{rest}")
+}
+
+/// #4162: with `[scripts] extensions = ["kts"]` a repo's `pr-body.kts` replaces the base's
+/// `pr-body.sh`, both for a workflow's `run` and for a base script that finds it with the real
+/// lib-path.sh's `lib_path`. Without the key the base's script runs in both.
+#[test]
+fn an_added_script_extension_overrides_a_base_script_only_with_the_key() {
+    let version = "7.8.1";
+    let caller = "#!/usr/bin/env bash\nset -euo pipefail\n\
+        source \"$(dirname \"${BASH_SOURCE[0]}\")/lib-path.sh\"\n\
+        lib_run \"$(lib_path pr-body)\"\n";
+    install_fixture_base(
+        &base_cache_root(),
+        version,
+        &[
+            ("scripts/pr-body.sh", &noting_script("base")),
+            ("scripts/caller.sh", caller),
+            (
+                "scripts/lib-path.sh",
+                include_str!("../../../../.conductor/scripts/lib-path.sh"),
+            ),
+        ],
+    );
+    let run = |scripts_table: &str| {
+        let e = env(version);
+        let toml = format!("base = \"{version}\"\n{scripts_table}");
+        write_repo_file(&e.ws, "pipeline.toml", &toml);
+        write_repo_file(&e.ws, "scripts/pr-body.kts", &noting_script("kts"));
+        let def = runkon_flow::dsl::parse_workflow_str(
+            &wf(
+                "exts",
+                " script direct { run = \".conductor/scripts/pr-body\" }\n \
+                 script sibling { run = \".conductor/scripts/caller\" }",
+            ),
+            "<test>",
+        )
+        .unwrap();
+        let result = crate::workflow::execute_workflow_standalone(&params(&e, def)).unwrap();
+        assert!(result.all_succeeded);
+        let ran = std::fs::read_to_string(e.ws.path().join("ran.txt")).unwrap();
+        (ran, recorded(&e, "exts").unwrap().overrides)
+    };
+
+    let (ran, overrides) = run("[scripts]\nextensions = [\"kts\"]\n");
+    assert_eq!(ran, "kts\nkts\n");
+    assert_eq!(overrides, ["scripts/pr-body.kts"]);
+
+    let (ran, overrides) = run("");
+    assert_eq!(ran, "base\nbase\n");
+    assert!(overrides.is_empty(), "{overrides:?}");
+}
+
+/// The key also works in a repo that pins no base.
+#[test]
+fn an_added_script_extension_works_without_a_pinned_base() {
+    let e = env("7.8.2");
+    write_repo_file(
+        &e.ws,
+        "pipeline.toml",
+        "[scripts]\nextensions = [\"kts\"]\n",
+    );
+    write_repo_file(&e.ws, "scripts/mine.kts", &noting_script("kts"));
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf("own", " script s { run = \".conductor/scripts/mine\" }"),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def)).unwrap();
+    assert!(result.all_succeeded);
+    let ran = std::fs::read_to_string(e.ws.path().join("ran.txt")).unwrap();
+    assert_eq!(ran, "kts\n");
+    assert!(recorded(&e, "own").is_none());
+}

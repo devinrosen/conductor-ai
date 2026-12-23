@@ -10,9 +10,11 @@
 #
 # A NAME with an ending (lib-gh-retry.sh, pr-body.sh) is found by that exact name. A NAME with no
 # "." (pr-body) is a script to run, found the way a workflow's `run` finds one (#4127): in each
-# folder the exact file NAME wins, else the one file NAME.<ending> with an ending from the list
-# below, so a repo's pr-body.py replaces the base's pr-body.sh. The first folder with a match
+# folder the exact file NAME wins, else the one file NAME.<ending> with a script ending, so a repo's pr-body.py replaces the base's pr-body.sh. The first folder with a match
 # wins. Two NAME.<ending> files in one folder are an error that names both.
+# The script endings are the run's, which the engine gives every script step in
+# $RUNKON_SCRIPT_EXTENSIONS: its default list plus the repo's `[scripts] extensions` in
+# .conductor/pipeline.toml (#4162). Unset or empty, the list below applies.
 # One difference in order for a NAME with no ".": when the caller is the base's own script (its
 # folder is $CONDUCTOR_PIPELINE_BASE/scripts), the repo's folder is searched before it, so the
 # repo's override of a sibling script applies to base callers as it does to a `run` step.
@@ -34,23 +36,22 @@
 # Bash 3.2 compatible.
 
 # The endings a script found by its name without the ending may have, compared
-# case-insensitively. A copy of runkon_flow::dsl::SCRIPT_ENDINGS: keep the two in sync.
+# case-insensitively, when $RUNKON_SCRIPT_EXTENSIONS doesn't give them (an older engine, or a
+# script run by hand). A copy of runkon_flow::dsl::SCRIPT_ENDINGS; a conductor-core test checks
+# that the two are equal.
 LIB_PATH_SCRIPT_ENDINGS="sh bash zsh ksh fish py rb pl php js mjs cjs ts lua tcl r jl nu ps1 swift exs groovy awk"
 
 # _lib_path_endings DIR NAME — print each DIR/NAME.<ending> file, ending in the list, one a line.
 _lib_path_endings() {
-  local dir="$1" name="$2" f ending lower e
+  local dir="$1" name="$2" f ending lower
+  local list="${RUNKON_SCRIPT_EXTENSIONS:-${LIB_PATH_SCRIPT_ENDINGS}}"
   for f in "${dir}/${name}".*; do
     [ -f "${f}" ] || continue
     ending="${f#"${dir}/${name}".}"
-    case "${ending}" in "" | *.*) continue ;; esac
+    # An ending with whitespace (x.sh py) must not match two neighbours in the list.
+    case "${ending}" in "" | *.* | *[[:space:]]*) continue ;; esac
     lower=$(printf '%s' "${ending}" | tr '[:upper:]' '[:lower:]')
-    for e in ${LIB_PATH_SCRIPT_ENDINGS}; do
-      if [ "${lower}" = "${e}" ]; then
-        printf '%s\n' "${f}"
-        break
-      fi
-    done
+    case " ${list} " in *" ${lower} "*) printf '%s\n' "${f}" ;; esac
   done
   return 0
 }

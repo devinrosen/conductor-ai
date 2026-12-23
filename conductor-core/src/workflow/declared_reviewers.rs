@@ -9,7 +9,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use runkon_flow::dsl::{Condition, ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode};
+use runkon_flow::dsl::{
+    Condition, ScriptExtensions, ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
+};
 
 use super::batch_validate::script_nodes;
 use crate::pipeline::DeclaredReviewer;
@@ -18,8 +20,8 @@ pub(crate) const HOOK_WORKFLOW: &str = "hook-reviewers";
 const REVIEW_WORKFLOW: &str = "review-pr";
 
 /// The base script that sets the markers, by its name without the ending, and the name its
-/// step is documented under. A `run` names it with no ending or one in
-/// [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS) (#4127).
+/// step is documented under. A `run` names it with no ending or one of the repo's script
+/// endings (#4127, #4162).
 const DETECT_SCRIPT: &str = "detect-declared-reviewers";
 const DETECT_STEP: &str = "detect-declared-reviewers";
 
@@ -72,25 +74,23 @@ fn guarded_calls(
 }
 
 /// Whether a step's `run` names the detect script: its file stem is [`DETECT_SCRIPT`], with no
-/// ending or one in [`SCRIPT_ENDINGS`](runkon_flow::dsl::SCRIPT_ENDINGS).
-fn runs_detect_script(run: &str) -> bool {
+/// ending or one in `extensions`.
+fn runs_detect_script(run: &str, extensions: &ScriptExtensions) -> bool {
     let path = Path::new(run);
     if path.file_stem().is_none_or(|f| f != DETECT_SCRIPT) {
         return false;
     }
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
-        Some(ending) => {
-            runkon_flow::dsl::SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str())
-        }
+        Some(ending) => extensions.contains(ending),
     }
 }
 
 /// The names of `hook`'s steps that run the detect script, in source order.
-fn detect_steps(hook: &WorkflowDef) -> Vec<String> {
+fn detect_steps(hook: &WorkflowDef, extensions: &ScriptExtensions) -> Vec<String> {
     script_nodes(hook)
         .into_iter()
-        .filter(|s| runs_detect_script(&s.run))
+        .filter(|s| runs_detect_script(&s.run, extensions))
         .map(|s| s.name.clone())
         .collect()
 }
@@ -108,8 +108,9 @@ fn call_hint(reviewer: &DeclaredReviewer, step: &str) -> Option<String> {
 fn declared_reviewer_issues(
     hook: &WorkflowDef,
     declared: &[DeclaredReviewer],
+    extensions: &ScriptExtensions,
 ) -> Vec<ValidationError> {
-    let found = detect_steps(hook);
+    let found = detect_steps(hook, extensions);
     let hint_step = found.first().map_or(DETECT_STEP, String::as_str);
     let is_detect = |step: &str| step == DETECT_STEP || found.iter().any(|s| s == step);
 
@@ -178,21 +179,22 @@ pub(super) fn reports_on(workflow: &str, hook_in_batch: bool) -> bool {
 
 /// The declared-reviewer errors of `workflow`, for which [`reports_on`] holds. `declared` is
 /// the repo's reviewers, or the error reading them. `load` finds the hook when `workflow` is
-/// review-pr.
+/// review-pr, and `extensions` are the repo's script endings.
 pub(super) fn declared_reviewer_errors(
     workflow: &WorkflowDef,
     declared: std::result::Result<Vec<DeclaredReviewer>, String>,
     load: &dyn Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
+    extensions: &ScriptExtensions,
 ) -> Vec<ValidationError> {
     let declared = match declared {
         Ok(declared) => declared,
         Err(message) => return vec![ValidationError::new(message)],
     };
     if workflow.name == HOOK_WORKFLOW {
-        return declared_reviewer_issues(workflow, &declared);
+        return declared_reviewer_issues(workflow, &declared, extensions);
     }
     match load(HOOK_WORKFLOW) {
-        Ok(hook) => declared_reviewer_issues(&hook, &declared),
+        Ok(hook) => declared_reviewer_issues(&hook, &declared, extensions),
         Err(WorkflowLoadError::NotFound(_)) => declared
             .iter()
             .map(|reviewer| {
@@ -239,7 +241,7 @@ mod tests {
     }
 
     fn messages(hook: &WorkflowDef, agents: &[&str]) -> Vec<String> {
-        declared_reviewer_issues(hook, &declared(agents))
+        declared_reviewer_issues(hook, &declared(agents), &ScriptExtensions::default())
             .into_iter()
             .map(|e| e.message)
             .collect()
@@ -283,7 +285,11 @@ mod tests {
             "  script detect-old { run = \"old.sh\" }\n  parallel {\n    call review-ui { if = \"detect-old.run_review_ui\" }\n  }",
         ] {
             let wf = hook(body);
-            let errors = declared_reviewer_issues(&wf, &declared(&["review-ui"]));
+            let errors = declared_reviewer_issues(
+                &wf,
+                &declared(&["review-ui"]),
+                &ScriptExtensions::default(),
+            );
             assert_eq!(errors.len(), 1, "{body}: {errors:?}");
             assert!(errors[0].message.contains("'review-ui' is declared"));
             assert!(errors[0].hint.as_deref().unwrap().contains(
@@ -353,20 +359,26 @@ mod tests {
 
     #[test]
     fn runs_detect_script_matches_any_one_script_ending() {
+        let default = ScriptExtensions::default();
         for run in [
             ".conductor/scripts/detect-declared-reviewers",
             ".conductor/scripts/detect-declared-reviewers.sh",
             ".conductor/scripts/detect-declared-reviewers.py",
         ] {
-            assert!(runs_detect_script(run), "{run}");
+            assert!(runs_detect_script(run, &default), "{run}");
         }
         for run in [
             ".conductor/scripts/detect-declared-reviewers.sh.bak",
             ".conductor/scripts/detect-declared-reviewers.md",
             ".conductor/scripts/detect-other.sh",
         ] {
-            assert!(!runs_detect_script(run), "{run}");
+            assert!(!runs_detect_script(run, &default), "{run}");
         }
+        // An ending the repo adds counts only with the key.
+        let run = ".conductor/scripts/detect-declared-reviewers.kts";
+        let kts = ScriptExtensions::with_extras(["kts"]).unwrap();
+        assert!(runs_detect_script(run, &kts));
+        assert!(!runs_detect_script(run, &default));
     }
 
     #[test]
@@ -386,10 +398,15 @@ mod tests {
         let run = |agents: &[&str],
                    found: std::result::Result<WorkflowDef, WorkflowLoadError>|
          -> Vec<String> {
-            declared_reviewer_errors(&review_pr, Ok(declared(agents)), &|_| found.clone())
-                .into_iter()
-                .map(|e| e.message)
-                .collect()
+            declared_reviewer_errors(
+                &review_pr,
+                Ok(declared(agents)),
+                &|_| found.clone(),
+                &ScriptExtensions::default(),
+            )
+            .into_iter()
+            .map(|e| e.message)
+            .collect()
         };
         let missing = || Err(WorkflowLoadError::NotFound("no".into()));
         let msgs = run(&["review-ui", "review-b"], missing());
@@ -403,9 +420,12 @@ mod tests {
 
     #[test]
     fn unreadable_declarations_are_an_error() {
-        let errors = declared_reviewer_errors(&hook(""), Err("bad pipeline.toml".into()), &|_| {
-            Err(WorkflowLoadError::NotFound("no".into()))
-        });
+        let errors = declared_reviewer_errors(
+            &hook(""),
+            Err("bad pipeline.toml".into()),
+            &|_| Err(WorkflowLoadError::NotFound("no".into())),
+            &ScriptExtensions::default(),
+        );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].message, "bad pipeline.toml");
     }
