@@ -94,6 +94,7 @@ exclude = [
   "scripts/release-test-smokes.sh",
   "scripts/release-test-downstream.sh",
   "scripts/release-bump.sh",
+  "scripts/release-version-checks.sh",
   "scripts/release-after-merge.sh",
   # Tests those scripts.
   "tests/test-release-conductor-hooks.sh",

@@ -84,6 +84,8 @@ macro_rules! semver_with_build {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     const A: BuildInfo = BuildInfo {
@@ -126,5 +128,145 @@ mod tests {
         init(B);
         assert_eq!(get(), got);
         assert!(VERSION.len() > 1);
+    }
+
+    /// How a test reads the version. Split, so that this file's own tests don't contain it.
+    const VERSION_ENV: &str = concat!("CARGO_PKG", "_VERSION");
+
+    /// The test functions in `source` that contain [`VERSION_ENV`] outside a
+    /// `mod release_version` block. It reads lines, not syntax: rustfmt closes a block at the
+    /// indentation of the line that opened it.
+    fn version_tests_outside_module(source: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        // The line that closes the `release_version` module or the test function being read.
+        let mut module_end: Option<String> = None;
+        let mut test: Option<(String, String)> = None;
+        let mut after_test_attribute = false;
+        for line in source.lines() {
+            let text = line.trim_start();
+            let closing = format!("{}}}", &line[..line.len() - text.len()]);
+            if let Some(end) = &module_end {
+                if line == end {
+                    module_end = None;
+                }
+            } else if let Some((name, end)) = &test {
+                if line.contains(VERSION_ENV) && found.last() != Some(name) {
+                    found.push(name.clone());
+                }
+                if line == end {
+                    test = None;
+                }
+            } else if text == "mod release_version {" {
+                module_end = Some(closing);
+            } else if text.starts_with("#[test]") || text.starts_with("#[tokio::test") {
+                after_test_attribute = true;
+            } else if after_test_attribute && !text.starts_with("//") {
+                let Some((_, rest)) = text.split_once("fn ") else {
+                    continue;
+                };
+                after_test_attribute = false;
+                // An empty body is closed on the same line.
+                if !text.ends_with('}') {
+                    let name = rest.split(['(', '<']).next().unwrap_or(rest);
+                    test = Some((name.to_string(), closing));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn version_tests_are_found_only_outside_the_module() {
+        let read = format!("    assert_eq!(v, env!(\"{VERSION_ENV}\"));");
+        let source = |lines: &[&str]| lines.join("\n");
+
+        let hit = source(&["#[test]", "#[cfg(unix)]", "fn hit() {", &read, "}"]);
+        assert_eq!(version_tests_outside_module(&hit), ["hit"]);
+        let hit = source(&[
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "async fn hit() {",
+            &read,
+            "}",
+        ]);
+        assert_eq!(version_tests_outside_module(&hit), ["hit"]);
+
+        let indented = format!("    {read}");
+        let in_module = [
+            "mod release_version {",
+            "    #[test]",
+            "    fn fine() {",
+            &indented,
+            "    }",
+            "}",
+        ];
+        assert!(version_tests_outside_module(&source(&in_module)).is_empty());
+        // The module's end is seen: a test after it counts again.
+        let mut after = in_module.to_vec();
+        after.extend(["#[test]", "fn hit() {", &read, "}"]);
+        assert_eq!(version_tests_outside_module(&source(&after)), ["hit"]);
+
+        let helper = source(&[
+            "#[test]",
+            "fn empty() {}",
+            "#[test]",
+            "fn fine() {",
+            "    helper();",
+            "}",
+            "fn helper() {",
+            &read,
+            "}",
+        ]);
+        assert!(version_tests_outside_module(&helper).is_empty());
+    }
+
+    fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        // Not every crate has a `tests` directory.
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("read a source directory").path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// The release runs the tests in modules named `release_version` again after it raises the
+    /// version (#4322), so a test that reads the version must be in one.
+    #[test]
+    fn tests_reading_the_version_are_in_release_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&root).expect("read the workspace") {
+            let entry = entry.expect("read the workspace");
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("conductor-") {
+                rust_files(&entry.path().join("src"), &mut files);
+                rust_files(&entry.path().join("tests"), &mut files);
+            }
+        }
+        assert!(
+            files.iter().any(|f| f.ends_with("src/build_info.rs")),
+            "no sources found under {}",
+            root.display()
+        );
+        files.sort();
+        let mut problems = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("read a source file");
+            for test in version_tests_outside_module(&source) {
+                problems.push(format!("{}: {test}", file.display()));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "these tests read {VERSION_ENV} outside a `mod release_version` block, so the release \
+             wouldn't run them after it raises the version. Move each into one \
+             (docs/development.md, \"Tests that depend on the version\").\n{}",
+            problems.join("\n")
+        );
     }
 }
