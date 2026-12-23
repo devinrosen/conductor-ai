@@ -52,7 +52,17 @@ A conductor milestone that uses unreleased runkon work is paired with the runkon
 
 A milestone's contents change as tickets are checked and split. Keep the version rule true while they do ([Choosing the version](#choosing-the-version)): a patch release takes fixes and small improvements, nothing that needs a migration or breaks something.
 
-- **A ticket too big for one PR:** split it into numbered sub-tickets (`Part 1/3 of #N`), each with its own criteria and a "blocked by" link to the part before it. The original stays open as their umbrella, out of the queue.
+- **A ticket too big for one PR:** split it into numbered sub-tickets (`Part 1/3 of #N`), each with its own criteria and a "blocked by" link to the part before it. The original stays open as their umbrella, out of the queue, and is closed when the last part has merged and its own criteria are met. Mark it so that nobody takes it for a ticket the queue forgot:
+  - give it the `umbrella` label, and take off `qualified` and `needs-work`;
+  - put it in the milestone of its last part;
+  - link each part as a GitHub sub-issue, so that the umbrella shows its progress ("1 of 2"). `sub_issue_id` is the part's REST id, not its number:
+
+    ```bash
+    gh api -X POST repos/<owner>/<repo>/issues/<umbrella>/sub_issues \
+      -F sub_issue_id=$(gh api repos/<owner>/<repo>/issues/<part> --jq .id)
+    ```
+
+  The sub-issue link doesn't order the parts: they still need their "blocked by" links.
 - **A gap that belongs in runkon:** file it in runkon's next milestone and make the conductor ticket blocked by it, rather than adding a conductor-only version that would later be removed. The conductor ticket moves to the milestone paired with that runkon release. Until runkon publishes it, conductor can build on runkon's release branch ([Building on an unreleased runkon](development.md#building-on-an-unreleased-runkon)).
 - **Work that a later milestone replaces:** move it to that milestone, blocked by what replaces it, and narrow it to what is left afterwards.
 - **A follow-up release:** small improvements and fixes that don't need to ship with the milestone's main change go to `X.Y.Z+1`, its own milestone and release branch.
