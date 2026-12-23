@@ -88,6 +88,20 @@ assert_exit 0
 assert_marker device_pending
 assert_context_contains "verify said: no pipeline verify --defer"
 
+case_begin "device-pending: verify's progress lines aren't quoted as the reason, but are passed on (#4329)"
+new_case
+cat > "$layer/scripts/verify.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "the device is not connected" >&2
+echo '<<<PROGRESS>>> {"doing":"UI tests","done":1,"total":2}' >&2
+echo "not json"
+STUB
+pending
+assert_exit 0
+assert_marker device_pending
+assert_context_contains "(verify said: the device is not connected)"
+assert_stderr_contains '<<<PROGRESS>>> {"doing":"UI tests","done":1,"total":2}'
+
 case_begin "device-pending: a dry run checks nothing"
 new_case
 pending "STUB_RESULT=$(result '["device_pending"]' '[]')" DRY_RUN=true

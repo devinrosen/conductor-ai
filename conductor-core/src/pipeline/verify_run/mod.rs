@@ -41,6 +41,10 @@
 //! limit, bounded output) and are read by [`readers`]. The result ([`result`]) keeps
 //! verify.sh's fields and formats and adds `stage` and `stages`.
 //!
+//! Progress (#4329): a progress line goes to stderr when a check starts, and then as its
+//! command's output shows how far it is ([`progress`]). Skipped, replayed and deferred checks
+//! and `--summary` print none.
+//!
 //! Skipping (#4116): a stage whose covered files haven't changed since it passed is not run
 //! again ([`memo`]). Only a pass on a clean, unmoved tree with no untracked covered file is
 //! remembered, with the commit it ran on, a hash of what decides the checks (conductor's
@@ -68,6 +72,7 @@
 pub mod exec;
 pub mod flaky;
 pub mod memo;
+mod progress;
 pub mod readers;
 pub mod result;
 pub mod schema;
@@ -83,6 +88,7 @@ use std::time::Instant;
 use serde_json::value::RawValue;
 
 use self::exec::{Capture, Ended, Spec};
+use self::progress::Reporter;
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
 use crate::pipeline::verify_config::{load_verify_config, ReaderKind, Stage, VerifyConfig};
@@ -289,6 +295,11 @@ impl Tested {
 
 /// Run verify as `opts` asks.
 pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
+    run_verify_with(opts, Reporter::stderr())
+}
+
+/// [`run_verify`], with its progress lines going to `progress`.
+fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
     let tested = Tested::read(&opts.repo);
     let mut common = Common {
         load_at_start: load_avg_1m(),
@@ -327,6 +338,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
         cfg: &cfg,
         plan: &plan,
         env: exec::clean_env(),
+        progress,
         logs: logs.path().to_path_buf(),
         n: 0,
         build_failed: None,
@@ -709,6 +721,7 @@ struct Run<'a> {
     cfg: &'a VerifyConfig,
     plan: &'a VerifyPlan,
     env: Vec<(OsString, OsString)>,
+    progress: Reporter,
     logs: PathBuf,
     n: usize,
     /// The build check that failed ([`BUILD_GATES`]), in this run or (for `--stage
@@ -744,9 +757,14 @@ impl Run<'_> {
         own.or(self.cfg.stages.timeout)
     }
 
+    /// The check `name` starts: called just before its first command.
+    fn begin(&mut self, name: &str) {
+        self.progress.start(name, Instant::now());
+    }
+
     /// Run `spec`; a cancel marks the run cancelled.
     fn exec(&mut self, spec: &Spec) -> Ended {
-        let ended = exec::run(spec).unwrap_or_else(|e| {
+        let ended = exec::run_watched(spec, &mut self.progress).unwrap_or_else(|e| {
             let (Capture::Merged(p) | Capture::Split { err: p, .. }) = &spec.capture;
             if let Err(we) = std::fs::write(p, format!("could not run `{}`: {e}\n", spec.program))
             {
@@ -808,6 +826,7 @@ impl Run<'_> {
         }
         // fmt-fix runs just before verify, so a failure here means rustfmt itself couldn't
         // format the code, usually a parse error.
+        self.begin("cargo fmt");
         let log = self.log("fmt");
         let t0 = Instant::now();
         let ended = self.cargo(
@@ -832,6 +851,8 @@ impl Run<'_> {
         }
         // A [path_tests] crate runs filtered tests only, no clippy (#4204).
         for krate in self.plan.clippy_crates() {
+            let name = format!("cargo clippy -p {krate}");
+            self.begin(&name);
             let log = self.log("clippy");
             let mut a = args(&["clippy", "-p", &krate, "--all-targets"]);
             a.extend(self.cfg.clippy_args.iter().cloned());
@@ -842,7 +863,6 @@ impl Run<'_> {
                 return;
             }
             let secs = t0.elapsed().as_secs();
-            let name = format!("cargo clippy -p {krate}");
             if ended.success() {
                 rec.pass(&name, "no warnings", secs);
             } else {
@@ -930,6 +950,7 @@ impl Run<'_> {
             rec.skip(name, self.not_run());
             return;
         }
+        self.begin(name);
         let log = self.log(log_name);
         let t0 = Instant::now();
         let ended = self.cargo(a, &log, &[]);
@@ -1027,6 +1048,7 @@ impl Run<'_> {
         // One call for every snapshot test binary, with the workspace's feature resolution, so
         // it reuses the test targets just built (#4205). A failing snapshot assertion fails the
         // test; only the .snap.new files matter.
+        self.begin(NAME);
         let log = self.log("snap");
         let mut a = workspace_cargo(&["test"], &[], self.cfg.workspace_features_args());
         let mut bins: Vec<String> = targets.into_iter().map(|(_, bin)| bin).collect();
@@ -1110,6 +1132,7 @@ impl Run<'_> {
             self.validate_status = Some("skipped".to_string());
             return;
         }
+        self.begin(NAME);
         let log = self.log("validate");
         let mut conductor = self.cfg.conductor.clone();
         let program = conductor.remove(0);
@@ -1207,6 +1230,10 @@ impl Run<'_> {
     fn nextest(&mut self, rec: &mut Recorder) -> Vec<String> {
         let mut passed = Vec::new();
         for krate in self.plan.crates.clone() {
+            // The name stays `cargo nextest -p <crate>`: stages, the summary merge and the
+            // build-failed skips key on it. The filter goes in the summary (#4204).
+            let name = format!("cargo nextest -p {krate}");
+            self.begin(&name);
             let log = self.log("nextest");
             let filter = self.plan.filter_for(&krate).map(str::to_string);
             let a = nextest_args(
@@ -1221,9 +1248,6 @@ impl Run<'_> {
                 return passed;
             }
             let secs = t0.elapsed().as_secs();
-            // The name stays `cargo nextest -p <crate>`: stages, the summary merge and the
-            // build-failed skips key on it. The filter goes in the summary (#4204).
-            let name = format!("cargo nextest -p {krate}");
             let mut summary = readers::nextest_summary(&log);
             let leaks = readers::leaky_tests(&log);
             if !leaks.is_empty() {
@@ -1355,6 +1379,7 @@ impl Run<'_> {
         if total == 0 {
             return;
         }
+        self.begin(NAME);
         let start = Instant::now();
         let mut done = 0u32;
         let mut capped = false;
@@ -1506,6 +1531,7 @@ impl Run<'_> {
                 err: err.clone(),
             },
         };
+        self.begin(NAME);
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1611,6 +1637,7 @@ impl Run<'_> {
             Spec::bash_file(".conductor/tests/run.sh", &self.opts.repo, env, log.clone())
                 .with_timeout(self.timeout(None));
         spec.args.extend(selection.args().iter().cloned());
+        self.begin(NAME);
         let t0 = Instant::now();
         let ended = self.exec(&spec);
         if self.cancelled {
@@ -1737,6 +1764,7 @@ impl Run<'_> {
             let mut env = self.env.clone();
             env.retain(|(k, _)| k != "FEATURE_BASE_BRANCH");
             env.push(("FEATURE_BASE_BRANCH".into(), self.opts.base.clone().into()));
+            self.begin(&t.name);
             let t0 = Instant::now();
             let mut failure: Option<(String, PathBuf)> = None;
             for i in 1..=t.repeat {
@@ -1804,6 +1832,7 @@ impl Run<'_> {
         reader: Option<ReaderKind>,
         timeout: Option<u64>,
     ) -> bool {
+        self.begin(name);
         let log = self.log("cmd");
         let spec = Spec::bash(cmd, &self.opts.repo, self.env.clone(), log.clone())
             .with_timeout(self.timeout(timeout));

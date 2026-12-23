@@ -15,6 +15,9 @@
 //!   into a spool file of at most [`SPOOL_CAP`] bytes; the rest is read and dropped, and the
 //!   file ends with [`TRUNCATED_MARKER`]. Memory stays bounded whatever the command prints. A
 //!   command can ask for its stdout apart from its stderr ([`Capture::Split`]).
+//! - **Progress.** The drain threads also show each chunk to a [`Scanner`], and the wait loop
+//!   prints the progress line that is due ([`super::progress`], #4329). The spool keeps every
+//!   byte, a command's own progress lines included.
 //! - **Time limit.** SIGTERM to the group, [`KILL_GRACE`] later SIGKILL.
 //! - **Cancel.** [`install_cancel_handlers`] makes SIGTERM, SIGINT and SIGHUP set a flag; the
 //!   wait loop polls it, ends the running command's group the same way and reports
@@ -32,6 +35,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::progress::{Reporter, Scanner};
 use crate::process_group::end_group;
 
 /// The most bytes of one stream kept in its spool file.
@@ -196,8 +200,9 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// Copy `from` into `to` up to [`SPOOL_CAP`] bytes, dropping the rest, and end the file with
 /// [`TRUNCATED_MARKER`] when anything was dropped. A read or write error ends the copy and is
 /// recorded as a marker line (and on stderr when even that can't be written), so the readers
-/// don't take partial output for the whole. Returns when `from` reaches EOF.
-fn drain(mut from: File, mut to: File) {
+/// don't take partial output for the whole. `seen` gets every chunk, the dropped bytes too.
+/// Returns when `from` reaches EOF.
+fn drain(mut from: File, mut to: File, mut seen: impl FnMut(&[u8])) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut kept: u64 = 0;
     let mut dropped = false;
@@ -212,6 +217,7 @@ fn drain(mut from: File, mut to: File) {
                 break;
             }
         };
+        seen(&buf[..n]);
         let room = SPOOL_CAP.saturating_sub(kept) as usize;
         let take = n.min(room);
         if take > 0 {
@@ -243,6 +249,11 @@ fn drain(mut from: File, mut to: File) {
 /// the spool file or the pipe can't be made; a command that can't start is
 /// [`Ended::NotStarted`] with the reason in its spool.
 pub fn run(spec: &Spec) -> std::io::Result<Ended> {
+    run_watched(spec, &mut Reporter::silent())
+}
+
+/// [`run`], with `progress` printing how far the command is.
+pub(super) fn run_watched(spec: &Spec, progress: &mut Reporter) -> std::io::Result<Ended> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
@@ -252,13 +263,15 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
         .process_group(0);
     crate::process_group::die_with_parent(&mut cmd);
 
+    let feed = progress.command();
     let mut drains: Vec<(thread::JoinHandle<()>, mpsc::Receiver<()>)> = Vec::new();
     let mut spawn_drain = |read_end: OwnedFd, path: &Path| -> std::io::Result<()> {
         let file = File::create(path)?;
         let (tx, rx) = mpsc::channel();
         let from = File::from(read_end);
+        let mut scanner = Scanner::new(feed.clone());
         let h = thread::spawn(move || {
-            drain(from, file);
+            drain(from, file, |chunk| scanner.push(chunk));
             let _ = tx.send(());
         });
         drains.push((h, rx));
@@ -334,6 +347,7 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
                 };
             }
         }
+        progress.tick(Instant::now());
         thread::sleep(POLL);
     };
     // A background process the command left may hold the pipe open: drain for a while, then
@@ -345,6 +359,8 @@ pub fn run(spec: &Spec) -> std::io::Result<Ended> {
             let _ = h.join();
         }
     }
+    // The last output may have come after the loop's last look.
+    progress.tick(Instant::now());
     Ok(ended)
 }
 
@@ -358,7 +374,7 @@ mod drain_tests {
         let spool = dir.path().join("out.log");
         // Reading a directory fails (EISDIR) on unix after a successful open.
         let from = File::open(dir.path()).unwrap();
-        drain(from, File::create(&spool).unwrap());
+        drain(from, File::create(&spool).unwrap(), |_| {});
         let text = std::fs::read_to_string(&spool).unwrap();
         assert!(text.contains(OUTPUT_ERROR_MARKER), "{text}");
         assert!(
@@ -373,7 +389,13 @@ mod drain_tests {
         let src = dir.path().join("in");
         let spool = dir.path().join("out.log");
         std::fs::write(&src, "hello\n").unwrap();
-        drain(File::open(&src).unwrap(), File::create(&spool).unwrap());
+        let mut seen = Vec::new();
+        drain(
+            File::open(&src).unwrap(),
+            File::create(&spool).unwrap(),
+            |chunk| seen.extend_from_slice(chunk),
+        );
         assert_eq!(std::fs::read_to_string(&spool).unwrap(), "hello\n");
+        assert_eq!(seen, b"hello\n");
     }
 }

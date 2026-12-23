@@ -2413,6 +2413,26 @@ ending](#layered-resolution), so it may be Python or anything else) must keep th
 - **Step names.** A workflow that runs the stages as steps names them `verify-<stage>`
   (`verify-lint`, `verify-build`, …), which is how a summary finds their results in
   `PRIOR_CONTEXTS`.
+- **Progress** (conductor 0.43.0+, #4329). The command prints [progress
+  lines](../docs/workflow/language.md#script) on stderr, so the running step shows how far it is;
+  stdout stays the one FLOW_OUTPUT block. There is a line with the check's name when a check
+  starts, and while a command prints nextest's counter (`PASS [ 0.1s] ( 43/740) …`) the line has
+  that count. No other test runner's output is read. A repo's own command (`[commands]`,
+  `[[test_when]]`, `run.sh`) reports its progress with a line of its own, on stdout or stderr,
+  with the marker at the very start of the line:
+
+  ```
+  <<<PROGRESS>>> {"doing": "UI tests", "done": 43, "total": 74}
+  ```
+
+  `doing` is required; `done` and `total` are optional whole numbers. A valid line is passed on
+  unchanged and takes the place of verify's own lines until that command ends; an invalid one is
+  ordinary output. Both stay in the command's log. After a check's first line there is at most one
+  line every 2 seconds (the newest progress wins), and one that hasn't changed for 30 seconds is
+  repeated if the command printed something since. A command that goes silent gets no repeat, so
+  the step can be reported as [stalled](../docs/queue.md#slow-and-stalled-steps): keep a long
+  command printing. A replacement `verify` may print such lines itself; without them the step
+  shows only its name and time.
 
 **Skipping a stage that still holds** (conductor 0.39.0+, #4116). A stage is not run again
 when none of the files it covers has changed since it passed:

@@ -3174,6 +3174,107 @@ run_wait_all DRY_RUN=true
 assert_exit 0
 assert_jq 'has("check_results") | not'
 
+# --- wait-for-pr-checks.sh: its progress lines (#4329) ---
+
+# progress — the JSON of each progress line on stderr, one per line; progress_n N — the Nth.
+progress() { sed -n 's/^<<<PROGRESS>>> //p' <<< "$STDERR"; }
+progress_n() { progress | sed -n "$1p"; }
+progress_count() { progress | wc -l | tr -d ' '; }
+
+case_begin "wait progress: some checks finished: the counts and the running names, one line per poll (#4329)"
+new_case
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"},{"name":"Docs","bucket":"skipping"},{"name":"Build","bucket":"pending"}]' 8
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"},{"name":"Docs","bucket":"skipping"},{"name":"Build","bucket":"pass"}]' 8
+seq 2 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"},{"name":"Docs","bucket":"skipping"},{"name":"Build","bucket":"pass"}]'
+run_wait REQUIRED_CHECKS="Clippy, Test"
+assert_exit 0
+assert_marker checks_green
+assert_eq '{"doing":"PR checks: Test, Build","done":2,"total":4}' "$(progress_n 1)" "poll 1"
+assert_eq '{"doing":"PR checks: Test","done":3,"total":4}' "$(progress_n 2)" "poll 2"
+assert_eq '{"doing":"PR checks: all finished","done":4,"total":4}' "$(progress_n 3)" "poll 3"
+assert_eq "$(cat "$stub/checks.n")" "$(progress_count)" "lines, one per poll"
+assert_stdout_not_contains "PROGRESS"
+
+case_begin "wait progress: more than three running: the first three and how many more (#4329)"
+new_case
+seq 0 '[{"name":"A","bucket":"pending"},{"name":"B","bucket":"pending"},{"name":"C","bucket":"pending"},{"name":"D","bucket":"pending"},{"name":"E","bucket":"pending"},{"name":"F","bucket":"pass"}]' 8
+seq 1 '[{"name":"A","bucket":"pending"},{"name":"B","bucket":"pending"},{"name":"C","bucket":"pending"},{"name":"D","bucket":"pass"},{"name":"E","bucket":"pass"},{"name":"F","bucket":"pass"}]' 8
+run_wait WAIT_TIMEOUT=1
+assert_exit 1
+assert_eq '{"doing":"PR checks: A, B, C and 2 more","done":1,"total":6}' "$(progress_n 1)" "five running"
+assert_eq '{"doing":"PR checks: A, B, C","done":3,"total":6}' "$(progress_n 2)" "three running"
+assert_eq "2" "$(progress_count)" "lines, one per poll"
+assert_stop_marker
+
+case_begin "wait progress: a name of 41 characters is cut, one of 40 isn't (#4329)"
+new_case
+n39=$(printf 'x%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39)
+seq 0 "$(jq -nc --arg a "${n39}yz" --arg b "${n39}y" '[{name: $a, bucket: "pending"}, {name: $b, bucket: "pending"}]')" 8
+run_wait WAIT_TIMEOUT=0
+assert_exit 1
+assert_eq "PR checks: ${n39}…, ${n39}y" "$(progress_n 1 | jq -r .doing)" "names"
+
+case_begin "wait progress: none registered yet: waiting, without counts; named ones are unfinished (#4329)"
+new_case
+no_checks_seq 0 "$NO_CI"
+seq 1 "$ALL_PASS"
+run_wait EMPTY_GRACE=5
+assert_exit 0
+assert_eq '{"doing":"PR checks: waiting for them to register"}' "$(progress_n 1)" "none named"
+assert_eq '{"doing":"PR checks: all finished","done":2,"total":2}' "$(progress_n 2)" "registered"
+rm -f "$stub/checks.n"
+run_wait REQUIRED_CHECKS="Clippy,Test"
+assert_exit 0
+assert_eq '{"doing":"PR checks: Clippy, Test","done":0,"total":2}' "$(progress_n 1)" "named"
+assert_eq "2" "$(progress_count)" "lines, one per poll"
+
+case_begin "wait progress: a context the rules require that hasn't registered is unfinished (#4329)"
+new_case
+printf 'Clippy\nTest\n' > "$stub/rules.contexts"
+seq 0 '[{"name":"Clippy","bucket":"pass"}]'
+seq 1 "$ALL_PASS"
+run_wait
+assert_exit 0
+assert_eq '{"doing":"PR checks: Test","done":1,"total":2}' "$(progress_n 1)" "poll 1"
+
+case_begin "wait progress: the PR head lags the local one: waiting, and FLOW_STOP stays last (#4329)"
+new_case
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_wait REQUIRED_CHECKS="Clippy,Test" WAIT_TIMEOUT=2
+assert_exit 1
+assert_stop_marker
+assert_eq "3" "$(progress_count)" "lines, one per poll"
+assert_eq '{"doing":"PR checks: waiting for them to register"}' "$(progress_n 3)" "last poll"
+
+case_begin "wait progress: a failing required check: one line, and FLOW_STOP stays last (#4329)"
+new_case
+seq 0 '[{"name":"Clippy","bucket":"pending"},{"name":"Test","bucket":"fail"}]' 1
+run_wait
+assert_exit 1
+assert_stop_marker
+assert_eq '{"doing":"PR checks: Clippy","done":1,"total":2}' "$(progress)" "lines"
+
+case_begin "wait progress: WAIT_ALL_CHECKS: the total covers all checks once the required ones settled (#4329)"
+new_case
+seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+seq 1 "$ALL_PASS"
+all_seq 0 "[$REQ,$(other Preview pending),$(other Schema fail)]"
+all_seq 1 "[$REQ,$(other Preview pass),$(other Schema fail)]"
+run_wait_all
+assert_exit 0
+assert_eq '{"doing":"PR checks: Test","done":1,"total":2}' "$(progress_n 1)" "the required ones"
+assert_eq '{"doing":"PR checks: Preview","done":4,"total":5}' "$(progress_n 2)" "all: a failed one is finished"
+assert_eq '{"doing":"PR checks: all finished","done":5,"total":5}' "$(progress_n 3)" "all finished"
+assert_eq "$(cat "$stub/checks.n")" "$(progress_count)" "lines, one per poll"
+
+case_begin "wait progress: WAIT_ALL_CHECKS: a required check failing in the full read prints one line (#4329)"
+new_case
+all_checks '[{"name":"Clippy","bucket":"pass","link":""},{"name":"Test","bucket":"fail","link":""}]' 1
+run_wait_all
+assert_exit 1
+assert_stop_marker
+assert_eq "1" "$(progress_count)" "lines"
+
 # --- post-verification.sh ---
 
 run_post() { # PRIOR [ENV=VAL...]
