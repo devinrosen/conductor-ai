@@ -192,7 +192,9 @@ impl TableRanking {
         slug: Option<&str>,
         pick: impl Fn(&'a PriorityConfig) -> Option<T>,
     ) -> Option<T> {
-        self.repo(slug).and_then(&pick).or_else(|| pick(&self.global))
+        self.repo(slug)
+            .and_then(&pick)
+            .or_else(|| pick(&self.global))
     }
 
     /// The rank of `key` in the repo `slug`.
