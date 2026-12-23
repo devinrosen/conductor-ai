@@ -1741,6 +1741,25 @@ mod tests {
     }
 
     #[test]
+    fn a_script_override_with_an_added_extension_is_kept_only_with_the_key() {
+        let cache = tempfile::tempdir().unwrap();
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/x.sh", "v2\n")]);
+        let repo = repo_with(&[("scripts/x.kts", "mine\n")]);
+        let plan = plan_bump(repo.path(), &new, None, false).unwrap();
+        assert_eq!((plan.kept.len(), plan.repo_only_count), (0, 1));
+
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            "base = \"0.25.0\"\n\n[scripts]\nextensions = [\"kts\"]\n",
+        );
+        let plan = plan_bump(repo.path(), &new, None, false).unwrap();
+        assert_eq!((plan.kept.len(), plan.repo_only_count), (1, 0));
+        assert_eq!(plan.kept[0].file.path, "scripts/x.kts");
+        assert_eq!(plan.kept[0].file.base_path.as_deref(), Some("scripts/x.sh"));
+    }
+
+    #[test]
     fn two_overrides_of_one_script_stop_the_plan() {
         let cache = tempfile::tempdir().unwrap();
         let new = fetched(cache.path(), "0.26.0", &[("scripts/x.sh", "v2\n")]);
