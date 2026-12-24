@@ -138,7 +138,7 @@ pub use change::{
     retry_item_by_id, ClearReport,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
-pub use commands::approve_item;
+pub use commands::{approve_item, Approval};
 pub use display::{DisplayIcon, DisplayTone, QueueDisplay, QueueStage};
 pub use gate_answer::{
     answer_gate, answer_held_gate, answer_item_gate, AfterAnswer, AnsweredGate, GateAnswer,
@@ -643,6 +643,11 @@ pub struct AddReport {
     /// default branch: `the milestone's release branch` (#4146).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_note: Option<String>,
+    /// Why an added ticket waits for a blocker that isn't a synced ticket (#4324), one entry per
+    /// blocker. `queue approve` starts it without them. Filled by [`note_unresolved_blockers`].
+    pub held_by: Vec<Skipped>,
+    /// References in an added ticket that hold nothing, but are probably a typo (#4324).
+    pub blocker_warnings: Vec<Skipped>,
 }
 
 /// Where a placed add put its items: `before` or `after` the queue item `anchor`
@@ -1205,6 +1210,33 @@ pub enum UmbrellaRule {
     Allow,
 }
 
+/// Tell in `report` which blockers of the added items aren't synced tickets, and which references
+/// are probably a typo (#4324). For a caller that shows the report. A failed lookup is logged: the
+/// tickets are queued already, and `queue status` shows the same.
+pub fn note_unresolved_blockers(
+    conn: &Connection,
+    config: &Config,
+    lookup: &dyn MergeLookup,
+    report: &mut AddReport,
+) {
+    for item in &report.added {
+        let mut found = Readiness::default();
+        if let Err(e) = readiness::evaluate_unresolved(conn, config, item, lookup, &mut found) {
+            tracing::warn!("blocker lookup failed for {}: {e}", item.label());
+            continue;
+        }
+        let note = |reason: String| Skipped {
+            ticket: item.label(),
+            reason,
+        };
+        let held = found.waiting_on.iter().map(WaitingOn::describe);
+        report.held_by.extend(held.map(note));
+        report
+            .blocker_warnings
+            .extend(found.warnings.into_iter().map(note));
+    }
+}
+
 /// `umbrella of #a, #b`: why an umbrella isn't queued.
 fn umbrella_reason(parts: &[String]) -> String {
     format!("umbrella of {}", parts.join(", "))
@@ -1488,6 +1520,9 @@ pub struct QueueStatusItem {
     pub retry: Option<RetryPlan>,
     /// The blockers that keep a `pending` item from starting.
     pub waiting_on: Vec<QueueStatusBlocker>,
+    /// References in the ticket's text that name no issue or part, probably a typo (#4324). They
+    /// don't keep the item from starting.
+    pub blocker_warnings: Vec<String>,
     /// The gate where the item's run waits for a person.
     pub waiting_gate: Option<QueueStatusGate>,
     /// The merge a `ready` item is held by, or the one that a `merging` item whose gate was
@@ -1537,17 +1572,23 @@ pub struct QueueStatusAfter {
     pub hold: bool,
 }
 
-/// A ticket an item waits on.
+/// An issue an item waits on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusBlocker {
+    /// The repo's slug. For a blocker that isn't a synced ticket, `owner/name`, or empty when
+    /// GitHub doesn't say which issue it is.
     pub repo: String,
     pub ticket: String,
-    pub ticket_id: String,
+    /// `null` for a blocker that isn't a synced ticket: its repo isn't registered, or it was
+    /// never synced (#4324). `conductor queue approve` starts the item without it.
+    pub ticket_id: Option<String>,
     pub title: String,
-    /// The branch a PR for the blocker has to merge into.
+    /// The branch a PR for the blocker has to merge into. Empty when its repo isn't registered.
     pub base_branch: String,
-    /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.
+    /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked. For a blocker
+    /// that isn't a synced ticket also its state in words, such as `o/r#1 is open; that repo
+    /// isn't registered`.
     pub reason: String,
     /// Where the dependency came from: `declared`, `github_relation` or `github_body`.
     pub origin: String,
@@ -1680,6 +1721,7 @@ impl From<&StatusEntry> for QueueStatusItem {
         let StatusEntry {
             item,
             waiting_on,
+            blocker_warnings,
             waiting_gate,
             waiting_for_merge,
             waiting_for_slot,
@@ -1773,6 +1815,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             updated_at,
             retry: retry.clone(),
             waiting_on: waiting_on.iter().map(QueueStatusBlocker::from).collect(),
+            blocker_warnings: blocker_warnings.clone(),
             waiting_gate: waiting_gate.as_ref().map(QueueStatusGate::from),
             waiting_for_merge: waiting_for_merge.as_ref().map(QueueStatusMerge::from),
             waiting_for_slot: waiting_for_slot.as_ref().map(QueueStatusSlot::from),

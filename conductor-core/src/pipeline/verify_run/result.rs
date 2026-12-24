@@ -182,6 +182,14 @@ impl Recorder {
             .map(|c| c.status.as_str())
     }
 
+    /// The detail check `name` failed with, if it failed.
+    pub fn fail_detail(&self, name: &str) -> Option<&str> {
+        self.fails
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.detail.as_str())
+    }
+
     /// Append `other`'s checks after this one's.
     pub fn extend(&mut self, other: Recorder) {
         self.checks.extend(other.checks);

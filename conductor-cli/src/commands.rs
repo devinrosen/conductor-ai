@@ -500,7 +500,9 @@ pub enum QueueCommands {
     /// 0.31.0). The queue runner then reruns it with the sign-off and merges the PR.
     /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`.
     /// On an item shown as `not-ready` (its check found the ticket not ready), it starts the item
-    /// anyway, without checking it again
+    /// anyway, without checking it again. On a `pending` item that waits only for blockers that
+    /// aren't synced tickets (their repo isn't registered, or they were never synced), it starts
+    /// the item without them and prints them; a blocker added later holds it again
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
@@ -2396,6 +2398,57 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "PATH")]
         config: Option<std::path::PathBuf>,
     },
+    /// Run the checks of verify.toml that haven't run on this commit yet, before the acceptance
+    /// verification, and print the result as one JSON object (#4364).
+    ///
+    /// The pipeline's acceptance-checks.sh calls it. The checks, their names, readers and time
+    /// limits are the ones of `pipeline verify`, planned for the change's own diff plus the files
+    /// changed since `--since`. A check is not run when `--evidence` says that verify passed it,
+    /// or CI ran it, on exactly HEAD; a crate's tests are compared one by one with the tests CI
+    /// passed, and only the others run. Files that are unchanged since a pass on another commit
+    /// don't count, and no result is kept.
+    ///
+    /// `--part checks` runs every stage but device, in verify.toml's `[stages] order`, and names
+    /// the checks the device part would run in `device_left`; `--part device` runs the device
+    /// stage. The run stops at the first stage that fails; the checks after it are `not_run`.
+    /// `--list` runs nothing and names the checks that would run in `left`.
+    ///
+    /// Each entry of `checks` has its name, stage, status, summary, the commit it is for, where
+    /// the result comes from (`ran`, `verify` or `ci`), why it ran or was skipped and, for a
+    /// failure, the failing tests and the start of the output.
+    ///
+    /// With `--proof-tests`, `proof_tests` has each test of that list with its state on HEAD and
+    /// why: `missing`, `failed`, `passed`, `not_run` (it exists, but no check of this part ran
+    /// it) or `unclear` (nothing says whether a check that ran included it) (#4365).
+    ///
+    /// Exit status: 0 with a result, whether or not the checks passed; 1 when verify.toml or the
+    /// repo can't be read; 143 when cancelled.
+    AcceptanceChecks {
+        /// Which stages to run
+        #[arg(long, value_enum)]
+        part: AcceptancePartArg,
+        /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// The head before a base merge: the files changed from it to HEAD count as changed too
+        #[arg(long, value_name = "SHA")]
+        since: Option<String>,
+        /// The JSON file saying what already ran on HEAD (default: none, every check runs)
+        #[arg(long, value_name = "FILE")]
+        evidence: Option<std::path::PathBuf>,
+        /// The JSON file with the tests the PR lists as proof, as [{"file": …, "name": …}]
+        #[arg(long, value_name = "FILE")]
+        proof_tests: Option<std::path::PathBuf>,
+        /// Run nothing; print which checks would run
+        #[arg(long)]
+        list: bool,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+        #[arg(long, value_name = "PATH")]
+        config: Option<std::path::PathBuf>,
+    },
     /// Check a verify result against pipeline/verify-result.schema.json, for a repo's override
     /// of the verify script (#4114).
     ///
@@ -2806,6 +2859,24 @@ impl From<VerifyStageArg> for conductor_core::pipeline::Stage {
             VerifyStageArg::Build => Stage::Build,
             VerifyStageArg::Test => Stage::Test,
             VerifyStageArg::Device => Stage::Device,
+        }
+    }
+}
+
+/// The stages of `pipeline acceptance-checks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum AcceptancePartArg {
+    /// Every stage but device
+    Checks,
+    /// The device stage
+    Device,
+}
+
+impl From<AcceptancePartArg> for conductor_core::pipeline::AcceptancePart {
+    fn from(p: AcceptancePartArg) -> Self {
+        match p {
+            AcceptancePartArg::Checks => Self::Checks,
+            AcceptancePartArg::Device => Self::Device,
         }
     }
 }

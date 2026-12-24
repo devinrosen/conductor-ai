@@ -939,7 +939,9 @@ fn all_tools() -> Vec<Tool> {
              origin; `base` set to the repo's default branch is refused while the release \
              branch exists unless `force_base` is true. Returns the items added, the tickets \
              skipped with reasons, `base_branch` and, when the add chose the base itself, \
-             `base_note`.",
+             `base_note`. `held_by` lists the blockers of added tickets that aren't synced \
+             tickets, with why each holds its ticket, and `blocker_warnings` the references that \
+             are probably a typo and hold nothing.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -1117,12 +1119,16 @@ fn all_tools() -> Vec<Tool> {
              the sign-off and squash-merges it. Only for a repo whose verify-and-merge is older \
              than pipeline base 0.31.0: a newer one asks for the sign-off at its `human_review` \
              gate, shown in `waiting_gate`, and conductor_approve_gate answers it. Refused for \
-             any other item, including one held for a person to merge (its `parked_reason` \
+             any item not named here, including one held for a person to merge (its \
+             `parked_reason` \
              starts `held for a person to merge: `), and when the \
              repo's verify-and-merge workflow has no `sign_off` input (update it from the \
              template). On an item its check held as not ready (`check.state` `held`), it \
              starts the item anyway instead, without checking it again: the item goes back to \
-             `pending` and its check becomes `overridden`. Same as `conductor queue approve`.",
+             `pending` and its check becomes `overridden`. On a `pending` item that waits only for \
+             blockers that aren't synced tickets (`ticket_id` null in its `waiting_on`), it starts \
+             the item without them and names them; a blocker added later holds it again. Refused, \
+             with its name, when a blocker is a synced ticket. Same as `conductor queue approve`.",
             schema_typed(&[(
                 "ticket",
                 "string",

@@ -45,6 +45,8 @@ This ticket is being checked by the milestone queue before it starts. The queue'
 
 5. **Blockers** — Are there linked tickets, blocked-by relations or external dependencies that must be resolved first? Are they actually resolved?
    - **When the queue's view of the blockers is given above** (the `queue_blockers` input): a blocker listed as one the queue waits for is **not** a reason for NOT READY. The queue doesn't start this ticket until that blocker is done. Name it in the assessment (for example "waits for #12, which the queue merges first"), then judge the rest of the ticket as if it had merged. Don't list it among the questions.
+   - A blocker listed as one a person decided to start this ticket without is **not** a reason for NOT READY either, whatever its state. Name it in the assessment, and judge whether the ticket can be done without it from the rest of the ticket. Don't ask about the decision again.
+   - A reference listed as probably a typo is no blocker. Name it in the assessment; it alone isn't a reason for NOT READY.
    - These are still NOT READY, even with the queue's view:
      - a blocker the queue can't see or can't resolve: a dependency written only in the text that isn't in the queue's list, another repo's ticket that isn't queued, or one listed as not queued or as one the queue can't resolve;
      - a blocker closed as not planned;

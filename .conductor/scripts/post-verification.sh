@@ -43,7 +43,9 @@
 # AFTER_FIX: true, false or empty, as AUTO_FIX. With true (reverify-acceptance-fix, the second
 # check), a failure refuses with "verification failed after one fix attempt", and never tries
 # another fix.
-# The report renders the verifier's optional `defects` (smaller problems that fail nothing).
+# The report renders the verifier's optional `defects` (smaller problems that fail nothing), and
+# each criterion's optional `proven_by` (a "Proven by" column, when any has it) and `test_gap` (in
+# the evidence cell) (#4365).
 #
 # A path-triggered suite that failed after a base merge (#3980):
 # SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty and not an unfilled
@@ -54,6 +56,14 @@
 # checked because the suite failed first, and the stop reason and the try_fix context name the
 # suite and its failing tests. AUTO_FIX, AFTER_FIX and SHOWN_CRITERIA apply as to any failed
 # verification. An empty value is the old behaviour.
+# A report whose `source` is `acceptance-checks` (#4364, acceptance-checks.sh) is any check of
+# verify.toml that failed before verify-acceptance, or a test the PR lists as proof that failed
+# (#4365, check-proof.sh): the wordings then say "a check" instead of a
+# path-triggered suite after the base merge.
+#
+# CHECKS_REPORT, DEVICE_REPORT: acceptance-checks.sh's tables of the checks that ran or were
+# skipped, with why (#4364), shown under "Checks before the verification". Unset, empty or an
+# unfilled `{{...}}` placeholder shows nothing.
 #
 # A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
 # a person before the merge and those that can only be checked after it (#3778); neither stops
@@ -120,12 +130,18 @@ if [ -n "${PRIOR_CONTEXTS:-}" ] && [[ "${PRIOR_CONTEXTS}" != "{{"* ]] \
 fi
 
 SUITE_FAILED=""
+CHECKS_SOURCE="" # the suite report is acceptance-checks.sh's
 if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
   echo "${SUITE_REPORT}" | jq -e '.suite_failure == true and .verified == false' >/dev/null 2>&1 \
     || fail "the path-triggered suite report is unreadable; nothing was merged"
   PRIOR_OUTPUT="${SUITE_REPORT}"
   SUITE_FAILED=1
+  if echo "${SUITE_REPORT}" | jq -e '.source == "acceptance-checks"' >/dev/null 2>&1; then
+    CHECKS_SOURCE=1
+  fi
 fi
+[[ "${CHECKS_REPORT:-}" != "{{"* ]] || CHECKS_REPORT=""
+[[ "${DEVICE_REPORT:-}" != "{{"* ]] || DEVICE_REPORT=""
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
   || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"
@@ -175,7 +191,8 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" "${CRITERIA_JQ_DEFS}"'
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" --arg carried "${CARRIED}" \
+  --arg checks_report "${CHECKS_REPORT:-}" --arg device_report "${DEVICE_REPORT:-}" "${CRITERIA_JQ_DEFS}"'
   # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
   # could forge a pipeline marker. Every agent-written field goes through it (#3989).
   def inert: tostring | gsub("<!--"; "&lt;!--");
@@ -183,6 +200,10 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
   # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
   def ci_link: if type == "string" and test("\\Ahttps://[^\"<>\\s]+\\z") then " — <a href=\"\(.)\">CI run</a>" else "" end;
+  # What the verdict on a criterion rests on, and a listed test that passed but does not show it
+  # (#4365). Both are optional; without proven_by on any criterion the table has no such column.
+  def proven_by: {test_read: "a test it read", own_check: "its own check"}[(.proven_by // "") | tostring] // "—";
+  def test_gap: (.test_gap // "" | cell) | if . == "" then "" else " **Test gap:** " + . end;
   # "1 criterion <one>" or "N criteria <many>", and nothing for none.
   def count_line($status; $one; $many):
     ([ .criteria[] | select(crit_status == $status) ] | length) as $n
@@ -195,7 +216,8 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   (if $after_fix == "true" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
   (.summary // "" | inert),
   "",
-  (if .suite_failure == true then "A path-triggered test suite failed on this head after the base merge, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", "" else empty end),
+  (if .suite_failure == true and .source == "acceptance-checks" then "A check failed on this head, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", ""
+   elif .suite_failure == true then "A path-triggered test suite failed on this head after the base merge, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", "" else empty end),
   (if $try_fix == "true" then "The run tries one fix; a second report follows.", "" else empty end),
   (if $carried == "" then empty
    elif $carried == "1" then "1 criterion accepted unverified at human_review carries over.", ""
@@ -205,12 +227,17 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   (if .suite_failure == true and (.criteria | length) == 0 then empty else
     "### Acceptance criteria",
     "",
-    "| Criterion | Status | Evidence |",
-    "| --- | --- | --- |",
-    (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
+    (any(.criteria[]; (.proven_by // "") != "") as $proven
+     | "| Criterion | Status |" + (if $proven then " Proven by |" else "" end) + " Evidence |",
+       "| --- | --- |" + (if $proven then " --- |" else "" end) + " --- |",
+       (.criteria[] | "| \(.criterion | cell) | \(crit_label) |" + (if $proven then " \(proven_by) |" else "" end)
+         + " \(.evidence | cell)\(test_gap) |")),
     "" end),
   ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | inert | gsub("\r?\n"; " ")) | select(length > 0)
    | "### Other defects", "", (.[] | "- \(.)"), ""),
+  # Each is a Markdown table built by the script, not by an agent; test and job names are in it.
+  ([$checks_report, $device_report] | map(select(. != "") | inert)
+   | if length == 0 then empty else "### Checks before the verification", "", (.[] | ., "") end),
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",
      ((.checks)[] | "<details><summary>\(.result | ascii_upcase | inert): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "" | inert)\n```\n\n</details>")
@@ -267,6 +294,7 @@ if [ "${TRY_FIX}" = "true" ]; then
     || fail "could not summarise the failed report for the fix"
   WHAT="Verification failed"
   [ -z "${SUITE_FAILED}" ] || WHAT="A path-triggered suite failed on ${HEAD_SHA:0:7} after the base merge: ${SUITES}"
+  [ -z "${CHECKS_SOURCE}" ] || WHAT="A check failed on ${HEAD_SHA:0:7}: ${SUITES}"
   jq -n --arg n "${PR_NUMBER}" --arg first "${FIRST}" --arg what "${WHAT}" \
     '{markers: ["try_fix"], context: "\($what); the report is on PR #\($n), and the run tries one fix.", first_verification: $first}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
@@ -276,6 +304,8 @@ if [ "${VERIFIED}" != "true" ] && [ -z "${CARRIED}" ]; then
   if [ -n "${SUITE_FAILED}" ]; then
     AFTER=""
     [ "${AFTER_FIX}" != "true" ] || AFTER=" after one fix attempt"
+    [ -z "${CHECKS_SOURCE}" ] \
+      || refuse "a check failed on ${HEAD_SHA:0:7}${AFTER}: ${SUITES}; the acceptance criteria weren't checked; PR #${PR_NUMBER} left open"
     refuse "a path-triggered suite failed on ${HEAD_SHA:0:7} after the base merge${AFTER}: ${SUITES}; the acceptance criteria weren't checked; PR #${PR_NUMBER} left open"
   fi
   if [ "${AFTER_FIX}" = "true" ]; then

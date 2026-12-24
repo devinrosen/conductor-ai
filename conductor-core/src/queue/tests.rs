@@ -1,6 +1,6 @@
 use crate::test_helpers::queue_fixture::check;
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use super::*;
+use crate::github_deps::{IssueKey, IssueState};
 use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
 
 /// Answers from fixtures; never calls `gh`.
@@ -19,10 +20,14 @@ struct FakeLookup {
     closed_completed: HashSet<(String, String)>,
     /// (repo slug, `#<pr>` or branch, base): a blocker's own PR merged into base.
     merged_own: HashSet<(String, String, String)>,
+    /// The state of an issue, by `owner/name#n`. Any other isn't asked about.
+    issues: HashMap<String, IssueState>,
     fail: bool,
     /// Any lookup is a test failure.
     forbidden: bool,
     calls: Cell<u32>,
+    /// The batches of issues asked about ahead of the per-issue lookups.
+    prefetched: RefCell<Vec<Vec<String>>>,
 }
 
 impl FakeLookup {
@@ -32,6 +37,10 @@ impl FakeLookup {
     }
     fn closed_completed(mut self, repo: &str, n: &str) -> Self {
         self.closed_completed.insert((repo.into(), n.into()));
+        self
+    }
+    fn issue(mut self, issue: &str, state: IssueState) -> Self {
+        self.issues.insert(issue.into(), state);
         self
     }
     fn merged_pr(mut self, repo: &str, pr: i64, base: &str) -> Self {
@@ -47,6 +56,21 @@ impl FakeLookup {
 }
 
 impl MergeLookup for FakeLookup {
+    fn prefetch_issue_states(&self, issues: &[IssueKey]) {
+        self.prefetched
+            .borrow_mut()
+            .push(issues.iter().map(ToString::to_string).collect());
+    }
+
+    fn issue_state(&self, issue: &IssueKey) -> Result<Option<IssueState>> {
+        assert!(!self.forbidden, "unexpected lookup for {issue}");
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(self.issues.get(&issue.to_string()).copied())
+    }
+
     fn merged_pr_into(&self, repo: &Repo, n: &str, base: &str) -> Result<Option<i64>> {
         assert!(!self.forbidden, "unexpected lookup for {}#{n}", repo.slug);
         self.calls.set(self.calls.get() + 1);
@@ -1918,7 +1942,7 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     assert_eq!(item.merge_run_id, None);
 
     // Not parked: refused, with its state.
-    let err = approve_item(&f.conn, &f.config, "alpha#1")
+    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
         .unwrap_err()
         .to_string();
     assert!(
@@ -1934,7 +1958,7 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
         Some("checks failing"),
     )
     .unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1")
+    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
         .unwrap_err()
         .to_string();
     assert!(
@@ -1953,7 +1977,7 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let err = approve_item(&f.conn, &f.config, "alpha#1")
+    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
         .unwrap_err()
         .to_string();
     assert!(err.contains("has no `sign_off` input"), "{err}");
@@ -1972,13 +1996,15 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     )
     .unwrap();
     set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
-    let approved = approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    let approval = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default()).unwrap();
+    assert!(!approval.check_overridden && approval.passed_over.is_empty());
+    let approved = approval.item;
     assert_eq!(approved.state, QueueState::Approved);
     assert_eq!(approved.sign_off, Some(SignOff::Given));
     assert_eq!(approved.parked_reason, None);
 
     // A second approve finds it approved already.
-    let err = approve_item(&f.conn, &f.config, "alpha#1")
+    let err = approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
         .unwrap_err()
         .to_string();
     assert!(err.contains("is approved"), "{err}");
@@ -2601,6 +2627,7 @@ fn status_json_has_exactly_these_keys() {
             "already_fixed",
             "base_branch",
             "being_fixed",
+            "blocker_warnings",
             "check",
             "created_at",
             "delayed_step",
@@ -3013,5 +3040,296 @@ fn run_lag_follows_the_state_and_the_run() {
     // States the runner doesn't watch a run for.
     for state in [QueueState::Pending, QueueState::Ready, QueueState::Parked] {
         assert_eq!(lag(state, Some(S::Completed), false), None);
+    }
+}
+
+// -----------------------------------------------------------------------
+// Blockers that aren't synced tickets (#4324)
+// -----------------------------------------------------------------------
+
+mod unresolved_blockers {
+    use super::*;
+    use crate::github_deps::{parse_body, DepRef, GithubDeps, IssueInfo};
+    use crate::tickets::{unresolved_blockers, BlockerRef};
+
+    /// Issues of a repo that isn't registered.
+    const OTHER: &str = "runkon/runkon#402";
+    const SECOND: &str = "runkon/runkon#403";
+
+    fn fixture() -> Fixture {
+        let f = Fixture::new();
+        f.conn
+            .execute(
+                "UPDATE repos SET remote_url = 'https://github.com/test/' || slug || '.git'",
+                [],
+            )
+            .unwrap();
+        f
+    }
+
+    fn key(issue: &str) -> IssueKey {
+        match issue.parse().unwrap() {
+            BlockerRef::Issue(key) => key,
+            other => panic!("not an issue: {other}"),
+        }
+    }
+
+    /// What a sync reads of a ticket with `body` and the "blocked by" `links`, given the states
+    /// of the issues they name.
+    fn deps(body: &str, links: &[&str], states: &[(&str, IssueState)]) -> GithubDeps {
+        let (header, body) = parse_body(body);
+        let link = |issue: &&str| {
+            let key = key(issue);
+            DepRef::Issue {
+                repo: Some((key.owner, key.name)),
+                number: key.number,
+            }
+        };
+        let info = |state: IssueState| IssueInfo {
+            state,
+            error: None,
+            title: None,
+        };
+        GithubDeps {
+            header,
+            body,
+            relation: Some(links.iter().map(link).collect()),
+            issues: states.iter().map(|(i, s)| (key(i), info(*s))).collect(),
+            ..GithubDeps::default()
+        }
+    }
+
+    /// Sync alpha's ticket 1 with `deps`.
+    fn sync(f: &Fixture, body: &str, deps: GithubDeps) -> Ticket {
+        let repo = f.repo("alpha");
+        let syncer = TicketSyncer::new(&f.conn);
+        let mut input = make_ticket("1", "ticket 1");
+        input.body = body.to_string();
+        input.github_deps = Some(deps);
+        syncer.upsert_tickets(&repo.id, &[input]).unwrap();
+        syncer.get_by_source_id(&repo.id, "1").unwrap()
+    }
+
+    /// Alpha's ticket 1, linked as blocked by `links`, each open, and queued.
+    fn queued_behind(f: &Fixture, links: &[&str]) -> Ticket {
+        let states: Vec<_> = links.iter().map(|l| (*l, IssueState::Open)).collect();
+        let ticket = sync(f, "", deps("", links, &states));
+        f.queue("alpha", &[&ticket], "main");
+        ticket
+    }
+
+    fn approve(f: &Fixture) -> Result<Approval> {
+        approve_item(&f.conn, &f.config, "alpha#1", &FakeLookup::default())
+    }
+
+    #[test]
+    fn open_unresolved_blockers_are_asked_about_in_one_batch() {
+        let f = fixture();
+        queued_behind(&f, &[OTHER, SECOND]);
+        let lookup = FakeLookup::default();
+        f.refresh(&lookup);
+        assert_eq!(
+            *lookup.prefetched.borrow(),
+            vec![vec![OTHER.to_string(), SECOND.to_string()]]
+        );
+    }
+
+    #[test]
+    fn an_open_blocker_in_an_unregistered_repo_holds_until_it_is_completed() {
+        let f = fixture();
+        queued_behind(&f, &[OTHER]);
+        for entries in [
+            f.refresh(&FakeLookup::default()),
+            snapshot(&f.conn, &f.config).unwrap(),
+        ] {
+            assert_eq!(entries[0].item.state, QueueState::Pending);
+            let [w] = entries[0].waiting_on.as_slice() else {
+                panic!("{:?}", entries[0].waiting_on);
+            };
+            assert_eq!((w.label().as_str(), &w.ticket_id), (OTHER, &None));
+            assert_eq!(
+                w.reason,
+                format!("{OTHER} is open; that repo isn't registered")
+            );
+            assert_eq!(w.origin, "github_relation");
+            let json = status_json(&entries, &RunnerStatus::default());
+            let shown = &json["items"][0]["waiting_on"][0];
+            assert_eq!(shown["repo"], "runkon/runkon");
+            assert!(shown["ticket_id"].is_null());
+        }
+
+        let not_planned = FakeLookup::default().issue(OTHER, IssueState::NotPlanned);
+        assert_eq!(
+            f.refresh(&not_planned)[0].waiting_on[0].reason,
+            format!("{OTHER} was closed as not planned; that repo isn't registered")
+        );
+        // Without another sync.
+        let completed = FakeLookup::default().issue(OTHER, IssueState::Completed);
+        let entries = f.refresh(&completed);
+        assert_eq!(entries[0].item.state, QueueState::Ready);
+        assert!(entries[0].waiting_on.is_empty());
+    }
+
+    #[test]
+    fn a_never_synced_blocker_in_a_registered_repo_is_listed_once_and_holds() {
+        let f = fixture();
+        let body = "Depends on test/beta#9";
+        let blocked = deps(body, &["test/beta#9"], &[("test/beta#9", IssueState::Open)]);
+        let ticket = sync(&f, body, blocked);
+        f.queue("alpha", &[&ticket], "release/1.0");
+
+        let entries = f.refresh(&FakeLookup::default());
+        assert_eq!(entries[0].item.state, QueueState::Pending);
+        assert_eq!(entries[0].waiting_on.len(), 1);
+        let w = &entries[0].waiting_on[0];
+        assert_eq!(w.reason, "test/beta#9 is open; it was never synced");
+        assert_eq!(w.origin, "github_relation");
+
+        // A PR that closes it counts, merged into the base an ordinary blocker there has.
+        let base = f.repo("beta").default_branch;
+        assert_eq!(w.base_branch, base);
+        let merged = FakeLookup::default().merged("beta", "9", &base);
+        assert_eq!(f.refresh(&merged)[0].item.state, QueueState::Ready);
+    }
+
+    #[test]
+    fn a_completed_blocker_that_was_never_synced_doesnt_hold() {
+        let f = fixture();
+        let completed = deps("", &[OTHER], &[(OTHER, IssueState::Completed)]);
+        let ticket = sync(&f, "", completed);
+        f.queue("alpha", &[&ticket], "main");
+        let lookup = FakeLookup {
+            forbidden: true,
+            ..Default::default()
+        };
+        assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+    }
+
+    #[test]
+    fn a_blocker_whose_state_cant_be_read_holds() {
+        let f = fixture();
+        queued_behind(&f, &[OTHER]);
+        let failing = FakeLookup {
+            fail: true,
+            ..Default::default()
+        };
+        let entries = f.refresh(&failing);
+        assert_eq!(entries[0].item.state, QueueState::Pending);
+        assert_eq!(
+            entries[0].waiting_on[0].reason,
+            "lookup_failed: gh unavailable"
+        );
+
+        // GitHub lists a blocker and doesn't say which.
+        let unreadable = GithubDeps {
+            unreadable_link: true,
+            ..deps("", &[], &[])
+        };
+        sync(&f, "", unreadable);
+        let entries = f.refresh(&FakeLookup::default());
+        assert_eq!(entries[0].item.state, QueueState::Pending);
+        let w = &entries[0].waiting_on[0];
+        assert_eq!(w.label(), "unreadable link");
+        assert!(w.reason.starts_with("lookup_failed: "), "{}", w.reason);
+
+        // A link to an issue that GitHub says it doesn't have.
+        let missing = deps("", &[OTHER], &[(OTHER, IssueState::NotAnIssue)]);
+        sync(&f, "", missing);
+        let entries = f.refresh(&FakeLookup::default());
+        assert_eq!(entries[0].item.state, QueueState::Pending);
+        let reason = &entries[0].waiting_on[0].reason;
+        assert!(reason.starts_with("lookup_failed: "), "{reason}");
+    }
+
+    #[test]
+    fn a_probable_typo_only_warns() {
+        let f = fixture();
+        let body = "Part 1/3 of #50. Depends on part 3; Blocked by test/alpha#77.";
+        let named = deps(body, &[], &[("test/alpha#77", IssueState::NotAnIssue)]);
+        let ticket = sync(&f, body, named);
+        let mut report = f.queue("alpha", &[&ticket], "main");
+        let lookup = FakeLookup::default();
+        note_unresolved_blockers(&f.conn, &f.config, &lookup, &mut report);
+        assert!(report.held_by.is_empty(), "{:?}", report.held_by);
+        let warned: Vec<&str> = report
+            .blocker_warnings
+            .iter()
+            .map(|w| w.reason.as_str())
+            .collect();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(warned[0].starts_with("part 3 in the ticket's text isn't known"));
+        assert!(warned[1].starts_with("test/alpha#77 in the ticket's text is no such issue"));
+
+        for entries in [f.refresh(&lookup), snapshot(&f.conn, &f.config).unwrap()] {
+            assert_eq!(entries[0].item.state, QueueState::Ready);
+            assert_eq!(entries[0].blocker_warnings, warned);
+            let json = status_json(&entries, &RunnerStatus::default());
+            assert_eq!(json["items"][0]["blocker_warnings"], json!(warned));
+        }
+    }
+
+    #[test]
+    fn an_add_reports_the_blockers_that_hold_its_tickets() {
+        let f = fixture();
+        let ticket = sync(&f, "", deps("", &[OTHER], &[(OTHER, IssueState::Open)]));
+        let mut report = f.queue("alpha", &[&ticket], "main");
+        note_unresolved_blockers(&f.conn, &f.config, &FakeLookup::default(), &mut report);
+        assert_eq!(report.held_by.len(), 1);
+        assert_eq!(report.held_by[0].ticket, "alpha#1");
+        assert_eq!(
+            report.held_by[0].reason,
+            format!("{OTHER} is open; that repo isn't registered")
+        );
+        assert!(report.blocker_warnings.is_empty());
+    }
+
+    #[test]
+    fn approve_starts_without_exactly_the_blockers_it_names() {
+        let f = fixture();
+        queued_behind(&f, &[OTHER]);
+        f.refresh(&FakeLookup::default());
+
+        let approval = approve(&f).unwrap();
+        assert!(!approval.check_overridden);
+        assert_eq!(
+            approval.passed_over,
+            [format!("{OTHER} is open; that repo isn't registered")]
+        );
+        assert_eq!(
+            f.refresh(&FakeLookup::default())[0].item.state,
+            QueueState::Ready
+        );
+
+        // The next sync keeps the answer.
+        sync(&f, "", deps("", &[OTHER], &[(OTHER, IssueState::Open)]));
+        assert_eq!(
+            f.refresh(&FakeLookup::default())[0].item.state,
+            QueueState::Ready
+        );
+
+        // It isn't an answer about a blocker added later.
+        let both = [(OTHER, IssueState::Open), (SECOND, IssueState::Open)];
+        sync(&f, "", deps("", &[OTHER, SECOND], &both));
+        let entries = f.refresh(&FakeLookup::default());
+        assert_eq!(entries[0].item.state, QueueState::Pending);
+        assert_eq!(entries[0].waiting_on.len(), 1);
+        assert_eq!(entries[0].waiting_on[0].label(), SECOND);
+    }
+
+    #[test]
+    fn approve_refuses_a_synced_blocker_and_changes_nothing() {
+        let f = fixture();
+        let ticket = queued_behind(&f, &[OTHER]);
+        let synced = f.ticket("alpha", "9");
+        f.block(&synced, &ticket);
+        f.refresh(&FakeLookup::default());
+
+        let err = approve(&f).unwrap_err().to_string();
+        assert!(err.contains("it waits for alpha#9"), "{err}");
+        assert!(!err.contains(OTHER), "{err}");
+        let stored = unresolved_blockers(&f.conn, &ticket.id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].passed_over);
+        assert_eq!(f.state_of("alpha#1"), QueueState::Pending);
     }
 }

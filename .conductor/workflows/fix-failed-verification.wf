@@ -56,6 +56,13 @@ workflow fix-failed-verification {
       env = { STAGE = "push" FIX_REPORT = "{{fix_report}}" PERSON_NOTE = "{{person_note}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
     }
 
+    // The commit verify just tested is the head now: record it in the PR body, so that
+    // reverify-acceptance-fix's fixed-checks doesn't run the same checks again (#4364).
+    script update-pr-smokes {
+      run = ".conductor/scripts/update-pr-smokes"
+      env = { PR_NUMBER = "{{pr_number}}" PRIOR_CONTEXTS = "{{prior_contexts}}" }
+    }
+
     // Only the new commits. verify-and-merge's recheck-after-fix refuses a blocking finding.
     call workflow review-pr {
       inputs {

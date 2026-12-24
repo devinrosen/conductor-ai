@@ -8,8 +8,8 @@
 # stopped one refuses with the command that resumes it, and a cancelled one is started again. Not
 # in the pipeline base.
 #
-# Env: HOST_SLUG (the host's conductor repo slug), HOST_VERSION, DRY_RUN and CONDUCTOR_DRY_RUN
-#      (paired_dry_run).
+# Env: HOST_SLUG (the host's conductor repo slug), HOST_VERSION, LOCAL_SUITE ("true" is passed on as
+#      the release's local_suite), DRY_RUN and CONDUCTOR_DRY_RUN (paired_dry_run).
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -53,7 +53,9 @@ fi
 
 paired_ensure_worktree "${HOST_SLUG}" "${WT_NAME}" "release/${HOST_VERSION}" >/dev/null \
   || paired_fail "no worktree to release ${HOST_VERSION} from"
-RUN_ID=$(paired_start_release "${HOST_SLUG}" "${WT_NAME}" "${HOST_VERSION}") \
+EXTRA=()
+[ "$(paired_clean LOCAL_SUITE)" != "true" ] || EXTRA=(local_suite=true)
+RUN_ID=$(paired_start_release "${HOST_SLUG}" "${WT_NAME}" "${HOST_VERSION}" ${EXTRA[@]+"${EXTRA[@]}"}) \
   || paired_fail "could not start the release workflow of ${HOST_VERSION}"
 printf '%s\n' "${RUN_ID}" > "${RECORD}" \
   || paired_fail "started the release run ${RUN_ID} but could not record it in ${RECORD}"

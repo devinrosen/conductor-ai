@@ -2,7 +2,8 @@
 # .config/nextest.toml's time limit (#4131), with the real nextest: a scratch crate gets a copy
 # of the file with a 1-second period, so a test that sleeps forever is stopped after 5 seconds.
 # Also checks nextest_failing (lib-test-when.sh) against nextest's real output, so a status
-# label that a later nextest renames fails here. Skipped without `cargo nextest`; CI has it.
+# label that a later nextest renames fails here, and scripts/passed-tests.py against the ci
+# profile's JUnit file (#4364). Skipped without `cargo nextest`; CI has it.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 # shellcheck source=../scripts/lib-test-when.sh
@@ -61,7 +62,7 @@ log="$crate/nextest.log"
 # One test at a time, so the tests after a_hangs only run because it was stopped.
 EXIT=0
 (cd "$crate" && cargo nextest run --no-fail-fast --test-threads 1 --color never \
-  --target-dir "$crate/target") > "$log" 2>&1 < /dev/null || EXIT=$?
+  --profile ci --target-dir "$crate/target") > "$log" 2>&1 < /dev/null || EXIT=$?
 [ "$EXIT" -ne 0 ] || fail "nextest passed with a hanging test"
 for t in d_passes e_passes; do
   grep -qE "^ *PASS \[.*limit-scratch $t\$" "$log" || fail "$t did not run"
@@ -79,5 +80,23 @@ if [ "$CASE_FAILED" -eq 0 ]; then
 else
   sed 's/^/      /' "$log"
 fi
+
+# CI's halves run with the ci profile; the Test job makes the passed-tests artifact of its JUnit
+# files, which acceptance-checks.sh takes tests from.
+case_begin "the ci profile's JUnit file gives the passed and failed tests (#4364)"
+lists="$crate/lists"
+python3 -I "$REPO_ROOT/scripts/passed-tests.py" "$lists" "$crate/target/nextest/ci/junit.xml" >/dev/null \
+  || fail "passed-tests.py failed on nextest's JUnit file"
+assert_eq "limit-scratch d_passes
+limit-scratch e_passes" "$(cat "$lists/passed-tests.txt")" "passed tests"
+assert_eq "limit-scratch a_hangs
+limit-scratch b_aborts
+limit-scratch c_fails" "$(cat "$lists/failed-tests.txt")" "failed tests"
+
+case_begin "passed-tests.py writes no list from a file it can't read (#4364)"
+echo '<testsuites><testcase' > "$crate/broken.xml"
+python3 -I "$REPO_ROOT/scripts/passed-tests.py" "$crate/none" "$crate/target/nextest/ci/junit.xml" "$crate/broken.xml" \
+  >/dev/null 2>&1 && fail "a broken file passed"
+[ ! -e "$crate/none" ] || fail "lists were written although one file is unreadable"
 
 finish

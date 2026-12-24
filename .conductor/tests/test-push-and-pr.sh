@@ -130,6 +130,19 @@ assert_context_contains "$URL"
 assert_jq ".pr_url == \"$URL\" and .pr_number == \"7\""
 assert_eq "$(git -C "$work" rev-parse HEAD)" "$(git -C "$origin" rev-parse feature 2>/dev/null)" "pushed head"
 
+case_begin "the tests an agent listed as proof reach the PR, above the summary-head comment and the Closes line (#4365)"
+source "$SCRIPTS/lib-criteria-proof.sh"
+PROOF='[{"criterion":"It holds","tests":[{"file":"a.rs","name":"a::tests::holds"}]}]'
+new_case
+run_pap TICKET_SOURCE_ID=42 "PRIOR_CONTEXTS=$(contexts "$(entry plan x "$PLAN")" \
+  "$(entry implement 'Changed the builder.' "$(jq -nc --argjson p "$PROOF" '{context: "x", proof: $p}')")")"
+assert_exit 0
+for f in created_body edited; do
+  assert_eq "$PROOF" "$(proof_from_body "$(cat "$stub/$f")")" "the list in $f"
+done
+order=$(grep -oE '^(## Proof|<!-- conductor-summary-head|Closes #42)' "$stub/edited" | paste -sd '|' -)
+assert_eq "## Proof|<!-- conductor-summary-head|Closes #42" "$order" "the order at the end of the body"
+
 case_begin "no usable contexts falls back to --fill, still with --title"
 new_case
 run_pap 'PRIOR_CONTEXTS=[]'

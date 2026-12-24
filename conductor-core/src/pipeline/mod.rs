@@ -9,6 +9,8 @@ pub mod base;
 pub mod bump;
 pub mod cache_ttl;
 pub mod changed;
+#[cfg(test)]
+mod ci_steps;
 pub mod commit_message;
 pub mod hook_context;
 pub mod isolation;
@@ -97,6 +99,9 @@ pub use verify_config::{
 pub use verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, stage_of,
     workflow_index, CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
+};
+pub use verify_run::acceptance::{
+    run_acceptance, AcceptanceOptions, AcceptanceOutcome, AcceptanceResult, Part as AcceptancePart,
 };
 pub use verify_run::{run_verify, VerifyOptions, VerifyOutcome};
 

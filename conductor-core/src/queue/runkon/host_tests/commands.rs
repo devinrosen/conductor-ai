@@ -4,6 +4,7 @@
 use super::retries::{already_fixed_with_a_dependent, first_run_failed, parked_chain};
 use super::*;
 use crate::queue::change::retry_loaded;
+use crate::queue::readiness::StoredLookup;
 use crate::queue::runner::{
     clear_holds, empty_summary, request_stop, runner_status, start_failure_is_transient,
     withdraw_stop, ParkedBuckets, StopWithdrawn, DEFAULT_HOLD_SECS,
@@ -724,12 +725,35 @@ fn approve_starts_a_held_ticket_anyway() {
     f.settle();
     f.fails_check("Which API?");
 
-    let approved = approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    let approval = approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup).unwrap();
+    assert!(approval.check_overridden && approval.passed_over.is_empty());
+    let approved = approval.item;
     assert_eq!(approved.state, QueueState::Pending);
     assert_eq!(approved.check_state(), Some(CheckState::Overridden));
     f.settle();
     assert_eq!(f.state(1), QueueState::Running);
     assert_eq!(f.check_launches().len(), 1, "not checked again");
+}
+
+#[test]
+fn approve_starts_a_held_ticket_without_its_unresolved_blockers() {
+    let f = Fixture::checked(&["1"]);
+    f.sync_unresolved_blockers("1", &[1, 2]);
+    f.settle();
+    f.fails_check("Which API?");
+
+    // One answer for the check and the blockers.
+    let approval = approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup).unwrap();
+    assert!(approval.check_overridden);
+    assert_eq!(
+        approval.passed_over,
+        [
+            "other/repo#1 is open; that repo isn't registered",
+            "other/repo#2 is open; that repo isn't registered",
+        ]
+    );
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Running);
 }
 
 // ---------------------------------------------------------------------------------------

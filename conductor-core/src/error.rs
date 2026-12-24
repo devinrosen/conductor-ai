@@ -204,6 +204,14 @@ impl From<runkon_stats::StatsError> for ConductorError {
 }
 
 impl ConductorError {
+    /// The message of a failed lookup, without the prefix that a `TicketSync` error adds.
+    pub fn into_lookup_message(self) -> String {
+        match self {
+            ConductorError::TicketSync(message) => message,
+            other => other.to_string(),
+        }
+    }
+
     /// Semantic exit code for this error.
     ///
     /// Ranges:

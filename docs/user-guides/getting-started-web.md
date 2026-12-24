@@ -150,7 +150,7 @@ An item has two waits. `detail.wait` is the one conductor shows, so read that on
 The fields named below are in `detail`. It differs from `conductor queue status --json` in three ways:
 
 - **Finished items are left out** unless you ask for them: the list has no `merged` or `closed` items.
-- **It never asks GitHub.** It reads the database, so it is quick and can be called often. `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and a blocker that only GitHub knows is done can still be listed.
+- **It never asks GitHub.** It reads the database, so it is quick and can be called often. For a blocker that is a synced ticket, `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and one that only GitHub knows is done can still be listed. A blocker that isn't a synced ticket has a `null` `ticket_id`, and its `reason` says what the last sync found, such as `o/r#1 is open; that repo isn't registered` ([When a blocker counts as done](../queue.md#when-a-blocker-counts-as-done)).
 - **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
 
 When an item or the runner's state changes, `/api/events` sends `queue_changed` within a few seconds. It has no details (`{"event":"queue_changed","data":{}}`): fetch `/api/queue` again. The runner's heartbeat alone doesn't send it. Events aren't replayed, so also fetch after connecting and after a `lagged` event.

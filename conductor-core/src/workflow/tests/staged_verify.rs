@@ -105,6 +105,7 @@ fn staged(version: &str) -> Staged {
     let verify_next = real(".conductor/scripts/verify-next.sh");
     let fail_verify = real(".conductor/scripts/fail-verify.sh");
     let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
+    let change_report = real(".conductor/schemas/change-report.yaml");
     let verify = stub_verify(state.path());
     let fmt = stub_fmt(state.path());
     let agent_md = "---\nrole: actor\n---\n\nStub: the test's agent_bin answers.\n";
@@ -114,6 +115,7 @@ fn staged(version: &str) -> Staged {
         &[
             ("workflows/verify.wf", verify_wf.as_str()),
             ("prompts/developer-context.md", developer_context.as_str()),
+            ("schemas/change-report.yaml", change_report.as_str()),
             ("scripts/verify.sh", verify.as_str()),
             ("scripts/verify-next.sh", verify_next.as_str()),
             ("scripts/fail-verify.sh", fail_verify.as_str()),

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # merged-suites.sh — verify-and-merge: run the matching [[test_when]] suites of verify.toml
-# (#3785) on the head a base merge made, before the acceptance criteria are verified (#3980).
+# (#3785) on the head a base merge made (#3980). merge-prepared (merged-base-suites) and
+# reverify-resolved-base (resolved-suites) run it. The steps before the acceptance criteria run
+# acceptance-checks.sh instead (#4364).
 #
 # A merge of the base can bring in a test from another PR that fails against this one, with
 # neither PR wrong on its own. iterate-pr's review of the merged head finds nothing to fix, so

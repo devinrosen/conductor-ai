@@ -6,8 +6,11 @@
 # release-version-checks.sh (the release_version tests on the release commit: a pass, each failure
 # as a stop before the push that names the test, and what to do next, #4322),
 # release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
-# release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110) and
-# release-after-merge.sh (the finish.sh step). Not in the pipeline base, like the scripts.
+# release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110),
+# release-test-suite.sh (every check runs, whatever passed before, #4364), the order and conditions
+# of the hooks' steps (the suite only with local_suite, the smokes and the migration check always,
+# #4368) and release-after-merge.sh (the finish.sh step). release-ci-checks.sh is in
+# test-release-ci-checks.sh. Not in the pipeline base, like the scripts.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -669,6 +672,71 @@ assert_context_contains "runkon-queue schema 7 to 8"
 assert_eq "real-data" "$(cut -d'|' -f2 < "$d/env")" "the copy holds the real data"
 [ "$(cut -d'|' -f1 < "$d/env")" != "$home" ] || fail "the downstream smokes ran on the real home"
 assert_eq "$before" "$(cksum < "$home/conductor.db")" "real database bytes"
+
+# ---------------------------------------------------------------- release-test-suite.sh
+
+# A release skips nothing on the strength of an earlier result (#4364): with a verified record and
+# a green CI report for this very commit at hand, every command still runs and gh is never asked.
+case_begin "release-test-suite: runs every check although verify and CI passed this commit (#4364)"
+d=$(scratch_repo)
+mkdir -p "$d/bin" "$d/.conductor/tests"
+cat > "$d/bin/cargo" <<'EOS'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$SUITE_LOG"
+EOS
+cat > "$d/bin/gh" <<'EOS'
+#!/usr/bin/env bash
+echo "gh $*" >> "$SUITE_LOG"
+case "$*" in
+  *check-runs*) printf '{"check_runs":[{"name":"Test","head_sha":"%s","status":"completed","conclusion":"success"}]}\n' "$SUITE_HEAD" ;;
+  *) jq -n --arg s "$SUITE_HEAD" '{headRefOid: $s, isCrossRepository: false, body: "## Verification\n\n<!-- conductor:verified-sha \($s) -->\n<!-- conductor:verified-passed [\"cargo test --workspace\"] -->"}' ;;
+esac
+EOS
+cat > "$d/.conductor/tests/run.sh" <<'EOS'
+#!/usr/bin/env bash
+echo "run.sh PIPELINE_BASE_FULL=${PIPELINE_BASE_FULL:-}" >> "$SUITE_LOG"
+echo "PASS  test-one.sh"
+EOS
+chmod +x "$d/bin/cargo" "$d/bin/gh" "$d/.conductor/tests/run.sh"
+commit_file "$d" src.txt "x" "feat: something"
+cd "$d" || die "cd failed"
+suite_log="$TEST_TMP/suite.log"
+: > "$suite_log"
+run_script release-test-suite.sh DRY_RUN=false SUITE_LOG="$suite_log" SUITE_HEAD="$(git rev-parse HEAD)" \
+  HEAD_SHA="$(git rev-parse HEAD)" PR_NUMBER=7 PATH="$d/bin:$PATH"
+assert_exit 0
+assert_eq "cargo build --workspace
+cargo nextest run --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+run.sh PIPELINE_BASE_FULL=1" "$(grep -v '^cargo nextest --version$' "$suite_log")" "the commands that ran"
+
+# After the push, hook-release-ci reads what CI ran on the release commit (#4368).
+case_begin "no release step before the push takes a check's result from verify or CI (#4364)"
+for wf in "$REPO_ROOT"/.conductor/workflows/*release*.wf; do
+  [ "$(basename "$wf")" != hook-release-ci.wf ] || continue
+  grep -E 'acceptance-checks|verified-sha|ci-check-result|release-ci-checks' "$wf" >/dev/null \
+    && fail "$(basename "$wf") uses an earlier check result"
+done
+grep -E 'acceptance-checks|verified-sha|ci-check-result|(^|[^a-z])gh ' "$SCRIPTS/release-test-suite.sh" >/dev/null \
+  && fail "release-test-suite.sh uses an earlier check result"
+
+# steps WORKFLOW — its steps and conditions in order, on one line; a step in a block has "> ".
+steps() {
+  awk '/^[ \t]*(\/\/|$)/ { next }
+    /^  (if|unless) / { on = 1; printf "%s%s", sep, $1 " " $2; sep = " "; next }
+    /^  }/ { on = 0 }
+    /^ *(script|call) / { printf "%s%s%s", sep, (on ? "> " : ""), $2; sep = " " }' "$REPO_ROOT/.conductor/workflows/$1.wf"
+}
+
+case_begin "hook-release-test: the suite runs only with local_suite, both smokes always (#4368)"
+assert_eq "if local_suite > release-test-suite release-test-smokes release-test-downstream" "$(steps hook-release-test)" "steps"
+
+case_begin "hook-release-check: the migration check always runs"
+assert_eq "release-check-migration" "$(steps hook-release-check)" "steps"
+
+case_begin "hook-release-ci: one step, whose name isn't a release test's"
+assert_eq "release-ci-checks" "$(steps hook-release-ci)" "steps"
 
 # ---------------------------------------------------------------- release-after-merge.sh
 

@@ -38,6 +38,7 @@ version = "0.43.0"
 # Set to "0.40.0" since the 0.40.0 release: the [review] rereview_after_conflict key (#4211), which an older conductor's pipeline.toml parser refuses.
 # Set to "0.41.0" since the 0.41.0 release: pr-body.sh calls conductor workflow diagram through workflow-diagrams.sh (#4283; with an older conductor the PR body has no Workflow diagrams section), and the [pr_body] workflow_diagrams key, which an older conductor's pipeline.toml parser refuses.
 # Raise it to "0.44.0" with the 0.44.0 release: accepted-tests.sh, detect-removed-tests.sh and record-review-acceptance.sh call conductor pipeline accepted-tests (#4312; with an older conductor no accepted test is remembered, so every review asks about it again).
+# Raise it to "0.44.0" with the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), with --proof-tests for the tests a PR lists as proof (#4365; with an older conductor their state is unknown and the acceptance agent checks those criteria itself)
 min_conductor = "0.41.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
@@ -86,10 +87,12 @@ exclude = [
   # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
   "tests/test-fetch-pipeline-base.sh",
   # conductor-ai's fillings of the release workflow's hook points (#3842): no migration in a
-  # patch release, the cargo suite and smokes, bump.sh and the finish.sh reminder.
+  # patch release, the smokes and the cargo suite, bump.sh, what CI ran of the suite (#4368) and
+  # the finish.sh reminder.
   "workflows/hook-release-check.wf",
   "workflows/hook-release-test.wf",
   "workflows/hook-release-version.wf",
+  "workflows/hook-release-ci.wf",
   "workflows/hook-release-after-merge.wf",
   # The scripts only those hooks run.
   "scripts/release-check-migration.sh",
@@ -98,9 +101,11 @@ exclude = [
   "scripts/release-test-downstream.sh",
   "scripts/release-bump.sh",
   "scripts/release-version-checks.sh",
+  "scripts/release-ci-checks.sh",
   "scripts/release-after-merge.sh",
   # Tests those scripts.
   "tests/test-release-conductor-hooks.sh",
+  "tests/test-release-ci-checks.sh",
   # Releases a runkon milestone with the conductor milestone paired with it (#4288): it edits
   # conductor-ai's Cargo.toml and builds conductor. The workflow, its scripts and their tests.
   "workflows/paired-release.wf",

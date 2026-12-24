@@ -25,8 +25,9 @@
 //! The check is told the queue's view of the ticket's blockers ([`BLOCKERS_INPUT`], #3921): each
 //! one that hasn't merged, its state, whether it is queued and whether the queue waits for it,
 //! from the same data `queue status` shows as `waiting_on`. A blocker the queue waits for is no
-//! reason to hold the ticket. The input goes only to a [`CHECK_WORKFLOW`] that declares it, so a
-//! repo on an older pipeline base gets today's check.
+//! reason to hold the ticket. A blocker that isn't a synced ticket (#4324) is listed with its state
+//! on GitHub, as is one that a person started the ticket without. The input goes only to a
+//! [`CHECK_WORKFLOW`] that declares it, so a repo on an older pipeline base gets today's check.
 //!
 //! A check that fails (an error, not a verdict) doesn't hold the ticket: it starts, with a note
 //! that it wasn't checked. A ticket that already has a worktree or a PR isn't checked.
@@ -752,7 +753,8 @@ pub(super) fn check_inputs(
 /// The queue's view of `item`'s blockers, as markdown for the check's agent (#3921): each blocker
 /// that isn't done, from [`super::readiness::evaluate`] (what `queue status` shows as
 /// `waiting_on`), with its state, whether it is queued and whether the queue waits for it.
-/// The blockers' own queue items come from `live`.
+/// The blockers' own queue items come from `live`. The blockers that aren't synced tickets
+/// (#4324), those a person passed over and the references that are probably a typo are listed too.
 fn blockers_input(
     conn: &Connection,
     config: &Config,
@@ -761,22 +763,39 @@ fn blockers_input(
     live: &super::readiness::LiveItems<'_>,
 ) -> Result<String> {
     let readiness = super::readiness::evaluate_with(conn, config, item, lookup, live)?;
-    if readiness.waiting_on.is_empty() {
+    if readiness.waiting_on.is_empty()
+        && readiness.passed_over.is_empty()
+        && readiness.warnings.is_empty()
+    {
         return Ok(
             "The queue knows of no unmerged blocker for this ticket, so a dependency \
                    written in the ticket's text is one the queue can't see."
                 .to_string(),
         );
     }
-    let mut out = String::from(
-        "The milestone queue's view of this ticket's unmerged blockers. The queue doesn't start \
-         the ticket until each of them is done.\n",
-    );
+    let mut out = if readiness.waiting_on.is_empty() {
+        String::from("The queue waits for no blocker of this ticket.\n")
+    } else {
+        String::from(
+            "The milestone queue's view of this ticket's unmerged blockers. The queue doesn't \
+             start the ticket until each of them is done.\n",
+        )
+    };
     for w in &readiness.waiting_on {
+        let Some(ticket_id) = &w.ticket_id else {
+            out.push_str(&format!(
+                "- {}: {}. It isn't a ticket conductor has synced, so it isn't queued; the queue \
+                 holds this ticket until it is closed as completed. From {}.\n",
+                titled(w),
+                w.reason,
+                origin_text(&w.origin)
+            ));
+            continue;
+        };
         let ticket_state: Option<String> = conn
             .query_row(
                 "SELECT state FROM tickets WHERE id = :t",
-                named_params! { ":t": w.ticket_id },
+                named_params! { ":t": ticket_id },
                 |r| r.get(0),
             )
             .optional()?;
@@ -788,7 +807,7 @@ fn blockers_input(
             (true, false) => "closed",
             (false, _) => "open",
         };
-        let own = live(&w.ticket_id)?;
+        let own = live(ticket_id)?;
         let queued = match &own {
             Some(own) => format!("queued ({})", own.state.as_str()),
             None => "not queued".to_string(),
@@ -804,17 +823,10 @@ fn blockers_input(
              so this ticket would wait on it indefinitely"
                 .to_string()
         };
-        let origin = match w.origin.as_str() {
-            super::readiness::ORIGIN_DECLARED => "a dependency declared in conductor",
-            super::readiness::ORIGIN_GITHUB_RELATION => "a GitHub blocked-by relation",
-            super::readiness::ORIGIN_GITHUB_BODY => {
-                "a link in the ticket's body that the queue reads"
-            }
-            other => other,
-        };
         out.push_str(&format!(
-            "- {}#{} \"{}\": {state}; {queued}; {verdict}. From {origin}.",
-            w.repo_slug, w.source_id, w.title
+            "- {}: {state}; {queued}; {verdict}. From {}.",
+            titled(w),
+            origin_text(&w.origin)
         ));
         if let Some(msg) = w.lookup_failed_message() {
             out.push_str(&format!(
@@ -823,7 +835,36 @@ fn blockers_input(
         }
         out.push('\n');
     }
+    for w in &readiness.passed_over {
+        out.push_str(&format!(
+            "- {}: {}. A person decided to start this ticket without it, so it doesn't hold the \
+             ticket. From {}.\n",
+            titled(w),
+            w.reason,
+            origin_text(&w.origin)
+        ));
+    }
+    for warning in &readiness.warnings {
+        out.push_str(&format!("- Probably a typo: {warning}.\n"));
+    }
     Ok(out)
+}
+
+/// `repo#n "title"`, without the title when it isn't known.
+fn titled(w: &super::readiness::WaitingOn) -> String {
+    match w.title.as_str() {
+        "" => w.label(),
+        title => format!("{} \"{title}\"", w.label()),
+    }
+}
+
+fn origin_text(origin: &str) -> &str {
+    match origin {
+        super::readiness::ORIGIN_DECLARED => "a dependency declared in conductor",
+        super::readiness::ORIGIN_GITHUB_RELATION => "a GitHub blocked-by relation",
+        super::readiness::ORIGIN_GITHUB_BODY => "a link in the ticket's body that the queue reads",
+        other => other,
+    }
 }
 
 /// The dedup key of the `held` items' announcement: each item with the fingerprint it was
@@ -1150,6 +1191,11 @@ mod tests {
             .and_then(|rest| rest.split("6. **").next())
             .expect("point 5");
         assert!(point5.contains(BLOCKERS_INPUT), "{point5}");
+        // A blocker that a person passed over doesn't (#4324).
+        assert!(
+            point5.contains("a person decided to start this ticket without"),
+            "{point5}"
+        );
         for still_holds in ["only in the text", "not planned", "blocker's code"] {
             assert!(point5.contains(still_holds), "{still_holds}: {point5}");
         }

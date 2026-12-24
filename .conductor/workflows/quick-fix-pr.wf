@@ -18,6 +18,7 @@ workflow quick-fix-pr {
   }
 
   call implement-ticket {
+    output = "change-report"
     with = ["developer-context"]
     retries = 2
     as      = "developer"
@@ -160,6 +161,7 @@ workflow quick-fix-pr {
 
       if triage-reviews.has_to_address {
         call address-reviews {
+          output = "change-report"
           with = ["developer-context"]
           as = "developer"
         }

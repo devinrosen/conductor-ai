@@ -12,9 +12,10 @@
 #   3. Cargo.lock is checked against the release branch's: it refuses when another package's name,
 #      version, source or checksum changed, and unless every `<library>-*` package comes from
 #      crates.io at the version (<library>-test-support from its tag);
-#   4. the suite runs (release-test-suite.sh), and the branch is pushed and its PR opened, with the
-#      checks in its description.
-# A resume reuses the worktree, its commit, a suite that passed on it and its PR. A merged PR, or a
+#   4. the workspace build and clippy run (log: paired-unpatch.log in that worktree's git
+#      directory), and the branch is pushed and its PR opened, with the checks in its description.
+#      The PR's CI runs the tests, and paired-unpatch-merge waits for it (#4368).
+# A resume reuses the worktree, its commit, a build and clippy that passed on it and its PR. A merged PR, or a
 # release branch already on the published crates, leaves nothing to do. A refusal before the commit
 # puts the files back. Not in the pipeline base.
 #
@@ -219,21 +220,27 @@ if grep -qE '^[[:space:]]*\[patch' Cargo.toml; then
   paired_refuse "Cargo.toml in ${WT} still has a [patch] section"
 fi
 
-# ---------------------------------------------------------------- the suite
+# ---------------------------------------------------------------- the build and clippy
 HEAD_SHA=$(git rev-parse HEAD)
-TESTED_FILE="${GIT_DIR_WT}/paired-suite-tested"
-SUITE=""
-if [ -f "${TESTED_FILE}" ]; then
-  read -r TESTED_SHA SUITE < "${TESTED_FILE}" || true
-  [ "${TESTED_SHA:-}" = "${HEAD_SHA}" ] || SUITE=""
-fi
-if [ -z "${SUITE}" ]; then
-  OUT=$(env -u DRY_RUN bash .conductor/scripts/release-test-suite.sh < /dev/null) \
-    || paired_fail "the suite failed with ${LIBRARY} ${LIBRARY_VERSION} from crates.io; the log is ${GIT_DIR_WT}/release-test-suite.log"
-  SUITE=$(awk '/^<<<END_FLOW_OUTPUT>>>/ { p = 0 } p { print } /^<<<FLOW_OUTPUT>>>/ { p = 1 }' <<< "${OUT}" \
-    | jq -r '.context // ""' 2>/dev/null)
-  SUITE=$(paired_flat "${SUITE:-The suite passed.}")
-  printf '%s %s\n' "${HEAD_SHA}" "${SUITE}" > "${TESTED_FILE}"
+CHECKED="Build and clippy passed; this PR's CI runs the tests."
+CHECKED_FILE="${GIT_DIR_WT}/paired-build-checked"
+LOG="${GIT_DIR_WT}/paired-unpatch.log"
+run_check() { # LABEL COMMAND…
+  local label="$1"
+  shift
+  echo "== ${label}: $*" >> "${LOG}"
+  if ! env -u DRY_RUN "$@" >> "${LOG}" 2>&1 < /dev/null; then
+    tail -n 30 "${LOG}" >&2
+    paired_fail "${label} failed with ${LIBRARY} ${LIBRARY_VERSION} from crates.io: \`$*\`; the log is ${LOG}"
+  fi
+}
+CHECKED_SHA=""
+[ ! -f "${CHECKED_FILE}" ] || read -r CHECKED_SHA < "${CHECKED_FILE}" || true
+if [ "${CHECKED_SHA}" != "${HEAD_SHA}" ]; then
+  : > "${LOG}" || paired_fail "could not write ${LOG}"
+  run_check build cargo build --workspace
+  run_check clippy cargo clippy --workspace --all-targets -- -D warnings
+  printf '%s\n' "${HEAD_SHA}" > "${CHECKED_FILE}"
 fi
 
 # ---------------------------------------------------------------- the PR
@@ -251,7 +258,7 @@ if [ -z "${NUMBER}" ]; then
     echo "## Checks"
     echo
     echo "- \`Cargo.lock\`: only ${LIBRARY}'s crates changed. Each published one comes from crates.io at ${LIBRARY_VERSION}, and \`${UNPUBLISHED}\` from the tag."
-    echo "- On this commit: ${SUITE}"
+    echo "- On this commit: ${CHECKED}"
     [ -z "${LIBRARY_SHA}" ] \
       || echo "- \`conductor/paired-integration\` passed on ${LIBRARY_REPO}@${LIBRARY_SHA:0:12} before the publish."
     echo
@@ -271,5 +278,5 @@ if [ -z "${NUMBER}" ]; then
   done
   [ -n "${NUMBER}" ] || paired_fail "opened the PR of ${BRANCH} but could not read it back; resume to reuse it"
 fi
-emit "PR #${NUMBER} takes ${LIBRARY} ${LIBRARY_VERSION} from crates.io on ${BASE}: only ${LIBRARY}'s crates changed in Cargo.lock. ${SUITE}" \
+emit "PR #${NUMBER} takes ${LIBRARY} ${LIBRARY_VERSION} from crates.io on ${BASE}: only ${LIBRARY}'s crates changed in Cargo.lock. ${CHECKED}" \
   "${NUMBER}" "${HEAD_SHA}" "${WT}" false

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# update-pr-smokes.sh — put the cycle's workflow smokes (#3453) and verify's record of the
-# commit it tested (#4022) in the PR description.
+# update-pr-smokes.sh — put the cycle's workflow smokes (#3453), verify's record of the commit
+# it tested (#4022) and the updated proof of the criteria (#4365) in the PR description.
 #
 # iterate-pr and quick-fix-pr run this after push. verify.sh ran the dry-run smokes for a .wf/.wft change
 # in this cycle and recorded them in its structured output; pr-body.sh (PR_BODY_SECTION=smokes)
@@ -14,7 +14,12 @@
 # section that carries the `<!-- conductor:verified-sha … -->` record replaces the old one: a
 # verify that recorded no commit, or a conductor that predates the section (older than 0.34.1),
 # leaves `## Verification` as it was. The section replaces the old one, or goes before
-# `## Smokes`, else where Smokes would go. Both sections go in with one `gh pr edit`.
+# `## Smokes`, else where Smokes would go.
+#
+# And it refreshes `## Proof of the criteria` (#4365) when an agent of this cycle returned an
+# updated `proof` (it added, renamed or removed a listed test): pr-body.sh
+# (PR_BODY_SECTION=proof) renders it, lib-criteria-proof.sh splices it. Without one, the list
+# in the body stays as it is. All sections go in with one `gh pr edit`.
 #
 # Since #3708 the splice is `conductor pipeline pr-body --section <s> --replace-in`
 # (conductor-core's pipeline::pr_body, conductor 0.29.0 or later; `--section verification`
@@ -34,6 +39,8 @@ source "$(lib_path lib-gh-retry.sh)" || exit 1
 source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)" || exit 1
+# shellcheck source=lib-criteria-proof.sh
+source "$(lib_path lib-criteria-proof.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -73,7 +80,14 @@ case "${RENDERED}" in
   "## Verification"*"<!-- conductor:verified-sha "*) verification="${RENDERED}" ;;
 esac
 
-if [ -z "${section}" ] && [ -z "${verification}" ]; then
+# A repo's override of pr-body.sh may not know the section, and print something else for it.
+render proof
+proof=""
+case "${RENDERED}" in
+  "${PROOF_HEADING}"*"<!-- conductor:criteria-proof "*) proof="${RENDERED}" ;;
+esac
+
+if [ -z "${section}" ] && [ -z "${verification}" ] && [ -z "${proof}" ]; then
   if [ "${smokes_rc}" -ne 0 ]; then
     emit "Could not render smokes; PR body not updated."
   else
@@ -126,14 +140,25 @@ splice() {
   new_body="${PC_OUT}"
 }
 
-updated=""
+# done_with HEADING — count a section as updated.
+updated=()
+done_with() { updated+=("$1"); }
+
+if [ -n "${proof}" ]; then
+  if with_proof=$(proof_splice "${new_body}" "${proof}") && [ -n "${with_proof}" ]; then
+    new_body="${with_proof}"
+    done_with "${PROOF_HEADING}"
+  else
+    echo "WARNING: could not put the proof of the criteria in the body of PR #${pr}" >&2
+  fi
+fi
 if [ -n "${verification}" ] && splice verification "${verification}" "the verification record"; then
-  updated="## Verification"
+  done_with "## Verification"
 fi
 if [ -n "${section}" ] && splice smokes "${section}" "the smokes"; then
-  updated="${updated:+${updated} and }## Smokes"
+  done_with "## Smokes"
 fi
-if [ -z "${updated}" ]; then
+if [ "${#updated[@]}" -eq 0 ]; then
   emit "Could not update PR #${pr}; PR body not updated."
   exit 0
 fi
@@ -143,9 +168,10 @@ if ! check_text_before_post "" "${body_file}"; then
   echo "WARNING: did not update the body of PR #${pr}: it names a private registered repo (${CHECK_TEXT_MATCHES}); see docs/private-names.md" >&2
   emit "PR #${pr}'s body names a private registered repo (${CHECK_TEXT_MATCHES}); PR body not updated."
 elif gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
-  case "${updated}" in
-    *" and "*) emit "Updated the ${updated} sections of PR #${pr}." ;;
-    *) emit "Updated the ${updated} section of PR #${pr}." ;;
+  case "${#updated[@]}" in
+    1) emit "Updated the ${updated[0]} section of PR #${pr}." ;;
+    2) emit "Updated the ${updated[0]} and ${updated[1]} sections of PR #${pr}." ;;
+    *) emit "Updated the ${updated[0]}, ${updated[1]} and ${updated[2]} sections of PR #${pr}." ;;
   esac
 else
   echo "WARNING: could not update the body of PR #${pr}" >&2

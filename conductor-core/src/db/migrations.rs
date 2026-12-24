@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 112;
+pub const LATEST_SCHEMA_VERSION: u32 = 113;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -336,7 +336,8 @@ fn run_own(conn: &Connection) -> Result<()> {
     add_runkon_flow_schema_8(conn)?;
     add_runkon_flow_schema_9(conn)?;
     add_transcript_index(conn)?;
-    add_run_list_indexes(conn)
+    add_run_list_indexes(conn)?;
+    add_ticket_unresolved_blockers(conn)
 }
 
 /// Runs `body` as the migration to `version`: one transaction that checks the version again, as
@@ -378,6 +379,15 @@ fn add_indexes_if_columns_exist(
             tx.execute_batch(sql)?;
         }
         Ok(())
+    })
+}
+
+/// Migration 113: the blockers of a ticket that the ticket sync can't resolve (#4324).
+fn add_ticket_unresolved_blockers(conn: &Connection) -> Result<()> {
+    apply_migration(conn, 113, |tx| {
+        Ok(tx.execute_batch(include_str!(
+            "migrations/113_ticket_unresolved_blockers.sql"
+        ))?)
     })
 }
 
@@ -5945,5 +5955,75 @@ mod tests {
             read_schema_version(&conn).unwrap(),
             LATEST_SCHEMA_VERSION as i64
         );
+    }
+
+    // ── Migration 113 (ticket_unresolved_blockers) ──────────────────────────
+
+    const TABLE_113: &str = "ticket_unresolved_blockers";
+
+    fn assert_schema_113(conn: &Connection) {
+        assert!(table_exists(conn, TABLE_113).unwrap());
+        for column in ["ticket_id", "reference", "state_error", "passed_over_at"] {
+            assert!(column_exists(conn, TABLE_113, column).unwrap(), "{column}");
+        }
+        assert_eq!(
+            read_schema_version(conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    fn insert_113(conn: &Connection, ticket: &str, origin: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO ticket_unresolved_blockers \
+             (ticket_id, reference, origin, cause, state, synced_at) \
+             VALUES (?1, 'o/r#1', ?2, 'not_synced', 'open', 't')",
+            [ticket, origin],
+        )
+    }
+
+    #[test]
+    fn test_migration_113_makes_the_table_in_a_new_database() {
+        const { assert!(LATEST_SCHEMA_VERSION >= 113) };
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        assert_schema_113(&conn);
+    }
+
+    #[test]
+    fn test_migration_113_adds_the_table_to_a_database_of_0_42_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
+        assert!(!table_exists(&conn, TABLE_113).unwrap());
+        run(&conn).expect("113 must migrate a database of 0.42.0");
+        assert_schema_113(&conn);
+
+        // Again with the table there.
+        set_version(&conn, 112);
+        run(&conn).expect("113 must tolerate what is there");
+        assert_schema_113(&conn);
+    }
+
+    #[test]
+    fn test_migration_113_rows_go_with_their_ticket_and_are_checked() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/migration-113");
+        let syncer = crate::tickets::TicketSyncer::new(&conn);
+        syncer
+            .upsert_tickets("r1", &[crate::test_helpers::make_ticket("1", "one")])
+            .unwrap();
+        let ticket = syncer.get_by_source_id("r1", "1").unwrap();
+        insert_113(&conn, &ticket.id, "github_body").unwrap();
+        assert!(insert_113(&conn, &ticket.id, "github_body").is_err(), "key");
+        assert!(insert_113(&conn, "no-ticket", "github_body").is_err());
+        assert!(insert_113(&conn, &ticket.id, "declared").is_err());
+
+        conn.execute("DELETE FROM tickets WHERE id = ?1", [&ticket.id])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ticket_unresolved_blockers", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # release-version-checks.sh — conductor-ai's hook-release-version, after release-bump (#4322): the
-# tests that depend on the version, run on the release commit before push-release pushes it. The
-# suite runs before the version is raised, so without this step they first fail in the release
-# PR's CI.
+# tests that depend on the version, run on the release commit before push-release pushes it.
+# Without this step they first fail in the release PR's CI, once the commit is on the branch.
 #
 # It runs every test in a module named `release_version` (docs/development.md, "Tests that depend
 # on the version"), with `cargo nextest` when it is installed and `cargo test` otherwise, as

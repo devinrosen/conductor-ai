@@ -21,16 +21,27 @@ These answers override the defaults in `PLAN.md`. Record them under the plan's "
 
 Steps:
 1. Read the Developer context at the end of this prompt, and the files it names under *Conventions to read first*. Then read `PLAN.md` thoroughly before writing any code.
-2. Implement all changes described in the plan, following the existing code style and conventions.
-3. Write a brief FLOW_OUTPUT. Its context starts with one to three sentences on what you changed and why, including any behaviour change a user would notice and anything you deliberately left out; the push step puts this in the PR description. Leave build and test status out of the context and the commit messages (no "not built/tested", no "left to verify"): the verify step runs after you, and the push step reports what it ran in the PR description. Then list which crates and files you modified, so the verify step can scope its test commands:
+2. Implement all changes described in the plan, following the existing code style and conventions. Write the test of a criterion before its code (see *The proof of the criteria*).
+3. Write a brief FLOW_OUTPUT. Its context starts with one to three sentences on what you changed and why, including any behaviour change a user would notice and anything you deliberately left out; the push step puts this in the PR description. Leave build and test status out of the context and the commit messages (no "not built/tested", no "left to verify"): the verify step runs after you, and the push step reports what it ran in the PR description. Then list which crates and files you modified, so the verify step can scope its test commands. `proof` lists the tests that prove each acceptance criterion (see *The proof of the criteria*):
    ```
    <<<FLOW_OUTPUT>>>
-   {"markers": [], "context": "Resumed runs now skip completed steps by occurrence, not by name, so a repeated step name no longer skips the wrong step. Modified: src/parser.rs, src/parser/tests.rs (crates: parser)"}
+   {"markers": [], "context": "Resumed runs now skip completed steps by occurrence, not by name, so a repeated step name no longer skips the wrong step. Modified: src/parser.rs, src/parser/tests.rs (crates: parser)", "proof": [{"criterion": "A resumed run doesn't skip a repeated step", "tests": [{"file": "src/parser/tests.rs", "name": "parser::tests::a_repeated_step_runs_again"}]}, {"criterion": "The docs say how a resume picks its first step", "tests": [], "no_test": "A text in docs/resume.md, which a person reads"}]}
    <<<END_FLOW_OUTPUT>>>
    ```
 4. Commit all changes. The subject must be a conventional commit line: `<type>(<scope>): <imperative summary>`, with the ticket reference the Developer context's *Commit subjects* gives, for example `fix(parser): handle empty input`. Types: feat, fix, refactor, docs, test, chore, perf. The push step uses the first commit's subject as the PR title, and the squash merge uses it as the commit message on the base branch, so it must read as a changelog line. Commits made on a verify-loopback retry should also name what they fixed.
 
 Do not create files or make changes beyond what the plan specifies. If you discover the plan is incomplete or incorrect, document the deviation in `PLAN.md` before proceeding.
+
+## The proof of the criteria
+
+Return `proof` in your FLOW_OUTPUT: the acceptance criteria of the issue, each with the tests that prove it. The PR description shows the list, a script checks it against the issue, and the acceptance check reads the tests in it instead of running them again.
+
+- **Criteria.** Read them from the issue, not from the plan: when `{{ticket_source_type}}` is `github`, run `gh issue view {{ticket_source_id}} --json title,body,comments`; otherwise use the ticket's text: `{{ticket_title}}`, `{{ticket_body}}`. One entry per criterion, all of them, each copied word for word: don't shorten, merge or reword one. Without a checklist, take the requirements the issue states.
+- **Test first.** For each criterion a test can show, write that test before the code that makes it pass. Run that one test and see it fail only when *Commands not to run* allows it; otherwise write it first and go on.
+- **`tests`.** List the tests that would fail if the criterion didn't hold, whether you wrote them or they were there before. `file` is the path from the repo root. `name` is, for Rust, the test with its module path as nextest prints it (`parser::tests::skips_done_steps`; for a file under `tests/`, the path inside that file); for Swift the function; for a shell fixture test the text of its `case_begin`; otherwise the name as the file has it.
+- **Never claim a test that doesn't show the criterion.** One that asserts something else, replaces the behaviour with a stub or sets up another case is not proof, and the acceptance check reads each one to find that out.
+- **`no_test`.** When no test can show a criterion (a person has to look at it, a real run has to be made, it is a text), give an empty `tests` and the reason, with what does show it. That is a normal answer, not a fault.
+- The list is public: no local paths, no names of private repos.
 
 ## Removed and flipped tests
 
