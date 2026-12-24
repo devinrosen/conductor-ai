@@ -319,19 +319,21 @@ as `conductor queue retry` prints it. An item that waits for a sign-off offers n
         ("post", "/queue/{item}/after") => {
             "\
 Retry a failed item once `other` merged, with `option` as in a retry. An `other` that already \
-merged is refused with `invalid_after`: retry the item instead. An item that didn't fail is \
-refused with `not_allowed`: `conductor queue hold` holds its merge. Same as `conductor queue \
-retry --after`."
+merged is refused with `invalid_after` unless `accept_done` is set: the retry is then made at the \
+runner's next poll. Same as `conductor queue retry --after`. With `phase` `merge` and no option, \
+hold the merge of an item that didn't fail until `other` is done, as `conductor queue hold` does; \
+any other `phase`, and an item that didn't fail without one, are refused with `not_allowed`."
         }
         ("delete", "/queue/{item}/after") => {
             "\
-Conductor always refuses this with `not_allowed`. `conductor queue hold` sets and clears the hold \
-of an item's merge."
+Release the hold on an item's merge, as `conductor queue hold --clear` does. A retry that waits \
+for another item is refused with `not_allowed`: retry the item instead."
         }
         ("post", "/queue/{item}/fixing") => {
             "\
-Conductor always refuses this with `not_allowed`. Use `conductor queue fixing`, which limits the \
-note and the time."
+Same as `conductor queue fixing`: `note` is needed and has at most 200 characters, `until` is at \
+most 24 hours ahead, and only a failed item is marked; anything else is refused with \
+`not_allowed`."
         }
         ("delete", "/queue/{item}/fixing") => "Same as `conductor queue fixing --clear`.",
         ("put", "/queue/pause") => {

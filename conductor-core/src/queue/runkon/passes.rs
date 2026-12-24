@@ -43,7 +43,7 @@ use super::host::{host_error, send_back_reason, ConductorQueueHost, Snapshot};
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
     add_prepare, drop_prepare, forget_preparation, has_prepare, has_sent_back_park, is_prepared,
-    upgrade_sent_back_park, RunkonItem,
+    merge_after, set_merge_hold, upgrade_sent_back_park, waits_for_retry, RunkonItem,
 };
 use super::merged_cleanup::MergedCleanups;
 use crate::error::Result;
@@ -51,7 +51,7 @@ use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
 use crate::queue::base_check::{lane_key, park_reason, queue_checks_in_lane, queue_checks_of};
 use crate::queue::check::{checks_pending, held_key, throttle_due_every};
 use crate::queue::follow_up::{FollowUpEvent, FollowUpHost, FollowUps, PendingCheck};
-use crate::queue::hold::{end_reason, judge, on_end, target_status, EndAction, HoldVerdict};
+use crate::queue::hold::{on_end, EndAction};
 use crate::queue::outside::drop_dead_waiters;
 use crate::queue::parking::{apply_wait_change, reached_from_roots, wait_change, WaitChange};
 use crate::queue::retry::{close_issue, unavailable};
@@ -61,8 +61,8 @@ use crate::queue::runner::{
 };
 use crate::queue::transient_retry;
 use crate::queue::{
-    item_left_to_run, item_worktree, park_kind_at, IssueCloser, ItemHold, ParkKind, ParkedFrom,
-    QueueItem, QueueState,
+    item_left_to_run, item_worktree, park_kind_at, IssueCloser, ParkKind, ParkedFrom, QueueItem,
+    QueueState,
 };
 use crate::workflow::{classify_run, RunClass};
 
@@ -129,7 +129,10 @@ impl ConductorQueueHost {
                 return Ok(Vec::new());
             }
             change(&mut item.payload);
-            item.after = None;
+            // A merge hold stays, as it does on any park: it holds again after a retry.
+            if waits_for_retry(item) {
+                item.after = None;
+            }
             let mut events = Vec::new();
             // An approved item is still in `run` until runkon moves it on, and its retry is of
             // the merge.
@@ -184,9 +187,10 @@ fn runs_of(view: &QueueItem) -> PhaseRuns {
     }
 }
 
-/// Whether `item` waits in phase `name` with no run, nothing to resume and no `retry --after`.
+/// Whether `item` waits in phase `name` with no run, nothing to resume and no `retry --after`. A
+/// merge hold doesn't count: it holds only the merge.
 fn waits_in(item: &RunkonItem, name: &str) -> bool {
-    item.after.is_none()
+    !waits_for_retry(item)
         && !item.is_parked()
         && matches!(
             &item.phase,
@@ -298,8 +302,8 @@ impl QueueDriver {
                 Self::sync_released,
             ),
             (
-                "checking the items whose merge is held",
-                Self::release_holds,
+                "converting the merge holds stored by 0.43 and 0.44",
+                Self::convert_legacy_holds,
             ),
             ("ending being-fixed marks", Self::expire_fixing_marks),
             ("holding the PRs a person merges", Self::hold_merges),
@@ -552,12 +556,14 @@ impl QueueDriver {
         let waits: HashMap<ItemId, ItemId> = snapshot
             .items
             .iter()
+            .filter(|i| waits_for_retry(i))
             .filter_map(|i| Some((i.id, i.after.as_ref()?.item)))
             .collect();
         self.base_merged
             .retain(|(id, other)| waits.get(id) == Some(other));
         for (item, view) in snapshot.pairs() {
-            let Some(after) = &item.after else {
+            // A merge hold isn't a retry: the merge brings the base in itself.
+            let Some(after) = item.after.as_ref().filter(|_| waits_for_retry(item)) else {
                 continue;
             };
             let done = snapshot
@@ -596,7 +602,12 @@ impl QueueDriver {
         Ok(())
     }
 
-    fn release_holds(
+    /// Make each merge hold stored by 0.43 and 0.44 (`hold` in the payload) runkon's `after` on
+    /// the merge phase, which then holds the merge and releases it, or parks the item once its
+    /// merge is next when the other item won't merge. An item that waits for a retry's `after`
+    /// keeps the old hold until that is released: runkon holds one at a time. An item whose old
+    /// hold ended (`hold_ended`) is parked with its reason once its merge is next, as before.
+    fn convert_legacy_holds(
         &mut self,
         conn: &Connection,
         now: DateTime<Utc>,
@@ -605,12 +616,28 @@ impl QueueDriver {
         let host = self.host.clone();
         let snapshot = host.snapshot(conn)?;
         for (item, view) in snapshot.pairs() {
-            let Some(hold) = item.payload.hold.as_ref().filter(|_| !item.is_done()) else {
+            let Some(hold) = item.payload.hold.clone() else {
                 continue;
             };
-            if let Err(e) = self.judge_hold(conn, &snapshot, item, view, hold, now) {
+            if item.is_done() || item.after.is_some() {
+                continue;
+            }
+            let other = hold.item_id.parse::<ItemId>();
+            let converted = other.map_err(|e| host_error(e.into())).and_then(|other| {
+                host.update(&item.id, |item| {
+                    // Changed meanwhile: the next poll looks again.
+                    let same = item.payload.hold.as_ref() == Some(&hold);
+                    if item.is_done() || item.after.is_some() || !same {
+                        return Ok(Vec::new());
+                    }
+                    item.after = Some(merge_after(other, now));
+                    set_merge_hold(&mut item.payload, hold.ticket_id.clone());
+                    Ok(Vec::new())
+                })
+            });
+            if let Err(e) = converted {
                 report.note(format!(
-                    "checking the hold on {}'s merge: {e}",
+                    "converting the hold on {}'s merge: {e}",
                     view.label()
                 ));
             }
@@ -628,33 +655,6 @@ impl QueueDriver {
             }
         }
         Ok(())
-    }
-
-    fn judge_hold(
-        &self,
-        conn: &Connection,
-        snapshot: &Snapshot,
-        item: &RunkonItem,
-        view: &QueueItem,
-        hold: &ItemHold,
-        now: DateTime<Utc>,
-    ) -> HostResult<()> {
-        let target = snapshot.views.iter().find(|v| v.id == hold.item_id);
-        let ended = match judge(target_status(target, now)) {
-            HoldVerdict::Wait => return Ok(()),
-            HoldVerdict::Release => None,
-            HoldVerdict::End(cause) => {
-                let other = ticket_label(conn, &hold.ticket_id).map_err(host_error)?;
-                Some(end_reason(&other, &view.label(), &cause))
-            }
-        };
-        self.host.edit(&item.id, |p| {
-            // A hold a person put meanwhile stays.
-            if p.hold.as_ref() == Some(hold) {
-                p.hold = None;
-                p.hold_ended = ended.clone();
-            }
-        })
     }
 
     /// Run again the merge of each item that failed on a transient GitHub error, once its retry
@@ -810,7 +810,7 @@ impl QueueDriver {
             .collect();
         self.merge_holds_read.retain(|id, _| approved.contains(id));
         for (item, view) in snapshot.pairs() {
-            if view.state != QueueState::Approved || item.payload.hold.is_some() {
+            if view.state != QueueState::Approved || view.hold.is_some() {
                 continue;
             }
             // Always due the first time the item is seen approved, so a hold is decided before

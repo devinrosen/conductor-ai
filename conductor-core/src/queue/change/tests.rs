@@ -4,7 +4,7 @@ use runkon_ops::{ItemAction, ItemText, NoAdd, OpsHost, QueueOps, Refusal};
 use runkon_queue::QueueItem as StoredQueueItem;
 
 use super::*;
-use crate::queue::ops::{changing_stores, StoredPayload};
+use crate::queue::ops::{runner_stores, StoredPayload};
 use crate::queue::{insert_item, ParkedFrom};
 use crate::test_helpers::open_test_db_file;
 
@@ -42,7 +42,7 @@ fn remove_while(
     write: impl Fn(&str) + Send + Sync,
 ) -> RefusalCode {
     let conn = Arc::new(Mutex::new(crate::db::open_database(db).unwrap()));
-    let stores = changing_stores(&conn, false).unwrap();
+    let stores = runner_stores(&conn).unwrap();
     let ops = QueueOps::<StoredPayload, _>::new(stores, phases(), Meanwhile(write));
     let error = ops.remove(items, Utc::now()).unwrap_err();
     error.refusal().unwrap().code

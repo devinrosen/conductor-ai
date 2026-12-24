@@ -8,7 +8,7 @@ use crate::queue::runner::{
     MERGE_PREPARED_WORKFLOW, PREPARED_OUTCOME_STEP, PREPARE_AGAIN_MARKER, PREPARE_WORKFLOW,
     SENT_BACK_INPUT,
 };
-use crate::queue::{hold_item, needs_person, retry_item, IssueCloser, RetryRequest};
+use crate::queue::{clear_hold, hold_item, needs_person, retry_item, IssueCloser, RetryRequest};
 
 /// Why [`Fixture::sends_back`] sends a PR back, as the item keeps it.
 const BASE_MOVED: &str =
@@ -438,7 +438,7 @@ fn the_send_backs_survive_commands_and_a_persons_retry_starts_the_limit_over() {
     hold_item(&f.conn, "alpha#1", "alpha#2").unwrap();
     assert_eq!(f.item(1).send_backs.len(), 1);
     assert_eq!(f.counted_send_backs(1), 1, "a hold keeps the count");
-    f.edit(1, |p| p.hold = None);
+    clear_hold(&f.conn, "alpha#1").unwrap();
 
     for _ in 0..3 {
         f.finish_prepare(1);

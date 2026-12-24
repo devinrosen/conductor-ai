@@ -238,15 +238,21 @@ pub struct ConductorItem {
     /// phase, which the host doesn't start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_merge: Option<String>,
-    /// The ticket of the item that runkon's `after` waits for (`queue retry --after`), which
-    /// still names it once it left the queue.
+    /// The ticket of the item that runkon's `after` waits for (`queue retry --after`, or `queue
+    /// hold --after`), which still names it once it left the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_ticket_id: Option<String>,
-    /// `queue hold --after`: the merge doesn't start until another item is done. Not runkon's
-    /// `after`, which an item has one of and which holds whichever phase starts next.
+    /// runkon's `after` is a hold of the merge (`queue hold --after`), not a retry's wait, or its
+    /// park is the end of one: the park's reason says that the merge waited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_hold: bool,
+    /// A merge hold stored by 0.43 and 0.44, before it was runkon's `after` on the merge phase.
+    /// Read as a hold, and made runkon's at the runner's next poll; until then, and while the item
+    /// has a `retry --after` too, which runkon can't hold beside it, it stays here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<ItemHold>,
-    /// Why a hold ended without the other item being done.
+    /// Why a hold stored by 0.43 and 0.44 ended without the other item being done. The runner
+    /// parks the item with it once its merge is next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_ended: Option<String>,
     /// The step a retry resumes the ticket run from, where no
@@ -304,6 +310,7 @@ impl ConductorItem {
             waits_behind: None,
             hold_merge: None,
             after_ticket_id: None,
+            merge_hold: false,
             hold: None,
             hold_ended: None,
             resume_from_step: None,

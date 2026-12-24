@@ -18,7 +18,7 @@ use runkon_queue::{ItemId, ParkReason, QueueEvent, QueueHost, ResumeReason};
 use rusqlite::Connection;
 
 use super::host::{host_error, ConductorQueueHost};
-use super::mapping::{park_text, KIND_NOT_READY};
+use super::mapping::{park_text, AfterLabel, KIND_NOT_READY};
 use crate::notify::{
     fire_pool_or_run_event, fire_queue_empty, fire_queue_item_parked, fire_queue_items_not_ready,
     NotReadyTicket, PoolOrRunEvent, QueueEmptyArgs, QueueNotReadyArgs, QueueParkedArgs,
@@ -78,10 +78,15 @@ impl ConductorQueueHost {
         }
         let view = self.view(&conn, &item)?;
         let after = after_label(&conn, &item).map_err(host_error)?;
+        let label = view.label();
+        let after = AfterLabel {
+            other: after.as_deref(),
+            held: item.payload.merge_hold.then_some(label.as_str()),
+        };
         self.announce_park(
             &conn,
             &view,
-            &park_text(reason, after.as_deref()),
+            &park_text(reason, after),
             reason.run_id(),
             failed_step.as_deref(),
             &dependents,

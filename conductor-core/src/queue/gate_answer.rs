@@ -6,8 +6,9 @@
 //! it has a place. A run started outside the queue goes straight on, unless it was assigned a pool
 //! (#4086) and that is full.
 //!
-//! runkon-ops records the answer (#4149), except a person's answer to a gate that a resolver
-//! decides, such as `pr_checks`: runkon takes none, so conductor writes that one itself.
+//! runkon-ops records the answer (#4149), a person's answer to a `pr_checks` or `pr_approval` gate
+//! included, which conductor allows ([`super::run_ops`]). The one answer conductor writes itself
+//! is to a gate row stored before gates had a type, which runkon doesn't take for a gate.
 
 use std::collections::HashSet;
 
@@ -299,8 +300,9 @@ fn record(
         Err(OpError::Refused(_)) if !target.is_open => {
             return refuse(target.closed_reason(step_id));
         }
-        Err(OpError::Refused(refusal)) if by_conductor(refusal.code) => {
-            answer_directly(conn, step_id, by, answer)?;
+        // A row from before gates had a type still waits, and runkon doesn't find it.
+        Err(OpError::Refused(refusal)) if refusal.code == RefusalCode::GateNotFound => {
+            answer_untyped(conn, step_id, by, answer)?;
         }
         Err(error) => {
             if let GateAnswer::Approve {
@@ -317,17 +319,9 @@ fn record(
     Ok((step_id.to_string(), target.step_name))
 }
 
-/// Whether an open gate that runkon refused with `code` is answered by conductor itself: a person
-/// may overrule the resolver of a gate, and a row from before gates had a type still waits.
-fn by_conductor(code: RefusalCode) -> bool {
-    matches!(
-        code,
-        RefusalCode::GateNotForPerson | RefusalCode::GateNotFound
-    )
-}
-
-/// Write the answer without runkon-ops. It is refused when the gate doesn't wait any more.
-fn answer_directly(
+/// Write the answer to a gate row with no type, which runkon-ops doesn't take. It is refused when
+/// the gate doesn't wait any more.
+fn answer_untyped(
     conn: &Connection,
     step_id: &str,
     by: &str,

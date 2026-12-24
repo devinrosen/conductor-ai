@@ -6,7 +6,7 @@ use runkon_queue::cancel::is_held;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
-use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
+use super::usage_resume::{release_ended_lease, CLEAR_USAGE_LIMIT_SET};
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
 use crate::queue::run_ops::cancel_through_ops;
@@ -457,42 +457,25 @@ pub fn set_waiting_on(
     Ok(())
 }
 
-/// Stop a pending usage-limit resume: kill its waiter and mark the failed run cancelled. Even if
-/// the signal misses, the waiter exits at its next re-check because the run is no longer `failed`.
-///
-/// The current ticket run of a queue item stays `failed` instead, so that a retry of the item can
-/// resume it (#4361): see [`end_usage_wait`].
-fn cancel_pending_usage_resume(
-    conn: &Connection,
-    run_id: &str,
-    waiter_pid: Option<i64>,
-    reason: &str,
-) -> Result<CancelOutcome> {
-    if crate::queue::is_current_ticket_run(conn, run_id)? {
-        end_usage_wait(conn, run_id)?;
-        stop_usage_waiter(waiter_pid);
-        return Ok(CancelOutcome::UsageWaitEnded);
-    }
-    stop_usage_waiter(waiter_pid);
+/// Drop the planned resume of `run_id`, which failed on a usage limit and was just cancelled
+/// through runkon-ops ([`crate::queue::run_ops`]): clear its usage limit, close its usage wait and
+/// stop its waiter. Even if the signal misses, the waiter exits at its next re-check because the
+/// run is no longer `failed`.
+pub(crate) fn drop_usage_resume(conn: &Connection, run_id: &str) -> Result<()> {
+    let waiter = super::queries::get_workflow_run(conn, run_id)?
+        .and_then(|run| run.usage_limit)
+        .and_then(|limit| limit.waiter_pid);
     let now = Utc::now().to_rfc3339();
-    crate::db::with_savepoint(conn, "cancel_pending_usage_resume", || {
-        let changed = conn.execute(
-            &format!(
-                "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
-                     {CLEAR_USAGE_LIMIT_SET} \
-                 WHERE id = :id"
-            ),
-            named_params![":now": now, ":reason": reason, ":id": run_id],
+    crate::db::with_savepoint(conn, "drop_usage_resume", || {
+        conn.execute(
+            &format!("UPDATE workflow_runs SET {CLEAR_USAGE_LIMIT_SET} WHERE id = :id"),
+            named_params![":id": run_id],
         )?;
-        // The end of a usage hold can let its queue item move on (#4130).
-        if changed > 0 {
-            close_pool_waits(conn, run_id, &now)?;
-            crate::db::raise_wake(conn)?;
-        }
-        Ok(())
+        close_usage_waits(conn, run_id, &now)
     })?;
+    stop_usage_waiter(waiter);
     record_best_effort(conn, run_id);
-    Ok(CancelOutcome::UsageWaitCancelled)
+    Ok(())
 }
 
 /// End the usage wait of the failed run `run_id`, which stays as it failed: its status, error and
@@ -606,10 +589,23 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<Cance
     let run = super::queries::get_workflow_run(conn, run_id)?
         .ok_or_else(|| ConductorError::Workflow(format!("Workflow run not found: {run_id}")))?;
 
-    // A run failed by a usage limit that is waiting to resume: cancel that instead.
+    // A run failed by a usage limit that is waiting to resume: cancel that instead. runkon-ops
+    // asks conductor whether a resume is planned, and conductor drops it once the run is cancelled
+    // ([`drop_usage_resume`]).
     if run.status == WorkflowRunStatus::Failed {
         if let Some(limit) = &run.usage_limit {
-            return cancel_pending_usage_resume(conn, run_id, limit.waiter_pid, reason);
+            // The current ticket run of a queue item stays `failed` instead, so that a retry of the
+            // item can resume it (#4361): see [`end_usage_wait`].
+            if crate::queue::is_current_ticket_run(conn, run_id)? {
+                end_usage_wait(conn, run_id)?;
+                stop_usage_waiter(limit.waiter_pid);
+                return Ok(CancelOutcome::UsageWaitEnded);
+            }
+            // The one write past runkon-ops here, named in docs/architecture.md: its cancel refuses
+            // a run whose finished engine's lease hasn't run out yet.
+            release_ended_lease(conn, run_id)?;
+            cancel_through_ops(conn, run_id, reason)?;
+            return Ok(CancelOutcome::UsageWaitCancelled);
         }
     }
 

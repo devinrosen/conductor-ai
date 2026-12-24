@@ -208,9 +208,10 @@ pub(super) fn check_action(item: &QueueItem, action: RetryAction) -> Result<()> 
     Err(unavailable(why))
 }
 
-/// Refuse to let a retry of `item` wait for `target`: when that is `item` itself, is done or
-/// cancelled, can't merge before it (a cycle through other waits or `blocks` edges), or needs a
-/// person now. An item that is being fixed is accepted.
+/// Refuse to let a retry of `item` wait for `target`: when that is `item` itself or cancelled,
+/// can't merge before it (a cycle through other waits or `blocks` edges), or needs a person now.
+/// An item that is being fixed is accepted, and so is one that is done: the retry is then made at
+/// the runner's next poll, after it merged the new base into the item's worktree.
 pub(super) fn check_target(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
     let (label, target_label) = (item.label(), target.label());
     if target.state == QueueState::Cancelled {
@@ -221,12 +222,6 @@ pub(super) fn check_target(conn: &Connection, item: &QueueItem, target: &QueueIt
     }
     if target.id == item.id {
         return Err(unavailable(format!("{label} can't wait for itself")));
-    }
-    if target.state.is_done() {
-        return Err(unavailable(format!(
-            "{target_label} is already done, so there is nothing to wait for; retry {label} \
-             without --after"
-        )));
     }
     if let Some(path) = cycle(conn, item, target)? {
         return Err(unavailable(format!(
@@ -454,6 +449,43 @@ pub(super) fn mark_for(
     hours: Option<u32>,
     now: DateTime<Utc>,
 ) -> Result<(QueueItem, MarkBeingFixed)> {
+    let note = check_note(note)?;
+    let hours = hours.unwrap_or(FIXING_DEFAULT_HOURS);
+    if !(1..=FIXING_MAX_HOURS).contains(&hours) {
+        return Err(ConductorError::InvalidInput(format!(
+            "a mark lasts 1 to {FIXING_MAX_HOURS} hours, not {hours}"
+        )));
+    }
+    let item = resolve_item(conn, spec)?;
+    check_markable(conn, &item, now)?;
+    let mark = MarkBeingFixed {
+        note: note.to_string(),
+        until: now + chrono::Duration::hours(i64::from(hours)),
+    };
+    Ok((item, mark))
+}
+
+/// Conductor's limits on a being-fixed mark that runkon's route asks for (`POST
+/// /api/queue/{item}/fixing`), as [`mark_for`] has them for the CLI: the note, a time at most
+/// [`FIXING_MAX_HOURS`] hours from `now`, and a failed `item`.
+pub(super) fn check_mark(
+    conn: &Connection,
+    item: &QueueItem,
+    note: &str,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    check_note(note)?;
+    if until > now + chrono::Duration::hours(i64::from(FIXING_MAX_HOURS)) {
+        return Err(ConductorError::InvalidInput(format!(
+            "a mark lasts at most {FIXING_MAX_HOURS} hours"
+        )));
+    }
+    check_markable(conn, item, now)
+}
+
+/// `note`, trimmed, when it is a mark's: not empty, and at most [`FIXING_NOTE_MAX_CHARS`] long.
+fn check_note(note: &str) -> Result<&str> {
     let note = note.trim();
     if note.is_empty() {
         return Err(ConductorError::InvalidInput(
@@ -465,15 +497,14 @@ pub(super) fn mark_for(
             "the note is longer than {FIXING_NOTE_MAX_CHARS} characters"
         )));
     }
-    let hours = hours.unwrap_or(FIXING_DEFAULT_HOURS);
-    if !(1..=FIXING_MAX_HOURS).contains(&hours) {
-        return Err(ConductorError::InvalidInput(format!(
-            "a mark lasts 1 to {FIXING_MAX_HOURS} hours, not {hours}"
-        )));
-    }
-    let item = resolve_item(conn, spec)?;
+    Ok(note)
+}
+
+/// Refuse to mark `item` as being fixed unless it failed: a sign-off, an already-fixed item, one
+/// that waits and one that didn't fail each have their own next step.
+fn check_markable(conn: &Connection, item: &QueueItem, now: DateTime<Utc>) -> Result<()> {
     let label = item.label();
-    let refused = match park_kind_at(&item, now) {
+    let refused = match park_kind_at(item, now) {
         // It failed, even if the runner retries its merge itself (#4265).
         Some(ParkKind::Failed | ParkKind::BeingFixed | ParkKind::TransientRetry) => None,
         Some(ParkKind::SignOff) => Some(format!(
@@ -498,7 +529,7 @@ pub(super) fn mark_for(
             "{label} wasn't started: its ticket changed while it was being checked, and it is \
              checked again once its edits settle. Nothing failed, so there is nothing to fix"
         )),
-        None => Some(match waiting_after(conn, &item).filter(|a| !a.hold) {
+        None => Some(match waiting_after(conn, item).filter(|a| !a.hold) {
             Some(after) => format!("{label} already waits for {} to merge", after.label()),
             None => format!(
                 "{label} is {}, not failed; only a failed item can be marked as being fixed",
@@ -506,12 +537,8 @@ pub(super) fn mark_for(
             ),
         }),
     };
-    if let Some(message) = refused {
-        return Err(ConductorError::InvalidInput(message));
+    match refused {
+        Some(message) => Err(ConductorError::InvalidInput(message)),
+        None => Ok(()),
     }
-    let mark = MarkBeingFixed {
-        note: note.to_string(),
-        until: now + chrono::Duration::hours(i64::from(hours)),
-    };
-    Ok((item, mark))
 }

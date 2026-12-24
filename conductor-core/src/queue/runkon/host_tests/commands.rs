@@ -606,22 +606,32 @@ fn two_retries_at_once_start_one_run() {
 // Retries that wait for another item
 // ---------------------------------------------------------------------------------------
 
+/// The other item merged already: the retry is made at the runner's next poll, on the new base,
+/// as when the other item merges after the retry was asked for.
 #[test]
-fn retry_after_an_item_that_already_merged_is_refused() {
+fn retry_after_an_item_that_already_merged_retries_at_once() {
     let f = first_run_failed();
     f.to_merging(2);
     f.finish_merge(2);
-    let before = shown(&f, 1);
-    let message = retry_spec_after(&f, "alpha#1", "alpha#2")
-        .unwrap_err()
-        .to_string();
-    assert!(message.contains("alpha#2 is already done"), "{message}");
-    assert!(message.contains("without --after"), "{message}");
-    assert_eq!(shown(&f, 1), before);
+    let runs = f.runs();
+    let outcome = retry_spec_after(&f, "alpha#1", "alpha#2").unwrap();
+    assert!(outcome.after_done);
+    assert_eq!(outcome.after.as_deref(), Some("alpha#2"));
+    let message = outcome.message(true);
+    assert!(
+        message.contains("at the queue runner's next poll"),
+        "{message}"
+    );
+    assert!(message.contains("new base first"), "{message}");
+    assert_eq!(shown(&f, 1).state, QueueState::Pending);
+    assert!(f.fake().base_merges.is_empty());
 
-    retry_spec(&f, "alpha#1", None).unwrap();
     f.settle();
-    assert_eq!(f.state(1), QueueState::Running);
+    let one = f.item(1);
+    assert_eq!(f.fake().base_merges, std::slice::from_ref(&one.id));
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.after, None);
+    assert_eq!(f.runs(), runs + 1);
 }
 
 #[test]
@@ -1096,15 +1106,16 @@ fn a_stop_and_a_cleared_hold_wake_the_runner() {
 }
 
 #[test]
-fn a_stop_and_a_cleared_hold_succeed_when_the_wake_raise_fails() {
-    // Both are stored before the raise, so the next poll sees them (#4130).
+fn when_the_wake_raise_fails_a_stop_succeeds_and_a_cleared_hold_changes_nothing() {
+    // The stop is stored before the raise, so the next poll sees it (#4130). runkon releases a
+    // hold and raises the wake in one write, so that one fails as a whole.
     let f = Fixture::new(2);
     put(&f, 1, QueueState::Approved);
     hold_item(&f.conn, "alpha#1", "alpha#2").unwrap();
     crate::test_helpers::fail_wake_raises(&f.conn);
 
-    let item = crate::queue::clear_hold(&f.conn, "alpha#1").unwrap();
-    assert!(item.hold.is_none());
+    assert!(crate::queue::clear_hold(&f.conn, "alpha#1").is_err());
+    assert!(f.item(1).hold.is_some());
     assert_eq!(request_stop(&f.conn).unwrap(), Some(std::process::id()));
     assert!(f.poll().poll.stop);
 }

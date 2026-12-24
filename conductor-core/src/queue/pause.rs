@@ -190,16 +190,19 @@ fn allowed(let_merges_finish: bool) -> PauseAllow {
     }
 }
 
-/// Which of conductor's limits `pause`, set at `now`, goes over.
-pub(super) fn over_limit(pause: &Pause, now: DateTime<Utc>) -> Option<String> {
-    if pause.reason.chars().count() > PAUSE_REASON_MAX_CHARS {
+/// Which of conductor's limits a pause with `reason` until `until`, set at `now`, goes over.
+pub(super) fn over_limit(
+    reason: &str,
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    if reason.chars().count() > PAUSE_REASON_MAX_CHARS {
         return Some(format!(
             "the reason is longer than {PAUSE_REASON_MAX_CHARS} characters"
         ));
     }
     let longest = now + Duration::seconds(PAUSE_MAX_SECS);
-    pause
-        .until
+    until
         .filter(|until| *until > longest)
         .map(|_| "a pause lasts at most 30 days".to_string())
 }
