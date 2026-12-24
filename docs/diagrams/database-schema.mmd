@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (112 migrations)
+%% Entity-relationship diagram for conductor.db (113 migrations)
 erDiagram
 
     _conductor_meta {
@@ -96,6 +96,49 @@ erDiagram
         text feedback_type
         text options_json
         int timeout_secs
+    }
+
+    milestone_syncs {
+        text repo_id FK
+        text github_repo
+        text synced_at
+        text attempted_at
+        text requested_at
+        text error
+    }
+
+    milestone_ticket_blockers {
+        text repo_id FK
+        int ticket_number PK
+        text reference PK
+        int position
+        text github_repo
+        int number
+        text title
+        text state
+        text milestone
+        text error
+    }
+
+    milestone_tickets {
+        text repo_id FK
+        int number PK
+        int milestone_number
+        text title
+        text body
+        text url
+        text state
+        text labels
+        bool umbrella
+        text part_of
+    }
+
+    milestones {
+        text repo_id FK
+        int number PK
+        text title
+        text description
+        text url
     }
 
     notification_log {
@@ -363,6 +406,8 @@ erDiagram
     repos ||--o{ repo_issue_sources : "has"
     repos ||--o{ worktrees : "has"
     repos ||--o{ tickets : "has"
+    repos ||--o| milestone_syncs : "synced"
+    repos ||--o{ milestones : "has"
     repos ||--o{ features : "has"
     repos ||--o{ agent_created_issues : "has"
     repos ||--o{ workflow_runs : "targets"
@@ -374,6 +419,8 @@ erDiagram
     tickets ||--o{ ticket_dependencies : "blocks"
     tickets ||--o{ ticket_dependencies : "blocked by"
     tickets ||--o{ ticket_unresolved_blockers : "blocked by (unresolved)"
+    milestones ||--o{ milestone_tickets : "has"
+    milestone_tickets ||--o{ milestone_ticket_blockers : "blocked by"
     tickets ||--o{ feature_tickets : "in"
     features ||--o{ feature_tickets : "groups"
     features ||--o{ workflow_runs : "for"

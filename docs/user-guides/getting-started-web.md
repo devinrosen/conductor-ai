@@ -286,6 +286,18 @@ The routes of 0.42 are gone:
 - **The `external` pool** ([The external pool](../queue.md#the-external-pool)) holds the steps that wait on GitHub's CI or another outside source. It has `external: true`, `unlimited: true` and `capacity: null`, and its size can't be set: `PUT` and `DELETE` on its capacity answer 422 with the code `pool_unlimited`. `capacity` can be `null` since `api` 3.
 - **The host name counts.** These routes, like every other, answer only under a name of this machine, so that a web page can't reach them by pointing its own domain here. This machine's Tailscale names are accepted automatically; behind another proxy, [list the proxy's name](#host-names).
 
+### Milestones
+
+`GET /api/milestones` lists the open milestones of every registered repo whose tickets come from GitHub, so that a client can show what is planned and what holds it up. Each repo has its `milestones`, each milestone its `tickets` (open and closed), and each ticket its `blockers`. `GET /api/milestones/ticket?repo=<slug>&number=<n>` has one ticket with its `body`.
+
+- **It never waits for GitHub.** The answer is what is stored. A request starts a sync in the background for each repo whose data is older than 5 minutes, and the queue asks for one after it merged a ticket of the repo. The first request after an upgrade therefore gets repos with `synced_at: null` and no milestones.
+- **`/api/events` sends `milestones_changed`** when a sync found something new, when a repo's sync error changed, and after a repo's first sync. Like `queue_changed` it has no details: fetch `/api/milestones` again.
+- **A failed sync** keeps the data from before and sets the repo's `error`. The next one starts a minute later at the earliest.
+- **A ticket's `state`** is `open`, `done` (closed as completed) or `not_planned` (closed for another reason). `umbrella` is true when another issue names it in a `Part k/M of #U` header, or it has the `umbrella` label.
+- **A blocker's `repo`** is the slug, or `owner/name` for a repo that isn't registered. One that this account can't read is listed too, with the state `unknown` and the reason in `error`. When nothing says which issue it is, `repo` and `number` are `null` and `reference` says what is known, such as `part 2`.
+- **The queue's own state** is in `/api/queue`: join it by `ticket_id`, which is `null` for an issue that the ticket sync hasn't seen. What the queue waits for comes from the [ticket sync](../queue.md#when-a-blocker-counts-as-done), not from here.
+- **Servers with these routes** have an `api` of 5 or more in `GET /health`.
+
 ## Moving from conductor-web
 
 Until 0.42 the server was a binary of its own, `conductor-web`. Since 0.43.0 it is part of `conductor`, under a new name:

@@ -65,6 +65,10 @@ pub enum ConductorEvent {
     /// `/api/pools` and `/api/pool-assignments` again.
     #[serde(rename = "pools_changed")]
     PoolsChanged {},
+    /// A sync found other milestones, tickets or blockers in a repo, or its error changed: fetch
+    /// `/api/milestones` again.
+    #[serde(rename = "milestones_changed")]
+    MilestonesChanged {},
 }
 
 impl ConductorEvent {
@@ -80,6 +84,7 @@ impl ConductorEvent {
             Self::AgentStep { .. } => "agent_step",
             Self::QueueChanged {} => "queue_changed",
             Self::PoolsChanged {} => "pools_changed",
+            Self::MilestonesChanged {} => "milestones_changed",
         }
     }
 }
@@ -220,6 +225,7 @@ mod tests {
             ),
             (ConductorEvent::QueueChanged {}, json!({})),
             (ConductorEvent::PoolsChanged {}, json!({})),
+            (ConductorEvent::MilestonesChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -292,6 +298,7 @@ mod tests {
             ),
             (ConductorEvent::QueueChanged {}, "queue_changed"),
             (ConductorEvent::PoolsChanged {}, "pools_changed"),
+            (ConductorEvent::MilestonesChanged {}, "milestones_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);
