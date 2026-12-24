@@ -568,11 +568,14 @@ Arguments:
           The pool, as `[resources]` names one, such as `simulator`. One without a size has one place. Not `agent`, `check` or `merge`, which are the queue's own
 
   <COMMAND>...
-          The command and its arguments, after `--`. The pool list shows the program's name only
+          The command and its arguments, after `--`. The pool list shows the program's name and none of the arguments
 
 Options:
       --max-wait <DURATION>
           Give up after waiting this long: 30s, 10m, 2h, 1d (at most 30 days). The command then doesn't run, and the exit code is 75. Without it, it waits as long as it takes
+
+      --label <TEXT>
+          What the command is for, such as "Test the parser". The pool list and `queue status` show it in front of the program's name, cut to 80 characters. Everyone who can see the pool list sees it, so it must not hold a secret. Without it, a command started outside a run in a registered worktree shows that worktree
 
   -h, --help
           Print help
