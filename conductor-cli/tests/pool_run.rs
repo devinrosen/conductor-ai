@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use conductor_core::queue::{self, QueueState};
 use conductor_core::test_helpers::{
-    insert_test_repo, insert_test_wf_run, insert_test_worktree, open_test_db_file,
+    git_fixture, git_rev, insert_test_repo, insert_test_wf_run, insert_test_worktree,
+    open_test_db_file, write_fixture,
 };
 use conductor_core::workflow::step_env::{RUN_ID_ENV, STEP_ENV};
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 mod common;
 
-use common::conductor_cmd;
+use common::{apply_fixed_env, conductor_cmd};
 
 conductor_core::isolate_test_home!();
 
@@ -135,13 +136,7 @@ impl Home {
             .args(["queue", "pool", "list", "--json"])
             .output()
             .unwrap();
-        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let pools = list["pools"].as_array().unwrap();
-        pools
-            .iter()
-            .find(|pool| pool["key"] == "simulator")
-            .cloned()
-            .unwrap_or(Value::Null)
+        simulator_pool(&out.stdout)
     }
 
     /// The label of the command that `cmd` wraps, while it has the place, and the wrapper's PID.
@@ -189,6 +184,17 @@ impl Home {
         })
         .unwrap();
     }
+}
+
+/// The pool in the output of `queue pool list --json`; null when it isn't there.
+fn simulator_pool(list: &[u8]) -> Value {
+    let list: Value = serde_json::from_slice(list).unwrap();
+    let pools = list["pools"].as_array().unwrap();
+    pools
+        .iter()
+        .find(|pool| pool["key"] == "simulator")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -248,6 +254,81 @@ fn a_command_starts_at_once_when_its_run_has_the_place() {
     let mut other = home.pool_run(&["--max-wait", "1s", "--", "echo", "ran"]);
     let out = other.env(RUN_ID_ENV, "another").output().unwrap();
     assert_eq!(out.status.code(), Some(75));
+}
+
+/// The real `merged-suites.sh`, as the step that has the pool's only place, runs a suite that
+/// takes a place in the same pool (#4403).
+#[test]
+fn a_suite_of_merged_suites_uses_the_place_of_its_step() {
+    let home = Home::new();
+    let step = "merged-base-suites";
+    insert_test_wf_run(&home.conn, "root", "merge-prepared", "running", None);
+    queue::give_step_a_place(&home.conn, "simulator", "root", step);
+
+    let conductor = conductor_cmd(home.dir.path());
+    let conductor = Path::new(conductor.get_program());
+    // The suite's command lists the pool while it runs. Both files are outside the checkout,
+    // which has to stay clean.
+    let (suite, listed) = (home.path("ui-test.sh"), home.path("listed.json"));
+    let script = format!(
+        "'{0}' queue pool run simulator --max-wait 1s -- '{0}' queue pool list --json > '{1}'\n",
+        conductor.display(),
+        listed.display()
+    );
+    std::fs::write(&suite, script).unwrap();
+
+    let checkout = tempfile::tempdir().unwrap();
+    let repo = checkout.path();
+    let config = format!(
+        "[commands]\n\n[[test_when]]\npaths = [\"ui/**\"]\nrun = \"sh '{}'\"\n",
+        suite.display()
+    );
+    git_fixture(repo, &["init", "-q"]);
+    write_fixture(repo, ".conductor/verify.toml", config);
+    git_fixture(repo, &["add", "-A"]);
+    git_fixture(repo, &["commit", "-q", "-m", "base"]);
+    git_fixture(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let from = git_rev(repo, "HEAD");
+    write_fixture(repo, "ui/NewTests.swift", "new\n");
+    git_fixture(repo, &["add", "-A"]);
+    git_fixture(repo, &["commit", "-q", "-m", "change"]);
+
+    let merged_suites =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/merged-suites.sh");
+    let mut cmd = Command::new("bash");
+    let out = apply_fixed_env(&mut cmd, home.dir.path(), &[])
+        .arg(merged_suites)
+        .current_dir(repo)
+        .env(RUN_ID_ENV, "root")
+        .env(STEP_ENV, step)
+        .env("MERGED_FROM", from)
+        .env("HEAD_SHA", git_rev(repo, "HEAD"))
+        .env("BASE_BRANCH", "main")
+        .env("ON_FAIL", "report")
+        .env("VERIFY_CONFIG_CONDUCTOR", conductor)
+        .output()
+        .unwrap();
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    let stdout = text(&out.stdout);
+    let result = stdout
+        .split_once("<<<FLOW_OUTPUT>>>")
+        .and_then(|(_, rest)| rest.split_once("<<<END_FLOW_OUTPUT>>>"))
+        .map(|(result, _)| result)
+        .unwrap_or_else(|| panic!("no result: {said}"));
+    let result: Value = serde_json::from_str(result).unwrap();
+    assert_eq!(result["markers"], json!([]), "{said}");
+    let passed = result["suites_passed"].as_str().unwrap();
+    assert!(passed.contains("ui-test.sh"), "{said}");
+
+    let own = json!({"kind": "run", "run_id": "root", "step": step});
+    let during = simulator_pool(&std::fs::read(&listed).unwrap());
+    for (when, pool) in [("during", during), ("after", home.pool())] {
+        let holders = pool["holders"].as_array().unwrap();
+        assert_eq!(holders.len(), 1, "{when}: {pool}");
+        assert_eq!(holders[0]["holder"], own, "{when}");
+        assert_eq!(pool["waiters"], json!([]), "{when}");
+    }
 }
 
 #[test]

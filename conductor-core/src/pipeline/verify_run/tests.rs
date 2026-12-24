@@ -262,6 +262,30 @@ fn the_clean_environment_drops_the_engines_variables() {
     }
 }
 
+/// `merged-suites.sh` runs the `[[test_when]]` suites itself, with its own copy of the list (#4403).
+#[test]
+fn merged_suites_keeps_the_same_variables() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor/scripts/merged-suites.sh");
+    let script =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let lists: Vec<&str> = script
+        .lines()
+        .filter_map(|line| line.strip_prefix("KEPT_ENV=\"")?.strip_suffix('"'))
+        .collect();
+    let [list] = lists[..] else {
+        panic!(
+            "merged-suites.sh has {} lines `KEPT_ENV=\"...\"`, not one: point this test at how \
+             the script lists the variables it keeps now",
+            lists.len()
+        );
+    };
+    let mut in_script: Vec<&str> = list.split_whitespace().collect();
+    let mut in_clean_env = exec::KEPT_ENV.to_vec();
+    in_script.sort_unstable();
+    in_clean_env.sort_unstable();
+    assert_eq!(in_script, in_clean_env, "merged-suites.sh and clean_env");
+}
+
 // --- flaky ----------------------------------------------------------------------------------
 
 #[test]
