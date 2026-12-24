@@ -805,9 +805,18 @@ fn check_change(
             let (action, step) = retry_action(option, &item.phase);
             check_retry(conn, &view, action, step.as_deref())
         }
+        // Conductor's rows can't hold either yet (#4363), so they would be lost at the next write.
+        ItemAction::SetAfter { phase: Some(_), .. } => refuse(
+            "conductor can't hold one phase of an item this way; hold an item's merge with \
+             `conductor queue hold`",
+        ),
+        ItemAction::SetAfter {
+            accept_done: true, ..
+        } => refuse("conductor can't wait for an item that is already done"),
         ItemAction::SetAfter {
             other,
             then: Some(option),
+            ..
         } => {
             let (action, step) = retry_action(option, &item.phase);
             check_action(&view, action)?;
@@ -818,8 +827,8 @@ fn check_change(
             "only a retry of a failed item can wait for another item; hold an item's merge with \
              `conductor queue hold`",
         ),
-        // `may` isn't told the note or the time, so conductor's limits on them can't be applied.
-        ItemAction::MarkBeingFixed => refuse(
+        // Conductor's limits on the note and the time aren't applied here yet (#4363).
+        ItemAction::MarkBeingFixed { .. } => refuse(
             "mark the item with `conductor queue fixing`, which limits the note and the time",
         ),
         ItemAction::ClearBeingFixed => Ok(()),
@@ -1056,7 +1065,10 @@ pub fn queue_to_describe() -> Result<QueueOps<StoredPayload, SettledQueue>> {
 
 #[cfg(test)]
 mod tests {
+    use runkon_ops::SetAfter;
+
     use super::*;
+    use crate::queue::runkon::item::MERGE_PHASE;
     use crate::queue::test_setters::{edit_item, insert_item, park_item, seed_runner, set_state};
     use crate::queue::{snapshot, AlreadyFixed, ItemHold, ParkedFrom, SignOff};
     use crate::repo::Repo;
@@ -1315,7 +1327,8 @@ mod tests {
         assert!(!ops.clear_being_fixed(&first, now).unwrap().cleared);
 
         let why = "conductor queue hold";
-        refused(ops.set_after(&second, &first, None, now), not_allowed, why);
+        let plain = SetAfter::on(&first);
+        refused(ops.set_after(&second, &plain, now), not_allowed, why);
         ops.move_items(&[&second], runkon_queue::Placement::First, now)
             .unwrap();
     }
@@ -1330,14 +1343,26 @@ mod tests {
         fail(&conn, &third, Some(SignOff::Needed));
         set_state(&conn, &done, QueueState::Merged, None).unwrap();
         let (queue, ops) = served(conn);
-        let again = || Some(runkon_queue::RetryOption::RunPhaseAgain);
+        let again = || runkon_queue::RetryOption::RunPhaseAgain;
         let not_allowed = RefusalCode::NotAllowed;
 
-        let to = |other: &str| ops.set_after(&first, other, again(), now);
+        let retry_after = |other: &str| SetAfter::on(other).with_option(again());
+        let to = |other: &str| ops.set_after(&first, &retry_after(other), now);
         // `second` is blocked by `first`, which runkon doesn't know.
         refused(to(&second), not_allowed, "can't merge before");
         refused(to(&third), not_allowed, "needs a sign-off");
         refused(to(&done), RefusalCode::InvalidAfter, "");
+        // Conductor's rows can't hold these yet, also when runkon accepts them.
+        let accepting = retry_after(&done).accepting_done();
+        let why = "already done";
+        refused(ops.set_after(&first, &accepting, now), not_allowed, why);
+        let one_phase = retry_after(&third).at_phase(MERGE_PHASE);
+        let why = "conductor queue hold";
+        refused(ops.set_after(&first, &one_phase, now), not_allowed, why);
+        assert!(get_item(&lock(&queue.conn), &first)
+            .unwrap()
+            .after
+            .is_none());
 
         edit_item(&lock(&queue.conn), &first, |item| {
             item.check = Some(check(CheckState::Held));
@@ -1356,7 +1381,7 @@ mod tests {
         let other = insert_item(&conn, "r1", "3");
         fail(&conn, &first, None);
         let (queue, ops) = served(conn);
-        ops.set_after(&first, &other, None, now).unwrap();
+        ops.set_after(&first, &SetAfter::on(&other), now).unwrap();
         let conn = lock(&queue.conn);
         let after = get_item(&conn, &first).unwrap().after.unwrap();
         assert_eq!(after.item_id, other);
