@@ -53,7 +53,7 @@ use crate::workflow::{
     get_workflow_run, ConductorWorkflowRun, GateKind, GateWait, WaitingOn, WorkflowRunStatus,
     WorkflowStepStatus,
 };
-use crate::worktree::{Worktree, WorktreeManager};
+use crate::worktree::{MergedWorktreeCleanup, Worktree, WorktreeManager};
 
 mod assigned_pools;
 mod priority;
@@ -676,6 +676,12 @@ impl QueueLauncher for Engines {
         let passed = CheckOutcome::Passed { note: None };
         Ok(Box::new(FakeBaseCheck(Arc::new(Mutex::new(Some(passed))))))
     }
+
+    /// The worktrees have no folders.
+    fn clean_merged(&self, _: &Connection, _: &Config, _: &str) -> Result<MergedWorktreeCleanup> {
+        Ok(MergedWorktreeCleanup::AlreadyGone)
+    }
+
     /// No `origin` to read: a base only changes through the queue's merges here.
     fn remote_head(&self, _: &Repo, _: &str) -> Result<Option<String>> {
         Ok(None)

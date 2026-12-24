@@ -683,8 +683,8 @@ fn test_mark_worktrees_sets_completed_at() {
 fn test_mark_worktrees_artifact_cleanup_regression() {
     // Regression test for artifact cleanup becoming unconditional.
     // Verifies that when a worktree is marked as merged due to closed tickets,
-    // the artifact cleanup code path is executed (WorktreeManager::remove_artifacts is called).
-    // This test creates minimal fixtures since remove_artifacts is best-effort and gracefully
+    // the artifact cleanup code path is executed (remove_merged_worktree is called).
+    // This test creates minimal fixtures since the removal is best-effort and gracefully
     // handles non-existent paths.
     let conn = setup_db();
     let syncer = TicketSyncer::new(&conn);
@@ -720,7 +720,7 @@ fn test_mark_worktrees_artifact_cleanup_regression() {
     // The test verifies the bug fix: artifact cleanup is now unconditional.
     // We can't easily verify the side effects in a unit test, but we've verified
     // that the code path executes successfully and the worktree gets marked as merged.
-    // The actual git operations in remove_artifacts are best-effort and will not fail
+    // The actual git operations of the removal are best-effort and will not fail
     // even with non-existent paths, which is the expected behavior.
 }
 

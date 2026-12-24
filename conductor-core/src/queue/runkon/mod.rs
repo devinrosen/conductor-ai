@@ -8,6 +8,7 @@
 //! - [`host`]: the [`ConductorQueueHost`], what each of runkon's questions answers for a ticket.
 //! - [`passes`]: the [`QueueDriver`], which polls the runner and does what runkon doesn't ask
 //!   about around each poll.
+//! - [`merged_cleanup`]: the cleanup of an item's worktree after its merge, on its own thread.
 //! - [`run_loop`]: the queue runner, which drives the driver until it is told to stop.
 //! - [`launcher`]: the [`QueueLauncher`], the side effects of both, which `conductor-cli`
 //!   implements and tests fake.
@@ -18,6 +19,7 @@ mod host_tests;
 pub mod item;
 pub mod launcher;
 pub mod mapping;
+mod merged_cleanup;
 mod notices;
 pub mod passes;
 pub(crate) mod pool_store;

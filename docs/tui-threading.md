@@ -93,7 +93,7 @@ for the estimates is cached until `data_version` changes.
 graph TD
     A["tick every 5s"] --> S["spool drain"]
     A --> C{"last reap\n≥ 30s ago?"}
-    C -- yes --> D["reap_orphaned_runs()\ndismiss_expired_feedback_requests()\nreap_stale_worktrees()\ncleanup_merged_worktrees()\nrecover_stuck_steps()\nreap_orphaned_workflow_runs()\nreap_finalization_stuck_workflow_runs()"]
+    C -- yes --> D["reap_orphaned_runs()\ndismiss_expired_feedback_requests()\nreap_stale_worktrees()\ncleanup_merged_worktrees() (only with no API server)\nrecover_stuck_steps()\nreap_orphaned_workflow_runs()\nreap_finalization_stuck_workflow_runs()"]
     C -- no --> E["skip"]
     A --> V{"data_version, own writes\nor worktree changed,\nor last load ≥ 60s ago?"}
     V -- yes --> B["load → Action::DataRefreshed"]
@@ -105,8 +105,12 @@ graph TD
 |---|---|---|
 | _(outer tick)_ | 5s | Spool drain, transcript ingest, notifiers; a load when something changed |
 | `MAX_DATA_STALENESS` | 60s | A load even when nothing changed |
-| `REAP_INTERVAL_SECS` | 30s | Orphan reaping, stale worktree cleanup, stuck step recovery |
+| `REAP_INTERVAL_SECS` | 30s | Orphan reaping, stale worktree cleanup, stuck step recovery, and the cleanup of merged worktrees while no API server runs |
 | `TICKET_SYNC_STALE_SECS` | 300s | Ticket sync staleness guard — skip if recently synced |
+
+The API server owns the cleanup of merged worktrees (#4352). The TUI does it only while no server is
+registered on this conductor home (`process_registry::running_server()`), and logs which of the two
+does it whenever that changes.
 
 ---
 

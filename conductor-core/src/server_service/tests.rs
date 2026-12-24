@@ -13,6 +13,7 @@ use super::environment::{
 };
 use super::launchd::Launchd;
 use super::*;
+use crate::process_registry::ProcessKind;
 
 /// A process that can't exist, so that looking up its terminal finds nothing.
 const NO_PID: u32 = 99_999_999;
