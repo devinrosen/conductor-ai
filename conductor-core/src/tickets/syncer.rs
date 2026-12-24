@@ -1230,6 +1230,7 @@ impl<'a> TicketSyncer<'a> {
         );
 
         let now = Utc::now().to_rfc3339();
+        let derived_data = crate::worktree::derived_data::default_dir();
         let mut count = 0usize;
 
         for crate::worktree::WorktreeWithRepo {
@@ -1265,7 +1266,12 @@ impl<'a> TicketSyncer<'a> {
                 named_params! { ":now": now, ":path": worktree_path },
             )?;
             count += 1;
-            crate::worktree::WorktreeManager::remove_artifacts(repo_path, worktree_path, branch);
+            crate::worktree::WorktreeManager::remove_artifacts(
+                repo_path,
+                worktree_path,
+                branch,
+                derived_data.as_deref(),
+            );
 
             crate::notify::fire_worktree_removed(
                 self.conn,

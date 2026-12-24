@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::{plist, service_error, Installed, RunState, ServiceManager, ServiceSpec, LABEL};
 use crate::error::Result;
+use crate::notify::repo_hooks::shell_quote;
 
 /// How often loading the agent is tried: launchd takes a moment to let go of the old one.
 const BOOTSTRAP_TRIES: u32 = 10;
@@ -184,6 +185,18 @@ impl ServiceManager for Launchd {
             "launchd didn't restart {LABEL}: {}",
             said(&out)
         )))
+    }
+
+    fn reload_commands(&self) -> [String; 2] {
+        let file = self.definition_path();
+        [
+            format!("launchctl bootout {}", self.target()),
+            format!(
+                "launchctl bootstrap {} {}",
+                self.domain(),
+                shell_quote(&file.display().to_string())
+            ),
+        ]
     }
 
     fn job_of(&self, pid: u32) -> Option<String> {
