@@ -15,7 +15,8 @@
 #      the queue (docs/queue.md, "Agent steps only") and waits for one rather than refusing. An
 #      item without a base_branch (an older status) counts as on the release branch, and an empty
 #      REPO_SLUG (an older caller) matches every repo, so either only refuses more, never less.
-#      An unreadable queue status refuses.
+#      An unreadable queue status refuses, blank output included. Only its stdout is parsed: its
+#      stderr is quoted in that refusal and ignored otherwise, so a warning stops nothing (#4379).
 #   3. The milestone (`[release] milestone`, `{version}` replaced; skipped when "") exists and
 #      has no open issues; up to 10 are listed.
 #   4. No open PR has the release branch as its base.
@@ -84,8 +85,14 @@ VERSION="${BRANCH_VERSION}"
 RELEASE="${BASE_BRANCH}"
 
 # 2. The milestone queue.
-if QUEUE=$(conductor queue status --json 2>&1); then
-  if SAME=$(jq -r '[ (.items // [])[]
+QUEUE_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/release_queue_err.XXXXXX") || fail "could not make a temp file"
+trap 'rm -f "${QUEUE_ERR_FILE}"' EXIT
+if QUEUE=$(conductor queue status --json 2>"${QUEUE_ERR_FILE}"); then
+  QUEUE_ERR=$(cat "${QUEUE_ERR_FILE}")
+  # jq accepts blank input, which would make an unread queue look empty.
+  if [[ "${QUEUE}" != *[![:space:]]* ]]; then
+    reason "could not read the milestone queue (conductor queue status --json gave no output on stdout${QUEUE_ERR:+; its stderr: ${QUEUE_ERR}})"
+  elif SAME=$(jq -r '[ (.items // [])[]
                      | select((.state // "") as $s | ["merged", "closed", "cancelled"] | index($s) | not)
                      | select(.base_branch == null or .base_branch == $base)
                      | select($repo == "" or .repo == $repo)
@@ -95,10 +102,12 @@ if QUEUE=$(conductor queue status --json 2>&1); then
       reason "the milestone queue still has ${SAME} on ${RELEASE}${REPO_SLUG:+ of ${REPO_SLUG}}; let them merge (or remove them with conductor queue remove) and rerun"
     fi
   else
-    reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${SAME})"
+    reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${SAME}${QUEUE_ERR:+; its stderr: ${QUEUE_ERR}})"
   fi
 else
-  reason "could not read the milestone queue (conductor queue status --json: ${QUEUE:-no output}); fix that, or stop the queue and rerun"
+  QUEUE_ERR=$(cat "${QUEUE_ERR_FILE}")
+  QUEUE_ERR="${QUEUE_ERR:-${QUEUE}}"
+  reason "could not read the milestone queue (conductor queue status --json: ${QUEUE_ERR:-no output}); fix that, or stop the queue and rerun"
 fi
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"

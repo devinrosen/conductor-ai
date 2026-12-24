@@ -118,11 +118,13 @@ esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
 STUB
-  # conductor queue status --json: queue.json (default no items); queue_fail makes it fail.
+  # conductor queue status --json: queue.json (default no items); queue_fail makes it fail;
+  # queue_warn is a warning printed on stderr first.
   cat > "$1/bin/conductor" <<'STUB'
 #!/usr/bin/env bash
 d="${GH_STUB_DIR:?}"
 if [ "$*" = "queue status --json" ]; then
+  [ -f "$d/queue_warn" ] && cat "$d/queue_warn" >&2
   [ -f "$d/queue_fail" ] && { echo "no database" >&2; exit 1; }
   if [ -f "$d/queue.json" ]; then cat "$d/queue.json"; else echo '{"runner": {}, "items": []}'; fi
   exit 0
@@ -334,16 +336,55 @@ ready REPO_SLUG=
 assert_exit 1
 assert_stderr_contains "the milestone queue still has web#3 (running) on release/1.2.3;"
 case "$STDERR" in *"api#4"*) fail "another base's item is named: $STDERR" ;; esac
+
+case_begin "check-release-ready: a conductor warning on stderr doesn't stop a release with no unmerged queue item (#4379)"
+new_release release/1.2.3
+QUEUE_WARNING="WARN config.toml: unused section [web.push]"
+echo "$QUEUE_WARNING" > "$STUB/queue_warn"
+queue_with "$(queue_item app 9 release/1.2.3 merged)" "$(queue_item web 3 release/1.2.3 running)"
+ready
+assert_exit 0
+assert_jq '.release_version == "1.2.3"'
+
+case_begin "check-release-ready: with a conductor warning, an unmerged queue item still refuses and only it is named (#4379)"
+new_release release/1.2.3
+echo "$QUEUE_WARNING" > "$STUB/queue_warn"
+queue_with "$(queue_item app 9 release/1.2.3 running)"
+ready
+assert_exit 1
+assert_stderr_contains "the milestone queue still has app#9 (running) on release/1.2.3 of app"
+case "$STDERR" in *"web.push"*) fail "the warning is part of the refusal: $STDERR" ;; esac
+
+case_begin "check-release-ready: a failing queue status refuses with its stderr"
+new_release release/1.2.3
 touch "$STUB/queue_fail"
 ready
 assert_exit 1
 assert_stderr_contains "could not read the milestone queue (conductor queue status --json: no database)"
-rm "$STUB/queue_fail"
+
+case_begin "check-release-ready: a queue status that isn't JSON refuses as not parsed, with its stderr"
+new_release release/1.2.3
 echo 'not json' > "$STUB/queue.json"
 ready
 assert_exit 1
-assert_stderr_contains "could not read the milestone queue"
-rm "$STUB/queue.json"
+assert_stderr_contains "could not read the milestone queue (conductor queue status --json gave output jq could not parse: "
+case "$STDERR" in *"its stderr"*) fail "an empty stderr is quoted: $STDERR" ;; esac
+echo "$QUEUE_WARNING" > "$STUB/queue_warn"
+ready
+assert_exit 1
+assert_stderr_contains "gave output jq could not parse: "
+assert_stderr_contains "; its stderr: ${QUEUE_WARNING})"
+
+case_begin "check-release-ready: a blank queue status refuses instead of counting as an empty queue (#4379)"
+new_release release/1.2.3
+echo > "$STUB/queue.json"
+ready
+assert_exit 1
+assert_stderr_contains "could not read the milestone queue (conductor queue status --json gave no output on stdout)"
+echo "$QUEUE_WARNING" > "$STUB/queue_warn"
+ready
+assert_exit 1
+assert_stderr_contains "gave no output on stdout; its stderr: ${QUEUE_WARNING})"
 
 case_begin "check-release-ready: a version that doesn't match the branch, or a branch that isn't a release branch, refuses"
 new_release release/1.2.3
