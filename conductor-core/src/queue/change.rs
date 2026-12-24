@@ -5,8 +5,9 @@
 //! runkon's routes of the API server make the same changes with the same operations
 //! ([`super::ops::SettledQueue`]). What conductor adds to a write is in [`super::ops_store`].
 //!
-//! Two changes have no operation of runkon's and write to the store themselves: a sign-off
-//! ([`approve_item`](super::approve_item)) and a merge hold ([`super::hold`]).
+//! Three changes have no operation of runkon's and write to the store themselves: a sign-off
+//! ([`approve_item`](super::approve_item)), a merge hold ([`super::hold`]) and a recheck
+//! ([`super::recheck`]).
 
 use std::collections::HashSet;
 

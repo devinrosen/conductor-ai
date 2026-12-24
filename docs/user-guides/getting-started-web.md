@@ -228,6 +228,7 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 | `POST /api/queue/move` | `{"items": ["<item_id>"], "place": "last"}` | Moves items as one block |
 | `POST /api/queue/remove` | `{"items": ["<item_id>"]}` | Removes items, all or none |
 | `POST /api/queue/{item_id}/retry` | `{"option": ...}` | Retries a failed item ([above](#retrying-a-failed-item)) |
+| `POST /api/queue/{item_id}/recheck` | none | Runs the ready check again on a ticket that hasn't started ([below](#checking-a-ticket-again)) |
 | `POST /api/queue/{item_id}/after` | `{"other": "<item_id>", "option": ...}` | Retries a failed item once another one merged |
 | `DELETE /api/queue/{item_id}/fixing` | none | Ends the mark that a failed item is being fixed |
 | `PUT /api/queue/pause` | `{"reason": "release", "until": "2026-12-20T18:00:00Z", "allow": "started_runs"}` | Pauses the queue |
@@ -239,6 +240,24 @@ Since 0.43.0 (`api` 4 in `GET /health`) the API makes the same changes as `condu
 - **`POST /api/queue/{item_id}/fixing` and `DELETE /api/queue/{item_id}/after`** are always refused with `not_allowed`: mark an item with `conductor queue fixing`, and hold a merge with `conductor queue hold`.
 - **Who may change the queue:** without a server token, only this machine. With one, whoever sends it, from any machine under a [name the server has](#host-names). A refused caller gets a 403, or a 401 for a missing or wrong token.
 - **The answer** has what changed and `runner_live`, not the whole queue. That of a retry also has a `message` for a person. A body needs `Content-Type: application/json`.
+
+#### Checking a ticket again
+
+`POST /api/queue/{item_id}/recheck` (since 0.45.0) runs the [ready check](../queue.md#checking-tickets-before-they-start) again on a ticket that hasn't started, also on one that passed. It takes no body, and follows the same rule on who may change the queue. The answer has `status`, `item_id`, `runner_running` and a `message` to show. `status` is `due` when the ticket is checked again, and `already_due` or `checking` when nothing had to change.
+
+`/recheck` answers a refusal with `error`, the sentence to show, and `code`. Nothing was changed:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 404 | `queue_item_not_found` | No queue item has this ID |
+| 409 | `queue_item_started` | The ticket started, failed after it did, or has a worktree or a PR from an earlier start |
+| 409 | `queue_item_finished` | The item is merged, closed or cancelled |
+| 409 | `queue_item_not_checked` | The ticket was added without the check (`--no-check`) |
+| 409 | `queue_check_off` | The repo has `queue_check = false` |
+| 409 | `queue_check_skipped` | The check was skipped, because the ticket had a worktree or a PR already |
+| 409 | `queue_item_changed` | The item changed meanwhile: fetch the queue again |
+
+#### Changes since 0.42
 
 The routes of 0.42 are gone:
 

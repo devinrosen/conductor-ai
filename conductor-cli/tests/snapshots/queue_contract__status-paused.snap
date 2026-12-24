@@ -1399,7 +1399,7 @@
       "created_at": "<time>",
       "delayed_step": null,
       "display": {
-        "detail": "not ready: Which repos does this cover?; answer on the ticket, or `conductor queue approve alpha#19` to start it anyway",
+        "detail": "not ready: Which repos does this cover?; answer on the ticket, `conductor queue recheck alpha#19` to check it again, or `conductor queue approve alpha#19` to start it anyway",
         "icon": "alert",
         "label": "Not ready",
         "tone": "attention"

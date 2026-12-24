@@ -1,6 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use conductor_core::error::ConductorError;
+use conductor_core::queue::recheck::{RecheckRefusal, RecheckRefusalReason};
 use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
 use conductor_core::usage::admission::AdmissionDecision;
 use conductor_core::workflow::{GateRefusal, GateRefusalReason, OpenGate};
@@ -14,11 +15,13 @@ pub struct ErrorResponse {
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionDecision>,
-    /// Why a gate answer, a queue retry or a resume was refused. Only on those refusals. A gate
-    /// answer: `gate_step_id_required`, `gate_already_answered` or `gate_not_waiting`. A queue
-    /// retry: `queue_item_not_found`, `queue_item_not_failed`, `queue_item_waiting`,
-    /// `queue_item_needs_sign_off`, `queue_retry_unavailable` or `queue_item_changed`. A resume:
-    /// `run_not_resumable` (the run is completed or cancelled).
+    /// Why a gate answer, a queue retry, a queue recheck or a resume was refused. Only on those
+    /// refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or
+    /// `gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,
+    /// `queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or
+    /// `queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,
+    /// `queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or
+    /// `queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate
@@ -73,6 +76,25 @@ fn retry_refusal_response(refusal: RetryRefusal) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// A refused queue recheck (#4303). Nothing was changed, and `error` is the sentence to show.
+fn recheck_refusal_response(refusal: RecheckRefusal) -> Response {
+    tracing::warn!("queue recheck refused: {}", refusal.message);
+    let status = match refusal.reason {
+        RecheckRefusalReason::NotFound => StatusCode::NOT_FOUND,
+        RecheckRefusalReason::Finished
+        | RecheckRefusalReason::Started
+        | RecheckRefusalReason::CheckOff
+        | RecheckRefusalReason::NotChecked
+        | RecheckRefusalReason::Skipped
+        | RecheckRefusalReason::Changed => StatusCode::CONFLICT,
+    };
+    let body = ErrorResponse {
+        code: Some(refusal.reason.code()),
+        ..ErrorResponse::new(refusal.message)
+    };
+    (status, axum::Json(body)).into_response()
+}
+
 #[derive(Debug)]
 pub enum ApiError {
     Core(ConductorError),
@@ -94,6 +116,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::Core(ConductorError::QueueRetryRefused(refusal)) => {
                 return retry_refusal_response(*refusal);
+            }
+            ApiError::Core(ConductorError::QueueRecheckRefused(refusal)) => {
+                return recheck_refusal_response(*refusal);
             }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
@@ -234,6 +259,42 @@ mod tests {
 
             let expected = match reason {
                 RetryRefusalReason::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::CONFLICT,
+            };
+            assert_eq!(status, expected, "{code}");
+
+            let quoted = format!("`{code}`");
+            let status = status.as_str();
+            for description in [&responses[status]["description"], &field["description"]] {
+                let description = description.as_str().unwrap();
+                assert!(description.contains(&quoted), "{code}: {description}");
+            }
+            let row = format!("| {status} | {quoted} |");
+            assert!(guide.contains(&row), "the web guide lacks {row}");
+        }
+    }
+
+    /// The same for a recheck, whose codes the web guide lists in a table of their own.
+    #[tokio::test]
+    async fn every_recheck_refusal_answers_as_documented() {
+        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let guide = include_str!("../../docs/user-guides/getting-started-web.md");
+        let (_, guide) = guide.split_once("/recheck` answers").unwrap();
+        let responses = &doc["paths"]["/api/queue/{item_id}/recheck"]["post"]["responses"];
+        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
+
+        for &reason in RecheckRefusalReason::ALL {
+            let refusal = RecheckRefusal {
+                reason,
+                message: "why".into(),
+            };
+            let err = ConductorError::QueueRecheckRefused(Box::new(refusal));
+            let (status, body) = body_json(ApiError::Core(err)).await;
+            let code = reason.code();
+            assert_eq!(body, json!({"error": "why", "code": code}));
+
+            let expected = match reason {
+                RecheckRefusalReason::NotFound => StatusCode::NOT_FOUND,
                 _ => StatusCode::CONFLICT,
             };
             assert_eq!(status, expected, "{code}");

@@ -186,6 +186,9 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 crate::queue_host::retry(conn, &ticket, &request, after.as_deref())?
             )
         }
+        QueueCommands::Recheck { ticket } => {
+            println!("{}", crate::queue_host::recheck(conn, config, &ticket)?)
+        }
         QueueCommands::Fixing {
             ticket,
             note,

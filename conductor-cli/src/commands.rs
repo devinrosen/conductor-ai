@@ -515,7 +515,8 @@ pub enum QueueCommands {
     /// it is closed as fixed). `queue status` shows the recommended command for each item.
     /// With --after, the item waits for another queued ticket to merge first, and the runner
     /// then does the retry; a ticket run gets the new base in its worktree before it runs. On an
-    /// item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway).
+    /// item shown as `not-ready`, it checks the ticket again, as `queue recheck` does (`queue
+    /// approve` starts it anyway).
     /// An item whose merge stopped at a human_review gate a person rejected with a note is fixed
     /// from that note with --fix-from-note
     Retry {
@@ -547,6 +548,17 @@ pub enum QueueCommands {
         /// Refused when that ticket already merged: retry without it
         #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
         after: Option<String>,
+    },
+    /// Check a ticket that hasn't started again, whatever its ready check said: passed, not ready,
+    /// failed to run or overridden. The check is due at once and the ticket doesn't start before
+    /// it ends; it keeps its place in the queue and its blockers. If the check finds it not ready,
+    /// it is held. Use it after editing a ticket that passed: an edit alone only checks a ticket
+    /// shown as `not-ready` again. Refused for a ticket that started or finished, that was added
+    /// with --no-check or whose check was skipped, and in a repo with `queue_check = false`.
+    /// Changes nothing, and says so, when the check is already due or running
+    Recheck {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
     },
     /// Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as
     /// waiting, the runner doesn't start it and the items behind it keep waiting. A retry,
@@ -1904,6 +1916,14 @@ mod tests {
             _ => panic!("expected approve"),
         }
         assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_recheck_parses() {
+        match queue_command(&["recheck", "alpha#7"]) {
+            QueueCommands::Recheck { ticket } => assert_eq!(ticket, "alpha#7"),
+            _ => panic!("expected recheck"),
+        }
     }
 
     #[test]
