@@ -25,11 +25,15 @@ const KEYS: [&str; 8] = [
     "StandardErrorPath",
 ];
 
+/// The two variables an installation stores in the agent file.
+const PATH_VAR: &str = "PATH";
+const HOME_VAR: &str = "CONDUCTOR_HOME";
+
 /// The variables of a replaced agent that an installation handles by itself: the first two are
 /// stored, and a token moves to the token file.
 const HANDLED_VARS: [&str; 4] = [
-    "PATH",
-    "CONDUCTOR_HOME",
+    PATH_VAR,
+    HOME_VAR,
     server_token::ENV_VAR,
     server_token::OLD_ENV_VAR,
 ];
@@ -61,9 +65,9 @@ pub(super) fn build(spec: &ServiceSpec) -> Result<Dictionary> {
     }
 
     let mut env = Dictionary::new();
-    env.insert("PATH".into(), spec.path.clone().into());
+    env.insert(PATH_VAR.into(), spec.path.clone().into());
     if let Some(home) = &spec.conductor_home {
-        env.insert("CONDUCTOR_HOME".into(), text(home)?);
+        env.insert(HOME_VAR.into(), text(home)?);
     }
 
     let mut job = Dictionary::new();
@@ -135,7 +139,7 @@ fn read(job: &Dictionary) -> Installed {
         && job.keys().all(|key| KEYS.contains(&key.as_str()))
         && env.is_some_and(|env| {
             env.keys()
-                .all(|key| key == "PATH" || key == "CONDUCTOR_HOME")
+                .all(|key| key == PATH_VAR || key == HOME_VAR)
         });
     // The program reads only its own variable.
     let token_vars = if runs_conductor_web {
@@ -155,9 +159,9 @@ fn read(job: &Dictionary) -> Installed {
         allow_plain_http: args.contains(&"--allow-plain-http"),
         runs_conductor_web,
         by_conductor,
-        conductor_home: env_var("CONDUCTOR_HOME").map(PathBuf::from),
+        conductor_home: env_var(HOME_VAR).map(PathBuf::from),
         path: env
-            .and_then(|env| env.get("PATH"))
+            .and_then(|env| env.get(PATH_VAR))
             .and_then(Value::as_string)
             .filter(|path| !path.trim().is_empty())
             .map(str::to_string),
