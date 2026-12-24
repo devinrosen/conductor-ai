@@ -350,8 +350,8 @@ assert_no_markers
 assert_jq '.review_stop_reason == ""'
 
 case_begin "the record keeps the sign-off findings apart, and the prompt says how long they hold (#4312)"
-run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 4 'Removed test `gone`' '{"sign_off": true}')]"
-  submitted "$HEAD_SHA" false; } | arr)"
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 4 'Removed test `gone`' '{"sign_off": true}')]"
+  submitted "$HEAD_SHA" false; } | arr)" PR_NUMBER=7
 assert_marker stop_for_review
 assert_jq '.review_stop_sign_offs == .review_stop_findings and (.review_stop_sign_offs | length) == 1'
 assert_jq '.review_stop_prompt | contains("is not asked about again on this PR while it stays removed or flipped")'
