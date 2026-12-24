@@ -33,8 +33,8 @@ Excluded, and why:
   `file-vulnerability-issues`;
 - the tests of conductor-ai's release scripts and of the packaging of the base;
 - conductor-ai's fillings of the `release` workflow's hooks (`hook-release-check`,
-  `hook-release-test`, `hook-release-version`, `hook-release-after-merge`), the six
-  `release-*.sh` scripts only they run and their test (#3842).
+  `hook-release-test`, `hook-release-version`, `hook-release-ci`, `hook-release-after-merge`), the
+  `release-*.sh` scripts only they run and their tests (#3842, #4368).
 
 **Adding a conductor-ai-specific file** under one of the six directories means adding it to
 `exclude` in the same change, or it ships to every repo that pins the base. That includes a
@@ -54,7 +54,7 @@ conductor; domain pipelines (communication, business processes) are separate.
 
 The packaged base must pass its own fixture tests. `.conductor/tests/test-pipeline-base.sh`
 packages `HEAD`, extracts it and, with `PIPELINE_BASE_FULL=1`, runs the extracted `tests/run.sh`
-(the Pipeline Base CI job and the release suite step set it; otherwise the case prints a `SKIP`
+(the Pipeline Base CI job and a release that runs it on the machine set it; otherwise the case prints a `SKIP`
 line). It always checks that no test kept in the base exercises an excluded path through
 `$SCRIPTS/`, `$TESTS_DIR/`, `$REPO_ROOT/.conductor/` or `lib_path`; a line marked
 `base-exclude-ok` (a reference guarded by an existence check) is skipped. It also checks that every
@@ -1180,7 +1180,7 @@ validate` lists an unfilled hook as info.
 | `hook-at-start` | `ticket-to-pr`, once, after `qualify-ticket` and before `plan`; the start of a hand-run `iterate-pr`, before the review loop (not in an `iterate-pr` that `ticket-to-pr` or `verify-and-merge` calls). Called with `on_fail = continue` | the [caller values](#caller-values), plus `ticket_id`, `ticket_source_type`, `ticket_source_id`, `base_branch`, `caller` (`ticket-to-pr` or `iterate-pr`) and the run's inputs (`qualify` and `auto_merge`; `force_review`, `plan_decisions` and `max_review_rounds`) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since`, `scope_paths` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `scope_paths`, `previous_round`, `user_decisions`, `only_reviewers` |
-| `hook-release-check`, `hook-release-test`, `hook-release-version`, `hook-release-after-merge` | `release`: see [Release workflow](#release-workflow) | the release values |
+| `hook-release-check`, `hook-release-test`, `hook-release-version`, `hook-release-ci`, `hook-release-after-merge` | `release`: see [Release workflow](#release-workflow) | the release values |
 
 To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
 is passed and the host variables, so `hook-reviewers` declares all seven inputs (and `hook-before-review` its four) with
@@ -1904,7 +1904,8 @@ brought in.
   commit and why it ran or was skipped.
 - **Without `.conductor/verify.toml`** the step does nothing, and the agent follows the recipe as
   before.
-- **A release run** skips nothing: no release workflow uses this step.
+- **A release run** doesn't use this step. conductor-ai's `hook-release-ci` reads the same report
+  for the release commit, after the push ([Release workflow](#release-workflow)).
 
 **Telling the pipeline what CI ran.** A repo's workflows report it with two conventions. Without
 them, whatever verify didn't pass on this commit runs on the machine.
@@ -1926,6 +1927,8 @@ them, whatever verify didn't pass on this commit runs on the machine.
    `ran:` steps may follow one check. A `ran:` step that succeeded is a pass. When it didn't run
    because the check before it failed, the check failed. When it is skipped, renamed or missing, the
    check runs on the machine. Only name a check the job really runs: nothing in the base can tell.
+   A name verify doesn't have is ignored. conductor-ai's CI has two of those, which only its own
+   release reads: `cargo build --workspace` and `pipeline base tests` (#4368).
 2. **The `passed-tests` artifact,** for `cargo nextest` checks: `passed-tests.txt` and
    `failed-tests.txt`, one `<nextest binary ID> <test name>` per line. The machine lists its own
    tests and runs only those CI didn't pass, so a test that only this platform compiles still runs.
@@ -2398,7 +2401,7 @@ of M files: <changed> → <test files>` or `all: <reason>`, and the job count. U
 is already set, verify sets it to the CPU count divided by the `compute` pool's size from
 `config.toml` `[queue.pools]` (2 when unset; at least 2 jobs), so two suites on 12 cores run 6
 jobs each. A size set live with `conductor queue pool set` isn't read. CI's `Pipeline Scripts`
-job, the release suite (`release-test-suite.sh`) and a hand `run.sh` still run every file.
+job, a release's `local_suite` (`release-test-suite.sh`) and a hand `run.sh` still run every file.
 
 `test targets compile` (`cargo test --workspace --no-run`) and `pending snapshots` (one `cargo
 test --workspace --test <bin> …` of the test binaries with tracked insta snapshots, then a look
@@ -3176,7 +3179,9 @@ optional `version` input must match the branch; by default it is the branch's su
 `[0-9A-Za-z-]` identifiers, no leading zeros in numeric ones; build metadata, `+…`, is refused).
 The suffix is kept as it is in the milestone, the notes and the PR title, never cut to `X.Y.Z`;
 `lib-version.sh` holds the check and a SemVer comparison (`0.24.0-alpha` < `0.24.0`) for hooks
-that need one (#4294). The run's base branch, `{{feature_base_branch}}`, is the release branch. The worktree's own
+that need one (#4294). The optional `local_suite` input (`false` by default) is passed to the test
+and CI hooks, for a repo that leaves its full tests to the release PR's CI: `true` asks for them on
+the machine before the push. The run's base branch, `{{feature_base_branch}}`, is the release branch. The worktree's own
 branch is never pushed: the release commit goes to `release/X.Y.Z` as a fast-forward.
 
 ### Steps
@@ -3194,7 +3199,9 @@ stopped it.
 | `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on `record-release-tested`'s tip, the one the tests ran on (`check-release-ready`'s for a run without it). Nothing when the branch is HEAD already; refuses when the branch moved after the tests, since a resume can't test the new tip. |
 | `fetch-release-changes`, `write-release-notes` | Skipped when the release PR is already open. The script gathers the merged PRs, the issues they close, the previous release's notes and the test results into one file in the git dir; the agent, the only model step the base adds, writes the notes in the previous release's format and lists the breaking changes (schema `release-notes`). |
 | `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD: the step waits up to about a minute for GitHub to show it, then refuses. Resume from this step if GitHub was only slow; run the release again if someone pushed to the branch. |
-| `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR, with `WAIT_ALL_CHECKS = "true"`: waits until every check on the head has finished, required or not, for up to 45 minutes. A required check that fails, or is still running then, stops the run. Any other check doesn't; the gate lists it ([below](#checks-at-the-release-gate)). |
+| `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR, with `WAIT_ALL_CHECKS = "true"`: waits until every check on the head has finished, required or not, for up to 45 minutes. A required check that fails, or is still running then, raises `checks_failed` (`ON_FAIL = "report"`), and the run stops after the next step. Any other check doesn't stop it by itself; the gate lists it ([below](#checks-at-the-release-gate)). |
+| `hook-release-ci` | The repo's look at CI's result for the release commit (optional). It can stop the run with more to go on, and run what CI didn't. |
+| `stop-release-checks` | Only after `checks_failed`: always stops the run, with the wait's reason, so a repo without the hook stops as before and nothing reaches the gate. After rerunning the CI job, resume with `--from-step wait-for-release-checks`: a plain resume keeps the old result. |
 | `release-gate-prompt`, gate `human_review` | Asks a person. The prompt: the version, the PR link, the head the answer is for, what to check first, the [checks](#checks-at-the-release-gate), each test result, the breaking changes, the hooks' notes and what each answer does. Timeout 72 hours. Nothing reaches the default branch without an approval. |
 | `record-release-rejection` | After a rejection: posts the note on the PR (once), leaves the PR open and stops the run with the note. |
 | `check-release-head` | The PR is open, targets the default branch, and its head and the branch's are the approved head; no required check is failing or running. A PR already merged at that head passes (a resume). |
@@ -3233,16 +3240,18 @@ longer than it would for the required checks alone.
 Each is an optional `call workflow`, skipped when no layer has it, and gets the same inputs as
 strings: `version`, `release_branch`, `default_branch`, `start_sha` (the tip `check-release-ready`
 read at the start; after a resume the tests may have run on a later one) and `repo`
-(`owner/name`); `hook-release-after-merge` also gets `pr_number`, `pr_url`, `head_sha` (the
-approved head) and `merge_commit`. A hook declares the ones it reads with `default = ""`. In a
+(`owner/name`). `hook-release-test` also gets `local_suite`; `hook-release-ci` gets `pr_number`,
+`pr_url`, `head_sha` (the release commit on the PR) and `local_suite`; `hook-release-after-merge`
+gets `pr_number`, `pr_url`, `head_sha` (the approved head) and `merge_commit`. A hook declares the ones it reads with `default = ""`. In a
 dry-run smoke the scripts that set them are skipped, so a hook gets the literal `{{release_*}}`
 text there, as with the [caller values](#caller-values).
 
 | Hook | Runs | Use it for |
 |---|---|---|
 | `hook-release-check` | after `check-release-ready` | checks the base doesn't know: conductor-ai refuses a migration in a patch release |
-| `hook-release-test` | after `hook-release-check` | the suite and smokes |
+| `hook-release-test` | after `hook-release-check` | the suite and smokes; with `local_suite` true, also tests the repo otherwise leaves to CI |
 | `hook-release-version` | after the tests, before `push-release` | the version commit; skip it when it is already there |
+| `hook-release-ci` | after `wait-for-release-checks`, before the gate; also when a required check failed | stopping on a failed check that isn't required, running what CI didn't, and a gate note that says where each check ran |
 | `hook-release-after-merge` | after `confirm-release-merged` | anything the run may do after the merge, and the steps a person must do |
 
 Conventions, read from the run's `prior_contexts` (a hook's steps reach the parent one level up):
@@ -3261,14 +3270,15 @@ Conventions, read from the run's `prior_contexts` (a hook's steps reach the pare
   `release_pr_number`, `release_tested_sha`, …): a child step's exports reach the parent and would
   replace them.
 
-conductor-ai fills all four: `release-check-migration.sh` (no conductor migration and no raised
+conductor-ai fills all five: `release-check-migration.sh` (no conductor migration and no raised
 runkon schema in a patch release, and the gate's migration note), `release-test-suite.sh` (build,
-`cargo test --workspace`, clippy, fmt and `.conductor/tests/run.sh`), `release-test-smokes.sh` (the
+the workspace tests, clippy, fmt and `.conductor/tests/run.sh`, only with `local_suite`), `release-test-smokes.sh` (the
 dry-run smokes through `smoke-workflows.sh`, on a copy of the home when the release adds a
 migration), `release-test-downstream.sh` (`scripts/release/smoke-downstream.sh` with the branch
 build, refused rather than run against a newer real database), `release-bump.sh` (`bump.sh`,
 skipped when HEAD is the release commit), `release-version-checks.sh` (the tests that depend on the
-version, run on the release commit before the push) and `release-after-merge.sh` (the `finish.sh` step, which
+version, run on the release commit before the push), `release-ci-checks.sh` (what CI ran on the
+release commit; the rest runs on the machine, [What runs where](../docs/releasing.md#what-runs-where)) and `release-after-merge.sh` (the `finish.sh` step, which
 the run never runs: it reinstalls the `conductor` the run uses). They are in `exclude`.
 
 ### Settings: `[release]`

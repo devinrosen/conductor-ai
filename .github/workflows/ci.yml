@@ -14,8 +14,10 @@ env:
 # `conductor pipeline verify` with that name ran and passed on this commit, so the merge workflow
 # doesn't run it again. It comes right after the step that runs the check and has the same `if`,
 # so it is skipped whenever the check is skipped or fails. The passed-tests artifact (job Test)
-# says the same for the single tests. conductor-core's pipeline::ci_steps tests check that every
-# "ran:" step names what its job runs. pipeline/README.md, "What CI already ran".
+# says the same for the single tests. Two names are for the release workflow only and unknown to
+# verify: "cargo build --workspace" and "pipeline base tests" (#4368). conductor-core's
+# pipeline::ci_steps tests check that every "ran:" step names what its job runs.
+# pipeline/README.md, "What CI already ran".
 jobs:
   changes:
     name: Detect Changes
@@ -446,6 +448,14 @@ jobs:
         run: rustc --version
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         if: needs.changes.outputs.pipeline_scripts == 'true'
+      # Every crate and binary builds, as the release needs it (#4368). Here, because this job
+      # builds most of it anyway and always runs on a release PR.
+      - name: Build the workspace
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: cargo build --workspace
+      - name: "ran: cargo build --workspace"
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: echo "ran on this commit"
       # vc_load (lib-verify-config.sh) parses .conductor/verify.toml with
       # `conductor pipeline verify-config` (#3705); run.sh takes the binary from here.
       - name: Build conductor
@@ -520,6 +530,9 @@ jobs:
         env:
           PIPELINE_BASE_FULL: "1"
         run: .conductor/tests/run.sh test-pipeline-base.sh
+      - name: "ran: pipeline base tests"
+        if: needs.changes.outputs.pipeline_base == 'true'
+        run: echo "ran on this commit"
 
   schema-diagram-count:
     name: Schema Diagram Count

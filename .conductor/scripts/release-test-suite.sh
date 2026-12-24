@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# release-test-suite.sh — conductor-ai's release-test-suite step (hook-release-test, #3842): the
-# CI gates on the release branch, in order: build, the workspace tests, clippy, the format check
+# release-test-suite.sh — conductor-ai's release-test-suite step (hook-release-test, #3842). It runs
+# only with the release's local_suite input: normally the release PR's CI runs these checks and
+# release-ci-checks.sh runs what CI didn't (#4368). It runs the CI gates on the release branch, in order: build, the workspace tests, clippy, the format check
 # and the pipeline script tests, with PIPELINE_BASE_FULL=1 so test-pipeline-base.sh also runs
 # the packaged base's own fixture tests standalone (#4234). The workspace tests run with
 # `cargo nextest`, as CI does, when it is installed, and with `cargo test` otherwise (#3912). Stops at the first failure with the

@@ -20,7 +20,8 @@
 #   paired_ensure_worktree REPO WT BASE  prints that path, creating the conductor worktree when needed
 #   paired_run_status ID         a workflow run's status, "" when it isn't in the database
 #   paired_run_state STATUS      active, completed, cancelled or stuck (only a resume goes on)
-#   paired_start_release REPO WT VERSION  starts `release` in the background, prints the run ID
+#   paired_start_release REPO WT VERSION [NAME=VALUE…]  starts `release` in the background, with
+#                                those extra inputs, and prints the run ID
 #   paired_default_branch DIR    origin's default branch in the clone at DIR (main when unknown)
 #   paired_released_sha DIR REF VERSION  the commit being released: REF, or its parent when REF is
 #                                the version commit `release: VERSION`, which only changes versions
@@ -126,14 +127,17 @@ _paired_conductor() {
     -u LIBRARY_PATH -u LIBRARY_SHA -u HOST_VERSION -u HOST_REPO -u HOST_SLUG \
     -u CONDUCTOR_DRY_RUN -u CONDUCTOR_ALLOW_UNVALIDATED -u CONDUCTOR_LIBRARY \
     -u CONDUCTOR_LIBRARY_VERSION -u CONDUCTOR_HOST_VERSION \
+    -u LOCAL_SUITE -u CONDUCTOR_LOCAL_SUITE \
     -u CONDUCTOR_PIPELINE_REPO -u CONDUCTOR_PIPELINE_BASE \
     conductor "$@"
 }
 
 paired_start_release() {
-  local errf out rc=0 id
+  local errf out rc=0 id input
+  local -a inputs=(--input "version=$3")
+  for input in "${@:4}"; do inputs+=(--input "${input}"); done
   errf=$(mktemp "${TMPDIR:-/tmp}/paired_start.XXXXXX") || return 1
-  out=$(_paired_conductor workflow run release "$1" "$2" --input "version=$3" --background \
+  out=$(_paired_conductor workflow run release "$1" "$2" "${inputs[@]}" --background \
     < /dev/null 2> "${errf}") || rc=$?
   id=$(tail -n 1 <<< "${out}")
   if [ "${rc}" -ne 0 ] || ! [[ "${id}" =~ ^[0-9A-Z]{10,}$ ]]; then

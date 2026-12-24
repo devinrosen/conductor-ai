@@ -1,0 +1,39 @@
+workflow hook-release-ci {
+  meta {
+    title       = "Hook: release CI result (conductor-ai)"
+    description = "conductor-ai's look at CI's result for the release commit: stop on any failed check, run on the machine only what CI didn't, and say where each check ran. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+    pr_number default = ""
+    pr_url default = ""
+    head_sha default = ""
+    local_suite boolean
+  }
+
+  // Exports release_gate_note, and puts the same list in the release PR's description. The name
+  // doesn't start with release-test-: the gate would list the result a second time. The timeout
+  // is the full suite's, which runs here when CI reports nothing.
+  script release-ci-checks {
+    run     = ".conductor/scripts/release-ci-checks"
+    env     = {
+      VERSION        = "{{version}}"
+      RELEASE_BRANCH = "{{release_branch}}"
+      DEFAULT_BRANCH = "{{default_branch}}"
+      REPO           = "{{repo}}"
+      PR_NUMBER      = "{{pr_number}}"
+      HEAD_SHA       = "{{head_sha}}"
+      LOCAL_SUITE    = "{{local_suite}}"
+      DRY_RUN        = "{{dry_run}}"
+    }
+    timeout = 5400
+  }
+}

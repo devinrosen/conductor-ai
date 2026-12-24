@@ -7,8 +7,10 @@
 # as a stop before the push that names the test, and what to do next, #4322),
 # release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966),
 # release-test-downstream.sh (a copied home when only a runkon schema is raised, #4110),
-# release-test-suite.sh (every check runs, whatever passed before, #4364) and
-# release-after-merge.sh (the finish.sh step). Not in the pipeline base, like the scripts.
+# release-test-suite.sh (every check runs, whatever passed before, #4364), the order and conditions
+# of the hooks' steps (the suite only with local_suite, the smokes and the migration check always,
+# #4368) and release-after-merge.sh (the finish.sh step). release-ci-checks.sh is in
+# test-release-ci-checks.sh. Not in the pipeline base, like the scripts.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -709,13 +711,32 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 run.sh PIPELINE_BASE_FULL=1" "$(grep -v '^cargo nextest --version$' "$suite_log")" "the commands that ran"
 
-case_begin "no release workflow takes a check's result from verify or CI (#4364)"
+# After the push, hook-release-ci reads what CI ran on the release commit (#4368).
+case_begin "no release step before the push takes a check's result from verify or CI (#4364)"
 for wf in "$REPO_ROOT"/.conductor/workflows/*release*.wf; do
-  grep -E 'acceptance-checks|verified-sha|ci-check-result' "$wf" >/dev/null \
+  [ "$(basename "$wf")" != hook-release-ci.wf ] || continue
+  grep -E 'acceptance-checks|verified-sha|ci-check-result|release-ci-checks' "$wf" >/dev/null \
     && fail "$(basename "$wf") uses an earlier check result"
 done
 grep -E 'acceptance-checks|verified-sha|ci-check-result|(^|[^a-z])gh ' "$SCRIPTS/release-test-suite.sh" >/dev/null \
   && fail "release-test-suite.sh uses an earlier check result"
+
+# steps WORKFLOW — its steps and conditions in order, on one line; a step in a block has "> ".
+steps() {
+  awk '/^[ \t]*(\/\/|$)/ { next }
+    /^  (if|unless) / { on = 1; printf "%s%s", sep, $1 " " $2; sep = " "; next }
+    /^  }/ { on = 0 }
+    /^ *(script|call) / { printf "%s%s%s", sep, (on ? "> " : ""), $2; sep = " " }' "$REPO_ROOT/.conductor/workflows/$1.wf"
+}
+
+case_begin "hook-release-test: the suite runs only with local_suite, both smokes always (#4368)"
+assert_eq "if local_suite > release-test-suite release-test-smokes release-test-downstream" "$(steps hook-release-test)" "steps"
+
+case_begin "hook-release-check: the migration check always runs"
+assert_eq "release-check-migration" "$(steps hook-release-check)" "steps"
+
+case_begin "hook-release-ci: one step, whose name isn't a release test's"
+assert_eq "release-ci-checks" "$(steps hook-release-ci)" "steps"
 
 # ---------------------------------------------------------------- release-after-merge.sh
 
