@@ -43,6 +43,9 @@ use crate::pipeline::{AcceptedTest, AcceptedVia};
 use crate::usage::parse_time;
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
 
+/// SQL for the repo of a run `r`: its own, else its worktree's.
+const REPO_OF_RUN_SQL: &str =
+    "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id))";
 const ITERATE_WORKFLOW: &str = "iterate-pr";
 const PREPARE_WORKFLOW: &str = "prepare-merge";
 const REVIEW_WORKFLOW: &str = "review-pr";
@@ -237,22 +240,9 @@ pub fn acceptance_for_pr(
     pr_number: u64,
     head_sha: &str,
 ) -> Result<AcceptanceLookup> {
-    let gates = gates(
-        conn,
-        "",
-        &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
-        "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) = :id",
-        named_params! { ":id": repo_id },
-    )?;
-    for gate in &gates {
-        let Some(stop) = stop_before(conn, gate)? else {
-            continue;
-        };
-        let out = stop_output(gate.kind, &stop).unwrap_or_default();
-        if out.review_stop_pr == pr_number.to_string()
-            && out.review_stop_head.eq_ignore_ascii_case(head_sha)
-        {
-            return judge(conn, gate);
+    for (gate, out) in pr_gates(conn, repo_id, pr_number)? {
+        if out.review_stop_head.eq_ignore_ascii_case(head_sha) {
+            return judge(conn, &gate);
         }
     }
     Ok(AcceptanceLookup::no(format!(
@@ -260,12 +250,38 @@ pub fn acceptance_for_pr(
     )))
 }
 
+/// The repo's review-stop gates that were about this PR, newest first, each with the output of
+/// the step that recorded its stop. Gates without a readable stop are left out.
+fn pr_gates(
+    conn: &Connection,
+    repo_id: &str,
+    pr_number: u64,
+) -> Result<Vec<(GateRow, StopOutput)>> {
+    let gates = gates(
+        conn,
+        "",
+        &[ITERATE_WORKFLOW, PREPARE_WORKFLOW],
+        &format!("{REPO_OF_RUN_SQL} = :id"),
+        named_params! { ":id": repo_id },
+    )?;
+    let mut found = Vec::new();
+    for gate in gates {
+        let Some(stop) = stop_before(conn, &gate)? else {
+            continue;
+        };
+        let out = stop_output(gate.kind, &stop).unwrap_or_default();
+        if out.review_stop_pr == pr_number.to_string() {
+            found.push((gate, out));
+        }
+    }
+    Ok(found)
+}
+
 /// The repo of a run: its own, else its worktree's.
 pub fn repo_of_run(conn: &Connection, run_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) \
-             FROM workflow_runs r WHERE r.id = :id",
+            &format!("SELECT {REPO_OF_RUN_SQL} FROM workflow_runs r WHERE r.id = :id"),
             named_params! { ":id": run_id },
             |r| r.get(0),
         )
@@ -281,28 +297,16 @@ pub fn accepted_tests_for_pr(
     repo_id: &str,
     pr_number: u64,
 ) -> Result<Vec<AcceptedTest>> {
-    let gates = gates(
-        conn,
-        "",
-        "COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) = :id",
-        named_params! { ":id": repo_id, ":wf": ITERATE_WORKFLOW },
-    )?;
     let mut tests = Vec::new();
     let mut heads = BTreeSet::new();
-    for gate in &gates {
-        let Some(stop) = stop_before(conn, gate)? else {
-            continue;
-        };
-        let out = stop_output(gate.kind, &stop).unwrap_or_default();
-        if out.review_stop_pr != pr_number.to_string()
-            || !heads.insert(out.review_stop_head.to_ascii_lowercase())
-        {
+    for (gate, out) in pr_gates(conn, repo_id, pr_number)? {
+        if !heads.insert(out.review_stop_head.to_ascii_lowercase()) {
             continue;
         }
-        let AcceptanceLookup::Accepted(acceptance) = judge(conn, gate)? else {
+        let AcceptanceLookup::Accepted(acceptance) = judge(conn, &gate)? else {
             continue;
         };
-        for output in record_outputs(conn, gate)? {
+        for output in record_outputs(conn, &gate)? {
             let record: RecordOutput = output
                 .and_then(|o| serde_json::from_str(&o).ok())
                 .unwrap_or_default();
@@ -323,15 +327,15 @@ fn reply_acceptances(
     pr_number: u64,
 ) -> Result<Vec<AcceptedTest>> {
     // `+status`: as in `RECORDED_SQL`.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT s.structured_output \
          FROM workflow_run_steps s JOIN workflow_runs r ON r.id = s.workflow_run_id \
          WHERE r.workflow_name = :wf AND r.dry_run = 0 \
            AND s.step_name = :step AND s.role = :role AND +s.status = 'completed' \
            AND s.structured_output IS NOT NULL \
-           AND COALESCE(r.repo_id, (SELECT w.repo_id FROM worktrees w WHERE w.id = r.worktree_id)) = :id \
-         ORDER BY s.id",
-    )?;
+           AND {REPO_OF_RUN_SQL} = :id \
+         ORDER BY s.id"
+    ))?;
     let rows = stmt.query_map(
         named_params! {
             ":wf": REVIEW_WORKFLOW,

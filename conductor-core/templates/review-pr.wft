@@ -71,6 +71,7 @@ workflow review-pr {
       BASE_BRANCH      = "{{base_branch}}"
       PR_NUMBER        = "{{pr_number}}"
       TICKET_SOURCE_ID = "{{ticket_source_id}}"
+      WORKFLOW_RUN_ID  = "{{workflow_run_id}}"
       DRY_RUN          = "{{dry_run}}"
     }
   }
@@ -120,6 +121,19 @@ workflow review-pr {
   }
   if fetch-pr-replies.has_replies {
     call review-reply-check { output = "review-reply-check" retries = 1 }
+  }
+
+  // Which removed or flipped tests a person accepted on this PR (#4312). Keep the name: conductor
+  // reads a reply's acceptance from this step's row. Never name it review-*.
+  script accepted-tests {
+    run = ".conductor/scripts/accepted-tests"
+    env = {
+      BASE_BRANCH     = "{{base_branch}}"
+      PR_NUMBER       = "{{pr_number}}"
+      WORKFLOW_RUN_ID = "{{workflow_run_id}}"
+      PRIOR_CONTEXTS  = "{{prior_contexts}}"
+      DRY_RUN         = "{{dry_run}}"
+    }
   }
 
   script review-aggregator {
