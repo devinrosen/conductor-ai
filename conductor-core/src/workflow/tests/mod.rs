@@ -1,6 +1,8 @@
 #![allow(unused_imports)]
 
 mod brief_prior_contexts;
+#[cfg(unix)]
+mod ci_at_approval;
 pub(super) mod common;
 #[cfg(unix)]
 mod device_at_approval;

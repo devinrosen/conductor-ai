@@ -38,7 +38,9 @@
 # verify-device, with VERIFY_STAGE) and as `verify` with VERIFY_SUMMARY=1 and PRIOR_CONTEXTS
 # (#4115), verify-device with VERIFY_DEFER = {{defer_device}} (#4117); device-pending.sh runs
 # it with VERIFY_STAGE=device and VERIFY_DEFER=true; merge-prepared.wf runs it as `script
-# verify` without either, which runs every stage; the quick-fix-pr.wft template runs it as
+# verify` without either, which runs every stage, or with after_review = "quick" (#4367) as
+# verify-build with VERIFY_STAGE=build; ci-at-approval.wf runs it as verify-device with
+# VERIFY_STAGE=device; the quick-fix-pr.wft template runs it as
 # `script verify` too. Each passes FEATURE_BASE_BRANCH = {{feature_base_branch}}. A change to
 # the path or env must be made in every one.
 set -uo pipefail

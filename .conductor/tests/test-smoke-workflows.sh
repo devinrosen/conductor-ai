@@ -666,6 +666,41 @@ edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
 case "$edited" in *01RUNNEW*) ;; *) fail "smokes not updated: $edited" ;; esac
 case "$edited" in *"## Verification"*) fail "verification spliced: $edited" ;; esac
 
+# A quick check and CI at the approval (#4367).
+QUICK=$(jq -nc --arg sha "$TESTED" '{step:"quick-check", iteration:0, context:"PASS", markers:["quick_passed"], structured_output: ({mode:"quick", passed:true, head:$sha, checks:[{name:"cargo clippy",status:"pass",summary:""}]} | tojson)}')
+APPROVAL=$(jq -nc --arg sha "$TESTED" '{step:"approval-checks", iteration:0, context:"ran", markers:[], structured_output: ({markers:[], checks_report:"| check | result |", checks_evidence:({head:$sha} | tojson)} | tojson)}')
+RECORDED="## Summary
+
+s
+
+## Verification
+
+The verify step passed at \`$TESTED\`:
+
+- cargo clippy
+
+<!-- conductor:verified-sha $TESTED -->
+<!-- conductor:verified-passed [\"cargo clippy\"] -->"
+
+case_begin "update-pr-smokes: a quick check replaces the record of an older commit (#4367)"
+update "$OLD_VERIFICATION" "$QUICK" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_context_contains "Updated the ## Verification section of PR #7."
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+case "$edited" in *"<!-- conductor:quick-check $TESTED -->"*) ;; *) fail "the quick check is missing: $edited" ;; esac
+case "$edited" in *conductor:verified-*) fail "a verify record is left: $edited" ;; esac
+case "$edited" in *"## Smokes"*01RUNOLD*) ;; *) fail "Smokes touched: $edited" ;; esac
+
+case_begin "update-pr-smokes: the approval's section replaces an older record, never one of the approved commit (#4367)"
+update "$OLD_VERIFICATION" "$APPROVAL" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+edited=$(cat "$GH_DIR/edited.md" 2>/dev/null)
+case "$edited" in *"| check | result |"*"<!-- conductor:quick-check $TESTED -->"*) ;; *) fail "the table is missing: $edited" ;; esac
+update "$RECORDED" "$APPROVAL" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_context_contains "already records that verify passed on ${TESTED:0:7}"
+[ ! -e "$GH_DIR/edited.md" ] || fail "the record was replaced: $(cat "$GH_DIR/edited.md")"
+
 case_begin "update-pr-smokes: a verify without a tested commit leaves ## Verification alone"
 update "$OLD_VERIFICATION" "$NOSMOKE_VERIFY" "PR_BODY_HEAD=$LATER"
 assert_exit 0

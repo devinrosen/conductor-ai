@@ -1392,6 +1392,34 @@ fn acceptance_probe_copy_accepts_dot_names_that_are_not_git() {
     );
 }
 
+// --- after_review (#4367) -----------------------------------------------------------------
+
+#[test]
+fn after_review_is_full_unless_quick_in_either_mode() {
+    assert_eq!(ok("").after_review, AfterReview::Full);
+    assert_eq!(
+        ok("after_review = \"full\"").after_review,
+        AfterReview::Full
+    );
+    for rest in ["crates = [\"a\"]", "[commands]\nbuild = \"make\""] {
+        let c = ok(&format!("after_review = \"quick\"\n{rest}"));
+        assert_eq!(c.after_review, AfterReview::Quick);
+        assert!(c.to_shell().contains("\nVC_AFTER_REVIEW='quick'\n"));
+        assert_eq!(serde_json::to_value(&c).unwrap()["after_review"], "quick");
+    }
+}
+
+#[test]
+fn after_review_rejections() {
+    let msg = "after_review must be \"full\" or \"quick\", got `fast`";
+    rejects("crates = [\"a\"]\nafter_review = \"fast\"", Some(2), msg);
+    rejects(
+        "after_review = true",
+        Some(1),
+        "`after_review` must be a string",
+    );
+}
+
 // --- shell output ------------------------------------------------------------------------
 
 #[test]
@@ -1427,6 +1455,7 @@ VC_CMD_FIX=''
 VC_FIX_RUN_CHECKS='1'
 VC_ACCEPTANCE_PROBE_COPY=''
 VC_TEST_PATTERNS=''
+VC_AFTER_REVIEW='full'
 _VC_CFG_CRATES=''
 _VC_CFG_CRATES_SET='0'
 "

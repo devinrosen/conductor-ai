@@ -100,6 +100,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 repo: root,
             })
         }
+        PipelineCommands::QuickCheck {
+            since,
+            base,
+            repo,
+            config,
+        } => handle_quick_check(&since, base, repo.as_deref(), config.as_deref()),
         PipelineCommands::VerifyResult {
             action,
             stage,
@@ -875,6 +881,7 @@ fn resolve_repo_root(
 /// `<repo>/.conductor/verify.toml`, else `.conductor/verify.toml` under the current
 /// directory. Needs no database and no config. Exit 0, or 1 with the config error on stderr.
 /// A setting that parses but can't do all it says is a `WARNING:` line on stderr (#4115).
+/// `after_review = "quick"` in a repo whose CI can't run the tests instead is an error (#4367).
 pub fn handle_verify_config(
     repo: Option<&Path>,
     file: Option<&Path>,
@@ -892,6 +899,10 @@ pub fn handle_verify_config(
             return Ok(1);
         }
     };
+    if let Some(problem) = pipeline::after_review_problem(&pipeline::repo_root_of(&path), &config) {
+        eprintln!("{problem}");
+        return Ok(1);
+    }
     for w in config.warnings(&path.to_string_lossy()) {
         eprintln!("WARNING: {w}");
     }
@@ -1092,6 +1103,44 @@ fn handle_acceptance_checks(opts: &pipeline::AcceptanceOptions) -> Result<i32> {
         }
         pipeline::AcceptanceOutcome::Error(m) => {
             eprintln!("acceptance-checks: {m}");
+            Ok(1)
+        }
+    }
+}
+
+/// Run the quick check of the change since `since` (#4367) and print the result as one line of
+/// JSON. Exit 0 with a result, 1 when nothing could be decided, 143 when a signal cancelled the
+/// run.
+fn handle_quick_check(
+    since: &str,
+    base: Option<String>,
+    repo: Option<&Path>,
+    config: Option<&Path>,
+) -> Result<i32> {
+    pipeline::verify_run::exec::install_cancel_handlers();
+    let root = verify_root(repo);
+    let (config, config_display) = verify_config_path(&root, config);
+    let opts = pipeline::VerifyOptions {
+        repo: root,
+        config,
+        config_display,
+        base: verify_base(base),
+        stage: None,
+        summary: false,
+        defer: false,
+        compute_places: compute_places(),
+    };
+    match pipeline::run_quick(&opts, since) {
+        pipeline::QuickOutcome::Result(r) => {
+            println!("{}", serde_json::to_string(&r)?);
+            Ok(0)
+        }
+        pipeline::QuickOutcome::Cancelled => {
+            eprintln!("quick-check: cancelled; the commands it started were ended");
+            Ok(143)
+        }
+        pipeline::QuickOutcome::Error(m) => {
+            eprintln!("quick-check: {m}");
             Ok(1)
         }
     }

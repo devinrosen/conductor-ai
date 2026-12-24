@@ -709,6 +709,32 @@ probe_env = { CARGO_TARGET_DIR = "target" }' 'vc_load; echo "rc=$?"; echo "$VC_E
 assert_eq 'rc=1
 .conductor/verify.toml:2: unknown key `probe_env` in [acceptance]' "$STDOUT" "unknown key"
 
+# --- after_review (#4367) -------------------------------------------------------------------
+CI_RAN='mkdir -p .github/workflows; printf "jobs:\n  a:\n    steps:\n      - name: \"ran: cargo fmt\"\n        run: echo\n" > .github/workflows/ci.yml; '
+
+case_begin "after_review: full by default, quick when the file says so and CI says what it ran"
+lc NONE 'VC_AFTER_REVIEW=stale; vc_load; echo "rc=$? $VC_AFTER_REVIEW"; vc_after_review_quick t && echo quick'
+assert_eq "rc=0 full" "$STDOUT" "no file"
+lc 'crates = ["alpha"]' 'vc_load; echo "rc=$? $VC_AFTER_REVIEW"; vc_after_review_quick t && echo quick'
+assert_eq "rc=0 full" "$STDOUT" "no key"
+lc 'after_review = "quick"' "$CI_RAN"'vc_load; echo "rc=$? $VC_AFTER_REVIEW"; vc_after_review_quick t && echo quick'
+assert_eq "rc=0 quick
+quick" "$STDOUT" "quick"
+
+case_begin "after_review = quick is refused where CI can't run the tests instead"
+lc 'after_review = "quick"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"after_review"*"ran: "*) ;; *) fail "no workflow: $STDOUT" ;; esac
+lc 'after_review = "quick"' 'mkdir -p .github/workflows; printf "jobs:\n  a:\n    steps:\n      # name: \"ran: cargo fmt\"\n      - run: echo\n" > .github/workflows/ci.yml; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"after_review"*"ran: "*) ;; *) fail "a comment only: $STDOUT" ;; esac
+lc 'after_review = "quick"' "$CI_RAN"'printf "[ci]\npr_checks = false\n" > .conductor/pipeline.toml; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"pr_checks = false"*) ;; *) fail "no PR checks: $STDOUT" ;; esac
+lc 'after_review = "never"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in "rc=1"*"verify.toml:1: after_review must be"*) ;; *) fail "a bad value: $STDOUT" ;; esac
+
+case_begin "after_review: a file the conductor can't read counts as full"
+lc 'after_reviewed = "quick"' "$CI_RAN"'vc_after_review_quick me 2>&1; echo "rc=$?"'
+case "$STDOUT" in "WARNING: me: after_review can't be read"*"rc=2") ;; *) fail "$STDOUT" ;; esac
+
 # --- the stage runner's keys (#4114): the shell variables stay as they were ----------------
 
 case_begin "vc_load: the stage runner's keys leave the shell variables unchanged"

@@ -40,6 +40,10 @@
 //! and `stage`, `reader` and `timeout` on a `[[test_when]]` entry. An unknown stage or reader
 //! name is an error at its line.
 //!
+//! `after_review` (#4367), mode-neutral: `"full"` (the default) or `"quick"`, what verifies a
+//! review fix and the head a base merge made ([`AfterReview`]). Whether the repo's CI can stand
+//! in for the full tests needs other files, so [`super::after_review`] checks that.
+//!
 //! TOML syntax errors (an unclosed array, a duplicate key or table, an unquoted value) carry
 //! the `toml` crate's message and the line it reports, which for an unclosed array is where
 //! the parser noticed rather than where the array opened.
@@ -301,6 +305,28 @@ impl Default for FixSettings {
     }
 }
 
+/// `after_review` (#4367): what runs on the machine after a review fix and after a base merge.
+/// Mode-neutral, but a repo with `[commands]` gets the full verify after a review fix anyway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterReview {
+    /// The full verify, as after any change.
+    #[default]
+    Full,
+    /// A quick check, and the full tests in CI. The machine runs what CI's report lacks before
+    /// the review's approval and before the merge.
+    Quick,
+}
+
+impl AfterReview {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AfterReview::Full => "full",
+            AfterReview::Quick => "quick",
+        }
+    }
+}
+
 /// `[acceptance]` (#4194): settings of the verify-acceptance agent. Mode-neutral: it works
 /// with and without `[commands]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -390,6 +416,7 @@ pub struct VerifyConfig {
     pub stages: StageSettings,
     pub flaky: FlakySettings,
     pub output: OutputSettings,
+    pub after_review: AfterReview,
 }
 
 impl Default for VerifyConfig {
@@ -414,6 +441,7 @@ impl Default for VerifyConfig {
             stages: StageSettings::default(),
             flaky: FlakySettings::default(),
             output: OutputSettings::default(),
+            after_review: AfterReview::default(),
         }
     }
 }
@@ -500,6 +528,7 @@ impl VerifyConfig {
     /// variable: verify.sh reads the entries, already matched, from `verify-plan`.
     /// `VC_TEST_PATTERNS` lists `[[test_pattern]]` as `path<TAB>pattern` lines, one per glob.
     /// `VC_ACCEPTANCE_PROBE_COPY` lists `[acceptance] probe_copy`, one path per line.
+    /// `VC_AFTER_REVIEW` is `full` or `quick`.
     pub fn to_shell(&self) -> String {
         let flag = |b: bool| String::from(if b { "1" } else { "0" });
         let pairs = |lists: &[KeyList]| {
@@ -583,6 +612,7 @@ impl VerifyConfig {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            ("VC_AFTER_REVIEW", self.after_review.as_str().to_string()),
             (
                 "_VC_CFG_CRATES",
                 self.crates.as_deref().unwrap_or_default().join("\n"),
@@ -903,6 +933,18 @@ impl Builder<'_> {
                 } else {
                     self.cfg.clippy_args = values;
                 }
+            }
+            "after_review" => {
+                self.cfg.after_review = match self.scalar("top", &name, value, at)?.as_str() {
+                    "full" => AfterReview::Full,
+                    "quick" => AfterReview::Quick,
+                    other => {
+                        return Err(self.src.err_at(
+                            at,
+                            format!("after_review must be \"full\" or \"quick\", got `{other}`"),
+                        ))
+                    }
+                };
             }
             "test_when" => self.test_when(value, at)?,
             "test_pattern" => self.test_pattern(value, at)?,
