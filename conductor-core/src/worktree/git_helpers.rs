@@ -1081,6 +1081,12 @@ pub(crate) fn skip_for_live_run(
 /// Both operations are best-effort: failures are logged but not propagated because the
 /// worktree or branch may already be gone (e.g. manually removed).
 /// `derived_data` is as in [`remove_worktree_dir`].
+/// Run `git worktree prune` on a repo, best-effort: it only drops records of worktrees whose
+/// folders are gone, so a failure changes nothing a later pass can't redo.
+pub(super) fn prune_worktrees(repo_path: &str) {
+    let _ = git_in(repo_path).args(["worktree", "prune"]).output();
+}
+
 pub(super) fn remove_git_artifacts(
     repo_path: &str,
     worktree_path: &str,

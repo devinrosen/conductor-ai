@@ -1645,6 +1645,7 @@ impl<'a> WorktreeManager<'a> {
         )?;
 
         let mut reaped = 0;
+        let mut pruned_repos = std::collections::HashSet::new();
 
         for WorktreeWithRepo {
             wt,
@@ -1683,7 +1684,7 @@ impl<'a> WorktreeManager<'a> {
                 &wt.branch,
                 self.derived_data.as_deref(),
             );
-            let _ = git_in(repo_path).args(["worktree", "prune"]).output();
+            pruned_repos.insert(repo_path.as_str());
             drop(lock);
             // Deduped per worktree: a no-op when the removal was already announced.
             self.fire_removed(
@@ -1699,6 +1700,10 @@ impl<'a> WorktreeManager<'a> {
             }
 
             reaped += 1;
+        }
+
+        for repo_path in pruned_repos {
+            prune_worktrees(repo_path);
         }
 
         if let Some(dir) = &self.derived_data {

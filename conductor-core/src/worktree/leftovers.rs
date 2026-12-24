@@ -181,6 +181,7 @@ impl WorktreeManager<'_> {
         );
         let mut detail = None;
         let mut scan = None;
+        let mut known_change = None;
         let (reason, pr) = if let Some(merged) = merged {
             detail = local_work_at_risk(repo_path, &wt.path, &wt.branch, &merged.head_oid);
             if detail.is_none() {
@@ -205,6 +206,7 @@ impl WorktreeManager<'_> {
             let idle = |last: Option<DateTime<Utc>>| last.is_some_and(|last| last <= since);
             // The files are looked at only when nothing else shows a change.
             let known = self.last_known_change(row)?;
+            known_change = Some(known);
             if !idle(known) {
                 return Ok(None);
             }
@@ -219,7 +221,11 @@ impl WorktreeManager<'_> {
         };
 
         let scan = scan.unwrap_or_else(|| scan_folder(Path::new(&wt.path)));
-        let last_changed = self.last_known_change(row)?.max(scan.newest_file);
+        let known_change = match known_change {
+            Some(known) => known,
+            None => self.last_known_change(row)?,
+        };
+        let last_changed = known_change.max(scan.newest_file);
         Ok(Some(Leftover {
             repo: row.repo_slug.clone(),
             worktree: wt.slug.clone(),

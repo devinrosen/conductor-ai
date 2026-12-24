@@ -11,9 +11,8 @@ use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
-use crate::git::git_in;
 
-use super::git_helpers::{remove_git_artifacts, skip_for_live_run, skip_for_local_work};
+use super::git_helpers::{prune_worktrees, remove_git_artifacts, skip_for_live_run, skip_for_local_work};
 use super::types::WorktreeWithRepo;
 use super::WorktreeStatus;
 
@@ -154,6 +153,6 @@ pub(crate) fn remove_merged_worktree(
     );
     remove_git_artifacts(repo_path, &wt.path, &wt.branch, derived_data);
     // Under the lock too: it can race with another process's `git worktree remove`.
-    let _ = git_in(repo_path).args(["worktree", "prune"]).output();
+    prune_worktrees(repo_path);
     Ok(MergedWorktreeCleanup::Cleaned)
 }
