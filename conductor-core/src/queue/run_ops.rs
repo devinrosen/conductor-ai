@@ -252,6 +252,10 @@ pub fn resume_run(
                 ConductorError::Workflow(why).into()
             })
         }
+        Ok(_) => Err(ConductorError::Workflow(format!(
+            "the resume of run {run_id} ended in a way this conductor doesn't know"
+        ))
+        .into()),
         Err(OpError::Refused(refusal)) => Err(in_our_words(conn, run_id, options, refusal)),
         Err(OpError::Failed(source)) => Err(match source.downcast::<ResumeError>() {
             Ok(error) => *error,
