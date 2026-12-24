@@ -344,7 +344,7 @@ pub mod server {
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::conductor_cmd;
+    use super::{apply_fixed_env, conductor_cmd};
 
     /// How long a server may take to refuse a start, or to answer after one.
     pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -362,22 +362,31 @@ pub mod server {
     /// Start `conductor server run` in `home`, with a config that doesn't ask Tailscale for host
     /// names. Returns it and its port, once it listens.
     pub fn start_server(home: &Path) -> (Running, u16) {
-        std::fs::write(
-            home.join("config.toml"),
-            "[server]\ntailscale_hosts = false\n",
-        )
-        .unwrap();
+        let config = "[server]\ntailscale_hosts = false\n";
+        start_server_with(home, config, &[], Stdio::null())
+    }
+
+    /// [`start_server`] with the content `config` of `config.toml`, the folders `extra_path` first
+    /// on `PATH`, and its log, which goes to stdout, in `stdout`.
+    pub fn start_server_with(
+        home: &Path,
+        config: &str,
+        extra_path: &[&Path],
+        stdout: Stdio,
+    ) -> (Running, u16) {
+        std::fs::write(home.join("config.toml"), config).unwrap();
         // Free when asked; the server binds it a moment later.
         let port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let child = conductor_cmd(home)
+        let mut cmd = conductor_cmd(home);
+        let child = apply_fixed_env(&mut cmd, home, extra_path)
             .args(["server", "run"])
             .env("CONDUCTOR_PORT", port.to_string())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::inherit())
             .spawn()
             .expect("start conductor server run");

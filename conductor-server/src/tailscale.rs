@@ -3,8 +3,9 @@
 //! host names the server answers under, beside `[server] hosts`. `[server] tailscale_hosts = false`
 //! turns that off.
 //!
-//! A missing, failing, hung or unparseable `tailscale` adds nothing and writes one info line: the
-//! server still starts.
+//! A missing, failing or hung `tailscale` adds nothing and writes one info line. One that prints
+//! something else than a status adds nothing and writes a warning with the start of what it printed:
+//! the names it gave before are then refused. The server starts in every case.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The CLI inside the macOS app, which doesn't put `tailscale` on `PATH`.
 const MACOS_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+/// How many characters of an answer that isn't a status the log shows.
+const SHOWN_CHARS: usize = 200;
 
 #[derive(Deserialize)]
 struct Status {
@@ -58,12 +62,32 @@ fn parse_status(json: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-/// This machine's Tailscale names, from `program status --json`. Empty, with one info line that
-/// says why, when the program can't run, fails, prints something else or takes too long.
+/// What a `tailscale` that gave no status printed instead, for the log: the start of its stdout, or
+/// of its stderr when stdout is blank, on one line.
+fn printed_instead(stdout: &[u8], stderr: &[u8]) -> String {
+    let text = [stdout, stderr]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_string())
+        .find(|text| !text.is_empty());
+    match text {
+        Some(text) => {
+            let start: String = text.chars().take(SHOWN_CHARS).collect();
+            format!("printed no status, but {start:?}")
+        }
+        None => "printed nothing".to_string(),
+    }
+}
+
+/// This machine's Tailscale names, from `program status --json`. Empty, with one log line that says
+/// why, when the program can't run, fails or takes too long (info), or prints something else (a
+/// warning).
 pub async fn tailscale_hosts(program: &Path) -> Vec<String> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(["status", "--json"])
+        // The binary of the macOS app is both the app and the CLI. Without a terminal's
+        // environment, as under launchd, it acts as the app unless this is set.
+        .env("TAILSCALE_BE_CLI", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let shown = program.display();
@@ -91,7 +115,10 @@ pub async fn tailscale_hosts(program: &Path) -> Vec<String> {
     match parse_status(&output.stdout) {
         Some(names) => names,
         None => {
-            tracing::info!("No Tailscale host names: `{shown} status --json` printed no status");
+            tracing::warn!(
+                "No Tailscale host names: `{shown} status --json` {}",
+                printed_instead(&output.stdout, &output.stderr)
+            );
             Vec::new()
         }
     }
@@ -166,6 +193,20 @@ mod tests {
         assert!(parse_status(br#"{"Self": {"TailscaleIPs": ["nope"]}}"#).is_none());
     }
 
+    #[test]
+    fn an_answer_that_is_no_status_is_shown_by_its_start() {
+        let long = "é".repeat(SHOWN_CHARS + 1);
+        assert_eq!(
+            printed_instead(long.as_bytes(), b"unused"),
+            format!("printed no status, but \"{}\"", "é".repeat(SHOWN_CHARS))
+        );
+        assert_eq!(
+            printed_instead(b" \n", b"The GUI\nfailed\n"),
+            r#"printed no status, but "The GUI\nfailed""#
+        );
+        assert_eq!(printed_instead(b"", b"\n"), "printed nothing");
+    }
+
     #[cfg(unix)]
     mod stubs {
         use super::*;
@@ -191,6 +232,19 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let program = stub(dir.path(), &format!("cat <<'EOF'\n{STATUS}\nEOF"));
             assert_eq!(tailscale_hosts(&program).await, NAMES);
+        }
+
+        /// The macOS app's binary: the CLI only when it is told so.
+        #[tokio::test]
+        async fn tailscale_is_told_to_act_as_the_cli() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                "if [ \"$TAILSCALE_BE_CLI\" != 1 ]; then\n\
+                 echo 'The Tailscale GUI failed to start'; exit 0\nfi\ncat <<'EOF'\n{STATUS}\nEOF"
+            );
+            let program = stub(dir.path(), &script);
+            assert_eq!(tailscale_hosts(&program).await, NAMES);
+            assert_eq!(accepted_hosts(&server(&[], true), &program).await, NAMES);
         }
 
         #[tokio::test]

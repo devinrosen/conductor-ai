@@ -6,6 +6,7 @@
       "check": null,
       "delayed_step": null,
       "id": "<item gamma#1>",
+      "ignored": false,
       "merge_run_id": null,
       "parked_from": null,
       "parked_reason": null,
@@ -30,6 +31,7 @@
       "check": null,
       "delayed_step": null,
       "id": "<item gamma#2>",
+      "ignored": false,
       "merge_run_id": null,
       "parked_from": null,
       "parked_reason": null,
@@ -57,6 +59,7 @@
       "workflow_run_id": null
     }
   ],
+  "nothing_to_ignore": [],
   "outcome": "runner_gone",
   "remaining": 2,
   "repos": [

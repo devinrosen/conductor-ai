@@ -1,8 +1,8 @@
-//! What the service gets from the environment of `conductor server install`: a `PATH` with the
-//! tools the server runs, and `CONDUCTOR_HOME`. Everything else stays out, and what the user may
-//! have expected to be stored gives a warning.
+//! The environment of the service: a `PATH` with the tools the server runs, and the
+//! `CONDUCTOR_HOME` of `conductor server install`. The `PATH` is the given one, that of the
+//! replaced agent or a fixed list; the caller's only fills in for a tool found nowhere else.
+//! Everything else stays out, and what the user may have expected to be stored gives a warning.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -25,11 +25,13 @@ const STANDARD_DIRS: [&str; 6] = [
 ];
 
 /// The options of `conductor server install`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub host: Option<IpAddr>,
     pub port: Option<u16>,
     pub allow_plain_http: bool,
+    /// The `PATH` to store as it is.
+    pub path: Option<String>,
 }
 
 /// Reads one environment variable; `None` when it is unset.
@@ -64,18 +66,39 @@ impl Caller {
     }
 
     /// The service to install, and the warnings about what isn't stored or wasn't found.
-    pub fn spec(&self, options: InstallOptions) -> Result<(ServiceSpec, Vec<String>)> {
+    /// `replaced_path` is the `PATH` of the agent it replaces ([`super::Service::installed_path`]).
+    pub fn spec(
+        &self,
+        options: InstallOptions,
+        replaced_path: Option<&str>,
+    ) -> Result<(ServiceSpec, Vec<String>)> {
         let program = self.program();
-        let (path, missing) = self.service_path(&program);
-        let mut warnings: Vec<String> = missing
-            .into_iter()
-            .map(|tool| {
-                format!(
-                    "can't find `{tool}`, which the server needs: install it, then run \
-                     `conductor server install` again to store its folder"
-                )
-            })
-            .collect();
+        let (path, mut warnings) = match options.path {
+            Some(path) => {
+                let dirs = entries(&path);
+                let warnings: Vec<String> = TOOLS
+                    .into_iter()
+                    .filter(|tool| !has_tool(&dirs, tool))
+                    .map(|tool| {
+                        format!("the given `--path` has no `{tool}`, which the server needs")
+                    })
+                    .collect();
+                (path, warnings)
+            }
+            None => {
+                let (path, missing) = self.service_path(&program, replaced_path);
+                let warnings = missing
+                    .into_iter()
+                    .map(|tool| {
+                        format!(
+                            "can't find `{tool}`, which the server needs: install it, then run \
+                             `conductor server install` again to store its folder"
+                        )
+                    })
+                    .collect();
+                (path, warnings)
+            }
+        };
         warnings.extend(self.warnings_for_unstored_variables());
         let conductor_home = match self.var("CONDUCTOR_HOME") {
             Some(home) => Some(std::path::absolute(&home).map_err(|e| {
@@ -117,29 +140,39 @@ impl Caller {
         }
     }
 
-    /// The `PATH` to store, and the [`TOOLS`] that aren't on it. The caller's folders come first
-    /// and in their order, so the service finds the same programs as the caller's shell.
-    fn service_path(&self, program: &Path) -> (String, Vec<&'static str>) {
-        let callers = self.var("PATH").unwrap_or_default();
-        let mut seen = HashSet::new();
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(&callers)
-            .chain(program.parent().map(Path::to_path_buf))
-            .chain(self.standard_dirs.iter().cloned())
-            .filter(|dir| storable(dir) && seen.insert(dir.clone()))
-            .collect();
-        let local = self.home.join(".local").join("bin");
-        let mut missing = Vec::new();
-        for tool in TOOLS {
-            if dirs.iter().any(|dir| is_executable(&dir.join(tool))) {
-                continue;
+    /// The `PATH` to store when none is given, and the [`TOOLS`] that aren't on it. It starts from
+    /// `replaced`, the `PATH` of the agent being replaced, unchanged, or else from a fixed list.
+    ///
+    /// The caller can be an agent's session, whose `PATH` isn't the person's: its folders can be
+    /// gone later or hold wrappers meant for that session. So a folder of the caller is added only
+    /// for a tool that is found nowhere else.
+    fn service_path(&self, program: &Path, replaced: Option<&str>) -> (String, Vec<&'static str>) {
+        let mut dirs = replaced.map_or_else(Vec::new, entries);
+        if let Some(dir) = program.parent() {
+            add_dir(&mut dirs, dir);
+        }
+        if replaced.is_none() {
+            // Also those that don't exist yet: a tool installed there later is then found.
+            for dir in [".local/bin", ".cargo/bin"] {
+                add_dir(&mut dirs, &self.home.join(dir));
             }
-            if storable(&local) && is_executable(&local.join(tool)) {
-                dirs.push(local.clone());
-            } else {
-                missing.push(tool);
+            for dir in &self.standard_dirs {
+                add_dir(&mut dirs, dir);
             }
         }
-        let dirs: Vec<&str> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
+        let callers = self.var("PATH").unwrap_or_default();
+        let mut missing = Vec::new();
+        for tool in TOOLS {
+            if has_tool(&dirs, tool) {
+                continue;
+            }
+            let found = std::env::split_paths(&callers)
+                .find(|dir| path_entry(dir).is_some() && is_executable(&dir.join(tool)));
+            match found {
+                Some(dir) => add_dir(&mut dirs, &dir),
+                None => missing.push(tool),
+            }
+        }
         (dirs.join(":"), missing)
     }
 
@@ -170,9 +203,32 @@ impl Caller {
     }
 }
 
-/// Whether `dir` is a folder that a `PATH` in a property list can hold.
-fn storable(dir: &Path) -> bool {
-    dir.is_absolute() && dir.to_str().is_some_and(|d| !d.contains(':')) && dir.is_dir()
+/// The entries of `path`, which `join(":")` turns back into the same text.
+fn entries(path: &str) -> Vec<String> {
+    path.split(':').map(str::to_string).collect()
+}
+
+/// `dir` as an entry of a `PATH` in a property list; `None` when that can't hold it.
+fn path_entry(dir: &Path) -> Option<&str> {
+    dir.to_str()
+        .filter(|entry| dir.is_absolute() && !entry.contains(':'))
+}
+
+/// Add `dir` at the end of `dirs`, unless it is there or can't be stored.
+fn add_dir(dirs: &mut Vec<String>, dir: &Path) {
+    if let Some(entry) = path_entry(dir) {
+        if !dirs.iter().any(|there| Path::new(there) == dir) {
+            dirs.push(entry.to_string());
+        }
+    }
+}
+
+/// Whether one of `dirs` has the program `tool`. A relative folder doesn't count: the service has
+/// another working folder than the caller.
+fn has_tool(dirs: &[String], tool: &str) -> bool {
+    dirs.iter()
+        .map(Path::new)
+        .any(|dir| dir.is_absolute() && is_executable(&dir.join(tool)))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -210,7 +266,7 @@ pub(super) mod tests {
         }
     }
 
-    fn tool(dir: &Path, name: &str) {
+    pub(crate) fn tool(dir: &Path, name: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
@@ -223,21 +279,59 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_path_keeps_the_callers_order_and_drops_what_launchd_cant_use() {
+    fn a_new_agent_gets_the_fixed_list_without_repeats() {
         let home = tempfile::tempdir().unwrap();
-        let (a, b) = (home.path().join("a"), home.path().join("b"));
-        let standard = home.path().join("standard");
-        for name in ["gh", "git"] {
-            tool(&b, name);
-        }
-        tool(&a, "claude");
-        tool(&standard, "tmux");
-        let gone = home.path().join("gone");
-        let path = [str(&b), "relative/bin", str(&gone), str(&a), str(&b), ""].join(":");
+        let (local, cargo) = (
+            home.path().join(".local/bin"),
+            home.path().join(".cargo/bin"),
+        );
+        let mut caller = caller(home.path(), &[]);
+        caller.standard_dirs = STANDARD_DIRS.iter().map(PathBuf::from).collect();
+        let standard = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        let (stored, _) = caller.service_path(Path::new("/x/conductor"), None);
+        assert_eq!(stored, ["/x", str(&local), str(&cargo), standard].join(":"));
+        let (stored, _) = caller.service_path(&cargo.join("conductor"), None);
+        assert_eq!(stored, [str(&cargo), str(&local), standard].join(":"));
+    }
+
+    #[test]
+    fn a_new_agent_takes_only_the_callers_folders_it_needs() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = |name: &str| home.path().join(name);
+        let (session, unused, a, b) = (dir("session"), dir("unused"), dir("a"), dir("b"));
+        let standard = dir("standard");
+        // The session wraps a tool that a standard folder has.
+        tool(&session, "git");
+        tool(&standard, "git");
+        tool(&unused, "other");
+        tool(&a, "gh");
+        tool(&b, "claude");
+        tool(&b, "tmux");
+        let gone = dir("gone");
+        let path = [
+            str(&session),
+            "relative/bin",
+            str(&gone),
+            str(&unused),
+            str(&a),
+            str(&b),
+            str(&a),
+            "",
+        ]
+        .join(":");
         let mut caller = caller(home.path(), &[("PATH", &path)]);
-        caller.standard_dirs = vec![a.clone(), standard.clone()];
-        let (stored, missing) = caller.service_path(Path::new("/nowhere/conductor"));
-        assert_eq!(stored, [str(&b), str(&a), str(&standard)].join(":"));
+        caller.standard_dirs = vec![standard.clone()];
+        let (stored, missing) = caller.service_path(Path::new("/x/conductor"), None);
+        let (local, cargo) = (dir(".local/bin"), dir(".cargo/bin"));
+        let expected = [
+            "/x",
+            str(&local),
+            str(&cargo),
+            str(&standard),
+            str(&a),
+            str(&b),
+        ];
+        assert_eq!(stored, expected.join(":"));
         assert!(missing.is_empty(), "{missing:?}");
     }
 
@@ -252,8 +346,13 @@ pub(super) mod tests {
         tool(&local, "claude");
         tool(&local, "tmux");
         let caller = caller(home.path(), &[("PATH", str(&bin))]);
-        let (spec, warnings) = caller.spec(InstallOptions::default()).unwrap();
-        assert_eq!(spec.path, [str(&bin), str(&local)].join(":"));
+        let (spec, warnings) = caller.spec(InstallOptions::default(), None).unwrap();
+        let program = home.path().join("checkout/target/debug");
+        let cargo = home.path().join(".cargo/bin");
+        assert_eq!(
+            spec.path,
+            [str(&program), str(&local), str(&cargo), str(&bin)].join(":")
+        );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`gh`"), "{warnings:?}");
     }
@@ -305,7 +404,7 @@ pub(super) mod tests {
         let home = tempfile::tempdir().unwrap();
         let spec = |value: &str| {
             let caller = caller(home.path(), &[("CONDUCTOR_HOME", value)]);
-            caller.spec(InstallOptions::default()).unwrap().0
+            caller.spec(InstallOptions::default(), None).unwrap().0
         };
         assert_eq!(spec("").conductor_home, None);
         assert_eq!(spec("/x/home").conductor_home, Some("/x/home".into()));

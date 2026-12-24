@@ -43,8 +43,8 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue pool assign <workflow> <pool>` and `conductor queue pool unassign <workflow>`
   choose the pool that a workflow's runs use (see
   [Which workflows use which pool](#which-workflows-use-which-pool)).
-- `conductor queue pool run <pool> [--max-wait <duration>] -- <command…>` runs a command with a place
-  in a pool, from a step, an agent's tool call, a merge or a terminal (see
+- `conductor queue pool run <pool> [--max-wait <duration>] [--label <text>] -- <command…>` runs a
+  command with a place in a pool, from a step, an agent's tool call, a merge or a terminal (see
   [A pool place around a command](#a-pool-place-around-a-command)).
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, the queue
   pause, the pool sizes set live, a ticket-run
@@ -497,11 +497,12 @@ account for every running ticket (#4189):
 
 ## Waiting for the queue
 
-`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--json]` blocks until something
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--exit-on <events>] [--ignore <ticket>]... [--json]` blocks until something
 happens that a person or session should know about. It makes no `gh` calls and doesn't change the
 items; the one thing it writes is which [slow and stalled steps](#slow-and-stalled-steps) it has
-reported. It returns `gate_waiting` or `parked` for exactly the items whose
-`needs_person` is true in `queue status --json`, so an answered gate never makes it return.
+reported. Unless `--ignore` leaves some out, it returns `gate_waiting` or `parked` for exactly the
+items whose `needs_person` is true in `queue status --json`, so an answered gate never makes it
+return.
 
 | Exit | `outcome` | Returned when |
 |---|---|---|
@@ -521,7 +522,8 @@ such as an unknown repo.
   run, then a stalled step, then a slow one, then the runner, then the timeout. `items` lists all of
   the first three either way, each with its own `cause`, and the stalled items before the slow ones.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
-  run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
+  run), the `runner` object of `queue status`, `items` and `nothing_to_ignore` (see `--ignore`).
+  Each item has `ignored`, `cause` (`gate`,
   `parked`, `not_ready`, `dependency`, `left_to_run`, `paused`, `stalled` or `slow`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
@@ -539,6 +541,25 @@ such as an unknown repo.
   counted as reported, so its report stays for the next watcher that asks for it. Leaving out
   `stalled` hides a stalled step altogether: it isn't reported as slow instead. Leaving out `done`
   with no `--timeout` waits forever once the queue is empty.
+- **`--ignore <ticket>`** (#4302, repeat for more tickets) is for an item that waits for its owner
+  while the rest of the queue goes on. It takes the ticket forms `queue retry` takes.
+  - It ignores what the item needs a person for when the wait starts, not the item: its open gate
+    (by `step_id`), its failure, sign-off or already-fixed finding, or its ready-check hold. That
+    alone doesn't end the wait. Another gate ends it, also one that opens beside the ignored one,
+    and so does a failure after the item ran again, or a hold by a later check. Moving the item or
+    marking it with `queue fixing` doesn't make its failure a new one.
+  - Every outcome, a timeout included, lists the ignored items that still wait after its own items,
+    with their usual `cause` and `ignored: true`. The text puts them under `ignored, still waiting
+    for a person:`.
+  - They don't count in `remaining` or for `runner_gone`: when nothing else is left to run, the wait
+    returns `nothing_to_run`. Tickets that are `pending` behind an ignored item at a gate are left
+    to run as usual, so the wait goes on for them.
+  - An item that needed nobody when the wait started is accepted, and named in
+    `nothing_to_ignore` (the owner may have answered in the meantime). Nothing is ignored for it.
+  - A slow or stalled step of an ignored item still ends the wait.
+  - A ticket that isn't queued, or not in the repos of `--repo`, is an error.
+  - Nothing is stored. The item keeps `needs_person` and stays in every client's list, and other
+    waits still return for it.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -546,7 +567,8 @@ such as an unknown repo.
   from answering another repo's gate.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
   Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
-  `--after`, or marking it as being fixed, also stops it from making the wait return.
+  `--after`, or marking it as being fixed, also stops it from making the wait return. When it stays
+  with its owner, pass `--ignore`: a `queue fixing` mark would say that nobody is needed.
 - **A settling item counts as left to run** (a ticket edited while its ready check ran; see
   [Checking tickets before they start](#checking-tickets-before-they-start)). It needs no person,
   so the wait doesn't return `parked` for it, nor `nothing_to_run`: the runner checks it again
@@ -569,11 +591,11 @@ such as an unknown repo.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
-The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`) returns the same JSON.
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`, `exit_on`, `ignore`) returns the same JSON.
 The plugin's `/conductor-queue-watch` skill is the loop a Claude session runs around it: one wait in
 the background, the action for each outcome and cause, a short report, then the next wait.
 `exit_on` takes the events `--exit-on` does, as an array or comma-separated, and an unknown name
-is an error. Its timeout
+is an error. `ignore` takes the tickets `--ignore` does, in the same two forms. Its timeout
 default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ### Slow and stalled steps
@@ -902,6 +924,7 @@ until live engines had time to renew theirs, whatever wakes it. Then, at each po
    | failed | failed with `failed at <step>: <its error>`, with a notification |
    | cancelled, or deleted | failed with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
+   | failed on a usage limit, and a person cancelled its wait (#4361) | failed with `failed at <step>: <its error>`, with a notification; `queue retry --from-step` [resumes it](#resuming-a-queue-items-run) |
 
    So an item is `gated` only while its run, or a run it called, has a gate a person hasn't
    answered. The poll after an approval, or a rejection that starts another round, makes it
@@ -1049,7 +1072,22 @@ It waits in line, runs the command, gives the place back and exits with the comm
 - **Who sees it.** `queue pool list` and `/api/pools` list the command as a holder or waiter:
   `ui-test.sh (alpha#41, ticket-to-pr at implement)`, or `ui-test.sh (pid 4242)` outside
   a run. `queue status` prints a line for each, and its JSON has them in `runner.pool_processes`
-  (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its arguments, so a secret in them doesn't show.
+  (`pool`, `label`, `has_place`, `since`). The label shows the program's name and none of its
+  arguments, so a secret in them doesn't show.
+- **What it is for** (#4385). `--label "Test the parser"` goes in front, and the program's name moves
+  into the brackets. Without it, a command started outside a run in a worktree that conductor has
+  registered shows `<repo>/<worktree>` there. When the worktree can't be looked up, the command runs
+  with the plain label.
+
+  | Started | Without `--label` | With `--label "Test the parser"` |
+  |---|---|---|
+  | Outside a run, in a registered worktree | `my-repo/fix-12-parser (bash, pid 8945)` | `Test the parser (bash, pid 8945)` |
+  | Outside a run, anywhere else | `bash (pid 8945)` | `Test the parser (bash, pid 8945)` |
+  | Inside a run | `ui-test.sh (alpha#41, ticket-to-pr at implement)` | `Test the parser (ui-test.sh, alpha#41, ticket-to-pr at implement)` |
+
+  Everyone who can see the pool list sees the label, so **don't put a secret in it**. Control
+  characters become spaces, spaces around it are dropped, and it is cut to 80 characters with `…`. An
+  empty label, or one of only spaces, is refused before the command waits or runs.
 
 Know these limits:
 
@@ -1226,7 +1264,24 @@ it, or a child run of it, is the same as `conductor queue retry <ticket>` with a
   the step given or else the one that failed. Without a runner it waits until one starts.
 - **Otherwise it is refused,** and so is a model, `--restart` or `--force`. The refusal names the
   item. `conductor queue status` shows what it waits for, and `conductor queue retry` what it offers.
-- **A run that waits for a usage reset** can't be resumed early by hand while its item isn't failed.
+- **A run that waits for a usage reset** leaves its item `running`, so it is refused too. The refusal
+  gives the reset time, whether the run resumes by itself, and the commands below with the run and
+  the ticket filled in.
+
+**To resume such a run early,** for example after switching accounts (#4361):
+
+1. `conductor workflow cancel <run>` ends the wait. The item's ticket run stays `failed`, at the step
+   that hit the limit. (Any other run that waits for a reset ends `cancelled`.)
+2. At the queue runner's next poll the item becomes failed, and offers a resume from that step.
+3. `conductor queue retry <ticket> --from-step <step>` resumes the run there and keeps the finished
+   steps. Without `--from-step` the ticket starts over.
+
+- **A merge runs again instead.** A failed `prepare-merge`, `merge-prepared` or `verify-and-merge` run
+  is never resumed. The cancel ends it `cancelled`, the item fails in the merge, and
+  `conductor queue retry <ticket>`, without a step, starts a new merge run.
+- **The resume still passes the usage check.** While the last reading shows a full window, the runner
+  holds it. `conductor queue run` clears a hold, so that it is checked again
+  ([Admission holds](#admission-holds)).
 
 ## After a restart
 
@@ -1802,7 +1857,8 @@ agent round nobody asked for.
 **From the app.** `POST /api/queue/{item_id}/retry` of the API server does the same retries. It takes
 an entry's `option`, or without one does the recommended retry, and refuses one that no longer
 applies ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only
-records the retry: the runner, which has to be running on the Mac, starts it. `POST
+records the retry: the runner, which has to be running on the Mac, starts it. The answer's `message`
+says what happens, in the words of `conductor queue retry`. `POST
 /api/queue/{item_id}/close-as-fixed` closes the issue and the item at once.
 
 ### A transient GitHub error
@@ -2161,6 +2217,11 @@ run failed and recording the reset time (a failure with a usage-limit message an
 that ended less than 30 seconds ago still counts as pending), and the moment the waiter hands
 the run to the resume (the waiter's pid stays on the run until the resume marks it `running`
 again).
+
+Without a waiter nothing resumes the run by itself, and its item stays `running` (or `merging`): with
+`[usage] auto_resume` off (the default), after `auto_resume_max` resumes, or once the waiter gave up.
+[Resuming a queue item's run](#resuming-a-queue-items-run) says how to go on then, or before the
+reset.
 
 ## Upgrading from 0.34
 

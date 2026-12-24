@@ -306,6 +306,7 @@ fn not_started(item: &QueueItem) -> Result<Place> {
                     item.resume_from_step.as_deref(),
                     item.workflow_run_id.as_deref(),
                 )),
+                phase: None,
                 since: time(&item.id, "updated_at", &item.updated_at)?,
             }),
             ..Place::at(waiting(action_phase(after.action, item)))

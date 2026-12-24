@@ -6046,6 +6046,25 @@ fn queue_wait_exit_codes_and_json() {
         .stderr(predicate::str::contains("unknown event `bogus`"))
         .stderr(predicate::str::contains("runner-gone"));
 
+    // `--ignore` leaves out what an item waits for now (#4302).
+    let ignore = |ticket: &str| {
+        let mut cmd = conductor_cmd(home.path());
+        cmd.args(["queue", "wait", "--json", "--timeout", "0"])
+            .args(["--ignore", ticket]);
+        cmd
+    };
+    let out = ignore("alpha#901").assert().code(2).get_output().clone();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["outcome"], "timeout");
+    assert_eq!(json["remaining"], 1);
+    assert_eq!(json["items"][0]["ticket"], "901");
+    assert_eq!(json["items"][0]["cause"], "gate");
+    assert_eq!(json["items"][0]["ignored"], true);
+    ignore("alpha#1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no queue item matches 'alpha#1'"));
+
     // beta has no items, whatever alpha's do.
     let json = wait("beta", 0);
     assert_eq!(json["outcome"], "nothing_to_run");

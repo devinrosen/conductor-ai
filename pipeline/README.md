@@ -706,7 +706,9 @@ exec conductor queue pool run simulator -- xcodebuild test -scheme App "$@"
   who has the place. `--max-wait 10m` gives up with exit code 75.
 - **Tell agents to start such a script in the background and to follow its output.** The wait can last
   longer than a tool call may, and the call's end would end the command.
-- **The arguments don't show.** `conductor queue pool list` names the program only.
+- **The arguments don't show.** `conductor queue pool list` shows the program's name and its run. Say
+  what the command is for with `--label "UI tests"` (conductor 0.45.0 or later), which everyone who sees
+  the list can read. Outside a run, a command without a label shows its worktree.
 - It needs **conductor 0.42.0** or later. No base script calls it.
 - More, with every exit code and limit:
   [docs/queue.md](../docs/queue.md#a-pool-place-around-a-command).
