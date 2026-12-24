@@ -707,10 +707,10 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
             &src,
             "unless acceptance-checks.suites_failed { if acceptance-checks.device_checks_left { script merged-suites {",
         );
-        let proof = pos(
-            &src,
-            "unless merged-suites.suites_failed { script check-proof {",
-        );
+        // A comment sits between the `unless` and the step, so look for each apart.
+        let proof_guard = pos(&src, "unless merged-suites.suites_failed {");
+        let proof = pos(&src, "script check-proof {");
+        assert!(proof_guard < proof);
         let acceptance = pos(
             &src,
             "unless check-proof.suites_failed { call verify-acceptance {",

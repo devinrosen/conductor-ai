@@ -150,7 +150,7 @@ REPORT=$(jq -r "${CRITERIA_JQ_DEFS}"'
   def text: crit_line(1000);
   def code: "`" + (crit_line(300) | gsub("`"; "\u0027")) + "`";
   def numbers: map("#\(.)") | join(", ");
-  def label: {not_run: "not run"}[.] // .;
+  def state_label: {not_run: "not run"}[.] // .;
   ([ (.unread[] | "- Issue #\(.) could not be read. Read it yourself and compare its criteria with the list."),
      (.no_checklist[] | "- Issue #\(.) has no checklist under an \"Acceptance\" heading, so its criteria were not compared with the list. Take them from the issue yourself."),
      (.absent[] | "- Not in the list, or worded differently there (issue #\(.issue)): " + (.text | text)),
@@ -165,7 +165,7 @@ REPORT=$(jq -r "${CRITERIA_JQ_DEFS}"'
     + "\n\nThe list:\n"
     + ([.listed | to_entries[] | "\(.key + 1). " + (.value.criterion | text) + "\n"
         + (if .value.tests != [] then
-             ([.value.tests[] | "   - " + (.name | code) + " in " + (.file | code) + ": **" + (.state | label) + "**"
+             ([.value.tests[] | "   - " + (.name | code) + " in " + (.file | code) + ": **" + (.state | state_label) + "**"
                + (if .why == "" then "" else " (" + (.why | crit_line(300)) + ")" end)] | join("\n"))
            elif .value.no_test then "   - no test: " + (.value.no_test | text)
            else "   - no test, and no reason given" end)] | join("\n"))' <<< "${RESULT}") \
