@@ -296,12 +296,22 @@ workflow iterate-pr {
           }
         }
 
+        // With after_review = "quick" in verify.toml (#4367): the build, lint and the tests near
+        // the fix, and CI runs the rest while the next review runs. No quick_passed (the setting
+        // is off, the fix can't be placed, a check failed) means the full verify below.
+        script quick-check {
+          run = ".conductor/scripts/quick-check"
+          env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+        }
+
         // verify.wf's lint stage fixes lint, so no lint-fix follows it (#4115). The
         // lint-fix after a rebase above stays. verify-device is left for the end of the
-        // review (#4117): verify-at-approval below runs it.
-        call workflow verify {
-          inputs {
-            defer_device = "true"
+        // review (#4117): verify-at-approval or ci-at-approval below runs it.
+        unless quick-check.quick_passed {
+          call workflow verify {
+            inputs {
+              defer_device = "true"
+            }
           }
         }
 
@@ -432,8 +442,18 @@ workflow iterate-pr {
           PR_URL         = "{{pr_url}}"
         }
       }
-      call workflow verify-at-approval {
-        inputs {
+
+      // With after_review = "quick" CI ran the full tests (#4367): ci-at-approval waits for it on
+      // the approved commit, a clean first review's too, and runs here what CI has no result for.
+      // It pushes a fix from a step named push as well.
+      script approval-mode {
+        run = ".conductor/scripts/approval-mode"
+        env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
+      }
+      if approval-mode.ci_at_approval {
+        call workflow ci-at-approval {
+          inputs {
+            ci_fix_rounds        = "{{ci_fix_rounds}}"
             hook_pr_number       = "{{hook_pr_number}}"
             hook_pr_url          = "{{hook_pr_url}}"
             hook_head_sha        = "{{hook_head_sha}}"
@@ -445,6 +465,24 @@ workflow iterate-pr {
             hook_review_blocking = "{{hook_review_blocking}}"
             hook_review_summary  = "{{hook_review_summary}}"
             hook_pr_created      = "{{hook_pr_created}}"
+          }
+        }
+      }
+      unless approval-mode.ci_at_approval {
+        call workflow verify-at-approval {
+          inputs {
+            hook_pr_number       = "{{hook_pr_number}}"
+            hook_pr_url          = "{{hook_pr_url}}"
+            hook_head_sha        = "{{hook_head_sha}}"
+            hook_verify_result   = "{{hook_verify_result}}"
+            hook_verify_failures = "{{hook_verify_failures}}"
+            hook_verify_runs     = "{{hook_verify_runs}}"
+            hook_review_verdict  = "{{hook_review_verdict}}"
+            hook_review_rounds   = "{{hook_review_rounds}}"
+            hook_review_blocking = "{{hook_review_blocking}}"
+            hook_review_summary  = "{{hook_review_summary}}"
+            hook_pr_created      = "{{hook_pr_created}}"
+          }
         }
       }
     }

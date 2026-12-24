@@ -914,3 +914,98 @@ fn a_staged_verify_gives_the_verification_of_one_verify_with_the_same_result() {
     );
     assert_eq!(staged, legacy);
 }
+
+// --- A quick check and CI at the approval (#4367) ------------------------------------------
+
+fn quick_check(sha: &str, passed: bool, checks: Value) -> Value {
+    entry(
+        "quick-check",
+        "x",
+        Some(json!({"mode": "quick", "passed": passed, "head": sha, "checks": checks})),
+    )
+}
+
+fn clippy_passed() -> Value {
+    json!([{"name": "cargo clippy", "status": "pass", "summary": ""}])
+}
+
+/// `approval-checks`, whose evidence is a JSON string in its output, as the script emits it.
+fn approval(sha: &str, markers: Value) -> Value {
+    entry(
+        "approval-checks",
+        "x",
+        Some(json!({
+            "markers": markers,
+            "checks_report": "| check | result |",
+            "checks_evidence": json!({"head": sha}).to_string(),
+        })),
+    )
+}
+
+#[test]
+fn a_quick_check_after_verify_gives_the_section_and_no_verify_record() {
+    let entries = [
+        verify_tested(LATER),
+        quick_check(TESTED, true, clippy_passed()),
+    ];
+    assert_eq!(
+        verification_at(&entries, Some(TESTED)),
+        format!(
+            "{VERIFICATION_HEADING}\n\nThe quick check after the last review fix passed at \
+             `{TESTED}`. CI runs the full tests.\n\n- cargo clippy\n\n\
+             <!-- conductor:quick-check {TESTED} -->"
+        )
+    );
+    let later = verification_at(&entries, Some(LATER));
+    assert!(
+        later.contains(&format!("Commits followed it: `{LATER}`")),
+        "{later}"
+    );
+    assert!(!later.contains("conductor:verified-"), "{later}");
+}
+
+#[test]
+fn a_quick_check_of_documents_says_that_no_check_ran() {
+    let v = verification_at(&[quick_check(TESTED, true, json!([]))], None);
+    assert!(
+        v.contains(&format!(
+            "changed only documents, so no check ran at `{TESTED}`"
+        )),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_verify_after_a_quick_check_or_a_failed_quick_check_leaves_verify_s_record() {
+    let verify = verify_tested(TESTED);
+    let alone = verification_at(std::slice::from_ref(&verify), Some(TESTED));
+    let quick = quick_check(LATER, true, clippy_passed());
+    assert_eq!(
+        verification_at(&[quick, verify.clone()], Some(TESTED)),
+        alone
+    );
+    let failed = quick_check(LATER, false, clippy_passed());
+    assert_eq!(verification_at(&[verify, failed], Some(TESTED)), alone);
+}
+
+#[test]
+fn the_approval_shows_what_ran_where_and_the_device_stage() {
+    let quick = quick_check(TESTED, true, clippy_passed());
+    let approved = approval(TESTED, json!([]));
+    let v = verification_at(&[quick.clone(), approved.clone()], Some(TESTED));
+    assert_eq!(
+        v,
+        format!(
+            "{VERIFICATION_HEADING}\n\nCI's required checks passed on the approved commit \
+             `{TESTED}`. What ran where:\n\n| check | result |\n\n\
+             <!-- conductor:quick-check {TESTED} -->"
+        )
+    );
+    let device = entry("verify-device", "PASS", Some(json!({"passed": true})));
+    let v = verification_at(&[quick.clone(), approved, device], Some(TESTED));
+    assert!(v.contains("`verify-device` passed on it too"), "{v}");
+    // Failed checks say nothing about the commit: the quick check stays.
+    let failed = approval(TESTED, json!(["suites_failed"]));
+    let v = verification_at(&[quick, failed], Some(TESTED));
+    assert!(v.contains("The quick check after"), "{v}");
+}

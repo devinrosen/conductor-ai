@@ -3,10 +3,12 @@
 # merges, or has to be prepared again. Pure: it reads only PRIOR_CONTEXTS, no gh or git.
 #
 # It reads the entries after the last read-prepared one: read-prepared, sync-base,
-# merged-base-suites, verify, wait-for-merged-checks and wait-for-refused-checks (the last of each).
+# merged-base-suites, verify, wait-for-merged-checks and wait-for-refused-checks, and with
+# after_review = "quick" (#4367) verify-build, merged-checks and merged-suites (the last of each).
 #   - read-prepared or sync-base said prepare_again: passes their reason and files on
 #     (not_prepared, conflict, head_moved).
-#   - merged-base-suites has suites_failed, verify has has_failures, or wait-for-merged-checks
+#   - merged-base-suites, merged-checks or merged-suites has suites_failed, verify or verify-build
+#     has has_failures, or wait-for-merged-checks
 #     has checks_failed: reason failed_after_base, with checks naming the failing suites, verify
 #     checks and CI checks. Any failure after the base moved counts, whatever caused it: prepare
 #     decides with its fix whether the PR or the base is wrong.
@@ -36,6 +38,12 @@ OUT=$(jq -c '
   def marks: (.markers // []) + ((out | .markers // []) | if type == "array" then . else [] end);
   def marked(m): any(marks[]?; . == m);
   def str: if . == null then "" else tostring end;
+  def failed_suites(name): if . != null and marked("suites_failed") then
+      (out | .suite_report) | str | try fromjson catch {} | [ (.checks // [])[]? | select(.result == "fail") | .command ] | if length == 0 then [name] else . end
+    else [] end;
+  def failed_verify(name): if . != null and marked("has_failures") then
+      out | [ (.checks // [])[]? | objects | select(.status == "fail") | .name ] | if length == 0 then [name] else . end
+    else [] end;
   def failed_names: (out | .failed_checks) | str | split(",") | map(sub("^ +"; "") | sub(" +$"; "")) | map(select(. != ""));
   [ .[] | objects ] as $all
   | ([ $all | to_entries[] | select(.value.step == "read-prepared") | .key ] | last) as $from
@@ -45,7 +53,10 @@ OUT=$(jq -c '
   | last_of("sync-base") as $sync
   | last_of("merged-base-suites") as $suites
   | last_of("verify") as $verify
-  | last_of("wait-for-merged-checks") as $wait
+  | last_of("verify-build") as $build
+  | last_of("merged-checks") as $checks
+  | last_of("merged-suites") as $device
+  | ([ $e[] | select(.step == "wait-for-merged-checks" or .step == "wait-for-ci-merged-checks") ] | last) as $wait
   | last_of("wait-for-refused-checks") as $refused
   | (if $sync != null and ($sync | marked("base_synced")) then "true" else "false" end) as $moved
   | if $read != null and ($read | marked("prepare_again")) then
@@ -55,15 +66,14 @@ OUT=$(jq -c '
       {again: "true", reason: ($sync | (out | .reason) | str), files: ($sync | (out | .files) | str), checks: "",
        context: ($sync.context // "")}
     else
-      ([ (if $suites != null and ($suites | marked("suites_failed")) then
-            ($suites | (out | .suite_report) | str | try fromjson catch {} | [ (.checks // [])[]? | select(.result == "fail") | .command ] | if length == 0 then ["merged-base-suites"] else . end)
-          else [] end),
-         (if $verify != null and ($verify | marked("has_failures")) then
-            ($verify | out | [ (.checks // [])[]? | objects | select(.status == "fail") | .name ] | if length == 0 then ["verify"] else . end)
-          else [] end),
+      ([ ($suites | failed_suites("merged-base-suites")),
+         ($verify | failed_verify("verify")),
+         ($build | failed_verify("verify-build")),
          (if $wait != null and ($wait | marked("checks_failed")) then
             ($wait | failed_names | if length == 0 then ["required checks"] else . end)
-          else [] end)
+          else [] end),
+         ($checks | failed_suites("merged-checks")),
+         ($device | failed_suites("merged-suites"))
        ] | add | map(tostring)) as $failed
       | (if $refused != null and ($refused | marked("checks_failed")) then
            ($refused | failed_names | if length == 0 then ["required checks"] else . end)

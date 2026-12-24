@@ -2449,6 +2449,40 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "PATH")]
         config: Option<std::path::PathBuf>,
     },
+    /// Run the quick check of a review fix, for a repo with `after_review = "quick"` in
+    /// verify.toml, and print the result as one JSON object (#4367).
+    ///
+    /// The pipeline's quick-check.sh calls it. It runs the checks of `pipeline verify` that find
+    /// most mistakes of a small fix: the test targets compile, `cargo fmt`, clippy for the
+    /// change's crates, the tests near the files changed since `--since`, and the rerun of the
+    /// tests changed since then for flakiness. CI runs the full tests.
+    ///
+    /// A changed file names its tests by its place: `src/a/b.rs` the tests under `a::b::`,
+    /// `tests/x.rs` its own, a path under a `[path_tests]` key that key's filters. A document
+    /// names none. For any other file, a changed Cargo.toml, Cargo.lock, build script or
+    /// migration, or in a repo with `[commands]`, nothing runs and `mode` is `full`, with the
+    /// `reason`: run `pipeline verify`.
+    ///
+    /// The result has `mode` (`quick` or `full`), `reason`, `head`, `passed`, `checks`, `failures`
+    /// and `context`. It is no verify result: nothing is kept, and no later check is skipped
+    /// because of it.
+    ///
+    /// Exit status: 0 with a result, whether or not the checks passed; 1 when verify.toml or the
+    /// repo can't be read, or the repo's CI can't stand in for the full tests; 143 when cancelled.
+    QuickCheck {
+        /// The last reviewed commit: the files changed since it are the fix
+        #[arg(long, value_name = "SHA")]
+        since: String,
+        /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The verify.toml to read (default: $VERIFY_CONFIG, else <repo>/.conductor/verify.toml)
+        #[arg(long, value_name = "PATH")]
+        config: Option<std::path::PathBuf>,
+    },
     /// Check a verify result against pipeline/verify-result.schema.json, for a repo's override
     /// of the verify script (#4114).
     ///

@@ -308,6 +308,7 @@ pub(super) fn run_acceptance_with(
         validate_status: None,
         cancelled: false,
         gate: Some(Gate::new(evidence, narrow, opts.list)),
+        near: None,
     };
     let left_status = if opts.list { "left" } else { "not_run" };
     let stages: Vec<Stage> = cfg

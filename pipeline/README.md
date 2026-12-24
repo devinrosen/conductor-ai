@@ -713,14 +713,14 @@ exec conductor queue pool run simulator -- xcodebuild test -scheme App "$@"
 
 **The base's defaults** (#4189). Without a `[resources]` entry, the base's CPU-heavy script steps
 take a place in the queue's `compute` pool, which has 2 places unless `[queue.pools] compute` says
-otherwise: `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-device`, `analyze-lint`,
+otherwise: `quick-check`, `verify`, `verify-build`, `verify-lint`, `verify-test`, `verify-device`, `analyze-lint`,
 `reanalyze-lint`, `precheck-tests` (kept for runs started before 0.39.0), `merged-suites`,
 `synced-suites`, `fixed-suites` and `resolved-suites`
 ([docs/queue.md](../docs/queue.md#the-compute-pool)).
 
 The base's steps that wait for CI checks take a place in the `external` pool, which has no limit
-(#4274): `wait-for-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
-`wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-fix-checks`,
+(#4274): `wait-for-merged-checks`, `wait-for-ci-merged-checks`, `wait-for-refused-checks`, `wait-for-pr-checks`,
+`wait-for-pending-checks`, `wait-for-device-checks`, `wait-for-approval-checks`, `wait-for-fix-checks`,
 `wait-for-note-fix-checks`, `wait-for-rereview-checks`, `wait-for-start-conflict-checks` and
 `wait-for-release-checks` ([docs/queue.md](../docs/queue.md#the-external-pool)).
 
@@ -732,7 +732,7 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
   `external`), not in the `.wf` files, so that a repo's `[resources]` can still win. An older
   conductor takes no such place,
   and no `min_conductor` raise is needed.
-- **No default place:** `acceptance-checks` and `fixed-checks`, which run the checks before the
+- **No default place:** `acceptance-checks`, `fixed-checks`, `approval-checks` and `merged-checks`, which run the checks before the
   acceptance verification ([What CI already ran](#what-ci-already-ran)), because they can wait for
   CI. The device checks they leave run in `merged-suites` and `fixed-suites`, which start only when
   one is left. So a repo with a simulator sets `merged-suites = "simulator"` and
@@ -1596,7 +1596,8 @@ HEAD, and the call passes the same fixed set of values as inputs:
   `hook-context-lint-fix` for the same reason (#4170), and before `iterate-pr`'s and
   `quick-fix-pr`'s call of `verify-at-approval-review` it is named `hook-context-device` (#4117).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
-  ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
+  ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`, and
+  so has one whose fixes passed the [quick check](#a-quick-check-after-a-review-fix-after_review):
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
   level, followed by the call's summary entry: `iterate-pr`'s reviews run in `review-pr`, two
   levels below `ticket-to-pr`, so `hook-context` reads them through `iterate-pr`'s final
@@ -1727,6 +1728,9 @@ templates = "path/to/templates" # default: none. Adds --templates (validates the
                                 # conductor binary; the flag takes no path) and makes changes under the
                                 # directory trigger validate and smokes
 
+after_review = "quick"          # default: "full"; conductor 0.44.0+. After a review fix or a base merge
+                                # run a quick check here and leave the full tests to CI (below)
+
 [prebuild]                      # analyze-lint only: run `command` (bash -c) when `creates` is missing
 command = "cd web && npm run build"
 creates = "web/dist"            # the crates below are skipped (or --excluded) while it is missing
@@ -1836,6 +1840,39 @@ combining one with `[commands]` is an error naming the key. `conductor`, `templa
 `[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
 above exactly; the only commands that run on top of cargo are the `[[test_when]]` suites below.
 
+#### A quick check after a review fix: `after_review`
+
+With `after_review = "quick"` (#4367, conductor 0.44.0 or later) CI is the full test run after a
+review fix and after a base merge, and the machine runs only a quick check. The default, `"full"`,
+runs the full verify each time, as before. `ticket-to-pr`'s first verify is always the full one.
+
+- **It needs CI that reports.** `verify-config` and `conductor workflow validate` refuse `"quick"`
+  when the repo's CI doesn't run on its PRs (`[ci] pr_checks = false` in `pipeline.toml`), or when no
+  workflow under `.github/workflows` has a [`ran:` step](#what-ci-already-ran).
+- **After a review fix** `iterate-pr` runs `quick-check`: the test targets compile, `cargo fmt`,
+  clippy, the tests near the fix, and the rerun of the tests the fix changed. It then pushes, and the
+  next review starts while CI runs. When the quick check fails, or can't tell which tests are near,
+  the full `verify` workflow runs, with its fix agents.
+- **Which tests are near.** A Rust file in a crate's `src/` runs its module's tests, one in
+  `tests/` its test binary, and a `[path_tests]` path its filters. A fix to documents alone runs
+  nothing. Any other file gets the full verify: a `Cargo.toml` or `Cargo.lock`, a `build.rs`, a
+  migration, a `[path_crates]` path, a crate's `lib.rs` or `main.rs`, a snapshot or a fixture.
+- **Before the run ends as approved** `ci-at-approval` waits for the required checks on that commit,
+  runs here what CI has no result for ([What CI already ran](#what-ci-already-ran)), and then a
+  pending device stage. This holds for a clean first review too. When something fails,
+  `fix-ci-failures` gets the failed checks and tests, and its fix is checked, pushed and reviewed. A
+  run makes at most 3 such fixes. It fails after that, when a fix commits nothing, and when CI
+  doesn't end in time.
+- **After a base merge** `merge-prepared` builds, waits for CI and runs what CI has no result for
+  ([After a base merge](#after-a-base-merge)).
+- **The PR body's `## Verification`** then says what the quick check ran, and after the approval what
+  ran where. That section is no [record of a verify](#skipping-a-repeated-suite-at-merge-the-verified-sha):
+  no later step skips a check because of it.
+- **With `[commands]`** no test can be picked by its file, so a review fix still gets the full
+  verify. The approval and the base merge use CI.
+- **An older conductor** refuses a `verify.toml` with the key, so upgrade every installed binary
+  before you commit it.
+
 #### A slow suite that runs only when the PR changes it: `[[test_when]]`
 
 A suite too slow to run on every PR, such as iOS UI tests, can still run in verify whenever the
@@ -1906,6 +1943,12 @@ the matching suites on the merged head itself (#3980):
   After `merge-prepared`'s base merge it ends with `prepare_again`
   (`failed_after_base`), with no fix attempt there: the PR is prepared again. A config error
   fails the step.
+- **With [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review)** (#4367)
+  `merge-prepared` runs neither `merged-base-suites` nor `verify`. It runs the build stage
+  (`verify-build`), waits for CI, and then runs what CI has no result for with
+  `acceptance-checks.sh`: `merged-checks`, and `merged-suites` when a device check is left. Those
+  count the files the merge brought in, so the incoming base's suites are covered. A failure is
+  `failed_after_base`, as above.
 - **A dirty worktree** stops the run before any suite runs. The refusal lists the files (up to
   10) and marks an untracked `<tracked file>-E`, `-e` or `.bak` as a likely `sed -i` backup
   (`lib-dirty-tree.sh`, #4142), as do the other refusals for uncommitted changes: sync-base,
@@ -1920,7 +1963,10 @@ the matching suites on the merged head itself (#3980):
 
 Before `verify-acceptance`, a script runs every check of `verify.toml` that the PR needs, and the
 agent gets the results instead of running suites itself (#4364). The step is `acceptance-checks` in
-`prepare-merge`, and `fixed-checks` after a fix. It needs conductor 0.44.0 or later.
+`prepare-merge`, and `fixed-checks` after a fix. With
+[`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) the same script runs as
+`approval-checks` in `ci-at-approval` and as `merged-checks` in `merge-prepared`, where it starts no
+agent and posts nothing itself. It needs conductor 0.44.0 or later.
 With an older one that has `pipeline verify` (0.38.0), the step runs that instead, with a warning:
 every stage in one go, the device stage too, with nothing skipped and without the files a base merge
 brought in.
@@ -2953,6 +2999,7 @@ below. A child sees only the inputs it is passed and the host variables
 |---|---|---|
 | `verify` | `ticket-to-pr` (after `fmt-fix-pre-verify`), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes), `verify-at-approval`, `fix-failed-verification` | `defer_device` (boolean: iterate-pr and quick-fix-pr pass `"true"` after review fixes, #4117) |
 | `verify-at-approval` | `iterate-pr` (at the end of a cycle that pushed nothing) | the `hook_*` caller values |
+| `ci-at-approval` | `iterate-pr`, instead of `verify-at-approval` with [`after_review = "quick"`](#a-quick-check-after-a-review-fix-after_review) (#4367) | `ci_fix_rounds` (the CI fixes the run already made) and the `hook_*` caller values |
 | `verify-at-approval-review` | `quick-fix-pr` (after its review), `prepare-merge` (when `device-pending` emits `device_pending`); the same as `verify-at-approval`, plus an incremental review of a pushed fix, as a separate workflow because `review-pr` called from `verify-at-approval` nests past the depth cap under `iterate-pr` | the `hook_*` caller values |
 | `lint-fix` | `iterate-pr`, after a rebase that pulled commits, and then pushes whatever it committed before the review (`unpushed-commits`, `push-after-lint-fix`, #4170) | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
@@ -3003,6 +3050,8 @@ below. A child sees only the inputs it is passed and the host variables
   `while push.pushed_new_commits` loops again after a device fix it pushed, so the next cycle
   reviews it. A replacement must keep that name for its push, and fail when the device stage
   fails and can't be fixed.
+- **`ci-at-approval`.** The same holds for its `push`. A replacement must also fail when CI doesn't
+  pass and nothing was pushed: iterate-pr would otherwise end as approved.
 - **`lint-fix`.** The base calls it only in `iterate-pr`, after a rebase that pulled commits.
   A repo that replaced only `lint-fix` no longer has it run before or after `verify`: put the
   lint commands in `verify.toml` (`[commands] lint`), which `verify-lint` runs. It fails after

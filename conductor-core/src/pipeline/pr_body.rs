@@ -26,6 +26,11 @@
 //!   because its files hadn't changed (#4116) gets a line naming the commit it passed at, and
 //!   a device stage left for the end of the review (`deferred`, #4117) one naming the commit it
 //!   last passed at.
+//!   In a repo with `after_review = "quick"` (#4367) the section comes from the latest of verify,
+//!   a passed `quick-check` and passed `approval-checks`: what the quick check ran and that CI runs
+//!   the rest, or the table of what ran where on the approved commit. It carries
+//!   `<!-- conductor:quick-check <sha> -->` and never the record above, so that no later step
+//!   skips a check because of it.
 //! - `## Smokes`: verify's dry-run smokes (#3453), FAIL never dropped, with a closing line when
 //!   they ran against a copy of the database (#3469).
 //! - `## Risks and open questions`.
@@ -56,6 +61,9 @@ pub const VERIFICATION_HEADING: &str = "## Verification";
 const VERIFIED_SHA_MARK: &str = "conductor:verified-sha";
 /// The HTML comment that lists, as a JSON array, the checks that passed on the recorded commit.
 const VERIFIED_PASSED_MARK: &str = "conductor:verified-passed";
+/// The HTML comment of a section written from a quick check or from CI at the approval (#4367):
+/// `<!-- conductor:quick-check <sha> -->`. It is no record of a verify.
+const QUICK_CHECK_MARK: &str = "conductor:quick-check";
 /// The `## Removed or changed tests` heading review-pr's detect-removed-tests step keeps in the
 /// PR body (#3986), through [`replace_section`].
 pub const REMOVED_TESTS_HEADING: &str = "## Removed or changed tests";
@@ -470,7 +478,104 @@ impl<'a> Ctx<'a> {
             .copied()
     }
 
+    /// The section after a review fix or at the approval in a repo with `after_review = "quick"`
+    /// (#4367), when a passed quick check or passed checks at the approval came after the last
+    /// verify; `None` when verify's own result is the latest.
+    fn quick_verification(&self) -> Res<Option<String>> {
+        for (at, e) in self.entries.iter().enumerate().rev() {
+            let o = structured(e);
+            if o.is_null() {
+                continue;
+            }
+            if is_step(e, "verify") {
+                return Ok(None);
+            }
+            if is_step(e, "quick-check") && o.get("passed") == Some(&Value::Bool(true)) {
+                return self.quick_check_section(&o).map(Some);
+            }
+            if is_step(e, "approval-checks") {
+                if let Some(text) = self.approval_section(&o, &self.entries[at + 1..])? {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn quick_check_section(&self, o: &Value) -> Res<String> {
+        let sha = o.get("head").and_then(Value::as_str);
+        let sha = sha.filter(|s| is_full_sha(s));
+        let at = sha.map_or(String::new(), |s| format!(" at `{s}`"));
+        let checks = match alt(index(o, "checks")?) {
+            None => Vec::new(),
+            Some(c) => iterate(c)?,
+        };
+        let mut lines = Vec::new();
+        for check in checks {
+            if index(check, "status")?.and_then(Value::as_str) == Some("pass") {
+                lines.push(check_line(check)?);
+            }
+        }
+        let mut out = if lines.is_empty() {
+            format!(
+                "The last review fix changed only documents, so no check ran{at}. CI runs the \
+                 full tests."
+            )
+        } else {
+            format!(
+                "The quick check after the last review fix passed{at}. CI runs the full \
+                 tests.\n\n{}",
+                lines.join("\n")
+            )
+        };
+        let Some(sha) = sha else {
+            return Ok(out);
+        };
+        if let Some(head) = self.head.filter(|h| *h != sha) {
+            out.push_str(&format!(
+                "\n\nCommits followed it: `{head}`, the head this section was written for, was not \
+                 checked here."
+            ));
+        }
+        out.push_str(&format!("\n\n<!-- {QUICK_CHECK_MARK} {sha} -->"));
+        Ok(out)
+    }
+
+    /// What ran where on the approved commit, from `approval-checks` and the entries `after` it;
+    /// `None` when a check failed or nothing was reported.
+    fn approval_section(
+        &self,
+        o: &Value,
+        after: &[&serde_json::Map<String, Value>],
+    ) -> Res<Option<String>> {
+        let failed = alt(o.get("markers"))
+            .and_then(Value::as_array)
+            .is_some_and(|m| m.iter().any(|m| m.as_str() == Some("suites_failed")));
+        let report = trim(as_text(o.get("checks_report"), "the checks' report")?);
+        let evidence = as_text(o.get("checks_evidence"), "the checks' evidence")?;
+        let evidence: Value = serde_json::from_str(evidence).unwrap_or(Value::Null);
+        let head = evidence.get("head").and_then(Value::as_str);
+        let Some(sha) = head.filter(|s| is_full_sha(s)) else {
+            return Ok(None);
+        };
+        if failed || report.is_empty() {
+            return Ok(None);
+        }
+        let mut out = format!(
+            "CI's required checks passed on the approved commit `{sha}`. What ran where:\n\n{report}"
+        );
+        let device = after.iter().rev().find(|e| is_step(e, "verify-device"));
+        if device.is_some_and(|e| structured(e).get("passed") == Some(&Value::Bool(true))) {
+            out.push_str("\n\n`verify-device` passed on it too, on the machine.");
+        }
+        out.push_str(&format!("\n\n<!-- {QUICK_CHECK_MARK} {sha} -->"));
+        Ok(Some(out))
+    }
+
     fn verification(&self) -> Res<String> {
+        if let Some(text) = self.quick_verification()? {
+            return Ok(text);
+        }
         let Some(v) = self.verify() else {
             return Ok(String::new());
         };

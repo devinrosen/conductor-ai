@@ -39,6 +39,7 @@ version = "0.43.0"
 # Set to "0.41.0" since the 0.41.0 release: pr-body.sh calls conductor workflow diagram through workflow-diagrams.sh (#4283; with an older conductor the PR body has no Workflow diagrams section), and the [pr_body] workflow_diagrams key, which an older conductor's pipeline.toml parser refuses.
 # Raise it to "0.44.0" with the 0.44.0 release: accepted-tests.sh, detect-removed-tests.sh and record-review-acceptance.sh call conductor pipeline accepted-tests (#4312; with an older conductor no accepted test is remembered, so every review asks about it again).
 # Raise it to "0.44.0" with the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), with --proof-tests for the tests a PR lists as proof (#4365; with an older conductor their state is unknown and the acceptance agent checks those criteria itself)
+# Raise it to "0.44.0" with the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), and quick-check.sh calls conductor pipeline quick-check in a repo with after_review = "quick" in verify.toml, a key an older conductor refuses (#4367)
 min_conductor = "0.41.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

@@ -74,6 +74,9 @@
 //! ([`gate`]) that takes its result from what already ran on this commit ([`evidence`]) instead
 //! of running it. Here the gate is absent, and every check runs. It also says what is known
 //! about the tests a PR lists as the proof of its criteria ([`proof_tests`], #4365).
+//!
+//! The quick check (#4367): `conductor pipeline quick-check` ([`quick`]) builds, lints and runs
+//! the tests near a review fix ([`near`]) with the same runner, and keeps no result.
 
 pub mod acceptance;
 pub mod evidence;
@@ -81,8 +84,10 @@ pub mod exec;
 pub mod flaky;
 mod gate;
 pub mod memo;
+pub mod near;
 mod progress;
 pub mod proof_tests;
+pub mod quick;
 pub mod readers;
 pub mod result;
 pub mod schema;
@@ -100,6 +105,7 @@ use serde_json::value::RawValue;
 
 use self::exec::{Capture, Ended, Spec};
 use self::gate::{Gate, Gated, GatedTests};
+use self::near::NearTests;
 use self::progress::Reporter;
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
@@ -357,6 +363,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         validate_status: None,
         cancelled: false,
         gate: None,
+        near: None,
     };
     let store = Store::open(&opts.repo);
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
@@ -728,6 +735,9 @@ struct Run<'a> {
     cancelled: bool,
     /// The acceptance checks' evidence (#4364); `None` in verify, where every check runs.
     gate: Option<Gate>,
+    /// The quick check's tests (#4367), which the plan of its test calls has as filters; `None`
+    /// in every other run.
+    near: Option<Vec<NearTests>>,
 }
 
 impl Run<'_> {
@@ -798,8 +808,13 @@ impl Run<'_> {
         self.exec(&spec)
     }
 
-    /// [`Run::stage`] between two reads of the real database's schema ([`tripwire`]).
+    /// [`Run::stage`] between two reads of the real database's schema ([`Run::guarded`]).
     fn guarded_stage(&mut self, stage: Stage, rec: &mut Recorder) {
+        self.guarded(rec, |run, rec| run.stage(stage, rec));
+    }
+
+    /// `checks` between two reads of the real database's schema ([`tripwire`]).
+    fn guarded(&mut self, rec: &mut Recorder, checks: impl FnOnce(&mut Self, &mut Recorder)) {
         let before = match tripwire::real_schema_versions() {
             Ok(r) => Some(r),
             Err(e) => {
@@ -810,7 +825,7 @@ impl Run<'_> {
                 None
             }
         };
-        self.stage(stage, rec);
+        checks(self, rec);
         if self.cancelled {
             return;
         }
@@ -1319,12 +1334,19 @@ impl Run<'_> {
                 (Some(f), Some(r)) => Some(format!("({f}) & ({r})")),
                 (f, r) => f.clone().or_else(|| r.clone()),
             };
-            let a = nextest_args(
+            let mut a = nextest_args(
                 &krate,
                 selected.as_deref(),
                 self.cfg.workspace_features_args(),
                 false,
             );
+            // A module without tests is no failure of the quick check (#4367).
+            let near = self.near.iter().flatten().find(|t| t.krate == krate);
+            if near.is_some_and(|t| t.may_be_empty) {
+                for flag in a.iter_mut().filter(|f| f.as_str() == "--no-tests=fail") {
+                    *flag = "--no-tests=pass".to_string();
+                }
+            }
             let t0 = Instant::now();
             let ended = self.cargo(&a, &log, &[]);
             if self.cancelled {
@@ -1342,7 +1364,11 @@ impl Run<'_> {
                 summary.push_str(&format!(" ({note})"));
             }
             if ended.success() {
-                let s = if summary.is_empty() {
+                let none = self.near.is_some()
+                    && readers::lines(&log).any(|l| l.contains("] 0 tests run"));
+                let s = if none {
+                    "no tests near it"
+                } else if summary.is_empty() {
                     "passed"
                 } else {
                     summary.as_str()
@@ -1433,8 +1459,8 @@ impl Run<'_> {
         let mut diff_failed: Vec<String> = Vec::new();
         for krate in passed {
             // A [path_tests] crate has no changed Rust files, and a rerun must never run it
-            // without its filter (#4204).
-            if self.plan.filter_for(krate).is_some() {
+            // without its filter (#4204). The quick check's filters (#4367) don't say that.
+            if self.near.is_none() && self.plan.filter_for(krate).is_some() {
                 continue;
             }
             let (names, failed) =

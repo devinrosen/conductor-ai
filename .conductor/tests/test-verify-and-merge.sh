@@ -6139,8 +6139,9 @@ done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
 # prepare-merge is 1.7.0 since #4365, the proof of each criterion (1.6.0 was #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
-# merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.1.0; do
+# merge-prepared 1.2.0 since #4367 (1.1.0 was #4269, the retry after a refused merge; 1.2.0 the
+# branch where CI tests the merged head).
+for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.2.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6275,13 +6276,33 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
   [ -f "$wf" ] || continue
   synced=$(awk '/^    if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
   order=$(printf '%s\n' "$synced" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
-  assert_eq "merged-base-suites verify wait-for-merged-checks" "$order" "$wf: the base_synced block's steps"
+  # Without after_review = "quick" the order is the one from #4216; with it CI runs the tests (#4367).
+  assert_eq "after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" \
+    "$order" "$wf: the base_synced block's steps"
+  assert_eq "" "$(tr ' ' '\n' <<< "$order" | sort | uniq -d | paste -sd ' ' -)" "$wf: a step name repeated in the base_synced block"
+  full=$(printf '%s\n' "$synced" | awk '/^      unless after-base-mode\.ci_after_base \{/ { p = 1 } p { print } p && /^      \}/ { exit }')
+  order=$(printf '%s\n' "$full" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "merged-base-suites verify wait-for-merged-checks" "$order" "$wf: the steps without after_review = quick"
   suites=$(printf '%s\n' "$synced" | awk '/script merged-base-suites/ { p = 1 } p && /env *=/ { print; exit }')
   for want in 'MERGED_FROM = "{{synced_from}}"' 'ON_FAIL = "report"' 'HEAD_SHA = "{{head_sha}}"'; do
     grep -qF "$want" <<< "$suites" || fail "$wf: merged-base-suites lacks $want"
   done
   checks=$(printf '%s\n' "$synced" | awk '/script wait-for-merged-checks/ { p = 1 } p && /env *=/ { print; exit }')
   grep -qF 'ON_FAIL = "report"' <<< "$checks" || fail "$wf: wait-for-merged-checks doesn't report"
+  # CI tests the merged head (#4367): a build, the wait, then only what CI has no result for.
+  ci=$(printf '%s\n' "$synced" | awk '/^      if after-base-mode\.ci_after_base \{/ { p = 1 } p { print } p && /^      \}/ { exit }')
+  order=$(printf '%s\n' "$ci" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "verify-build wait-for-ci-merged-checks merged-checks merged-suites" "$order" "$wf: the steps with after_review = quick"
+  for want in 'VERIFY_STAGE = "build"' 'unless verify-build.has_failures {' 'ON_FAIL = "report"' \
+    'if wait-for-ci-merged-checks.checks_green {' 'unless merged-checks.suites_failed {' \
+    'if merged-checks.device_checks_left {' 'PART = "checks"' 'PART = "device"' 'EVIDENCE = "{{checks_evidence}}"'; do
+    grep -qF "$want" <<< "$ci" || fail "$wf: the ci_after_base block lacks $want"
+  done
+  # Both parts count the files the merge brought in, so the incoming base's suites are covered.
+  assert_eq "2" "$(grep -cF 'MERGED_FROM = "{{synced_from}}"' <<< "$ci")" "$wf: acceptance-checks parts with MERGED_FROM"
+  # What CI covers isn't run here: verify runs only its build stage, and no merged-suites.sh.
+  assert_eq "1" "$(grep -cF 'scripts/verify"' <<< "$ci")" "$wf: verify.sh calls with after_review = quick"
+  grep -qF 'scripts/merged-suites"' <<< "$ci" && fail "$wf: runs merged-suites.sh, which skips nothing"
 done
 rev="$REPO_ROOT/.conductor/workflows/reverify-acceptance-fix.wf"
 grep -qE '^    suites_from +default = ""$' "$rev" || fail "reverify-acceptance-fix.wf has no suites_from input"
@@ -6326,7 +6347,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.2.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done
@@ -6764,6 +6785,29 @@ run_outcome "$READ_OK" "$(step_ctx sync-base '["base_synced"]')" "$(step_ctx wai
 assert_prepare_again failed_after_base
 assert_jq '.checks == "Test"'
 
+case_begin "prepared-outcome: with CI on the merged head, a failure of any step is failed_after_base (#4367)"
+SYNCED=$(step_ctx sync-base '["base_synced"]')
+BUILT=$(step_ctx verify-build '[]' '{"passed":true}')
+GREEN=$(step_ctx wait-for-ci-merged-checks '["checks_green"]')
+suite_failed() { jq -nc --arg c "$1" '{suite_report: ({checks: [{command: $c, result: "fail"}]} | tojson)}'; }
+run_outcome "$READ_OK" "$SYNCED" "$(step_ctx verify-build '["has_failures"]' '{"checks":[{"name":"cargo build","status":"fail"}]}')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "cargo build" and .base_moved == "true"'
+run_outcome "$READ_OK" "$SYNCED" "$BUILT" "$(step_ctx wait-for-ci-merged-checks '["checks_failed"]' '{"failed_checks":"Test"}')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "Test"'
+run_outcome "$READ_OK" "$SYNCED" "$BUILT" "$GREEN" "$(step_ctx merged-checks '["suites_failed"]' "$(suite_failed "test_when: e2e")")"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "test_when: e2e"'
+run_outcome "$READ_OK" "$SYNCED" "$BUILT" "$GREEN" "$(step_ctx merged-checks '["device_checks_left"]')" \
+  "$(step_ctx merged-suites '["suites_failed"]')"
+assert_prepare_again failed_after_base
+assert_jq '.checks == "merged-suites"'
+run_outcome "$READ_OK" "$SYNCED" "$BUILT" "$GREEN" "$(step_ctx merged-checks '["device_checks_left"]')" "$(step_ctx merged-suites '[]')"
+assert_exit 0
+assert_no_markers
+assert_jq '.prepare_again == "false" and .base_moved == "true"'
+
 case_begin "prepared-outcome: sync-base's and read-prepared's reasons pass on (#4216)"
 run_outcome "$READ_OK" "$(step_ctx sync-base '["prepare_again"]' '{"reason":"conflict","files":"shared.txt"}')"
 assert_prepare_again conflict
@@ -6871,6 +6915,11 @@ run_post BASE_MOVED=true
 assert_exit 0
 grep -qF "was merged without conflict; verify passed on it" "$stub/comment" || fail "the comment doesn't say the base moved: $(cat "$stub/comment")"
 rm "$stub/comment"
+# With after_review = "quick" CI ran the tests on the merged head, not verify (#4367).
+run_post BASE_MOVED=true CI_AFTER_BASE=true
+assert_exit 0
+grep -qF "was merged without conflict; it builds, and CI passed on it" "$stub/comment" || fail "the comment doesn't say CI passed: $(cat "$stub/comment")"
+rm "$stub/comment"
 run_post DRY_RUN=true
 assert_exit 0
 assert_commented no
@@ -6899,14 +6948,15 @@ steps_of() { printf '%s\n' "$1" | grep -oE '(call workflow|call|script) [a-z-]+'
 case_begin "merge-prepared: an unchanged base merges without verify; a moved one runs verify, never verify-acceptance (#4216)"
 for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conductor-core/templates/merge-prepared.wft"; do
   [ -f "$wf" ] || continue
-  assert_eq "read-prepared sync-base merged-base-suites verify wait-for-merged-checks prepared-outcome post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" \
+  assert_eq "read-prepared sync-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites prepared-outcome post-prepared squash-merge wait-for-refused-checks prepared-outcome retry-squash-merge" \
     "$(steps_of "$(wf_body "$wf")")" "$wf: the steps"
   # verify runs only when sync-base merged a moved base.
   assert_eq "1" "$(grep -cE '^ +script verify \{' "$wf")" "$wf: verify steps"
   synced=$(awk '/^    if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^    \}/ { exit }' "$wf")
-  grep -qE '^      script verify \{' <<< "$synced" || fail "$wf: verify isn't in the base_synced block"
+  full=$(awk '/^      unless after-base-mode\.ci_after_base \{/ { p = 1 } p { print } p && /^      \}/ { exit }' <<< "$synced")
+  grep -qE '^        script verify \{' <<< "$full" || fail "$wf: verify isn't in the base_synced block's full branch"
   outer=$(awk '/^  unless read-prepared\.prepare_again \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
-  assert_eq "sync-base merged-base-suites verify wait-for-merged-checks" "$(steps_of "$outer")" "$wf: the steps skipped without a record"
+  assert_eq "sync-base after-base-mode merged-base-suites verify wait-for-merged-checks verify-build wait-for-ci-merged-checks merged-checks merged-suites" "$(steps_of "$outer")" "$wf: the steps skipped without a record"
   sync=$(awk '/script sync-base \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   for want in 'PREPARE_AGAIN = "true"' 'HEAD_SHA = "{{prepared_head}}"' 'ASKED = "true"'; do
     case "$sync" in *"$want"*) ;; *) fail "$wf: sync-base lacks $want" ;; esac
