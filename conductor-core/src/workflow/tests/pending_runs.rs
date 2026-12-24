@@ -15,7 +15,7 @@ use crate::workflow::{
 };
 
 pub(super) struct Env {
-    _tmp: tempfile::NamedTempFile,
+    _tmp: TestDb,
     pub(super) db_path: std::path::PathBuf,
     pub(super) ws: tempfile::TempDir,
 }

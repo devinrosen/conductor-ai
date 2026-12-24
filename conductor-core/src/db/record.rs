@@ -136,10 +136,8 @@ mod tests {
         count(&memory, "SELECT COUNT(*) FROM repos WHERE slug = 'memory'");
         // The same statement on another connection is still written once.
         count(&memory, "SELECT COUNT(*) FROM repos WHERE slug = 'open'");
-        let (file, file_path) = test_helpers::create_file_test_db();
+        let (_db, file) = test_helpers::create_file_test_db();
         count(&file, "SELECT COUNT(*) FROM repos WHERE slug = 'file'");
-        drop(file);
-        let _ = std::fs::remove_file(file_path);
     }
 
     /// Run [`child_runs_statements`] in a process of its own, with `cwd` as its folder and the

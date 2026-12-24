@@ -392,9 +392,8 @@ mod tests {
     use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use conductor_core::agent::{load_timeline, AgentManager, StepStatus};
     use conductor_core::config::{agent_log_dir, agent_log_path};
-    use conductor_core::test_helpers::{insert_test_agent_run, insert_test_plan_step};
+    use conductor_core::test_helpers::{insert_test_agent_run, insert_test_plan_step, TestDb};
     use serde_json::{json, Value};
-    use tempfile::NamedTempFile;
     use tower::ServiceExt;
 
     use crate::routes::api_router;
@@ -417,7 +416,7 @@ mod tests {
     /// Runs made before 0.30.0 have a plan, which only the TUI shows (#3810).
     #[tokio::test]
     async fn agent_run_responses_have_no_plan() {
-        let (state, _tmp) = seeded_state_with_agent_run();
+        let (_tmp, state) = seeded_state_with_agent_run();
         {
             let db = state.db.lock().await;
             insert_test_plan_step(&db, "ar1", 0, "Old step", StepStatus::Pending);
@@ -434,13 +433,13 @@ mod tests {
 
     /// State with the run `id` (a ULID, as a log path needs), running since 2024. Each test
     /// uses its own ID, because all tests share one log directory.
-    async fn state_with_run(id: &str) -> (AppState, NamedTempFile) {
-        let (state, tmp) = seeded_state();
+    async fn state_with_run(id: &str) -> (TestDb, AppState) {
+        let (tmp, state) = seeded_state();
         {
             let db = state.db.lock().await;
             insert_test_agent_run(&db, id, "w1");
         }
-        (state, tmp)
+        (tmp, state)
     }
 
     async fn set_run(state: &AppState, id: &str, status: &str, started: &str, ended: Option<&str>) {
@@ -490,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn timeline_of_a_running_run_counts_overlapping_calls_once() {
         let id = "01K0000000000000000000TMA1";
-        let (state, _tmp) = state_with_run(id).await;
+        let (_tmp, state) = state_with_run(id).await;
         let start = Utc::now() - Duration::seconds(100);
         let at = |secs| start + Duration::seconds(secs);
         write_log(
@@ -528,7 +527,7 @@ mod tests {
     #[tokio::test]
     async fn timeline_of_a_finished_run_has_the_numbers_of_the_core_timeline() {
         let id = "01K0000000000000000000TMA2";
-        let (state, _tmp) = state_with_run(id).await;
+        let (_tmp, state) = state_with_run(id).await;
         let start = Utc::now() - Duration::seconds(1000);
         let at = |secs| start + Duration::seconds(secs);
         write_log(
@@ -582,7 +581,7 @@ mod tests {
     #[tokio::test]
     async fn timeline_tells_a_missing_log_from_a_run_that_just_started() {
         let id = "01K0000000000000000000TMA3";
-        let (state, _tmp) = state_with_run(id).await;
+        let (_tmp, state) = state_with_run(id).await;
         let now = stamp(Utc::now());
         let long_ago = "2024-01-01T00:00:00Z";
         for (status, started, ended, log) in [
@@ -608,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_timeline_request_does_not_read_the_start_of_the_log() {
         let id = "01K0000000000000000000TMA4";
-        let (state, _tmp) = state_with_run(id).await;
+        let (_tmp, state) = state_with_run(id).await;
         let start = Utc::now() - Duration::seconds(100);
         let old = text(start, "Old");
         let middle = text(start + Duration::seconds(1), "Middle");
@@ -632,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeline_of_an_unknown_run_is_404() {
-        let (state, _tmp) = seeded_state();
+        let (_tmp, state) = seeded_state();
         let response = api_router()
             .with_state(state)
             .oneshot(

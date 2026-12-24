@@ -6,6 +6,7 @@ use super::*;
 use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig, WorkflowNotificationConfig};
 use crate::notify::dedup::SqliteDedupStore;
 use crate::notify::event::{build_synthetic_event, build_synthetic_for_pattern};
+use crate::test_helpers::TestDb;
 use crate::workflow::GateType;
 
 fn config(enabled: bool, on_success: bool, on_failure: bool) -> NotificationConfig {
@@ -97,7 +98,7 @@ fn notification_body_without_label() {
 
 #[test]
 fn dedup_store_first_claim_wins() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     open_test_db(tmp.path()); // create schema
     let store = SqliteDedupStore::new(tmp.path().to_path_buf());
     assert!(store.try_claim("entity-1", "completed").unwrap());
@@ -105,7 +106,7 @@ fn dedup_store_first_claim_wins() {
 
 #[test]
 fn dedup_store_duplicate_returns_false() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     open_test_db(tmp.path());
     let store = SqliteDedupStore::new(tmp.path().to_path_buf());
     assert!(store.try_claim("entity-1", "completed").unwrap());
@@ -114,7 +115,7 @@ fn dedup_store_duplicate_returns_false() {
 
 #[test]
 fn dedup_store_different_event_types_independent() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     open_test_db(tmp.path());
     let store = SqliteDedupStore::new(tmp.path().to_path_buf());
     assert!(store.try_claim("entity-1", "completed").unwrap());
@@ -123,7 +124,7 @@ fn dedup_store_different_event_types_independent() {
 
 #[test]
 fn dedup_store_different_entities_independent() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     open_test_db(tmp.path());
     let store = SqliteDedupStore::new(tmp.path().to_path_buf());
     assert!(store.try_claim("entity-1", "completed").unwrap());
@@ -308,7 +309,7 @@ fn build_synthetic_for_pattern_prefix_match() {
 fn workflow_event_is_root_field_set_for_root_run() {
     let dummy = rusqlite::Connection::open_in_memory().unwrap();
     let cfg = config(true, true, true);
-    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let tmp = TestDb::new();
     open_test_db(tmp.path());
     let store: Arc<dyn DedupStore> = Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
     let ctx = NotificationCtx {

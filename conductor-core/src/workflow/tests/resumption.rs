@@ -166,12 +166,12 @@ fn test_supersede_steps_from_position() {
 }
 
 /// Create a standalone-DB workflow run with the given status and definition snapshot.
-/// Returns `(_tmp, db_path, run_id, config)`. Keep `_tmp` in scope to prevent tempfile deletion.
+/// Returns `(_tmp, db_path, run_id, config)`. Keep `_tmp` in scope to keep the database.
 fn setup_standalone_run(
     status: WorkflowRunStatus,
     snapshot: Option<&str>,
 ) -> (
-    tempfile::NamedTempFile,
+    TestDb,
     std::path::PathBuf,
     String,
     &'static crate::config::Config,
@@ -1326,7 +1326,7 @@ mod child_resume {
     }
 
     struct Fixture {
-        _tmp: tempfile::NamedTempFile,
+        _tmp: TestDb,
         db_path: std::path::PathBuf,
         ws: tempfile::TempDir,
         parent_def: runkon_flow::dsl::WorkflowDef,
@@ -1605,7 +1605,7 @@ mod stale_rows {
     use std::os::unix::fs::PermissionsExt;
 
     struct Fx {
-        _tmp: tempfile::NamedTempFile,
+        _tmp: TestDb,
         db_path: std::path::PathBuf,
         ws: tempfile::TempDir,
         def: runkon_flow::dsl::WorkflowDef,

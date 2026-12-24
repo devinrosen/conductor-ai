@@ -162,6 +162,7 @@ mod tests {
 
     use super::super::test_helpers::make_test_conductor;
     use super::*;
+    use conductor_core::test_helpers::TestDb;
     use serde_json::Value;
 
     fn empty_args() -> serde_json::Map<String, Value> {
@@ -294,7 +295,7 @@ mod tests {
     fn conductor_with_bare_remote(
         root: &std::path::Path,
         name: &str,
-    ) -> (tempfile::NamedTempFile, Conductor, String) {
+    ) -> (TestDb, Conductor, String) {
         let (f, mut conductor) = make_test_conductor();
         conductor.config.general.workspace_root = root.join("ws");
         let bare = conductor_core::test_helpers::bare_remote_with_commit(root, name);

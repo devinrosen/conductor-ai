@@ -327,10 +327,11 @@ fn event_label(event: &RuntimeEvent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::TestDb;
     use runkon_runtimes::tracker::{RunTracker, RuntimeEventSink};
 
-    fn setup_adapter_with_run(run_id: &str) -> (SqliteHostAdapter, tempfile::NamedTempFile) {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
+    fn setup_adapter_with_run(run_id: &str) -> (TestDb, SqliteHostAdapter) {
+        let tmp = TestDb::new();
         // Insert a baseline row so UPDATEs in AgentManager succeed.
         {
             let conn = open_database_compat(tmp.path()).unwrap();
@@ -342,12 +343,12 @@ mod tests {
             .unwrap();
         }
         let adapter = SqliteHostAdapter::new(tmp.path().to_path_buf()).unwrap();
-        (adapter, tmp)
+        (tmp, adapter)
     }
 
     #[test]
     fn test_record_pid_and_get_run() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-001");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-001");
         let run_id = "test-run-001";
 
         adapter.record_pid(run_id, 12345).unwrap();
@@ -374,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_correction_respawn_records_corrected_result() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-corr");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-corr");
         let run_id = "test-run-corr";
 
         adapter.record_pid(run_id, 1111).unwrap();
@@ -391,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_record_pid_keeps_failed_run_failed() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-failed-pid");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-failed-pid");
         let run_id = "test-run-failed-pid";
 
         adapter.mark_failed_if_running(run_id, "boom").unwrap();
@@ -403,7 +404,7 @@ mod tests {
 
     #[test]
     fn test_record_runtime() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-002");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-002");
         let run_id = "test-run-002";
 
         adapter.record_runtime(run_id, "cli").unwrap();
@@ -416,7 +417,7 @@ mod tests {
 
     #[test]
     fn test_mark_cancelled() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-003");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-003");
         let run_id = "test-run-003";
 
         adapter.record_pid(run_id, 9999).unwrap();
@@ -430,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_mark_failed_if_running() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-004");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-004");
         let run_id = "test-run-004";
 
         adapter.record_pid(run_id, 8888).unwrap();
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn test_on_event_init() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-005");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-005");
         let run_id = "test-run-005";
 
         adapter.record_pid(run_id, 7777).unwrap();
@@ -467,7 +468,7 @@ mod tests {
 
     #[test]
     fn test_on_event_completed() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-006");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-006");
         let run_id = "test-run-006";
 
         adapter.record_pid(run_id, 6666).unwrap();
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_on_event_failed() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-007");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-007");
         let run_id = "test-run-007";
 
         adapter.record_pid(run_id, 5555).unwrap();
@@ -516,7 +517,7 @@ mod tests {
 
     #[test]
     fn test_on_event_tokens() {
-        let (adapter, _tmp) = setup_adapter_with_run("test-run-008");
+        let (_tmp, adapter) = setup_adapter_with_run("test-run-008");
         let run_id = "test-run-008";
 
         adapter.record_pid(run_id, 4444).unwrap();
@@ -560,7 +561,7 @@ mod tests {
         // that was never inserted. Each variant exercises a different
         // mgr.update_* path; the function must log a warning and return
         // without panicking even though the UPDATE affects zero rows.
-        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let _ = open_database_compat(tmp.path()).unwrap();
         let adapter = SqliteHostAdapter::new(tmp.path().to_path_buf()).unwrap();
 
@@ -592,19 +593,13 @@ mod tests {
         assert!(adapter.get_run("missing-run").unwrap().is_none());
     }
 
-    fn setup_adapter_with_log_dir(
-        run_id: &str,
-    ) -> (
-        SqliteHostAdapter,
-        tempfile::NamedTempFile,
-        tempfile::TempDir,
-    ) {
-        let (_adapter, tmp) = setup_adapter_with_run(run_id);
+    fn setup_adapter_with_log_dir(run_id: &str) -> (TestDb, SqliteHostAdapter, tempfile::TempDir) {
+        let (tmp, _adapter) = setup_adapter_with_run(run_id);
         let log_dir = tempfile::tempdir().unwrap();
         let adapter =
             SqliteHostAdapter::with_log_dir(tmp.path().to_path_buf(), log_dir.path().to_path_buf())
                 .unwrap();
-        (adapter, tmp, log_dir)
+        (tmp, adapter, log_dir)
     }
 
     fn write_log(dir: &tempfile::TempDir, run_id: &str, result_line: Option<&str>) {
@@ -620,7 +615,7 @@ mod tests {
     #[test]
     fn get_run_recovers_completed_from_log_when_terminal_write_missing() {
         let run_id = "recover-completed";
-        let (adapter, tmp, log_dir) = setup_adapter_with_log_dir(run_id);
+        let (tmp, adapter, log_dir) = setup_adapter_with_log_dir(run_id);
         // The process has exited and written its result line, but the
         // `Completed` write never reached the database (no on_event call).
         write_log(
@@ -647,7 +642,7 @@ mod tests {
     #[test]
     fn get_run_recovers_long_result_line_from_log() {
         let run_id = "recover-long-result";
-        let (adapter, _tmp, log_dir) = setup_adapter_with_log_dir(run_id);
+        let (_tmp, adapter, log_dir) = setup_adapter_with_log_dir(run_id);
         let text = format!("{}\nFLOW_OUTPUT {}", "é".repeat(10_000), "x".repeat(8_000));
         let line = serde_json::json!({
             "type": "result",
@@ -667,7 +662,7 @@ mod tests {
     #[test]
     fn get_run_recovers_failed_from_log_error_result() {
         let run_id = "recover-failed";
-        let (adapter, _tmp, log_dir) = setup_adapter_with_log_dir(run_id);
+        let (_tmp, adapter, log_dir) = setup_adapter_with_log_dir(run_id);
         write_log(
             &log_dir,
             run_id,
@@ -685,7 +680,7 @@ mod tests {
     #[test]
     fn get_run_leaves_running_without_log_result() {
         let run_id = "recover-none";
-        let (adapter, _tmp, log_dir) = setup_adapter_with_log_dir(run_id);
+        let (_tmp, adapter, log_dir) = setup_adapter_with_log_dir(run_id);
         // No log file at all.
         let run = adapter.get_run(run_id).unwrap().unwrap();
         assert_eq!(run.status, runkon_runtimes::RunStatus::Running);
@@ -699,7 +694,7 @@ mod tests {
     #[test]
     fn get_run_does_not_touch_terminal_rows() {
         let run_id = "recover-terminal";
-        let (adapter, _tmp, log_dir) = setup_adapter_with_log_dir(run_id);
+        let (_tmp, adapter, log_dir) = setup_adapter_with_log_dir(run_id);
         adapter.on_event(run_id, completed_event("A", "sess-a"));
         write_log(
             &log_dir,

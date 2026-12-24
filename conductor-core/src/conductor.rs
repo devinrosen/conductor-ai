@@ -45,7 +45,7 @@ impl Conductor {
 mod tests {
     use std::sync::Mutex;
 
-    use tempfile::NamedTempFile;
+    use crate::test_helpers::TestDb;
 
     use super::*;
 
@@ -62,7 +62,7 @@ mod tests {
 
     fn with_tmp_db<F: FnOnce() -> Result<Conductor>>(opener: F, label: &str) {
         let _guard = DB_PATH_ENV_LOCK.lock().unwrap();
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         unsafe {
             std::env::set_var("CONDUCTOR_DB_PATH", tmp.path());
         }
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn conn_db_path_returns_the_open_database() {
-        let tmp = NamedTempFile::new().unwrap();
+        let tmp = TestDb::new();
         let conductor = Conductor {
             conn: crate::test_helpers::open_test_db_file(tmp.path()),
             config: Config::default(),

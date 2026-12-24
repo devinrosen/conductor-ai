@@ -1,5 +1,5 @@
 use conductor_core::config::Config;
-use tempfile::NamedTempFile;
+use conductor_core::test_helpers::TestDb;
 
 use crate::state::AppState;
 
@@ -7,24 +7,24 @@ use crate::state::AppState;
 /// Both `state.db` and `state.db_path` point to the same file so that
 /// `spawn_blocking` closures opening their own connection see the same data.
 ///
-/// The caller must hold the returned `NamedTempFile` alive for the duration
-/// of the test — dropping it deletes the file.
-fn state_with_file_db(setup: impl FnOnce(&rusqlite::Connection)) -> (AppState, NamedTempFile) {
-    let tmp = NamedTempFile::new().expect("create temp db file");
+/// The caller must hold the returned [`TestDb`] for the duration of the test: dropping it
+/// deletes the database. It comes first, so that `let (_db, state) = …` drops the state before it.
+fn state_with_file_db(setup: impl FnOnce(&rusqlite::Connection)) -> (TestDb, AppState) {
+    let tmp = TestDb::new();
     let conn = conductor_core::db::open_database(tmp.path()).expect("open temp db");
     setup(&conn);
     let db_path = tmp.path().to_path_buf();
     let state = AppState::new(conn, Config::default(), db_path, 1);
-    (state, tmp)
+    (tmp, state)
 }
 
 /// AppState backed by a fresh on-disk DB with migrations applied. No seed data.
-pub fn empty_state() -> (AppState, NamedTempFile) {
+pub fn empty_state() -> (TestDb, AppState) {
     state_with_file_db(|_| {})
 }
 
 /// AppState with repo `r1` + worktree `w1` pre-seeded.
-pub fn seeded_state() -> (AppState, NamedTempFile) {
+pub fn seeded_state() -> (TestDb, AppState) {
     state_with_file_db(|conn| {
         conductor_core::test_helpers::insert_test_repo(conn, "r1", "test-repo", "/tmp/repo");
         conductor_core::test_helpers::insert_test_worktree(
@@ -38,7 +38,7 @@ pub fn seeded_state() -> (AppState, NamedTempFile) {
 }
 
 /// AppState with repo `r1`, worktree `w1`, and agent_run `ar1` pre-seeded.
-pub fn seeded_state_with_agent_run() -> (AppState, NamedTempFile) {
+pub fn seeded_state_with_agent_run() -> (TestDb, AppState) {
     state_with_file_db(|conn| {
         conductor_core::test_helpers::insert_test_repo(conn, "r1", "test-repo", "/tmp/repo");
         conductor_core::test_helpers::insert_test_worktree(

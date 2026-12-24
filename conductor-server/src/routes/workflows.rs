@@ -1329,20 +1329,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::routes::api_router;
-    use crate::test_helpers as th;
-
-    // These tests never exercise a path that opens `db_path` itself, so it does
-    // not need to point to a live file. These wrappers drop the NamedTempFile
-    // immediately, which is safe here.
-    fn empty_state() -> AppState {
-        th::empty_state().0
-    }
-    fn seeded_state() -> AppState {
-        th::seeded_state().0
-    }
-    fn seeded_state_with_agent_run() -> AppState {
-        th::seeded_state_with_agent_run().0
-    }
+    use crate::test_helpers::{empty_state, seeded_state, seeded_state_with_agent_run};
 
     async fn get_response(uri: &str, state: AppState) -> (StatusCode, serde_json::Value) {
         let (status, _, json) = get_response_with_headers(uri, state).await;
@@ -1434,7 +1421,7 @@ mod tests {
 
     #[test]
     fn runs_paging_has_no_overlap() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let seeded = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 5, 0);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_, p1) = rt.block_on(get_response(
@@ -1453,7 +1440,7 @@ mod tests {
 
     #[test]
     fn runs_default_limit_bounds_response() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         seed_runs(&state, "w1", WorkflowRunStatus::Completed, 51, 0);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (status, body) =
@@ -1464,7 +1451,7 @@ mod tests {
 
     #[test]
     fn runs_hide_dry_runs_unless_include_dry_run() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let real = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 1, 0);
         let dry = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 2, 10);
         {
@@ -1505,7 +1492,7 @@ mod tests {
 
     #[test]
     fn runs_worktree_filter() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         {
             let db = state.db.blocking_lock();
             conductor_core::test_helpers::insert_test_worktree(
@@ -1532,7 +1519,7 @@ mod tests {
 
     #[test]
     fn runs_on_merged_worktree_visibility() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let done = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 1, 0);
         let running = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 1);
         state
@@ -1560,7 +1547,7 @@ mod tests {
 
     #[test]
     fn runs_repo_filter_accepts_id_or_slug() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let ids = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 1, 0);
         let rt = tokio::runtime::Runtime::new().unwrap();
         for repo in ["r1", "test-repo"] {
@@ -1577,7 +1564,7 @@ mod tests {
 
     #[test]
     fn runs_top_level_only_pages_are_full_and_do_not_overlap() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let parents = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 5, 0);
         // Children start between and after their parents, so they'd land on every page.
         let mut children = Vec::new();
@@ -1625,7 +1612,7 @@ mod tests {
 
     #[test]
     fn runs_ticket_search() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let runs = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0);
         {
             let db = state.db.blocking_lock();
@@ -1693,7 +1680,7 @@ mod tests {
     #[test]
     fn runs_min_percentile_finds_outliers_on_either_measure() {
         use WorkflowRunStatus::*;
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let runs = seed_runs(&state, "w1", Completed, 7, 0);
         let figures = [
             (Some(95.0), Some(10.0)),
@@ -1781,7 +1768,7 @@ mod tests {
 
     #[test]
     fn a_run_in_progress_shows_how_long_it_has_waited() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let running = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0).remove(0);
         let ended = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 1, 0).remove(0);
         {
@@ -1832,13 +1819,13 @@ mod tests {
     async fn runs_min_percentile_outside_0_to_100_is_400() {
         for value in ["101", "-1", "NaN"] {
             let uri = format!("/api/workflows/runs?min_percentile={value}");
-            let (status, body) = get_response(&uri, empty_state()).await;
+            let (status, body) = get_response(&uri, empty_state().1).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
             assert_error_contains(&body, "min_percentile");
         }
         for value in ["0", "100"] {
             let uri = format!("/api/workflows/runs?min_percentile={value}");
-            let (status, _) = get_response(&uri, empty_state()).await;
+            let (status, _) = get_response(&uri, empty_state().1).await;
             assert_eq!(status, StatusCode::OK, "{value}");
         }
     }
@@ -1869,7 +1856,7 @@ mod tests {
             ),
         ] {
             let uri = format!("/api/workflows/runs{query}");
-            let (status, headers, _) = get_response_with_headers(&uri, seeded_state()).await;
+            let (status, headers, _) = get_response_with_headers(&uri, seeded_state().1).await;
             assert_eq!(status, StatusCode::OK, "{query}");
             let got = headers.get(FILTERS_HEADER).map(|v| v.to_str().unwrap());
             assert_eq!(got, want, "{query}");
@@ -1878,13 +1865,14 @@ mod tests {
 
     #[tokio::test]
     async fn status_valid_returns_200() {
-        let (status, _) = get_response("/api/workflows/runs?status=running", empty_state()).await;
+        let (status, _) = get_response("/api/workflows/runs?status=running", empty_state().1).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn status_bogus_returns_400() {
-        let (status, body) = get_response("/api/workflows/runs?status=bogus", empty_state()).await;
+        let (status, body) =
+            get_response("/api/workflows/runs?status=bogus", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_error_contains(&body, "unknown WorkflowRunStatus: bogus");
     }
@@ -1892,51 +1880,56 @@ mod tests {
     #[tokio::test]
     async fn status_mixed_valid_and_bogus_returns_400() {
         let (status, _) =
-            get_response("/api/workflows/runs?status=running,bogus", empty_state()).await;
+            get_response("/api/workflows/runs?status=running,bogus", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn status_empty_param_returns_200() {
-        let (status, _) = get_response("/api/workflows/runs?status=", empty_state()).await;
+        let (status, _) = get_response("/api/workflows/runs?status=", empty_state().1).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn status_absent_returns_200() {
-        let (status, _) = get_response("/api/workflows/runs", empty_state()).await;
+        let (status, _) = get_response("/api/workflows/runs", empty_state().1).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn status_trailing_comma_returns_400() {
-        let (status, _) = get_response("/api/workflows/runs?status=running,", empty_state()).await;
+        let (status, _) =
+            get_response("/api/workflows/runs?status=running,", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn status_leading_comma_returns_400() {
-        let (status, _) = get_response("/api/workflows/runs?status=,running", empty_state()).await;
+        let (status, _) =
+            get_response("/api/workflows/runs?status=,running", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn status_double_comma_returns_400() {
-        let (status, _) =
-            get_response("/api/workflows/runs?status=running,,waiting", empty_state()).await;
+        let (status, _) = get_response(
+            "/api/workflows/runs?status=running,,waiting",
+            empty_state().1,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn status_all_commas_returns_400() {
-        let (status, body) = get_response("/api/workflows/runs?status=,,,", empty_state()).await;
+        let (status, body) = get_response("/api/workflows/runs?status=,,,", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_error_contains(&body, "empty status token in list");
     }
 
     #[tokio::test]
     async fn status_whitespace_only_param_returns_400() {
-        let (status, body) = get_response("/api/workflows/runs?status=%20", empty_state()).await;
+        let (status, body) = get_response("/api/workflows/runs?status=%20", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_error_contains(&body, "empty status token in list");
     }
@@ -1945,7 +1938,7 @@ mod tests {
     async fn status_whitespace_only_token_in_csv_returns_400() {
         let (status, body) = get_response(
             "/api/workflows/runs?status=running,%20,waiting",
-            empty_state(),
+            empty_state().1,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1954,13 +1947,13 @@ mod tests {
 
     #[tokio::test]
     async fn status_whitespace_only_tokens_only_returns_400() {
-        let (status, _) = get_response("/api/workflows/runs?status=%20,%20", empty_state()).await;
+        let (status, _) = get_response("/api/workflows/runs?status=%20,%20", empty_state().1).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn repo_filter_by_ulid_returns_matching_run() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let repo_id = "01TESTREPOULID0000000000001";
         {
             let db = state.db.lock().await;
@@ -2003,7 +1996,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_run_has_its_total_duration() {
-        let (state, _db_file) = th::seeded_state_with_agent_run();
+        let (_db, state) = seeded_state_with_agent_run();
         let run_id = {
             let db = state.db.lock().await;
             let run = conductor_core::workflow::create_workflow_run(
@@ -2045,7 +2038,7 @@ mod tests {
     async fn repo_filter_nonexistent_ulid_returns_404() {
         let (status, _) = get_response(
             "/api/workflows/runs?repo=01NONEXISTENTREPO000000000",
-            empty_state(),
+            empty_state().1,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2053,7 +2046,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_steps_attached_filters_to_running_and_waiting() {
-        let state = seeded_state_with_agent_run();
+        let (_db, state) = seeded_state_with_agent_run();
         {
             let db = state.db.lock().await;
             // worktree_id = None so the run is visible without an active worktree join
@@ -2202,7 +2195,7 @@ mod tests {
     /// The run detail has the active steps too, and a step in no pool says `null` (#4189).
     #[tokio::test]
     async fn the_run_detail_has_each_active_steps_pool() {
-        let state = seeded_state_with_agent_run();
+        let (_db, state) = seeded_state_with_agent_run();
         let run_id = {
             let db = state.db.lock().await;
             let run = conductor_core::workflow::create_workflow_run(
@@ -2245,7 +2238,8 @@ mod tests {
     #[tokio::test]
     async fn fire_workflow_notification_completes_without_panic() {
         let conn = conductor_core::test_helpers::create_test_conn();
-        let (_, db_path) = conductor_core::test_helpers::create_file_test_db();
+        let (file_db, _) = conductor_core::test_helpers::create_file_test_db();
+        let db_path = file_db.path().to_path_buf();
         let notifications = conductor_core::config::NotificationConfig::default(); // enabled=false
 
         tokio::task::spawn_blocking(move || {
@@ -2253,9 +2247,7 @@ mod tests {
                 conn: &conn,
                 config: &notifications,
                 hooks: conductor_core::notify::NotifyHooks::none(),
-                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
-                    std::path::PathBuf::from(db_path),
-                )),
+                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
             };
             fire_workflow_notification(
                 &ctx,
@@ -2297,9 +2289,11 @@ mod tests {
 
     #[tokio::test]
     async fn error_path_key_deduplicates() {
-        let (_, db_path) = conductor_core::test_helpers::create_file_test_db();
+        let (file_db, _) = conductor_core::test_helpers::create_file_test_db();
+        let db_path = file_db.path().to_path_buf();
 
-        let db = empty_state().db;
+        let (_state_db, state) = empty_state();
+        let db = Arc::clone(&state.db);
         let notifications = test_notification_config();
 
         let bucket = std::time::SystemTime::now()
@@ -2320,9 +2314,7 @@ mod tests {
                 conn: &conn,
                 config: &notifications1,
                 hooks: conductor_core::notify::NotifyHooks::none(),
-                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
-                    std::path::PathBuf::from(db_path1),
-                )),
+                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path1)),
             };
             fire_workflow_notification(
                 &ctx,
@@ -2355,9 +2347,7 @@ mod tests {
                 conn: &conn,
                 config: &notifications,
                 hooks: conductor_core::notify::NotifyHooks::none(),
-                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
-                    std::path::PathBuf::from(db_path2),
-                )),
+                dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path2)),
             };
             fire_workflow_notification(
                 &ctx,
@@ -2397,7 +2387,8 @@ mod tests {
 
     #[tokio::test]
     async fn fire_workflow_notification_with_notifications_enabled_claims_log_row() {
-        let (conn, db_path) = conductor_core::test_helpers::create_file_test_db();
+        let (file_db, conn) = conductor_core::test_helpers::create_file_test_db();
+        let db_path = file_db.path().to_path_buf();
         let notifications = test_notification_config();
 
         tokio::task::spawn_blocking(move || {
@@ -2406,7 +2397,7 @@ mod tests {
                 config: &notifications,
                 hooks: conductor_core::notify::NotifyHooks::none(),
                 dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
-                    std::path::PathBuf::from(&db_path),
+                    db_path.clone(),
                 )),
             };
             fire_workflow_notification(
@@ -2447,7 +2438,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_runs_notification_does_not_need_the_shared_connection() {
-        let (state, _db_file) = th::seeded_state();
+        let (_db, state) = seeded_state();
         state.config.write().await.notifications = test_notification_config();
         let shared = state.db.lock().await;
 
@@ -2509,7 +2500,7 @@ mod tests {
             .unwrap();
         assert_eq!(ready, "ready\n");
 
-        let (state, _db_file) = th::seeded_state_with_agent_run();
+        let (_db, state) = seeded_state_with_agent_run();
         let run_id = {
             let db = state.db.lock().await;
             AgentManager::new(&db)
@@ -2661,7 +2652,7 @@ mod tests {
 
     #[tokio::test]
     async fn gate_plan_without_waiting_gate_is_404() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         let (status, _) =
             get_response(&format!("/api/workflows/runs/{run_id}/gate/plan"), state).await;
@@ -2672,7 +2663,7 @@ mod tests {
     async fn gate_plan_returns_the_file_inside_the_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("PLAN.md"), "# the plan").unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let plan = tmp.path().join("PLAN.md");
         let run_id = seed_plan_gate(&state, tmp.path(), plan.to_str().unwrap()).await;
         let (status, body) =
@@ -2696,7 +2687,7 @@ mod tests {
     #[tokio::test]
     async fn gate_plan_without_plan_path_is_404() {
         let tmp = tempfile::tempdir().unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_plan_gate(&state, tmp.path(), "PLAN.md").await;
         state
             .db
@@ -2715,7 +2706,7 @@ mod tests {
     #[tokio::test]
     async fn gate_plan_for_a_run_with_no_worktree_or_repo_is_404() {
         let tmp = tempfile::tempdir().unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_plan_gate(&state, tmp.path(), "PLAN.md").await;
         state
             .db
@@ -2734,7 +2725,7 @@ mod tests {
     #[tokio::test]
     async fn gate_plan_with_a_missing_file_is_404() {
         let tmp = tempfile::tempdir().unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_plan_gate(&state, tmp.path(), "NOPE.md").await;
         let (status, body) =
             get_response(&format!("/api/workflows/runs/{run_id}/gate/plan"), state).await;
@@ -2746,7 +2737,7 @@ mod tests {
         let cap = conductor_core::workflow::GATE_PLAN_MAX_BYTES as usize;
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("PLAN.md"), vec![b'a'; cap + 10]).unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_plan_gate(&state, tmp.path(), "PLAN.md").await;
         let (status, body) =
             get_response(&format!("/api/workflows/runs/{run_id}/gate/plan"), state).await;
@@ -2761,7 +2752,7 @@ mod tests {
         let wt = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join("secret.txt"), "s").unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let secret = other.path().join("secret.txt");
         let run_id = seed_plan_gate(&state, wt.path(), secret.to_str().unwrap()).await;
         let (status, _) =
@@ -2774,7 +2765,7 @@ mod tests {
     /// The iPhone app reads a review round's numbers from here (#3833).
     #[tokio::test]
     async fn steps_return_the_review_stop_counts_in_structured_output() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         let out = serde_json::json!({
             "markers": ["stop_for_review"],
@@ -2815,7 +2806,7 @@ mod tests {
     async fn step_log_run_not_found_returns_error() {
         let (status, _) = get_response(
             "/api/workflows/runs/nonexistent-run/steps/my-step/log",
-            empty_state(),
+            empty_state().1,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2823,7 +2814,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_step_not_found_returns_error() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         let (status, body) = get_response(
             &format!("/api/workflows/runs/{run_id}/steps/missing-step/log"),
@@ -2836,7 +2827,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_no_child_run_returns_error() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         {
             let db = state.db.lock().await;
@@ -2855,7 +2846,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_missing_file_returns_io_error() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         {
             let db = state.db.lock().await;
@@ -2897,7 +2888,7 @@ mod tests {
     /// While a script step runs, its log path is recorded before the file exists (#4306).
     #[tokio::test]
     async fn step_log_of_script_step_without_its_file() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("verify.log").to_str().unwrap().to_string();
@@ -2938,7 +2929,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_happy_path_returns_log_content() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
 
         // Write a temp log file inside agent_log_dir so validation passes.
@@ -2978,7 +2969,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_mode_result_returns_only_final_result() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
 
         let log_dir = conductor_core::test_helpers::ensure_agent_log_dir();
@@ -3053,7 +3044,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_mode_tail_returns_last_lines() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let content: String = (0..5).map(|i| format!("{{\"i\":{i}}}\n")).collect();
         let (run_id, _log) = seed_step_with_log(&state, &content).await;
 
@@ -3071,7 +3062,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_without_mode_returns_full_log() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let content = "{\"type\":\"assistant\"}\n{\"type\":\"result\",\"result\":\"done\"}\n";
         let (run_id, _log) = seed_step_with_log(&state, content).await;
 
@@ -3087,7 +3078,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_invalid_mode_returns_error() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let (run_id, _log) = seed_step_with_log(&state, "x\n").await;
 
         let (status, body) = get_response(
@@ -3104,7 +3095,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_multi_iteration_returns_last_iteration() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
 
         // Write two log files inside agent_log_dir so validation passes.
@@ -3168,7 +3159,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_three_iterations_returns_last() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
 
         // Write log files inside agent_log_dir so validation passes.
@@ -3220,7 +3211,7 @@ mod tests {
 
     #[tokio::test]
     async fn step_log_multi_step_name_isolation() {
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_workflow_fixtures(&state).await;
 
         // Write log files inside agent_log_dir so validation passes.
@@ -3335,7 +3326,7 @@ mod tests {
 
     #[test]
     fn dismiss_run_and_undo() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
         let uri = format!("/api/workflows/runs/{id}/dismiss");
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3360,7 +3351,7 @@ mod tests {
 
     #[test]
     fn dismiss_running_run_is_409() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let id = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0).remove(0);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (status, body) = rt.block_on(post_dismiss(
@@ -3376,7 +3367,7 @@ mod tests {
     #[tokio::test]
     async fn dismiss_unknown_run_is_404() {
         let (status, _) = post_dismiss(
-            empty_state(),
+            empty_state().1,
             "/api/workflows/runs/nope/dismiss".to_string(),
             "127.0.0.1:0",
         )
@@ -3386,7 +3377,7 @@ mod tests {
 
     #[test]
     fn dismiss_rejects_non_loopback_request() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (status, body) = rt.block_on(post_dismiss(
@@ -3400,7 +3391,7 @@ mod tests {
 
     #[test]
     fn runs_exclude_dismissed_drops_only_dismissed_runs() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let ids = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 2, 0);
         dismiss_on(&state, &ids[0]);
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3421,7 +3412,7 @@ mod tests {
 
     #[test]
     fn resume_dismissed_run_is_409() {
-        let state = seeded_state();
+        let (_db, state) = seeded_state();
         let id = seed_runs(&state, "w1", WorkflowRunStatus::Failed, 1, 0).remove(0);
         dismiss_on(&state, &id);
         let req = Request::builder()
@@ -3450,7 +3441,7 @@ mod tests {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;
 
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let app = api_router().with_state(state);
         let non_loopback: SocketAddr = "192.168.1.100:0".parse().unwrap();
         let mut req = Request::builder()
@@ -3474,7 +3465,7 @@ mod tests {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;
 
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let app = api_router().with_state(state);
         let non_loopback: SocketAddr = "192.168.1.100:0".parse().unwrap();
         let mut req = Request::builder()
@@ -3502,7 +3493,7 @@ mod tests {
         body: &str,
     ) -> (StatusCode, String, Option<String>) {
         let tmp = tempfile::tempdir().unwrap();
-        let state = empty_state();
+        let (_db, state) = empty_state();
         let run_id = seed_plan_gate(&state, tmp.path(), "PLAN.md").await;
 
         let mut builder = Request::builder()
