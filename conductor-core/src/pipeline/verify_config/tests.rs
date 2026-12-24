@@ -1532,19 +1532,38 @@ fn downstream_conductor_ai() {
     );
     assert_eq!(
         c.path_crates,
-        vec![kl(
-            ".config",
-            &[
-                "conductor-core",
-                "conductor-cli",
-                "conductor-tui",
-                "conductor-server"
-            ]
-        ),]
+        vec![
+            kl(
+                ".config",
+                &[
+                    "conductor-core",
+                    "conductor-cli",
+                    "conductor-tui",
+                    "conductor-server"
+                ]
+            ),
+            kl(
+                "rust-toolchain.toml",
+                &[
+                    "conductor-core",
+                    "conductor-cli",
+                    "conductor-tui",
+                    "conductor-server"
+                ]
+            ),
+        ]
     );
     // #4244: a pipeline-only change runs the listed tests, not the whole suites.
     let keys: Vec<&str> = c.path_tests.iter().map(|p| p.key.as_str()).collect();
-    assert_eq!(keys, vec![".conductor", "pipeline", "conductor-server"]);
+    assert_eq!(
+        keys,
+        vec![
+            ".conductor",
+            "pipeline",
+            ".github/workflows/ci.yml",
+            "conductor-server"
+        ]
+    );
 }
 
 #[test]
