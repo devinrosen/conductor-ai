@@ -31,6 +31,10 @@
 # comments of triage and of address-reviews, which posts one for a partly fixed finding) are what
 # this step is for, with either delivery.
 #
+# Also emits `replies_review_commit`: the commit of that review ("" when there is none or it isn't
+# known). A reply that accepts removed tests covers the ones listed at that commit (#4312,
+# accepted-tests.sh).
+#
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
 
@@ -48,12 +52,14 @@ MAX_BODY_CHARS=2000
 NEEDS_PREV=false
 [ "${PREVIOUS_NEEDS_CHECK:-}" = "true" ] && NEEDS_PREV=true
 
+REVIEW_COMMIT=""
+
 emit() {
   # $1 = context string, $2 = replies JSON array
-  jq -cn --arg context "$1" --argjson replies "$2" --argjson prev "${NEEDS_PREV}" \
+  jq -cn --arg context "$1" --argjson replies "$2" --argjson prev "${NEEDS_PREV}" --arg commit "${REVIEW_COMMIT}" \
     '{markers: ((if ($replies | length) > 0 then ["has_replies"] else [] end)
                 + (if ($replies | length) > 0 or $prev then ["needs_reply_check"] else [] end)),
-      context: $context, replies: $replies}' \
+      context: $context, replies: $replies, replies_review_commit: $commit}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -89,6 +95,7 @@ if [ -z "${LAST_REVIEW}" ]; then
   exit 0
 fi
 SINCE=$(echo "${LAST_REVIEW}" | jq -r '.submitted_at')
+REVIEW_COMMIT=$(echo "${LAST_REVIEW}" | jq -r '.commit_id // ""')
 
 if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' | jq -s '.'); then
   echo "Note: could not read the PR comments on PR #${PR_NUMBER}; continuing without them." >&2

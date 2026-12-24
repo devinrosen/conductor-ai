@@ -153,7 +153,8 @@ refs=$(pipeline_refs "$REPO_ROOT" | cut -f1)
 for want in .conductor/scripts/lib-verify-config.sh .conductor/workflows/hook-before-review.wf \
   .conductor/prompts/review-diff-scope.md .conductor/schemas/review-findings.yaml \
   .conductor/agents/review-architecture.md .conductor/scripts/select-reviewers.sh \
-  .conductor/scripts/lib-check-text.sh .conductor/scripts/lib-path.sh; do
+  .conductor/scripts/lib-check-text.sh .conductor/scripts/lib-path.sh \
+  .conductor/scripts/accepted-tests.sh .conductor/scripts/lib-removed-tests.sh; do
   grep -qxF "$want" <<< "$refs" || fail "the walk didn't reach $want; it reached:
 $refs"
 done

@@ -56,6 +56,8 @@
 # gets a "Needs a person's sign-off" section listing them and the ways to clear them. When every
 # posted blocking finding is one, it is posted as a COMMENT, not REQUEST_CHANGES; other blocking
 # findings keep the usual event. The payload stays not approved.
+# Findings in accepted_sign_offs, about tests a person accepted earlier (#4312), are listed as
+# "Accepted by a person" and don't block.
 #
 # Any "<!--" in the visible text (findings, replies, reasons, hook output) is defused to
 # "&lt;!--", so that text can't plant a conductor marker; the real markers come after it (#3787).
@@ -703,7 +705,8 @@ if [ "${OVERALL_APPROVED}" != "true" ] && [ "${SIGN_OFF_COUNT}" -gt 0 ]; then
     "\nTo clear them, a person either:",
     "- cites, in the PR description, the issue or commit that decided each behaviour goes, then re-runs review-pr;",
     "- replies on the PR naming the test file, to accept the removal;",
-    "- or approves at iterate-pr'"'"'s review gate, which accepts these findings at this commit."
+    "- or approves at iterate-pr'"'"'s review gate, which accepts these findings at this commit.",
+    "\nA test accepted by a reply or at the gate is not asked about again on this PR while it stays removed or flipped."
   ')
   REVIEW_BODY="${REVIEW_BODY}
 ${SIGN_OFF_SECTION}"
@@ -734,6 +737,17 @@ if [ "$(echo "${PRIOR_OUTPUT}" | jq '.answered_findings // [] | length')" -gt 0 
   ')
   REVIEW_BODY="${REVIEW_BODY}
 ${ANSWERED_SECTION}"
+fi
+
+# Sign-off findings about tests a person accepted earlier on this PR (#4312).
+if [ "$(echo "${PRIOR_OUTPUT}" | jq '.accepted_sign_offs // [] | length')" -gt 0 ]; then
+  ACCEPTED_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r "${FINDINGS_JQ_DEFS}"'
+    "\n### Accepted by a person (\(.accepted_sign_offs | length), not blocking)\n",
+    ((.accepted_sign_offs)[] | .line = lineno
+      | "- \(where): \(.message // "" | short)\n  - Accepted by \(.accepted_by) at \(.accepted_commit)")
+  ')
+  REVIEW_BODY="${REVIEW_BODY}
+${ACCEPTED_SECTION}"
 fi
 
 # Previous-round findings review-reply-check couldn't confirm fixed, in a file that changed or

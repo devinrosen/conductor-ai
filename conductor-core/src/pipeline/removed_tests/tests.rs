@@ -418,6 +418,75 @@ fn the_section_lists_every_kind() {
 }
 
 #[test]
+fn the_section_names_who_accepted_a_test_and_at_which_commit() {
+    use crate::pipeline::accepted_tests::{AcceptedTest, AcceptedVia};
+
+    let r = RemovedTestsReport {
+        removed: vec![
+            RemovedTest {
+                file: "a.rs".into(),
+                name: "gone".into(),
+                line: 3,
+            },
+            RemovedTest {
+                file: "a.rs".into(),
+                name: "also_gone".into(),
+                line: 6,
+            },
+        ],
+        flipped: vec![ChangedTest {
+            file: "b.ts".into(),
+            old_name: "allows x".into(),
+            new_name: "denies x".into(),
+            line: 1,
+        }],
+        ..RemovedTestsReport::default()
+    };
+    let removed = HeldAcceptance {
+        test: AcceptedTest {
+            file: "a.rs".into(),
+            name: "gone".into(),
+            kind: TestChange::Removed,
+            new_name: None,
+            count: 1,
+            accepted_by: "devin".into(),
+            accepted_at: "2026-01-02T01:00:00Z".into(),
+            via: AcceptedVia::ReviewStop,
+            commit: "c594595aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            url: None,
+        },
+        lines: vec![3],
+    };
+    let mut flipped = removed.clone();
+    flipped.test.file = "b.ts".into();
+    flipped.test.name = "allows x".into();
+    flipped.test.kind = TestChange::Flipped;
+    flipped.test.new_name = Some("denies x".into());
+    flipped.test.via = AcceptedVia::Reply;
+    flipped.test.url = Some("https://github.com/o/r/pull/7#issuecomment-1".into());
+
+    let s = r.section_with(&[removed, flipped.clone()]);
+    assert!(s.contains("A test that a person accepted needs no other decision"), "{s}");
+    assert!(
+        s.ends_with(
+            "\n\n- Flipped: `b.ts`: `allows x` → `denies x` (accepted by `devin` at `c594595`, \
+             [reply](https://github.com/o/r/pull/7#issuecomment-1))\n\
+             - Removed: `a.rs`: `gone` (accepted by `devin` at `c594595`, review stop)\n\
+             - Removed: `a.rs`: `also_gone`"
+        ),
+        "{s}"
+    );
+
+    // The same test flipped to another name isn't the accepted one, and a URL that could break
+    // out of the link is left out.
+    let mut other = flipped.clone();
+    other.test.new_name = Some("refuses x".into());
+    assert!(!r.section_with(&[other]).contains("(accepted by"));
+    flipped.test.url = Some("https://x.example/a) [b](https://y.example".into());
+    assert!(r.section_with(&[flipped]).contains("`c594595`, reply)"));
+}
+
+#[test]
 fn name_status_output_is_parsed() {
     let out = "M\0src/a.rs\0R087\0old.rs\0new.rs\0D\0gone.rs\0A\0added.rs\0C100\0x.rs\0y.rs\0";
     let s = |v: &str| Some(v.to_string());

@@ -22,6 +22,7 @@
 #   fetch-previous-round and fetch-plan-decisions, whose previous_round and user_decisions go
 #   into those prompts (#3465, #3484).
 # - The verdict: validate-workflows (its reviewer-shaped result blocks), fetch-pr-replies,
+#   accepted-tests and lib-removed-tests.sh (the tests a person accepted, #4312),
 #   aggregate-reviews, lib-findings.sh, submit-review, review-notice and lib-review-notice.sh,
 #   review-body-sections and lib-review-sections.sh, lib-pin-change.sh, lib-check-text.sh
 #   (sourced into submit-review, so its code runs where the verdict is posted),
@@ -49,7 +50,7 @@
 # script without its ending, so a repo's submit-review.py replaces submit-review.sh, and a
 # change to it must need the same sign-off. Two endings (submit-review.sh.bak) don't match.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|prompts/(review-diff-scope|off-diff-findings|repo-context)\.md|workflows/(review-pr|hook-reviewers|hook-before-review)\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|select-reviewers|review-scope|fetch-previous-round|fetch-plan-decisions|validate-workflows|lib-diff-range|lib-findings|lib-gh-retry|lib-path|lib-pipeline-conductor|lib-reviewers|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice|lib-verify-config|lib-check-text)(\.[A-Za-z0-9]+)?)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|prompts/(review-diff-scope|off-diff-findings|repo-context)\.md|workflows/(review-pr|hook-reviewers|hook-before-review)\.wf|pipeline\.toml|scripts/(aggregate-reviews|accepted-tests|lib-removed-tests|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|select-reviewers|review-scope|fetch-previous-round|fetch-plan-decisions|validate-workflows|lib-diff-range|lib-findings|lib-gh-retry|lib-path|lib-pipeline-conductor|lib-reviewers|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice|lib-verify-config|lib-check-text)(\.[A-Za-z0-9]+)?)$'
 
 # The per-repo verify.toml, whose [review] table decides which conditional reviewers run.
 REVIEW_VERIFY_TOML=".conductor/verify.toml"

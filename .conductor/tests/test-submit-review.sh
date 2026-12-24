@@ -1256,4 +1256,21 @@ assert_jq '.event == "REQUEST_CHANGES"'
 posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
 case "$posted_body" in *"sign-off"*) fail "sign-off section without a sign-off finding: $posted_body" ;; esac
 
+case_begin "sign-off findings about tests a person accepted are listed and don't block (#4312)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Test Coverage","summary":"s","off_diff_findings":[],"blocking_findings":[],
+  "accepted_sign_offs":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage",
+    "message":"Removed test `gone` has no cited decision.","accepted_by":"devin","accepted_commit":"c594595"}]}'
+run_submit
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_jq '.overall_approved == true'
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in
+  *"### Accepted by a person (1, not blocking)"*'- `src/a.txt:1`: Removed test `gone` has no cited decision.'*"Accepted by devin at c594595"*) ;;
+  *) fail "the accepted tests are not listed: $posted_body" ;;
+esac
+case "$posted_body" in *"Needs a person's sign-off"*) fail "an accepted test still needs a sign-off" ;; esac
+
 finish

@@ -323,4 +323,47 @@ assert_exit 0
 assert_marker reuse_review
 assert_jq '.review_paths == "[]"'
 
+# --- accepted removed tests (#4312) ---
+# lookup_case SIGN_OFF ANSWER_JSON — a reusable review on HEAD whose one finding is a sign-off one
+# (true) or not (false), and a stub conductor that answers `pipeline review-acceptance`.
+lookup_case() {
+  new_case
+  payload=$(jq -nc --argjson s "$1" '{v: 1, overall_approved: false, summary: "s", scope: "full", since: "",
+    blocking_findings: [{reviewer: "Test Coverage", file: "src/t.rs", line: 4, severity: "critical", message: "m", sign_off: $s}]}')
+  echo "[$(review "$head" | jq -c --arg p "$(b64 "$payload")" '.body = "review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 \($p) -->"')]" > "$stub/reviews.json"
+  echo "$2" > "$stub/answer.json"
+  cat > "$stub/bin/scope-conductor" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_STUB_DIR/lookups"
+cat "$GH_STUB_DIR/answer.json"
+[ -s "$GH_STUB_DIR/answer.json" ]
+STUB
+  chmod +x "$stub/bin/scope-conductor"
+}
+ACCEPTED='{"accepted": true, "recorded": true}'
+
+case_begin "a review whose removed tests a person accepted at HEAD is not reused (#4312)"
+lookup_case true "$ACCEPTED"
+run_scope VERIFY_CONFIG_CONDUCTOR="$stub/bin/scope-conductor" WORKFLOW_RUN_ID=01ITER
+assert_exit 0
+assert_no_marker reuse_review
+assert_jq '.review_scope == "full" and .review_since == "" and .reuse_review_id == ""'
+assert_context_contains "accepted the removed or flipped tests"
+assert_eq "pipeline review-acceptance --for-run 01ITER --pr 7 --head $head" "$(cat "$stub/lookups")" "the lookup"
+
+case_begin "it is reused as before without an acceptance, a record of it, a run ID or an answer (#4312)"
+while IFS='|' read -r sign_off answer run_id; do
+  lookup_case "$sign_off" "$answer"
+  run_scope VERIFY_CONFIG_CONDUCTOR="$stub/bin/scope-conductor" WORKFLOW_RUN_ID="$run_id"
+  assert_exit 0
+  assert_marker reuse_review
+done <<CASES
+true|{"accepted": false}|01ITER
+true|{"accepted": true, "recorded": false}|01ITER
+true||01ITER
+true|$ACCEPTED|
+true|$ACCEPTED|{{workflow_run_id}}
+false|$ACCEPTED|01ITER
+CASES
+
 finish

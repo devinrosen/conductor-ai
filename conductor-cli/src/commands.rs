@@ -2635,7 +2635,8 @@ pub enum PipelineCommands {
     ///
     /// Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also
     /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
-    /// `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
+    /// `accepted_at`, `note`, `findings`, `sign_offs` (those of the findings about a removed or
+    /// flipped test), `via` (`review_stop` or `pushback`) and `recorded` (posted on the PR).
     ///
     /// Exit status: 0 for either answer, 1 on an error.
     ReviewAcceptance {
@@ -2656,6 +2657,57 @@ pub enum PipelineCommands {
         /// The reviewed commit, the full SHA
         #[arg(long, value_name = "SHA", requires = "for_run")]
         head: Option<String>,
+    },
+    /// Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of
+    /// JSON.
+    ///
+    /// A person accepts such a test at one of iterate-pr's review gates, or with a reply on the
+    /// PR that answers the finding and names the test file. The acceptance holds for the rest of
+    /// the PR while the test stays removed or flipped: git history is checked, so a test that was
+    /// restored, or whose kind or new name changed, is asked about again. The records come from
+    /// the script steps' own rows in conductor's database, never from a comment. The rules are
+    /// conductor-core's `pipeline::accepted_tests` and `workflow::review_acceptance`. Opens the
+    /// database read-only and never migrates it.
+    ///
+    /// `--gate-run` prints what the approved gate of one iterate-pr run accepts, for
+    /// record-review-acceptance.sh, with the state at the commit it was about. `--for-run` with
+    /// `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and
+    /// adds this round's replies from $PRIOR_CONTEXTS when it is set.
+    ///
+    /// Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`,
+    /// `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed
+    /// tests that still need a decision), `new_acceptances` (what the gate or this round's
+    /// replies accept, for the step to record), `section` (the PR body's
+    /// `## Removed or changed tests`) and `warnings` (why an acceptance could not be checked).
+    ///
+    /// Exit status: 0, or 1 on an error, printed on stderr.
+    AcceptedTests {
+        /// The iterate-pr run whose gate was approved
+        #[arg(
+            long,
+            value_name = "RUN_ID",
+            required_unless_present = "for_run",
+            conflicts_with_all = ["for_run", "head"]
+        )]
+        gate_run: Option<String>,
+        /// The run that asks; its repo is searched for acceptances
+        #[arg(long, value_name = "RUN_ID", requires = "pr")]
+        for_run: Option<String>,
+        /// The PR number
+        #[arg(long, value_name = "N", requires = "for_run")]
+        pr: Option<u64>,
+        /// The PR's head (default: HEAD)
+        #[arg(long, value_name = "REF")]
+        head: Option<String>,
+        /// The base: the PR's base branch, such as origin/main
+        #[arg(long, value_name = "REF")]
+        base: String,
+        /// Read `[[test_pattern]]` from this ref's .conductor/verify.toml (default: none)
+        #[arg(long, value_name = "REF")]
+        patterns_from: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
     },
     /// Print the database schema versions this conductor supports, one per line (#4110), for
     /// lib-branch-home.sh.

@@ -391,6 +391,27 @@ assert_list_contains "No list:"
 assert_list_contains "conductor older than 0.34.0"
 assert_no_edit
 
+case_begin "a conductor without accepted-tests lists every test as before (#4312)"
+new_repo
+base_file src/lib.rs "$RS_BASE"
+pr_branch
+pr_file src/lib.rs '#[test]
+fn keeps_order() {}'
+cat > "$OLD_DIR/conductor" <<STUB
+#!/usr/bin/env bash
+case "\$*" in *accepted-tests*) echo "error: unrecognized subcommand 'accepted-tests'" >&2; exit 2 ;; esac
+exec "$VERIFY_CONFIG_CONDUCTOR" "\$@"
+STUB
+reset_body
+detect "VERIFY_CONFIG_CONDUCTOR=$OLD_DIR/conductor" WORKFLOW_RUN_ID=01REVIEW
+assert_exit 0
+assert_marker has_removed_tests
+assert_jq '.removed_tests_count == "1" and .removed_tests_listed == "true"'
+assert_list_contains '`gone_test`'
+assert_list_not_contains "Accepted by a person"
+assert_stderr_contains "conductor older than 0.44.0"
+assert_edited_contains '- Removed: `src/lib.rs`: `gone_test`'
+
 case_begin "no BASE_BRANCH: a note, exit 0"
 new_repo
 pr_branch

@@ -3,8 +3,9 @@
 # verify-config and verify-plan (lib-verify-config.sh, #3705, #3706), review-state
 # (aggregate-reviews.sh) and hook-context (hook-context.sh, #3707), commit-message
 # (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708; detect-removed-tests.sh,
-# #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853),
-# removed-tests (detect-removed-tests.sh, #3986) and changed (detect-declared-reviewers.sh, #3899),
+# #3986), review-acceptance (check-pr-ready.sh, record-review-acceptance.sh, #3853, and
+# review-scope.sh, #4312), removed-tests (detect-removed-tests.sh, #3986), accepted-tests
+# (lib-removed-tests.sh, #4312) and changed (detect-declared-reviewers.sh, #3899),
 # and `conductor workflow diagram` (workflow-diagrams.sh, #4283).
 # Source it; it defines functions and runs nothing.
 #

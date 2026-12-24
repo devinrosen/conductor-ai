@@ -23,6 +23,7 @@ Commands:
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
   removed-tests      List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step
   review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), or at prepare-merge's merge gate (#4301), as one line of JSON
+  accepted-tests     Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of JSON
   schema-versions    Print the database schema versions this conductor supports, one per line (#4110), for lib-branch-home.sh
   help               Print this message or the help of the given subcommand(s)
 
@@ -551,7 +552,7 @@ Say whether a person accepted a review's blocking findings at iterate-pr's revie
 
 The answer comes from the gate's own row in conductor's database, never from a review, a comment or an agent's output. "Review stop" below and in `reason` means any of these gates. `--gate-run` reads the newest review stop of one iterate-pr run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh; only it reads the merge gate, and only one that asked about removed or flipped tests. The rules are conductor-core's `workflow::review_acceptance`. Opens the database read-only and never migrates it.
 
-Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`, `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
+Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`, `accepted_at`, `note`, `findings`, `sign_offs` (those of the findings about a removed or flipped test), `via` (`review_stop` or `pushback`) and `recorded` (posted on the PR).
 
 Exit status: 0 for either answer, 1 on an error.
 
@@ -569,6 +570,47 @@ Options:
 
       --head <SHA>
           The reviewed commit, the full SHA
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline accepted-tests
+
+```text
+Say which of a PR's removed or flipped tests a person accepted (#4312), as one line of JSON.
+
+A person accepts such a test at one of iterate-pr's review gates, or with a reply on the PR that answers the finding and names the test file. The acceptance holds for the rest of the PR while the test stays removed or flipped: git history is checked, so a test that was restored, or whose kind or new name changed, is asked about again. The records come from the script steps' own rows in conductor's database, never from a comment. The rules are conductor-core's `pipeline::accepted_tests` and `workflow::review_acceptance`. Opens the database read-only and never migrates it.
+
+`--gate-run` prints what the approved gate of one iterate-pr run accepts, for record-review-acceptance.sh, with the state at the commit it was about. `--for-run` with `--pr` prints the state at `--head`, for detect-removed-tests.sh and accepted-tests.sh, and adds this round's replies from $PRIOR_CONTEXTS when it is set.
+
+Prints `head`, `accepted_tests` (`file`, `name`, `kind`, `new_name`, `count`, `accepted_by`, `accepted_at`, `via`, `commit`, `url`, `lines`), `open_tests` (the listed tests that still need a decision), `new_acceptances` (what the gate or this round's replies accept, for the step to record), `section` (the PR body's `## Removed or changed tests`) and `warnings` (why an acceptance could not be checked).
+
+Exit status: 0, or 1 on an error, printed on stderr.
+
+Usage: conductor pipeline accepted-tests [OPTIONS] --base <REF>
+
+Options:
+      --gate-run <RUN_ID>
+          The iterate-pr run whose gate was approved
+
+      --for-run <RUN_ID>
+          The run that asks; its repo is searched for acceptances
+
+      --pr <N>
+          The PR number
+
+      --head <REF>
+          The PR's head (default: HEAD)
+
+      --base <REF>
+          The base: the PR's base branch, such as origin/main
+
+      --patterns-from <REF>
+          Read `[[test_pattern]]` from this ref's .conductor/verify.toml (default: none)
+
+      --repo <DIR>
+          The repo or worktree root (default: the current directory)
 
   -h, --help
           Print help (see a summary with '-h')
