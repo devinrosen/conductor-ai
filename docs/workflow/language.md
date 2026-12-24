@@ -126,7 +126,7 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 
 ### The pipeline base's hooks
 
-The base's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` call these optional workflows; its `release` workflow has four more, `hook-release-check`, `hook-release-test`, `hook-release-version` and `hook-release-after-merge`, described in [pipeline/README.md](../../pipeline/README.md#release-workflow). The base ships none of them; a repo fills one by adding `.conductor/workflows/<hook>.wf`, which shadows nothing and needs no copy of the base workflow.
+The base's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` call these optional workflows; its `release` workflow has five more, `hook-release-check`, `hook-release-test`, `hook-release-version`, `hook-release-ci` and `hook-release-after-merge`, described in [pipeline/README.md](../../pipeline/README.md#release-workflow). The base ships none of them; a repo fills one by adding `.conductor/workflows/<hook>.wf`, which shadows nothing and needs no copy of the base workflow.
 
 | Hook | Where | Inputs |
 |---|---|---|

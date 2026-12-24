@@ -3,6 +3,9 @@
 //! verify`. A wrong one would skip a check nothing ran, so these tests hold each of them to its
 //! job: the name is one verify uses, the step right before it runs that check's command, both
 //! run under the same condition, and neither may fail without failing the job.
+//!
+//! [`RELEASE_ONLY`] names are read by conductor-ai's release alone (`release-ci-checks.sh`,
+//! #4368). verify must not know them, or the merge workflow would skip a check on their word.
 
 use serde_yml::Value;
 
@@ -11,6 +14,8 @@ use super::verify_plan::{decide, stage_of, WorkflowIndex};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const RAN: &str = "ran: ";
+const RELEASE_ONLY: [&str; 2] = ["cargo build --workspace", BASE_TESTS];
+const BASE_TESTS: &str = "pipeline base tests";
 
 fn ci_yml() -> String {
     std::fs::read_to_string(format!("{ROOT}/.github/workflows/ci.yml")).unwrap()
@@ -25,7 +30,8 @@ fn text<'a>(step: &'a Value, key: &str) -> &'a str {
     step.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The command CI runs for verify's check `check`, which covers all of what verify's does.
+/// The command CI runs for `check`: it covers all of what verify's check of that name does, or
+/// what the release's does for a [`RELEASE_ONLY`] name.
 fn command_of(check: &str, crates: &[String]) -> Option<&'static str> {
     if let Some(krate) = check.strip_prefix("cargo clippy -p ") {
         return crates
@@ -39,6 +45,8 @@ fn command_of(check: &str, crates: &[String]) -> Option<&'static str> {
             Some("cargo run --bin conductor -- workflow validate --all --templates --path .")
         }
         "pipeline script tests" => Some(".conductor/tests/run.sh"),
+        "cargo build --workspace" => Some("cargo build --workspace"),
+        BASE_TESTS => Some(".conductor/tests/run.sh test-pipeline-base.sh"),
         _ => None,
     }
 }
@@ -59,8 +67,10 @@ fn ran_steps(yaml: &str, cfg: &VerifyConfig) -> (Vec<String>, Vec<String>) {
             };
             names.push(check.to_string());
             let mut problem = |what: String| problems.push(format!("{id}, `{check}`: {what}"));
-            if stage_of(check, &plan).is_none() {
-                problem("verify has no check of that name".to_string());
+            match (stage_of(check, &plan), RELEASE_ONLY.contains(&check)) {
+                (None, false) => problem("verify has no check of that name".to_string()),
+                (Some(_), true) => problem("verify knows a release-only name".to_string()),
+                _ => {}
             }
             let Some(want) = command_of(check, &crates) else {
                 problem("no command is known that covers it".to_string());
@@ -76,6 +86,11 @@ fn ran_steps(yaml: &str, cfg: &VerifyConfig) -> (Vec<String>, Vec<String>) {
             };
             if text(before, "run").trim() != want {
                 problem(format!("the step before it doesn't run `{want}`"));
+            }
+            // Without it the file skips the nested run of the base's own tests.
+            let full = before.get("env").map(|e| text(e, "PIPELINE_BASE_FULL"));
+            if check == BASE_TESTS && full != Some("1") {
+                problem("the step before it doesn't set PIPELINE_BASE_FULL to \"1\"".to_string());
             }
             if text(before, "if") != text(step, "if") {
                 problem("it has another `if` than the step before it".to_string());
@@ -115,7 +130,9 @@ fn every_ran_step_names_what_its_job_runs() {
             .map(|c| format!("cargo clippy -p {c}")),
     );
     want.push("conductor workflow validate".to_string());
+    want.push("cargo build --workspace".to_string());
     want.push("pipeline script tests".to_string());
+    want.push("pipeline base tests".to_string());
     assert_eq!(names, want);
 }
 
@@ -157,6 +174,37 @@ fn a_ran_step_that_doesnt_match_its_job_is_found() {
             "      - run: cargo fmt --all --check\n",
             "      - run: cargo fmt --all --check\n        continue-on-error: true\n",
             "continue-on-error",
+        ),
+        // The release's own two names (#4368) are held to their jobs too.
+        (
+            "run: cargo build --workspace\n",
+            "run: cargo build --bin conductor\n",
+            "doesn't run `cargo build --workspace`",
+        ),
+        (
+            "      - name: \"ran: cargo build --workspace\"\n        if: needs.changes.outputs.pipeline_scripts == 'true'\n",
+            "      - name: \"ran: cargo build --workspace\"\n",
+            "another `if`",
+        ),
+        (
+            "\"ran: cargo build --workspace\"",
+            "\"ran: cargo build\"",
+            "no command",
+        ),
+        (
+            "run: .conductor/tests/run.sh test-pipeline-base.sh\n",
+            "run: .conductor/tests/run.sh test-pipeline-base.sh || true\n",
+            "doesn't run `.conductor/tests/run.sh test-pipeline-base.sh`",
+        ),
+        (
+            "PIPELINE_BASE_FULL: \"1\"",
+            "PIPELINE_BASE_FULL: \"\"",
+            "doesn't set PIPELINE_BASE_FULL",
+        ),
+        (
+            "      - name: \"ran: pipeline base tests\"\n        if: needs.changes.outputs.pipeline_base == 'true'\n",
+            "      - name: \"ran: pipeline base tests\"\n",
+            "another `if`",
         ),
     ];
     for (from, to, want) in cases {

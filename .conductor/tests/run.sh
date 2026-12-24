@@ -80,8 +80,8 @@ for v in $(compgen -e | grep -E '^(CONDUCTOR|FLOW)_[A-Za-z0-9_]*$' || true); do
   unset "$v"
 done
 unset BASE_BRANCH SCOPE SINCE PRIOR_CONTEXTS PRIOR_OUTPUT FMT_FIX_ALLOW_FAILURE
-# paired-unpatch runs the release suite with its own run's ID set; the cases that need no run ID would
-# find it.
+# A workflow step that runs this suite can have its own run's ID set; the cases that need no run ID
+# would find it.
 unset WORKFLOW_RUN_ID
 # The engine gives every script step its script endings (#4162); the cases set their own.
 unset RUNKON_SCRIPT_EXTENSIONS

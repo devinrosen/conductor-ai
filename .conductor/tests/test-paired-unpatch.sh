@@ -24,11 +24,18 @@ lock_file() {
 }
 
 BIN=$(scratch_dir)
-# cargo: `update` copies next.lock over Cargo.lock, after failing as often as update_fails says.
+# cargo: `update` copies next.lock over Cargo.lock, after failing as often as update_fails says;
+# bad_build and bad_clippy make those two fail. Anything else, a test run included, is unexpected.
 cat > "$BIN/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "cargo $*" >> "$STUB_DIR/calls"
-[ "$1" = update ] || { echo "cargo stub: unexpected call: $*" >&2; exit 1; }
+case "$*" in
+  "build --workspace" | "clippy --workspace --all-targets -- -D warnings")
+    [ ! -f "$STUB_DIR/bad_$1" ] || { echo "error: $1 broke" >&2; exit 101; }
+    exit 0 ;;
+  "update "*) ;;
+  *) echo "cargo stub: unexpected call: $*" >&2; exit 1 ;;
+esac
 n=$(cat "$STUB_DIR/update_fails" 2>/dev/null || echo 0)
 if [ "$n" -gt 0 ]; then
   echo $((n - 1)) > "$STUB_DIR/update_fails"
@@ -63,7 +70,9 @@ case "$*" in
     path="$STUB_DIR/$4"
     git -C "$HOST" worktree add -q -b "chore/${4#chore-}" "$path" origin/release/0.42.0 >&2 || exit 1
     sqlite3 "$db" "INSERT INTO worktrees VALUES ('w', 'r1', '$4', '$path', 'active')" ;;
-  "workflow run release host chore-release-0.42.0 --input version=0.42.0 --background")
+  "workflow run release host chore-release-0.42.0 --input version=0.42.0 --background" | \
+  "workflow run release host chore-release-0.42.0 --input version=0.42.0 --input local_suite=true --background")
+    env | grep -E '^(CONDUCTOR_)?LOCAL_SUITE=' >> "$STUB_DIR/leaked"
     sqlite3 "$db" "INSERT INTO workflow_runs VALUES ('01HOSTRUN000', 'running')"
     echo 01HOSTRUN000 ;;
   *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
@@ -102,7 +111,7 @@ setup() {
   commit_file "$seed" a.txt a init
   git -C "$seed" remote add origin "$ORIGIN"
   git -C "$seed" checkout -q -b release/0.42.0
-  mkdir -p "$seed/core" "$seed/.conductor/scripts"
+  mkdir -p "$seed/core"
   root_manifest > "$seed/Cargo.toml"
   cat > "$seed/core/Cargo.toml" <<'TOML'
 [package]
@@ -120,12 +129,6 @@ openapi = ["runkon-flow/utoipa"]
 runkon-flow = { version = "0.23.0-alpha", features = ["test-utils"] }
 runkon-test-support = { git = "https://github.com/acme/runkon", branch = "release/0.24.0-alpha" }
 TOML
-  cat > "$seed/.conductor/scripts/release-test-suite.sh" <<'STUB'
-#!/usr/bin/env bash
-echo "suite" >> "$STUB_DIR/calls"
-[ ! -f "$STUB_DIR/bad_suite" ] || { echo "release: tests failed" >&2; exit 1; }
-printf '<<<FLOW_OUTPUT>>>\n{"markers": [], "context": "Build and 9 tests passed."}\n<<<END_FLOW_OUTPUT>>>\n'
-STUB
   lock_file 0.23.0-alpha "$BRANCH_SOURCE" "$BRANCH_SOURCE" > "$seed/Cargo.lock"
   git -C "$seed" add -A
   git -C "$seed" commit -q -m "build: patch"
@@ -175,7 +178,10 @@ assert_eq "build: take runkon 0.24.0-alpha from crates.io and drop the release-b
   "$(git -C "$UNPATCH" log -1 --format=%s)" "commit subject"
 assert_eq "Cargo.lock Cargo.toml core/Cargo.toml" \
   "$(git -C "$UNPATCH" show --name-only --format= HEAD | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')" "files in the commit"
-grep -F "Build and 9 tests passed." "$STUB_DIR/body" >/dev/null || fail "the PR body lacks the suite's result"
+grep -F "Build and clippy passed; this PR's CI runs the tests." "$STUB_DIR/body" >/dev/null \
+  || fail "the PR body doesn't say what ran"
+assert_eq "cargo build --workspace
+cargo clippy --workspace --all-targets -- -D warnings" "$(grep '^cargo ' "$STUB_DIR/calls" | grep -v '^cargo update')" "checks on this machine"
 grep -F "acme/runkon@1234567890ab" "$STUB_DIR/body" >/dev/null || fail "the PR body lacks the integration status"
 grep -xF "cargo update -p runkon-flow -p runkon-pool -p runkon-test-support" "$STUB_DIR/calls" >/dev/null \
   || fail "cargo update didn't name the library's crates only: $(grep '^cargo' "$STUB_DIR/calls")"
@@ -209,13 +215,14 @@ runkon-flow = { version = "0.24.0-alpha", features = ["test-utils"] }
 runkon-test-support = { git = "https://github.com/acme/runkon", tag = "runkon-flow-v0.24.0-alpha" }'
 assert_eq "$expected" "$(cat "$UNPATCH/core/Cargo.toml")" "core/Cargo.toml"
 
-case_begin "unpatch: a resume reuses the commit, the suite's pass and the PR"
+case_begin "unpatch: a resume reuses the commit, the passed build and clippy, and the PR"
 unpatch
 assert_exit 0
 assert_jq '.paired_pr_number == "77"'
-assert_context_contains "Build and 9 tests passed."
+assert_context_contains "Build and clippy passed; this PR's CI runs the tests."
 assert_eq 1 "$(calls '^gh pr create')" "PRs opened"
-assert_eq 1 "$(calls '^suite')" "suite runs"
+assert_eq 1 "$(calls '^cargo build')" "builds"
+assert_eq 1 "$(calls '^cargo clippy')" "clippy runs"
 assert_eq 1 "$(calls '^cargo update')" "updates"
 assert_eq 1 "$(calls '^conductor worktree create')" "worktrees made"
 
@@ -282,13 +289,21 @@ assert_exit 1
 assert_stderr_contains "cargo update of runkon's crates failed: error: failed to select a version"
 assert_nothing_opened
 
-case_begin "unpatch: a failed suite opens no PR"
-setup
-touch "$STUB_DIR/bad_suite"
-unpatch
-assert_exit 1
-assert_stderr_contains "the suite failed"
-assert_eq 0 "$(calls '^gh pr create')" "PRs opened"
+case_begin "unpatch: a failed build or clippy opens no PR, and runs again on a resume"
+for check in build clippy; do
+  setup
+  touch "$STUB_DIR/bad_$check"
+  unpatch
+  assert_exit 1
+  assert_stderr_contains "error: $check broke"
+  assert_stderr_contains "$check failed with runkon 0.24.0-alpha from crates.io"
+  assert_eq 0 "$(calls '^gh pr create')" "PRs opened"
+  assert_eq "" "$(git -C "$ORIGIN" branch --list 'chore/*')" "branches pushed"
+  rm "$STUB_DIR/bad_$check"
+  unpatch
+  assert_exit 0
+  assert_eq 2 "$(calls "^cargo $check")" "$check runs"
+done
 
 case_begin "unpatch: a release branch already on the published crates has nothing to merge"
 setup
@@ -315,8 +330,12 @@ merge_scripts() {
   cp "$SCRIPTS/lib-path.sh" "$SCRIPTS/lib-gh-retry.sh" "$SCRIPTS/lib-paired-release.sh" \
     "$SCRIPTS/paired-unpatch-merge.sh" "$MERGE_DIR/"
   cat > "$MERGE_DIR/wait-for-pr-checks.sh" <<'STUB'
-echo "wait $PR_NUMBER" >> "$STUB_DIR/calls"
-[ ! -f "$STUB_DIR/bad_ci" ] || { echo "FLOW_STOP: not merged: required check failing" >&2; exit 1; }
+echo "wait $PR_NUMBER $ON_FAIL" >> "$STUB_DIR/calls"
+[ ! -f "$STUB_DIR/moved" ] || { echo "FLOW_STOP: not merged: PR head moved" >&2; exit 1; }
+[ ! -f "$STUB_DIR/no_output" ] || exit 0
+out='{"markers": ["checks_green"], "context": "required checks green on 1234567"}'
+[ ! -f "$STUB_DIR/bad_ci" ] || out='{"markers": ["checks_failed"], "context": "required check failing on 1234567: Test", "failed_checks": "Test"}'
+printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$out"
 STUB
   cat > "$MERGE_DIR/squash-merge.sh" <<'STUB'
 echo "merge $PR_NUMBER $HEAD_SHA $BASE_BRANCH [$LINKED_ISSUES] $DRY_RUN" >> "$STUB_DIR/calls"
@@ -329,12 +348,12 @@ merge() { # [ENV=VAL...]
 }
 merge_scripts
 
-case_begin "unpatch-merge: waits for CI, then squash-merges at the tested head"
+case_begin "unpatch-merge: waits for CI, then squash-merges at the pushed head"
 setup
 echo '{"state": "OPEN", "headRefOid": "'"$HEAD40"'"}' > "$STUB_DIR/pr.json"
 merge
 assert_exit 0
-assert_eq "wait 77
+assert_eq "wait 77 report
 merge 77 $HEAD40 release/0.42.0 [] false" "$(grep -E '^(wait|merge) ' "$STUB_DIR/calls")" "calls"
 
 case_begin "unpatch-merge: failing CI stops with its reason and merges nothing"
@@ -343,7 +362,25 @@ echo '{"state": "OPEN", "headRefOid": "'"$HEAD40"'"}' > "$STUB_DIR/pr.json"
 touch "$STUB_DIR/bad_ci"
 merge
 assert_exit 1
-assert_eq "FLOW_STOP: not merged: required check failing" "$(printf '%s\n' "$STDERR" | tail -n 1)" "last line"
+last=$(printf '%s\n' "$STDERR" | tail -n 1)
+for want in "FLOW_STOP: paired release: PR #77 was not merged: required check failing on 1234567: Test." \
+            "Fix the cause" "--from-step paired-unpatch" "a plain resume"; do
+  case "$last" in *"$want"*) ;; *) fail "the last line lacks [$want]: $last" ;; esac
+done
+assert_eq 0 "$(calls '^merge ')" "merges"
+
+case_begin "unpatch-merge: the wait's own refusal passes through, and an unreadable result merges nothing"
+setup
+echo '{"state": "OPEN", "headRefOid": "'"$HEAD40"'"}' > "$STUB_DIR/pr.json"
+touch "$STUB_DIR/moved"
+merge
+assert_exit 1
+assert_eq "FLOW_STOP: not merged: PR head moved" "$(printf '%s\n' "$STDERR" | tail -n 1)" "last line"
+rm "$STUB_DIR/moved"
+touch "$STUB_DIR/no_output"
+merge
+assert_exit 1
+assert_stderr_contains "could not read the result of the wait"
 assert_eq 0 "$(calls '^merge ')" "merges"
 
 case_begin "unpatch-merge: a PR merged before, or nothing to merge, passes"
@@ -392,6 +429,22 @@ host_release
 assert_exit 0
 assert_eq 2 "$(calls '^conductor workflow run ')" "runs started"
 assert_eq 1 "$(calls '^conductor worktree create')" "worktrees made"
+
+case_begin "host-release: local_suite reaches the started release only when set, as an input (#4368)"
+for value in "" false '{{local_suite}}'; do
+  setup
+  host_release LOCAL_SUITE="$value"
+  assert_exit 0
+  assert_eq 0 "$(calls 'local_suite')" "local_suite inputs for '$value'"
+done
+setup
+host_release LOCAL_SUITE=true CONDUCTOR_LOCAL_SUITE=true
+assert_exit 0
+assert_eq 1 "$(calls '--input local_suite=true --background')" "local_suite inputs"
+assert_eq "" "$(cat "$STUB_DIR/leaked")" "this run's variables in the started run"
+wf="$REPO_ROOT/.conductor/workflows/paired-release.wf"
+grep -E '^ +local_suite boolean$' "$wf" >/dev/null || fail "paired-release has no local_suite input"
+grep -F 'LOCAL_SUITE = "{{local_suite}}"' "$wf" >/dev/null || fail "paired-host-release doesn't get local_suite"
 
 case_begin "host-release: a dry run starts nothing"
 setup

@@ -86,10 +86,12 @@ exclude = [
   # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
   "tests/test-fetch-pipeline-base.sh",
   # conductor-ai's fillings of the release workflow's hook points (#3842): no migration in a
-  # patch release, the cargo suite and smokes, bump.sh and the finish.sh reminder.
+  # patch release, the smokes and the cargo suite, bump.sh, what CI ran of the suite (#4368) and
+  # the finish.sh reminder.
   "workflows/hook-release-check.wf",
   "workflows/hook-release-test.wf",
   "workflows/hook-release-version.wf",
+  "workflows/hook-release-ci.wf",
   "workflows/hook-release-after-merge.wf",
   # The scripts only those hooks run.
   "scripts/release-check-migration.sh",
@@ -98,9 +100,11 @@ exclude = [
   "scripts/release-test-downstream.sh",
   "scripts/release-bump.sh",
   "scripts/release-version-checks.sh",
+  "scripts/release-ci-checks.sh",
   "scripts/release-after-merge.sh",
   # Tests those scripts.
   "tests/test-release-conductor-hooks.sh",
+  "tests/test-release-ci-checks.sh",
   # Releases a runkon milestone with the conductor milestone paired with it (#4288): it edits
   # conductor-ai's Cargo.toml and builds conductor. The workflow, its scripts and their tests.
   "workflows/paired-release.wf",
