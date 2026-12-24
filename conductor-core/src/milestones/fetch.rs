@@ -58,16 +58,26 @@ struct Issue {
     error: Option<String>,
 }
 
+impl MilestoneIssueState {
+    /// The state of an issue that is open, done or not planned. `None` for any other.
+    fn of_issue(state: &IssueState) -> Option<Self> {
+        match state {
+            IssueState::Open => Some(Self::Open),
+            IssueState::Completed => Some(Self::Done),
+            IssueState::NotPlanned => Some(Self::NotPlanned),
+            IssueState::NotAnIssue | IssueState::Unknown => None,
+        }
+    }
+}
+
 impl Issue {
     fn new(repo: String, number: u64, info: IssueInfo, milestone: Option<String>) -> Self {
-        let (state, error) = match info.state {
-            IssueState::Open => (MilestoneIssueState::Open, None),
-            IssueState::Completed => (MilestoneIssueState::Done, None),
-            IssueState::NotPlanned => (MilestoneIssueState::NotPlanned, None),
-            IssueState::NotAnIssue => {
+        let (state, error) = match MilestoneIssueState::of_issue(&info.state) {
+            Some(state) => (state, None),
+            None if info.state == IssueState::NotAnIssue => {
                 (MilestoneIssueState::Unknown, Some(NOT_AN_ISSUE.to_string()))
             }
-            IssueState::Unknown => (MilestoneIssueState::Unknown, info.error),
+            None => (MilestoneIssueState::Unknown, info.error),
         };
         Issue {
             repo,
@@ -341,14 +351,8 @@ impl Fetched {
                 .as_u64()
                 .ok_or_else(|| format!("an issue of milestone {milestone}"))?;
             let of = format!("issue #{number}");
-            let state = match IssueInfo::from_node(node).state {
-                IssueState::Open => MilestoneIssueState::Open,
-                IssueState::Completed => MilestoneIssueState::Done,
-                IssueState::NotPlanned => MilestoneIssueState::NotPlanned,
-                IssueState::NotAnIssue | IssueState::Unknown => {
-                    return Err(format!("the state of {of}"));
-                }
-            };
+            let state = MilestoneIssueState::of_issue(&IssueInfo::from_node(node).state)
+                .ok_or_else(|| format!("the state of {of}"))?;
             let mut labels = Vec::new();
             for label in nodes(&node["labels"], &format!("the labels of {of}"))? {
                 labels.push(MilestoneLabel {
@@ -501,10 +505,17 @@ fn resolve(
     Ok(contents)
 }
 
+/// The repo (`owner`, `name`) that `header` names the umbrella in: `own` when it writes `#U` short.
+fn umbrella_repo<'a>(header: &'a PartHeader, own: (&'a str, &'a str)) -> (&'a str, &'a str) {
+    header
+        .umbrella_repo
+        .as_ref()
+        .map_or(own, |(owner, name)| (owner.as_str(), name.as_str()))
+}
+
 /// The issue that `header`, in a ticket of the repo `own`, names as the umbrella.
 fn umbrella_key(header: &PartHeader, own: (&str, &str)) -> IssueKey {
-    let repo = header.umbrella_repo.as_ref();
-    let (owner, name) = repo.map_or(own, |(owner, name)| (owner.as_str(), name.as_str()));
+    let (owner, name) = umbrella_repo(header, own);
     IssueKey::new(owner, name, header.umbrella)
 }
 
@@ -554,10 +565,7 @@ impl<'a> Parts<'a> {
         if let Some(number) = self.fetched.get(&(umbrella_key(header, self.own), part)) {
             return Ok(Named::Issue(IssueKey::new(own_owner, own_name, *number)));
         }
-        let (owner, name) = match &header.umbrella_repo {
-            Some((owner, name)) => (owner.as_str(), name.as_str()),
-            None => self.own,
-        };
+        let (owner, name) = umbrella_repo(header, self.own);
         let is_own = owner.eq_ignore_ascii_case(own_owner) && name.eq_ignore_ascii_case(own_name);
         let repo_id = if is_own {
             Some(self.repo_id.to_string())

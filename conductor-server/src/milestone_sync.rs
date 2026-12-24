@@ -102,22 +102,28 @@ pub async fn sync_requested(state: AppState) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut own_conn: Option<Connection> = None;
-    let mut no_state: Option<()> = None;
     loop {
         interval.tick().await;
-        let requested = crate::own_conn::tick(
-            &mut own_conn,
-            &mut no_state,
-            &state.db_path,
-            "milestone sync",
-            || (),
-            |conn, _| repos_to_sync(conn, SyncReason::Requested, Utc::now()),
-        )
+        let Some(conn) =
+            crate::own_conn::take_or_open(&mut own_conn, &state.db_path, "milestone sync").await
+        else {
+            continue;
+        };
+        let looked = tokio::task::spawn_blocking(move || {
+            let repo_ids = repos_to_sync(&conn, SyncReason::Requested, Utc::now());
+            (conn, repo_ids)
+        })
         .await;
-        match requested {
-            Some(Ok(repo_ids)) => start(&state, SyncReason::Requested, repo_ids),
-            Some(Err(e)) => tracing::warn!("looking for requested milestone syncs failed: {e}"),
-            None => {}
+        match looked {
+            Ok((conn, Ok(repo_ids))) => {
+                own_conn = Some(conn);
+                start(&state, SyncReason::Requested, repo_ids);
+            }
+            Ok((conn, Err(e))) => {
+                own_conn = Some(conn);
+                tracing::warn!("looking for requested milestone syncs failed: {e}");
+            }
+            Err(e) => tracing::warn!("looking for requested milestone syncs panicked: {e}"),
         }
     }
 }

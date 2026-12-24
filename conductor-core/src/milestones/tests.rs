@@ -579,3 +579,17 @@ fn a_ticket_is_read_with_its_body_and_conductors_id() {
     let missing = milestone_ticket(&conn, "nope", 1).unwrap_err();
     assert!(matches!(missing, ConductorError::RepoNotFound { .. }));
 }
+
+#[test]
+fn only_the_bodies_that_are_asked_for_are_read() {
+    let conn = db();
+    let answer = one_milestone("o/alpha", vec![issue(1, "one"), issue(2, "two")]);
+    GitHub::new([answer]).sync(&conn, "r1", at(0, 0));
+    let bodies = |which| {
+        let read = store::contents(&conn, "r1", which).unwrap();
+        read.tickets.into_iter().map(|t| t.body).collect::<Vec<_>>()
+    };
+    assert_eq!(bodies(store::Bodies::All), ["one", "two"]);
+    assert_eq!(bodies(store::Bodies::Of(2)), ["", "two"]);
+    assert_eq!(bodies(store::Bodies::None), ["", ""]);
+}

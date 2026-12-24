@@ -228,16 +228,16 @@ pub fn milestone_ticket(
     if row.source.is_none() {
         return Err(not_found());
     }
-    let mut contents = store::contents(&tx, &row.row.id)?;
+    let mut contents = store::contents(&tx, &row.row.id, store::Bodies::Of(number))?;
     let at = contents.tickets.iter().position(|t| t.number == number);
-    let stored = contents.tickets.swap_remove(at.ok_or_else(not_found)?);
+    let mut stored = contents.tickets.swap_remove(at.ok_or_else(not_found)?);
     let milestone = contents
         .milestones
         .into_iter()
         .find(|m| m.number == stored.milestone_number)
         .ok_or_else(not_found)?;
     contents.blockers.retain(|b| b.ticket_number == number);
-    let body = stored.body.clone();
+    let body = std::mem::take(&mut stored.body);
     let ids = store::ticket_ids(&tx, &row.row.id)?;
     Ok(MilestoneTicketDetail {
         repo: repo.to_string(),
@@ -325,7 +325,7 @@ impl KnownRepos {
             milestones,
             tickets,
             blockers,
-        } = store::contents(conn, &repo.row.id)?;
+        } = store::contents(conn, &repo.row.id, store::Bodies::None)?;
         let ids = store::ticket_ids(conn, &repo.row.id)?;
         let mut blockers_of: HashMap<u64, Vec<StoredBlocker>> = HashMap::new();
         for blocker in blockers {

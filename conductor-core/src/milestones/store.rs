@@ -103,8 +103,21 @@ pub(super) fn sync_row(conn: &Connection, repo_id: &str) -> Result<SyncRow> {
     Ok(row.unwrap_or_default())
 }
 
+/// Whose body `contents` reads. Any other ticket has an empty one.
+#[derive(Clone, Copy)]
+pub(super) enum Bodies {
+    All,
+    Of(u64),
+    None,
+}
+
 /// The stored milestones, tickets and blockers of a repo.
-pub(super) fn contents(conn: &Connection, repo_id: &str) -> Result<Contents> {
+pub(super) fn contents(conn: &Connection, repo_id: &str, bodies: Bodies) -> Result<Contents> {
+    let (all, only) = match bodies {
+        Bodies::All => (true, None),
+        Bodies::Of(number) => (false, Some(number)),
+        Bodies::None => (false, None),
+    };
     let milestones = query_collect(
         conn,
         "SELECT number, title, description, url FROM milestones \
@@ -121,9 +134,10 @@ pub(super) fn contents(conn: &Connection, repo_id: &str) -> Result<Contents> {
     )?;
     let tickets = query_collect(
         conn,
-        "SELECT number, milestone_number, title, body, url, state, labels, umbrella, part_of \
+        "SELECT number, milestone_number, title, url, state, labels, umbrella, part_of, \
+                CASE WHEN :all OR number = :only THEN body ELSE '' END AS body \
          FROM milestone_tickets WHERE repo_id = :repo_id ORDER BY number",
-        named_params! { ":repo_id": repo_id },
+        named_params! { ":repo_id": repo_id, ":all": all, ":only": only },
         |row| {
             let labels: String = row.get("labels")?;
             Ok(StoredTicket {
@@ -189,24 +203,43 @@ pub(super) fn parts(conn: &Connection) -> Result<Vec<(String, u64, String)>> {
     )
 }
 
-/// Record that somebody asked for a sync at `now`.
-pub(super) fn request(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<()> {
+/// A time that `milestone_syncs` records. Its column is interpolated into the SQL, so it is one of
+/// these and never text.
+#[derive(Clone, Copy)]
+enum SyncTime {
+    Requested,
+    Attempted,
+}
+
+impl SyncTime {
+    fn column(self) -> &'static str {
+        match self {
+            SyncTime::Requested => "requested_at",
+            SyncTime::Attempted => "attempted_at",
+        }
+    }
+}
+
+fn set_time(conn: &Connection, repo_id: &str, time: SyncTime, now: DateTime<Utc>) -> Result<()> {
+    let column = time.column();
     conn.execute(
-        "INSERT INTO milestone_syncs (repo_id, requested_at) VALUES (:repo_id, :now) \
-         ON CONFLICT (repo_id) DO UPDATE SET requested_at = excluded.requested_at",
+        &format!(
+            "INSERT INTO milestone_syncs (repo_id, {column}) VALUES (:repo_id, :now) \
+             ON CONFLICT (repo_id) DO UPDATE SET {column} = excluded.{column}"
+        ),
         named_params! { ":repo_id": repo_id, ":now": now.to_rfc3339() },
     )?;
     Ok(())
 }
 
+/// Record that somebody asked for a sync at `now`.
+pub(super) fn request(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<()> {
+    set_time(conn, repo_id, SyncTime::Requested, now)
+}
+
 /// Record that a sync starts at `now`.
 pub(super) fn start(conn: &Connection, repo_id: &str, now: DateTime<Utc>) -> Result<()> {
-    conn.execute(
-        "INSERT INTO milestone_syncs (repo_id, attempted_at) VALUES (:repo_id, :now) \
-         ON CONFLICT (repo_id) DO UPDATE SET attempted_at = excluded.attempted_at",
-        named_params! { ":repo_id": repo_id, ":now": now.to_rfc3339() },
-    )?;
-    Ok(())
+    set_time(conn, repo_id, SyncTime::Attempted, now)
 }
 
 /// Record that the sync failed, and keep what is stored. `true` when the error is a new one.
@@ -230,7 +263,7 @@ pub(super) fn save(
 ) -> Result<bool> {
     let tx = immediate(conn)?;
     let before = sync_row(&tx, repo_id)?;
-    let differs = contents(&tx, repo_id)? != *found;
+    let differs = contents(&tx, repo_id, Bodies::All)? != *found;
     if differs {
         replace(&tx, repo_id, found)?;
     }
