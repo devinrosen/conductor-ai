@@ -36,6 +36,10 @@
 # author can edit the list. With a conductor that has no --proof-tests, every test's state is
 # `unknown`. The list never changes which checks run or their result.
 #
+# With after_review = "quick" in verify.toml (#4367) ci-at-approval.wf runs part checks on the
+# approved commit (approval-checks), and merge-prepared.wf both parts on the head a base merge made
+# (merged-checks and merged-suites), after CI passed: only what CI has no result for runs.
+#
 # Does nothing (empty outputs, no marker) in a dry run or when the repo has no verify.toml.
 # Refuses a working tree with changes, and fails when HEAD is not HEAD_SHA. A config error, or a
 # conductor with neither command, fails the step.

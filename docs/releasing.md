@@ -147,14 +147,15 @@ The last commit on the release branch is `release: X.Y.Z`, made with:
 scripts/release/bump.sh X.Y.Z
 ```
 
-It bumps the version in three places and refreshes the lockfile:
+It bumps the version in three places, turns on a waiting `verify.toml` line and refreshes the lockfile:
 
 - `[workspace.package] version` in `Cargo.toml`;
 - `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary of one release agree on the hook contract (`conductor-cli/tests/plugin_tests.rs` fails when the two differ);
 - `version` in `pipeline/base.toml`, the [pipeline base](../pipeline/README.md#release)'s version, and `min_conductor` with its comment line when the file asks for a raise (below);
+- `.conductor/verify.toml`, only when it has a line to turn on with this release (below);
 - `Cargo.lock`, through `cargo update -w --offline`. The script fails if the lockfile changes anything beyond the workspace crates' own versions.
 
-It then commits only those four files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
+It then commits only those files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
 
 - **Published crates only:** before it edits anything, it refuses a `[patch]` section in the root `Cargo.toml` or `.cargo/config.toml`, and a workspace crate's git dependency that follows a `branch` or names no `branch`, `tag` or `rev`. A branch moves, so a release built from one can't be rebuilt (#4068). A git dependency pinned with `tag` or `rev` is allowed, such as `runkon-test-support`, which isn't on crates.io. The message names each entry and its file; move onto published crates, then bump again. The `release` workflow stops with the same message.
 - `--no-commit` stops before the commit and prints the commit command.
@@ -168,6 +169,7 @@ It then commits only those four files as `release: X.Y.Z`, checks the commit's s
 
   There is no empty re-stamp commit (`--remake` was removed in #3885). GitHub's rebase-merge drops empty commits, so `main` would end with the change and the Release workflow would skip.
 - **`min_conductor`:** when the base's scripts start calling a `conductor` subcommand that only this release has, `pipeline/base.toml` carries a comment line `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>`. `bump.sh X.Y.Z` makes the raise in the release commit: it sets `min_conductor = "X.Y.Z"` and rewords the phrase to `Set to "X.Y.Z" since the X.Y.Z release`, keeping the reason. Don't raise it by hand before the bump: the release tests package the base before the bump, and `package-base.sh` refuses a `min_conductor` above the base's `version`. A line naming another version is left as it is. `bump.sh` refuses a `min_conductor` already above X.Y.Z, by SemVer precedence on the whole version (`lib-version.sh`), so `0.24.0` is above `0.24.0-alpha`.
+- **A `verify.toml` line that waits for the release:** an installed conductor refuses a key it doesn't know, so a new key goes in commented out, as `# Turn it on with the X.Y.Z release: <key> = <value>`. `bump.sh X.Y.Z` turns the line on in the release commit; a line naming another version is left as it is. If the milestone is renumbered, change the version in the line too.
 - **If the release commit isn't `main`'s head after the merge anyway,** the Release workflow skips. Run it by hand on `main`'s head: `gh workflow run release.yml -f version=X.Y.Z -f commit=<sha>`. `finish.sh` accepts a tag on a commit after the release commit, as long as no other `release:` commit lies between them.
 
 When you need a worktree for the release commit, name it `chore-bump-XYZ`: a worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it. Once the release PR merges, that worktree is cleaned up like the `release` workflow's, as long as its HEAD is the commit pushed to `release/X.Y.Z` ([Release workflow](#release-workflow)).

@@ -38,7 +38,10 @@ use crate::queue::runkon::item::{step_pool_problem, COMPUTE_POOL, EXTERNAL_POOL}
 /// `verify-device` (#4115). `precheck-tests` is no longer called by the base workflows; it stays
 /// for runs started before 0.39.0, which resume on their saved definition.
 ///
-/// `acceptance-checks` (prepare-merge) and `fixed-checks` (reverify-acceptance-fix) aren't here
+/// `quick-check` (iterate-pr, ci-at-approval) builds and runs the tests near a review fix (#4367).
+///
+/// `acceptance-checks` (prepare-merge), `fixed-checks` (reverify-acceptance-fix), `approval-checks`
+/// (ci-at-approval) and `merged-checks` (merge-prepared) aren't here
 /// although they build and test (#4364): they may wait up to 30 minutes for CI's result, and a
 /// step that waits must not hold a place. `merged-suites` and `fixed-suites` run what needs the
 /// device, only when it is left to run, and never wait.
@@ -51,6 +54,7 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
     "analyze-lint",
     "reanalyze-lint",
     "precheck-tests",
+    "quick-check",
     "merged-suites",
     "synced-suites",
     "fixed-suites",
@@ -63,6 +67,8 @@ pub const BASE_COMPUTE_STEPS: &[&str] = &[
 ///
 /// `recheck-after-checks` isn't one: it runs with `WAIT_FOR_CHECKS=false` and doesn't wait.
 pub const BASE_EXTERNAL_STEPS: &[&str] = &[
+    // ci-at-approval.wf
+    "wait-for-approval-checks",
     // merge-prepared.wf
     "wait-for-merged-checks",
     "wait-for-refused-checks",

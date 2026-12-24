@@ -5,6 +5,7 @@
 //! conductor home. See `conductor pipeline drift`.
 
 pub mod accepted_tests;
+pub mod after_review;
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
@@ -33,6 +34,7 @@ pub mod verify_run;
 pub use accepted_tests::{
     AboutTest, AcceptedBy, AcceptedState, AcceptedTest, AcceptedVia, TestHistory,
 };
+pub use after_review::{after_review_problem, repo_root_of};
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
     check_min_conductor_for, default_release_url, ensure_base, fetch_base, http_download,
@@ -93,7 +95,7 @@ pub use review_state::{
 pub use script_extensions::script_extensions;
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
-    load_verify_config, parse_verify_config, ReaderKind, Stage, TestPattern, VerifyConfig,
+    load_verify_config, parse_verify_config, AfterReview, ReaderKind, Stage, TestPattern, VerifyConfig,
     VerifyConfigError, VERIFY_CONFIG_PATH,
 };
 pub use verify_plan::{
@@ -103,6 +105,7 @@ pub use verify_plan::{
 pub use verify_run::acceptance::{
     run_acceptance, AcceptanceOptions, AcceptanceOutcome, AcceptanceResult, Part as AcceptancePart,
 };
+pub use verify_run::quick::{run_quick, QuickOutcome, QuickResult};
 pub use verify_run::{run_verify, VerifyOptions, VerifyOutcome};
 
 use std::collections::{BTreeMap, BTreeSet};

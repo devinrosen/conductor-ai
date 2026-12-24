@@ -614,6 +614,9 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     if !templates_only {
         print_model_override_warnings(conn, config, &wt_path, &repo_path, json);
         print_resource_warnings(&wt_path, &repo_path, json);
+        if !after_review_allowed(&wt_path, json) {
+            failed += 1;
+        }
     }
 
     // Smoke-start each workflow that passed the static checks.
@@ -820,6 +823,31 @@ fn print_resource_warnings(wt_path: &str, repo_path: &str, json: bool) {
         Err(e) => vec![format!("could not check the [resources] names: {e}")],
     };
     print_table_warnings("[resources]", &warnings, json);
+}
+
+/// Whether `after_review` in the checkout's verify.toml is one its CI allows (#4367); prints the
+/// error otherwise, to stderr with `--json`. A verify.toml that can't be read is only a warning
+/// here: `pipeline verify-config` and every script that reads the file refuse it.
+fn after_review_allowed(wt_path: &str, json: bool) -> bool {
+    use conductor_core::pipeline;
+    let root = std::path::Path::new(wt_path);
+    let path = root.join(pipeline::VERIFY_CONFIG_PATH);
+    let config = match pipeline::load_verify_config(&path, pipeline::VERIFY_CONFIG_PATH) {
+        Ok(config) => config,
+        Err(e) => {
+            print_table_warnings("verify.toml", &[e.to_string()], json);
+            return true;
+        }
+    };
+    let Some(problem) = pipeline::after_review_problem(root, &config) else {
+        return true;
+    };
+    if json {
+        eprintln!("error: {problem}");
+    } else {
+        println!("\nFAIL  {problem}");
+    }
+    false
 }
 
 /// Print `warnings` about the `pipeline.toml` table `heading`: under its name, or to stderr with

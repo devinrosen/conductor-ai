@@ -1,11 +1,12 @@
-// Generated from template: merge-prepared v1.1.0
+// Generated from template: merge-prepared v1.2.0
 //
 // The second part of verify-and-merge (#4216): merge a PR that prepare-merge prepared. It has no
 // gate and calls no workflow, so it never waits for a person and no agent commits anything here.
 // It brings in the latest base, and then:
 //   - the base hasn't moved: it posts the verification and squash-merges, without verifying again;
 //   - the base moved without conflict: it runs the suites, verify and the CI wait on the merged
-//     head, but not verify-acceptance, then posts and merges;
+//     head, but not verify-acceptance, then posts and merges. With after_review = "quick"
+//     (#4367) it builds, waits for CI and runs only what CI has no result for;
 //   - a conflict, a failure on the merged head, new commits on the PR or a PR with no record: it
 //     ends without a merge and without failing, with prepare_again (reason, files, checks) from
 //     prepared-outcome. The PR goes back to prepare-merge, where a fix or a person can act;
@@ -44,23 +45,68 @@ workflow merge-prepared {
     // verify-acceptance: the criteria were verified at the prepared head, and a person's answer
     // stands across a base merge.
     if sync-base.base_synced {
-      script merged-base-suites {
-        run     = ".conductor/scripts/merged-suites"
-        env     = { MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
-        timeout = 5400
+      // With after_review = "quick" in verify.toml (#4367) CI runs the tests on the merged head,
+      // which sync-base has pushed. Without it everything runs here, as before.
+      script after-base-mode {
+        run = ".conductor/scripts/after-base-mode"
       }
 
-      // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed changes
-      // here. A failure goes back to prepare-merge, where fix-failed-verification handles it.
-      script verify {
-        run = ".conductor/scripts/verify"
-        env = { FEATURE_BASE_BRANCH = "{{base_branch}}" }
+      unless after-base-mode.ci_after_base {
+        script merged-base-suites {
+          run     = ".conductor/scripts/merged-suites"
+          env     = { MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+          timeout = 5400
+        }
+
+        // verify.sh itself, not the verify workflow: its fix agents would commit unreviewed changes
+        // here. A failure goes back to prepare-merge, where fix-failed-verification handles it.
+        script verify {
+          run = ".conductor/scripts/verify"
+          env = { FEATURE_BASE_BRANCH = "{{base_branch}}" }
+        }
+
+        script wait-for-merged-checks {
+          run     = ".conductor/scripts/wait-for-pr-checks"
+          env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+          timeout = 3000
+        }
       }
 
-      script wait-for-merged-checks {
-        run     = ".conductor/scripts/wait-for-pr-checks"
-        env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
-        timeout = 3000
+      // A build here, while CI runs. Then only what CI has no result for: merged-checks counts the
+      // files the merge brought in as changed too, so it covers the suites that only the incoming
+      // base touches, and merged-suites takes the device pool only when a device check is left.
+      // Each step runs only when the one before it passed; prepared-outcome names the failure.
+      if after-base-mode.ci_after_base {
+        script verify-build {
+          run = ".conductor/scripts/verify"
+          env = { VERIFY_STAGE = "build" FEATURE_BASE_BRANCH = "{{base_branch}}" }
+        }
+
+        unless verify-build.has_failures {
+          script wait-for-merged-checks {
+            run     = ".conductor/scripts/wait-for-pr-checks"
+            env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+            timeout = 3000
+          }
+
+          if wait-for-merged-checks.checks_green {
+            script merged-checks {
+              run     = ".conductor/scripts/acceptance-checks"
+              env     = { PART = "checks" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+              timeout = 9000
+            }
+
+            unless merged-checks.suites_failed {
+              if merged-checks.device_checks_left {
+                script merged-suites {
+                  run     = ".conductor/scripts/acceptance-checks"
+                  env     = { PART = "device" MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+                  timeout = 5400
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -76,7 +122,7 @@ workflow merge-prepared {
     script post-prepared {
       run = ".conductor/scripts/post-prepared"
       as  = "reviewer"
-      env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" PREPARED_HEAD = "{{prepared_head}}" BASE_BRANCH = "{{base_branch}}" BASE_MOVED = "{{base_moved}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+      env = { PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" PREPARED_HEAD = "{{prepared_head}}" BASE_BRANCH = "{{base_branch}}" BASE_MOVED = "{{base_moved}}" CI_AFTER_BASE = "{{ci_after_base}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
     }
 
     script squash-merge {

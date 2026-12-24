@@ -99,6 +99,23 @@ assert_exit 1
 out_jq '.verified_sha == "" and (.match | not) and .checks["cargo clippy"] == false and (.skip | not)'
 out_jq '.passed == []'
 
+case_begin "a quick check's section is no record: no match and no skip (#4367)"
+printf '%s\n' "## Summary
+
+s
+
+## Verification
+
+The quick check after the last review fix passed at \`$TESTED\`. CI runs the full tests.
+
+- cargo clippy
+
+<!-- conductor:quick-check $TESTED -->" > "$DIR/quick.md"
+verified "$DIR/quick.md" --head "$TESTED" --check "cargo clippy"
+assert_exit 1
+out_jq '.verified_sha == "" and (.match | not) and .checks["cargo clippy"] == false and (.skip | not)'
+out_jq '.passed == []'
+
 case_begin "a record outside ## Verification is ignored"
 printf '%s\n' "## Summary
 

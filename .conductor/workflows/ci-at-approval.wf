@@ -1,0 +1,159 @@
+// CI at approval (#4367): the end of iterate-pr in a repo with after_review = "quick" in
+// verify.toml, where the review rounds ran only a quick check on the machine and pushed.
+//
+// iterate-pr calls it, instead of verify-at-approval, at the end of a cycle that pushed nothing.
+// The run doesn't end as approved while CI is pending or red on the approved commit:
+//   1. it waits for the required CI checks;
+//   2. it runs here what CI has no result for on this commit (acceptance-checks.sh): the checks
+//      without a passed `ran:` step and the tests missing from CI's list. Verify's record for the
+//      commit counts too, so a clean first review runs nothing twice;
+//   3. it runs the device stage when it is pending. The pass is kept, so prepare-merge doesn't run
+//      it again;
+//   4. on any failure the fix-ci-failures agent gets the failed checks and tests, the fix gets the
+//      quick check (the full verify when that doesn't pass) and is pushed.
+//
+// The push is named `push` on purpose, as in verify-at-approval: iterate-pr's `while
+// push.pushed_new_commits` then goes round, so the fix is reviewed and CI runs on it before the
+// next approval. A fix that commits nothing fails the run (ci-fix-committed), or the loop would
+// end approved. At most three fixes per iterate-pr run: approval-outcome counts with ci_fix_rounds.
+//
+// It must not call review-pr: that would nest past the depth cap of 5 under iterate-pr (see
+// verify-at-approval.wf).
+workflow ci-at-approval {
+  meta {
+    title       = "CI at Approval"
+    description = "Wait for CI on the approved commit, run what CI has no result for, and fix, check and push when something fails"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // approval-mode's count of the CI fixes the calling run already made.
+    ci_fix_rounds default = "0"
+    // The hook's caller values, computed by the caller's own hook-context step, because a child
+    // starts with no prior contexts. hook_head_sha is the approved commit.
+    hook_pr_number       default = ""
+    hook_pr_url          default = ""
+    hook_head_sha        default = ""
+    hook_verify_result   default = ""
+    hook_verify_failures default = ""
+    hook_verify_runs     default = ""
+    hook_review_verdict  default = ""
+    hook_review_rounds   default = ""
+    hook_review_blocking default = ""
+    hook_review_summary  default = ""
+    hook_pr_created      default = ""
+  }
+
+  script wait-for-approval-checks {
+    run     = ".conductor/scripts/wait-for-pr-checks"
+    env     = { PR_NUMBER = "{{pr_number}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+    timeout = 3000
+  }
+
+  if wait-for-approval-checks.checks_green {
+    // It may wait for CI's checks that aren't required, so it holds no pool.
+    script approval-checks {
+      run     = ".conductor/scripts/acceptance-checks"
+      env     = { PART = "checks" HEAD_SHA = "{{hook_head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{feature_base_branch}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 9000
+    }
+
+    unless approval-checks.suites_failed {
+      script device-pending {
+        run = ".conductor/scripts/device-pending"
+        env = {
+          FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+          DRY_RUN             = "{{dry_run}}"
+        }
+      }
+
+      if device-pending.device_pending {
+        script verify-device {
+          run = ".conductor/scripts/verify"
+          env = {
+            VERIFY_STAGE        = "device"
+            FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+          }
+        }
+      }
+    }
+  }
+
+  script approval-outcome {
+    run = ".conductor/scripts/approval-outcome"
+    env = {
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      HEAD_SHA       = "{{hook_head_sha}}"
+      CI_FIX_ROUNDS  = "{{ci_fix_rounds}}"
+    }
+  }
+
+  if approval-outcome.needs_ci_fix {
+    // Gets ci_failures from approval-outcome: it commits, and neither pushes nor polls.
+    call fix-ci-failures {
+      output = "fix-ci-failures"
+      as     = "developer"
+    }
+
+    script fmt-fix {
+      run = ".conductor/scripts/fmt-fix"
+      env = {
+        FMT_FIX_ALLOW_FAILURE = "1"
+      }
+    }
+
+    script ci-fix-committed {
+      run = ".conductor/scripts/approval-outcome"
+      env = { OUTCOME = "fixed" }
+    }
+
+    script quick-check {
+      run = ".conductor/scripts/quick-check"
+      env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+    }
+
+    // The device stage waits for the next approval.
+    unless quick-check.quick_passed {
+      call workflow verify {
+        inputs {
+          defer_device = "true"
+        }
+      }
+    }
+
+    // Extension point: the same hook-before-push that runs before the caller's own pushes.
+    call workflow hook-before-push {
+      optional = true
+      inputs {
+        pr_number       = "{{hook_pr_number}}"
+        pr_url          = "{{hook_pr_url}}"
+        head_sha        = "{{hook_head_sha}}"
+        verify_result   = "{{hook_verify_result}}"
+        verify_failures = "{{hook_verify_failures}}"
+        verify_runs     = "{{hook_verify_runs}}"
+        review_verdict  = "{{hook_review_verdict}}"
+        review_rounds   = "{{hook_review_rounds}}"
+        review_blocking = "{{hook_review_blocking}}"
+        review_summary  = "{{hook_review_summary}}"
+        pr_created      = "{{hook_pr_created}}"
+      }
+    }
+
+    // Named push on purpose: see the top of this file.
+    script push {
+      run = ".conductor/scripts/push"
+      as  = "developer"
+    }
+  }
+
+  // The PR body's ## Verification: what ran where on the approved commit, or the fix's quick check.
+  script update-pr-smokes {
+    run = ".conductor/scripts/update-pr-smokes"
+    env = {
+      PR_NUMBER      = "{{pr_number}}"
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+    }
+  }
+}

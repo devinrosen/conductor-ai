@@ -22,6 +22,14 @@
 #                                  # takes no path), and a change under this directory counts
 #                                  # as a pipeline change (validate and smokes). Default: none
 #
+#   after_review = "quick"         # conductor 0.44.0+ (#4367): after a review fix run only the
+#                                  # build, lint and the tests near it, and after a base merge
+#                                  # only the build; CI runs the rest. Needs CI on the repo's
+#                                  # PRs with `ran: <check>` steps, else the file is refused.
+#                                  # Default "full": the full verify each time. Top-level, in
+#                                  # either mode; with [commands] a review fix still gets the
+#                                  # full verify
+#
 #   [prebuild]                     # analyze-lint runs `command` (bash -c, from the repo
 #   command = "..."                # root) when `creates` is missing; `crates` are skipped by
 #   creates = "path"               # its clippy while it is still missing afterwards.
@@ -123,6 +131,8 @@
 #   VC_CLIPPY_ARGS        array, the clippy_args; expand it as
 #                         ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} (bash 3.2 with set -u)
 #   VC_TEMPLATES          the templates directory without a trailing slash, may be empty
+#   VC_AFTER_REVIEW       `quick` or `full` (the default, and what a conductor that doesn't know the
+#                         key gives); vc_after_review_quick WHO tests it
 #   VC_PREBUILD_COMMAND, VC_PREBUILD_CREATES, VC_PREBUILD_TOOL, VC_PREBUILD_CRATES (newline list)
 #   VC_FEATURES           lines `crate<TAB>feature`; vc_features CRATE prints `--features a,b`
 #   VC_SMOKE_INPUTS       lines `workflow<TAB>k=v`; vc_smoke_inputs WORKFLOW prints the k=v lines
@@ -212,6 +222,7 @@ vc_load() {
   VC_CMD_FIX=""
   VC_FIX_RUN_CHECKS=1
   VC_ACCEPTANCE_PROBE_COPY=""
+  VC_AFTER_REVIEW="full"
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
 
@@ -254,6 +265,18 @@ vc_load() {
     VC_ERROR="${file}: \`${cmd_text} pipeline verify-config\` failed (exit ${rc})"
   fi
   return 1
+}
+
+# vc_after_review_quick WHO — succeeds when verify.toml says after_review = "quick" (#4367), which
+# leaves the full tests after a review fix or a base merge to CI. A file that can't be read (a
+# conductor older than 0.44.0 refuses the key) counts as "full", with a warning on stderr that
+# names WHO, the calling script. Calls vc_load.
+vc_after_review_quick() {
+  if ! vc_load; then
+    echo "WARNING: $1: after_review can't be read, so the full checks run: ${VC_ERROR}" >&2
+    return 1
+  fi
+  [ "${VC_AFTER_REVIEW:-full}" = "quick" ]
 }
 
 # vc_plan [ARGS...] — ask `conductor pipeline verify-plan --file <config> --format json

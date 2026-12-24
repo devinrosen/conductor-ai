@@ -4,12 +4,14 @@
 # the prepared head; this says which head is merged and why it is still covered:
 #   base unchanged: "Prepared at <head7> (report above); merging <head7>."
 #   base moved:     "...; merging <merged7>, into which <base> <base7> was merged without
-#                   conflict; verify passed on it."
+#                   conflict; verify passed on it." With CI_AFTER_BASE it ends "it builds, and CI
+#                   passed on it" (#4367).
 # The comment ends with a hidden `<!-- conductor-prepared-merge head=SHA -->` line. A comment with
 # the same line already on the PR (a rerun) means nothing is posted again.
 #
 # Env vars: PR_NUMBER, HEAD_SHA (the head squash-merge merges), PREPARED_HEAD, BASE_BRANCH,
-# BASE_MOVED (prepared-outcome's base_moved, true or false), WORKFLOW_RUN_ID, DRY_RUN (print the
+# BASE_MOVED (prepared-outcome's base_moved, true or false), CI_AFTER_BASE (after-base-mode's
+# ci_after_base: CI ran the tests on the merged head), WORKFLOW_RUN_ID, DRY_RUN (print the
 # comment instead of posting it). An unfilled `{{...}}` reads as empty.
 set -euo pipefail
 
@@ -24,7 +26,7 @@ source "$(lib_path lib-check-text.sh)"
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-for v in PREPARED_HEAD BASE_BRANCH BASE_MOVED WORKFLOW_RUN_ID DRY_RUN; do
+for v in PREPARED_HEAD BASE_BRANCH BASE_MOVED CI_AFTER_BASE WORKFLOW_RUN_ID DRY_RUN; do
   case "${!v:-}" in *"{{"*) printf -v "${v}" '%s' "" ;; *) printf -v "${v}" '%s' "${!v:-}" ;; esac
 done
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
@@ -35,8 +37,10 @@ case "${BASE_MOVED:=false}" in true | false) ;; *) fail "BASE_MOVED must be true
 MARK="<!-- conductor-prepared-merge head=${HEAD_SHA} -->"
 TEXT="**Merge verification:** prepared at \`${PREPARED_HEAD:0:7}\` (report above); merging \`${HEAD_SHA:0:7}\`"
 if [ "${BASE_MOVED}" = "true" ]; then
+  PASSED="verify passed on it"
+  [ "${CI_AFTER_BASE}" != "true" ] || PASSED="it builds, and CI passed on it"
   BASE_AT=$(git merge-base "${HEAD_SHA}" "origin/${BASE_BRANCH}" 2>/dev/null || true)
-  TEXT="${TEXT}, into which \`${BASE_BRANCH}\`${BASE_AT:+ \`${BASE_AT:0:7}\`} was merged without conflict; verify passed on it"
+  TEXT="${TEXT}, into which \`${BASE_BRANCH}\`${BASE_AT:+ \`${BASE_AT:0:7}\`} was merged without conflict; ${PASSED}"
 fi
 TEXT="${TEXT}.${WORKFLOW_RUN_ID:+ Run \`${WORKFLOW_RUN_ID}\`.}"
 COMMENT=$(printf '%s\n\n%s' "${TEXT}" "${MARK}")

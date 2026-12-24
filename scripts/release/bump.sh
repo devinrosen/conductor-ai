@@ -16,8 +16,9 @@
 #      the old version.
 #
 # When the checks pass it commits exactly those four files (Cargo.toml, Cargo.lock,
-# plugin.json, pipeline/base.toml) as `release: X.Y.Z`, verifies the commit's subject and file list (finish.sh
-# and the Release workflow key on the subject), and prints
+# plugin.json, pipeline/base.toml), and .conductor/verify.toml when it turned a setting on, as
+# `release: X.Y.Z`, verifies the commit's subject and file list (finish.sh and the Release
+# workflow key on the subject), and prints
 # `git push origin HEAD:release/X.Y.Z` without running it. --no-commit stops before the
 # commit, leaving the edits in the working tree, and prints the commit command.
 #
@@ -44,6 +45,12 @@
 # base before the bump, since package-base.sh refuses a min_conductor above `version` (#4013).
 # A line naming another version is left as it is. A min_conductor above X.Y.Z refuses, with
 # or without the line.
+#
+# .conductor/verify.toml can hold a setting that only the new version can read, as a comment line
+# `# Turn it on with the X.Y.Z release: <key> = <value>` (#4367). A bump to X.Y.Z replaces the
+# line with `<key> = <value>`, and verify.toml is then part of the release commit. Turning it on
+# earlier would stop every installed conductor, which refuses the unknown key. A line naming
+# another version is left as it is.
 # Ported from runkon/runkon's scripts/release/bump.sh.
 set -euo pipefail
 
@@ -79,6 +86,7 @@ fi
 
 plugin=plugin/.claude-plugin/plugin.json
 base=pipeline/base.toml
+verify=.conductor/verify.toml
 
 old=$(awk '
   /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
@@ -142,6 +150,15 @@ if grep -qF "$raise_phrase" "$base"; then
 fi
 
 files=(Cargo.toml Cargo.lock "$plugin" "$base")
+
+# Settings that wait for this version in verify.toml.
+turn_on="# Turn it on with the $new release: "
+turned_on=""
+if [[ -f $verify ]]; then
+  turned_on=$(awk -v p="$turn_on" 'index($0, p) == 1 { print substr($0, length(p) + 1) }' "$verify")
+fi
+[[ -z $turned_on ]] || files+=("$verify")
+
 if ! git diff --quiet HEAD -- "${files[@]}"; then
   echo "error: uncommitted changes in files this script edits; commit or revert them first:" >&2
   git diff --name-only HEAD -- "${files[@]}" | sed 's/^/  /' >&2
@@ -296,6 +313,20 @@ if [[ $raise -eq 1 ]]; then
     exit 1
   fi
   echo "raised min_conductor $min_now -> $new"
+fi
+
+# .conductor/verify.toml, when settings wait for this version: each line becomes its setting.
+if [[ -n $turned_on ]]; then
+  awk -v p="$turn_on" 'index($0, p) == 1 { $0 = substr($0, length(p) + 1) } { print }' "$verify" > "$tmp/out"
+  cat "$tmp/out" > "$verify"
+  while IFS= read -r setting; do
+    if ! grep -qxF -- "$setting" "$verify"; then
+      echo "error: failed to turn on '$setting' in $verify" >&2
+      echo "undo: $undo" >&2
+      exit 1
+    fi
+    echo "turned on in $verify: $setting"
+  done <<< "$turned_on"
 fi
 
 if ! cargo update -w --offline > "$tmp/cargo.log" 2>&1; then

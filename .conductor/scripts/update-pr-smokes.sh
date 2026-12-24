@@ -14,7 +14,10 @@
 # section that carries the `<!-- conductor:verified-sha … -->` record replaces the old one: a
 # verify that recorded no commit, or a conductor that predates the section (older than 0.34.1),
 # leaves `## Verification` as it was. The section replaces the old one, or goes before
-# `## Smokes`, else where Smokes would go.
+# `## Smokes`, else where Smokes would go. After a quick check, and after CI at the approval
+# (#4367), the section carries `<!-- conductor:quick-check … -->` instead, which no reader of the
+# record counts. That one replaces the old section too, unless the body's record names the commit
+# the section is for: verify passed that very commit, and prepare-merge skips checks by it.
 #
 # And it refreshes `## Proof of the criteria` (#4365) when an agent of this cycle returned an
 # updated `proof` (it added, renamed or removed a listed test): pr-body.sh
@@ -76,8 +79,10 @@ smokes_rc="${RENDER_RC}"
 # prints the whole body for an unknown PR_BODY_SECTION, which has no such heading.
 render verification
 verification=""
+quick=0
 case "${RENDERED}" in
   "## Verification"*"<!-- conductor:verified-sha "*) verification="${RENDERED}" ;;
+  "## Verification"*"<!-- conductor:quick-check "*) verification="${RENDERED}" quick=1 ;;
 esac
 
 # A repo's override of pr-body.sh may not know the section, and print something else for it.
@@ -112,6 +117,19 @@ fi
 body_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-body.XXXXXX")
 section_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-section.XXXXXX")
 trap 'rm -f "${body_file}" "${section_file}"' EXIT
+
+# verified-sha exits 0 when the body's record names the commit (#4367): verify passed it whole.
+if [ "${quick}" -eq 1 ]; then
+  printf '%s\n' "${body}" > "${body_file}"
+  if [ -n "${PR_BODY_HEAD}" ] \
+     && lib_run "$(lib_path verified-sha)" --body-file "${body_file}" --head "${PR_BODY_HEAD}" > /dev/null; then
+    verification=""
+    if [ -z "${section}" ]; then
+      emit "The PR body already records that verify passed on ${PR_BODY_HEAD:0:7}; PR body unchanged."
+      exit 0
+    fi
+  fi
+fi
 
 # splice SECTION TEXT WHAT — put TEXT in $new_body through `pipeline pr-body --replace-in`;
 # warns and leaves $new_body alone when that fails.

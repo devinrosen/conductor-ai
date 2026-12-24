@@ -164,6 +164,46 @@ assert_eq "$EXPECTED_FILES" "$(git diff --name-only | LC_ALL=C sort)" "modified 
 assert_eq 'min_conductor = "0.2.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor"
 assert_eq "$RAISED_LINE" "$(grep 'since the 0.2.0 release' "$BASE")" "reworded line"
 
+# waiting VERSION — verify.toml with a setting that waits for VERSION, committed.
+VERIFY=.conductor/verify.toml
+waiting() {
+  mkdir -p .conductor
+  printf 'crates = ["a"]\n# Needs a newer conductor.\n# Turn it on with the %s release: after_review = "quick"\n\n[features]\n' "$1" > "$VERIFY"
+  git add -A
+  git commit -q -m "a waiting setting"
+}
+
+case_begin "verify.toml has a setting for this version: the release commit turns it on (#4367)"
+new_workspace
+waiting 0.2.0
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$(printf '%s\n' "$EXPECTED_FILES" "$VERIFY" | LC_ALL=C sort)" \
+  "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+assert_eq "$(printf 'crates = ["a"]\n# Needs a newer conductor.\nafter_review = "quick"\n\n[features]')" "$(cat "$VERIFY")" "verify.toml"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_stdout_contains 'turned on in .conductor/verify.toml: after_review = "quick"'
+
+case_begin "verify.toml has a setting for another version: it stays off and out of the commit (#4367)"
+for v in 0.3.0 0.2.0-rc.1 0.2.01; do
+  new_workspace
+  waiting "$v"
+  before=$(cat "$VERIFY")
+  run_bump 0.2.0
+  assert_exit 0
+  assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files ($v)"
+  assert_eq "$before" "$(cat "$VERIFY")" "verify.toml ($v)"
+done
+
+case_begin "a waiting setting with an uncommitted verify.toml edit: exit 1, nothing else changes (#4367)"
+new_workspace
+waiting 0.2.0
+echo "# edit" >> "$VERIFY"
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "uncommitted changes"
+assert_eq " M $VERIFY" "$(git status --porcelain)" "tree status"
+
 case_begin "min_conductor already at the new version with the line: exit 0, the line is reworded"
 new_workspace
 printf '%s\nmin_conductor = "0.2.0"\n' "$RAISE_LINE" >> "$BASE"

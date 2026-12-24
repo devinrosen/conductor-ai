@@ -9,6 +9,11 @@ crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-server"
 # Workflow templates: validated with --templates; a change under it triggers validate and smokes.
 templates = "conductor-core/templates"
 
+# After a review fix or a base merge, a quick check here and the full tests in CI (#4367). A
+# conductor older than 0.44.0 refuses the key, so the release commit turns it on:
+# scripts/release/bump.sh replaces the next line with the setting it names.
+# Turn it on with the 0.44.0 release: after_review = "quick"
+
 [features]
 conductor-core = ["test-helpers"]
 
@@ -36,17 +41,18 @@ generate-diagrams = ["repo=conductor-ai"]
 # reading the pipeline: a missing test here is a test a pipeline-only change no longer runs.
 
 [path_tests.".conductor/"]
-conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only) | test(=pipeline::resources::tests::only_merged_suites_of_prepare_merge_takes_the_device_pool) | test(/^pipeline::ci_steps::/)"
+conductor-core = "test(/^workflow::tests::(replaceable_verify|brief_prior_contexts|pipeline_markers|device_at_approval|ci_at_approval|staged_verify)::/) | test(=workflow::tests::hooks::the_base_workflows_call_hook_at_start_before_the_work) | test(=workflow::reviewer_convention::tests::base_reviewers_are_the_ones_review_pr_calls) | test(=workflow::batch_validate::tests::conductor_ai_reviewer_workflows_follow_the_convention) | test(/^queue::check::tests::/) | test(=pipeline::verify_config::tests::downstream_conductor_ai) | test(=pipeline::review_state::tests::reviewer_table_matches_lib_reviewers) | test(=pipeline::resources::tests::the_real_verify_workflow_puts_a_verify_device_pool_on_that_step_only) | test(=pipeline::resources::tests::only_merged_suites_of_prepare_merge_takes_the_device_pool) | test(=pipeline::resources::tests::the_external_steps_are_the_checks_waits_of_the_base_workflows) | test(/^pipeline::after_review::/) | test(/^pipeline::ci_steps::/)"
 conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)) | (binary(queue_contract) & test(=check_release_ready_reads_the_queue_status))"
 
 [path_tests."pipeline/"]
-conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
+conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|ci_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
 conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
 
 # The test that compares ci.yml's nextest and Rust versions with the pinned ones (#4370), and the
-# tests that hold each "ran: <check>" step of CI to what its job runs (#4364).
+# tests that hold each "ran: <check>" step of CI to what its job runs (#4364) and that after_review
+# needs one (#4367).
 [path_tests.".github/workflows/ci.yml"]
-conductor-core = "test(/^tool_versions::/) | test(/^pipeline::ci_steps::/)"
+conductor-core = "test(/^tool_versions::/) | test(/^pipeline::(ci_steps|after_review)::/)"
 
 # conductor-cli holds the tests that start `conductor server run` (tests/server.rs).
 [path_tests."conductor-server/"]
