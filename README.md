@@ -24,7 +24,7 @@ Conductor handles that overhead. It gives you one place to see all your repos, w
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs/) (stable toolchain)
+- [Rust](https://rustup.rs/) through rustup, which fetches the version pinned in `rust-toolchain.toml`
 - [GitHub CLI (`gh`)](https://cli.github.com/) — installed and authenticated (for GitHub issue sync)
 - [Claude Code CLI (`claude`)](https://docs.anthropic.com/en/docs/claude-code) — installed and authenticated
 

@@ -1,0 +1,6 @@
+# The Rust version CI and every machine build with; rustup reads this file. To raise it, see
+# docs/development.md, "Rust and nextest versions".
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
