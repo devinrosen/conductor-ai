@@ -259,13 +259,23 @@ fn proof(sc: &Scratch, part: Part, tests: &[(&str, &str)]) -> Vec<String> {
         AcceptanceOutcome::Result(r) => serde_json::to_value(r.proof_tests).unwrap(),
         other => panic!("acceptance-checks ended {other:?}"),
     };
-    assert_eq!(run(true), json!([]), "a listing says nothing about the tests");
+    assert_eq!(
+        run(true),
+        json!([]),
+        "a listing says nothing about the tests"
+    );
     let states = run(false);
     let states = states.as_array().unwrap();
     assert_eq!(states.len(), tests.len());
     states
         .iter()
-        .map(|s| format!("{}: {}", s["state"].as_str().unwrap(), s["why"].as_str().unwrap()))
+        .map(|s| {
+            format!(
+                "{}: {}",
+                s["state"].as_str().unwrap(),
+                s["why"].as_str().unwrap()
+            )
+        })
         .collect()
 }
 

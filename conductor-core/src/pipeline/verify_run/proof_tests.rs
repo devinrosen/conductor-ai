@@ -348,10 +348,7 @@ fn rust_answer(
 fn script_answer(run: &Run<'_>, checks: &[AcceptanceCheck], base: &str, name: &str) -> Answer {
     let check = checks.iter().find(|c| c.name == SCRIPT_TESTS);
     if check.is_some_and(|c| c.tests.iter().any(|t| t == name)) {
-        return (
-            ProofState::Failed,
-            format!("`{SCRIPT_TESTS}` failed on it"),
-        );
+        return (ProofState::Failed, format!("`{SCRIPT_TESTS}` failed on it"));
     }
     match check.map(|c| c.status.as_str()) {
         Some("pass") => {}
@@ -471,7 +468,12 @@ mod tests {
     fn a_swift_test_is_found_with_or_without_its_class() {
         let text = "func testHeight() {}\n@Test func width() {}\n";
         let has = |name: &str| has_test("ios/CardTests.swift", text, name, &[]);
-        for name in ["testHeight", "testHeight()", "CardTests/testHeight", "width"] {
+        for name in [
+            "testHeight",
+            "testHeight()",
+            "CardTests/testHeight",
+            "width",
+        ] {
             assert!(has(name), "{name}");
         }
         assert!(!has("testDepth"));
@@ -479,7 +481,12 @@ mod tests {
 
     #[test]
     fn a_file_of_an_unknown_kind_holds_the_name_somewhere() {
-        assert!(has_test("t/card.py", "def test_card():\n", "test_card", &[]));
+        assert!(has_test(
+            "t/card.py",
+            "def test_card():\n",
+            "test_card",
+            &[]
+        ));
         assert!(!has_test("t/card.py", "def test_card():\n", "test_x", &[]));
     }
 

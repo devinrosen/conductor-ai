@@ -561,10 +561,7 @@ fn reverify(version: &str, state: &[&str]) -> Vec<String> {
             "scripts/acceptance-checks.sh",
             STUB_ACCEPTANCE_CHECKS.replace("@S", &s),
         ),
-        (
-            "scripts/check-proof.sh",
-            STUB_CHECK_PROOF.replace("@S", &s),
-        ),
+        ("scripts/check-proof.sh", STUB_CHECK_PROOF.replace("@S", &s)),
         (
             "scripts/post-verification.sh",
             STUB_POST_VERIFICATION.replace("@S", &s),
