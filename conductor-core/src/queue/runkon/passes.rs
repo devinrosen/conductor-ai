@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use runkon_queue::{
-    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError,
-    QueueEvent, RetryOption, Runner,
+    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError, QueueEvent, RetryOption,
+    Runner,
 };
 use rusqlite::Connection;
 
@@ -43,9 +43,8 @@ use super::host::{
 };
 use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHASE};
 use super::mapping::{
-    add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, send_back_after_base_check,
-    send_back_to_prepare, waits_for_retry, RunkonItem,
-    merge_after, set_merge_hold,
+    add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, merge_after,
+    send_back_after_base_check, send_back_to_prepare, set_merge_hold, waits_for_retry, RunkonItem,
 };
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};

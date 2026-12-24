@@ -1111,9 +1111,7 @@ fn check_change(
              the merge phase, as `conductor queue hold` does",
         ),
         // A merge hold is released; a retry that waits is made at its time, or retried by hand.
-        ItemAction::ReleaseAfter if is_merge_after(item.after.as_ref()) => {
-            Ok(())
-        }
+        ItemAction::ReleaseAfter if is_merge_after(item.after.as_ref()) => Ok(()),
         ItemAction::ReleaseAfter => refuse(
             "only a merge hold is released this way; retry a failed item that waits for another \
              with `conductor queue retry`",
