@@ -464,17 +464,27 @@ pub(crate) struct PrecedingOutput {
     /// How many entries merge-gate's `shown_criteria` lists: a JSON array inside a string, or
     /// a real JSON array. An unparseable value is `None`.
     pub shown_criteria: Option<usize>,
+    /// How many sign-off findings merge-gate's `asked_findings` lists, read as
+    /// `shown_criteria` is. `None` before #4301.
+    pub asked_findings: Option<usize>,
 }
 
 /// What the step just before `step` (same run) emitted: its name, the `plan_path`,
-/// `asked_sign_off` and `shown_criteria` keys of its structured output, and its FLOW_OUTPUT
+/// `asked_sign_off`, `shown_criteria` and `asked_findings` keys of its structured output, and its FLOW_OUTPUT
 /// `context`. An empty value, a missing key or malformed JSON gives `None`.
 pub(crate) fn preceding_step_output(
     conn: &Connection,
     step: &crate::workflow::WorkflowRunStep,
 ) -> Result<PrecedingOutput> {
     use rusqlite::types::Value;
-    type Row = (Option<String>, Option<String>, Option<String>, Value, Value);
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Value,
+        Value,
+        Value,
+    );
     let row: Option<Row> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(structured_output)
@@ -487,6 +497,9 @@ pub(crate) fn preceding_step_output(
                     END,
                     CASE WHEN json_valid(structured_output)
                          THEN json_extract(structured_output, '$.shown_criteria')
+                    END,
+                    CASE WHEN json_valid(structured_output)
+                         THEN json_extract(structured_output, '$.asked_findings')
                     END
              FROM workflow_run_steps
              WHERE workflow_run_id = :run AND position < :pos
@@ -500,22 +513,26 @@ pub(crate) fn preceding_step_output(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((plan_path, context, step_name, asked_sign_off, shown_criteria)) = row else {
+    let Some((plan_path, context, step_name, asked_sign_off, shown_criteria, asked_findings)) = row
+    else {
         return Ok(PrecedingOutput::default());
+    };
+    let count = |v: Value| match v {
+        Value::Text(t) => count_json_array(&t),
+        _ => None,
     };
     Ok(PrecedingOutput {
         plan_path,
         context: context.map(|c| cap_context(&c)),
         step_name,
         asked_sign_off: parse_asked_sign_off(asked_sign_off),
-        shown_criteria: match shown_criteria {
-            Value::Text(t) => count_json_array(&t),
-            _ => None,
-        },
+        shown_criteria: count(shown_criteria),
+        asked_findings: count(asked_findings),
     })
 }
 
@@ -2307,20 +2324,33 @@ mod tests {
 
     #[test]
     fn preceding_output_reads_merge_gate_keys() {
-        for (output, sign_off, criteria) in [
+        for (output, sign_off, criteria, findings) in [
             (
                 r#"{"asked_sign_off":"true","shown_criteria":"[\"a\"]"}"#,
                 Some(true),
                 Some(1),
+                None,
             ),
             (
-                r#"{"asked_sign_off":false,"shown_criteria":["a","b"]}"#,
+                r#"{"asked_sign_off":false,"shown_criteria":["a","b"],"asked_findings":[{}]}"#,
                 Some(false),
                 Some(2),
+                Some(1),
             ),
-            (r#"{"asked_sign_off":"no","shown_criteria":3}"#, None, None),
-            (r#"{"plan_path":"/x/PLAN.md"}"#, None, None),
-            ("not json", None, None),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]","asked_findings":"[{},{}]"}"#,
+                Some(false),
+                Some(0),
+                Some(2),
+            ),
+            (
+                r#"{"asked_sign_off":"no","shown_criteria":3,"asked_findings":"x"}"#,
+                None,
+                None,
+                None,
+            ),
+            (r#"{"plan_path":"/x/PLAN.md"}"#, None, None, None),
+            ("not json", None, None, None),
         ] {
             let conn = setup();
             live_run(&conn, "r");
@@ -2346,6 +2376,7 @@ mod tests {
             assert_eq!(out.step_name.as_deref(), Some("merge-gate"), "{output}");
             assert_eq!(out.asked_sign_off, sign_off, "{output}");
             assert_eq!(out.shown_criteria, criteria, "{output}");
+            assert_eq!(out.asked_findings, findings, "{output}");
             assert_eq!(out.context.as_deref(), Some("ctx"), "{output}");
         }
     }

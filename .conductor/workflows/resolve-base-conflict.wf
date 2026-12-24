@@ -18,6 +18,9 @@ workflow resolve-base-conflict {
     // whole PR. The defaults keep the full review for a caller that passes neither.
     rereview_scope default = "full"
     rereview_since default = ""
+    // The caller's ask_sign_off: "true" when its human_review gate asks about removed or flipped
+    // tests, so a review blocked only by those starts no fix round (#4301).
+    ask_sign_off default = "false"
   }
 
   call resolve-base-merge {
@@ -44,10 +47,10 @@ workflow resolve-base-conflict {
   }
 
   // The last step, so its marker is this workflow's own (#4211): rereview_blocking when the
-  // review has a blocking finding. A caller can't read review-pr's review-aggregator through
+  // review has a blocking finding (but not only sign-off findings with ask_sign_off). A caller can't read review-pr's review-aggregator through
   // this workflow, only this workflow's markers; prepare-merge's fix round reads this one.
   script rereview-outcome {
     run = ".conductor/scripts/rereview-outcome"
-    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
+    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" ASK_SIGN_OFF = "{{ask_sign_off}}" }
   }
 }
