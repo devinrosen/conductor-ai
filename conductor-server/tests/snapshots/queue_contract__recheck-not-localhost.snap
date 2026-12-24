@@ -1,0 +1,6 @@
+{
+  "body": {
+    "error": "without a server token, a queue change is only permitted from localhost; set one with `conductor server token`"
+  },
+  "status": 403
+}

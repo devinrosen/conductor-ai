@@ -126,6 +126,7 @@ pub const UNSET_IN_QUEUE_VIEW: &[&str] = &[
     "items[].phase.resume",
     "items[].phase.step.gate.approvals_needed",
     "items[].phase.step.gate.options",
+    "items[].send_backs",
     "items[].wait.by",
     "items[].wait.gate.approvals_needed",
     "items[].wait.gate.options",

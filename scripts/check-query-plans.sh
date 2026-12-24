@@ -54,9 +54,9 @@ if [ "$has_core" = false ]; then
     --bin check-query-plans || exit 2
 fi
 
+# The check finds the exceptions and the sources from the current folder, the repository root.
 # "${full[@]+…}": bash 3.2 (macOS) treats an empty array as unset under `set -u`.
 "$target/debug/check-query-plans" --records "$records" \
-  --exceptions conductor-core/query-plan-exceptions.toml --sources . \
   --report "$out/report.txt" ${full[@]+"${full[@]}"}
 status=$?
 [ "$status" -eq 2 ] || echo "Full report: $out/report.txt"

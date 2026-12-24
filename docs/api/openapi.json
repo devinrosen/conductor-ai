@@ -1477,7 +1477,7 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer, a queue retry or a resume was refused. Only on those refusals. A gate\nanswer: `gate_step_id_required`, `gate_already_answered` or `gate_not_waiting`. A queue\nretry: `queue_item_not_found`, `queue_item_not_failed`, `queue_item_waiting`,\n`queue_item_needs_sign_off`, `queue_retry_unavailable` or `queue_item_changed`. A resume:\n`run_not_resumable` (the run is completed or cancelled).",
+            "description": "Why a gate answer, a queue retry, a queue recheck or a resume was refused. Only on those\nrefusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled).",
             "type": [
               "string",
               "null"
@@ -2271,6 +2271,12 @@
             "format": "int64",
             "type": "integer"
           },
+          "send_backs": {
+            "items": {
+              "$ref": "#/components/schemas/SendBack"
+            },
+            "type": "array"
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -2293,6 +2299,7 @@
           "phases",
           "phase",
           "depends_on",
+          "send_backs",
           "attempts",
           "max_attempts",
           "created_at",
@@ -4024,6 +4031,33 @@
         ],
         "type": "object"
       },
+      "QueueRecheckResponse": {
+        "description": "What `recheck` did.",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "message": {
+            "description": "What happens now, in words for a person.",
+            "type": "string"
+          },
+          "runner_running": {
+            "description": "Whether the queue runner is running. Without it the check is due, but doesn't start.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecheckStatus",
+            "description": "`due` (the ticket is checked again), or that nothing changed: `already_due` or `checking`."
+          }
+        },
+        "required": [
+          "status",
+          "item_id",
+          "runner_running",
+          "message"
+        ],
+        "type": "object"
+      },
       "QueueReport": {
         "description": "How long a milestone took and where the time went, as `conductor queue report --json`,\n`conductor_queue_report` and `GET /api/queue/report` return it. An absent value is `null`,\nnever a missing key. Every length is in milliseconds.",
         "properties": {
@@ -4883,6 +4917,15 @@
           "in_flight"
         ],
         "type": "object"
+      },
+      "RecheckStatus": {
+        "description": "What a recheck did.",
+        "enum": [
+          "due",
+          "already_due",
+          "checking"
+        ],
+        "type": "string"
       },
       "RefusedId": {
         "description": "An id a [`Refusal`] is about.",
@@ -6311,6 +6354,79 @@
         ],
         "type": "string"
       },
+      "SendBack": {
+        "description": "One send-back of an item to an earlier phase, as the item keeps it\n([`QueueItem::send_backs`]).",
+        "properties": {
+          "at": {
+            "description": "When, truncated to whole microseconds.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "counted": {
+            "description": "Whether the record counts towards [`PhaseDef::max_send_backs`] and the pass on which\nremembered results aren't reused. A person's retry stops counting every record so far;\nthe record stays as history. `true` when absent from JSON.",
+            "type": "boolean"
+          },
+          "from": {
+            "$ref": "#/components/schemas/PhaseName",
+            "description": "The phase the item was in."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/SendBackReason",
+            "description": "The host's reason."
+          },
+          "run_id": {
+            "description": "The run that sent it back; `None` for an item sent back while it waited\n([`QueueItem::send_back`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "$ref": "#/components/schemas/PhaseName",
+            "description": "The phase it was sent back to."
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "at",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "SendBackReason": {
+        "description": "Why the host sends an item back: its part of a [`SendBack`]. Neither `kind` nor `text`\nmay be empty.",
+        "properties": {
+          "details": {
+            "description": "The host's own JSON, such as the files in conflict. The queue stores it and hands it\non, and never reads it. `null` when there is none."
+          },
+          "kind": {
+            "description": "A short label code can act on, such as `base_moved`.",
+            "type": "string"
+          },
+          "start": {
+            "$ref": "#/components/schemas/SendBackStart",
+            "description": "Whether the phase goes on from the work that is there or starts fresh."
+          },
+          "text": {
+            "description": "What happened, for people and agents.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "SendBackStart": {
+        "description": "Whether the phase an item is sent back to goes on from the work that is there or starts\nfresh. The queue only hands it on: the host acts on it when it creates the phase's run.",
+        "enum": [
+          "continue",
+          "fresh"
+        ],
+        "type": "string"
+      },
       "SessionLinkResponse": {
         "properties": {
           "handle": {
@@ -7613,7 +7729,7 @@
     }
   },
   "info": {
-    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`) do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Three queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed` and `fix-from-note` of an item.",
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** By default the server listens on 127.0.0.1 only and has no login. When the server has a token configured (`conductor server token`, or `CONDUCTOR_SERVER_TOKEN`), every route but `/health` needs `Authorization: Bearer <token>`; a missing or wrong token gets 401 with an empty body. The server serves plain HTTP: off loopback, put a TLS terminator such as `tailscale serve` or Caddy in front of it.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted. The operations that change the queue (under `/api/queue`) do so only while the server has no token: with one, a request that brings it may come from any machine.\n\n**Host names.** Every route, `/health` included, answers only under this machine's names: its loopback names, the `CONDUCTOR_HOST` address when it is a single one, its Tailscale name and tailnet IPs (read when the server starts) unless `[server] tailscale_hosts = false`, and those in `[server] hosts` of conductor's config. Another `Host` gets a 403 with an `ErrorBody` whose code is `foreign_host`, whether or not a token is configured. A write (any method but GET, HEAD and OPTIONS) by a page of another origin gets a 403 with an `ErrorBody` whose code is `foreign_origin`, from every route.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body; and the host and origin refusals above. The pool routes (`/api/pools`) and those of the queue (`/api/queue`) have an `ErrorBody` instead, also for a body they can't read: decide by its `code`, show its `message`, and find what it is about in `ids`. Four queue routes are conductor's own and have an `ErrorResponse`: `/api/queue/report`, and `close-as-fixed`, `fix-from-note` and `recheck` of an item.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -11135,6 +11251,80 @@
           }
         },
         "summary": "Mark a parked item as being fixed by the caller, until a time",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/queue/{item_id}/recheck": {
+      "post": {
+        "description": "For an item whose ready check passed, held it as not ready, failed to run or was overridden. The\nstored verdict is forgotten and the check is due at once. The ticket doesn't start before the\ncheck ends, and keeps its place in the queue and its blockers. Takes no body. Same as `conductor\nqueue recheck`.",
+        "operationId": "recheck_queue_item",
+        "parameters": [
+          {
+            "description": "Queue item ID (`id` in `/api/queue`)",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueRecheckResponse"
+                }
+              }
+            },
+            "description": "The ticket's check is due, or it already was or is running, which `status` says. `message` says what happens now, also when no runner is running"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The server has no token and the request isn't from localhost, or it is by a page of another origin or under a `Host` the server doesn't answer for"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No queue item has this ID (`code` is `queue_item_not_found`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_started` (it has started, or failed after it did), `queue_item_finished`, `queue_item_not_checked` (it was added without the check), `queue_check_off` (its repo has `queue_check = false`), `queue_check_skipped` (its ticket had a worktree or a PR already) or `queue_item_changed` (it changed meanwhile: fetch the queue again)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Check a ticket that hasn't started again.",
         "tags": [
           "queue"
         ],

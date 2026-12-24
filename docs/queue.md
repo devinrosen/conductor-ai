@@ -223,6 +223,9 @@ already fixed is `closed`: finished, with no PR merged.
   `queue status` shows the reason and the recommended retry command. With `--after` the retry
   waits for another queued ticket to merge first (see
   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
+- `conductor queue recheck <ticket>` runs the ready check again on a ticket that hasn't started,
+  also on one that passed (see
+  [Checking tickets before they start](#checking-tickets-before-they-start)).
 - `conductor queue fixing <ticket> --note <text> [--for <hours>]` marks a failed item as being
   fixed, and `conductor queue fixing <ticket> --clear` removes the mark (same section).
 - `conductor queue hold <ticket> --after <other>` holds an unfinished item's merge until another
@@ -237,7 +240,8 @@ already fixed is `closed`: finished, with no PR merged.
   `conductor_queue_clear`
   (`repo`, `dry_run`), `conductor_queue_move` (`ticket`, `before`,
   `after`), `conductor_queue_approve`,
-  `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
+  `conductor_queue_retry` (with `after`), `conductor_queue_recheck` (`ticket`),
+  `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them, and its `/conductor-queue-watch` skill watches the
   queue with `conductor_queue_wait` and handles what needs a person.
@@ -1776,7 +1780,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
 An item its check found not ready is parked from the `run` lane with `check.state` `held` and
-the reason `not ready: <its first question>`; it shows as *not-ready*. `queue retry` checks it
+the reason `not ready: <its first question>`; it shows as *not-ready*. `queue recheck` checks it
 again, and `queue approve` starts it anyway (see
 [Checking tickets before they start](#checking-tickets-before-they-start)).
 
@@ -2137,7 +2141,7 @@ verdict.
   probably a typo. Other open questions hold the ticket for themselves, not for its blocker. A repo
   whose `qualify-ticket-comment` predates the input isn't given it and gets the old rule: any
   open blocker holds the ticket, and the runner logs that once per repo, naming the base. A held ticket isn't checked again by itself when its blocker
-  merges; edit or comment on it, or approve it.
+  merges; edit or comment on it, check it again, or approve it.
 - **Not ready.** The item is held: parked as *not-ready*, with the reason
   `not ready: <its first question>` and every question in `check.questions`. It needs a person
   (`needs_person` true, `queue wait` returns `parked` with the cause `not_ready`). The items
@@ -2169,16 +2173,27 @@ verdict.
   and it isn't in `GET /api/needs-you`, the MCP tools' needs-you list or the app. It holds its
   dependents as a not-ready item does, and counts as left to run, so `queue wait` doesn't return
   for it (#4220). If the re-check holds the ticket as not ready, it is an ordinary not-ready item
-  from then on. `queue approve` and `queue retry` work on it as on a not-ready item.
+  from then on. `queue approve`, `queue recheck` and `queue retry` work on it as on a not-ready
+  item.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again. When it
   waits only for [blockers that aren't synced tickets](#when-a-blocker-counts-as-done), it starts
   without them, and the command names them.
-- **Check it again** without a change: `conductor queue retry <ticket>` (`action`
-  `check_again` in MCP, `POST /api/queue/{item_id}/retry` with `{}`). It forgets the verdict and checks
-  the ticket once more, at once: it doesn't wait for `recheck_after_seconds`, also while a
-  change settles. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are refused for
-  a held ticket.
+- **Check it again:** `conductor queue recheck <ticket>` (`conductor_queue_recheck`,
+  `POST /api/queue/{item_id}/recheck`, #4303). It works on any ticket that hasn't started and was
+  checked: one that passed, one held as not ready (settling too), one whose check failed to run and
+  one started anyway that still waits. It forgets the verdict and checks the ticket at once, without
+  waiting for `recheck_after_seconds`. The ticket doesn't start before that check ends, and is held
+  if it isn't ready. It keeps its place in the queue and its blockers.
+  - **After editing a ticket that passed,** run it: the runner re-reads only held tickets, so an
+    edit to one that passed starts no check by itself, and `queue status` doesn't mention it.
+  - **Refused,** with the reason: a ticket that started, failed or finished, one that has a worktree
+    or a PR from an earlier start, one added with `--no-check`, one whose check was skipped, and any
+    ticket of a repo with `queue_check = false`.
+  - **Already due or running:** nothing changes, and the command says so.
+  - **`conductor queue retry <ticket>`** still checks a held ticket again (`action` `check_again` in
+    MCP, `POST /api/queue/{item_id}/retry` with `{}`), but not one that passed. `--from-step`,
+    `--start-over`, `--close-as-fixed` and `--after` are refused for a held ticket.
 - **A check that fails** (an error, not a verdict: the run failed, was cancelled, couldn't start
   or gave no verdict; the ticket couldn't be read; a ticket outside GitHub) doesn't hold the
   ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. That isn't a

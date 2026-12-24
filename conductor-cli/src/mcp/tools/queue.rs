@@ -443,6 +443,18 @@ pub(super) fn tool_queue_approve(
     }
 }
 
+/// Check a ticket that hasn't started again. Same path as `conductor queue recheck`.
+pub(super) fn tool_queue_recheck(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    match crate::queue_host::recheck(&conductor.conn, &conductor.config, ticket) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
 /// Re-queue a failed item, optionally resuming its run from a step, or close an item its run
 /// found already fixed (`action` `close_as_fixed`). Same path as `conductor queue retry`.
 pub(super) fn tool_queue_retry(

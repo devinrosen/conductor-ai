@@ -192,8 +192,8 @@ The milestone queue's outward shapes are a contract: the iPhone app, scripts, no
 | Test binary | What it locks |
 |---|---|
 | `conductor-core/tests/queue_contract.rs` | the `queue.item_parked`, `queue.items_not_ready` and `queue.empty` notifications, as a hook receives them, the list of the pools, and the workflows assigned to them |
-| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, fixing, hold, pool set, reset, assign and unassign), with refusals |
-| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, the routes that change the queue: each one's change, the `message` and `runner_live` of a retry's answer, and the refusals of a retry, `close-as-fixed` and `fix-from-note`; `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
+| `conductor-cli/tests/queue_contract.rs` | `conductor queue status --json`, `conductor queue wait --json` with each outcome, and the MCP queue tools (status, wait, add, remove, clear, approve, retry, recheck, fixing, hold, pool set, reset, assign and unassign), with refusals |
+| `conductor-server/tests/queue_contract.rs` | `GET /api/queue`, whose `detail`, `runner_status` and `in_flight` are also compared with the status golden of `conductor-cli`, the routes that change the queue: each one's change, the `message` and `runner_live` of a retry's answer, and the refusals of a retry, `close-as-fixed`, `fix-from-note` and `recheck`; `PUT` and `DELETE /api/pools/{pool}/capacity` with a refusal, and the `queue_changed` and `pools_changed` events |
 
 A test in `conductor-cli/src/queue_host.rs` compares the runner's own notifications with the files of `conductor-core`. The list of the pools has one golden, also there: `conductor queue pool list --json`, `conductor_queue_pool_list` and `GET /api/pools` are compared with it. So has the list of the assignments, with `GET /api/pool-assignments`. These tests only compare: only `conductor-core`'s test updates those files, `UPDATE_GOLDEN=1` or not. The `conductor-cli` binary also runs the jq programs of `check-release-ready.sh` on the real status, which needs `jq`.
 
@@ -270,7 +270,7 @@ A change under `.config/` runs all four crates' tests in verify and CI. `.conduc
 
 ## Query plan check
 
-A query can look right and still read a whole table, and only `EXPLAIN QUERY PLAN` shows it ([#4339](https://github.com/devinrosen/conductor-ai/issues/4339)). So the check explains every SQL statement the tests run, on an empty database made by the migrations. That database has no statistics, as real ones have none.
+A query can look right and still read a whole table, and only `EXPLAIN QUERY PLAN` shows it ([#4339](https://github.com/devinrosen/conductor-ai/issues/4339)). So the check explains every SQL statement the tests run, on an empty database made by the migrations. The crate `runkon-sql-check` does it, and conductor gives it the tables, the columns and the database (`conductor-core/src/db/query_plan/mod.rs`). That database has no statistics, as real ones have none.
 
 ```bash
 scripts/check-query-plans.sh                     # the whole suite, as CI does when every crate is tested
@@ -284,7 +284,7 @@ CI runs it for every PR that runs tests, in the Query Plans job. Verify runs it 
 - reads a big table or one of its indexes whole (`SCAN`, or an automatic index), or
 - searches one only by a column with few different values (`status`, `gate_type`, `runtime`, `workflow_name`), although the statement gives ids of that table or of its run. The check finds this out by explaining the statement again without the indexes on those columns.
 
-It also fails when a statement names a big table and SQLite can't explain it. The tables and the columns are lists in `conductor-core/src/db/query_plan/rules.rs`.
+It also fails when a statement names a big table and SQLite can't explain it. The tables and the columns are lists in `conductor-core/src/db/query_plan/mod.rs`.
 
 **Reading the report.** Each failure starts with `error: query plan:` and gives the table, the statement, the plan and what to do:
 
@@ -299,9 +299,9 @@ Two kinds of statement need a word in them before SQLite uses their index:
 
 Statements that differ only in whitespace, values, placeholders or the length of an `IN` list count as one. An `IN` list of placeholders is also explained with 1 and 25 entries, because the number can change the plan.
 
-**Full and partial runs.** When all four crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The last line of the report gives the counts. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
+**Full and partial runs.** When all four crates' tests were recorded (`--full`), an exception that matches no recorded statement is an error: remove it. A run of only some crates skips that. The report ends with how many statements each crate writes, and its last line gives the totals. `target/query-plans/report.txt` also lists the exceptions used and the statements left out.
 
-**Recording.** With `CONDUCTOR_SQL_RECORD_DIR=<absolute folder>` set, each process writes the distinct statements of conductor's connections to a file of its own there, without the bound values. Without the variable nothing is installed or written.
+**Recording.** With `CONDUCTOR_SQL_RECORD_DIR=<absolute folder>` set, each process writes the distinct statements of conductor's connections to a file of its own there, without the bound values. Without the variable nothing is written. Only builds with conductor-core's `test-helpers` feature record, which includes the `conductor` that the CLI's tests start. An installed `conductor` ignores the variable and doesn't contain `runkon-sql-check`.
 
 **What it doesn't see:**
 

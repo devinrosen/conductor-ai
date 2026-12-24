@@ -61,6 +61,16 @@ pub fn retry(
     Ok(outcome.message(runner.running))
 }
 
+/// `queue recheck`: check a ticket that hasn't started again (the checks live in
+/// [`queue::recheck_item`]). The one path the CLI and `conductor_queue_recheck` share. Returns the
+/// message to print.
+pub fn recheck(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
+    // Read first: once the recheck is recorded, nothing may report it as failed.
+    let runner = runner::runner_status(conn)?;
+    let outcome = queue::recheck_item(conn, config, spec)?;
+    Ok(outcome.message(runner.running))
+}
+
 /// `queue fixing`: mark a failed item as being fixed with `note` for `hours`, or with `clear`
 /// remove the mark (the checks live in [`queue::mark_fixing`] and [`queue::clear_fixing`]). The
 /// one path the CLI and `conductor_queue_fixing` share. Returns the message to print.

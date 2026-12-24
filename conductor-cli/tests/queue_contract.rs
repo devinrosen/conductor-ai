@@ -375,6 +375,21 @@ fn mcp_queue_approve_and_retry() {
 }
 
 #[test]
+fn mcp_queue_recheck() {
+    const RECHECK: &str = "conductor_queue_recheck";
+    let mut goldens = goldens();
+    for (name, ticket, is_error) in [
+        ("mcp-recheck", fx::NOT_READY, false),
+        ("mcp-recheck-already-due", fx::CHECK_DUE, false),
+        ("mcp-recheck-refused", fx::RUNNING, true),
+    ] {
+        let args = json!({"ticket": ticket});
+        check_write(&mut goldens, name, RECHECK, args, is_error);
+    }
+    goldens.finish();
+}
+
+#[test]
 fn mcp_queue_fixing_and_hold() {
     const FIXING: &str = "conductor_queue_fixing";
     const HOLD: &str = "conductor_queue_hold";
