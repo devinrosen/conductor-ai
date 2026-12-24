@@ -44,6 +44,11 @@
 # the whole wait, rerun included: at the timeout a check that still waits for its rerun counts as
 # failing, and one that was rerun as still running. The context names the job, the matched line and
 # the rerun. A refusal or report after it adds "(rerun once after an infrastructure error)".
+#
+# Every poll prints one progress line on stderr (#4329), which the engine shows for the step:
+#   <<<PROGRESS>>> {"doing":"PR checks: Test, Build and 2 more","done":3,"total":7}
+# done and total count the checks it waits for: the required ones, or all of them once
+# WAIT_ALL_CHECKS waits for the rest. A named check that hasn't registered yet counts as unfinished.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -189,6 +194,29 @@ describe_all() {
 }
 field() { printf '%s' "${ALL}" | jq -r "$1"; }
 
+# report_progress CHECKS_JSON ALL_JSON NAMED — one progress line on stderr for the checks waited
+# for: those of ALL_JSON, then those of CHECKS_JSON and the comma-separated NAMED that aren't in it
+# yet. Called once per poll, before anything that can end the script, so that a FLOW_STOP line
+# stays the last one. It never fails the wait.
+report_progress() {
+  jq -rn --argjson reported "$1" --argjson all "$2" --arg named "$3" '
+    ($all + [$reported[] | select(.name as $n | all($all[]; .name != $n))]) as $read
+    | ($named | split(",") | map(sub("^ +"; "") | sub(" +$"; "") | select(. != ""))) as $names
+    | ($read + [$names[] | select(. as $n | all($read[]; .name != $n)) | {name: ., bucket: "pending"}]) as $checks
+    | ($checks | map(select(.bucket | IN("pass", "skipping", "fail", "cancel") | not))
+        | map(.name // "" | tostring | if length > 40 then .[0:39] + "…" else . end)) as $running
+    | (if ($checks | length) == 0 then {doing: "PR checks: waiting for them to register"}
+       else {
+         doing: ("PR checks: " + (if ($running | length) == 0 then "all finished"
+           else ($running[0:3] | join(", "))
+             + (if ($running | length) > 3 then " and " + (($running | length) - 3 | tostring) + " more" else "" end)
+           end)),
+         done: (($checks | length) - ($running | length)),
+         total: ($checks | length)
+       } end)
+    | "<<<PROGRESS>>> " + tojson' >&2 2>/dev/null || true
+}
+
 # The names of the last poll's checks when it found them all finished, "" otherwise.
 FINISHED_NAMES=""
 
@@ -205,12 +233,15 @@ while :; do
   if [ "${PR_HEAD}" != "${LOCAL_HEAD}" ]; then
     # GitHub can lag a push; keep polling until the deadline.
     LAST="PR head ${PR_HEAD:0:7} is not the local head ${SHORT}"
+    # The checks of this head aren't known yet.
+    report_progress "[]" "[]" ""
     ${TIMED_OUT} && refuse "${LAST} after ${ELAPSED}s"
   else
     read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
     add_unregistered_required "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"
     FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
     if [ -n "${FAILING}" ]; then
+      report_progress "${CHECKS}" "[]" "${REQUIRED_CHECKS}"
       rerun_or_fail "${FAILING}" "$(printf '%s' "${CHECKS}" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')"
       sleep "${POLL_INTERVAL}"
       continue
@@ -255,6 +286,11 @@ while :; do
       if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -gt 0 ] || [ "${CHECKS_EMPTY_REASON:-}" != "no checks reported" ]; then
         read_all_checks "${PR_NUMBER}" || ALL_READ=false
       fi
+      if [ "${WAIT_ALL_CHECKS}" = "true" ] && ${ALL_READ}; then
+        report_progress "${CHECKS}" "${ALL_CHECKS}" "${REQUIRED_CHECKS}"
+      else
+        report_progress "${CHECKS}" "[]" "${REQUIRED_CHECKS}"
+      fi
 
       if [ "${WAIT_ALL_CHECKS}" != "true" ]; then
         # Only information: nothing here may change the result.
@@ -291,6 +327,8 @@ while :; do
           exit 0
         fi
       fi
+    else
+      report_progress "${CHECKS}" "[]" "${REQUIRED_CHECKS}"
     fi
     ${TIMED_OUT} && checks_failed "${LAST}" "required checks still running on ${SHORT} after ${ELAPSED}s: ${LAST}${LAST_NOTE}"
   fi

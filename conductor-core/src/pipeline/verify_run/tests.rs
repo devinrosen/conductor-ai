@@ -10,6 +10,7 @@ use runkon_flow::dsl::ScriptExtensions;
 use serde_json::{json, Value};
 
 use super::exec::{self, Ended, Spec};
+use super::progress::SharedSink;
 use super::result::{compact_json, flow_output_json, Common, Recorder, StageStatus};
 use super::schema::{self, Misfit, ScriptSource};
 use super::store::{self, Got, Store};
@@ -1472,7 +1473,7 @@ impl Scratch {
             defer,
             compute_places: Some(2),
         };
-        match run_verify(&opts) {
+        match run_verify_with(&opts, Reporter::silent()) {
             VerifyOutcome::Result(r) => *r,
             other => panic!("verify ended {other:?}"),
         }
@@ -1867,4 +1868,96 @@ fn run_jobs_follow_the_compute_size_the_caller_passes() {
     assert!(note.unwrap().contains("not given"));
     // A RUN_JOBS already set is kept, with no note.
     assert_eq!(jobs_for(Some("5"), 12, None), ("5".to_string(), None));
+}
+
+// --- progress (#4329) -----------------------------------------------------------------------
+
+/// Run the test stage of a scratch repo whose `[commands] test` is `cmds` (TOML literal strings),
+/// printing every change at once: the result and the progress lines.
+fn run_with_progress(cmds: &[&str]) -> (VerifyResult, Vec<String>) {
+    let sc = Scratch::new();
+    let list: Vec<String> = cmds.iter().map(|c| format!("'''{c}'''")).collect();
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("[commands]\ntest = [{}]\n", list.join(", ")),
+    );
+    sc.write("src/x.c", "int x = 1;\n");
+    sc.commit("commands");
+    let lines = SharedSink::default();
+    let mut progress = Reporter::new(Box::new(lines.clone()));
+    progress.min_gap = Duration::ZERO;
+    let opts = VerifyOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        stage: Some(Stage::Test),
+        summary: false,
+        defer: false,
+        compute_places: Some(2),
+    };
+    let result = match run_verify_with(&opts, progress) {
+        VerifyOutcome::Result(r) => *r,
+        other => panic!("verify ended {other:?}"),
+    };
+    let text = lines.take();
+    (result, text.lines().map(str::to_string).collect())
+}
+
+#[test]
+fn each_check_starts_with_a_progress_line_in_order() {
+    let (r, lines) = run_with_progress(&["true", "echo hello"]);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(
+        lines,
+        [
+            r#"<<<PROGRESS>>> {"doing":"test: true"}"#,
+            r#"<<<PROGRESS>>> {"doing":"test: echo hello"}"#,
+        ]
+    );
+}
+
+#[test]
+fn a_commands_own_progress_line_is_passed_on_unchanged_until_it_ends() {
+    let own = r#"<<<PROGRESS>>>  {"total": 74, "doing": "UI tests", "done": 43}"#;
+    let (r, lines) = run_with_progress(&[&format!("echo '{own}'; true"), "true"]);
+    assert!(r.passed, "{}", r.context);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[1], own);
+    assert_eq!(lines[2], r#"<<<PROGRESS>>> {"doing":"test: true"}"#);
+}
+
+#[test]
+fn an_invalid_progress_line_stays_ordinary_output() {
+    let bad = r#"<<<PROGRESS>>> {"done": 1}"#;
+    // Printed in two parts, so the failure's "Command:" line doesn't hold the line itself.
+    let (r, lines) =
+        run_with_progress(&[r#"printf '%s %s\n' '<<<PROGRESS>>>' '{"done": 1}'; exit 1"#]);
+    assert!(!r.passed);
+    assert!(r.context.contains(bad), "{}", r.context);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines.contains(&bad.to_string()), "{lines:?}");
+}
+
+#[test]
+fn the_spool_keeps_a_commands_progress_lines() {
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("out.log");
+    let cmd = r#"echo one; echo '<<<PROGRESS>>> {"doing":"x"}' >&2; printf two"#;
+    let lines = SharedSink::default();
+    let mut progress = Reporter::new(Box::new(lines.clone()));
+    progress.min_gap = Duration::ZERO;
+    progress.start("check", Instant::now());
+    let spec = Spec::bash(cmd, d.path(), exec::clean_env(), log.clone());
+    assert!(exec::run_watched(&spec, &mut progress).unwrap().success());
+    let own = "<<<PROGRESS>>> {\"doing\":\"x\"}\n";
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("one\n{own}two")
+    );
+    let printed = lines.take();
+    assert_eq!(
+        printed,
+        format!("<<<PROGRESS>>> {{\"doing\":\"check\"}}\n{own}")
+    );
 }
