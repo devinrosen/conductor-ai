@@ -3406,8 +3406,18 @@ fn a_ticket_waits_for_an_open_blocker_in_an_unregistered_repo() {
     run(&["tickets", "sync"]);
 
     let reason = "runkon/runkon#402 is open; that repo isn't registered";
-    let add = ["queue", "add", "myrepo", "1", "--base", "main", "--no-check"];
-    run(&add).stdout(predicate::str::contains(format!("myrepo#1 waits: {reason}")));
+    let add = [
+        "queue",
+        "add",
+        "myrepo",
+        "1",
+        "--base",
+        "main",
+        "--no-check",
+    ];
+    run(&add).stdout(predicate::str::contains(format!(
+        "myrepo#1 waits: {reason}"
+    )));
     run(&["queue", "status"])
         .stdout(predicate::str::contains("pending"))
         .stdout(predicate::str::contains(reason));
