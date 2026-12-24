@@ -2894,7 +2894,8 @@ async fn documented_errors_match_the_server() {
             } else if path == CLOSE_ITEM
                 || path == FIX_ITEM
                 || path == RECHECK_ITEM
-                || (path == RESUME && status == 409) {
+                || (path == RESUME && status == 409)
+            {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);
