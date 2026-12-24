@@ -46,7 +46,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 Some(title) => AddSource::Milestone(title),
                 None => AddSource::Tickets(&tickets),
             };
-            let report = queue::enqueue(
+            let lookup = GhMergeLookup::new();
+            let mut report = queue::enqueue(
                 conn,
                 &repo,
                 source,
@@ -54,10 +55,11 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 workflow.as_deref(),
                 force,
                 force_base,
-                &GhMergeLookup::new(),
+                &lookup,
                 check,
                 at.as_ref(),
             )?;
+            queue::note_unresolved_blockers(conn, config, &lookup, &mut report);
             println!("{}", render_add_report(&report));
         }
         QueueCommands::Status { json, all, color } => {
@@ -508,6 +510,18 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     for s in &report.lookup_failed {
         lines.push(format!("Warning: {}: {}", s.ticket, s.reason));
     }
+    for s in &report.held_by {
+        lines.push(format!("{} waits: {}", s.ticket, s.reason));
+    }
+    if !report.held_by.is_empty() {
+        lines.push(
+            "`conductor queue approve <ticket>` starts a ticket without such a blocker."
+                .to_string(),
+        );
+    }
+    for s in &report.blocker_warnings {
+        lines.push(format!("Warning: {}: {}", s.ticket, s.reason));
+    }
     match report.checking.len() {
         0 => {}
         1 => lines.push(
@@ -634,6 +648,9 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             pr,
             waits
         ));
+        for warning in &e.blocker_warnings {
+            out.push_str(&format!("     Warning: {warning}\n"));
+        }
         // A held ticket's questions, a few lines under its row.
         if label == ParkKind::NotReady.as_str() {
             if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
@@ -1074,6 +1091,7 @@ mod tests {
                 base_conflict: None,
             },
             waiting_on: vec![],
+            blocker_warnings: vec![],
             waiting_gate: None,
             waiting_for_merge: None,
             waiting_for_slot: None,
@@ -1724,6 +1742,32 @@ mod tests {
             render_add_report(&report),
             "base: release/0.37.0 (the milestone's release branch)\nNothing to queue."
         );
+    }
+
+    #[test]
+    fn an_add_report_names_unresolved_blockers_and_probable_typos() {
+        let note = |reason: &str| queue::Skipped {
+            ticket: "alpha#1".into(),
+            reason: reason.into(),
+        };
+        let report = AddReport {
+            held_by: vec![note("o/r#2 is open; that repo isn't registered")],
+            blocker_warnings: vec![note("part 3 isn't known")],
+            ..AddReport::default()
+        };
+        assert_eq!(
+            render_add_report(&report),
+            "alpha#1 waits: o/r#2 is open; that repo isn't registered\n\
+             `conductor queue approve <ticket>` starts a ticket without such a blocker.\n\
+             Warning: alpha#1: part 3 isn't known"
+        );
+    }
+
+    #[test]
+    fn a_blocker_warning_is_a_line_under_its_item() {
+        let mut item = entry(QueueState::Ready, None);
+        item.blocker_warnings = vec!["part 3 isn't known".into()];
+        assert!(plain_text(&[item]).ends_with("\n     Warning: part 3 isn't known"));
     }
 
     #[test]

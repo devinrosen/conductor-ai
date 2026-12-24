@@ -352,10 +352,14 @@ fn queue_add_listing(
         at.as_ref(),
         list_milestone,
     ) {
-        Ok(report) => match serde_json::to_string_pretty(&report) {
-            Ok(json) => tool_ok(json),
-            Err(e) => tool_err(e),
-        },
+        Ok(mut report) => {
+            let (conn, config) = (&conductor.conn, &conductor.config);
+            queue::note_unresolved_blockers(conn, config, lookup, &mut report);
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => tool_ok(json),
+                Err(e) => tool_err(e),
+            }
+        }
         Err(e) => tool_err(e),
     }
 }
@@ -423,7 +427,8 @@ pub(super) fn tool_queue_clear(
     }
 }
 
-/// Sign off on an item that waits for it after a COMMENT review, so the runner merges it. Same path as
+/// Sign off on an item that waits for it after a COMMENT review, so the runner merges it, or start
+/// one its check or an unresolved blocker holds. Same path as
 /// `conductor queue approve`.
 pub(super) fn tool_queue_approve(
     conductor: &Conductor,

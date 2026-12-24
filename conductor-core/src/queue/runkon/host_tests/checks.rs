@@ -1,6 +1,7 @@
 //! The ready check before a ticket's run (#3872), and its stored answer.
 
 use super::*;
+use crate::github_deps::{DepRef, GithubDeps, IssueInfo, IssueKey, IssueState};
 use crate::queue::pools;
 use crate::queue::runkon::item::CHECK_POOL;
 use crate::queue::runkon::mapping::keep_edited_during_check;
@@ -14,6 +15,32 @@ impl Fixture {
 
     fn told_blockers(&self) -> String {
         self.newest_check().inputs[check::BLOCKERS_INPUT].clone()
+    }
+
+    /// Sync alpha's ticket `n` as linked to open issues `blockers` of a repo that isn't
+    /// registered, with a `part 3` in its body that names nothing.
+    pub(super) fn sync_unresolved_blockers(&self, n: &str, blockers: &[u64]) {
+        let link = |number: &u64| DepRef::Issue {
+            repo: Some(("other".into(), "repo".into())),
+            number: *number,
+        };
+        let open = IssueInfo {
+            state: IssueState::Open,
+            error: None,
+            title: None,
+        };
+        let state = |number: &u64| (IssueKey::new("other", "repo", *number), open.clone());
+        let mut ticket = make_ticket(n, &format!("ticket {n}"));
+        ticket.github_deps = Some(GithubDeps {
+            body: vec![DepRef::Part { part: 3 }],
+            relation: Some(blockers.iter().map(link).collect()),
+            issues: blockers.iter().map(state).collect(),
+            ..GithubDeps::default()
+        });
+        let repo = find_repo(&self.conn, &self.config, "alpha").unwrap();
+        TicketSyncer::new(&self.conn)
+            .upsert_tickets(&repo.id, &[ticket])
+            .unwrap();
     }
 
     /// End the newest check run as completed, its assess step with `markers` and `context`.
@@ -298,6 +325,29 @@ fn the_check_is_told_about_the_tickets_blockers() {
             && blockers.contains("the queue can't resolve it"),
         "{blockers}"
     );
+}
+
+#[test]
+fn the_check_is_told_about_blockers_that_arent_synced_tickets() {
+    let f = Fixture::checked(&["1"]);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
+    f.sync_unresolved_blockers("1", &[1, 2]);
+    let passed = ["other/repo#2".to_string()];
+    let ticket_id = f.item(1).ticket_id;
+    assert!(crate::tickets::pass_over(&f.conn, &ticket_id, &passed, "2026-01-01").unwrap());
+    f.settle();
+
+    let told = f.told_blockers();
+    let line = |needle: &str| {
+        let found = told.lines().find(|line| line.contains(needle));
+        found.unwrap_or_else(|| panic!("no {needle}: {told}"))
+    };
+    let open = line("other/repo#1 is open; that repo isn't registered");
+    assert!(open.contains("the queue holds this ticket until it is closed as completed"));
+    let passed = line("other/repo#2 is open");
+    assert!(passed.contains("A person decided to start this ticket without it"));
+    assert!(line("Probably a typo").contains("part 3"));
+    assert!(!told.contains("no unmerged blocker"), "{told}");
 }
 
 #[test]

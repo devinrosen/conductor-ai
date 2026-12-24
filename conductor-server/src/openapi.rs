@@ -265,8 +265,10 @@ alone: a request never asks GitHub and changes nothing. The `queue_changed` even
 Each item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status \
 --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, \
 `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to \
-its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is always `not_merged`, and \
-readiness is what the queue runner or `conductor queue status` last stored.
+its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is `not_merged` for a \
+blocker that is a synced ticket. For one that isn't, `ticket_id` is `null` and `reason` says in words what \
+the last sync of the blocked ticket found. Readiness is what the queue runner or `conductor queue \
+status` last stored.
 
 An item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own \
 terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the \
@@ -999,6 +1001,7 @@ mod tests {
                     "parked_reason",
                     "workflow_run_id",
                     "waiting_on",
+                    "blocker_warnings",
                     "retry",
                     "waiting_after",
                     "being_fixed",
