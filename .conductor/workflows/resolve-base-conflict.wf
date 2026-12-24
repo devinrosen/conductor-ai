@@ -21,6 +21,8 @@ workflow resolve-base-conflict {
     // The caller's ask_sign_off: "true" when its human_review gate asks about removed or flipped
     // tests, so a review blocked only by those starts no fix round (#4301).
     ask_sign_off default = "false"
+    // prepare-merge's: why the PR is prepared again (#4351). For the agents' briefs.
+    sent_back default = ""
   }
 
   call resolve-base-merge {

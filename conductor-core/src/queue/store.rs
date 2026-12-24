@@ -295,8 +295,14 @@ pub(super) fn remap(
     if !has_prepare(item) {
         drop_prepare(&mut mapped);
     }
-    // The view doesn't show how often `merge-prepared` sent it back; a command keeps the count.
-    mapped.payload.prepared_again = item.payload.prepared_again;
+    // Why it was sent back to prepare is history that a command keeps. As runkon's own retry, a
+    // person's command that took it out of its park stops counting it, so the limit starts over.
+    mapped.send_backs = item.send_backs.clone();
+    if item.park.is_some() && mapped.park.is_none() {
+        for record in &mut mapped.send_backs {
+            record.counted = false;
+        }
+    }
     // A person's command that took it out of its park (a retry or an approve) starts the
     // runner's own retries after a transient GitHub error over, and drops a retry still waiting:
     // the person's runs now (#4265). Any other command keeps both.
@@ -330,7 +336,6 @@ pub(super) fn remap(
         max_attempts: item.max_attempts,
         // A person moved it on, so the failed starts before that no longer count.
         attempts: Vec::new(),
-        send_backs: item.send_backs.clone(),
         ..mapped
     })
 }
