@@ -1619,7 +1619,9 @@ merge: the run asks a person at the same `human_review` gate (#4301,
   clients offer Approve and Reject. The prompt lists each test's file, line and the reviewer's text,
   and says when a person accepted the same test at an earlier commit.
 - **Approve** accepts them for the head in the prompt and merges of the base on top of it. Any other
-  change sends the PR back to be prepared, and the gate asks again if the finding is still raised.
+  change sends the PR back to be prepared and reviewed. The review doesn't ask about an accepted test
+  again while it stays removed or flipped (#4381, conductor 0.45.0 or later); a test that was
+  restored and removed again, or another removed test, is asked about.
 - **Reject** with a note, such as "restore the test", and the item fails with the note.
   `queue retry <ticket> --fix-from-note` then has an agent make that change
   ([Fixing from a gate's note](#fixing-from-a-gates-note)).

@@ -762,8 +762,8 @@ pub fn insert_test_merge_record(
 }
 
 /// One record of a removed test a person accepted, as `record-review-acceptance` (`via`
-/// `review_stop`), `record-pushback-acceptance` (`pushback`) and `accepted-tests` (`reply`)
-/// write it (#4312).
+/// `review_stop`), `record-pushback-acceptance` (`pushback`), `record-approval` (`merge_gate`,
+/// #4381) and `accepted-tests` (`reply`) write it (#4312).
 pub fn test_accepted_test(name: &str, via: &str, commit: &str) -> serde_json::Value {
     serde_json::json!({
         "file": "src/gates.rs", "name": name, "kind": "removed", "count": 1,
@@ -772,8 +772,8 @@ pub fn test_accepted_test(name: &str, via: &str, commit: &str) -> serde_json::Va
     })
 }
 
-/// Give a record step ([`insert_test_acceptance_record`], [`insert_test_pushback_record`]) the
-/// tests its acceptance covers.
+/// Give a record step ([`insert_test_acceptance_record`], [`insert_test_pushback_record`],
+/// [`insert_test_merge_record`]) the tests its acceptance covers.
 pub fn set_test_accepted_tests(conn: &Connection, step_id: &str, tests: &[serde_json::Value]) {
     let output = serde_json::json!({ "accepted_tests": tests }).to_string();
     let changed = conn

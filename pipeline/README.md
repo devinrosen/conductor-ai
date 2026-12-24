@@ -986,9 +986,10 @@ per commit. The acceptance is recorded for each test (file, name, removed or fli
 test's new name) with who gave it, when, how and at which commit, and later reviews don't ask
 again:
 
-- **At a gate** (iterate-pr's review stop or its [pushback gate](#pushback-gate)), approving accepts the
-  tests that the sign-off findings the gate showed are about. The gate's other findings are accepted
-  at that commit only.
+- **At a gate** (iterate-pr's review stop, its [pushback gate](#pushback-gate), or `prepare-merge`'s
+  merge gate, #4381), approving accepts the tests that the sign-off findings the gate showed are
+  about. The gate's other findings are accepted at that commit only. A rejection accepts nothing, and
+  neither does approving a merge gate that asked about something else, such as a pipeline sign-off.
 - **With a reply** that `review-reply-check` judges to answer a sign-off finding, by a person with
   write access, naming the test file: it accepts every test of that file that was listed at the last
   review's commit. A test removed after that review isn't covered, whatever the reply says, and a
@@ -1004,26 +1005,26 @@ review-pr's `accepted-tests` step, right before the aggregator, makes the list. 
 a sign-off finding whose tests are all accepted, a new one or one of the previous round, to
 `accepted_sign_offs`; the review shows it under "Accepted by a person" and it doesn't block. A
 finding that matches no listed test, or one that isn't accepted, blocks as before. The PR body's
-section names who accepted each test and at which commit, and the Test Coverage reviewer gets the
-accepted tests under a heading of their own.
+section names who accepted each test, how (`merge gate`, say) and at which commit, and the Test
+Coverage reviewer gets the accepted tests under a heading of their own.
 
 The proof is in conductor's database: the row of the script step that recorded the acceptance (the
-gate's `record-review-acceptance` or `record-pushback-acceptance`, or `accepted-tests` for a reply),
-never a comment or the PR body, which only show it. So it is known on the machine that ran the
-review; on another one, or after the runs are deleted, the tests are asked about again. A later
-rejection at the same commit voids a gate's acceptance. It needs conductor 0.44.0 or later; with an
+gate's `record-review-acceptance`, `record-pushback-acceptance` or, for the merge gate,
+`record-approval`, or `accepted-tests` for a reply), never a comment or the PR body, which only show
+it. So it is known on the machine that ran the review; on another one, or after the runs are
+deleted, the tests are asked about again. A later rejection at the same commit voids a gate's
+acceptance. It needs conductor 0.44.0 or later, and 0.45.0 or later for the merge gate; with an
 older one every review asks again. A repo with its own `review-pr` adds the `accepted-tests` step
-under that name and passes `WORKFLOW_RUN_ID` to it, to `detect-removed-tests` and to
-`review-scope`.
+under that name and passes `WORKFLOW_RUN_ID` to it, to `detect-removed-tests` and to `review-scope`.
 
 **In the milestone queue** the merge asks. When the review of the head is blocked only by sign-off
 findings that each name a file, `check-pr-ready` lets it pass and `prepare-merge`'s `human_review`
 gate lists them, with any earlier acceptance of the same test (#4301,
 [verify-and-merge](../docs/workflow/verify-and-merge.md#removed-or-flipped-tests-at-the-gate)).
-Approving accepts them for that head and posts them on the PR; rejecting with a note such as
-"restore `X`" fails the item, and `conductor queue retry <ticket> --fix-from-note` makes the change.
-It needs `prepare-merge` 1.5.0 with `ask_sign_off`, which the queue passes. A merge run by hand
-without it refuses.
+Approving accepts the findings for that head and the tests for the rest of the PR, as above, and
+posts both on the PR; rejecting with a note such as "restore `X`" fails the item, and
+`conductor queue retry <ticket> --fix-from-note` makes the change. It needs `prepare-merge` 1.5.0 with
+`ask_sign_off`, which the queue passes. A merge run by hand without it refuses.
 
 For a PR in the milestone queue, a reply naming each test file followed by a retry of the merge
 (`conductor queue retry <ticket>`, action `merge_again`) makes verify-and-merge's `check-pr-ready`

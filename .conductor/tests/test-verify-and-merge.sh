@@ -22,6 +22,8 @@ source "$(dirname "$0")/lib.sh"
 #   checks.calls  written: one line per `gh pr checks --required`
 #   all_checks.json, .rc, .err, .seq/, .calls  the same for `gh pr checks` without --required
 #                 (default []), with a counter of its own, all_checks.n
+#                 (`gh pr view` prints all of pr.json, or one value with `--jq .baseRefName`, which
+#                 base_fail makes fail, or `--jq .body`)
 #   issues/N      the state of issue N (OPEN unless the file says CLOSED)
 #   comments.json existing PR comments (default [])
 #   inline.json   the PR's inline review comments (default [])
@@ -90,6 +92,12 @@ case "$1 $2" in
     exit 0 ;;
   "pr list") jq -r '.number' "$d/pr.json"; exit 0 ;;
   "pr view")
+    case " $* " in
+      *" --jq .baseRefName "*)
+        [ -f "$d/base_fail" ] && { echo "gh stub: HTTP 404 not found" >&2; exit 1; }
+        jq -r '.baseRefName' "$d/pr.json"; exit 0 ;;
+      *" --jq .body "*) jq -r '.body' "$d/pr.json"; exit 0 ;;
+    esac
     if [ -f "$d/merge" ]; then
       jq -c '.state = "MERGED" | .mergeCommit = {oid: "feedface00000000000000000000000000000000"}' "$d/pr.json"
     else
@@ -4394,12 +4402,17 @@ assert_prompt_has 'for head `0123456`'
 assert_prompt_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
 assert_prompt_has '- `tests/b.sh`: flipped test ## accepts &lt;!-- x'
 assert_prompt_has "**Approve** accepts these changes to the tests at this head"
+assert_prompt_has "A test you accept here is not asked about again on this PR while it stays removed or flipped"
+assert_prompt_has "other new commits are reviewed again"
+assert_prompt_lacks "any other new commit does"
 assert_prompt_has '**Reject** with a note, such as "restore the test"'
 assert_prompt_lacks "was accepted by"
 assert_eq 0 "$(gate_prompt | grep -c '^#')" "headings"
 # What conductor pipeline review-acceptance reads.
 assert_jq ".review_stop_pr == \"7\" and .review_stop_head == \"$SHA\" and .review_stop_review_id == \"55\" and .review_stop_incomplete == \"false\""
 assert_jq '.review_stop_findings == (.asked_findings | fromjson) and (.review_stop_findings | length) == 2'
+# And the tests an approval accepts for the rest of the PR (#4381).
+assert_jq '.review_stop_sign_offs == .review_stop_findings'
 assert_jq '.review_stop_findings[0] == {reviewer: "Test Coverage", file: "Tests/UI/LoginUITests.swift", line: 12, severity: "critical", message: "removed test testLogin"}'
 
 case_begin "merge-gate: tests, a withheld review and a criterion share one gate (#4301)"
@@ -4411,6 +4424,7 @@ assert_prompt_has '- `Tests/UI/LoginUITests.swift:12`: removed test testLogin'
 assert_prompt_has "1. **Criterion:** first"
 assert_eq 1 "$(gate_prompt | grep -c 'This answer is for head')" "head lines"
 assert_eq 1 "$(gate_prompt | grep -cF '**Approve** to squash-merge.')" "approve lines"
+assert_prompt_has "any other new commit does"
 
 case_begin "merge-gate: an earlier acceptance is named, with whether the test file changed (#4301)"
 for c in "false|hasn't changed since" "true|has changed since" "unknown|couldn't tell whether the test file changed since"; do
@@ -4426,13 +4440,13 @@ done
 case_begin "merge-gate: no findings record nothing, and the last check decides (#4301)"
 run_gate "$(contexts "$OK_REPORT")"
 assert_no_markers
-assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_findings == []'
+assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_findings == [] and .review_stop_sign_offs == []'
 later=$(so_contexts "$OK_REPORT" "[$GF1]" | jq -c --arg h "$SHA" '. + [{step: "recheck-after-rereview", markers: [], context: "c", structured_output: ({sign_off_findings: "[]", head_sha: $h} | tojson)}]')
 run_gate "$later" HEAD_SHA="$SHA"
 assert_no_markers
 run_gate "$(contexts "$(report "$(criterion needs_person)")")"
 assert_marker ask_person
-assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_incomplete == ""'
+assert_jq '.asked_findings == "[]" and .review_stop_pr == "" and .review_stop_incomplete == "" and .review_stop_sign_offs == []'
 
 case_begin "merge-gate: unreadable findings, or findings for another head, fail (#4301)"
 for f in '"nope"' '{}' '[1]' '[{"file":"a"}]'; do
@@ -4450,11 +4464,32 @@ done
 
 # --- record-gate-answer.sh (#3778) ---
 
+# answer_conductor — the stub conductor of run_answer, so that no case runs a real one against the
+# developer's database: `pipeline accepted-tests` prints $stub/tests.json (default: no tests), or fails with
+# the text of $stub/tests_fail; `pipeline pr-body` prints "new body". Calls go to answer.calls.
+answer_conductor() {
+  cat > "$stub/bin/answer-conductor" <<'STUB'
+#!/usr/bin/env bash
+d="${GH_STUB_DIR:?}"
+echo "$*" >> "$d/answer.calls"
+case "$1 $2" in
+  "pipeline accepted-tests")
+    [ -f "$d/tests_fail" ] && { cat "$d/tests_fail" >&2; exit 1; }
+    if [ -f "$d/tests.json" ]; then cat "$d/tests.json"
+    else echo '{"accepted_tests":[],"open_tests":[],"new_acceptances":[],"section":"","warnings":[]}'; fi ;;
+  "pipeline pr-body") echo "new body" ;;
+  *) echo "conductor stub: unexpected call: $*" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "$stub/bin/answer-conductor"
+}
 run_answer() { # DECISION NOTE [ENV=VAL...]
   local decision="$1" note="$2"
   shift 2
+  [ -x "$stub/bin/answer-conductor" ] || answer_conductor
   run_script record-gate-answer.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
-    DECISION="$decision" NOTE="$note" PR_NUMBER=7 HEAD_SHA="$head" WORKFLOW_RUN_ID=01RUN "$@"
+    DECISION="$decision" NOTE="$note" PR_NUMBER=7 HEAD_SHA="$head" WORKFLOW_RUN_ID=01RUN \
+    VERIFY_CONFIG_CONDUCTOR="$stub/bin/answer-conductor" "$@"
 }
 assert_commented() { assert_eq "$1" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"; }
 # as_existing ASSOC — the comment just posted becomes the PR's only comment, by that author.
@@ -4527,6 +4562,74 @@ touch "$stub/comment_fail"
 run_answer approved "fine" ASKED_FINDINGS="[$GF1]"
 assert_exit 1
 assert_eq "" "$STDOUT" "no acceptance without the comment"
+
+# accepts_tests — the conductor lists a removed and a flipped test for the gate.
+accepts_tests() {
+  jq -nc --arg sha "$head" '{head: $sha, open_tests: [], section: "## Removed or changed tests", warnings: [],
+    new_acceptances: [
+      {file: "tests/a.sh", name: "gone", kind: "removed", count: 1, accepted_by: "devin", via: "merge_gate", commit: $sha},
+      {file: "tests/b.sh", name: "allows <!-- x", new_name: "denies x", kind: "flipped", count: 1, accepted_by: "devin", via: "merge_gate", commit: $sha}]}
+    | .accepted_tests = .new_acceptances' > "$stub/tests.json"
+}
+
+case_begin "record-gate-answer: an approval records the accepted tests, lists them and updates the PR body (#4381)"
+new_case
+accepts_tests
+run_answer approved "fine" ASKED_FINDINGS="[$GF1,$GF2]"
+assert_exit 0
+assert_jq '.markers == ["answer_recorded", "acceptance_recorded"]'
+assert_jq '[.accepted_tests[].name] == ["gone", "allows <!-- x"]'
+assert_context_contains "2 removed or flipped test(s) are accepted for the rest of the PR"
+assert_comment_has "**Accepted for the rest of this PR**, while each test stays removed or flipped:"
+assert_comment_has '- `tests/a.sh`: `gone` (removed)'
+assert_comment_has '- `tests/b.sh`: `allows &lt;!-- x` → `denies x` (flipped)'
+assert_comment_has "> fine"
+assert_eq "new body" "$(cat "$stub/edited" 2>/dev/null)" "the PR body"
+grep -qxF "pipeline accepted-tests --gate-run 01RUN --base origin/release/0.22.2 --patterns-from origin/release/0.22.2" "$stub/answer.calls" \
+  || fail "the tests weren't asked for this run and base: $(cat "$stub/answer.calls")"
+rm "$stub/edited" "$stub/comment"
+run_answer approved "fine" ASKED_FINDINGS="[$GF1]" DRY_RUN=true
+assert_exit 0
+assert_no_marker acceptance_recorded
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "the PR body edited in a dry run"
+
+case_begin "record-gate-answer: a rejection, or an approval that asked about no test, never asks for the tests (#4381)"
+new_case
+accepts_tests
+run_answer rejected "restore it" ASKED_FINDINGS="[$GF1]"
+assert_exit 1
+assert_stop_marker
+assert_comment_lacks "rest of this PR"
+run_answer approved "fine" ASKED_FINDINGS="[]" ASKED_SIGN_OFF=true
+assert_exit 0
+assert_jq '.accepted_tests == [] and .markers == ["answer_recorded"]'
+assert_comment_lacks "rest of this PR"
+[ ! -e "$stub/answer.calls" ] || fail "conductor was asked: $(cat "$stub/answer.calls")"
+assert_eq "no" "$([ -f "$stub/edited" ] && echo yes || echo no)" "the PR body edited"
+
+case_begin "record-gate-answer: tests that can't be listed or a body that can't be edited don't stop an approval (#4381)"
+for broken in old refused base edit; do
+  new_case
+  accepts_tests
+  case "$broken" in
+    old) echo "error: unrecognized subcommand 'accepted-tests'" > "$stub/tests_fail" ;;
+    refused) echo "Error: no review stop was approved" > "$stub/tests_fail" ;; # conductor 0.44.0
+    base) touch "$stub/base_fail" ;;
+    edit) touch "$stub/edit_fail" ;;
+  esac
+  run_answer approved "fine" ASKED_FINDINGS="[$GF1]"
+  assert_exit 0
+  assert_jq ".markers == [\"answer_recorded\", \"acceptance_recorded\"] and .accepted_findings_sha == \"$head\""
+  assert_commented yes
+  if [ "$broken" = edit ]; then
+    assert_jq '(.accepted_tests | length) == 2'
+    assert_stderr_contains "PR body not updated"
+  else
+    assert_jq '.accepted_tests == []'
+    assert_stderr_contains "the next review asks about them again"
+    assert_comment_lacks "rest of this PR"
+  fi
+done
 
 case_begin "record-gate-answer: an unreadable ASKED_SIGN_OFF fails an approval, not a rejection"
 new_case
