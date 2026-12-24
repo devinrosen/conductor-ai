@@ -16,7 +16,8 @@
 //! defer, and prepare-merge checks the stage before the acceptance verification.
 //!
 //! The checks before the acceptance agent (#4364): the real `reverify-acceptance-fix.wf` with a
-//! stub acceptance-checks.sh, which logs its part and fails while `fail-<part>` exists.
+//! stub acceptance-checks.sh, which logs its part and fails while `fail-<part>` exists, and a
+//! stub check-proof.sh (#4365), which logs the tests it got and fails while `fail-proof` exists.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -210,6 +211,7 @@ fn device(version: &str) -> Device {
     let verify_next = real(".conductor/scripts/verify-next.sh");
     let fail_verify = real(".conductor/scripts/fail-verify.sh");
     let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
+    let change_report = real(".conductor/schemas/change-report.yaml");
     let verify = stub_verify(s);
     let fmt = logging(s, "fmt");
     let smokes = logging(s, "update-pr-smokes");
@@ -229,6 +231,7 @@ fn device(version: &str) -> Device {
             ),
             ("workflows/review-pr.wf", STUB_REVIEW_PR),
             ("prompts/developer-context.md", developer_context.as_str()),
+            ("schemas/change-report.yaml", change_report.as_str()),
             ("scripts/verify.sh", verify.as_str()),
             ("scripts/device-pending.sh", device_pending.as_str()),
             ("scripts/lib-path.sh", lib_path.as_str()),
@@ -513,7 +516,18 @@ report=''
 if [ "$PART" = checks ] && [ -e '@S/device-left' ]; then markers='"device_checks_left"'; fi
 if [ -e "@S/fail-$PART" ]; then markers='"suites_failed"'; report="$PART failed"; fi
 echo '<<<FLOW_OUTPUT>>>'
-echo "{\"markers\": [$markers], \"context\": \"ran\", \"suite_report\": \"$report\", \"checks_report\": \"table\", \"device_report\": \"\", \"checks_evidence\": \"\"}"
+echo "{\"markers\": [$markers], \"context\": \"ran\", \"suite_report\": \"$report\", \"checks_report\": \"table\", \"device_report\": \"\", \"checks_evidence\": \"\", \"proof_tests\": \"listed\"}"
+echo '<<<END_FLOW_OUTPUT>>>'
+"#;
+
+/// The stub check-proof.sh: a listed test failed while `fail-proof` exists.
+const STUB_CHECK_PROOF: &str = r#"#!/bin/sh
+echo "proof:$PROOF_TESTS" >> '@S/log'
+markers=''
+report=''
+if [ -e '@S/fail-proof' ]; then markers='"suites_failed"'; report='proof failed'; fi
+echo '<<<FLOW_OUTPUT>>>'
+echo "{\"markers\": [$markers], \"context\": \"compared\", \"suite_report\": \"$report\", \"proof_report\": \"\"}"
 echo '<<<END_FLOW_OUTPUT>>>'
 "#;
 
@@ -546,6 +560,10 @@ fn reverify(version: &str, state: &[&str]) -> Vec<String> {
         (
             "scripts/acceptance-checks.sh",
             STUB_ACCEPTANCE_CHECKS.replace("@S", &s),
+        ),
+        (
+            "scripts/check-proof.sh",
+            STUB_CHECK_PROOF.replace("@S", &s),
         ),
         (
             "scripts/post-verification.sh",
@@ -589,10 +607,27 @@ fn a_failing_check_starts_no_acceptance_agent() {
 
 #[test]
 fn the_acceptance_agent_starts_after_the_checks_and_the_device_step_only_when_one_is_left() {
-    assert_eq!(reverify("7.6.8", &[]), ["checks:checks", "agent", "post:"]);
+    assert_eq!(
+        reverify("7.6.8", &[]),
+        ["checks:checks", "proof:listed", "agent", "post:"]
+    );
     assert_eq!(
         reverify("7.6.9", &["device-left"]),
-        ["checks:checks", "checks:device", "agent", "post:"]
+        [
+            "checks:checks",
+            "checks:device",
+            "proof:listed",
+            "agent",
+            "post:"
+        ]
+    );
+}
+
+#[test]
+fn a_failed_test_of_the_proof_list_starts_no_acceptance_agent() {
+    assert_eq!(
+        reverify("7.6.10", &["fail-proof"]),
+        ["checks:checks", "proof:listed", "post:proof failed"]
     );
 }
 
@@ -675,15 +710,22 @@ fn prepare_merge_checks_the_device_stage_before_the_acceptance_verification() {
             &src,
             "unless acceptance-checks.suites_failed { if acceptance-checks.device_checks_left { script merged-suites {",
         );
+        let proof = pos(
+            &src,
+            "unless merged-suites.suites_failed { script check-proof {",
+        );
         let acceptance = pos(
             &src,
-            "unless merged-suites.suites_failed { call verify-acceptance {",
+            "unless check-proof.suites_failed { call verify-acceptance {",
         );
         assert!(
             pending < child && child < recheck && recheck < checks,
             "{file}"
         );
-        assert!(checks < suites && suites < acceptance, "{file}");
+        assert!(
+            checks < suites && suites < proof && proof < acceptance,
+            "{file}"
+        );
         let recheck_env = &src[recheck..checks];
         assert!(recheck_env.contains(r#"AUTO_REREVIEW = "false""#), "{file}");
         assert!(recheck_env.contains(r#"DEFER_BASE = "true""#), "{file}");

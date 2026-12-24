@@ -499,4 +499,141 @@ checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
 assert_exit 1
 assert_stderr_contains "install conductor 0.44.0 or later"
 
+# --- the tests listed as proof (#4365) ---------------------------------------------------------------
+
+source "$SCRIPTS/lib-criteria-proof.sh"
+
+# proof_repo [CI_YML] — new_repo whose core crate has a manifest and the tests one and two, without a
+# CI workflow by default; the PR lists both and a test that doesn't exist. The tests are on main, so
+# they aren't changed tests, which verify runs again.
+proof_repo() {
+  new_repo "$CONFIG" "${1-}"
+  git checkout -q main
+  commit_file "$repo" core/Cargo.toml '[package]
+name = "core"' manifest
+  commit_file "$repo" core/src/m.rs '#[test]
+fn one() {}
+#[test]
+fn two() {}' tests
+  git checkout -q feature
+  git merge -q --no-edit main > /dev/null || die "merge failed"
+  HEAD_SHA=$(git rev-parse HEAD)
+  proof m::one m::two m::three
+}
+# proof NAME... — the PR's body lists these tests of core/src/m.rs.
+proof() {
+  local list
+  list=$(jq -nc '[{criterion: "it holds", tests: [$ARGS.positional[] | {file: "core/src/m.rs", name: .}]}]' --args "$@")
+  printf '\n%s\n' "$(proof_section "$list")" >> "$STUB/body"
+}
+# state NAME [FIELD] — "<state>: <why>" of a test in the step's output.
+state() {
+  field "${2:-proof_tests}" | jq -r --arg n "$1" '.[] | select(.name == $n) | "\(.state): \(.why)"'
+}
+assert_state() { # NAME PREFIX [FIELD]
+  local got
+  got=$(state "$1" "${3:-proof_tests}")
+  case "$got" in "$2"*) ;; *) fail "the state of $1: expected [$2], got [$got]" ;; esac
+}
+
+case_begin "a listed Rust test passed when nextest's own list has it, and an ignored one didn't run (#4365)"
+proof_repo
+machine m::one
+checks checks
+assert_exit 0
+assert_no_markers
+assert_state m::one "passed: \`cargo nextest -p core\` passed on this commit"
+assert_state m::two "not_run: \`cargo nextest -p core\` leaves it out"
+assert_state m::three "missing: the file has no test of that name"
+assert_eq 1 "$(ran '^nextest list ')" "listings"
+assert_jq '.device_proof_tests == ""'
+
+case_begin "CI's list settles a listed test without a listing here; one that failed there is failed (#4365)"
+proof_repo "$CI_YML"
+record "$HEAD_SHA" '["cargo fmt","cargo clippy -p core","test targets compile"]'
+proof m::one
+ci completed "$FMT_OK"
+ci_tests $'core m::one\n' ""
+machine m::one
+checks checks
+assert_exit 0
+assert_state m::one "passed: CI"
+assert_not_ran '^nextest run '
+proof_repo "$CI_YML"
+ci completed "$FMT_OK"
+ci_tests $'core m::one\n' $'core m::two\n'
+machine m::one
+checks checks
+assert_no_markers
+assert_state m::two "failed: CI"
+
+case_begin "a listed test the [path_tests] filter leaves out didn't run (#4365)"
+proof_repo ""
+git checkout -q main
+git checkout -q -b data-only
+change data/x.txt
+machine data::reads
+checks checks
+assert_exit 0
+assert_ran '^nextest list .*package\(core\) & \(test\(/\^data::/\)\)'
+assert_state m::one "not_run: \`cargo nextest -p core\` leaves it out"
+
+case_begin "a machine whose tests can't be listed: unclear, never passed (#4365)"
+proof_repo
+checks checks
+assert_exit 0
+assert_state m::one "unclear: \`cargo nextest -p core\` passed, but its tests can't be listed"
+
+case_begin "the device part gets the list from the evidence, without gh, and says unclear for Swift (#4365)"
+device_repo "$CONFIG" ""
+commit_file "$repo" ui/CardTests.swift 'func testCard() {}' tests
+HEAD_SHA=$(git rev-parse HEAD)
+printf '\n%s\n' "$(proof_section '[{"criterion":"c","tests":[{"file":"ui/CardTests.swift","name":"testCard"}]}]')" >> "$STUB/body"
+checks checks
+assert_marker device_checks_left
+assert_state testCard "not_run: "
+evidence=$(field checks_evidence)
+: > "$STUB/gh"
+checks device EVIDENCE="$evidence"
+assert_exit 0
+assert_state testCard "unclear: \`$DEVICE\` passed" device_proof_tests
+assert_eq "" "$(cat "$STUB/gh")" "gh calls of the device part"
+
+case_begin "no list, or a PR from a fork: no states, and the checks run as before (#4365)"
+new_repo "$CONFIG" ""
+checks checks
+assert_exit 0
+assert_jq '.proof_tests == "" and .device_proof_tests == ""'
+proof_repo
+echo true > "$STUB/fork"
+machine m::one
+checks checks
+assert_exit 0
+assert_jq '.proof_tests == ""'
+assert_all_ran
+
+case_begin "a conductor without the command, or without --proof-tests: the option is left out, every state unknown (#4365)"
+proof_repo
+old_conductor
+checks checks VERIFY_CONFIG_CONDUCTOR=old-conductor
+assert_exit 0
+assert_no_markers
+assert_stderr_contains "can't be looked up: this conductor is older than 0.44.0"
+assert_state m::one "unknown: this conductor is older than 0.44.0"
+proof_repo
+# Its help doesn't name the option, and it refuses it.
+cat > "$STUB/bin/early-conductor" <<S
+#!/usr/bin/env bash
+case " \$* " in
+  *" --help "*) echo "Usage: conductor pipeline acceptance-checks [OPTIONS]"; exit 0 ;;
+  *" --proof-tests "*) echo "error: unexpected argument '--proof-tests' found" >&2; exit 2 ;;
+esac
+exec ${VERIFY_CONFIG_CONDUCTOR:-conductor} "\$@"
+S
+chmod +x "$STUB/bin/early-conductor"
+checks checks VERIFY_CONFIG_CONDUCTOR=early-conductor
+assert_exit 0
+assert_no_markers
+assert_state m::one "unknown: this conductor's"
+
 finish

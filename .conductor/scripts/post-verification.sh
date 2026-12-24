@@ -43,7 +43,9 @@
 # AFTER_FIX: true, false or empty, as AUTO_FIX. With true (reverify-acceptance-fix, the second
 # check), a failure refuses with "verification failed after one fix attempt", and never tries
 # another fix.
-# The report renders the verifier's optional `defects` (smaller problems that fail nothing).
+# The report renders the verifier's optional `defects` (smaller problems that fail nothing), and
+# each criterion's optional `proven_by` (a "Proven by" column, when any has it) and `test_gap` (in
+# the evidence cell) (#4365).
 #
 # A path-triggered suite that failed after a base merge (#3980):
 # SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty and not an unfilled
@@ -55,7 +57,8 @@
 # suite and its failing tests. AUTO_FIX, AFTER_FIX and SHOWN_CRITERIA apply as to any failed
 # verification. An empty value is the old behaviour.
 # A report whose `source` is `acceptance-checks` (#4364, acceptance-checks.sh) is any check of
-# verify.toml that failed before verify-acceptance: the wordings then say "a check" instead of a
+# verify.toml that failed before verify-acceptance, or a test the PR lists as proof that failed
+# (#4365, check-proof.sh): the wordings then say "a check" instead of a
 # path-triggered suite after the base merge.
 #
 # CHECKS_REPORT, DEVICE_REPORT: acceptance-checks.sh's tables of the checks that ran or were
@@ -197,6 +200,10 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
   # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
   def ci_link: if type == "string" and test("\\Ahttps://[^\"<>\\s]+\\z") then " — <a href=\"\(.)\">CI run</a>" else "" end;
+  # What the verdict on a criterion rests on, and a listed test that passed but does not show it
+  # (#4365). Both are optional; without proven_by on any criterion the table has no such column.
+  def proven_by: {test_read: "a test it read", own_check: "its own check"}[(.proven_by // "") | tostring] // "—";
+  def test_gap: (.test_gap // "" | cell) | if . == "" then "" else " **Test gap:** " + . end;
   # "1 criterion <one>" or "N criteria <many>", and nothing for none.
   def count_line($status; $one; $many):
     ([ .criteria[] | select(crit_status == $status) ] | length) as $n
@@ -220,9 +227,11 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   (if .suite_failure == true and (.criteria | length) == 0 then empty else
     "### Acceptance criteria",
     "",
-    "| Criterion | Status | Evidence |",
-    "| --- | --- | --- |",
-    (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
+    (any(.criteria[]; (.proven_by // "") != "") as $proven
+     | "| Criterion | Status |" + (if $proven then " Proven by |" else "" end) + " Evidence |",
+       "| --- | --- |" + (if $proven then " --- |" else "" end) + " --- |",
+       (.criteria[] | "| \(.criterion | cell) | \(crit_label) |" + (if $proven then " \(proven_by) |" else "" end)
+         + " \(.evidence | cell)\(test_gap) |")),
     "" end),
   ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | inert | gsub("\r?\n"; " ")) | select(length > 0)
    | "### Other defects", "", (.[] | "- \(.)"), ""),

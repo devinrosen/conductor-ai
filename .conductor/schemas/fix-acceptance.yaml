@@ -25,6 +25,26 @@ fields:
       why:
         type: string
         desc: "Why the test's own assumption was wrong. The same reason is in the commit body"
+  proof?:
+    type: array
+    desc: "Only when you added, renamed or removed a test that proves an acceptance criterion: the whole list of the PR body's `## Proof of the criteria`, updated, with the entries that didn't change"
+    items:
+      criterion:
+        type: string
+        desc: "The criterion, copied word for word from the issue"
+      tests:
+        type: array
+        desc: "The tests that fail when the criterion doesn't hold; empty when there is none"
+        items:
+          file:
+            type: string
+            desc: "The test's file, from the repo root"
+          name:
+            type: string
+            desc: "The test's name. Rust: with its module path, as nextest prints it. Swift: the function. A shell fixture test: the text of its case_begin"
+      no_test?:
+        type: string
+        desc: "With no tests: why no test can prove it, and what does"
   summary:
     type: string
     desc: "One or two sentences: what you fixed, or why you made no fix: what is unknown and what would settle it. Never suggest writing or editing a ## Decisions section"

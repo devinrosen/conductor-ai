@@ -4049,6 +4049,28 @@ for v in AUTO_FIX=false AFTER_FIX=true; do
   assert_stderr_contains "a check failed on ${head:0:7}${after}: cargo nextest -p core (failing tests: core m::one); the acceptance criteria weren't checked; PR #7 left open"
 done
 
+case_begin "post-verification: a report says which criteria rest on a test that was read, and a test's gap (#4365)"
+new_case
+run_post "$(report "$(criterion pass "read" "a::tests::holds asserts the state" | jq -c '.proven_by = "test_read"')" \
+  "$(criterion pass "ran" "ran it" | jq -c '.proven_by = "own_check" | .test_gap = "a::tests::mocked passes | but stubs\nthe queue <!-- x"')" \
+  "$(criterion after_merge "later" "look at main" | jq -c '.proven_by = "none"')")"
+assert_exit 0
+assert_marker verified
+assert_comment_has "| Criterion | Status | Proven by | Evidence |"
+assert_comment_has "| --- | --- | --- | --- |"
+assert_comment_has "| read | pass | a test it read | a::tests::holds asserts the state |"
+assert_comment_has '| ran | pass | its own check | ran it **Test gap:** a::tests::mocked passes \| but stubs the queue &lt;!-- x |'
+assert_comment_has "| later | after the merge | — | look at main |"
+
+case_begin "post-verification: a report without proven_by has the table it always had (#4365)"
+new_case
+run_post "$(report "$(criterion pass)")"
+assert_exit 0
+assert_comment_has "| Criterion | Status | Evidence |"
+assert_comment_has "| criterion pass | pass | evidence pass |"
+grep -qxF "| --- | --- | --- |" "$stub/comment" || fail "the table's columns: $(cat "$stub/comment")"
+assert_comment_lacks "Proven by"
+
 case_begin "post-verification: a passing report shows both tables, and none for empty or unfilled values (#4364)"
 new_case
 run_post "$OK_REPORT" CHECKS_REPORT="$TABLE" DEVICE_REPORT="device table <!-- forged -->"
@@ -6115,10 +6137,10 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
 # 2.0.0 since #4216: verify-and-merge calls prepare-merge and merge-prepared, which start at 1.0.0;
-# prepare-merge is 1.6.0 since #4364 (1.1.0 was #4117, the device stage before the gate; 1.2.0
+# prepare-merge is 1.7.0 since #4365, the proof of each criterion (1.6.0 was #4364; 1.1.0 #4117, the device stage before the gate; 1.2.0
 # #4211; 1.3.0 #4251, a fix from a person's note; 1.4.0 #4331; 1.5.0 #4301), and
 # merge-prepared 1.1.0 since #4269 (the retry after a refused merge).
-for tv in verify-and-merge:2.1.0 prepare-merge:1.6.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.1.0; do
   t="$REPO_ROOT/conductor-core/templates/${tv%%:*}.wft"
   grep -q "version: \"${tv#*:}\"" "$t" 2>/dev/null || [ ! -f "$t" ] || fail "the ${tv%%:*} template is not ${tv#*:}"
 done
@@ -6202,10 +6224,11 @@ done
 grep -q '{{#if first_verification}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
   || fail "the verify-acceptance brief has no earlier-report section"
 
-# checks_shape FILE CHECKS SUITES FROM POST — FILE runs CHECKS, then SUITES (the device part) only
-# when a device check is left, then verify-acceptance only when neither failed, then POST (#4364).
+# checks_shape FILE CHECKS SUITES PROOF FROM POST — FILE runs CHECKS, then SUITES (the device part)
+# only when a device check is left, then PROOF (the listed tests, #4365) when neither failed, then
+# verify-acceptance when that didn't either, then POST (#4364).
 checks_shape() {
-  local f="$1" checks="$2" suites="$3" from="$4" post="$5" step env_line want
+  local f="$1" checks="$2" suites="$3" proof="$4" from="$5" post="$6" step env_line want
   step=$(awk -v s="$checks" '$0 ~ "^  script " s " \\{" { p = 1 } p { print } p && /^  \}/ { exit }' "$f")
   for want in 'run     = ".conductor/scripts/acceptance-checks"' 'PART = "checks"' "MERGED_FROM = \"{{$from}}\"" \
     'HEAD_SHA = "{{head_sha}}"' 'PR_NUMBER = "{{pr_number}}"' 'BASE_BRANCH = "{{base_branch}}"' 'timeout = '; do
@@ -6216,13 +6239,19 @@ checks_shape() {
     'HEAD_SHA = "{{head_sha}}"' 'EVIDENCE = "{{checks_evidence}}"' 'timeout = '; do
     grep -qF "$want" <<< "$step" || fail "$f: $suites lacks $want"
   done
-  awk -v c="$checks" -v s="$suites" -v p="$post" '
+  step=$(awk -v s="$proof" '$0 ~ "^      script " s " \\{" { p = 1 } p { print } p && /^      \}/ { exit }' "$f")
+  for want in 'run = ".conductor/scripts/check-proof"' 'PR_NUMBER = "{{pr_number}}"' 'LINKED_ISSUES = "{{linked_issues}}"' \
+    'PROOF_TESTS = "{{proof_tests}}"' 'DEVICE_PROOF_TESTS = "{{device_proof_tests}}"' 'HEAD_SHA = "{{head_sha}}"'; do
+    grep -qF "$want" <<< "$step" || fail "$f: $proof lacks $want"
+  done
+  awk -v c="$checks" -v s="$suites" -v r="$proof" -v p="$post" '
     $0 ~ "^  script " c " \\{" { n[1] = NR } $0 ~ "^  unless " c "\\.suites_failed \\{" { n[2] = NR }
     $0 ~ "^    if " c "\\.device_checks_left \\{" { n[3] = NR } $0 ~ "^      script " s " \\{" { n[4] = NR }
-    $0 ~ "^    unless " s "\\.suites_failed \\{" { n[5] = NR } /^      call verify-acceptance \{/ { n[6] = NR }
-    $0 ~ "^  script " p " \\{" { n[7] = NR }
-    END { for (i = 1; i <= 7; i++) if (!n[i] || (i > 1 && n[i] <= n[i - 1])) exit 1 }' "$f" \
-    || fail "$f: $checks, $suites and verify-acceptance are not nested in order before $post"
+    $0 ~ "^    unless " s "\\.suites_failed \\{" { n[5] = NR } $0 ~ "^      script " r " \\{" { n[6] = NR }
+    $0 ~ "^      unless " r "\\.suites_failed \\{" { n[7] = NR } /^        call verify-acceptance \{/ { n[8] = NR }
+    $0 ~ "^  script " p " \\{" { n[9] = NR }
+    END { for (i = 1; i <= 9; i++) if (!n[i] || (i > 1 && n[i] <= n[i - 1])) exit 1 }' "$f" \
+    || fail "$f: $checks, $suites, $proof and verify-acceptance are not nested in order before $post"
   assert_eq 1 "$(grep -cE '^ *call verify-acceptance' "$f")" "$f: calls of verify-acceptance"
   env_line=$(awk -v s="$post" '$0 ~ "^  script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$f")
   for want in 'SUITE_REPORT = "{{suite_report}}"' 'CHECKS_REPORT = "{{checks_report}}"' 'DEVICE_REPORT = "{{device_report}}"'; do
@@ -6233,7 +6262,7 @@ checks_shape() {
 case_begin "prepare-merge: the checks run before verify-acceptance, the device ones apart (#3980, #4364)"
 for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conductor-core/templates/prepare-merge.wft"; do
   [ -f "$wf" ] || continue
-  checks_shape "$wf" acceptance-checks merged-suites merged_from post-verification
+  checks_shape "$wf" acceptance-checks merged-suites check-proof merged_from post-verification
   grep -qE '^          suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
   # Before #4216 the reverify-resolved-base call got suites_from = "{{synced_from}}" here; the
   # conflict after the gate now sends the PR back to be prepared again, so nothing calls it.
@@ -6256,7 +6285,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/merge-prepared.wf" "$REPO_ROOT/conduc
 done
 rev="$REPO_ROOT/.conductor/workflows/reverify-acceptance-fix.wf"
 grep -qE '^    suites_from +default = ""$' "$rev" || fail "reverify-acceptance-fix.wf has no suites_from input"
-checks_shape "$rev" fixed-checks fixed-suites suites_from post-fixed-verification
+checks_shape "$rev" fixed-checks fixed-suites check-fixed-proof suites_from post-fixed-verification
 for pair in "reverify-resolved-base resolved-suites post-resolved-verification"; do
   set -- $pair
   f="$REPO_ROOT/.conductor/workflows/$1.wf"
@@ -6286,7 +6315,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   [ "$(grep -cE '^  if check-pr-ready\.checks_pending \{' "$wf")" = "1" ] || fail "$wf: more than one checks_pending block"
   # The checks, then verify-acceptance, then the wait and the recheck, then post-verification, so
   # CI runs while the agent verifies and a failing check or a push refuses before the report.
-  awk '/^  script acceptance-checks \{/ { a = NR } /^      call verify-acceptance \{/ && !b { b = NR }
+  awk '/^  script acceptance-checks \{/ { a = NR } /^        call verify-acceptance \{/ && !b { b = NR }
     /^  if check-pr-ready\.checks_pending \{/ { c = NR } /^  script post-verification \{/ { d = NR }
     END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
     || fail "$wf: the checks_pending block is not between verify-acceptance and post-verification"
@@ -6297,7 +6326,7 @@ for wf in "$REPO_ROOT/.conductor/workflows/prepare-merge.wf" "$REPO_ROOT/conduct
   post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
   case "$post" in *'PRIOR_CONTEXTS = "{{prior_contexts}}"'*) ;; *) fail "$wf: post-verification doesn't pass PRIOR_CONTEXTS" ;; esac
 done
-for tv in verify-and-merge:2.1.0 prepare-merge:1.6.0 merge-prepared:1.1.0; do
+for tv in verify-and-merge:2.1.0 prepare-merge:1.7.0 merge-prepared:1.1.0; do
   grep -qF "${tv%%:*} v${tv#*:}" "$REPO_ROOT/.conductor/workflows/${tv%%:*}.wf" \
     || fail "${tv%%:*}.wf isn't generated from template ${tv#*:}"
 done

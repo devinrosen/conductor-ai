@@ -75,6 +75,7 @@ fn outcome(
             part,
             since,
             evidence: file,
+            proof_tests: None,
             list,
             compute_places: Some(2),
         },
@@ -231,4 +232,116 @@ fn a_config_error_is_an_error_not_a_result() {
         outcome(&sc, Part::Checks, None, None, false),
         AcceptanceOutcome::Error(_)
     ));
+}
+
+/// Each of `tests` (`(file, name)`) as `<state>: <why>` after part `part` ran.
+fn proof(sc: &Scratch, part: Part, tests: &[(&str, &str)]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("proof.json");
+    let list: Vec<Value> = tests
+        .iter()
+        .map(|(f, n)| json!({"file": f, "name": n}))
+        .collect();
+    std::fs::write(&file, Value::from(list).to_string()).unwrap();
+    let opts = |list| AcceptanceOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        part,
+        since: None,
+        evidence: None,
+        proof_tests: Some(file.clone()),
+        list,
+        compute_places: Some(2),
+    };
+    let run = |list| match run_acceptance_with(&opts(list), Reporter::silent()) {
+        AcceptanceOutcome::Result(r) => serde_json::to_value(r.proof_tests).unwrap(),
+        other => panic!("acceptance-checks ended {other:?}"),
+    };
+    assert_eq!(run(true), json!([]), "a listing says nothing about the tests");
+    let states = run(false);
+    let states = states.as_array().unwrap();
+    assert_eq!(states.len(), tests.len());
+    states
+        .iter()
+        .map(|s| format!("{}: {}", s["state"].as_str().unwrap(), s["why"].as_str().unwrap()))
+        .collect()
+}
+
+fn assert_starts(got: &[String], want: &[&str]) {
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.starts_with(w), "expected {w}, got {got:?}");
+    }
+}
+
+#[test]
+fn a_shell_case_passed_when_its_file_was_among_those_that_ran() {
+    let sc = Scratch::new();
+    sc.git(&["checkout", "-q", "main"]);
+    sc.write(".conductor/tests/run.sh", "echo 'passed: 1, failed: 0'\n");
+    sc.write(".conductor/tests/test-b.sh", "case_begin \"b holds\"\n");
+    sc.commit("tests");
+    sc.git(&["checkout", "-q", "feat"]);
+    sc.git(&["merge", "-q", "--no-edit", "main"]);
+    sc.write(".conductor/tests/test-a.sh", "case_begin \"a holds\"\n");
+    sc.commit("a test");
+    let tests = [
+        (".conductor/tests/test-a.sh", "a holds"),
+        (".conductor/tests/test-b.sh", "b holds"),
+        (".conductor/tests/test-a.sh", "a never holds"),
+        (".conductor/tests/test-c.sh", "c holds"),
+    ];
+    assert_starts(
+        &proof(&sc, Part::Checks, &tests),
+        &[
+            "passed: `pipeline script tests` passed",
+            "not_run: `pipeline script tests` left its file out",
+            "missing: the file has no test of that name",
+            "missing: the commit has no such file",
+        ],
+    );
+    // The device part runs no script test.
+    assert_starts(
+        &proof(&sc, Part::Device, &tests[..1]),
+        &["not_run: `pipeline script tests` didn't run"],
+    );
+}
+
+#[test]
+fn a_swift_test_is_never_said_to_have_passed() {
+    let sc = Scratch::new();
+    sc.write("ios/CardTests.swift", "func testHeight() {}\n");
+    sc.commit("a test");
+    let tests = [
+        ("ios/CardTests.swift", "testHeight"),
+        ("ios/CardTests.swift", "testDepth"),
+    ];
+    let got = proof(&sc, Part::Device, &tests);
+    assert_starts(&got, &["unclear: `test_when: ", "missing: "]);
+    std::fs::write(&sc.fail_flag, "").unwrap();
+    let got = proof(&sc, Part::Device, &tests[..1]);
+    assert_starts(&got, &["not_run: "]);
+}
+
+#[test]
+fn an_unreadable_list_of_proof_tests_doesnt_fail_the_checks() {
+    let sc = Scratch::new();
+    let opts = AcceptanceOptions {
+        repo: sc.repo.clone(),
+        config: sc.repo.join(".conductor/verify.toml"),
+        config_display: ".conductor/verify.toml".to_string(),
+        base: "main".to_string(),
+        part: Part::Checks,
+        since: None,
+        evidence: None,
+        proof_tests: Some(sc.repo.join("absent.json")),
+        list: false,
+        compute_places: Some(2),
+    };
+    match run_acceptance_with(&opts, Reporter::silent()) {
+        AcceptanceOutcome::Result(r) => assert!(r.passed && r.proof_tests.is_empty()),
+        other => panic!("acceptance-checks ended {other:?}"),
+    }
 }

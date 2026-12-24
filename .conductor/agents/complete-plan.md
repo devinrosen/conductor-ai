@@ -30,6 +30,10 @@ Emit a FLOW_OUTPUT whose context says what you added and what you skipped and wh
 <<<END_FLOW_OUTPUT>>>
 ```
 
+## The proof of the criteria
+
+The PR lists the tests that prove each acceptance criterion, as `proof`. When you add a test that proves a criterion, or rename, move or remove a listed one, return `proof` in your FLOW_OUTPUT too: the whole list, updated, with the entries that didn't change, since it replaces the old one. The current list is in the `structured_output` of the `implement` step, in the `prior_contexts` variable at the end of this prompt. Each entry is `{"criterion", "tests": [{"file", "name"}], "no_test"?}`; keep each `criterion` word for word, and list only a test that would fail if the criterion didn't hold. A Rust `name` has its module path, as nextest prints it. When no listed test changed, leave `proof` out: the list stays as it is.
+
 ## Leave the worktree clean
 
 Edit files with the edit tool, not `sed -i`. When `sed -i` is unavoidable, remember macOS has BSD sed: write `sed -i '' -E 's/…/…/' file`, never `sed -i -E …`, which BSD sed reads as the backup suffix `-E` and leaves an untracked `file-E` behind.

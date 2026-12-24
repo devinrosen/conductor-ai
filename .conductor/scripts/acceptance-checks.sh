@@ -30,6 +30,12 @@
 # doesn't widen the change by MERGED_FROM. This keeps merges going between the merge of a change
 # to these scripts and the release that brings the command.
 #
+# It also passes the tests the PR body lists as the proof of its criteria (`## Proof of the
+# criteria`, #4365) to conductor, which says for each whether it exists and passed on this
+# commit; check-proof.sh compares the answer with the issue. Not for a PR from a fork, whose
+# author can edit the list. With a conductor that has no --proof-tests, every test's state is
+# `unknown`. The list never changes which checks run or their result.
+#
 # Does nothing (empty outputs, no marker) in a dry run or when the repo has no verify.toml.
 # Refuses a working tree with changes, and fails when HEAD is not HEAD_SHA. A config error, or a
 # conductor with neither command, fails the step.
@@ -42,7 +48,11 @@
 #   checks_report   (part checks) a Markdown table: each check, its result, the commit and why it
 #                   ran or didn't. post-verification.sh shows it, the agent's brief reads it
 #   device_report   the same for part device; empty in part checks
-#   checks_evidence (part checks) the evidence as JSON, for part device's EVIDENCE
+#   checks_evidence (part checks) the evidence as JSON, for part device's EVIDENCE; the list of
+#                   proof tests is in it, so part device needs no gh call
+#   proof_tests     (part checks) the listed tests as a JSON array of {file, name, state, why},
+#                   for check-proof.sh; empty when the PR lists none
+#   device_proof_tests  the same for part device; empty in part checks
 #   verified_sha_script (part checks) verified-sha.sh's path when there is no checks_report, for a
 #                   repo whose verify-recipe.md still runs it (#4022)
 # Progress lines on stderr (#4329) while it waits, and the command's own while it runs.
@@ -58,6 +68,10 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-dirty-tree.sh
 source "$(lib_path lib-dirty-tree.sh)" || exit 1
+# shellcheck source=lib-gh-retry.sh
+source "$(lib_path lib-gh-retry.sh)" || exit 1
+# shellcheck source=lib-criteria-proof.sh
+source "$(lib_path lib-criteria-proof.sh)" || exit 1
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
@@ -73,17 +87,21 @@ BASE="${BASE_BRANCH:-}"
 CI_WAIT="${ACCEPTANCE_CI_WAIT:-1800}"
 CI_GRACE="${ACCEPTANCE_CI_GRACE:-300}"
 CI_POLL="${ACCEPTANCE_CI_POLL:-30}"
+# The tests listed as proof, and their states (JSON); empty: none listed.
+PROOF_LIST=""
+PROOF_STATES=""
 
 # emit MARKERS(JSON) CONTEXT SUITE_REPORT REPORT(Markdown) EVIDENCE
 emit() {
   local out helper=""
   [ -n "$4" ] || helper=$(lib_path verified-sha) || helper=""
   out=$(jq -n --arg part "${PART}" --argjson markers "$1" --arg ctx "$2" --arg suite "$3" \
-    --arg report "$4" --arg evidence "$5" --arg helper "${helper}" '
+    --arg report "$4" --arg evidence "$5" --arg helper "${helper}" --arg proof "${PROOF_STATES}" '
     {markers: $markers, context: $ctx, suite_report: $suite}
     + if $part == "checks" then
-        {checks_report: $report, device_report: "", checks_evidence: $evidence, verified_sha_script: $helper}
-      else {device_report: $report} end') \
+        {checks_report: $report, device_report: "", checks_evidence: $evidence, verified_sha_script: $helper,
+         proof_tests: $proof, device_proof_tests: ""}
+      else {device_report: $report, device_proof_tests: $proof} end') \
     || fail "could not write the checks' result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
@@ -301,6 +319,30 @@ read_ci() { # WANTED
   done
 }
 
+# read_proof — set PROOF_LIST from the PR body. A PR gh can't read, or from a fork, has no list:
+# the agent then checks every criterion itself.
+read_proof() {
+  local view
+  [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || return 0
+  if ! view=$(gh_retry gh pr view "${PR_NUMBER}" --json body,isCrossRepository); then
+    echo "WARNING: could not read PR #${PR_NUMBER}, so the tests it lists as proof aren't looked at" >&2
+    return 0
+  fi
+  [ "$(jq -r '.isCrossRepository == false' <<< "${view}" 2>/dev/null)" = "true" ] || return 0
+  PROOF_LIST=$(proof_from_body "$(jq -r '.body // ""' <<< "${view}")" \
+    | jq -c '[.[].tests[]] | unique | if length == 0 then empty else . end') || PROOF_LIST=""
+}
+
+# unknown_proof WHY — the states when this conductor can't tell them.
+unknown_proof() {
+  [ -n "${PROOF_LIST}" ] || return 0
+  echo "WARNING: the tests the PR lists as proof can't be looked up: $1" >&2
+  PROOF_STATES=$(jq -c --arg why "$1" 'map(. + {state: "unknown", why: $why})' <<< "${PROOF_LIST}") \
+    || PROOF_STATES=""
+}
+
+[ "${PART}" = "device" ] || read_proof
+
 if [ "${OLD}" -eq 1 ]; then
   # Part checks ran the device stage too, and never emits device_checks_left.
   [ "${PART}" = "checks" ] || emit '[]' "The device checks ran with the others (conductor older than 0.44.0)." "" "" ""
@@ -311,6 +353,8 @@ elif [ "${PART}" = "device" ]; then
     evidence null "nothing says what already ran on this commit" null "nothing says what already ran on this commit"
   else
     printf '%s\n' "${EVIDENCE}" > "${work}/evidence.json" || fail "could not write the evidence"
+    PROOF_LIST=$(jq -c '.proof // empty | select(type == "array" and length > 0)' "${work}/evidence.json") \
+      || PROOF_LIST=""
   fi
 else
   read_verified
@@ -332,7 +376,23 @@ fi
 
 # --- Run what is left ---------------------------------------------------------------------------
 
-if [ "${OLD}" -eq 1 ]; then run_verify "${work}/result.json"; else run_checks "${work}/result.json"; fi
+if [ "${OLD}" -eq 1 ]; then
+  run_verify "${work}/result.json"
+  unknown_proof "this conductor is older than 0.44.0"
+elif [ -z "${PROOF_LIST}" ]; then
+  run_checks "${work}/result.json"
+else
+  case "${probe}" in
+    *--proof-tests*)
+      printf '%s\n' "${PROOF_LIST}" > "${work}/proof.json" || fail "could not write the proof tests"
+      run_checks "${work}/result.json" --proof-tests "${work}/proof.json"
+      PROOF_STATES=$(jq -c '.proof_tests // [] | if length == 0 then empty else . end' "${work}/result.json") \
+        || PROOF_STATES="" ;;
+    *)
+      run_checks "${work}/result.json"
+      unknown_proof "this conductor's \`pipeline acceptance-checks\` has no --proof-tests" ;;
+  esac
+fi
 
 REPORT=$(jq -r '
   def cell: gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|") | if length > 300 then .[0:300] + "…" else . end;
@@ -363,8 +423,9 @@ CONTEXT="Checks (${PART}) on ${HEAD:0:7}: ${counts}."
 EVIDENCE_OUT=""
 MARKERS='[]'
 if [ "${PART}" = "checks" ]; then
-  # Without the test lists, which are files of this step.
-  EVIDENCE_OUT=$(jq -c 'if .ci then .ci.tests = {} else . end' "${work}/evidence.json") \
+  # Without the test lists, which are files of this step; with the proof tests, for part device.
+  EVIDENCE_OUT=$(jq -c --argjson proof "${PROOF_LIST:-null}" '
+      (if .ci then .ci.tests = {} else . end) + (if $proof then {proof: $proof} else {} end)' "${work}/evidence.json") \
     || fail "could not pass on the evidence"
   if [ "$(jq -r '(.device_left // []) | length' "${work}/result.json")" -gt 0 ]; then
     MARKERS='["device_checks_left"]'

@@ -281,6 +281,7 @@ workflow iterate-pr {
 
       if triage-reviews.has_to_address {
         call address-reviews {
+          output = "change-report"
           with = ["developer-context"]
           as = "developer"
         }
