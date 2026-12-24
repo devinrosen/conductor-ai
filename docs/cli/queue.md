@@ -416,7 +416,7 @@ Options:
 --except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.
 
 Examples:
-  conductor queue pause --in-flight --reason "installing 0.45.0"
+  conductor queue pause --in-flight --reason "installing 1.2.0"
   conductor queue pause --except 4351 --in-flight
   conductor queue pause --except alpha#12 alpha#13 --let-merges-finish
 ```

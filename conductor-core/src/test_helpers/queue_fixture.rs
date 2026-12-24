@@ -909,6 +909,18 @@ pub fn pause(conn: &Connection) {
     queue::seed_outside_server(conn, 1, "test-build", chrono::Duration::hours(AHEAD_HOURS));
 }
 
+/// A pause with both of conductor's options (#3911): it leaves out a ticket and pauses the runs
+/// under way. It replaces the one of [`pause`].
+pub fn pause_except(conn: &Connection) {
+    let request = queue::PauseRequest {
+        reason: Some("one ticket first".into()),
+        in_flight: true,
+        except: vec![READY.into()],
+        ..Default::default()
+    };
+    queue::pause_queue(conn, &request, Utc::now()).unwrap();
+}
+
 /// Assignments set live (#4086): `review-pr` runs started outside the queue use the agents' pool
 /// for two hours, and those in `alpha` none.
 pub fn assignments(conn: &Connection) {

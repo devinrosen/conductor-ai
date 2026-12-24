@@ -346,7 +346,8 @@ from getting a place. `conductor queue pause` sends `started_runs`, and \
 `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. \
 Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at \
 their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The \
-answer then has `paused_runs`, `kept_runs` and `unknown_except`."
+answer then has `paused_runs`, `kept_runs` and `unknown_except`. Clearing the pause also resumes \
+the runs that `in_flight` paused, and its answer lists them in `resumed_runs`."
         }
         _ => return None,
     })

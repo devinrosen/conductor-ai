@@ -79,9 +79,14 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     // it), and the options are applied after.
     let (request, extras) = match take_pause_extras(request).await {
         Ok(taken) => taken,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let db_path_for_extras = state.db_path.clone();
+    let on_pause = request.uri().path() == PAUSE;
+    let (pauses, resumes) = (
+        on_pause && request.method() == Method::PUT,
+        on_pause && request.method() == Method::DELETE,
+    );
     // HEAD's answer has no body to add to. A change that was made is answered as runkon answers
     // it, a retry with a `message` too: a detail that couldn't be read is null then, and must not
     // report the change as failed.
@@ -124,6 +129,12 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     if let Some(extras) = extras {
         return with_pause_extras(response, extras, db_path_for_extras).await;
     }
+    if pauses {
+        return without_old_exceptions(response, db_path_for_extras).await;
+    }
+    if resumes {
+        return with_own_pause_ended(response, db_path_for_extras).await;
+    }
     if !reads {
         return with_retry_message(response, queue).await;
     }
@@ -155,14 +166,16 @@ struct PauseExtras {
 
 /// `request`, without the pause's `in_flight` and `except`, and those. A body that isn't a pause
 /// with one of them goes on as it is, for runkon to answer. An option of the wrong type is a 400.
-async fn take_pause_extras(request: Request) -> Result<(Request, Option<PauseExtras>), Response> {
+async fn take_pause_extras(
+    request: Request,
+) -> Result<(Request, Option<PauseExtras>), Box<Response>> {
     if request.method() != Method::PUT || request.uri().path() != PAUSE {
         return Ok((request, None));
     }
     let (head, body) = request.into_parts();
     let bytes = to_bytes(body, LIST_LIMIT)
         .await
-        .map_err(|e| failed("reading the pause", e))?;
+        .map_err(|e| Box::new(failed("reading the pause", e)))?;
     let rebuilt = move |bytes: Vec<u8>| {
         let mut head = head;
         head.headers.remove(header::CONTENT_LENGTH);
@@ -176,7 +189,7 @@ async fn take_pause_extras(request: Request) -> Result<(Request, Option<PauseExt
     }
     let refuse = |message: &str| {
         let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
-        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        Box::new((StatusCode::BAD_REQUEST, Json(body)).into_response())
     };
     let in_flight = match fields.remove("in_flight") {
         None | Some(serde_json::Value::Null) => false,
@@ -199,7 +212,7 @@ async fn take_pause_extras(request: Request) -> Result<(Request, Option<PauseExt
         .map(|u| u.with_timezone(&chrono::Utc));
     let let_merges_finish =
         fields.get("allow").and_then(|a| a.as_str()) == Some("started_runs_and_finish_phases");
-    let json = serde_json::to_vec(&fields).map_err(|e| failed("reading the pause", e))?;
+    let json = serde_json::to_vec(&fields).map_err(|e| Box::new(failed("reading the pause", e)))?;
     Ok((
         rebuilt(json),
         Some(PauseExtras {
@@ -263,6 +276,71 @@ async fn with_pause_extras(
         answer.insert(
             "unknown_except".to_string(),
             serde_json::to_value(&paused.unknown_except).unwrap_or_default(),
+        );
+    });
+    match added {
+        Ok(json) => rewritten(parts, json),
+        Err(e) => unchanged(parts, &bytes, e),
+    }
+}
+
+/// runkon's answer to a pause of the whole queue, once the tickets an earlier pause left out are
+/// forgotten.
+async fn without_old_exceptions(answered: Response, db_path: std::path::PathBuf) -> Response {
+    let dropped = tokio::task::spawn_blocking(move || {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        conductor_core::queue::drop_pause_exceptions(&conn)
+    })
+    .await;
+    match dropped {
+        Ok(Ok(())) => answered,
+        Ok(Err(e)) => failed("replacing the earlier pause", e),
+        Err(e) => failed("replacing the earlier pause didn't finish", e),
+    }
+}
+
+/// runkon's answer to the end of the pause, once conductor's part has ended too (#3911), as
+/// `conductor queue resume` ends it: the runs `in_flight` paused are resumed, and a pause with
+/// `except`, which runkon doesn't know, is lifted. The answer adds `resumed_runs`, and `cleared`
+/// is such a pause when it was the one in force. runkon answers first because it checks who may
+/// make the change.
+async fn with_own_pause_ended(answered: Response, db_path: std::path::PathBuf) -> Response {
+    let (parts, body) = answered.into_parts();
+    let bytes = match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => return failed("reading runkon's answer to a resume", e),
+    };
+    let ended = tokio::task::spawn_blocking(move || {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        conductor_core::queue::resume_queue_reporting(&conn, chrono::Utc::now())
+    })
+    .await;
+    let resumed = match ended {
+        Ok(Ok(resumed)) => resumed,
+        Ok(Err(e)) => return failed("resuming the queue", e),
+        Err(e) => return failed("resuming the queue didn't finish", e),
+    };
+    let added = with_fields(&bytes, |answer| {
+        let cleared = answer.get("cleared").is_some_and(|c| !c.is_null());
+        if let Some(pause) = resumed.pause.filter(|_| !cleared) {
+            let allow = if pause.let_merges_finish {
+                "started_runs_and_finish_phases"
+            } else {
+                "started_runs"
+            };
+            answer.insert(
+                "cleared".to_string(),
+                serde_json::json!({
+                    "reason": pause.reason.unwrap_or_default(),
+                    "since": pause.since,
+                    "until": pause.until,
+                    "allow": allow,
+                }),
+            );
+        }
+        answer.insert(
+            "resumed_runs".to_string(),
+            serde_json::to_value(&resumed.resumed_runs).unwrap_or_default(),
         );
     });
     match added {

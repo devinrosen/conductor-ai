@@ -2418,6 +2418,8 @@ async fn contract_queue_shows_a_pause() {
             "since": since.to_rfc3339(),
             "until": until,
             "let_merges_finish": true,
+            "except": [],
+            "paused_runs": [],
         })
     );
     // runkon says it in its own words beside conductor's.
@@ -2474,7 +2476,7 @@ async fn contract_queue_pause_and_resume_round_trip() {
 
     let (status, body) = delete_pause(&server.base).await;
     assert_eq!(status, 200, "{body}");
-    assert_keys(&body, &[&["cleared", "runner_live"]]);
+    assert_keys(&body, &[&["cleared", "resumed_runs", "runner_live"]]);
     assert_eq!(body["cleared"]["reason"], "later", "{body}");
     let (_, shown) = get_json(format!("{}/api/queue", server.base)).await;
     assert!(shown["runner_status"]["pause"].is_null(), "{shown}");
@@ -2624,6 +2626,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/workflows/runs/{id}/gate/plan"),
     ("post", "/api/workflows/runs/{id}/gate/approve"),
     ("post", "/api/workflows/runs/{id}/gate/reject"),
+    ("post", "/api/workflows/runs/{id}/pause"),
     ("get", "/api/agent/runs"),
     ("get", "/api/agent/runs/{id}"),
     ("get", "/api/agent/runs/{id}/timeline"),

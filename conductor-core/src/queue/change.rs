@@ -795,6 +795,22 @@ pub fn pause_queue_reporting(
     })
 }
 
+/// Forget the tickets an earlier `--except` pause left out, after a pause of the whole queue was
+/// stored by runkon alone (the API's plain `PUT /api/queue/pause`), as [`pause_queue_reporting`]
+/// does. Otherwise the old pause would hold again once the new one runs out. The record of the
+/// runs `--in-flight` paused is kept.
+pub fn drop_pause_exceptions(conn: &Connection) -> Result<()> {
+    let own = super::pause::read_own_pause(conn)?;
+    if own.except.is_empty() {
+        return Ok(());
+    }
+    let own = super::pause::OwnPause {
+        paused_runs: own.paused_runs,
+        ..Default::default()
+    };
+    super::pause::write_own_pause(conn, &own)
+}
+
 /// End the pause. Returns the pause that was in force at `now`, `None` when there was none (an
 /// expired one is deleted too).
 pub fn resume_queue(conn: &Connection, now: DateTime<Utc>) -> Result<Option<QueuePause>> {

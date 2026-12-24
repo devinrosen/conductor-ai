@@ -270,6 +270,9 @@ pub(crate) const RESUME_GRACE_LEASE_SECS: i64 = 60;
 /// The gate the run waited at stays in `blocked_on`: from it the engine knows a rejection that was
 /// given while no engine ran, and clears it.
 ///
+/// A paused run (#3911) keeps its `blocked_on` too: by it the engine knows that the run was paused
+/// and ends the pause request. Without it the resumed run would pause again before its first step.
+///
 /// This is conductor's own write on conductor-owned tables, made only on the resume path after
 /// `validate_resume_preconditions` and just before `FlowEngine::resume`, which takes the
 /// `running` run over (runkon's own reopen is `reopen_ended_run`). It never reopens a
@@ -286,7 +289,7 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     let changed = tx.execute(
         "UPDATE workflow_runs SET status = :status, result_summary = NULL, ended_at = NULL, \
              blocked_on = CASE WHEN json_valid(blocked_on) \
-                 AND json_extract(blocked_on, '$.type') IN ('person', 'automatic') \
+                 AND json_extract(blocked_on, '$.type') IN ('person', 'automatic', 'paused') \
                THEN blocked_on END, \
              error = NULL, total_cost_usd = NULL, total_duration_ms = NULL \
          WHERE id = :id AND status NOT IN ('completed', 'cancelled')",

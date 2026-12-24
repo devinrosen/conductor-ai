@@ -5447,6 +5447,14 @@ mod tests {
         "idx_workflow_runs_status_id",
     ];
 
+    /// The columns of `table` now, for [`rows_of`] after a later migration added some.
+    fn column_list(conn: &Connection, table: &str) -> String {
+        let stmt = conn
+            .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+            .unwrap();
+        stmt.column_names().join(", ")
+    }
+
     /// Every row of `table` as text, ordered by id, over the columns `columns`.
     fn rows_of(conn: &Connection, table: &str, columns: &str) -> Vec<Vec<Option<String>>> {
         let mut stmt = conn
@@ -5624,13 +5632,15 @@ mod tests {
         assert_eq!(read_schema_version(&conn).unwrap(), 108);
         assert!(!table_exists(&conn, "workflow_step_usage").unwrap());
         assert!(!table_exists(&conn, "runkon_flow_schema_versions").unwrap());
-        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        // Migration 115 adds columns to it.
+        let run_columns = column_list(&conn, "workflow_runs");
+        let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
         let steps_before = rows_of(&conn, "workflow_run_steps", "*");
         assert_eq!((runs_before.len(), steps_before.len()), (1, 1));
 
         run(&conn).expect("109 must migrate a database of 0.40.1");
         assert_schema(&conn);
-        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(rows_of(&conn, "workflow_runs", &run_columns), runs_before);
         assert_eq!(rows_of(&conn, "workflow_run_steps", "*"), steps_before);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 0);
 
@@ -5651,7 +5661,7 @@ mod tests {
             ),
             1
         );
-        assert_eq!(rows_of(&conn, "workflow_runs", "*"), runs_before);
+        assert_eq!(rows_of(&conn, "workflow_runs", &run_columns), runs_before);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM workflow_step_usage"), 1);
     }
 
@@ -5777,7 +5787,9 @@ mod tests {
             let open: Vec<bool> = waits.iter().map(|w| w.5.is_none()).collect();
             assert_eq!(open, [false, true], "a closed wait and an open one");
         }
-        let runs_before = rows_of(&conn, "workflow_runs", "*");
+        // Migration 115 adds columns to it.
+        let run_columns = column_list(&conn, "workflow_runs");
+        let runs_before = rows_of(&conn, "workflow_runs", &run_columns);
         let steps_before = rows_of(&conn, "workflow_run_steps", "*");
         assert_eq!((runs_before.len(), steps_before.len()), (2, 2));
 
@@ -5791,7 +5803,7 @@ mod tests {
             assert_eq!(read(conn, usage_waits), usage);
             let with_step = "SELECT COUNT(*) FROM workflow_run_waits WHERE step_id IS NOT NULL";
             assert_eq!(count(conn, with_step), 0);
-            assert_eq!(rows_of(conn, "workflow_runs", "*"), runs_before);
+            assert_eq!(rows_of(conn, "workflow_runs", &run_columns), runs_before);
             assert_eq!(rows_of(conn, "workflow_run_steps", "*"), steps_before);
         };
         run(&conn).expect("110 must migrate a database of 0.41.0");
@@ -5954,18 +5966,32 @@ mod tests {
         for (_, name, ..) in INDEXES_112 {
             assert!(!index_exists(&conn, name), "{name}");
         }
-        let rows_before = TABLES.map(|t| rows_of(&conn, t, "*"));
+        // Migration 115 adds columns to `workflow_runs`.
+        let columns = TABLES.map(|t| (t, column_list(&conn, t)));
+        let rows = |conn: &Connection| columns.each_ref().map(|(t, c)| rows_of(conn, t, c));
+        let rows_before = rows(&conn);
         assert_eq!(rows_before.each_ref().map(Vec::len), [4, 2, 2]);
         let schema_before = schema(&conn);
 
         run(&conn).expect("112 must migrate a database of 0.42.0");
         assert_schema_112(&conn);
-        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+        assert_eq!(rows(&conn), rows_before);
         // It drops nothing. runkon's tables have migrations of their own, which may change them.
         let schema_after = schema(&conn);
         for object in &schema_before {
             let kept = if object.0.starts_with("runkon_") {
                 schema_after.iter().any(|(name, _)| *name == object.0)
+            } else if object.0 == "workflow_runs" {
+                // Migration 115 adds columns at its end.
+                let before = object
+                    .1
+                    .as_deref()
+                    .unwrap()
+                    .trim_end_matches(')')
+                    .trim_end();
+                schema_after.iter().any(|(name, sql)| {
+                    *name == object.0 && sql.as_deref().unwrap().starts_with(before)
+                })
             } else {
                 schema_after.contains(object)
             };
@@ -5983,7 +6009,7 @@ mod tests {
         run(&conn).expect("112 must add what is missing");
         assert_schema_112(&conn);
         assert_eq!(schema(&conn), schema_after);
-        assert_eq!(TABLES.map(|t| rows_of(&conn, t, "*")), rows_before);
+        assert_eq!(rows(&conn), rows_before);
     }
 
     #[test]

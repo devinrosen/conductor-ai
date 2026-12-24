@@ -901,13 +901,13 @@ fn queue_pause_in_flight_pauses_the_runs_under_way_and_queue_resume_resumes_exac
     let ids = |runs: &[crate::queue::RunPause]| -> Vec<String> {
         runs.iter().map(|r| r.run_id.clone()).collect()
     };
-    assert_eq!(ids(&paused.paused), [ours.clone()]);
+    assert_eq!(ids(&paused.paused), std::slice::from_ref(&ours));
     assert_eq!(
         ids(&paused.kept),
-        [theirs.clone()],
+        std::slice::from_ref(&theirs),
         "a person's pause is kept"
     );
-    assert_eq!(paused.pause.paused_runs, [ours.clone()]);
+    assert_eq!(paused.pause.paused_runs, std::slice::from_ref(&ours));
     assert_eq!(
         f.paused_by(&ours).as_deref(),
         Some(crate::queue::QUEUE_PAUSE_BY)
@@ -920,12 +920,14 @@ fn queue_pause_in_flight_pauses_the_runs_under_way_and_queue_resume_resumes_exac
     assert_eq!(f.state(3), QueueState::Ready);
     assert!(f.resumed().is_empty());
 
+    // The runner resumes no run it started less than its `start_grace` (2 minutes) ago.
+    f.advance(120);
     let resumed = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
-    assert_eq!(resumed.resumed_runs, [ours.clone()]);
+    assert_eq!(resumed.resumed_runs, std::slice::from_ref(&ours));
     f.settle();
     assert_eq!(
         f.resumed(),
-        [ours.clone()],
+        std::slice::from_ref(&ours),
         "only the run the queue pause paused"
     );
     assert_eq!(f.paused_by(&ours), None);

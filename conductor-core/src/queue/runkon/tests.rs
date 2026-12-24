@@ -1003,6 +1003,7 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
     let made = database_of_0_36(&path);
     let before = KEPT_OF_0_36.map(|table| dump(&made, table));
     let step_columns = before[8][0].len();
+    let run_columns = before[7][0].len();
     drop(made);
 
     let conn = crate::db::open_database(&path).unwrap();
@@ -1023,6 +1024,11 @@ fn a_database_of_0_36_opens_with_its_queue_pools_and_runs_unchanged() {
     for row in &mut after[8] {
         let added = row.split_off(step_columns);
         assert_eq!(added, vec![Value::Null; 4]);
+    }
+    // Migration 115 adds three run columns at the end, NULL on every row of 0.36.
+    for row in &mut after[7] {
+        let added = row.split_off(run_columns);
+        assert_eq!(added, vec![Value::Null; 3]);
     }
     // The pool tables of runkon's schema gained `unlimited` and `external`, 0 on every row of 0.36.
     let spec_columns = before[4][0].len();

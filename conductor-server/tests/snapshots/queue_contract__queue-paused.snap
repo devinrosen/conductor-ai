@@ -3292,7 +3292,9 @@
       "started_at": "<time>"
     },
     "pause": {
+      "except": [],
       "let_merges_finish": false,
+      "paused_runs": [],
       "reason": "cutting a release",
       "since": "<time>",
       "until": "<time>"

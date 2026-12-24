@@ -640,7 +640,7 @@ pub enum QueueCommands {
     /// outlasts `queue stop` + `queue run` and holds with no runner running. Pausing a paused
     /// queue replaces the pause
     #[command(
-        after_help = "--in-flight pauses the run of each item under way (ticket runs, preparations and merges) at its next step: the step that runs finishes first. A run someone had paused before is left as it is. `conductor queue resume` resumes the runs this pause paused, before anything new starts, and no others.\n\n--except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.\n\nExamples:\n  conductor queue pause --in-flight --reason \"installing 0.45.0\"\n  conductor queue pause --except 4351 --in-flight\n  conductor queue pause --except alpha#12 alpha#13 --let-merges-finish"
+        after_help = "--in-flight pauses the run of each item under way (ticket runs, preparations and merges) at its next step: the step that runs finishes first. A run someone had paused before is left as it is. `conductor queue resume` resumes the runs this pause paused, before anything new starts, and no others.\n\n--except leaves the named tickets out: they start, go on and merge as usual, and go first in a pool's line. Runs of other items already under way go on unless --in-flight is given.\n\nExamples:\n  conductor queue pause --in-flight --reason \"installing 1.2.0\"\n  conductor queue pause --except 4351 --in-flight\n  conductor queue pause --except alpha#12 alpha#13 --let-merges-finish"
     )]
     Pause {
         /// Why the queue is paused (at most 200 characters), shown by `queue status`

@@ -1477,7 +1477,7 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer, a queue retry, a queue recheck or a resume was refused. Only on those\nrefusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled).",
+            "description": "Why a gate answer, a queue retry, a queue recheck, a resume or a pause was refused. Only on\nthose refusals. A gate answer: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. A queue retry: `queue_item_not_found`, `queue_item_not_failed`,\n`queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or\n`queue_item_changed`. A queue recheck: `queue_item_not_found`, `queue_item_started`,\n`queue_item_finished`, `queue_item_not_checked`, `queue_check_off`, `queue_check_skipped` or\n`queue_item_changed`. A resume: `run_not_resumable` (the run is completed or cancelled). A\npause: `run_not_pausable` (the run has ended or is being cancelled).",
             "type": [
               "string",
               "null"
@@ -6084,6 +6084,36 @@
           }
         ]
       },
+      "RunkonRunPause": {
+        "description": "The pause of an item's run, from its `WaitingOn::Paused`.",
+        "properties": {
+          "by": {
+            "description": "Who paused it.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why, when they said.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run where the pause took effect: the phase's run or a run under it.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the pause took effect, as an RFC 3339 UTC timestamp.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "by",
+          "since"
+        ],
+        "type": "object"
+      },
       "RunkonWait": {
         "description": "What an item waits for.",
         "oneOf": [
@@ -6235,6 +6265,29 @@
               "wait"
             ],
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunkonRunPause",
+                "description": "A person paused the run of the item's phase: the item keeps its phase, gives back\nits place, and waits until the run is resumed. Not a park."
+              },
+              {
+                "properties": {
+                  "wait": {
+                    "enum": [
+                      "run_paused"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "wait"
+                ],
+                "type": "object"
+              }
+            ],
+            "description": "A person paused the run of the item's phase: the item keeps its phase, gives back\nits place, and waits until the run is resumed. Not a park."
           },
           {
             "description": "The host doesn't let the item start its next phase yet\n([`QueueHost::may_start`](crate::QueueHost::may_start)).",
@@ -9659,7 +9712,7 @@
         "x-localhost-only": true
       },
       "put": {
-        "description": "Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered from getting a place. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The answer then has `paused_runs`, `kept_runs` and `unknown_except`.",
+        "description": "Nothing new starts, and the runs that are going finish. `reason` is needed and has at most 200 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered from getting a place. `conductor queue pause` sends `started_runs`, and `started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The answer then has `paused_runs`, `kept_runs` and `unknown_except`. Clearing the pause also resumes the runs that `in_flight` paused, and its answer lists them in `resumed_runs`.",
         "operationId": "queue.pause",
         "requestBody": {
           "content": {

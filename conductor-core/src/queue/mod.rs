@@ -135,10 +135,10 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use change::{
-    add_items, add_items_at, add_items_checked, clear, clear_fixing, mark_fixing, move_items_to,
-    pause_queue, pause_queue_reporting, remove_item, remove_items, resume_queue,
-    resume_queue_reporting, retry_item, retry_item_after, retry_item_by_id, ClearReport,
-    QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
+    add_items, add_items_at, add_items_checked, clear, clear_fixing, drop_pause_exceptions,
+    mark_fixing, move_items_to, pause_queue, pause_queue_reporting, remove_item, remove_items,
+    resume_queue, resume_queue_reporting, retry_item, retry_item_after, retry_item_by_id,
+    ClearReport, QueuePaused, QueueResumed, QUEUE_PAUSE_BY,
 };
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use commands::{approve_item, Approval};
