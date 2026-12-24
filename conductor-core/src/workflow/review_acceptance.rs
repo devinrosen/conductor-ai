@@ -605,9 +605,8 @@ mod tests {
         insert_test_acceptance_record, insert_test_approval_gate, insert_test_merge_gate_stop,
         insert_test_merge_record, insert_test_pushback_gate, insert_test_pushback_record,
         insert_test_pushback_stop, insert_test_reply_acceptances, insert_test_repo,
-        insert_test_review_stop, insert_test_step_output, insert_test_wf_run,
-        insert_test_worktree, set_test_accepted_tests, setup_db, test_accepted_test,
-        test_review_stop_output,
+        insert_test_review_stop, insert_test_step_output, insert_test_wf_run, insert_test_worktree,
+        set_test_accepted_tests, setup_db, test_accepted_test, test_review_stop_output,
     };
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
