@@ -75,6 +75,14 @@ pub struct ProcessRecord {
     pub cwd: Option<PathBuf>,
 }
 
+impl ProcessRecord {
+    /// Whether this is an API server, a `conductor-web` of 0.42 or older included: it runs the same
+    /// background work.
+    pub fn is_server(&self) -> bool {
+        matches!(self.kind, ProcessKind::Server | ProcessKind::Web)
+    }
+}
+
 /// A registered process whose binary changed after it started.
 #[derive(Debug, Clone)]
 pub struct StaleInfo {
@@ -208,6 +216,11 @@ pub fn list_live() -> Vec<ProcessRecord> {
     }
     out.sort_by_key(|r| r.pid);
     out
+}
+
+/// An API server that runs on this conductor home, if there is one.
+pub fn running_server() -> Option<ProcessRecord> {
+    list_live().into_iter().find(ProcessRecord::is_server)
 }
 
 fn parse_started_at(s: &str) -> Option<SystemTime> {
@@ -796,6 +809,20 @@ mod tests {
         assert!(record_path(pid).exists());
         drop(guard);
         assert!(!record_path(pid).exists());
+    }
+
+    #[test]
+    fn running_server_is_a_live_server_and_no_other_process() {
+        let _lock = SELF_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tui = register(ProcessKind::Tui).unwrap();
+        assert!(running_server().is_none());
+        drop(tui);
+        for kind in [ProcessKind::Server, ProcessKind::Web] {
+            let server = register(kind).unwrap();
+            assert_eq!(running_server().map(|r| r.pid), Some(std::process::id()));
+            drop(server);
+        }
+        assert!(running_server().is_none());
     }
 
     #[test]

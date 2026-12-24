@@ -1087,6 +1087,10 @@ pub struct GeneralConfig {
     pub auto_use_suggested_model: bool,
     /// Automatically detect merged PRs and clean up worktrees (delete local/remote branch,
     /// remove worktree directory, auto-close orphaned features). Defaults to true.
+    ///
+    /// The API server does it every 30 seconds, the TUI only while no server runs, and the queue
+    /// runner for an item's worktree right after its merge. The runner reads this when it starts.
+    /// `conductor worktree cleanup` and `worktree leftovers` don't depend on it.
     #[serde(default = "default_true")]
     pub auto_cleanup_merged_branches: bool,
     /// Minutes a workflow step can run without progress before a "stale" alert fires.

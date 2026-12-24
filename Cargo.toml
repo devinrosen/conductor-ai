@@ -24,5 +24,6 @@ runkon-notify = { git = "https://github.com/runkon/runkon", branch = "release/0.
 runkon-pool = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }
 runkon-queue = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }
 runkon-ops = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }
+runkon-sql-check = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }
 runkon-stats = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }
 runkon-http = { git = "https://github.com/runkon/runkon", branch = "release/0.26.0-alpha" }

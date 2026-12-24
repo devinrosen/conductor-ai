@@ -14,7 +14,7 @@ use crate::queue::follow_up::PendingCheck;
 use crate::queue::{after, runner, QueueItem};
 use crate::repo::Repo;
 use crate::usage::admission::AdmissionDecision;
-use crate::worktree::Worktree;
+use crate::worktree::{MergedWorktreeCleanup, Worktree, WorktreeManager};
 
 /// The run [`QueueLauncher::create_run`] creates.
 #[derive(Debug, Clone, Copy)]
@@ -120,5 +120,16 @@ pub trait QueueLauncher: Send + Sync {
     /// branch.
     fn remote_head(&self, repo: &Repo, base: &str) -> Result<Option<String>> {
         base_check::remote_head(Path::new(&repo.local_path), base)
+    }
+
+    /// Remove the worktree of an item whose PR merged, by the rules of `conductor worktree
+    /// cleanup` (#4352). Called on a thread of its own, with that thread's connection.
+    fn clean_merged(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        worktree_id: &str,
+    ) -> Result<MergedWorktreeCleanup> {
+        WorktreeManager::new(conn, config).cleanup_merged_worktree(worktree_id)
     }
 }

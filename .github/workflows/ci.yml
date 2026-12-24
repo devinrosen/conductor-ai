@@ -365,8 +365,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/check-query-plans"
           status=0
           "$RUNNER_TEMP/bin/check-query-plans" --records "$RUNNER_TEMP/sql-records" \
-            --exceptions conductor-core/query-plan-exceptions.toml --sources . --verbose \
-            "${full[@]}" > report.txt || status=$?
+            --verbose "${full[@]}" > report.txt || status=$?
           cat report.txt
           tail -n 1 report.txt >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
