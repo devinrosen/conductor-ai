@@ -149,7 +149,10 @@ impl Fixture {
         let response = response.await.expect("an answer in time").unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     /// The `repos` of `GET /api/milestones`.
@@ -304,7 +307,10 @@ async fn the_response_has_every_case(f: &Fixture) {
     let repos = f.repos().await;
     let (alpha, beta) = (&repos[0], &repos[1]);
     assert_eq!(repos.as_array().unwrap().len(), 2);
-    assert_eq!((&alpha["repo"], &beta["repo"]), (&json!("alpha"), &json!("beta")));
+    assert_eq!(
+        (&alpha["repo"], &beta["repo"]),
+        (&json!("alpha"), &json!("beta"))
+    );
     for repo in [alpha, beta] {
         assert!(repo["synced_at"].is_string(), "{repo}");
         assert_eq!(repo["error"], Value::Null);
@@ -325,11 +331,11 @@ async fn the_response_has_every_case(f: &Fixture) {
         ["open", "done", "open", "not_planned", "open", "open"]
     );
     // #1 by the headers of #2 and #3, #5 by its label.
+    assert_eq!(column("umbrella"), [true, false, false, false, true, false]);
     assert_eq!(
-        column("umbrella"),
-        [true, false, false, false, true, false]
+        tickets[4]["labels"],
+        json!([{"name": "umbrella", "color": "ededed"}])
     );
-    assert_eq!(tickets[4]["labels"], json!([{"name": "umbrella", "color": "ededed"}]));
     assert_eq!(tickets[5]["title"], "Ticket 6");
     assert_eq!(tickets[5]["url"], "https://github.com/one/alpha/issues/6");
 

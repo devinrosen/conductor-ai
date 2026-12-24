@@ -412,7 +412,10 @@ impl Ticket {
 enum Named {
     Issue(IssueKey),
     /// No issue is that part of the umbrella.
-    NoPart { part: u32, error: &'static str },
+    NoPart {
+        part: u32,
+        error: &'static str,
+    },
 }
 
 /// Turn the pages into what is stored: find the issues that the bodies name, and which tickets are

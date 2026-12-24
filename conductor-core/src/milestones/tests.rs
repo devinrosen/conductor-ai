@@ -164,7 +164,10 @@ fn every_page_of_milestones_issues_and_blockers_is_read() {
             vec![
                 json!({"blockedBy": blockers(1051, 1100, Some("b2"))}),
                 json!({"issues": connection(numbers(101, 200), Some("i2"))}),
-                connection(vec![milestone(2, connection(numbers(300, 301), None))], None),
+                connection(
+                    vec![milestone(2, connection(numbers(300, 301), None))],
+                    None,
+                ),
             ],
         ),
         answer(
@@ -325,7 +328,9 @@ fn blockers_that_cant_be_read_are_listed_with_what_is_known() {
             (None, None, "part 2"),
         ]
     );
-    assert!(named.iter().all(|b| b.state == MilestoneIssueState::Unknown));
+    assert!(named
+        .iter()
+        .all(|b| b.state == MilestoneIssueState::Unknown));
     assert_eq!(named[1].error.as_deref(), Some("SSO needed"));
     assert!(named.iter().all(|b| b.error.is_some()), "{named:?}");
     assert!(!github.queries[1].contains("99999999999"));
