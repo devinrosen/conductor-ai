@@ -120,20 +120,23 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 
 | Job | What it runs |
 |---|---|
+| **Detect Changes** | the path filters; uploads the base commit of the PR's merge commit as the `ci-base` artifact |
 | **Format** | `cargo fmt --all --check` |
 | **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
 | **Test Build** | `cargo nextest archive` for the changed crates and the crates that depend on them, uploaded as the `nextest-archive` artifact, and the `check-query-plans` binary; with no crate selected it uploads nothing and the halves skip |
-| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N` |
+| **Test (1/2)**, **Test (2/2)** | `cargo nextest run --profile ci --archive-file … --workspace-remap . --partition hash:N/2` from that archive on a checkout of the same commit, with the [test time limit](#test-time-limit); with `TMPDIR` set to an empty folder, and fails when a test left a database's `-wal` or `-shm` file in it ([A database file for a test](#a-database-file-for-a-test)); records the SQL the tests run and uploads it as `sql-records-N`, and the JUnit results as `test-results-N` |
 | **Query Plans** | `check-query-plans` over the SQL both halves recorded ([Query plan check](#query-plan-check)); skipped when a half fails. Not a required check of its own: Test waits for it |
-| **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and the two halves and Query Plans succeeded or were skipped |
+| **Test** | the required check: passes only when Detect Changes and Test Build succeeded, and the two halves and Query Plans succeeded or were skipped. Before that it joins the halves' results into the `passed-tests` artifact (`scripts/passed-tests.py`), also after a failure |
 | **Validate Workflows** | `conductor workflow validate --all --templates` |
 | **Pipeline Scripts** | `.conductor/tests/run.sh` (every file; verify runs only the affected ones), after building conductor, which `vc_load` needs, and installing nextest for `test-nextest-limit.sh`; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
 | **Pipeline Base** | `.conductor/tests/run.sh test-pipeline-base.sh` with `PIPELINE_BASE_FULL=1`, with the same setup as Pipeline Scripts: the packaged base's own fixture tests, run standalone. Not a required check |
 | **Schema Diagram Count**, **Schema Diagram Sync** | on a change to a migration, the diagram or its generator, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
 
-**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `rust-toolchain.toml`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh`, `smoke-downstream.sh` and `upgrade-remote.sh`, and `test-pipeline-base.sh`'s fast cases: packaging the base, its excludes and checksum, and the static checks that every base workflow reference resolves and that no test kept in the base exercises an excluded path. With `PIPELINE_BASE_FULL` unset there, it skips the nested case that runs the packaged base's whole fixture suite standalone and prints a `SKIP` line for it. It runs when one of these changes: `.config/**`, `rust-toolchain.toml`, `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `scripts/check-private-names.sh`, `scripts/check-test-leftovers.sh`, `scripts/passed-tests.py`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
 
 **Pipeline Base** runs that nested case, about 10 minutes, on its own runner, and the release workflow's suite step (`release-test-suite.sh`) runs it too. It runs when the `pipeline_base` filter matches: `.conductor/**`, `pipeline/**`, `scripts/release/package-base.sh`, `.github/actions/**` or `ci.yml`. `.conductor/**` is wider than Pipeline Scripts' filter because the base also ships workflows, agents, prompts and schemas. Local `run.sh` and verify skip the nested case; run it with `PIPELINE_BASE_FULL=1 .conductor/tests/run.sh test-pipeline-base.sh`.
+
+**`ran:` steps** (#4364) tell the merge workflow what CI ran, so it doesn't run it again on the same commit ([What CI already ran](../pipeline/README.md#what-ci-already-ran)). A step `ran: <verify's name of the check>` follows the step that runs the check, with the same `if:`. When you change such a job, keep the two in step: `pipeline::ci_steps` in conductor-core fails when a `ran:` step names a check its job doesn't run, has another `if:`, or names one verify doesn't know. The checks with a `ran:` step are `cargo fmt`, `cargo clippy -p <crate>`, `conductor workflow validate` and `pipeline script tests`. The single tests come from the `passed-tests` artifact.
 
 Rulesets:
 
@@ -263,7 +266,7 @@ filter = 'test(=lease::tests::expires_after_six_minutes)'
 slow-timeout = { period = "60s", terminate-after = 8 }  # 8 minutes
 ```
 
-A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run.
+A change under `.config/` runs all four crates' tests in verify and CI. `.conductor/tests/test-nextest-limit.sh` runs the real nextest with this file and a 1-second period, and checks that a sleeping test is stopped and the others run. `[profile.ci.junit]` in the same file makes CI's halves write their results as JUnit; the limit applies there too.
 
 ## Query plan check
 

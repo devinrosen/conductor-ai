@@ -1,4 +1,4 @@
-// Generated from template: prepare-merge v1.5.0
+// Generated from template: prepare-merge v1.6.0
 //
 // The first part of verify-and-merge (#4216): everything that doesn't need the latest base, and
 // every gate a person answers. It ends by recording on the PR the head it prepared, the base it
@@ -219,32 +219,45 @@ workflow prepare-merge {
     }
   }
 
-  // After a base merge (#3980), run the [[test_when]] suites of verify.toml that the PR or the
-  // merge touches on the merged head, before the criteria: a test the base brought in can fail
-  // against this PR when neither is wrong on its own. merged_from is the head before the
-  // branch's first merge of the base (check-pr-ready reads it from the history, so a new run
-  // after a failure still has it), and a branch without one does nothing here. A failure skips
-  // verify-acceptance, and post-verification acts on its report as on any failed verification:
-  // one fix with auto_fix, otherwise a stop with the failing tests named. A pass is passed to
-  // verify-acceptance, which records it and doesn't run the suite again on the same head. The
-  // timeout (seconds) must fit the slowest suite's repeats.
-  script merged-suites {
-    run     = ".conductor/scripts/merged-suites"
-    env     = { MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
-    timeout = 5400
+  // Every check of verify.toml the PR needs, run by a script before the criteria (#4364), so the
+  // agent runs no suite. A check that verify passed or CI ran on exactly this head is skipped,
+  // and its result taken; for CI's result the step waits up to 30 minutes. merged_from is the
+  // head before the branch's first merge of the base (check-pr-ready reads it from the history,
+  // so a new run after a failure still has it): the files the merge brought in count as changed
+  // too, because a test from the base can fail against this PR when neither is wrong on its own
+  // (#3980). acceptance-checks runs all but the device stage, and merged-suites runs the device
+  // stage only when one of its checks is left, so a repo's simulator pool on that step is held
+  // for nothing else. A failure skips verify-acceptance, and post-verification acts on its report
+  // as on any failed verification: one fix with auto_fix, otherwise a stop with the failing
+  // tests named. The timeouts (seconds) must fit the wait and the slowest run of the checks.
+  script acceptance-checks {
+    run     = ".conductor/scripts/acceptance-checks"
+    env     = { PART = "checks" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 9000
   }
 
-  unless merged-suites.suites_failed {
-    call verify-acceptance {
-      output  = "verify-acceptance"
-      as      = "developer"
-      retries = 1
+  unless acceptance-checks.suites_failed {
+    if acceptance-checks.device_checks_left {
+      script merged-suites {
+        run     = ".conductor/scripts/acceptance-checks"
+        env     = { PART = "device" MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" EVIDENCE = "{{checks_evidence}}" DRY_RUN = "{{dry_run}}" }
+        timeout = 5400
+      }
+    }
+
+    // Holds too when merged-suites didn't run: a condition on a step without a result is false.
+    unless merged-suites.suites_failed {
+      call verify-acceptance {
+        output  = "verify-acceptance"
+        as      = "developer"
+        retries = 1
+      }
     }
   }
 
-  // Approved head, CI still running (#3480). The wait comes after verify-acceptance, so CI
-  // runs while the agent verifies the same head (#4187): merges into one base run one at a
-  // time, and the criteria don't need CI's result. A failing check, or a head that moved during
+  // Approved head, CI still running (#3480). The wait comes after verify-acceptance, so a CI job
+  // that acceptance-checks doesn't wait for runs while the agent verifies the same head (#4187):
+  // merges into one base run one at a time, and the criteria don't need its result. A failing check, or a head that moved during
   // the wait, refuses here, before post-verification posts or uses the report. The recheck runs
   // with AUTO_REREVIEW and WAIT_FOR_CHECKS off, so a changed head, review or check refuses
   // rather than starting a second round. DEFER_BASE is on: other PRs merge during the wait, and
@@ -265,7 +278,7 @@ workflow prepare-merge {
   script post-verification {
     run = ".conductor/scripts/post-verification"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" PRIOR_CONTEXTS = "{{prior_contexts}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PRIOR_CONTEXTS = "{{prior_contexts}}" SUITE_REPORT = "{{suite_report}}" CHECKS_REPORT = "{{checks_report}}" DEVICE_REPORT = "{{device_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
   }
 
   // Verification failed, not incomplete, and auto_fix is on (#3876): one fix attempt.

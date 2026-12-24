@@ -490,7 +490,8 @@ account for every running ticket (#4189):
   usage limit or for a merge ahead isn't running, so it is in neither list. A run suspended for a
   place is a waiter in that pool.
 - **A merge run is in two pools** while one of its steps holds a place of its own: the item holds
-  `merge:<repo>/<base>` for the whole merge, and its `merged-suites` step holds `compute`. The pool
+  `merge:<repo>/<base>` for the whole merge, and its `merged-base-suites` step
+  holds the pool that the repo's `[resources]` gives it, say `compute`. The pool
   list shows the item under the merge pool and the step's run under `compute`; the step's `pool`
   says `compute`. A client chooses how to show that.
 
@@ -1001,8 +1002,8 @@ no agent slot meanwhile, so a third run's agent can work. A run has one place at
   `launchd`), and the script of a run whose engine process has died. That run's place stays held
   until its lease runs out.
 - **Only the queue's own runs take these places.** A script that also runs elsewhere, in a run started
-  outside the queue, in an agent's tool call (such as the suites that the `verify-acceptance` agent of
-  a merge runs) or in a terminal, takes the place itself, with the next section's command. Then the
+  outside the queue, in an agent's tool call (such as a single test that the `verify-acceptance` agent
+  of a merge runs) or in a terminal, takes the place itself, with the next section's command. Then the
   repo needs no lock of its own.
 
 ### A pool place around a command
@@ -1074,6 +1075,9 @@ for runs started before 0.39.0), `merged-suites`, `synced-suites`, `fixed-suites
 `resolved-suites`. With the default 2 places, a third queued run that gets to a verify stage is
 suspended until one of the first two ends its step.
 
+- **Not in it:** `acceptance-checks` and `fixed-checks`, which run a merge's checks before the acceptance
+  verification (#4364). They can wait up to 30 minutes for CI, and would hold a place meanwhile.
+  `merged-suites` and `fixed-suites` run only the device checks those steps leave.
 - **The size** is `[queue.pools] compute`, 2 when it isn't set; `conductor queue pool set compute <n>`
   changes it live.
 - **Which pool wins.** A workflow file's own `resource` first, then the repo's `[resources]`, then
