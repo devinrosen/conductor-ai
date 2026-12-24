@@ -137,7 +137,10 @@ fn accepted_tests_stay_accepted_over_a_conflict_merge_and_a_new_removal_is_open(
     assert!(state.open_tests.is_empty(), "{state:?}");
     assert!(state.warnings.is_empty(), "{state:?}");
     assert_eq!(state.head, pr.head());
-    let note = format!("(accepted by `devin` at `{}`, review stop)", &accepted_at[..7]);
+    let note = format!(
+        "(accepted by `devin` at `{}`, review stop)",
+        &accepted_at[..7]
+    );
     assert_eq!(state.section.matches(&note).count(), 7, "{}", state.section);
 
     // An eighth removal in the same file: only it needs a decision.
@@ -249,7 +252,11 @@ fn an_acceptance_at_a_commit_git_does_not_have_is_not_used_and_says_so() {
         let state = pr.state(&records);
         assert_eq!(open_names(&state), ["caches_the_token"], "{commit}");
         assert_eq!(state.warnings.len(), 1, "{commit}: {state:?}");
-        assert!(pr.history().gate_covers(&commit, &[], &DEVIN).unwrap().is_empty());
+        assert!(pr
+            .history()
+            .gate_covers(&commit, &[], &DEVIN)
+            .unwrap()
+            .is_empty());
 
         // Another acceptance of the same test still counts.
         records.extend(good.clone());
@@ -276,7 +283,10 @@ fn a_gate_covers_only_the_listed_tests_its_findings_are_about() {
         names.collect::<Vec<_>>()
     };
     // By line alone; the second test is at line 5 in the base.
-    assert_eq!(covers(GATES, 5, "no decision"), ["src/gates.rs:caches_the_token"]);
+    assert_eq!(
+        covers(GATES, 5, "no decision"),
+        ["src/gates.rs:caches_the_token"]
+    );
     // The name decides when the line is an old one, and only in the finding's own file.
     assert_eq!(
         covers(GATES, 5, "`groups_by_owner` has no cited decision"),
@@ -285,7 +295,18 @@ fn a_gate_covers_only_the_listed_tests_its_findings_are_about() {
     // A name the message invents, or another file's, covers nothing.
     assert!(covers(GATES, 1, "`no_such_test` was removed").is_empty());
     assert!(covers("src/none.rs", 5, "`groups_by_owner`").is_empty());
-    assert!(pr.history().gate_covers("main", &[AboutTest { file: GATES, line: 5, message: "" }], &DEVIN).is_err());
+    assert!(pr
+        .history()
+        .gate_covers(
+            "main",
+            &[AboutTest {
+                file: GATES,
+                line: 5,
+                message: ""
+            }],
+            &DEVIN
+        )
+        .is_err());
 }
 
 #[test]
@@ -314,7 +335,10 @@ fn a_name_counts_as_a_whole_token_and_the_longest_wins() {
 #[test]
 fn a_reply_covers_the_files_tests_listed_at_the_reviewed_commit() {
     let pr = Pr::new(&[
-        (GATES, &rust(&["asks_at_the_gate", "caches_the_token", "groups_by_owner"])),
+        (
+            GATES,
+            &rust(&["asks_at_the_gate", "caches_the_token", "groups_by_owner"]),
+        ),
         ("src/other.rs", &rust(&["logs_each_retry"])),
     ]);
     let reviewed = pr.commit(&[(GATES, &rust(&["groups_by_owner"])), ("src/other.rs", "")]);
@@ -333,7 +357,10 @@ fn a_reply_covers_the_files_tests_listed_at_the_reviewed_commit() {
         && r.commit == reviewed
         && r.url.as_deref() == Some("https://github.com/o/r/pull/7#issuecomment-1")));
     let state = pr.state(&records);
-    assert_eq!(accepted_names(&state), ["asks_at_the_gate", "caches_the_token"]);
+    assert_eq!(
+        accepted_names(&state),
+        ["asks_at_the_gate", "caches_the_token"]
+    );
     assert_eq!(open_names(&state), ["groups_by_owner", "logs_each_retry"]);
 
     answers.commit.clear();

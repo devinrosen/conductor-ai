@@ -4323,7 +4323,11 @@ fn pipeline_review_acceptance_never_creates_or_migrates_the_database() {
 }
 
 /// The JSON `pipeline accepted-tests` prints with `args` in `repo`.
-fn accepted_tests(home: &std::path::Path, repo: &std::path::Path, args: &[&str]) -> serde_json::Value {
+fn accepted_tests(
+    home: &std::path::Path,
+    repo: &std::path::Path,
+    args: &[&str],
+) -> serde_json::Value {
     let out = conductor_cmd(home)
         .current_dir(repo)
         .args(["pipeline", "accepted-tests", "--base", "main"])
@@ -4346,7 +4350,10 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
     let repo = tempfile::tempdir().unwrap();
     let dir = repo.path();
     let tests = |names: &[&str]| -> String {
-        names.iter().map(|n| format!("#[test]\nfn {n}() {{}}\n")).collect()
+        names
+            .iter()
+            .map(|n| format!("#[test]\nfn {n}() {{}}\n"))
+            .collect()
     };
     let commit = |names: &[&str]| {
         write_fixture(dir, "src/gates.rs", tests(names));
@@ -4372,9 +4379,23 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
         "review_stop_pr": "7", "review_stop_head": head, "review_stop_review_id": "55",
         "review_stop_incomplete": "false", "review_stop_findings": [finding],
         "review_stop_sign_offs": [finding]});
-    insert_test_review_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown.to_string());
+    insert_test_review_stop(
+        &conn,
+        "s1",
+        "i1",
+        1,
+        "2026-01-01T00:01:00Z",
+        &shown.to_string(),
+    );
     let for_pr = |pr: &str| accepted_tests(home.path(), dir, &["--for-run", "rev", "--pr", pr]);
-    let gate = ["pipeline", "accepted-tests", "--base", "main", "--gate-run", "i1"];
+    let gate = [
+        "pipeline",
+        "accepted-tests",
+        "--base",
+        "main",
+        "--gate-run",
+        "i1",
+    ];
 
     // No approval yet: nothing to record, which is an error for the step that asks.
     conductor_cmd(home.path())
@@ -4413,7 +4434,10 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
     assert_eq!(state["open_tests"].as_array().unwrap().len(), 1);
     assert_eq!(state["open_tests"][0]["name"], "groups_by_owner");
     assert_eq!(state["new_acceptances"], serde_json::json!([]));
-    assert!(state["section"].as_str().unwrap().contains("(accepted by `devin` at `"));
+    assert!(state["section"]
+        .as_str()
+        .unwrap()
+        .contains("(accepted by `devin` at `"));
     assert_eq!(for_pr("8")["accepted_tests"], serde_json::json!([]));
 
     // A reply covers what was listed at the reviewed commit, not the later removal.
@@ -4424,24 +4448,46 @@ fn pipeline_accepted_tests_reads_gates_and_replies() {
     let raised = serde_json::json!({"file": "src/gates.rs", "line": 2, "severity": "critical",
         "sign_off": true, "message": "`caches_the_token` was removed"});
     let prior = serde_json::json!([
-        output("review-test-coverage", serde_json::json!({"approved": false, "findings": [raised]})),
-        output("fetch-pr-replies", serde_json::json!({"replies_review_commit": head, "replies": [
+        output(
+            "review-test-coverage",
+            serde_json::json!({"approved": false, "findings": [raised]})
+        ),
+        output(
+            "fetch-pr-replies",
+            serde_json::json!({"replies_review_commit": head, "replies": [
             {"author": "devin", "author_association": "OWNER", "author_type": "User",
              "path": "src/gates.rs", "body": "accepted", "at": "2026-01-03T00:00:00Z",
-             "url": "https://github.com/o/r/pull/8#issuecomment-1"}]})),
-        output("review-reply-check", serde_json::json!({"answered": [
+             "url": "https://github.com/o/r/pull/8#issuecomment-1"}]})
+        ),
+        output(
+            "review-reply-check",
+            serde_json::json!({"answered": [
             {"reviewer": "Test Coverage", "file": "src/gates.rs", "line": 2,
-             "answered_by": "devin"}]})),
+             "answered_by": "devin"}]})
+        ),
     ]);
     let out = conductor_cmd(home.path())
         .current_dir(dir)
         .env("PRIOR_CONTEXTS", prior.to_string())
-        .args(["pipeline", "accepted-tests", "--base", "main", "--for-run", "rev", "--pr", "8"])
+        .args([
+            "pipeline",
+            "accepted-tests",
+            "--base",
+            "main",
+            "--for-run",
+            "rev",
+            "--pr",
+            "8",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(state["new_acceptances"].as_array().unwrap().len(), 1, "{state}");
+    assert_eq!(
+        state["new_acceptances"].as_array().unwrap().len(),
+        1,
+        "{state}"
+    );
     assert_eq!(state["new_acceptances"][0]["via"], "reply");
     assert_eq!(state["accepted_tests"][0]["name"], "caches_the_token");
     assert_eq!(state["open_tests"][0]["name"], "groups_by_owner");
@@ -4463,7 +4509,16 @@ fn pipeline_accepted_tests_never_creates_or_migrates_the_database() {
     let bad: [&[&str]; 4] = [
         &["--base", "main"],
         &["--base", "main", "--for-run", "rev"],
-        &["--base", "main", "--gate-run", "i1", "--for-run", "rev", "--pr", "7"],
+        &[
+            "--base",
+            "main",
+            "--gate-run",
+            "i1",
+            "--for-run",
+            "rev",
+            "--pr",
+            "7",
+        ],
         &["--gate-run", "i1"],
     ];
     for args in bad {

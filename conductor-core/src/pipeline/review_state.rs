@@ -68,8 +68,9 @@ use serde_json::{Number, Value};
 
 pub use model::{
     has_marker, needs_person, parse_prior_contexts, to_jq_json, AcceptedSignOff, Aggregate,
-    AggregateError, CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding, PriorContextEntry,
-    ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER, TEST_COVERAGE_REVIEWER,
+    AggregateError, CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding,
+    PriorContextEntry, ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER,
+    TEST_COVERAGE_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
@@ -553,8 +554,8 @@ pub fn aggregate(
                 rv == Value::String(b.f.reviewer.clone()) || rv == Value::String(b_step.clone());
             rv_ok && text(a, "file") == b.f.file && num(&number(a, "line")) == num(&b.f.line)
         });
-        let reply_counts = !b.f.is_sign_off()
-            || accepted_list.reply_may_answer(&accepted_list.judge(&b.f, false));
+        let reply_counts =
+            !b.f.is_sign_off() || accepted_list.reply_may_answer(&accepted_list.judge(&b.f, false));
         match a {
             Some(a) if reply_counts && replies.can_answer(&text(a, "answered_by"), &b.f) => {
                 let who = text(a, "answered_by");
@@ -1341,7 +1342,8 @@ pub fn sign_off_replies(prior_contexts: &str) -> Result<SignOffReplies, String> 
     let trusted = trusted_replies(Some(&fetched));
     let replies = Replies { trusted: &trusted };
 
-    let coverage = last_of(&reviewer_step(TEST_COVERAGE_REVIEWER)).and_then(ReviewerOutput::from_entry);
+    let coverage =
+        last_of(&reviewer_step(TEST_COVERAGE_REVIEWER)).and_then(ReviewerOutput::from_entry);
     let fresh: Vec<&Object> = iter_values(coverage.as_ref().and_then(|o| alt(Some(&o.findings))))
         .into_iter()
         .filter_map(Value::as_object)
@@ -1355,7 +1357,8 @@ pub fn sign_off_replies(prior_contexts: &str) -> Result<SignOffReplies, String> 
         let at: Vec<bool> = findings
             .iter()
             .filter(|f| {
-                text(f, "file") == text(a, "file") && num(&number(f, "line")) == num(&number(a, "line"))
+                text(f, "file") == text(a, "file")
+                    && num(&number(f, "line")) == num(&number(a, "line"))
             })
             .map(|f| sign_off_of(f).is_some() && iter_values(field(f, "also_raised_by")).is_empty())
             .collect();

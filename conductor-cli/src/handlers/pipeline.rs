@@ -736,11 +736,7 @@ fn pr_accepted_tests(
 }
 
 /// The acceptances recorded for a PR of the run's repo.
-fn recorded_tests(
-    conn: &Connection,
-    run_id: &str,
-    pr: u64,
-) -> Result<Vec<pipeline::AcceptedTest>> {
+fn recorded_tests(conn: &Connection, run_id: &str, pr: u64) -> Result<Vec<pipeline::AcceptedTest>> {
     match review_acceptance::repo_of_run(conn, run_id)? {
         Some(repo_id) => Ok(review_acceptance::accepted_tests_for_pr(
             conn, &repo_id, pr,

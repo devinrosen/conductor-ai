@@ -466,7 +466,10 @@ fn the_section_names_who_accepted_a_test_and_at_which_commit() {
     flipped.test.url = Some("https://github.com/o/r/pull/7#issuecomment-1".into());
 
     let s = r.section_with(&[removed, flipped.clone()]);
-    assert!(s.contains("A test that a person accepted needs no other decision"), "{s}");
+    assert!(
+        s.contains("A test that a person accepted needs no other decision"),
+        "{s}"
+    );
     assert!(
         s.ends_with(
             "\n\n- Flipped: `b.ts`: `allows x` → `denies x` (accepted by `devin` at `c594595`, \
