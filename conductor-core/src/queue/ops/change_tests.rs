@@ -231,7 +231,11 @@ fn a_retry_notes_what_it_did() {
         run_id: "run1".into(),
         step: None,
     };
-    queue.ops().unwrap().retry(&id, Some(resume), Utc::now()).unwrap();
+    queue
+        .ops()
+        .unwrap()
+        .retry(&id, Some(resume), Utc::now())
+        .unwrap();
     queue.finish_retry();
 
     let made = queue.changes.made().unwrap();

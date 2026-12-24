@@ -618,7 +618,10 @@ fn retry_after_an_item_that_already_merged_retries_at_once() {
     assert!(outcome.after_done);
     assert_eq!(outcome.after.as_deref(), Some("alpha#2"));
     let message = outcome.message(true);
-    assert!(message.contains("at the queue runner's next poll"), "{message}");
+    assert!(
+        message.contains("at the queue runner's next poll"),
+        "{message}"
+    );
     assert!(message.contains("new base first"), "{message}");
     assert_eq!(shown(&f, 1).state, QueueState::Pending);
     assert!(f.fake().base_merges.is_empty());

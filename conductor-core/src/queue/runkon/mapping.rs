@@ -208,7 +208,9 @@ fn merge_hold(item: &QueueItem, hold: &ItemHold) -> Result<After> {
 /// Whether `item`'s `after` is the wait of a retry (`queue retry --after`), which holds whichever
 /// phase starts next, and not a merge hold.
 pub(in crate::queue) fn waits_for_retry(item: &RunkonItem) -> bool {
-    item.after.as_ref().is_some_and(|after| after.phase.is_none())
+    item.after
+        .as_ref()
+        .is_some_and(|after| after.phase.is_none())
 }
 
 /// The merge hold of `item`: runkon's `after` on a phase with no retry, or one stored by 0.43 and
@@ -981,12 +983,7 @@ fn after_ended_text(other: &str, end: AfterEnd, reason: Option<&ParkReason>) -> 
 
 /// Why a merge hold (`queue hold --after`) of the item `label` ended without its merge: `other`,
 /// the ticket it waited for, and what happened to it.
-fn hold_ended_text(
-    other: &str,
-    label: &str,
-    end: AfterEnd,
-    reason: Option<&ParkReason>,
-) -> String {
+fn hold_ended_text(other: &str, label: &str, end: AfterEnd, reason: Option<&ParkReason>) -> String {
     let cause = match (end, reason.and_then(park_kind_of)) {
         (AfterEnd::OtherLeft, _) => EndCause::Left,
         (_, Some(KIND_SIGN_OFF)) => EndCause::NeedsPerson(PersonNeed::SignOff),

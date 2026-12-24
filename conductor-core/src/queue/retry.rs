@@ -898,7 +898,10 @@ pub(super) fn after_retried(conn: &Connection, made: &RetryMade) -> Result<()> {
         super::check::delete_verdict(conn, &made.ticket_id)?;
     }
     if let Err(e) = super::parking::reconcile_parked(conn) {
-        tracing::warn!("queue: releasing the items behind ticket {}: {e}", made.ticket_id);
+        tracing::warn!(
+            "queue: releasing the items behind ticket {}: {e}",
+            made.ticket_id
+        );
     }
     Ok(())
 }

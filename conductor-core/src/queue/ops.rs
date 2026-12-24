@@ -43,9 +43,9 @@ use serde_json::Value;
 pub use runkon_ops::ItemFilter;
 
 use super::after::{check_action, check_mark, check_target, waiting_after};
-use super::hold::check_hold;
 use super::check::{self, CheckState};
 use super::commands::check_removal;
+use super::hold::check_hold;
 use super::item_wait::item_waits;
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
@@ -856,7 +856,10 @@ impl SettledQueue {
         if let Some(made) = self.changes.made() {
             let conn = lock(&self.conn);
             if let Err(e) = super::retry::after_retried(&conn, &made) {
-                tracing::warn!("queue: finishing the retry of ticket {}: {e}", made.ticket_id);
+                tracing::warn!(
+                    "queue: finishing the retry of ticket {}: {e}",
+                    made.ticket_id
+                );
             }
         }
     }
@@ -1651,9 +1654,17 @@ mod tests {
 
         // A hold on another phase, or on whichever starts next, has no place in conductor's view.
         let run = SetAfter::on(&second).at_phase(crate::queue::runkon::item::RUN_PHASE);
-        refused(ops.set_after(&third, &run, now), not_allowed, "only for its merge");
+        refused(
+            ops.set_after(&third, &run, now),
+            not_allowed,
+            "only for its merge",
+        );
         let why = "conductor queue hold";
-        refused(ops.set_after(&third, &SetAfter::on(&second), now), not_allowed, why);
+        refused(
+            ops.set_after(&third, &SetAfter::on(&second), now),
+            not_allowed,
+            why,
+        );
         refused(ops.release_after(&third, now), RefusalCode::NoAfterHold, "");
         ops.move_items(&[&second], runkon_queue::Placement::First, now)
             .unwrap();

@@ -51,11 +51,14 @@ fn person_ops(conn: &Connection) -> Result<PersonOps<'_>> {
     let queue_stores = runner_stores(&shared)?;
     // A person may overrule the resolver of a `pr_checks` or `pr_approval` gate.
     let answers = ResolverGateAnswers::only([GateKind::PrChecks, GateKind::PrApproval]);
-    let runs = RunOps::new(Arc::clone(&queue_stores.runs), Arc::clone(&queue_stores.pools))
-        .with_person_answers(answers)
-        .with_planned_resume(UsageResume {
-            conn: Arc::clone(&shared),
-        });
+    let runs = RunOps::new(
+        Arc::clone(&queue_stores.runs),
+        Arc::clone(&queue_stores.pools),
+    )
+    .with_person_answers(answers)
+    .with_planned_resume(UsageResume {
+        conn: Arc::clone(&shared),
+    });
     let changes = Changes::new(Arc::clone(&shared), false);
     let host = CommandHost::unchecked(shared, changes.clone());
     let queue = QueueOps::new(queue_stores, phases(), host);
@@ -73,7 +76,11 @@ struct UsageResume {
 }
 
 impl PlannedResume for UsageResume {
-    fn is_planned(&self, run: &WorkflowRun, _: DateTime<Utc>) -> std::result::Result<bool, OpError> {
+    fn is_planned(
+        &self,
+        run: &WorkflowRun,
+        _: DateTime<Utc>,
+    ) -> std::result::Result<bool, OpError> {
         let run = get_workflow_run(&lock(&self.conn), &run.id).map_err(OpError::failed)?;
         Ok(run.is_some_and(|run| {
             run.status == WorkflowRunStatus::Failed && run.usage_limit.is_some()

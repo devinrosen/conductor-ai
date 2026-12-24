@@ -20,8 +20,8 @@ use super::after::{mark_for, wait_target};
 use super::commands::{in_flight, in_flight_error};
 use super::ops::{command, CommandOps, ResolvedAdd};
 use super::retry::{
-    after_retried, check_failed, choose_action, close_issue, refusal, unavailable,
-    unparked_labels, IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
+    after_retried, check_failed, choose_action, close_issue, refusal, unavailable, unparked_labels,
+    IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
 use super::runkon::item::{phases, MERGE_PHASE};
 use super::runkon::mapping::runkon_option;

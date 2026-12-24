@@ -105,6 +105,7 @@ pub use manager::fan_out::{
 pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
 };
+pub(crate) use manager::lifecycle::drop_usage_resume;
 pub use manager::lifecycle::{
     cancel_run, claim_pending_run, create_workflow_run, create_workflow_run_with_targets,
     dismiss_run, fail_workflow_run, get_workflow_run_pipeline, is_ended_for_dismissal,
@@ -113,7 +114,6 @@ pub use manager::lifecycle::{
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
     update_workflow_status_guarded, CancelOutcome, FailedRunWrite, RecordedPipeline,
 };
-pub(crate) use manager::lifecycle::drop_usage_resume;
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub(crate) use manager::queries::queue_root_runs;
 pub use manager::queries::{
