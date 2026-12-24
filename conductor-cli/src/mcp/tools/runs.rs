@@ -366,15 +366,11 @@ pub(super) fn tool_cancel_run(
         run_id,
         "Cancelled via MCP conductor_cancel_run",
     ) {
-        Ok(()) if run.usage_limit.is_some() => tool_ok(format!(
+        Ok(outcome) => tool_ok(format!(
             "Workflow run {} ('{}') {}",
             run_id,
             run.workflow_name,
-            conductor_core::usage::limit::cancelled_wait_message(conn, run_id)
-        )),
-        Ok(()) => tool_ok(format!(
-            "Workflow run {} ('{}') cancelled.",
-            run_id, run.workflow_name
+            outcome.describe()
         )),
         Err(e) => tool_err(e),
     }

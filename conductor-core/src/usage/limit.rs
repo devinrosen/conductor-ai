@@ -301,22 +301,6 @@ pub(crate) fn waiter_is_alive(limit: &UsageLimitState) -> bool {
         .is_some_and(crate::process_utils::pid_is_alive)
 }
 
-/// What the cancel of `run_id`, which waited for a usage reset, did, to follow the run's name in a
-/// sentence. A queue item's ticket run stays failed, any other run is cancelled
-/// ([`cancel_run`](crate::workflow::cancel_run)).
-pub fn cancelled_wait_message(conn: &Connection, run_id: &str) -> &'static str {
-    let failed = crate::workflow::get_workflow_run(conn, run_id)
-        .ok()
-        .flatten()
-        .is_some_and(|run| run.status == crate::workflow::WorkflowRunStatus::Failed);
-    if failed {
-        "no longer waits for its usage reset. It stays failed, and its queue item can be retried \
-         after the queue runner's next poll (see `conductor queue status`)."
-    } else {
-        "cancelled; its pending usage-limit waiter was stopped."
-    }
-}
-
 /// One line about a run's pending usage-limit resume, for `run-show`,
 /// `workflow active`, `conductor_get_run` and the TUI.
 pub fn render_usage_limit(run: &ConductorWorkflowRun, now: DateTime<Utc>) -> Option<String> {
@@ -632,7 +616,7 @@ mod tests {
         )
         .unwrap();
         // Cancel on a pending usage resume: cancelled, state cleared.
-        crate::workflow::cancel_run(&conn, "r1", "Cancelled by user").unwrap();
+        let outcome = crate::workflow::cancel_run(&conn, "r1", "Cancelled by user").unwrap();
         let (status, after, pid): (String, Option<String>, Option<i64>) = conn
             .query_row(
                 "SELECT status, resume_after, resume_waiter_pid FROM workflow_runs",
@@ -641,7 +625,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status.as_str(), after, pid), ("cancelled", None, None));
-        assert!(cancelled_wait_message(&conn, "r1").starts_with("cancelled;"));
+        assert_eq!(outcome, crate::workflow::CancelOutcome::UsageWaitCancelled);
+        assert!(outcome.describe().starts_with("cancelled;"));
 
         // A plain failed run keeps the terminal-state error.
         insert_test_wf_run(&conn, "r2", "wf", "failed", None);

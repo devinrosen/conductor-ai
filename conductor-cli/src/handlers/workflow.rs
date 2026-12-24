@@ -1868,16 +1868,8 @@ pub fn handle_workflow(
             }
         }
         WorkflowCommands::Cancel { id } => {
-            let pending_waiter = conductor_core::workflow::get_workflow_run(conn, &id)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.usage_limit.is_some());
             match conductor_core::workflow::cancel_run(conn, &id, "Cancelled by user") {
-                Ok(()) if pending_waiter => {
-                    let what = conductor_core::usage::limit::cancelled_wait_message(conn, &id);
-                    println!("Workflow run {id} {what}")
-                }
-                Ok(()) => println!("Workflow run {id} cancelled."),
+                Ok(outcome) => println!("Workflow run {id} {}", outcome.describe()),
                 Err(e) => {
                     eprintln!("Failed to cancel workflow run {id}: {e}");
                     std::process::exit(1);

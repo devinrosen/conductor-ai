@@ -467,11 +467,11 @@ fn cancel_pending_usage_resume(
     run_id: &str,
     waiter_pid: Option<i64>,
     reason: &str,
-) -> Result<()> {
+) -> Result<CancelOutcome> {
     if crate::queue::is_current_ticket_run(conn, run_id)? {
         end_usage_wait(conn, run_id)?;
         stop_usage_waiter(waiter_pid);
-        return Ok(());
+        return Ok(CancelOutcome::UsageWaitEnded);
     }
     stop_usage_waiter(waiter_pid);
     let now = Utc::now().to_rfc3339();
@@ -492,7 +492,7 @@ fn cancel_pending_usage_resume(
         Ok(())
     })?;
     record_best_effort(conn, run_id);
-    Ok(())
+    Ok(CancelOutcome::UsageWaitCancelled)
 }
 
 /// End the usage wait of the failed run `run_id`, which stays as it failed: its status, error and
@@ -541,6 +541,40 @@ fn stop_usage_waiter(pid: Option<i64>) {
     let _ = live_waiter;
 }
 
+/// What [`cancel_run`] did to the run, so a front end can word it without reading the run again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The run ended `cancelled`.
+    Cancelled,
+    /// The run had failed on a usage limit and waited for its reset; it ended `cancelled`.
+    UsageWaitCancelled,
+    /// The run is a queue item's current ticket run that waited for a usage reset: the wait ended
+    /// and the run stays `failed`, so that a retry of the item can resume it (#4361).
+    UsageWaitEnded,
+}
+
+impl CancelOutcome {
+    /// The run's status after the cancel.
+    pub fn status(self) -> WorkflowRunStatus {
+        match self {
+            Self::Cancelled | Self::UsageWaitCancelled => WorkflowRunStatus::Cancelled,
+            Self::UsageWaitEnded => WorkflowRunStatus::Failed,
+        }
+    }
+
+    /// What happened, to follow the run's name in a sentence.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled.",
+            Self::UsageWaitCancelled => "cancelled; its pending usage-limit waiter was stopped.",
+            Self::UsageWaitEnded => {
+                "no longer waits for its usage reset. It stays failed, and its queue item can be \
+                 retried after the queue runner's next poll (see `conductor queue status`)."
+            }
+        }
+    }
+}
+
 /// Cancel a run: stop its agents, fail its open steps, cancel its child runs and end it
 /// `cancelled` with `reason`.
 ///
@@ -568,7 +602,7 @@ fn stop_usage_waiter(pid: Option<i64>) {
 /// group (SIGTERM, then SIGKILL after 10 s) and then frees the step's pool place, so both happen
 /// shortly after this returns (runkon/runkon#429). With no live engine, nothing stops a script
 /// left behind.
-pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
+pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<CancelOutcome> {
     let run = super::queries::get_workflow_run(conn, run_id)?
         .ok_or_else(|| ConductorError::Workflow(format!("Workflow run not found: {run_id}")))?;
 
@@ -588,7 +622,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
 
     // The first cancel is in progress: stopping the agents again would race its engine.
     if run.status == WorkflowRunStatus::Cancelling {
-        return cancel_through_ops(conn, run_id, reason);
+        return cancel_through_ops(conn, run_id, reason).map(|()| CancelOutcome::Cancelled);
     }
 
     // The final write below reports a lasting problem, so an error here stops nothing.
@@ -672,7 +706,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         Some(reason),
         None,
     )? {
-        RunStatusWrite::Applied => Ok(()),
+        RunStatusWrite::Applied => Ok(CancelOutcome::Cancelled),
         RunStatusWrite::Kept {
             status: WorkflowRunStatus::Cancelled,
         } => {
@@ -682,7 +716,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
                  WHERE id = :id AND status = 'cancelled'",
                 named_params![":reason": reason, ":id": run_id],
             )?;
-            Ok(())
+            Ok(CancelOutcome::Cancelled)
         }
         RunStatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(
             "Run {run_id} already ended {status}; it was not cancelled"

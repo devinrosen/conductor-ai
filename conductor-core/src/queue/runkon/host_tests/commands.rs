@@ -368,8 +368,9 @@ fn a_run_that_waits_for_a_usage_reset_is_resumed_early_by_a_cancel_and_a_retry()
         let retry = "`conductor queue retry alpha#1 --from-step implement`";
         assert!(refused.contains(retry), "{case}: {refused}");
 
-        crate::workflow::cancel_run(&f.conn, &run, "Cancelled by user").unwrap();
-        let said = crate::usage::limit::cancelled_wait_message(&f.conn, &run);
+        let outcome = crate::workflow::cancel_run(&f.conn, &run, "Cancelled by user").unwrap();
+        assert_eq!(outcome, crate::workflow::CancelOutcome::UsageWaitEnded, "{case}");
+        let said = outcome.describe();
         assert!(said.contains("stays failed"), "{case}: {said}");
         f.poll();
         let reason = f.reason(1);
