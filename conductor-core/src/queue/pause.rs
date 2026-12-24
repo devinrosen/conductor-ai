@@ -599,8 +599,7 @@ mod tests {
             "until": "2026-12-17T12:00:00Z",
             "allow": "started_runs_and_finish_phases",
         });
-        let request =
-            PauseRequest::from_wire(wire, now, true, vec!["12".to_string()]).unwrap();
+        let request = PauseRequest::from_wire(wire, now, true, vec!["12".to_string()]).unwrap();
         assert_eq!(request.reason.as_deref(), Some("cutting 0.34.2"));
         assert_eq!(request.for_.as_deref(), Some("7200"));
         assert!(request.let_merges_finish && request.in_flight);
