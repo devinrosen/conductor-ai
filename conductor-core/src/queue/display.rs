@@ -426,7 +426,8 @@ pub fn waits_on(e: &StatusEntry) -> Option<String> {
     } else if e.shown_state() == ParkKind::NotReady.as_str() {
         let label = i.label();
         format!(
-            "{}; answer on the ticket, or `conductor queue approve {label}` to start it anyway",
+            "{}; answer on the ticket, `conductor queue recheck {label}` to check it again, or \
+             `conductor queue approve {label}` to start it anyway",
             i.parked_reason.as_deref().unwrap_or("not ready")
         )
     } else if let Some(check) = i.check.as_ref().filter(|_| check::awaits_check(i)) {

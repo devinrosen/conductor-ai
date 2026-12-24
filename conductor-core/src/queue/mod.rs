@@ -38,7 +38,8 @@
 //!
 //! The runner checks that each new ticket is ready ([`check`], #3872): one that isn't is parked as
 //! not ready with its questions, until it changes or a person starts it anyway
-//! ([`approve_item`]).
+//! ([`approve_item`]). `queue recheck` checks any ticket that hasn't started again ([`recheck`],
+//! #4303).
 //!
 //! After a merge into a base, the other `approved` items on that base get the new base merged
 //! in and built before their turn ([`base_check`], #3934), and one that conflicts or no longer
@@ -112,6 +113,7 @@ pub(crate) mod pool_wait;
 pub mod pools;
 pub mod priority;
 pub mod readiness;
+pub mod recheck;
 pub mod report;
 pub mod retry;
 pub(crate) mod run_ops;
@@ -157,6 +159,10 @@ pub use pool_wait::WaitingForSlot;
 pub use readiness::{
     evaluate, refresh, refresh_queue, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness,
     StatusEntry, WaitingForMerge, WaitingOn,
+};
+pub use recheck::{
+    recheck_item, recheck_item_by_id, RecheckOutcome, RecheckRefusal, RecheckRefusalReason,
+    RecheckStatus,
 };
 pub use report::{
     format_report, milestone_report, nothing_to_report, IdleStretch, PoolWaitsRecorded,

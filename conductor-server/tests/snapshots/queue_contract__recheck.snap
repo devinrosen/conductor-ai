@@ -1,0 +1,9 @@
+{
+  "body": {
+    "item_id": "<item alpha#19>",
+    "message": "Checking alpha#19 again: its ticket is checked before it starts, and it keeps its place in the queue. The queue runner picks it up at its next poll.",
+    "runner_running": true,
+    "status": "due"
+  },
+  "status": 200
+}

@@ -191,8 +191,19 @@ impl<'c> Stores<'c> {
         &self,
         id: &str,
         now: DateTime<Utc>,
-        mut change: impl FnMut(&mut RunkonItem) -> Result<T>,
+        change: impl FnMut(&mut RunkonItem) -> Result<T>,
     ) -> Result<T> {
+        self.try_update(id, now, change)?
+            .ok_or_else(|| kept_changing(id))
+    }
+
+    /// [`update`](Self::update), with `None` when the item kept changing while it was written.
+    fn try_update<T>(
+        &self,
+        id: &str,
+        now: DateTime<Utc>,
+        mut change: impl FnMut(&mut RunkonItem) -> Result<T>,
+    ) -> Result<Option<T>> {
         let item_id: ItemId = id.parse().map_err(|_| not_found(id))?;
         for _ in 0..UPDATE_TRIES {
             let stored = self.queue.get(&item_id)?.ok_or_else(|| not_found(id))?;
@@ -200,15 +211,13 @@ impl<'c> Stores<'c> {
             let mut item = before.clone();
             let answer = change(&mut item)?;
             if item == before {
-                return Ok(answer);
+                return Ok(Some(answer));
             }
             if let Fenced::Applied(_) = self.queue.update(&item.encode()?, now)? {
-                return Ok(answer);
+                return Ok(Some(answer));
             }
         }
-        Err(ConductorError::Workflow(format!(
-            "queue item {id} kept changing while it was written; try again"
-        )))
+        Ok(None)
     }
 }
 
@@ -220,9 +229,22 @@ impl Stores<'_> {
         conn: &Connection,
         id: &str,
         now: DateTime<Utc>,
-        mut change: impl FnMut(&mut RunkonItem, &QueueItem) -> Result<T>,
+        change: impl FnMut(&mut RunkonItem, &QueueItem) -> Result<T>,
     ) -> Result<T> {
-        self.update(id, now, |item| {
+        self.try_update_row(conn, id, now, change)?
+            .ok_or_else(|| kept_changing(id))
+    }
+
+    /// [`update_row`](Self::update_row), with `None` when the item kept changing while it was
+    /// written.
+    pub(super) fn try_update_row<T>(
+        &self,
+        conn: &Connection,
+        id: &str,
+        now: DateTime<Utc>,
+        mut change: impl FnMut(&mut RunkonItem, &QueueItem) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.try_update(id, now, |item| {
             let view = to_view(
                 item,
                 facts(conn, &self.queue, item, None, AnswerFrom::Store)?,
@@ -311,6 +333,12 @@ pub(super) fn remap(
         send_backs: item.send_backs.clone(),
         ..mapped
     })
+}
+
+fn kept_changing(id: &str) -> ConductorError {
+    ConductorError::Workflow(format!(
+        "queue item {id} kept changing while it was written; try again"
+    ))
 }
 
 pub(crate) fn not_found(id: &str) -> ConductorError {

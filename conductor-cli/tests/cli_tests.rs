@@ -5919,6 +5919,45 @@ fn queue_status_color_and_finished_items() {
     assert_eq!(failed["retry"]["options"][0]["action"], "start_over");
 }
 
+/// `queue recheck` makes the check of a ticket that passed due (#4303), says so when it already is,
+/// and refuses a ticket that started.
+#[test]
+fn queue_recheck_checks_a_passed_ticket_again() {
+    use conductor_core::queue::{self, CheckState};
+    use conductor_core::test_helpers::{self as th, queue_fixture};
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-recheck-alpha");
+    let passed = |item: &mut queue::QueueItem| {
+        item.check = Some(queue_fixture::check(CheckState::Passed));
+    };
+    let waiting = queue::insert_item(&conn, "r1", "1");
+    queue::edit_item(&conn, &waiting, passed).unwrap();
+    let running = queue::insert_item(&conn, "r1", "2");
+    queue::edit_item(&conn, &running, passed).unwrap();
+    queue::set_state(&conn, &running, queue::QueueState::Running, None).unwrap();
+    let recheck = |ticket: &str| {
+        conductor_cmd(home.path())
+            .args(["queue", "recheck", ticket])
+            .assert()
+    };
+
+    recheck("alpha#1")
+        .success()
+        .stdout(predicate::str::contains("Checking alpha#1 again"));
+    let item = queue::get_item(&conn, &waiting).unwrap();
+    assert_eq!(item.check_state(), Some(CheckState::Due));
+    recheck("alpha#1")
+        .success()
+        .stdout(predicate::str::contains("already due"));
+
+    recheck("alpha#2")
+        .code(1)
+        .stderr(predicate::str::contains("alpha#2 is running"));
+    let item = queue::get_item(&conn, &running).unwrap();
+    assert_eq!(item.check_state(), Some(CheckState::Passed));
+}
+
 /// `queue report --json` prints what core returns, for `--repo` or the repo of the current
 /// directory (#4250).
 #[test]
