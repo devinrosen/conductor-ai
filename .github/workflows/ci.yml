@@ -60,13 +60,16 @@ jobs:
               - '.claude-plugin/**'
               - 'docs/api/**'
               - '.conductor/scripts/check-release-ready.sh'
+              - '.conductor/scripts/merged-suites.sh'
               - 'scripts/check-test-leftovers.sh'
               - '.github/workflows/ci.yml'
             # .config/nextest.toml sets every test's time limit and rust-toolchain.toml the Rust
             # they are built with, so each crate filter has both. A conductor-core test compares
             # their versions with this file (#4370), so `core` has ci.yml too.
-            # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364).
+            # conductor-core's pipeline::ci_steps tests read ci.yml too (#4364), and one of
+            # pipeline::verify_run reads merged-suites.sh (#4403).
             core:
+              - '.conductor/scripts/merged-suites.sh'
               - '.github/workflows/ci.yml'
               - '.config/**'
               - 'rust-toolchain.toml'
@@ -81,6 +84,7 @@ jobs:
               - 'plugin/**'
               - '.claude-plugin/**'
               - '.conductor/scripts/check-release-ready.sh'
+              - '.conductor/scripts/merged-suites.sh'
               - 'conductor-core/**'
               - 'Cargo.lock'
             tui:

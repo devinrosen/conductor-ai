@@ -1941,6 +1941,9 @@ the matching suites on the merged head itself (#3980):
   prepared head (sync-base's `synced_from`). The globs and check
   names are verify's (`conductor pipeline verify-plan --paths`). When a listing fails, every
   suite runs. An entry that doesn't match is named as skipped in the step's context.
+- **Environment.** A suite gets the same variables as [verify's commands](#verifys-stages-stages-flaky-and-output): the
+  engine's are removed, except the ones `conductor queue pool run` needs. So a suite that takes a
+  place in the pool its step already has counts on that place and starts at once (#4403).
 - **A failure** names the failing tests (the `Failing tests:` line above).
   After `merge-prepared`'s base merge it ends with `prepare_again`
   (`failed_after_base`), with no fix attempt there: the PR is prepared again. A config error
