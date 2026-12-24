@@ -8,10 +8,11 @@
 //!
 //! # Starts that fail
 //!
-//! Only a busy database answers [`QueueError::Transient`]: it passes by itself, and runkon
-//! retries it without a limit. A failure that waiting may fix (`git`, `gh`, a process that didn't
-//! start) is counted, and the item parks at its `max_attempts`th. Any other parks it at once. A
-//! ready check that can't start lets its ticket go on unchecked.
+//! Only what passes by itself answers [`QueueError::Transient`], which runkon retries without a
+//! limit: a busy database, and an item that is due another phase than the one it was claimed for.
+//! A failure that waiting may fix (`git`, `gh`, a process that didn't start) is counted, and the
+//! item parks at its `max_attempts`th. Any other parks it at once. A ready check that can't start
+//! lets its ticket go on unchecked.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -104,6 +105,9 @@ const NO_SPLIT: &str = "its repo's pipeline has no merge-prepared, so it merges 
 /// Why an item stored before the `prepare` phase, in a repo with `merge-prepared`, doesn't merge
 /// yet: the driver moves it to prepare after the poll.
 const PREPARES_FIRST: &str = "it is prepared with prepare-merge first";
+
+/// Why an item claimed for its ticket run doesn't start.
+const SENT_BACK_TO_CHECK: &str = "its ticket is checked again first";
 
 /// A connection from [`ConductorQueueHost::open`], which goes back to the host when dropped.
 pub(super) struct PooledConnection<'a> {
@@ -2196,6 +2200,12 @@ impl QueueHost<ConductorItem> for ConductorQueueHost {
                 self.prepare_check(&conn, item)?;
             }
             RUN_PHASE => {
+                // `queue recheck` sent it back to its check (#4303) after the poll read it and
+                // before the claim. runkon gives the claim back; a worktree made now would only
+                // have the check skipped.
+                if item.next_phase().is_none_or(|p| p.as_str() != RUN_PHASE) {
+                    return Err(QueueError::transient(SENT_BACK_TO_CHECK));
+                }
                 admission.map_err(StartProblem::into_error)?;
                 self.prepare_run(&conn, item)?;
             }

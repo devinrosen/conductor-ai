@@ -18,6 +18,9 @@
 //! burst of edits gets one check. A ticket that changed while its check ran is checked once more
 //! after it, also when that check found it ready. A person's check-again isn't delayed.
 //!
+//! An edit to a ticket that passed starts no check. A person asks for one with `queue recheck`
+//! ([`super::recheck`], #4303), which works on any ticket that hasn't started.
+//!
 //! A repo adds rules of its own to the check in [`RULES_FILE`] (#4011). The check's agent reads
 //! the file from `origin/<base branch>`, named by [`BASE_BRANCH_INPUT`], and applies its rules
 //! after the shared criteria. The runner fetches that branch before it reads a fingerprint.
@@ -383,7 +386,8 @@ pub fn upsert_verdict(conn: &Connection, ticket_id: &str, verdict: &StoredVerdic
     Ok(())
 }
 
-/// Forget `ticket_id`'s verdict, so its next check runs (`queue retry` on a held ticket).
+/// Forget `ticket_id`'s verdict, so its next check runs (`queue recheck`, or `queue retry`
+/// on a held ticket).
 pub fn delete_verdict(conn: &Connection, ticket_id: &str) -> Result<()> {
     Stores::on(conn)?.queue.forget(ticket_id)?;
     Ok(())
@@ -431,6 +435,24 @@ pub(super) fn override_hold(conn: &Connection, item_id: &str) -> Result<bool> {
         parking::reconcile_parked(conn)?;
     }
     Ok(released)
+}
+
+/// Make the check of `item`, which hasn't started, due again (`queue recheck`, and `queue retry` on
+/// a held ticket). One held as not ready, settling included, goes back to `pending`, and so does a
+/// `ready` one; one that waits behind another item keeps waiting. The caller forgets the ticket's
+/// verdict ([`delete_verdict`]) first, or a verdict that still matches ends the check at once.
+pub(super) fn make_due(item: &mut QueueItem) {
+    if parking::stored_park_kind(item) == Some(ParkKind::NotReady) {
+        item.state = QueueState::Pending;
+        clear_park(item);
+    } else if item.state == QueueState::Ready {
+        item.state = QueueState::Pending;
+    }
+    if let Some(check) = &mut item.check {
+        check.state = CheckState::Due;
+        check.run_id = None;
+        check.note = None;
+    }
 }
 
 /// The item's check is due and it may be checked now: it is `pending` or `ready`, or waits behind

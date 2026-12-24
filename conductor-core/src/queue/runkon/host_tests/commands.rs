@@ -778,6 +778,29 @@ fn a_ticket_held_as_not_ready_shows_the_blockers_it_will_wait_for() {
     assert_eq!(shown(&f, 2).state, QueueState::Parked);
 }
 
+/// `queue recheck` checks a passed ticket again (#4303); `queue retry` still only a held one.
+#[test]
+fn a_retry_checks_a_held_ticket_again_and_refuses_one_that_passed() {
+    for request in [RetryRequest::Default, RetryRequest::CheckAgain] {
+        let f = Fixture::checked(&["1"]);
+        f.settle();
+        f.fails_check("Which API?");
+        let outcome = retry_item(&f.conn, "alpha#1", &request, &NoClose).unwrap();
+        assert_eq!(outcome.action, RetryAction::CheckAgain, "{request:?}");
+        assert_eq!(f.state(1), QueueState::Pending);
+        assert_eq!(f.check_state(1), Some(CheckState::Due));
+        f.settle();
+        assert_eq!(f.check_launches().len(), 2, "although nothing changed");
+
+        // Passed, but its run is held by usage.
+        let reset = f.now.get() + Duration::days(9);
+        f.fake().refuse.insert(DEFAULT_WORKFLOW.into(), Some(reset));
+        f.passes_check();
+        assert_eq!(f.check_state(1), Some(CheckState::Passed));
+        assert_refused(&f, &f.item(1).id, &request, "queue_item_not_failed");
+    }
+}
+
 #[test]
 fn approve_starts_a_held_ticket_anyway() {
     let f = Fixture::checked(&["1"]);

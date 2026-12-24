@@ -3,10 +3,17 @@
 use super::*;
 use crate::github_deps::{DepRef, GithubDeps, IssueInfo, IssueKey, IssueState};
 use crate::queue::pools;
-use crate::queue::runkon::item::CHECK_POOL;
+use crate::queue::readiness::StoredLookup;
+use crate::queue::runkon::item::{CHECK_POOL, RUN_PHASE};
 use crate::queue::runkon::mapping::keep_edited_during_check;
+use crate::queue::runner::clear_holds;
 use crate::queue::store::Stores;
+use crate::queue::{
+    approve_item, edit_item, recheck_item, recheck_item_by_id, set_state, snapshot, RecheckOutcome,
+    RecheckRefusalReason, RecheckStatus,
+};
 use crate::waits::{ResourceWait, Wait};
+use runkon_queue::QueueHost as _;
 
 impl Fixture {
     fn newest_check(&self) -> Launch {
@@ -153,6 +160,12 @@ impl Fixture {
         self.fake()
             .refuse
             .insert(DEFAULT_WORKFLOW.into(), Some(reset));
+    }
+
+    /// Usage refuses nothing any more, and the hold of [`Self::hold_runs`] is over.
+    fn end_usage_hold(&self) {
+        self.fake().refuse.clear();
+        clear_holds(&self.conn).unwrap();
     }
 }
 
@@ -1037,4 +1050,305 @@ fn a_check_that_ended_without_a_verdict_is_made_again_when_readded() {
     f.settle();
     assert_eq!(f.check_launches().len(), 2);
     assert_eq!(f.check_state(1), Some(CheckState::Checking));
+}
+
+// ---------------------------------------------------------------------------------------
+// `queue recheck` (#4303)
+// ---------------------------------------------------------------------------------------
+
+/// `conductor queue recheck alpha#<n>`.
+fn recheck(f: &Fixture, n: usize) -> Result<RecheckOutcome> {
+    recheck_item(&f.conn, &f.config, &format!("alpha#{n}"))
+}
+
+fn stored_verdict(f: &Fixture, n: usize) -> Option<check::StoredVerdict> {
+    check::get_verdict(&f.conn, &f.item(n).ticket_id).unwrap()
+}
+
+/// The labels of what item `n` waits on, as `queue status` shows them.
+fn waits_on(f: &Fixture, n: usize) -> Vec<String> {
+    let id = f.item(n).id;
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    let entry = entries.into_iter().find(|e| e.item.id == id).unwrap();
+    entry.waiting_on.iter().map(|w| w.label()).collect()
+}
+
+/// alpha#1, `ready` with a passed check: usage holds its run.
+fn passed_and_ready() -> Fixture {
+    let f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.passes_check();
+    assert_eq!(f.state(1), QueueState::Ready);
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    f
+}
+
+/// Assert that a recheck of alpha#1 makes its check due and forgets the verdict, and that one
+/// more check runs before the ticket starts.
+#[track_caller]
+fn assert_checked_again(f: &Fixture, case: &str) {
+    let checks = f.check_launches().len();
+    let outcome = recheck(f, 1).unwrap();
+    assert_eq!(outcome.status, RecheckStatus::Due, "{case}");
+    assert_eq!(outcome.item.state, QueueState::Pending, "{case}");
+    assert_eq!(f.check_state(1), Some(CheckState::Due), "{case}");
+    assert_eq!(f.check_note(1), None, "{case}");
+    assert_eq!(stored_verdict(f, 1), None, "{case}");
+
+    f.end_usage_hold();
+    f.settle();
+    assert_eq!(f.check_launches().len(), checks + 1, "{case}");
+    assert_eq!(f.check_state(1), Some(CheckState::Checking), "{case}");
+    assert_eq!(f.runs(), 0, "{case}: started before its check ended");
+}
+
+/// The usage hold that kept the passed ticket is over by then: only the check keeps it.
+#[test]
+fn a_recheck_of_a_ready_ticket_that_passed_checks_it_before_it_starts() {
+    let f = passed_and_ready();
+    assert!(stored_verdict(&f, 1).is_some());
+    let position = f.item(1).position;
+    assert_checked_again(&f, "passed");
+    assert_eq!(f.item(1).position, position);
+    f.passes_check();
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.runs(), 1);
+}
+
+#[test]
+fn a_recheck_of_a_pending_ticket_that_passed_keeps_its_place_and_blockers() {
+    let f = Fixture::checked(&["1", "2", "3"]);
+    f.block("alpha#1", "alpha#2");
+    f.settle();
+    for _ in 0..3 {
+        f.passes_check();
+    }
+    assert_eq!(f.state(1), QueueState::Running);
+    let before = f.item(2);
+    assert_eq!(before.state, QueueState::Ready);
+    assert_eq!(before.check_state(), Some(CheckState::Passed));
+    assert_eq!(waits_on(&f, 2), ["alpha#1"]);
+
+    assert_eq!(recheck(&f, 2).unwrap().status, RecheckStatus::Due);
+    let positions = [1, 2, 3].map(|n| f.item(n).position);
+    assert!(positions.is_sorted(), "{positions:?}");
+    assert_eq!(f.item(2).position, before.position);
+    assert_eq!(f.check_state(2), Some(CheckState::Due));
+    assert_eq!(waits_on(&f, 2), ["alpha#1"]);
+
+    f.settle();
+    assert_eq!(f.check_launches().len(), 4);
+    assert_eq!(f.newest_check().item, before.id);
+    f.passes_check();
+    assert_eq!(f.state(2), QueueState::Ready);
+    assert_eq!(waits_on(&f, 2), ["alpha#1"]);
+    assert_eq!(f.runs(), 1);
+}
+
+/// One parked behind a parked blocker stays parked behind it.
+#[test]
+fn a_recheck_keeps_a_ticket_waiting_behind_a_parked_one() {
+    let f = Fixture::checked(&["1", "2"]);
+    f.block("alpha#1", "alpha#2");
+    f.settle();
+    f.fails_check("Which API?");
+    f.passes_check();
+    assert_eq!(park_kind(&f.item(2)), Some(ParkKind::Waiting));
+
+    let outcome = recheck(&f, 2).unwrap();
+    assert_eq!(outcome.status, RecheckStatus::Due);
+    assert_eq!(park_kind(&outcome.item), Some(ParkKind::Waiting));
+    f.settle();
+    assert_eq!(f.check_state(2), Some(CheckState::Checking));
+    assert_eq!(park_kind(&f.item(2)), Some(ParkKind::Waiting));
+}
+
+#[test]
+fn a_recheck_that_finds_a_passed_ticket_not_ready_holds_it() {
+    let f = passed_and_ready();
+    assert_checked_again(&f, "passed");
+    f.fails_check("Which API?");
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::NotReady));
+    assert_eq!(f.reason(1), "not ready: Which API?");
+    assert_eq!(f.notices(NOT_READY), 1);
+    f.settle();
+    assert_eq!(f.runs(), 0);
+}
+
+#[test]
+fn a_recheck_works_on_a_held_a_settling_a_failed_and_an_overridden_check() {
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.fails_check("Which API?");
+    assert_checked_again(&f, "held");
+
+    // It doesn't wait for the edits to settle.
+    let f = Fixture::checked(&["1"]);
+    f.settle();
+    f.edit_ticket("1");
+    f.passes_check();
+    assert_eq!(park_kind(&f.item(1)), Some(ParkKind::Settling));
+    assert_checked_again(&f, "settling");
+
+    let f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.finish_check(&[], "Hmm.");
+    assert_eq!(f.check_state(1), Some(CheckState::Failed));
+    assert_checked_again(&f, "failed");
+
+    let f = Fixture::checked(&["1"]);
+    f.hold_runs();
+    f.settle();
+    f.fails_check("Which API?");
+    approve_item(&f.conn, &f.config, "alpha#1", &StoredLookup).unwrap();
+    f.settle();
+    assert_eq!(f.check_state(1), Some(CheckState::Overridden));
+    assert_checked_again(&f, "overridden");
+}
+
+/// Assert that a recheck of alpha#1 under `config` is refused with `code` and leaves the item and
+/// its ticket's verdict as they were.
+#[track_caller]
+fn assert_recheck_refused(f: &Fixture, config: &Config, code: &str) -> String {
+    let before = (f.raw(1), stored_verdict(f, 1));
+    let refused = match recheck_item(&f.conn, config, "alpha#1") {
+        Err(ConductorError::QueueRecheckRefused(refused)) => refused,
+        other => panic!("not a recheck refusal: {other:?}"),
+    };
+    assert_eq!(refused.reason.code(), code);
+    assert!(refused.message.contains("alpha#1"), "{}", refused.message);
+    assert_eq!((f.raw(1), stored_verdict(f, 1)), before, "{code}");
+    refused.message
+}
+
+#[test]
+fn a_recheck_is_refused_with_its_reason_and_changes_nothing() {
+    let running = || {
+        let f = Fixture::checked(&["1"]);
+        f.settle();
+        f.passes_check();
+        assert_eq!(f.state(1), QueueState::Running);
+        f
+    };
+    let f = running();
+    let why = assert_recheck_refused(&f, &f.config, "queue_item_started");
+    assert!(why.contains("running"), "{why}");
+
+    f.run_fails(1, "boom");
+    let why = assert_recheck_refused(&f, &f.config, "queue_item_started");
+    assert!(why.contains("conductor queue retry alpha#1"), "{why}");
+
+    let f = passed_and_ready();
+    set_state(&f.conn, &f.item(1).id, QueueState::Merged, None).unwrap();
+    let why = assert_recheck_refused(&f, &f.config, "queue_item_finished");
+    assert!(why.contains("merged"), "{why}");
+
+    // Pending again after a start-over, with the worktree of its last run.
+    let f = passed_and_ready();
+    insert_test_worktree(&f.conn, "w-old", "r1", "feat-1-old", "/tmp/w-old");
+    f.edit(1, |p| p.worktree_id = Some("w-old".into()));
+    let why = assert_recheck_refused(&f, &f.config, "queue_item_started");
+    assert!(why.contains("worktree"), "{why}");
+
+    let f = Fixture::new(1);
+    let why = assert_recheck_refused(&f, &f.config, "queue_item_not_checked");
+    assert!(why.contains("--no-check"), "{why}");
+
+    let f = passed_and_ready();
+    let mut off = f.config.clone();
+    off.repos.entry("alpha".into()).or_default().queue_check = Some(false);
+    let why = assert_recheck_refused(&f, &off, "queue_check_off");
+    assert!(why.contains("queue_check = false"), "{why}");
+
+    let f = passed_and_ready();
+    edit_item(&f.conn, &f.item(1).id, |item| {
+        item.check.as_mut().unwrap().state = CheckState::Skipped;
+    })
+    .unwrap();
+    let why = assert_recheck_refused(&f, &f.config, "queue_check_skipped");
+    assert!(why.contains("skipped"), "{why}");
+}
+
+#[test]
+fn a_recheck_by_an_unknown_id_is_refused_as_not_found() {
+    let f = passed_and_ready();
+    let id = f.item(1).id;
+    f.remove(1);
+    match recheck_item_by_id(&f.conn, &f.config, &id) {
+        Err(ConductorError::QueueRecheckRefused(refused)) => {
+            assert_eq!(refused.reason, RecheckRefusalReason::NotFound)
+        }
+        other => panic!("not a recheck refusal: {other:?}"),
+    }
+}
+
+#[test]
+fn a_recheck_of_a_due_or_a_running_check_says_so_and_changes_nothing() {
+    let f = Fixture::checked(&["1", "2"]);
+    f.settle();
+    for (n, status, says) in [
+        (1, RecheckStatus::Checking, "being checked now"),
+        (2, RecheckStatus::AlreadyDue, "already due"),
+    ] {
+        let before = f.raw(n);
+        let outcome = recheck(&f, n).unwrap();
+        assert_eq!(outcome.status, status);
+        let message = outcome.message(true);
+        assert!(message.contains(says), "{message}");
+        assert_eq!(f.raw(n), before);
+    }
+    f.settle();
+    assert_eq!(f.check_launches().len(), 1);
+}
+
+#[test]
+fn a_recheck_wakes_the_runner() {
+    use crate::test_helpers::wake_count;
+    let f = passed_and_ready();
+    let before = wake_count(&f.conn);
+    recheck(&f, 1).unwrap();
+    assert!(wake_count(&f.conn) > before);
+    // One that changes nothing wakes no one.
+    let before = wake_count(&f.conn);
+    recheck(&f, 1).unwrap();
+    assert_eq!(wake_count(&f.conn), before);
+}
+
+/// A recheck that comes while the runner makes the ticket's worktree is too late.
+#[test]
+fn a_recheck_of_a_ticket_being_started_is_refused() {
+    let f = passed_and_ready();
+    let answer = Arc::new(Mutex::new(None));
+    let (told, config) = (answer.clone(), f.config.clone());
+    f.on_worktree(move |conn| {
+        let answer = recheck_item(conn, &config, "alpha#1");
+        *told.lock().unwrap() = Some(answer.map(|o| o.status));
+    });
+    f.end_usage_hold();
+    f.settle();
+    match answer.lock().unwrap().take() {
+        Some(Err(ConductorError::QueueRecheckRefused(refused))) => {
+            assert_eq!(refused.reason, RecheckRefusalReason::Started)
+        }
+        other => panic!("not a recheck refusal: {other:?}"),
+    }
+    assert_eq!(f.state(1), QueueState::Running);
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+}
+
+/// The runner claimed the ticket for its run just before the recheck was written.
+#[test]
+fn a_ticket_sent_back_to_its_check_doesnt_start_on_an_older_claim() {
+    let f = passed_and_ready();
+    f.end_usage_hold();
+    recheck(&f, 1).unwrap();
+    let run = f.host.phases().get(&RUN_PHASE.into()).unwrap();
+    let answer = f.host.prepare(&f.raw(1), run);
+    assert!(
+        matches!(answer, Err(QueueError::Transient { .. })),
+        "{answer:?}"
+    );
+    assert_eq!(f.item(1).worktree_id, None);
 }

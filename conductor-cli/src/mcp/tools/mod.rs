@@ -97,6 +97,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_approve",
     // Writes the retry; a --from-step retry reads the failed run's steps.
     "conductor_queue_retry",
+    // Makes a check due.
+    "conductor_queue_recheck",
     // Writes the being-fixed mark.
     "conductor_queue_fixing",
     // Writes the merge hold.
@@ -785,7 +787,7 @@ fn all_tools() -> Vec<Tool> {
              things, with the reason in `parked_reason`, and a sixth: its check found the ticket \
              not ready (`check.state` `held`, the questions in `check.questions`): it needs a \
              person, who answers on the ticket (it is checked again once it changes), calls \
-             conductor_queue_approve to start it anyway or conductor_queue_retry to check it \
+             conductor_queue_approve to start it anyway or conductor_queue_recheck to check it \
              again. A ticket found ready but edited while its check ran is held too, with \
              `check.settling_until` set to when the runner checks it again once its edits settle \
              (a further edit moves it): show it as settling; it needs no person (`needs_person` \
@@ -1173,7 +1175,8 @@ fn all_tools() -> Vec<Tool> {
              queued, the item itself, one that can't merge before it (a cycle), one that needs a \
              person now (retry or mark it first) and with `close_as_fixed`. An item its check held \
              as not ready (`check.state` `held`) is checked again (`check_again`, the only action \
-             it takes; `after` and `from_step` are refused). An item whose merge stopped at the \
+             it takes; `after` and `from_step` are refused); conductor_queue_recheck does the \
+             same, also for a ticket whose check passed. An item whose merge stopped at the \
              `human_review` gate a person rejected with a note (`retry` offers `fix_from_note` \
              first) is fixed from that note with `action` `fix_from_note`: the merge runs again \
              and first has an agent make the change the note asks for; refused when the \
@@ -1210,6 +1213,25 @@ fn all_tools() -> Vec<Tool> {
                     false,
                 ),
             ]),
+        ),
+        Tool::new(
+            "conductor_queue_recheck",
+            "Check a queued ticket that hasn't started again, whatever its ready check said \
+             (`check.state` `passed`, `held`, `failed` or `overridden` in \
+             `conductor_queue_status`). The stored verdict is forgotten and the check is due at \
+             once, without waiting for edits to settle; the ticket doesn't start before the check \
+             ends, and it keeps its place in the queue and its blockers. If the check finds the \
+             ticket not ready, it is held as usual. Call it after editing a ticket that passed: \
+             an edit alone only checks a held ticket again. Refused, with the reason, for a \
+             ticket that started or finished, one added without the check, one whose check was \
+             skipped, and in a repo with `queue_check = false`. When the check is already due or \
+             running, nothing changes and the answer says so. Same as `conductor queue recheck`.",
+            schema_typed(&[(
+                "ticket",
+                "string",
+                "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                true,
+            )]),
         ),
         Tool::new(
             "conductor_queue_fixing",
@@ -1999,6 +2021,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_move" => queue::tool_queue_move(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
+        "conductor_queue_recheck" => queue::tool_queue_recheck(conductor, args),
         "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),
         "conductor_queue_hold" => queue::tool_queue_hold(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),

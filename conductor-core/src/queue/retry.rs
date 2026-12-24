@@ -9,7 +9,8 @@
 //!
 //! An item its check held as not ready (#3872) is retried by checking it again
 //! ([`RetryAction::CheckAgain`]): its stored verdict is forgotten and the runner runs the check
-//! once more. (`queue approve` starts it anyway instead.)
+//! once more. (`queue approve` starts it anyway instead.) `queue recheck` ([`super::recheck`]) does
+//! the same, also to a ticket that passed.
 //!
 //! An item whose merge stopped at a `human_review` gate a person rejected with a note (#4251) can
 //! be retried by fixing the PR from that note ([`RetryAction::FixFromNote`]): the merge runs
@@ -23,7 +24,7 @@
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::check::CheckState;
+use super::check;
 use super::parking::{park_kind, ParkKind};
 use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
@@ -211,17 +212,16 @@ impl RetryRequest {
     }
 }
 
-/// Declares [`RetryRefusalReason`] with each reason's code, so that
-/// [`RetryRefusalReason::ALL`] can't miss one.
+/// Declares an enum of refusal reasons with each reason's code, so that its `ALL` can't miss one.
 macro_rules! refusal_reasons {
-    ($($(#[$doc:meta])* $reason:ident => $code:literal,)+) => {
-        /// Why a retry was refused.
+    ($(#[$about:meta])* $name:ident { $($(#[$doc:meta])* $reason:ident => $code:literal,)+ }) => {
+        $(#[$about])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum RetryRefusalReason {
+        pub enum $name {
             $($(#[$doc])* $reason,)+
         }
 
-        impl RetryRefusalReason {
+        impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$reason),+];
 
             /// Stable code for API clients.
@@ -233,19 +233,23 @@ macro_rules! refusal_reasons {
         }
     };
 }
+pub(super) use refusal_reasons;
 
 refusal_reasons! {
-    /// No queue item has the ID.
-    NotFound => "queue_item_not_found",
-    /// The item is in another state than failed (or already fixed).
-    NotFailed => "queue_item_not_failed",
-    /// The item waits behind another one.
-    Waiting => "queue_item_waiting",
-    NeedsSignOff => "queue_item_needs_sign_off",
-    /// The action or step doesn't apply to the item, or its run can't be resumed.
-    Unavailable => "queue_retry_unavailable",
-    /// Someone else moved the item between the read and the write.
-    Changed => "queue_item_changed",
+    /// Why a retry was refused.
+    RetryRefusalReason {
+        /// No queue item has the ID.
+        NotFound => "queue_item_not_found",
+        /// The item is in another state than failed (or already fixed).
+        NotFailed => "queue_item_not_failed",
+        /// The item waits behind another one.
+        Waiting => "queue_item_waiting",
+        NeedsSignOff => "queue_item_needs_sign_off",
+        /// The action or step doesn't apply to the item, or its run can't be resumed.
+        Unavailable => "queue_retry_unavailable",
+        /// Someone else moved the item between the read and the write.
+        Changed => "queue_item_changed",
+    }
 }
 
 /// Closes a ticket's GitHub issue for [`RetryAction::CloseAsFixed`]. A trait so tests close
@@ -371,16 +375,21 @@ impl RetryOutcome {
                 self.unparked.join(", ")
             ));
         }
-        match picks_up {
-            Some(what) if runner_running => out.push_str(&format!(
-                " The queue runner picks {what} up at its next poll."
-            )),
-            Some(_) => out.push_str(
-                " The queue runner isn't running; start it on the Mac with `conductor queue run`.",
-            ),
-            None => {}
+        if let Some(what) = picks_up {
+            out.push_str(&picked_up(what, runner_running));
         }
         out
+    }
+}
+
+/// The sentence, with a leading space, that says when the runner picks `what` up, or that there is
+/// no runner.
+pub(super) fn picked_up(what: &str, runner_running: bool) -> String {
+    if runner_running {
+        format!(" The queue runner picks {what} up at its next poll.")
+    } else {
+        " The queue runner isn't running; start it on the Mac with `conductor queue run`."
+            .to_string()
     }
 }
 
@@ -777,10 +786,10 @@ pub(super) fn choose_action(
         return match request {
             RetryRequest::Default | RetryRequest::CheckAgain => Ok((RetryAction::CheckAgain, None)),
             _ => Err(unavailable(format!(
-                "{label} wasn't started: its check found the ticket not ready. Retrying it only \
-                 checks it again (`conductor queue retry {label}`); edit or comment on the ticket \
-                 to answer its questions, or run `conductor queue approve {label}` to start it \
-                 anyway"
+                "{label} wasn't started: its check found the ticket not ready. It can only \
+                 be checked again (`conductor queue recheck {label}`); edit or comment on the \
+                 ticket to answer its questions, or run `conductor queue approve {label}` to \
+                 start it anyway"
             ))),
         };
     }
@@ -866,14 +875,7 @@ pub(super) fn apply_action(item: &mut QueueItem, action: RetryAction, step: Opti
         }
         // `already_fixed` stays: it is the closed item's record of why.
         RetryAction::CloseAsFixed => item.state = QueueState::Closed,
-        RetryAction::CheckAgain => {
-            item.state = QueueState::Pending;
-            if let Some(check) = &mut item.check {
-                check.state = CheckState::Due;
-                check.run_id = None;
-                check.note = None;
-            }
-        }
+        RetryAction::CheckAgain => check::make_due(item),
     }
     clear_park(item);
 }

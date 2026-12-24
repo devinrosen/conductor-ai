@@ -1,0 +1,9 @@
+{
+  "body": {
+    "item_id": "<item alpha#1>",
+    "message": "Nothing changed: alpha#1's check is already due, and it doesn't start before the check ends. The queue runner picks it up at its next poll.",
+    "runner_running": true,
+    "status": "already_due"
+  },
+  "status": 200
+}
