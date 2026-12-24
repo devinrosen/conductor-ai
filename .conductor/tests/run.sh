@@ -88,6 +88,9 @@ unset RUNKON_SCRIPT_EXTENSIONS
 # verify.wf runs verify.sh per stage with these set (#4115, VERIFY_DEFER #4117); inside verify's
 # test stage they would make every verify.sh case run one stage only.
 unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
+# acceptance-checks.sh's own env: it runs this suite as one of the checks, and MERGED_FROM would
+# widen the change of the tests' scratch repos (#4364).
+unset PART MERGED_FROM EVIDENCE
 if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi

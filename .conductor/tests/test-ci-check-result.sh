@@ -7,6 +7,9 @@ source "$(dirname "$0")/lib.sh"
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   runs.json   what `gh api repos/o/r/commits/<sha>/check-runs?...` prints
 #   job.json    what `gh api repos/o/r/actions/jobs/<id>` prints
+#   actions.json, jobs-<run>.json, arts-<run>.json
+#               for --report: the commit's workflow runs, a run's jobs and its artifacts
+#   dl/<name>/  the files of the artifact <name>, copied by `gh run download`
 #   fail.all    every call fails with an HTTP 401 error
 #   calls       written: one line per call
 # Any other call fails loudly, so a test can't reach the network.
@@ -21,6 +24,12 @@ case "$1 $2" in
   "repo view") echo "o/r"; exit 0 ;;
   "api repos/o/r/commits/"*) cat "$d/runs.json"; exit 0 ;;
   "api repos/o/r/actions/jobs/"*) cat "$d/job.json"; exit 0 ;;
+  "api repos/o/r/actions/runs?head_sha="*) cat "$d/actions.json"; exit 0 ;;
+  "api repos/o/r/actions/runs/"*/artifacts\?*) id="${2#repos/o/r/actions/runs/}"; cat "$d/arts-${id%%/*}.json"; exit 0 ;;
+  "api --paginate") id="${3#repos/o/r/actions/runs/}"; cat "$d/jobs-${id%%/*}.json"; exit 0 ;;
+  "run download")
+    [ "$4 $5 $6 $8" = "-R o/r -n -D" ] && [ -d "$d/dl/$7" ] || { echo "gh stub: no artifact" >&2; exit 1; }
+    cp "$d/dl/$7/"* "$9/"; exit 0 ;;
 esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
@@ -166,6 +175,142 @@ new_case
 run_ccr "not-a-sha" "Pipeline Scripts"
 assert_exit 2
 run_ccr "$SHA"
+assert_exit 2
+
+# --- The report (#4364) ----------------------------------------------------------------------
+
+# actions STATUS... — one run per status, of workflow 1, 2, …, with ids 101, 102, …, started at 10:00.
+actions() {
+  local n=0 st all='[]'
+  for st in "$@"; do
+    n=$((n + 1))
+    all=$(jq -c --argjson n "$n" --arg s "$st" '. + [{id: (100 + $n), workflow_id: $n, name: "CI \($n)", status: $s,
+      html_url: "https://ci/\($n)", run_started_at: "2026-01-01T10:00:00Z"}]' <<< "$all")
+    echo '{"jobs":[]}' > "$stub/jobs-$((100 + n)).json"
+    echo '{"artifacts":[]}' > "$stub/arts-$((100 + n)).json"
+  done
+  jq -c '{workflow_runs: .}' <<< "$all" > "$stub/actions.json"
+}
+# job RUN NAME STATUS STEPS_JSON — add a job to run RUN. Each step is [name, conclusion].
+job() {
+  jq -c --arg n "$2" --arg s "$3" --argjson st "$4" '.jobs += [{name: $n, status: $s, html_url: "https://ci/job/\($n)",
+    steps: ($st | map({name: .[0], conclusion: .[1]}))}]' "$stub/jobs-$1.json" > "$stub/tmp" && mv "$stub/tmp" "$stub/jobs-$1.json"
+}
+artifact() { # RUN NAME CREATED_AT
+  jq -c --arg n "$2" --arg c "$3" '.artifacts += [{id: 1, name: $n, expired: false, created_at: $c}]' \
+    "$stub/arts-$1.json" > "$stub/tmp" && mv "$stub/tmp" "$stub/arts-$1.json"
+}
+lists() { # PASSED FAILED
+  mkdir -p "$stub/dl/passed-tests"
+  printf '%s' "$1" > "$stub/dl/passed-tests/passed-tests.txt"
+  printf '%s' "$2" > "$stub/dl/passed-tests/failed-tests.txt"
+}
+run_report() {
+  REPORT_DIR=$(mktemp -d "$TEST_TMP/report.XXXXXX")
+  run_ccr --report "$SHA" --dir "$REPORT_DIR"
+}
+report_jq() {
+  jq -e "$1" "$REPORT_DIR/report.json" > /dev/null 2>&1 \
+    || fail "report check failed: $1; report: $(cat "$REPORT_DIR/report.json" 2>/dev/null)"
+}
+
+case_begin "--report: a ran: step passes, is skipped with its check, fails with it, or is still to come"
+new_case
+actions in_progress
+job 101 A completed '[["Run fmt","success"],["ran: passed","success"],["Run x","skipped"],["ran: skipped","skipped"]]'
+job 101 B completed '[["Run y","failure"],["ran: failed","skipped"],["ran: failed too","skipped"],["Run z","skipped"],["ran: after a failure","skipped"]]'
+job 101 C in_progress '[["Run w",null],["ran: to come",null]]'
+job 101 D completed '[["Run v","timed_out"],["ran: timed out","skipped"],["Run u","cancelled"],["ran: cancelled","skipped"]]'
+job 101 E queued '[]'
+run_report
+assert_exit 0
+report_jq '.complete == false and .runs == 1'
+report_jq '.checks | map_values(.result) == {"passed": "pass", "skipped": "not_run", "failed": "fail", "failed too": "fail",
+  "after a failure": "not_run", "to come": "pending", "timed out": "fail", "cancelled": "not_run"}'
+report_jq '.checks.passed | .job == "A" and .url == "https://ci/job/A"'
+report_jq '.tests.result == "pending"'
+
+case_begin "--report: a name in several jobs is fail, then pass, then pending, then not run"
+new_case
+actions completed completed
+job 101 A completed '[["c","skipped"],["ran: one","skipped"],["d","success"],["ran: two","success"]]'
+job 102 B completed '[["c","success"],["ran: one","success"],["d","failure"],["ran: two","skipped"]]'
+run_report
+assert_exit 0
+report_jq '.complete and .checks.one.result == "pass" and .checks.two.result == "fail"'
+
+case_begin "--report: only the newest run of a workflow counts"
+new_case
+actions completed completed
+jq -c '.workflow_runs[].workflow_id = 1' "$stub/actions.json" > "$stub/tmp" && mv "$stub/tmp" "$stub/actions.json"
+job 101 A completed '[["c","success"],["ran: one","success"]]'
+job 102 A completed '[["c","failure"],["ran: one","skipped"]]'
+run_report
+report_jq '.runs == 1 and .checks.one.result == "fail"'
+
+case_begin "--report: the test lists and the base commit are read from the artifacts"
+new_case
+actions completed
+artifact 101 passed-tests 2026-01-01T10:05:00Z
+artifact 101 ci-base 2026-01-01T10:01:00Z
+lists $'core m::one\ncore::cli runs it\n' ""
+mkdir -p "$stub/dl/ci-base"
+echo "$SHA" > "$stub/dl/ci-base/ci-base"
+run_report
+assert_exit 0
+report_jq ".base == \"$SHA\" and .tests.result == \"pass\" and .tests.url == \"https://ci/1\""
+assert_eq "core m::one core::cli runs it" "$(paste -sd ' ' - < "$(jq -r .tests.passed_file "$REPORT_DIR/report.json")")" "passed tests"
+assert_eq "" "$(cat "$(jq -r .tests.failed_file "$REPORT_DIR/report.json")")" "failed tests"
+
+case_begin "--report: empty lists are valid; a bad line or a missing file is unreadable"
+new_case
+actions completed
+artifact 101 passed-tests 2026-01-01T10:05:00Z
+lists "" ""
+run_report
+report_jq '.tests.result == "pass"'
+lists $'core m::one\n<html>\n' ""
+run_report
+assert_exit 0
+report_jq '.tests.result == "unreadable" and .tests.passed_file == null'
+rm "$stub/dl/passed-tests/failed-tests.txt"
+run_report
+report_jq '.tests.result == "unreadable"'
+rm -r "$stub/dl"
+run_report
+assert_exit 0
+report_jq '.tests.result == "unreadable"'
+
+case_begin "--report: no artifact is missing once the run ended; an earlier attempt's is pending until then"
+new_case
+actions completed
+run_report
+report_jq '.tests.result == "missing"'
+actions in_progress
+artifact 101 passed-tests 2026-01-01T09:00:00Z
+lists "" ""
+run_report
+report_jq '.tests.result == "pending"'
+
+case_begin "--report: no run on the commit is not complete"
+new_case
+actions
+run_report
+assert_exit 0
+report_jq '.runs == 0 and .complete == false and .checks == {}'
+
+case_begin "--report: a gh failure, an unreadable answer and bad usage exit 2"
+new_case
+: > "$stub/fail.all"
+run_report
+assert_exit 2
+rm "$stub/fail.all"
+echo '<html>' > "$stub/actions.json"
+run_report
+assert_exit 2
+run_ccr --report 0123456 --dir "$TEST_TMP"
+assert_exit 2
+run_ccr --report "$SHA"
 assert_exit 2
 
 finish

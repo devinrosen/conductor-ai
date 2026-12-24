@@ -685,7 +685,7 @@ verify-device = "simulator"
 - **Runs outside the queue take no place here,** also when `conductor queue pool assign` gives them a
   pool: that one is for their agent steps
   ([docs/queue.md](../docs/queue.md#which-workflows-use-which-pool)). Neither does the
-  `verify-acceptance` agent of a merge, which runs suites itself. For those, let the script take the
+  `verify-acceptance` agent of a merge, when it runs a single test for a criterion. For those, let the script take the
   place itself (below).
 - A `pipeline.toml` with only a `[resources]` table (no `base`) is allowed.
 - It needs conductor 0.35.0 or later: older binaries refuse a `pipeline.toml` with a `[resources]`
@@ -732,6 +732,11 @@ The base's steps that wait for CI checks take a place in the `external` pool, wh
   `external`), not in the `.wf` files, so that a repo's `[resources]` can still win. An older
   conductor takes no such place,
   and no `min_conductor` raise is needed.
+- **No default place:** `acceptance-checks` and `fixed-checks`, which run the checks before the
+  acceptance verification ([What CI already ran](#what-ci-already-ran)), because they can wait for
+  CI. The device checks they leave run in `merged-suites` and `fixed-suites`, which start only when
+  one is left. So a repo with a simulator sets `merged-suites = "simulator"` and
+  `fixed-suites = "simulator"`, and no other check holds the simulator.
 - **Checks.** `conductor workflow validate` warns only about the repo's own `[resources]` names: a
   repo without those steps gets no warning for the defaults.
 
@@ -1843,25 +1848,21 @@ repo with entries has to upgrade: after a base merge `merged-suites` fails the r
 A merge of the base can bring in a test from another PR that fails against this one, with
 neither PR wrong on its own. A review of the merged head finds nothing to fix, so verify never
 runs, and the failure used to surface only in `verify-acceptance`. So `verify-and-merge` runs
-the matching suites on the merged head itself (#3980, `merged-suites.sh`):
+the matching suites on the merged head itself (#3980):
 
-- **When.** Whenever the branch holds a merge of its base, before the acceptance criteria are
-  checked: the merge at the start (`base_merged`, an earlier run's merge, the merge with accepted
-  findings, and the merge an agent resolves after a conflict), again on the fixed head before the
-  second verification after a fix, and after `merge-prepared`'s `sync-base` clean merge that
-  follows the merge gate (`merged-base-suites`, before `verify` and the squash-merge, #4216).
-  A later run on the same branch runs them again; a branch with no base merge runs nothing here.
+- **Before the acceptance criteria,** `acceptance-checks.sh` runs them with every other check, with
+  or without a base merge ([What CI already ran](#what-ci-already-ran), #4364).
+- **After the merge gate and after a resolved conflict,** `merged-suites.sh` runs them alone:
+  `merged-base-suites`, after `merge-prepared`'s `sync-base` clean merge and before `verify` and the
+  squash-merge (#4216), and `resolved-suites`. The rest of this list is about that script.
 - **What matches.** A suite runs when the PR's own diff touches its `paths`, **or** when the
   merge brought in changes under them: the diff to the merged head from the head before the
   branch's first base merge (check-pr-ready's `merged_from`, read from the history) or from the
   prepared head (sync-base's `synced_from`). The globs and check
   names are verify's (`conductor pipeline verify-plan --paths`). When a listing fails, every
   suite runs. An entry that doesn't match is named as skipped in the step's context.
-- **A failure** names the failing tests (the `Failing tests:` line above). Before the criteria,
-  `verify-acceptance` is skipped and the failure is posted on the PR as a failed verification:
-  with `auto_fix` on the run makes its one fix attempt ([One fix after a failed
-  verification](../docs/workflow/verify-and-merge.md)), and it stops when `auto_fix` is off or
-  the attempt fails. After `merge-prepared`'s base merge it ends with `prepare_again`
+- **A failure** names the failing tests (the `Failing tests:` line above).
+  After `merge-prepared`'s base merge it ends with `prepare_again`
   (`failed_after_base`), with no fix attempt there: the PR is prepared again. A config error
   fails the step.
 - **A dirty worktree** stops the run before any suite runs. The refusal lists the files (up to
@@ -1870,17 +1871,92 @@ the matching suites on the merged head itself (#3980, `merged-suites.sh`):
   push-base-merge, acceptance-fix, post-verification (an error, not a stop) and the release
   checks. Nothing is deleted for you; the
   agent briefs with `can_commit: true` tell the agent to leave the worktree clean.
-- **A pass** goes to `verify-acceptance`: on the same head it records each suite as a passed
-  check (`passed on <sha> after the base merge`) and doesn't run it again; on any other head it
-  runs every check the recipe requires.
 - **Time.** The step blocks the run while the suites run, `repeat` times each. Its `timeout` is
   5400 seconds; a repo whose suites take longer raises it in its copy of the workflow. A step that
   times out fails the run.
 
+#### What CI already ran
+
+Before `verify-acceptance`, a script runs every check of `verify.toml` that the PR needs, and the
+agent gets the results instead of running suites itself (#4364). The step is `acceptance-checks` in
+`prepare-merge`, and `fixed-checks` after a fix. It needs conductor 0.44.0 or later.
+With an older one that has `pipeline verify` (0.38.0), the step runs that instead, with a warning:
+every stage in one go, the device stage too, with nothing skipped and without the files a base merge
+brought in.
+
+- **Which checks.** Verify's own, with verify's names, readers and limits, for the PR's paths and
+  those a base merge brought in. `conductor pipeline acceptance-checks` decides and runs them. The
+  first failing stage ends it.
+- **What it skips.** Only a check that passed on exactly this commit: one that verify recorded in
+  the PR body ([below](#skipping-a-repeated-suite-at-merge-the-verified-sha)), or one that CI
+  reports. A new commit or a base merge makes verify's record worthless. When a base merge widened
+  what a check covers, a verify pass with the narrower scope doesn't count either.
+- **PRs from forks** skip nothing: a fork can edit the PR body and its workflows. The same holds when
+  the PR can't be read.
+- **Device checks** (the `device` stage) run in a step of their own, `merged-suites` (`fixed-suites`
+  after a fix), which starts only when one is left
+  ([A pool for a script step](#a-pool-for-a-script-step-resources)).
+- **A failure** starts no agent. It is posted on the PR as a failed verification that names the
+  failing tests. With `auto_fix` on, the run makes its one fix attempt ([One fix after a failed
+  verification](../docs/workflow/verify-and-merge.md#one-fix-after-a-failed-verification));
+  otherwise it stops.
+- **The report** in the PR comment and in the agent's brief lists each check with its result, its
+  commit and why it ran or was skipped.
+- **Without `.conductor/verify.toml`** the step does nothing, and the agent follows the recipe as
+  before.
+- **A release run** skips nothing: no release workflow uses this step.
+
+**Telling the pipeline what CI ran.** A repo's workflows report it with two conventions. Without
+them, whatever verify didn't pass on this commit runs on the machine.
+
+1. **`ran:` steps.** Right after the step that runs a check, add a step named `ran: <check>`, where
+   `<check>` is the name verify gives it (`cargo fmt`, `cargo clippy -p <crate>`,
+   `conductor workflow validate`, `pipeline script tests`, a command's name in command mode,
+   `test_when: <name>`):
+
+   ```yaml
+   - run: cargo fmt --all --check
+     if: needs.changes.outputs.rust == 'true'
+   - name: "ran: cargo fmt"
+     if: needs.changes.outputs.rust == 'true'
+     run: echo "ran on this commit"
+   ```
+
+   Quote the name, give the step the same `if:` as the check, and never `continue-on-error`. Several
+   `ran:` steps may follow one check. A `ran:` step that succeeded is a pass. When it didn't run
+   because the check before it failed, the check failed. When it is skipped, renamed or missing, the
+   check runs on the machine. Only name a check the job really runs: nothing in the base can tell.
+2. **The `passed-tests` artifact,** for `cargo nextest` checks: `passed-tests.txt` and
+   `failed-tests.txt`, one `<nextest binary ID> <test name>` per line. The machine lists its own
+   tests and runs only those CI didn't pass, so a test that only this platform compiles still runs.
+   A selected test in the failed list fails the check. An unreadable list proves nothing, and every
+   test runs. conductor-ai makes the lists from nextest's JUnit output with
+   `scripts/passed-tests.py`.
+3. **The `ci-base` artifact,** optional: a file `ci-base` with the base commit CI merged the head
+   with. The report names it.
+
+**The wait.** When a check left to run has a `ran:` step or a test list in the checkout's workflows,
+the step waits until CI has its result, at most 30 minutes (5 when the commit has no run at all),
+and then runs the rest itself. It waits for nothing else, and `merged-suites` never waits.
+
+**What to remove from a `verify-recipe.md`.** An old recipe keeps working: the brief overrides its
+suite instructions. To clean it up:
+
+1. First move each suite that only the recipe names into `verify.toml` (`[commands]` or
+   `[[test_when]]`). Otherwise nothing runs it: the agent only names it in its summary.
+2. Then remove the suites to run, the instructions for reading their result from CI
+   (`ci-check-result.sh`), and the `verified-sha.sh` calls.
+3. Keep how to build the branch, how to exercise it, the data rules, and single tests that show a
+   criterion.
+
+**Overrides.** An override of `merged-suites.sh` no longer affects `prepare-merge` or
+`reverify-acceptance-fix`: their steps run `acceptance-checks.sh`. It still applies to
+`merged-base-suites` and `resolved-suites`.
+
 #### Skipping a repeated suite at merge: the verified SHA
 
-A merge recipe that runs an expensive suite verify already ran (a `[[test_when]]` UI suite, say)
-can skip it when verify ran it on the very commit being merged (#4022).
+`acceptance-checks` skips a check that verify ran on the very commit being merged. This is the
+record it reads, and the helper a recipe or script can use itself (#4022).
 
 - **What verify records.** `verify.sh`'s structured output has `tested_sha`: the HEAD it ran on,
   when the tracked files were clean at the start (untracked files don't count) and HEAD hadn't
@@ -1910,14 +1986,15 @@ can skip it when verify ran it on the very commit being merged (#4022).
   and the merge commit never equals the recorded SHA.
 - **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`. A repo
   that pins the base has no copy under `.conductor/scripts/`: the script is in the base cache.
-  `verify-and-merge` gives `verify-acceptance` its full path (`merged-suites`'
-  `verified_sha_script`), so a `verify-recipe.md` just names `verified-sha.sh`. Run from this
+  In a repo without `.conductor/verify.toml`, `verify-and-merge` gives `verify-acceptance` its full
+  path (`acceptance-checks`' `verified_sha_script`), so a `verify-recipe.md` just names
+  `verified-sha.sh`. Run from this
   repository, or a repo with its own copy:
 
   ```bash
   .conductor/scripts/verified-sha.sh --pr "$PR_NUMBER" --head "$(git rev-parse HEAD)" \
     --check "test_when: ui-tests"
-  # {"verified_sha":"0123…","head":"0123…","match":true,"checks":{"test_when: ui-tests":true},"skip":true}
+  # {"verified_sha":"0123…","head":"0123…","match":true,"trusted":true,"passed":["test_when: ui-tests"],"checks":{"test_when: ui-tests":true},"skip":true}
   ```
 
   `--pr N` reads the body, `headRefOid` and `isCrossRepository` with gh, `--body-file F` (`-`: stdin) reads a saved

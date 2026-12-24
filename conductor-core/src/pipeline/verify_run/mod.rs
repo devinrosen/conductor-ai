@@ -68,9 +68,17 @@
 //! `--stage test` (or `device`) on its own after a failed `build` record for the same commit
 //! records them as skipped, `not run: cargo build failed` (or `not run: test targets don't
 //! compile`), as verify.sh did.
+//!
+//! The acceptance checks (#4364): `conductor pipeline acceptance-checks` ([`acceptance`]) runs
+//! the same checks before the acceptance verification. Each check first passes a gate
+//! ([`gate`]) that takes its result from what already ran on this commit ([`evidence`]) instead
+//! of running it. Here the gate is absent, and every check runs.
 
+pub mod acceptance;
+pub mod evidence;
 pub mod exec;
 pub mod flaky;
+mod gate;
 pub mod memo;
 mod progress;
 pub mod readers;
@@ -78,6 +86,7 @@ pub mod result;
 pub mod schema;
 pub mod script_select;
 pub mod store;
+pub mod test_list;
 pub mod tripwire;
 
 use crate::queue::runkon::item::DEFAULT_COMPUTE_PLACES;
@@ -88,6 +97,7 @@ use std::time::Instant;
 use serde_json::value::RawValue;
 
 use self::exec::{Capture, Ended, Spec};
+use self::gate::{Gate, Gated, GatedTests};
 use self::progress::Reporter;
 use self::result::{Common, Recorder, StageStatus, VerifyResult};
 use self::store::{Got, Store};
@@ -344,6 +354,7 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
         build_failed: None,
         validate_status: None,
         cancelled: false,
+        gate: None,
     };
     let store = Store::open(&opts.repo);
     if matches!(opts.stage, Some(Stage::Test | Stage::Device)) {
@@ -424,26 +435,9 @@ fn run_verify_with(opts: &VerifyOptions, progress: Reporter) -> VerifyOutcome {
             run.defer_device(&mut rec, &memo::defer_note(passed_on.as_deref()));
             deferred = true;
         } else {
-            let before = match tripwire::real_schema_versions() {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    eprintln!(
-                        "WARNING: could not read the schema versions of {} ({e}); the schema tripwire is off",
-                        tripwire::real_db_path().display()
-                    );
-                    None
-                }
-            };
-            run.stage(stage, &mut rec);
+            run.guarded_stage(stage, &mut rec);
             if run.cancelled {
                 return VerifyOutcome::Cancelled;
-            }
-            if let Some(before) = before {
-                if let Some((summary, detail)) =
-                    tripwire::compare(&before, tripwire::real_schema_versions())
-                {
-                    rec.fail(tripwire::CHECK_NAME, &summary, 0, &detail, &[]);
-                }
             }
         }
         let status = StageStatus {
@@ -730,6 +724,8 @@ struct Run<'a> {
     /// The status of `conductor workflow validate`, when known.
     validate_status: Option<String>,
     cancelled: bool,
+    /// The acceptance checks' evidence (#4364); `None` in verify, where every check runs.
+    gate: Option<Gate>,
 }
 
 impl Run<'_> {
@@ -800,6 +796,31 @@ impl Run<'_> {
         self.exec(&spec)
     }
 
+    /// [`Run::stage`] between two reads of the real database's schema ([`tripwire`]).
+    fn guarded_stage(&mut self, stage: Stage, rec: &mut Recorder) {
+        let before = match tripwire::real_schema_versions() {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!(
+                    "WARNING: could not read the schema versions of {} ({e}); the schema tripwire is off",
+                    tripwire::real_db_path().display()
+                );
+                None
+            }
+        };
+        self.stage(stage, rec);
+        if self.cancelled {
+            return;
+        }
+        if let Some(before) = before {
+            if let Some((summary, detail)) =
+                tripwire::compare(&before, tripwire::real_schema_versions())
+            {
+                rec.fail(tripwire::CHECK_NAME, &summary, 0, &detail, &[]);
+            }
+        }
+    }
+
     fn stage(&mut self, stage: Stage, rec: &mut Recorder) {
         match stage {
             Stage::Lint => self.lint(rec),
@@ -822,6 +843,23 @@ impl Run<'_> {
                     }
                 }
             }
+            return;
+        }
+        self.fmt(rec);
+        if self.cancelled {
+            return;
+        }
+        // A [path_tests] crate runs filtered tests only, no clippy (#4204).
+        for krate in self.plan.clippy_crates() {
+            self.clippy(rec, &krate);
+            if self.cancelled {
+                return;
+            }
+        }
+    }
+
+    fn fmt(&mut self, rec: &mut Recorder) {
+        if self.gate(rec, "cargo fmt") != Gated::Run {
             return;
         }
         // fmt-fix runs just before verify, so a failure here means rustfmt itself couldn't
@@ -849,31 +887,34 @@ impl Run<'_> {
                 &[],
             );
         }
-        // A [path_tests] crate runs filtered tests only, no clippy (#4204).
-        for krate in self.plan.clippy_crates() {
-            let name = format!("cargo clippy -p {krate}");
-            self.begin(&name);
-            let log = self.log("clippy");
-            let mut a = args(&["clippy", "-p", &krate, "--all-targets"]);
-            a.extend(self.cfg.clippy_args.iter().cloned());
-            a.extend(args(&["--", "-D", "warnings"]));
-            let t0 = Instant::now();
-            let ended = self.cargo(&a, &log, &[]);
-            if self.cancelled {
-                return;
-            }
-            let secs = t0.elapsed().as_secs();
-            if ended.success() {
-                rec.pass(&name, "no warnings", secs);
-            } else {
-                rec.fail(
-                    &name,
-                    &timed_out_or(&ended, "clippy reported errors"),
-                    secs,
-                    &readers::first_errors(&log),
-                    &readers::error_sig(&log),
-                );
-            }
+    }
+
+    fn clippy(&mut self, rec: &mut Recorder, krate: &str) {
+        let name = format!("cargo clippy -p {krate}");
+        if self.gate(rec, &name) != Gated::Run {
+            return;
+        }
+        self.begin(&name);
+        let log = self.log("clippy");
+        let mut a = args(&["clippy", "-p", krate, "--all-targets"]);
+        a.extend(self.cfg.clippy_args.iter().cloned());
+        a.extend(args(&["--", "-D", "warnings"]));
+        let t0 = Instant::now();
+        let ended = self.cargo(&a, &log, &[]);
+        if self.cancelled {
+            return;
+        }
+        let secs = t0.elapsed().as_secs();
+        if ended.success() {
+            rec.pass(&name, "no warnings", secs);
+        } else {
+            rec.fail(
+                &name,
+                &timed_out_or(&ended, "clippy reported errors"),
+                secs,
+                &readers::first_errors(&log),
+                &readers::error_sig(&log),
+            );
         }
     }
 
@@ -949,6 +990,14 @@ impl Run<'_> {
         if self.build_failed.is_some() {
             rec.skip(name, self.not_run());
             return;
+        }
+        match self.gate(rec, name) {
+            Gated::Run => {}
+            Gated::Pass => return,
+            Gated::Fail => {
+                self.build_failed = Some(name);
+                return;
+            }
         }
         self.begin(name);
         let log = self.log(log_name);
@@ -1038,6 +1087,9 @@ impl Run<'_> {
         }
         if self.build_failed.is_some() {
             rec.skip(NAME, self.not_run());
+            return;
+        }
+        if self.gate(rec, NAME) != Gated::Run {
             return;
         }
         // Clear leftovers from earlier runs first, so only this change's are reported.
@@ -1131,6 +1183,18 @@ impl Run<'_> {
             rec.skip(NAME, self.not_run());
             self.validate_status = Some("skipped".to_string());
             return;
+        }
+        match self.gate(rec, NAME) {
+            Gated::Run => {}
+            decided => {
+                let status = if decided == Gated::Pass {
+                    "pass"
+                } else {
+                    "fail"
+                };
+                self.validate_status = Some(status.to_string());
+                return;
+            }
         }
         self.begin(NAME);
         let log = self.log("validate");
@@ -1233,12 +1297,29 @@ impl Run<'_> {
             // The name stays `cargo nextest -p <crate>`: stages, the summary merge and the
             // build-failed skips key on it. The filter goes in the summary (#4204).
             let name = format!("cargo nextest -p {krate}");
+            let filter = self.plan.filter_for(&krate).map(str::to_string);
+            let gated = self.gate_tests(rec, &name, &krate, filter.as_deref());
+            if self.cancelled {
+                return passed;
+            }
+            let (rest, rest_note) = match gated {
+                GatedTests::Run { rest, note } => (rest, note),
+                GatedTests::Pass => {
+                    passed.push(krate);
+                    continue;
+                }
+                GatedTests::Fail => continue,
+            };
             self.begin(&name);
             let log = self.log("nextest");
-            let filter = self.plan.filter_for(&krate).map(str::to_string);
+            // The crate's own filter, AND-ed with the tests CI hasn't run (#4364).
+            let selected = match (&filter, &rest) {
+                (Some(f), Some(r)) => Some(format!("({f}) & ({r})")),
+                (f, r) => f.clone().or_else(|| r.clone()),
+            };
             let a = nextest_args(
                 &krate,
-                filter.as_deref(),
+                selected.as_deref(),
                 self.cfg.workspace_features_args(),
                 false,
             );
@@ -1255,6 +1336,9 @@ impl Run<'_> {
                 rec.leaky
                     .extend(leaks.iter().map(|t| format!("{name}: {t}")));
             }
+            if let (Some(note), false) = (&rest_note, summary.is_empty()) {
+                summary.push_str(&format!(" ({note})"));
+            }
             if ended.success() {
                 let s = if summary.is_empty() {
                     "passed"
@@ -1266,6 +1350,7 @@ impl Run<'_> {
                 continue;
             }
             let all = readers::nextest_failing(&log);
+            self.failing(&name, &all);
             let failing = readers::failing_for_detail(&all);
             if let Some(f) = filter
                 .as_deref()
@@ -1376,7 +1461,7 @@ impl Run<'_> {
             );
             return;
         }
-        if total == 0 {
+        if total == 0 || self.gate(rec, NAME) != Gated::Run {
             return;
         }
         self.begin(NAME);
@@ -1447,6 +1532,7 @@ impl Run<'_> {
                 secs,
             );
         } else {
+            self.failing(NAME, &fail_names);
             let n = fail_names.iter().filter(|l| !l.is_empty()).count();
             rec.fail(
                 NAME,
@@ -1481,6 +1567,9 @@ impl Run<'_> {
                 rec.skip(NAME, "not run: conductor workflow validate failed");
                 return;
             }
+        }
+        if self.gate(rec, NAME) != Gated::Run {
+            return;
         }
         let script = match smoke_script(&self.opts.repo) {
             Ok(p) => p,
@@ -1598,6 +1687,7 @@ impl Run<'_> {
             .iter()
             .map(|e| jq_text(e.get("workflow").unwrap_or(&serde_json::Value::Null)))
             .collect();
+        self.failing(NAME, &items);
         rec.fail(NAME, &counts, secs, &detail, &items);
     }
 
@@ -1609,6 +1699,9 @@ impl Run<'_> {
         }
         if !self.opts.repo.join(".conductor/tests/run.sh").is_file() {
             rec.skip(NAME, "not run: no .conductor/tests/run.sh");
+            return;
+        }
+        if self.gate(rec, NAME) != Gated::Run {
             return;
         }
         // Only the test files the change can affect (#4275), on a fair share of the cores.
@@ -1658,12 +1751,14 @@ impl Run<'_> {
             } else {
                 format!("{summary}; {suffix}")
             };
+            let names = readers::script_failure_names(&log);
+            self.failing(NAME, &names);
             rec.fail(
                 NAME,
                 &s,
                 secs,
                 &format!("Failing cases:\n{}", readers::script_failures(&log)),
-                &readers::script_failure_names(&log),
+                &names,
             );
         }
     }
@@ -1760,6 +1855,9 @@ impl Run<'_> {
                 rec.skip(&t.name, self.not_run());
                 continue;
             }
+            if self.gate(rec, &t.name) != Gated::Run {
+                continue;
+            }
             let reader = t.reader.unwrap_or(ReaderKind::ExitCode);
             let mut env = self.env.clone();
             env.retain(|(k, _)| k != "FEATURE_BASE_BRANCH");
@@ -1797,6 +1895,7 @@ impl Run<'_> {
                 }
                 Some((summary, log)) => {
                     let reading = readers::read_failure(reader, &log);
+                    self.failing(&t.name, &reading.tests);
                     let tests = if reading.tests.is_empty() {
                         "not recognised in the output".to_string()
                     } else {
@@ -1832,6 +1931,10 @@ impl Run<'_> {
         reader: Option<ReaderKind>,
         timeout: Option<u64>,
     ) -> bool {
+        match self.gate(rec, name) {
+            Gated::Run => {}
+            decided => return decided == Gated::Pass,
+        }
         self.begin(name);
         let log = self.log("cmd");
         let spec = Spec::bash(cmd, &self.opts.repo, self.env.clone(), log.clone())
@@ -1848,6 +1951,7 @@ impl Run<'_> {
         }
         let reader = reader.unwrap_or(ReaderKind::ExitCode);
         let reading = readers::read_failure(reader, &log);
+        self.failing(name, &reading.tests);
         let mut detail = format!("Command: {cmd}\n");
         if reader != ReaderKind::ExitCode && !reading.tests.is_empty() {
             detail.push_str(&format!("Failing tests: {}\n", reading.tests.join(", ")));

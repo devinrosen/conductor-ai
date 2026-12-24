@@ -10,3 +10,9 @@ nextest-version = { required = "0.9.152" }
 # 5 minutes. The slowest test takes about 27 seconds in CI. A test that really needs longer gets
 # an override of its own, with a comment that says why: docs/development.md, "Test time limit".
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# CI's halves of the suite run with `--profile ci`, which inherits everything above and also
+# writes the results as JUnit to target/nextest/ci/junit.xml. scripts/passed-tests.py makes the
+# passed-tests artifact of it (#4364).
+[profile.ci.junit]
+path = "junit.xml"
