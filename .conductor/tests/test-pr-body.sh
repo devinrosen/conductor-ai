@@ -197,4 +197,114 @@ assert_eq "" "$STDOUT" "stdout"
 assert_stderr_contains "has no \`pipeline pr-body\` (conductor older than 0.29.0)"
 assert_eq "1" "$(printf '%s\n' "$STDERR" | wc -l | tr -d ' ')" "stderr lines"
 
+# --- ## Proof of the criteria (#4365) ------------------------------------------------------
+source "$SCRIPTS/lib-criteria-proof.sh"
+# The criterion holds what would end an HTML comment, and the name a double dash.
+PROOF='[{"criterion":"`run --wait` prints <a> --> b","tests":[{"file":"core/src/a.rs","name":"a::tests::waits"},{"file":".conductor/tests/test-a.sh","name":"--wait: it `waits`"}]},{"criterion":"It looks right","tests":[],"no_test":"a person looks at it"}]'
+# with_proof JSON — an agent's structured output with that proof.
+with_proof() { jq -nc --argjson p "$1" '{context: "x", proof: $p}'; }
+PROOF_CTX=$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder.' "$(with_proof "$PROOF")")" "$(entry verify PASS "$VERIFY_PASS")")
+SECTION='## Proof of the criteria
+
+The tests the author of the change lists for each acceptance criterion. The acceptance check compares them with the issue.
+
+- `run --wait` prints <a> --> b
+  - `a::tests::waits` in `core/src/a.rs`
+  - `--wait: it '"'waits'"'` in `.conductor/tests/test-a.sh`
+- It looks right
+  - no test: a person looks at it'
+
+case_begin "the proof goes before ## Verification, and reads back as it was given (#4365)"
+body "$PROOF_CTX"
+assert_exit 0
+assert_eq "" "$STDERR" "stderr"
+order=$(printf '%s\n' "$STDOUT" | grep -E '^## ' | tr '\n' '|')
+assert_eq "## Summary|## Implementation|## Proof of the criteria|## Verification|## Risks and open questions|" "$order" "section order"
+assert_stdout_contains "$SECTION"
+assert_eq "$PROOF" "$(proof_from_body "$STDOUT")" "the list read back"
+assert_eq 1 "$(grep -c '^<!-- conductor:criteria-proof ' <<< "$STDOUT")" "data comments"
+data=$(grep '^<!-- conductor:criteria-proof ' <<< "$STDOUT")
+data=${data#"<!-- conductor:criteria-proof "}
+data=${data%" -->"}
+case "$data" in *'>'* | *--*) fail "the data can end the comment: $data" ;; esac
+
+case_begin "PR_BODY_SECTION=proof prints the section alone, also with an old conductor (#4365)"
+body "$PROOF_CTX" PR_BODY_SECTION=proof "VERIFY_CONFIG_CONDUCTOR=$OLD_DIR/conductor"
+assert_exit 0
+case "$STDOUT" in "$SECTION"*) ;; *) fail "expected the section alone: $STDOUT" ;; esac
+assert_stdout_not_contains "## Summary"
+body "$FULL" PR_BODY_SECTION=proof
+assert_exit 0
+assert_eq "" "$STDOUT" "without a proof"
+body 'not json' PR_BODY_SECTION=proof
+assert_exit_nonzero
+assert_stderr_contains "not a JSON array"
+
+case_begin "the last step with a non-empty proof wins, whatever its name (#4365)"
+NEWER='[{"criterion":"It looks right","tests":[{"file":"x.rs","name":"looks"}]}]'
+later=$(jq -c --argjson a "$(entry fix-verify x "$(with_proof "$NEWER")")" \
+  --argjson b "$(entry address-reviews x '{"context":"x","proof":[]}')" --argjson c "$(entry push x)" '. + [$a, $b, $c]' <<< "$PROOF_CTX")
+body "$later"
+assert_eq "$NEWER" "$(proof_from_body "$STDOUT")" "the list"
+
+case_begin "proof_splice: replaces the section, keeps the rest, and finds a place without one (#4365)"
+new=$(proof_section "$NEWER")
+body "$PROOF_CTX"
+with_note="$STDOUT
+
+<!-- conductor-summary-head: abc -->
+
+Closes #5"
+STDOUT=$(proof_splice "$with_note" "$new")
+assert_eq "$NEWER" "$(proof_from_body "$STDOUT")" "the list after a replacement"
+assert_eq "$(sed '/^## Proof/,/^<!-- conductor:criteria-proof/d' <<< "$with_note")" \
+  "$(sed '/^## Proof/,/^<!-- conductor:criteria-proof/d' <<< "$STDOUT")" "the rest of the body"
+# Its data comment was edited out: up to the next heading or the note at the end, nothing more.
+STDOUT=$(proof_splice $'## Proof of the criteria\n\n- old\n\n<!-- conductor-summary-head: abc -->\n\nCloses #5' "$new")
+assert_eq "$new
+
+<!-- conductor-summary-head: abc -->
+
+Closes #5" "$STDOUT" "without the data comment"
+STDOUT=$(proof_splice $'## Summary\n\ntext\n\n<!-- conductor-summary-head: abc -->\n\nCloses #5' "$new")
+assert_eq "## Summary
+
+text
+
+$new
+
+<!-- conductor-summary-head: abc -->
+
+Closes #5" "$STDOUT" "no other section"
+STDOUT=$(proof_splice $'## Summary\n\ntext\n\n## Smokes\n\n- s' "$new")
+assert_eq "## Summary
+
+text
+
+$new
+
+## Smokes
+
+- s" "$STDOUT" "before Smokes"
+
+case_begin "proof_from_body: only one section with one valid comment counts (#4365)"
+comment=$(grep '^<!-- conductor:criteria-proof ' <<< "$new")
+for text in "$comment" "## Summary
+
+$comment" "$new
+
+$new" "## Proof of the criteria
+
+$comment
+$comment" "## Proof of the criteria
+
+## Verification
+
+$comment" "## Proof of the criteria
+
+<!-- conductor:criteria-proof {\"a\":1} -->"; do
+  assert_eq "" "$(proof_from_body "$text")" "the list in: $text"
+done
+assert_eq "$NEWER" "$(proof_from_body "$(sed $'s/$/\r/' <<< "$new")")" "a body with CRLF"
+
 finish

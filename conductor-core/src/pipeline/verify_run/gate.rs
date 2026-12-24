@@ -117,7 +117,7 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-fn job_name(job: &str) -> String {
+pub(super) fn job_name(job: &str) -> String {
     if job.is_empty() {
         "CI".to_string()
     } else {
@@ -240,7 +240,7 @@ impl Run<'_> {
     }
 
     /// The tests `filter` selects of `krate` on this machine.
-    fn list_tests(
+    pub(super) fn list_tests(
         &mut self,
         krate: &str,
         filter: Option<&str>,

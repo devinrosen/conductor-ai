@@ -1,7 +1,7 @@
 ---
 name: iterate-pr
 description: Sync with main, resolve conflicts, lint, then iterate review until all blocking findings are addressed
-version: "1.1.1"
+version: "1.2.0"
 target_types:
   - worktree
 hints:
@@ -12,6 +12,7 @@ hints:
   - If the repo uses a monorepo, the push script may need to target a specific package path
   - Consider whether 10 max_iterations is appropriate — smaller repos with less churn may need fewer
   - "The review-scope script picks each cycle's review scope: \"incremental\" from the commit the last <!-- conductor-review --> review was submitted on (exported as review_since) when that commit is still an ancestor of HEAD, otherwise \"full\". Never hard-code incremental: the first cycle must review the whole PR, or a PR whose last commit is a small cleanup gets approved with most of its change unreviewed. Optional customization (not in this template body): when HEAD is already the commit the last conductor review was submitted on, skip the re-review. To add it, give the workflow a force_review input (default \"false\") passed to review-scope as FORCE_REVIEW, then guard the review-pr call with unless review-scope.reuse_review and add, under if review-scope.reuse_review, a script step named review-aggregator (reuse-review.sh) hands triage that review's verdict and findings, read from a base64 payload submit-review embeds in the review body (only from a non-dismissed review by an OWNER/MEMBER/COLLABORATOR or by a bot named in TRUSTED_REVIEW_BOTS, otherwise review-scope falls back to a full review; pass TRUSTED_REVIEW_BOTS to both review-scope and reuse-review, set to the repo's reviewer GitHub App login such as conductor-ai-reviewer[bot], because GitHub reports app reviewers as author_association NONE; copy lib-trusted-review.sh with the scripts, which source it). The review-scope script emits reuse_review, and force_review = true restores the full re-review. It also emits review_paths (#4211): pass paths = \"{{review_paths}}\" next to scope and since on the review-pr call, so the re-review of a reused review limited to some files (the re-review after a base conflict) keeps that limit instead of diffing the whole base in"
+  - "The proof of the criteria (#4365): the calls of the agents that write code use `output = \"change-report\"` (.conductor/schemas/change-report.yaml: `context`, and an optional `proof` that lists each acceptance criterion with the tests that prove it, or why there is none). Copy the schema with the briefs. pr-body.sh shows the last `proof` as the PR body's `## Proof of the criteria` section, update-pr-smokes.sh refreshes it after a push, and prepare-merge's check-proof step compares it with the issue; all three source lib-criteria-proof.sh. A brief that never returns `proof` still works: the PR has no such section"
 ---
 workflow iterate-pr {
   meta {
@@ -74,6 +75,7 @@ workflow iterate-pr {
 
     if review-pr.has_blocking_findings {
       call address-reviews {
+        output = "change-report"
         with = ["developer-context"]
         as = "developer"
       }

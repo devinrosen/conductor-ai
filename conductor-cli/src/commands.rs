@@ -2417,6 +2417,10 @@ pub enum PipelineCommands {
     /// the result comes from (`ran`, `verify` or `ci`), why it ran or was skipped and, for a
     /// failure, the failing tests and the start of the output.
     ///
+    /// With `--proof-tests`, `proof_tests` has each test of that list with its state on HEAD and
+    /// why: `missing`, `failed`, `passed`, `not_run` (it exists, but no check of this part ran
+    /// it) or `unclear` (nothing says whether a check that ran included it) (#4365).
+    ///
     /// Exit status: 0 with a result, whether or not the checks passed; 1 when verify.toml or the
     /// repo can't be read; 143 when cancelled.
     AcceptanceChecks {
@@ -2432,6 +2436,9 @@ pub enum PipelineCommands {
         /// The JSON file saying what already ran on HEAD (default: none, every check runs)
         #[arg(long, value_name = "FILE")]
         evidence: Option<std::path::PathBuf>,
+        /// The JSON file with the tests the PR lists as proof, as [{"file": …, "name": …}]
+        #[arg(long, value_name = "FILE")]
+        proof_tests: Option<std::path::PathBuf>,
         /// Run nothing; print which checks would run
         #[arg(long)]
         list: bool,

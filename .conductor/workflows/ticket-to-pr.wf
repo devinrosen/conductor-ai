@@ -101,6 +101,7 @@ workflow ticket-to-pr {
     }
 
     call implement {
+      output = "change-report"
       with = ["developer-context"]
       retries = 2
       as      = "developer"
@@ -113,6 +114,7 @@ workflow ticket-to-pr {
     call check-plan { output = "plan-check" }
     if check-plan.plan_incomplete {
       call complete-plan {
+        output = "change-report"
         with = ["developer-context"]
         retries = 1
         as      = "developer"

@@ -91,6 +91,8 @@ unset VERIFY_STAGE VERIFY_SUMMARY VERIFY_DEFER
 # acceptance-checks.sh's own env: it runs this suite as one of the checks, and MERGED_FROM would
 # widen the change of the tests' scratch repos (#4364).
 unset PART MERGED_FROM EVIDENCE
+# check-proof.sh's (#4365).
+unset PROOF_TESTS DEVICE_PROOF_TESTS LINKED_ISSUES
 if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi

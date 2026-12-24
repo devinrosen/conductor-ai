@@ -18,7 +18,13 @@ fields:
         desc: "pass, fail, deferred (the PR's `## Decisions` records an approved plan-gate decision deferring it), after_merge (can only be true or checked once the PR is merged) or needs_person (someone could check it before the merge, but the agent can't; opens a gate before the merge)"
       evidence:
         type: string
-        desc: "What was run or read, and what it showed. For needs_person: first exactly what the person should do and should see, readable on its own, then what was tried. For after_merge: what to look at after the merge"
+        desc: "What was run or read, and what it showed. For a test that passed and was read: its name, its file and what it asserts. For needs_person: first exactly what the person should do and should see, readable on its own, then what was tried. For after_merge: what to look at after the merge"
+      proven_by?:
+        type: enum(test_read, own_check, none)
+        desc: "What the status rests on. Set it on every criterion: test_read (a listed test that passed on this head, which you read and which shows the criterion), own_check (something you ran or looked at yourself) or none (nothing shows it, as for deferred, after_merge and needs_person)"
+      test_gap?:
+        type: string
+        desc: "Only when a listed test passed but doesn't prove the criterion: which test, and what it misses. A gap alone is not a fail: check the criterion yourself, and that decides"
   checks:
     type: array
     desc: "Every command run to verify, in order"

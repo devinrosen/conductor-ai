@@ -72,7 +72,8 @@
 //! The acceptance checks (#4364): `conductor pipeline acceptance-checks` ([`acceptance`]) runs
 //! the same checks before the acceptance verification. Each check first passes a gate
 //! ([`gate`]) that takes its result from what already ran on this commit ([`evidence`]) instead
-//! of running it. Here the gate is absent, and every check runs.
+//! of running it. Here the gate is absent, and every check runs. It also says what is known
+//! about the tests a PR lists as the proof of its criteria ([`proof_tests`], #4365).
 
 pub mod acceptance;
 pub mod evidence;
@@ -81,6 +82,7 @@ pub mod flaky;
 mod gate;
 pub mod memo;
 mod progress;
+pub mod proof_tests;
 pub mod readers;
 pub mod result;
 pub mod schema;

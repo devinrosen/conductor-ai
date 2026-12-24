@@ -40,10 +40,19 @@ workflow reverify-acceptance-fix {
     }
 
     unless fixed-suites.suites_failed {
-      call verify-acceptance {
-        output  = "verify-acceptance"
-        as      = "developer"
-        retries = 1
+      // As prepare-merge's check-proof (#4365): the PR's list of tests that prove the criteria,
+      // for the agent; a listed test that failed skips it.
+      script check-fixed-proof {
+        run = ".conductor/scripts/check-proof"
+        env = { PR_NUMBER = "{{pr_number}}" LINKED_ISSUES = "{{linked_issues}}" PROOF_TESTS = "{{proof_tests}}" DEVICE_PROOF_TESTS = "{{device_proof_tests}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
+      }
+
+      unless check-fixed-proof.suites_failed {
+        call verify-acceptance {
+          output  = "verify-acceptance"
+          as      = "developer"
+          retries = 1
+        }
       }
     }
   }
