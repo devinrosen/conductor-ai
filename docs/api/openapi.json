@@ -343,6 +343,17 @@
             "$ref": "#/components/schemas/ItemId",
             "description": "The item it waits for."
           },
+          "phase": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase the hold keeps back, or `None` for whichever phase the item starts next.\nWith a phase, the item runs its earlier phases as usual and waits before this one."
+              }
+            ]
+          },
           "since": {
             "description": "When the hold was set.",
             "format": "date-time",
@@ -5658,6 +5669,17 @@
                 "$ref": "#/components/schemas/ItemId",
                 "description": "The other item."
               },
+              "phase": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PhaseName",
+                    "description": "The phase the hold keeps back, when it names one ([`After::phase`](crate::After::phase));\n`None` for a hold on whichever phase the item starts next."
+                  }
+                ]
+              },
               "wait": {
                 "enum": [
                   "after"
@@ -6040,6 +6062,10 @@
         "additionalProperties": false,
         "description": "The body of an `after` hold.",
         "properties": {
+          "accept_done": {
+            "description": "Accept an `other` that is already done: the hold is released at the runner's next\npoll. Without it, a done `other` is refused.",
+            "type": "boolean"
+          },
           "option": {
             "oneOf": [
               {
@@ -6047,13 +6073,24 @@
               },
               {
                 "$ref": "#/components/schemas/RunkonRetryOption",
-                "description": "For a parked item, the retry option applied once `other` is done, or `None` for the\nrecommended one. Not for an item that isn't parked."
+                "description": "For a parked item, the retry option applied once `other` is done, or `None` for the\nrecommended one. Not for an item that isn't parked. With `phase`, it is applied\nnow."
               }
             ]
           },
           "other": {
             "description": "The id of the item to wait for.",
             "type": "string"
+          },
+          "phase": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhaseName",
+                "description": "The phase to hold: the item runs its earlier phases as usual and waits before this\none. `None` holds whichever phase it starts next."
+              }
+            ]
           }
         },
         "required": [
