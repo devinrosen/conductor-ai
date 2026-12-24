@@ -130,7 +130,14 @@ pub(super) fn run_quick_with(
     };
     let crates = match resolve_crates(&cfg, || run_cargo_metadata(&opts.repo)) {
         Ok((c, _)) => c,
-        Err(e) => return QuickOutcome::Error(e),
+        Err(e) => {
+            // A change that asks for the full verify (a manifest, say) needs no crate list, and
+            // a manifest that cargo can't read is one of them.
+            if let Near::Full(why) = near(&changed, &cfg, &[], |p| opts.repo.join(p).is_file()) {
+                return full(why);
+            }
+            return QuickOutcome::Error(e);
+        }
     };
     let tests = match near(&changed, &cfg, &crates, |p| opts.repo.join(p).is_file()) {
         Near::Full(why) => return full(why),
