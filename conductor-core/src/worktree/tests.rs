@@ -809,12 +809,7 @@ fn test_remove_git_artifacts_success() {
     assert!(git_helpers::branch_exists(local_str, "feat/test-wt"));
 
     // remove_git_artifacts should cleanly remove both
-    git_helpers::remove_git_artifacts(
-        local_str,
-        wt_path.to_str().unwrap(),
-        "feat/test-wt",
-        None,
-    );
+    git_helpers::remove_git_artifacts(local_str, wt_path.to_str().unwrap(), "feat/test-wt", None);
 
     assert!(!wt_path.exists());
     assert!(!git_helpers::branch_exists(local_str, "feat/test-wt"));
