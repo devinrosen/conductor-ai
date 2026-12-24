@@ -2642,6 +2642,7 @@
       "updated_at": "<time>",
       "wait": {
         "item": "<item alpha#10>",
+        "phase": null,
         "wait": "after"
       }
     },
@@ -3010,6 +3011,7 @@
       "updated_at": "<time>",
       "wait": {
         "item": "<item gamma#1>",
+        "phase": null,
         "wait": "after"
       }
     },
