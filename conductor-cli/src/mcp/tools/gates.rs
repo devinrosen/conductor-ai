@@ -354,6 +354,26 @@ mod tests {
     }
 
     #[test]
+    fn a_second_answer_and_one_for_another_runs_step_change_nothing() {
+        for (tool, status) in TOOLS {
+            let (_f, c) = make_test_conductor();
+            let (run_id, step_id) = make_waiting_gate(&c);
+            th::insert_test_wf_run(&c.conn, "other", "wf", "waiting", None);
+            let text = reply(&tool(&c, &answer_args("other", &step_id)), true);
+            let owner = format!("it belongs to run {run_id}");
+            assert!(text.contains(&owner), "{text}");
+            assert_eq!(step_status(&c, &step_id), "waiting");
+
+            reply(&tool(&c, &answer_args(&run_id, &step_id)), false);
+            for (second, _) in TOOLS {
+                let text = reply(&second(&c, &answer_args(&run_id, &step_id)), true);
+                assert!(text.contains("by mcp"), "{text}");
+                assert_eq!(step_status(&c, &step_id), status);
+            }
+        }
+    }
+
+    #[test]
     fn a_ticket_stands_in_for_the_run_id() {
         for place in GateIn::ALL {
             for (tool, status) in TOOLS {

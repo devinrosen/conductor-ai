@@ -5119,14 +5119,19 @@ fn test_cancel_run_fails_when_the_run_completed_meanwhile() {
     );
 }
 
-/// Cancel a running run whose `lease_until` is the SQL expression `lease`, with
-/// `on_step_write` run (as trigger SQL) when its step is written. Returns the run's status at
-/// that write, and the run afterwards.
+/// Cancel a running run that an engine took and whose `lease_until` is the SQL expression `lease`,
+/// with `on_step_write` run (as trigger SQL) when its step is written. Returns the run's status
+/// at that write, and the run afterwards.
 fn cancel_running_run(lease: &str, on_step_write: &str) -> (String, ConductorWorkflowRun) {
     let conn = setup_db();
     let (_parent, run) = make_workflow_run(&conn);
     set_status(&conn, &run.id, WorkflowRunStatus::Running);
     set_lease(&conn, &run.id, lease);
+    conn.execute(
+        "UPDATE workflow_runs SET owner_token = 'engine' WHERE id = ?1",
+        [&run.id],
+    )
+    .unwrap();
     crate::workflow::insert_step(&conn, &run.id, "build", "actor", false, 0, 0).unwrap();
     conn.execute_batch(&format!(
         "CREATE TEMP TABLE seen (status TEXT); \

@@ -77,6 +77,7 @@ pub use coordinator::{
     resolve_ticket_input, resume_run_in_pools, resume_workflow, resume_workflow_standalone,
     validate_resume_preconditions,
 };
+pub(crate) use coordinator::{engine_is_gone, ALREADY_RUNNING, RESTART_WITH_STEP};
 pub use diagram::{
     draw as draw_diagram, draw_for_config as draw_diagram_for_config, DiagramFormat,
     DiagramOptions, DiagramSource,

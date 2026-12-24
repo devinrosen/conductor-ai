@@ -172,7 +172,7 @@ pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<A
 
 impl AnswerTarget {
     /// Why this step takes no answer. Only for a step that isn't open.
-    fn closed_reason(&self, step_id: &str) -> GateRefusalReason {
+    pub(crate) fn closed_reason(&self, step_id: &str) -> GateRefusalReason {
         // `on_reject = continue` turns a rejected step `completed`, so the status doesn't tell
         // a rejection from an approval. Only an approval has a `gate_approved_at`.
         let answer = match (&self.approved_at, &self.answered_by) {

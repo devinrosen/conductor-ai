@@ -473,6 +473,8 @@ Options:
   -h, --help
           Print help
 
+A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --restart or --force; see conductor queue status and conductor queue retry.
+
 Examples:
   conductor workflow resume 01ABC123 --restart
   conductor workflow resume 01ABC123 --from-step run-tests

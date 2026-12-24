@@ -15,7 +15,8 @@
 //! The changes (#4148) go through the same operations, over a store that adds conductor's part of
 //! a retry ([`super::ops_store`]). What conductor refuses beyond runkon is in [`may_change`], and
 //! the item an add makes in [`queue_item`]. [`SettledQueue`] serves the changes to the API server,
-//! and [`command`] to the CLI and MCP ([`super::change`]).
+//! and [`command`] to the CLI and MCP ([`super::change`]). What a person does with a run is in
+//! [`super::run_ops`].
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
@@ -689,7 +690,7 @@ impl OpsHost<StoredPayload> for SettledQueue {
             // Read now: the answer shows the item as it was, and it is gone by then.
             let _ = self.settled();
         }
-        may_change(&lock(&self.conn), item, action, &Caller::Web)
+        may_change(&lock(&self.conn), item, action, &Caller::Unchecked)
     }
 }
 
@@ -699,8 +700,9 @@ impl OpsHost<StoredPayload> for SettledQueue {
 
 /// Who asks for a change.
 enum Caller {
-    /// The API server, with nothing checked yet.
-    Web,
+    /// A caller that checked nothing yet: the API server's queue routes, and a person's resume of
+    /// a queued run ([`super::run_ops`]).
+    Unchecked,
     /// [`super::change`], which checked the item itself and says in its own words what it refuses.
     /// With the `updated_at` of the item it checked, a change of any newer state is refused.
     Command { seen: Option<String> },
@@ -940,11 +942,21 @@ fn queue_item(conn: &Connection, add: &ResolvedAdd) -> Result<NewItem<StoredPayl
         .with_unique_key(&add.ticket_id))
 }
 
-/// Conductor as the host of the CLI's and MCP's changes. They read the queue again to show it, so
-/// the items have no detail here.
+/// Conductor as the host of the CLI's and MCP's changes, and of a person's actions on runs. They
+/// read the queue again to show it, so the items have no detail here.
 pub(super) struct CommandHost {
     conn: Arc<Mutex<Connection>>,
     caller: Caller,
+}
+
+impl CommandHost {
+    /// The host for a caller that checked nothing about the item itself.
+    pub(super) fn unchecked(conn: Arc<Mutex<Connection>>) -> Self {
+        CommandHost {
+            conn,
+            caller: Caller::Unchecked,
+        }
+    }
 }
 
 impl OpsHost<StoredPayload> for CommandHost {
