@@ -74,6 +74,14 @@ struct ListQuery {
 
 /// Answer `request` with runkon's route for it, over a queue opened for this request.
 async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
+    // The pause's two options of conductor's (#3911) aren't in runkon's body, which refuses
+    // unknown fields: they are taken out here, runkon answers the pause (and checks who may make
+    // it), and the options are applied after.
+    let (request, extras) = match take_pause_extras(request).await {
+        Ok(taken) => taken,
+        Err(response) => return response,
+    };
+    let db_path_for_extras = state.db_path.clone();
     // HEAD's answer has no body to add to. A change that was made is answered as runkon answers
     // it, a retry with a `message` too: a detail that couldn't be read is null then, and must not
     // report the change as failed.
@@ -113,6 +121,9 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
     if response.status() != StatusCode::OK {
         return response;
     }
+    if let Some(extras) = extras {
+        return with_pause_extras(response, extras, db_path_for_extras).await;
+    }
     if !reads {
         return with_retry_message(response, queue).await;
     }
@@ -126,6 +137,134 @@ async fn forward(parts: Parts, state: AppState, request: Request) -> Response {
         with_summary(response, summary).await
     } else {
         response
+    }
+}
+
+/// The path of the pause.
+const PAUSE: &str = "/api/queue/pause";
+
+/// What `PUT /api/queue/pause` asks for beside runkon's own fields (#3911).
+struct PauseExtras {
+    in_flight: bool,
+    except: Vec<String>,
+    /// runkon's fields, for the pause conductor stores itself.
+    reason: Option<String>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+    let_merges_finish: bool,
+}
+
+/// `request`, without the pause's `in_flight` and `except`, and those. A body that isn't a pause
+/// with one of them goes on as it is, for runkon to answer. An option of the wrong type is a 400.
+async fn take_pause_extras(request: Request) -> Result<(Request, Option<PauseExtras>), Response> {
+    if request.method() != Method::PUT || request.uri().path() != PAUSE {
+        return Ok((request, None));
+    }
+    let (head, body) = request.into_parts();
+    let bytes = to_bytes(body, LIST_LIMIT)
+        .await
+        .map_err(|e| failed("reading the pause", e))?;
+    let rebuilt = move |bytes: Vec<u8>| {
+        let mut head = head;
+        head.headers.remove(header::CONTENT_LENGTH);
+        Request::from_parts(head, Body::from(bytes))
+    };
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&bytes) else {
+        return Ok((rebuilt(bytes.to_vec()), None));
+    };
+    if !fields.contains_key("in_flight") && !fields.contains_key("except") {
+        return Ok((rebuilt(bytes.to_vec()), None));
+    }
+    let refuse = |message: &str| {
+        let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    };
+    let in_flight = match fields.remove("in_flight") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => return Err(refuse("`in_flight` must be true or false")),
+    };
+    let except = match fields.remove("except") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<String>>(value)
+            .map_err(|_| refuse("`except` must be a list of tickets, such as [\"12\"]"))?,
+    };
+    let reason = fields
+        .get("reason")
+        .and_then(|r| r.as_str())
+        .map(String::from);
+    let until = fields
+        .get("until")
+        .and_then(|u| u.as_str())
+        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+        .map(|u| u.with_timezone(&chrono::Utc));
+    let let_merges_finish = fields.get("allow").and_then(|a| a.as_str())
+        == Some("started_runs_and_finish_phases");
+    let json = serde_json::to_vec(&fields).map_err(|e| failed("reading the pause", e))?;
+    Ok((
+        rebuilt(json),
+        Some(PauseExtras {
+            in_flight,
+            except,
+            reason,
+            until,
+            let_merges_finish,
+        }),
+    ))
+}
+
+/// runkon's answer to a pause, once `extras` are applied: the answer adds `paused_runs` (the runs
+/// `in_flight` paused, each with the step that finishes first), `kept_runs` (those that had a pause
+/// already) and `unknown_except`.
+async fn with_pause_extras(
+    answered: Response,
+    extras: PauseExtras,
+    db_path: std::path::PathBuf,
+) -> Response {
+    let (parts, body) = answered.into_parts();
+    let bytes = match to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => return failed("reading runkon's answer to a pause", e),
+    };
+    let applied = tokio::task::spawn_blocking(move || {
+        let now = chrono::Utc::now();
+        let for_ = extras.until.map(|u| (u - now).num_seconds().max(1).to_string());
+        let request = conductor_core::queue::PauseRequest {
+            reason: extras.reason,
+            for_,
+            let_merges_finish: extras.let_merges_finish,
+            in_flight: extras.in_flight,
+            except: extras.except,
+        };
+        let conn = conductor_core::db::open_database(&db_path)?;
+        conductor_core::queue::pause_queue_reporting(&conn, &request, now)
+    })
+    .await;
+    let paused = match applied {
+        Ok(Ok(paused)) => paused,
+        Ok(Err(ConductorError::InvalidInput(message))) => {
+            let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+        Ok(Err(e)) => return failed("pausing the runs", e),
+        Err(e) => return failed("pausing the runs didn't finish", e),
+    };
+    let added = with_fields(&bytes, |answer| {
+        answer.insert(
+            "paused_runs".to_string(),
+            serde_json::to_value(&paused.paused).unwrap_or_default(),
+        );
+        answer.insert(
+            "kept_runs".to_string(),
+            serde_json::to_value(&paused.kept).unwrap_or_default(),
+        );
+        answer.insert(
+            "unknown_except".to_string(),
+            serde_json::to_value(&paused.unknown_except).unwrap_or_default(),
+        );
+    });
+    match added {
+        Ok(json) => rewritten(parts, json),
+        Err(e) => unchanged(parts, &bytes, e),
     }
 }
 

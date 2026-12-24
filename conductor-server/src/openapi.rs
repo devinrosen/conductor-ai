@@ -343,7 +343,10 @@ Nothing new starts, and the runs that are going finish. `reason` is needed and h
 characters, and `until` is at most 30 days ahead; without it the pause lasts until it is cleared. \
 `allow` says what still starts. `nothing`, the default, also keeps a run whose gate was answered \
 from getting a place. `conductor queue pause` sends `started_runs`, and \
-`started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before."
+`started_runs_and_finish_phases` with `--let-merges-finish`. A pause replaces the one before. \
+Conductor adds two fields: `in_flight` (true) also pauses the runs of the items under way at \
+their next step, and `except` lists tickets (`12` or `repo#12`) that the pause leaves out. The \
+answer then has `paused_runs`, `kept_runs` and `unknown_except`."
         }
         _ => return None,
     })

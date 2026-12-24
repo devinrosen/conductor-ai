@@ -411,6 +411,20 @@ async fn runkons_changes_of_the_queue_are_served() {
     assert_eq!(resumed["cleared"]["reason"], "release", "{resumed}");
     assert!(queue::read_pause(&server.conn).unwrap().is_none());
 
+    // `in_flight` and `except` (#3911): conductor's own pause, and the answer lists the runs.
+    let pause = json!({"reason": "go first", "in_flight": true, "except": ["424242"]});
+    let paused = server.change("PUT", "/api/queue/pause", pause).await;
+    assert!(paused["paused_runs"].is_array(), "{paused}");
+    assert!(paused["kept_runs"].is_array(), "{paused}");
+    assert_eq!(paused["unknown_except"], json!(["424242"]), "{paused}");
+    let in_force = queue::read_pause(&server.conn).unwrap().unwrap();
+    assert_eq!(in_force.reason.as_deref(), Some("go first"));
+    assert_eq!(in_force.except, vec!["424242".to_string()]);
+    server
+        .change("DELETE", "/api/queue/pause", json!({}))
+        .await;
+    assert!(queue::read_pause(&server.conn).unwrap().is_none());
+
     let runner = |change: &str| format!("/api/queue/runner/{change}");
     server
         .change("POST", &runner("drop-holds"), json!({}))
