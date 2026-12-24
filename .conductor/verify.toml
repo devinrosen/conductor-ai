@@ -12,7 +12,7 @@ templates = "conductor-core/templates"
 # After a review fix or a base merge, a quick check here and the full tests in CI (#4367). A
 # conductor older than 0.44.0 refuses the key, so the release commit turns it on:
 # scripts/release/bump.sh replaces the next line with the setting it names.
-# Turn it on with the 0.44.0 release: after_review = "quick"
+after_review = "quick"
 
 [features]
 conductor-core = ["test-helpers"]
