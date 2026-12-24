@@ -899,9 +899,7 @@ pub fn handle_verify_config(
             return Ok(1);
         }
     };
-    if let Some(problem) =
-        pipeline::after_review_problem(&pipeline::repo_root_of(&path), &config)
-    {
+    if let Some(problem) = pipeline::after_review_problem(&pipeline::repo_root_of(&path), &config) {
         eprintln!("{problem}");
         return Ok(1);
     }

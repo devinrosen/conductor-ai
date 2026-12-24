@@ -58,7 +58,9 @@ pub fn near(
     exists: impl Fn(&str) -> bool,
 ) -> Near {
     if cfg.commands.is_some() {
-        return Near::Full("verify.toml has [commands], so no test can be picked by its file".into());
+        return Near::Full(
+            "verify.toml has [commands], so no test can be picked by its file".into(),
+        );
     }
     let mut found: Vec<(String, String, bool)> = Vec::new();
     let mut only_docs = true;

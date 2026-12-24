@@ -1412,11 +1412,7 @@ fn after_review_is_full_unless_quick_in_either_mode() {
 #[test]
 fn after_review_rejections() {
     let msg = "after_review must be \"full\" or \"quick\", got `fast`";
-    rejects(
-        "crates = [\"a\"]\nafter_review = \"fast\"",
-        Some(2),
-        msg,
-    );
+    rejects("crates = [\"a\"]\nafter_review = \"fast\"", Some(2), msg);
     rejects(
         "after_review = true",
         Some(1),

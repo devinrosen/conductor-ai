@@ -370,7 +370,11 @@ fn a_ci_fix_that_commits_nothing_fails_the_run() {
 #[test]
 fn without_the_setting_the_full_verify_runs_and_nothing_waits_for_ci() {
     assert_eq!(
-        logged("7.7.7", &["findings-1", "red"], WorkflowRunStatus::Completed),
+        logged(
+            "7.7.7",
+            &["findings-1", "red"],
+            WorkflowRunStatus::Completed
+        ),
         [
             "review",
             "agent",

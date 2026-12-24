@@ -88,7 +88,12 @@ fn changed_since(opts: &VerifyOptions, since: &str) -> Result<Vec<String>, Strin
 }
 
 /// `plan` with the near tests alone, diffed against `since`, for the runner's test calls.
-fn near_plan(plan: &VerifyPlan, tests: &[NearTests], since: &str, changed: &[String]) -> VerifyPlan {
+fn near_plan(
+    plan: &VerifyPlan,
+    tests: &[NearTests],
+    since: &str,
+    changed: &[String],
+) -> VerifyPlan {
     let mut p = plan.clone();
     p.crates = tests.iter().map(|t| t.krate.clone()).collect();
     p.filters = tests

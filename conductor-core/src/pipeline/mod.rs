@@ -95,8 +95,8 @@ pub use review_state::{
 pub use script_extensions::script_extensions;
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
-    load_verify_config, parse_verify_config, AfterReview, ReaderKind, Stage, TestPattern, VerifyConfig,
-    VerifyConfigError, VERIFY_CONFIG_PATH,
+    load_verify_config, parse_verify_config, AfterReview, ReaderKind, Stage, TestPattern,
+    VerifyConfig, VerifyConfigError, VERIFY_CONFIG_PATH,
 };
 pub use verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, stage_of,

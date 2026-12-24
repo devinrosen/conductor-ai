@@ -111,7 +111,10 @@ mod tests {
     fn quick_needs_a_workflow_that_says_what_it_ran() {
         assert_eq!(problem(QUICK, &[(".github/workflows/ci.yml", CI)]), None);
         assert_eq!(problem(QUICK, &[(".github/workflows/x.yaml", CI)]), None);
-        let commented = CI.replace("- name: \"ran: cargo fmt\"", "- name: fmt # \"ran: cargo fmt\"");
+        let commented = CI.replace(
+            "- name: \"ran: cargo fmt\"",
+            "- name: fmt # \"ran: cargo fmt\"",
+        );
         let cases: [&[(&str, &str)]; 5] = [
             &[],
             &[(".github/workflows/ci.yml", commented.as_str())],
