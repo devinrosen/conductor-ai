@@ -290,6 +290,12 @@ fn assert_starts(got: &[String], want: &[&str]) {
 fn a_shell_case_passed_when_its_file_was_among_those_that_ran() {
     let sc = Scratch::new();
     sc.git(&["checkout", "-q", "main"]);
+    // A change under .conductor/ also runs `conductor workflow validate`, and CI has no conductor.
+    let config = sc.config_text("");
+    sc.write(
+        ".conductor/verify.toml",
+        &format!("conductor = \"true\"\n{config}"),
+    );
     sc.write(".conductor/tests/run.sh", "echo 'passed: 1, failed: 0'\n");
     sc.write(".conductor/tests/test-b.sh", "case_begin \"b holds\"\n");
     sc.commit("tests");
