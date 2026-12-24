@@ -125,10 +125,7 @@ pub fn run_acceptance(opts: &AcceptanceOptions) -> AcceptanceOutcome {
 }
 
 /// The plan of the PR's own diff, and the plan with the files changed since `opts.since`.
-fn plans(
-    opts: &AcceptanceOptions,
-    cfg: &VerifyConfig,
-) -> Result<(VerifyPlan, VerifyPlan), String> {
+fn plans(opts: &AcceptanceOptions, cfg: &VerifyConfig) -> Result<(VerifyPlan, VerifyPlan), String> {
     let repo = opts.repo.as_path();
     let (wf, mut warnings) = workflow_index(repo);
     let (changed, merge_base) = match changed_paths(repo, &opts.base) {

@@ -320,6 +320,9 @@ mod tests {
         assert_eq!((t.passed.len(), t.failed.len()), (1, 1));
         assert!(with(&d.path().join("gone")).ci_tests().is_err());
         std::fs::write(&p, "<html>\n").unwrap();
-        assert!(with(&f).ci_tests().unwrap_err().contains("could not be read"));
+        assert!(with(&f)
+            .ci_tests()
+            .unwrap_err()
+            .contains("could not be read"));
     }
 }
