@@ -8,9 +8,12 @@ workflow release {
   }
 
   // "" takes the version from the release branch's name (release/<version>). When given, it
-  // must match it.
+  // must match it. local_suite is for a repo whose tests normally run in the release PR's CI
+  // (hook-release-ci): true asks hook-release-test to run all of them before the push, for a
+  // release while CI is down.
   inputs {
     version default = ""
+    local_suite boolean
   }
 
   // The release branch, version, settings ([release] in .conductor/pipeline.toml on the release
@@ -48,6 +51,7 @@ workflow release {
       default_branch = "{{release_default_branch}}"
       start_sha      = "{{release_start_sha}}"
       repo           = "{{release_repo}}"
+      local_suite    = "{{local_suite}}"
     }
   }
 
@@ -102,11 +106,39 @@ workflow release {
   // The PR's CI, where the repo has any. WAIT_ALL_CHECKS: also waits for the checks that aren't
   // required, up to WAIT_TIMEOUT (2700 s by default, below this step's timeout), and reports the
   // failed and unfinished ones in check_results, which release-gate-prompt finds by this step's
-  // name (#4105). Only a required check stops the run.
+  // name (#4105). ON_FAIL = report: a required check that failed or didn't finish raises
+  // checks_failed instead of stopping here, so that hook-release-ci can say what to do (#4368).
+  // stop-release-checks, after the hook, then stops the run in any case.
   script wait-for-release-checks {
     run     = ".conductor/scripts/wait-for-pr-checks"
-    env     = { PR_NUMBER = "{{release_pr_number}}" REQUIRED_CHECKS = "" WAIT_ALL_CHECKS = "true" DRY_RUN = "{{dry_run}}" }
+    env     = { PR_NUMBER = "{{release_pr_number}}" REQUIRED_CHECKS = "" WAIT_ALL_CHECKS = "true" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
     timeout = 3000
+  }
+
+  // The repo's look at CI's result for the release commit, before a person is asked (#4368): it
+  // can stop on a failed check that isn't required, run what CI didn't, and export a
+  // release_gate_note that says where each check ran.
+  call workflow hook-release-ci {
+    optional = true
+    inputs {
+      version        = "{{release_version}}"
+      release_branch = "{{release_branch}}"
+      default_branch = "{{release_default_branch}}"
+      start_sha      = "{{release_start_sha}}"
+      repo           = "{{release_repo}}"
+      pr_number      = "{{release_pr_number}}"
+      pr_url         = "{{release_pr_url}}"
+      head_sha       = "{{release_head_sha}}"
+      local_suite    = "{{local_suite}}"
+    }
+  }
+
+  // Always stops: no gate after a failed wait, also when the hook is missing or passed.
+  if wait-for-release-checks.checks_failed {
+    script stop-release-checks {
+      run = ".conductor/scripts/stop-release-checks"
+      env = { PRIOR_CONTEXTS = "{{prior_contexts}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" }
+    }
   }
 
   script release-gate-prompt {

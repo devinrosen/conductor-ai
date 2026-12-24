@@ -2,7 +2,8 @@
 # The `release` workflow's scripts (#3842), against a stub gh and conductor and a scratch origin:
 # lib-release-config.sh, check-release-ready.sh, record-release-tested.sh, push-release.sh,
 # fetch-release-changes.sh, open-release-pr.sh, release-gate-prompt.sh, record-release-rejection.sh,
-# check-release-head.sh, merge-release.sh, confirm-release-merged.sh and release-done.sh. Then the fixtures under
+# check-release-head.sh, merge-release.sh, confirm-release-merged.sh, stop-release-checks.sh and
+# release-done.sh. Then the fixtures under
 # fixtures/release/ show that two downstream iOS repos' release processes fit
 # the hooks and the [release] settings, and the workflow's order puts the head check before a
 # replaceable merge.
@@ -817,9 +818,43 @@ assert_eq '**Checks not finished:**
 
 1 of 2 checks passed.' "$SECTION" "unfinished"
 
+case_begin "release-gate-prompt: hook-release-ci's note says where the checks ran (#4368)"
+gate PRIOR_CONTEXTS='[{"step":"release-ci-checks","structured_output":"{\"release_gate_note\":\"Where the checks ran for 1111111: build: CI (Build: https://ci/b)\"}"},{"step":"hook-release-ci","structured_output":{"release_gate_note":"Where the checks ran for 1111111: build: CI (Build: https://ci/b)"}}]'
+assert_eq 1 "$(flow_output | jq -r '.release_gate_prompt' | grep -c -- '^- Where the checks ran for 1111111: build: CI (Build: https://ci/b)$')" "notes at the gate"
+
 case_begin "release-gate-prompt: a missing head fails"
 gate HEAD_SHA= PRIOR_CONTEXTS='[]'
 assert_exit 1
+
+# ---------------------------------------------------------------- stop-release-checks.sh
+
+case_begin "stop-release-checks: stops with the last wait's reason and the step to resume from (#4368)"
+run_script stop-release-checks.sh WORKFLOW_RUN_ID=01RUN PRIOR_CONTEXTS='[{"step":"wait-for-release-checks","context":"old"},{"step":"wait-for-release-checks","context":"required check failing on 1111111:\nTest"},{"step":"hook-release-ci","context":"passed"}]'
+assert_exit 1
+last=$(printf '%s\n' "$STDERR" | tail -n 1)
+case "$last" in
+  "FLOW_STOP: not merged: required check failing on 1111111: Test;"*"conductor workflow resume 01RUN --from-step wait-for-release-checks"*) ;;
+  *) fail "last line: $last" ;;
+esac
+
+case_begin "stop-release-checks: stops without a readable reason too"
+for ctx in '' 'not json' '[]' '{{prior_contexts}}'; do
+  run_script stop-release-checks.sh WORKFLOW_RUN_ID='{{workflow_run_id}}' PRIOR_CONTEXTS="$ctx"
+  assert_exit 1
+  assert_stderr_contains "FLOW_STOP: not merged: a required check of the release PR failed or didn't finish;"
+done
+
+case_begin "wait-for-pr-checks.sh's report of a failed check is what stop-release-checks reads (#4368)"
+echo '[{"name":"Test","bucket":"fail"}]' > "$STUB/checks.json"
+run_script wait-for-pr-checks.sh PATH="$STUB/bin:$PATH" GH_STUB_DIR="$STUB" PR_NUMBER=90 WAIT_ALL_CHECKS=true \
+  ON_FAIL=report POLL_INTERVAL=0 WAIT_TIMEOUT=60
+assert_exit 0
+assert_marker checks_failed
+run_script stop-release-checks.sh WORKFLOW_RUN_ID=01RUN \
+  PRIOR_CONTEXTS="$(flow_output | jq -c '[{step: "wait-for-release-checks", context, structured_output: tojson}]')"
+assert_exit 1
+assert_stderr_contains "FLOW_STOP: not merged: required check failing on $(git rev-parse --short=7 HEAD): Test;"
+echo '[{"name":"Test","bucket":"pass"}]' > "$STUB/checks.json"
 
 # ---------------------------------------------------------------- check-release-head.sh
 
@@ -1013,7 +1048,10 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
             "call workflow hook-release-test:call workflow hook-release-version" \
             "call workflow hook-release-version:script push-release" \
             "script push-release:script open-release-pr" \
-            "script wait-for-release-checks:script release-gate-prompt" \
+            "script wait-for-release-checks:call workflow hook-release-ci" \
+            "call workflow hook-release-ci:if wait-for-release-checks.checks_failed" \
+            "if wait-for-release-checks.checks_failed:script stop-release-checks" \
+            "script stop-release-checks:script release-gate-prompt" \
             "script release-gate-prompt:gate human_review" \
             "unless human_review.rejected:script check-release-head" \
             "script check-release-head:call workflow release-merge" \
@@ -1025,6 +1063,15 @@ for pair in "script check-release-ready:call workflow hook-release-test" \
 done
 awk '/script wait-for-release-checks/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
   | grep 'WAIT_ALL_CHECKS = "true"' >/dev/null || fail "wait-for-release-checks must wait for every check (#4105)"
+awk '/script wait-for-release-checks/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
+  | grep 'ON_FAIL = "report"' >/dev/null || fail "wait-for-release-checks must leave a failure to hook-release-ci (#4368)"
+grep -E '^ +local_suite boolean$' "$wf" >/dev/null || fail "release has no local_suite input"
+for hook in hook-release-test hook-release-ci; do
+  block=$(awk -v h="call workflow $hook " 'index($0, h) { on = 1 } on { print } on && /^  }/ { exit }' "$wf")
+  case "$block" in *"optional = true"*) ;; *) fail "$hook isn't optional" ;; esac
+  case "$block" in *'local_suite    = "{{local_suite}}"'*) ;; *) fail "$hook doesn't get local_suite" ;; esac
+done
+case "$block" in *'head_sha       = "{{release_head_sha}}"'*) ;; *) fail "hook-release-ci doesn't get the release commit" ;; esac
 awk '/script push-release/ { on = 1 } on { print } on && /^  }/ { exit }' "$wf" \
   | grep 'TESTED_SHA = "{{release_tested_sha}}"' >/dev/null || fail "push-release must lease on the tip the tests ran on (#4258)"
 grep -E 'on_reject *= *continue' "$wf" >/dev/null || fail "the gate must continue on reject, to post the note"

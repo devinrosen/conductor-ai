@@ -18,6 +18,9 @@ workflow paired-release {
     // publish. {{dry_run}} is always the engine's --dry-run, so the scripts read this input as
     // CONDUCTOR_DRY_RUN.
     dry_run boolean
+    // Passed on to the host's release: true runs its full suite on the machine before the push,
+    // for a release while CI is down.
+    local_suite boolean
   }
 
   // check-pairing: the host milestone is done and says what it pairs with, and each library
@@ -64,7 +67,8 @@ workflow paired-release {
       }
     }
 
-    // The host off the release-branch patch and onto the published crates, as a PR.
+    // The host off the release-branch patch and onto the published crates, as a PR. Runs a build
+    // and clippy; the PR's CI runs the tests.
     script paired-unpatch {
       run     = ".conductor/scripts/paired-unpatch"
       env     = {
@@ -81,7 +85,7 @@ workflow paired-release {
       timeout = 7200
     }
 
-    // Waits for that PR's CI and squash-merges it at the tested head.
+    // Waits for that PR's CI and squash-merges it at the head paired-unpatch pushed.
     script paired-unpatch-merge {
       run     = ".conductor/scripts/paired-unpatch-merge"
       env     = {
@@ -100,7 +104,7 @@ workflow paired-release {
     // at its own gate.
     script paired-host-release {
       run     = ".conductor/scripts/paired-host-release"
-      env     = { HOST_SLUG = "{{repo_name}}" HOST_VERSION = "{{paired_host_version}}" DRY_RUN = "{{dry_run}}" }
+      env     = { HOST_SLUG = "{{repo_name}}" HOST_VERSION = "{{paired_host_version}}" LOCAL_SUITE = "{{local_suite}}" DRY_RUN = "{{dry_run}}" }
       timeout = 600
     }
   }

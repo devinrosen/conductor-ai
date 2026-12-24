@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# paired-unpatch-merge.sh — `paired-release` (#4288): waits for the unpatch PR's CI, then
-# squash-merges it at the head paired-unpatch tested, with the scripts verify-and-merge uses
-# (wait-for-pr-checks.sh and squash-merge.sh). Both refuse by themselves: a failing required check
-# or a moved head stops the run with nothing merged. Not in the pipeline base.
+# paired-unpatch-merge.sh — `paired-release` (#4288): waits for the unpatch PR's CI, which runs the
+# tests (#4368), then squash-merges it at the head paired-unpatch pushed, with the scripts
+# verify-and-merge uses (wait-for-pr-checks.sh and squash-merge.sh). A required check that failed or
+# didn't finish stops the run here, with how to go on; their other refusals (a moved head) pass
+# through as they are. Nothing is merged in any of these cases. Not in the pipeline base.
 #
 # Env: PR_NUMBER, PR_HEAD, PR_MERGED ("true": nothing to merge), UNPATCH_PATH (the PR's worktree),
 #      HOST_VERSION, HOST_REPO, DRY_RUN and CONDUCTOR_DRY_RUN (paired_dry_run).
@@ -48,7 +49,13 @@ cd "${UNPATCH_PATH:-/nonexistent}" \
 
 # Their stderr goes through, so their FLOW_STOP line is the last one.
 export DRY_RUN=false PR_NUMBER
-REQUIRED_CHECKS="" lib_run "${WAIT_SCRIPT}" >&2 || exit 1
+WAITED=$(REQUIRED_CHECKS="" ON_FAIL=report lib_run "${WAIT_SCRIPT}") || exit 1
+WAITED=$(awk '/^<<<END_FLOW_OUTPUT>>>/ { p = 0 } p { print } /^<<<FLOW_OUTPUT>>>/ { p = 1 }' <<< "${WAITED}")
+FAILED=$(jq -r 'if (.markers | type) != "array" then error("no markers") else (.markers | index("checks_failed")) != null end' \
+  <<< "${WAITED:-null}" 2>/dev/null) || paired_fail "could not read the result of the wait for PR #${PR_NUMBER}'s checks"
+if [ "${FAILED}" = "true" ]; then
+  paired_refuse "PR #${PR_NUMBER} was not merged: $(jq -r '.context // ""' <<< "${WAITED}"). Fix the cause on release/${HOST_VERSION} or in ${UNPATCH_PATH} and resume with \`--from-step paired-unpatch\`, which checks and pushes the new head; after rerunning a CI job alone, a plain resume is enough"
+fi
 HEAD_SHA="${PR_HEAD}" BASE_BRANCH="release/${HOST_VERSION}" LINKED_ISSUES="" REVIEW_WITHHELD=false \
   ON_REFUSED=refuse lib_run "${MERGE_SCRIPT}" >&2 || exit 1
 paired_emit "Squash-merged PR #${PR_NUMBER} into release/${HOST_VERSION}, which now builds from the published crates."

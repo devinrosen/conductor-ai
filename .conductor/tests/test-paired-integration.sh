@@ -225,6 +225,24 @@ assert_eq "$(cat "$STUB_DIR/smoke_cwd")" "$(cat "$STUB_DIR/smoke_worktree")" "th
 assert_eq "cancelled" "$(cat "$STUB_DIR/smoke_run")" "unfinished runs in the copy"
 assert_cleaned_up
 
+# No CI runs the host with the unpublished library, so these checks stay on the machine (#4368).
+case_begin "a pass ran the full suite: build, clippy, every workspace test, the migration and the smokes"
+for runner in cargo-test nextest; do
+  setup 1
+  [ "$runner" = cargo-test ] || touch "$STUB_DIR/nextest"
+  integrate
+  assert_exit 0
+  tests="test --workspace --no-fail-fast"
+  [ "$runner" = cargo-test ] || tests="nextest run --workspace --no-fail-fast"
+  assert_eq "cargo build --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo $tests
+conductor repo list
+conductor pipeline schema-versions
+smokes" "$(awk -F '|' '$4 ~ /^(update|nextest --version)/ { next } $1 == "smokes" { print $1; next } { print $1 " " $4 }' "$STUB_DIR/calls")" \
+    "what ran with $runner"
+done
+
 case_begin "the status goes on the commit before the library's version commit"
 setup 2
 commit_file "$LIB_SEED" v.txt v "release: 0.24.0-alpha"
