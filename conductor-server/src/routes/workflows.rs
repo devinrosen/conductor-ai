@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::step_pools::StepPools;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::{resume_run, ResumeError, ResumeOptions, ResumeRefusal, ResumeStart};
 use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
-    estimation, final_run_refusal, validate_resume_preconditions, ConductorWorkflowRun, OpenGate,
-    WorkflowDef, WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
-    WorkflowStepStatus,
+    estimation, ConductorWorkflowRun, OpenGate, WorkflowDef, WorkflowHistory,
+    WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::WorktreeManager;
 
@@ -277,29 +277,60 @@ fn admission_api_error(e: ConductorError) -> ApiError {
     }
 }
 
-/// Run the usage admission check (#3491) for a resume off the async runtime, on its own
-/// connection (the probe can take a minute), before the run thread is spawned
-/// so a refusal is an immediate 409. The run then gets the decision as
-/// `Admitted`.
-async fn check_resume_admission(
+/// A refusal that a person can act on is a 409 with a code (#3993), not the 500 that a plain
+/// workflow error maps to.
+fn resume_api_error(run_id: &str, e: ResumeError) -> ApiError {
+    let (reason, message) = match e {
+        ResumeError::Refused { reason, message } => (reason, message),
+        ResumeError::Failed(e) => return admission_api_error(e),
+    };
+    tracing::warn!("resume of run {run_id} refused: {message}");
+    let code = match reason {
+        ResumeRefusal::Held | ResumeRefusal::RestartWithStep => {
+            return ApiError::Core(ConductorError::Workflow(message));
+        }
+        ResumeRefusal::Dismissed => "run_dismissed",
+        ResumeRefusal::Final
+        | ResumeRefusal::BeingCancelled
+        | ResumeRefusal::Queued
+        | ResumeRefusal::StepNotFound
+        | ResumeRefusal::NoTarget
+        | ResumeRefusal::NoSnapshot => "run_not_resumable",
+    };
+    ApiError::Conflict(Box::new(ErrorResponse {
+        code: Some(code),
+        ..ErrorResponse::new(message)
+    }))
+}
+
+/// Check the resume of `run_id` and return what to start, with the run it starts; `None` when the
+/// queue runner resumes it. Off the async runtime and on its own connection, because the usage
+/// check (#3491) can take a minute.
+async fn allowed_resume(
     state: &AppState,
     config: &conductor_core::config::Config,
-    run: ConductorWorkflowRun,
-    force: bool,
-) -> Result<conductor_core::workflow::UsageAdmission, ApiError> {
-    use conductor_core::workflow::UsageAdmission;
+    run_id: &str,
+    options: ResumeOptions,
+) -> Result<Option<(ResumeStart, ConductorWorkflowRun)>, ApiError> {
     let db_path = state.db_path.clone();
     let config = config.clone();
-    let decision = tokio::task::spawn_blocking(move || -> Result<_, ConductorError> {
+    let run_id = run_id.to_string();
+    tokio::task::spawn_blocking(move || {
         let conn = conductor_core::db::open_database(&db_path)?;
-        conductor_core::usage::admission::admit_run_resume(&conn, &config, &run, force)
+        let resumed = resume_run(&conn, &config, &run_id, &options)
+            .map_err(|e| resume_api_error(&run_id, e))?;
+        let Ok(start) = resumed.into_caller() else {
+            return Ok(None);
+        };
+        let run =
+            conductor_core::workflow::get_workflow_run(&conn, &start.run_id)?.ok_or_else(|| {
+                ConductorError::WorkflowRunNotFound {
+                    id: start.run_id.clone(),
+                }
+            })?;
+        Ok(Some((*start, run)))
     })
-    .await
-    .map_err(|e| ApiError::Internal(format!("usage admission task failed: {e}")))?
-    .map_err(admission_api_error)?;
-    Ok(decision
-        .map(|d| UsageAdmission::Admitted(Box::new(d)))
-        .unwrap_or_default())
+    .await?
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1014,13 +1045,13 @@ pub async fn dismiss_workflow_run(
     ),
     request_body(content = ResumeWorkflowRequest, description = "Resume parameters"),
     responses(
-        (status = 202, description = "Workflow resume started", body = RunActionResponse),
+        (status = 202, description = "Workflow resume started, by the queue runner when the run is a queue item's", body = RunActionResponse),
         (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
-        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
-        (status = 500, description = "The run is running, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
+        (status = 500, description = "A process still runs the run, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
@@ -1029,67 +1060,44 @@ pub async fn dismiss_workflow_run(
 /// It answers as soon as the run is accepted; the run then continues in the background.
 /// A completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or
 /// without `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal
-/// is undone.
+/// is undone. A child run is resumed through the root run of its tree, and `from_step` is then a
+/// step of the root.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<ResumeWorkflowRequest>,
 ) -> Result<(StatusCode, Json<RunActionResponse>), ApiError> {
     let config = state.config.read().await.clone();
-    let model = req.model.clone();
-    let from_step = req.from_step.clone();
-    let restart = req.restart.unwrap_or(false);
+    let options = ResumeOptions {
+        step: req.from_step,
+        model: req.model,
+        runtime: None,
+        restart: req.restart.unwrap_or(false),
+        force: req.force.unwrap_or(false),
+    };
+    let accepted = (
+        StatusCode::ACCEPTED,
+        Json(RunActionResponse {
+            status: "resuming",
+            run_id: id.clone(),
+        }),
+    );
 
-    // Validate the run exists and is in a resumable state before spawning.
-    // Also capture the workflow name and target label for the completion notification.
-    let (workflow_name, target_label, run_repo_id, run_worktree_id, resume_run) = {
-        let db = state.db.lock().await;
-        let run = conductor_core::workflow::get_workflow_run(&db, &id)?.ok_or_else(|| {
-            ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() })
-        })?;
-        // A final run is a refusal a person can act on (start a new run), so it's a 409, not
-        // the 500 a plain workflow error maps to (#3993).
-        if let Some(refusal) = final_run_refusal(&run.status) {
-            tracing::warn!("resume of run {id} refused: {refusal}");
-            return Err(ApiError::Conflict(Box::new(ErrorResponse {
-                code: Some("run_not_resumable"),
-                ..ErrorResponse::new(refusal.to_string())
-            })));
-        }
-        validate_resume_preconditions(&run.status, restart, from_step.as_deref())
-            .map_err(ApiError::Core)?;
-        // Refused before usage admission, so no probe is spent on it (#4078).
-        if let Some(refusal) = conductor_core::workflow::dismissed_run_refusal(&run) {
-            tracing::warn!("resume of run {id} refused: {refusal}");
-            return Err(ApiError::Conflict(Box::new(ErrorResponse {
-                code: Some("run_dismissed"),
-                ..ErrorResponse::new(refusal)
-            })));
-        }
-        (
-            run.workflow_name.clone(),
-            run.target_label.clone(),
-            run.repo_id.clone(),
-            run.worktree_id.clone(),
-            run,
-        )
-    }; // DB lock released here
-
-    let usage_admission =
-        check_resume_admission(&state, &config, resume_run, req.force.unwrap_or(false)).await?;
+    let Some((start, run)) = allowed_resume(&state, &config, &id, options).await? else {
+        return Ok(accepted);
+    };
 
     // Spawn blocking task with its own DB connection
     let state_clone = state.clone();
-    let run_id = id.clone();
     tokio::task::spawn_blocking(move || {
         let params = WorkflowResumeStandalone {
-            usage_admission,
+            usage_admission: start.usage_admission,
             config,
-            workflow_run_id: run_id,
-            model,
-            runtime: None,
-            from_step,
-            restart,
+            workflow_run_id: start.run_id,
+            model: start.options.model,
+            runtime: start.options.runtime,
+            from_step: start.options.step,
+            restart: start.options.restart,
             db_path: Some(state_clone.db_path.clone()),
             conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
             shutdown: None,
@@ -1099,7 +1107,7 @@ pub async fn resume_workflow_endpoint(
         let result = conductor_core::workflow::resume_workflow_standalone(&params);
 
         let (resume_repo_slug, resume_branch) =
-            conductor_core::notify::parse_target_label(target_label.as_deref());
+            conductor_core::notify::parse_target_label(run.target_label.as_deref());
 
         // Determine run_id and outcome first, then acquire locks once for the
         // single notification call (one lock acquisition regardless of Ok/Err).
@@ -1114,7 +1122,7 @@ pub async fn resume_workflow_endpoint(
                         res.workflow_run_id.clone(),
                         succeeded,
                         Some(res.workflow_run_id.clone()),
-                        run_worktree_id.clone(),
+                        run.worktree_id.clone(),
                         Some(emit_status_for(res)),
                     )
                 }
@@ -1124,8 +1132,8 @@ pub async fn resume_workflow_endpoint(
             &state_clone,
             &WorkflowNotificationArgs {
                 run_id: &notify_run_id,
-                workflow_name: &workflow_name,
-                target_label: target_label.as_deref(),
+                workflow_name: &run.workflow_name,
+                target_label: run.target_label.as_deref(),
                 succeeded: notify_succeeded,
                 parent_workflow_run_id: None, // workflows resumed from web are always root runs
                 repo_slug: resume_repo_slug,
@@ -1133,8 +1141,8 @@ pub async fn resume_workflow_endpoint(
                 duration_ms: None,
                 ticket_url: None,
                 error: None,
-                repo_id: run_repo_id.as_deref(),
-                worktree_id: run_worktree_id.as_deref(),
+                repo_id: run.repo_id.as_deref(),
+                worktree_id: run.worktree_id.as_deref(),
             },
         );
         if let (Some(emit_run_id), Some(emit_status)) = (emit_run_id_opt, emit_status_opt) {
@@ -1148,13 +1156,7 @@ pub async fn resume_workflow_endpoint(
         }
     });
 
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(RunActionResponse {
-            status: "resuming",
-            run_id: id,
-        }),
-    ))
+    Ok(accepted)
 }
 
 #[utoipa::path(

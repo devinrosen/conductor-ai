@@ -553,7 +553,12 @@ pub fn get_gate_approval_state(
     )
 }
 
-fn validate_gate_selections(conn: &Connection, step_id: &str, selections: &[String]) -> Result<()> {
+/// Refuse a selection that isn't among the gate's options.
+pub(crate) fn validate_gate_selections(
+    conn: &Connection,
+    step_id: &str,
+    selections: &[String],
+) -> Result<()> {
     // Get the stored gate options for this step
     let mut stmt =
         conn.prepare_cached("SELECT gate_options FROM workflow_run_steps WHERE id = :id")?;

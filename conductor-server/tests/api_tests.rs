@@ -1227,6 +1227,99 @@ async fn contract_resume_running_run_keeps_500() {
     );
 }
 
+/// A run that waits at a gate whose process is alive continues by itself once it is answered.
+#[tokio::test]
+async fn contract_resume_waiting_run_with_a_live_engine_is_refused() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_waiting_gate(conn);
+        conn.execute(
+            "UPDATE workflow_runs SET owner_token = 'engine', \
+                 lease_until = datetime('now', '+1 hour') WHERE id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=waiting")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.get("code").is_none(), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("still alive"),
+        "{body}"
+    );
+    assert_eq!(stored_run_status(&server.conn(), run_id), "waiting");
+}
+
+/// A queue item's run is resumed by the queue's rules: while the item runs, not at all.
+#[tokio::test]
+async fn contract_resume_queued_run_follows_the_queue() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_check_run(conn, "failed");
+        seed_check_step(conn, &run_id, "failed");
+        let items = queue_tickets(conn, &["1"]);
+        queue::edit_item(conn, &items[0], |item| {
+            item.state = queue::QueueState::Running;
+            item.workflow_run_id = Some(run_id.clone());
+            item.worktree_id = Some("w1".into());
+        })
+        .unwrap();
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=failed")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+    let url = format!("{runs}/{run_id}/resume");
+
+    let (status, body) = post_json(url.clone(), json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "run_not_resumable", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("queue item test-repo#1"), "{body}");
+    assert!(error.contains("conductor queue retry"), "{body}");
+
+    // Once it failed, the queue runner resumes it.
+    let item = queue::list_items(&server.conn()).unwrap().remove(0);
+    let from = queue::ParkedFrom::Run;
+    queue::park_item(&server.conn(), &item.id, "failed", from, None, None, None).unwrap();
+    let (status, body) = post_json(url, json!({"from_step": "check"})).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body, json!({"status": "resuming", "run_id": run_id}));
+    let item = queue::get_item(&server.conn(), &item.id).unwrap();
+    assert_eq!(item.resume_from_step.as_deref(), Some("check"));
+    assert_eq!(stored_run_status(&server.conn(), run_id), "failed");
+}
+
+/// The answer names the run and the step, and both have to match.
+#[tokio::test]
+async fn contract_gate_answer_for_another_runs_step_is_refused() {
+    let server = TestServer::spawn(|conn| {
+        seed_waiting_gate(conn);
+        conductor_core::test_helpers::insert_test_wf_run(conn, "other", "wf", "waiting", None);
+    })
+    .await;
+    for action in ["approve", "reject"] {
+        let url = format!("{}/api/workflows/runs/other/gate/{action}", server.base);
+        let (status, body) = post_json(url, json!({"step_id": "g1"})).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["code"], "gate_not_waiting", "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("it belongs to run"), "{body}");
+    }
+    let g1: String = server
+        .conn()
+        .query_row(
+            "SELECT status FROM workflow_run_steps WHERE id = 'g1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(g1, "waiting");
+}
+
 #[tokio::test]
 async fn contract_gate_approve_and_reject() {
     for (action, answer, stored) in [

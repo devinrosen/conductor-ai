@@ -5,30 +5,35 @@
 //! while it waited. When the pool is full the run suspends, and the queue runner resumes it once
 //! it has a place. A run started outside the queue goes straight on, unless it was assigned a pool
 //! (#4086) and that is full.
+//!
+//! runkon-ops records the answer (#4149), except a person's answer to a gate that a resolver
+//! decides, such as `pr_checks`: runkon takes none, so conductor writes that one itself.
 
 use std::collections::HashSet;
 
 use chrono::Utc;
-use runkon_ops::PoolView;
+use runkon_ops::{AnswerGate, OpError, PoolView, RefusalCode};
 use runkon_pool::{Holder, PoolKey};
 use rusqlite::{named_params, Connection};
 
 use super::pool_wait::item_slot_wait;
 use super::readiness::shown_state;
+use super::run_ops::answer_run_gate;
 use super::runkon::item::{merge_pool, pool_of, RunKind};
 use super::store::Stores;
 use super::{resolve_item, QueueItem, QueueState};
-use crate::db::{immediate, query_collect};
+use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::waits::{parse_since, root_run_id};
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
+use crate::workflow::manager::steps::validate_gate_selections;
 use crate::workflow::{
     get_run_place, get_workflow_run_status, waiting_gates_in_tree, GateRefusal, GateRefusalReason,
     OpenGate, WaitGateSummary, WorkflowRunStatus,
 };
 
 /// A person's answer to a gate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum GateAnswer<'a> {
     Approve {
         feedback: Option<&'a str>,
@@ -37,6 +42,25 @@ pub enum GateAnswer<'a> {
     Reject {
         feedback: Option<&'a str>,
     },
+}
+
+impl GateAnswer<'_> {
+    fn request(&self) -> AnswerGate {
+        let (answer, feedback) = match *self {
+            GateAnswer::Approve {
+                feedback,
+                selections,
+            } => {
+                let selections = selections.unwrap_or_default().iter().cloned();
+                (AnswerGate::approve().with_selections(selections), feedback)
+            }
+            GateAnswer::Reject { feedback } => (AnswerGate::reject(), feedback),
+        };
+        match feedback {
+            Some(feedback) => answer.with_feedback(feedback),
+            None => answer,
+        }
+    }
 }
 
 /// A recorded answer.
@@ -82,8 +106,8 @@ impl AfterAnswer {
 ///
 /// The answer has to name its gate, so it can't land on a later one (#3822). Without a
 /// `step_id`, or when that step isn't a waiting gate of this run (any more), it is refused
-/// with [`ConductorError::GateAnswerRefused`] and nothing changes. The check and the write are
-/// in one immediate transaction, so of two answers the first is kept.
+/// with [`ConductorError::GateAnswerRefused`] and nothing changes. The write only takes a gate
+/// that still waits, so of two answers the first is kept. `conn` must not be in a transaction.
 ///
 /// `after` says what the pools look like right after the answer. It is for the person only: the
 /// engine asks for the place itself.
@@ -164,8 +188,8 @@ pub fn answer_item_gate(
 ) -> Result<AnsweredGate> {
     let item = resolve_item(conn, ticket)?;
     let step_id = step_id.map(str::trim).filter(|id| !id.is_empty());
-    // `answer_gate` checks the step again under its write lock, so an answer that lands after
-    // this lookup is still refused.
+    // `answer_gate` checks the step again when it writes, so an answer that comes after another
+    // one, which landed since this lookup, is still refused.
     let reason = match step_id {
         None => GateRefusalReason::StepIdMissing,
         Some(step_id) => match gate_run(conn, &item, step_id)? {
@@ -243,15 +267,20 @@ fn record(
     by: &str,
     answer: GateAnswer<'_>,
 ) -> Result<(String, String)> {
-    let tx = immediate(conn)?;
-    if get_workflow_run_status(&tx, run_id)?.is_none() {
+    // runkon refuses an empty ID.
+    let step_id = step_id.map(str::trim).unwrap_or_default();
+    let was_open = answer_target(conn, step_id)?.is_some_and(|target| target.is_open);
+    let recorded = answer_run_gate(conn, run_id, step_id, &answer.request(), by)?;
+
+    // What the step is now, for its name and for the words of a refusal.
+    if get_workflow_run_status(conn, run_id)?.is_none() {
         return Err(ConductorError::WorkflowRunNotFound { id: run_id.into() });
     }
-    let refuse = |reason| Err(refused(&tx, Some(run_id), reason));
-    let Some(step_id) = step_id.map(str::trim).filter(|id| !id.is_empty()) else {
+    let refuse = |reason| Err(refused(conn, Some(run_id), reason));
+    if step_id.is_empty() {
         return refuse(GateRefusalReason::StepIdMissing);
-    };
-    let Some(target) = answer_target(&tx, step_id)? else {
+    }
+    let Some(target) = answer_target(conn, step_id)? else {
         return refuse(no_such_step(step_id));
     };
     if target.run_id != run_id {
@@ -260,19 +289,59 @@ fn record(
             detail: format!("it belongs to run {}", target.run_id),
         });
     }
+    let is_ours = was_open && !target.is_open && target.answered_by.as_deref() == Some(by);
+    match recorded {
+        Ok(()) => {}
+        // The answer is written before runkon reads what came of it, and only that read failed.
+        Err(OpError::Failed(e)) if is_ours => {
+            tracing::warn!(run_id, step_id, "the gate's answer is recorded, but: {e}");
+        }
+        Err(OpError::Refused(_)) if !target.is_open => {
+            return refuse(target.closed_reason(step_id));
+        }
+        Err(OpError::Refused(refusal)) if by_conductor(refusal.code) => {
+            answer_directly(conn, step_id, by, answer)?;
+        }
+        Err(error) => {
+            if let GateAnswer::Approve {
+                selections: Some(selections),
+                ..
+            } = answer
+            {
+                // A wrong selection, in conductor's words.
+                validate_gate_selections(conn, step_id, selections)?;
+            }
+            return Err(error.into());
+        }
+    }
+    Ok((step_id.to_string(), target.step_name))
+}
+
+/// Whether an open gate that runkon refused with `code` is answered by conductor itself: a person
+/// may overrule the resolver of a gate, and a row from before gates had a type still waits.
+fn by_conductor(code: RefusalCode) -> bool {
+    matches!(
+        code,
+        RefusalCode::GateNotForPerson | RefusalCode::GateNotFound
+    )
+}
+
+/// Write the answer without runkon-ops. It is refused when the gate doesn't wait any more.
+fn answer_directly(
+    conn: &Connection,
+    step_id: &str,
+    by: &str,
+    answer: GateAnswer<'_>,
+) -> Result<()> {
     match answer {
         GateAnswer::Approve {
             feedback,
             selections,
-        } => {
-            crate::workflow::approve_gate(&tx, step_id, by, feedback, selections)?;
-        }
+        } => crate::workflow::approve_gate(conn, step_id, by, feedback, selections),
         GateAnswer::Reject { feedback } => {
-            crate::workflow::reject_gate(&tx, step_id, by, feedback)?;
+            crate::workflow::reject_gate(conn, step_id, by, feedback)
         }
     }
-    tx.commit()?;
-    Ok((step_id.to_string(), target.step_name))
 }
 
 /// What the run `run_id`, whose gate was just answered, waits for.
@@ -601,6 +670,63 @@ mod tests {
             assert_eq!(gate.run_id, holder);
             assert!(steps(&conn).contains(&step(other, "waiting", None)));
         }
+    }
+
+    /// A person may overrule CI, which runkon-ops leaves to the gate's resolver.
+    #[test]
+    fn a_gate_that_a_resolver_decides_is_still_answered_by_hand() {
+        for gate_type in ["pr_checks", "pr_approval"] {
+            for (answer, status) in [(APPROVE, "completed"), (REJECT, "failed")] {
+                let conn = create_test_conn();
+                run(&conn, "run1", "wf", "waiting", None);
+                gate(&conn, "ci", "run1", gate_type, "waiting");
+                answer_gate(&conn, "run1", Some("ci"), "me", answer).unwrap();
+                let answered = step("ci", status, Some("me"));
+                assert_eq!(steps(&conn), [answered], "{gate_type}");
+
+                let late = answer_gate(&conn, "run1", Some("ci"), "you", APPROVE).unwrap_err();
+                assert_eq!(refusal(late).code(), "gate_already_answered");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_selection_is_late_on_an_answered_gate_and_wrong_on_an_open_one() {
+        let conn = create_test_conn();
+        run(&conn, "run1", "wf", "waiting", None);
+        gate(&conn, "pick", "run1", "human_review", "waiting");
+        conn.execute(
+            r#"UPDATE workflow_run_steps SET gate_options = '[{"value":"a","label":"A"}]'"#,
+            [],
+        )
+        .unwrap();
+        let wrong = ["b".to_string()];
+        let pick = |selections| {
+            let answer = GateAnswer::Approve {
+                feedback: None,
+                selections: Some(selections),
+            };
+            answer_gate(&conn, "run1", Some("pick"), "me", answer)
+        };
+        let open = pick(&wrong).unwrap_err();
+        assert!(matches!(open, ConductorError::InvalidInput(_)), "{open}");
+        assert!(open.to_string().contains("Invalid gate selection 'b'"));
+        assert_eq!(steps(&conn), [step("pick", "waiting", None)]);
+
+        let right = ["a".to_string()];
+        pick(&right).unwrap();
+        let late = refusal(pick(&wrong).unwrap_err());
+        assert_eq!(late.code(), "gate_already_answered");
+    }
+
+    #[test]
+    fn an_answer_to_a_missing_run_says_so() {
+        let conn = create_test_conn();
+        let err = answer_gate(&conn, "nope", Some("s1"), "me", APPROVE).unwrap_err();
+        assert!(
+            matches!(&err, ConductorError::WorkflowRunNotFound { id } if id == "nope"),
+            "{err}"
+        );
     }
 
     #[test]

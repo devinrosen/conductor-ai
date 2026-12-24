@@ -2342,7 +2342,7 @@ pub const CANCELLED_RUN_IS_FINAL: &str = "Cannot resume a cancelled workflow run
 /// The refusal for a run whose status is final (completed or cancelled), which no resume or
 /// restart reopens. `None` for every other status.
 ///
-/// The web resume route uses it to answer such a run with 409 rather than 500.
+/// [`crate::queue::resume_run`] says it for such a run, which the API answers with 409.
 pub fn final_run_refusal(status: &WorkflowRunStatus) -> Option<&'static str> {
     match status {
         WorkflowRunStatus::Completed => Some(COMPLETED_RUN_IS_FINAL),
@@ -2362,10 +2362,30 @@ pub fn dismissed_run_refusal(run: &runkon_flow::types::WorkflowRun) -> Option<St
     })
 }
 
-/// Validate resume preconditions that can be checked from status alone.
-///
-/// Shared by the core `resume_workflow` function and the web endpoint so that
-/// validation rules and error strings stay in a single place.
+/// Why a run that an engine runs, or is about to, can't be resumed.
+pub(crate) const ALREADY_RUNNING: &str =
+    "Cannot resume a workflow run that is already running. If its process died, start the \
+     queue runner (`conductor queue run`): it resumes dead runs.";
+
+/// Why a restart takes no step.
+pub(crate) const RESTART_WITH_STEP: &str =
+    "Cannot use --restart and --from-step together: --restart re-runs all steps, \
+     --from-step resumes from a specific step.";
+
+/// Whether the engine that ran the `running` run `run` is gone: its lease ran out. False for a run
+/// without an owner or a lease, which no engine has taken yet, and under the grace lease of a
+/// resume (`mark_run_resuming`).
+pub(crate) fn engine_is_gone(
+    run: &runkon_flow::types::WorkflowRun,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    run.status == WorkflowRunStatus::Running
+        && (run.owner_token.is_some() || run.lease_until.is_some())
+        && run.lease_expired(now) == Some(true)
+}
+
+/// Validate resume preconditions that can be checked from status alone: the engine's last guard,
+/// for the resumes that [`crate::queue::resume_run`] didn't check.
 pub fn validate_resume_preconditions(
     status: &WorkflowRunStatus,
     restart: bool,
@@ -2376,18 +2396,10 @@ pub fn validate_resume_preconditions(
         return Err(ConductorError::Workflow(refusal.to_string()));
     }
     if matches!(status, WorkflowRunStatus::Running) {
-        return Err(ConductorError::Workflow(
-            "Cannot resume a workflow run that is already running. If its process died, start the \
-             queue runner (`conductor queue run`): it resumes dead runs."
-                .to_string(),
-        ));
+        return Err(ConductorError::Workflow(ALREADY_RUNNING.to_string()));
     }
     if restart && from_step.is_some() {
-        return Err(ConductorError::Workflow(
-            "Cannot use --restart and --from-step together: --restart re-runs all steps, \
-             --from-step resumes from a specific step."
-                .to_string(),
-        ));
+        return Err(ConductorError::Workflow(RESTART_WITH_STEP.to_string()));
     }
     Ok(())
 }
@@ -2483,7 +2495,13 @@ fn resume_workflow_with(
                 ))
             })?;
 
-        validate_resume_preconditions(&wf_run.status, input.restart, input.from_step)?;
+        // A dead engine leaves its run `running`; it is as resumable as one marked so.
+        let status = if engine_is_gone(&wf_run, chrono::Utc::now()) {
+            &WorkflowRunStatus::NeedsResume
+        } else {
+            &wf_run.status
+        };
+        validate_resume_preconditions(status, input.restart, input.from_step)?;
 
         // A dismissed top-level run isn't resumable until the dismissal is undone (#4078). A
         // parent's resume of a child that was dismissed on its own still goes ahead.

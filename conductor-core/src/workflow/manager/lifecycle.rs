@@ -2,12 +2,14 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use runkon_flow::traits::persistence::RunStatusWrite;
+use runkon_queue::cancel::is_held;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
 use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
+use crate::queue::run_ops::cancel_through_ops;
 
 use crate::workflow::run_figures::{
     close_pool_waits, close_usage_waits, record_best_effort, record_stopped_gap,
@@ -503,12 +505,20 @@ fn cancel_pending_usage_resume(
 /// Cancel a run: stop its agents, fail its open steps, cancel its child runs and end it
 /// `cancelled` with `reason`.
 ///
-/// While an engine runs it, the run is marked `cancelling` first. Stopping an agent can take
-/// seconds, and the engine sees the stopped agent as a failed attempt: it then reads the run's
-/// status (and its ancestors') to decide whether to start a retry or `on_fail`, so the cancel
-/// must be stored before the agent is stopped (runkon/runkon#301). A run with no live lease
-/// has no engine that could retry, and none that would finish a `cancelling` run if this
-/// process died, so it goes straight to `cancelled`.
+/// The cancel itself is runkon-ops' (#4149): it marks the run `cancelling`, and ends it, frees its
+/// pool places and ends the runs under it when neither an engine nor a queue runner is left to do
+/// that.
+///
+/// While an engine holds the run, that comes first. Stopping an agent can take seconds, and the
+/// engine sees the stopped agent as a failed attempt: it then reads the run's status (and its
+/// ancestors') to decide whether to start a retry or `on_fail`, so the cancel must be stored before
+/// the agent is stopped (runkon/runkon#301). A run no engine holds has none that could retry, so
+/// its agents are stopped first, and it never shows as ended while they still run.
+///
+/// A run that is `cancelling` already is only given to runkon-ops again, which ends it if nothing
+/// is left to do that.
+///
+/// `conn` must not be in a transaction.
 ///
 /// A running script step isn't stopped here: the engine that runs it owns the process. It reads
 /// the stored cancel (the run's or an ancestor's) about once a second, stops the script's process
@@ -533,26 +543,20 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         )));
     }
 
-    // Engine already set the run to Cancelling — cooperative cleanup is in
-    // progress. A second cancel_run() call would race the engine; return
-    // success without re-running the cancellation sequence.
+    // The first cancel is in progress: stopping the agents again would race its engine.
     if run.status == WorkflowRunStatus::Cancelling {
-        return Ok(());
+        return cancel_through_ops(conn, run_id, reason);
     }
 
-    let mut marked_cancelling = false;
-    if run.lease_expired(Utc::now()) == Some(false) {
-        match update_workflow_status_guarded(
-            conn,
-            run_id,
-            WorkflowRunStatus::Cancelling,
-            Some(reason),
-            None,
-        ) {
-            Ok(write) => marked_cancelling = matches!(write, RunStatusWrite::Applied),
-            // Still stop the agents: the final write below reports a lasting problem.
-            Err(e) => tracing::warn!("run {run_id}: could not mark it cancelling: {e}"),
+    // The final write below reports a lasting problem, so an error here stops nothing.
+    let cancel = || {
+        if let Err(e) = cancel_through_ops(conn, run_id, reason) {
+            tracing::warn!("run {run_id}: could not mark it cancelling: {e}");
         }
+    };
+    let held = is_held(&run, Utc::now());
+    if held {
+        cancel();
     }
 
     let agent_mgr = AgentManager::new(conn);
@@ -612,6 +616,10 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         }
     }
 
+    if !held {
+        cancel();
+    }
+
     // The run may have ended while its steps were cancelled: its status stands. If it ended
     // `cancelled` the cancel took effect; otherwise the person hears that it came too late.
     match update_workflow_status_guarded(
@@ -625,14 +633,12 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         RunStatusWrite::Kept {
             status: WorkflowRunStatus::Cancelled,
         } => {
-            // The engine saw `cancelling` and ended the run first, with its own summary.
-            if marked_cancelling {
-                conn.execute(
-                    "UPDATE workflow_runs SET result_summary = :reason \
-                     WHERE id = :id AND status = 'cancelled'",
-                    named_params![":reason": reason, ":id": run_id],
-                )?;
-            }
+            // The engine or runkon-ops ended the run first, with its own summary or none.
+            conn.execute(
+                "UPDATE workflow_runs SET result_summary = :reason \
+                 WHERE id = :id AND status = 'cancelled'",
+                named_params![":reason": reason, ":id": run_id],
+            )?;
             Ok(())
         }
         RunStatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(

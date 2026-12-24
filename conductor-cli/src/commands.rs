@@ -1105,7 +1105,7 @@ pub enum WorkflowCommands {
     },
     /// Resume a failed or stalled workflow run
     #[command(
-        after_help = "Examples:\n  conductor workflow resume 01ABC123 --restart\n  conductor workflow resume 01ABC123 --from-step run-tests\n  # Find run IDs: conductor workflow runs my-repo"
+        after_help = "A child run is resumed through the root run of its tree, and --from-step then names a step of the root. A queue item's current run is resumed by the queue runner, only while the item is failed and offers a resume, and takes no --model, --restart or --force; see conductor queue status and conductor queue retry.\n\nExamples:\n  conductor workflow resume 01ABC123 --restart\n  conductor workflow resume 01ABC123 --from-step run-tests\n  # Find run IDs: conductor workflow runs my-repo"
     )]
     Resume {
         /// Workflow run ID

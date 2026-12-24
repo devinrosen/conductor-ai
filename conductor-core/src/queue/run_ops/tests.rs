@@ -1,0 +1,392 @@
+use chrono::Duration;
+use serde_json::json;
+
+use super::*;
+use crate::queue::{edit_item, insert_item, park_item, seed_runner, set_state};
+use crate::queue::{ParkedFrom, QueueState};
+use crate::test_helpers::{
+    create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step,
+    insert_test_worktree,
+};
+
+/// The definition of a workflow whose only step is `body`.
+fn definition(body: &str) -> String {
+    let source = format!(
+        "workflow wf {{\n  meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n  {body}\n}}\n"
+    );
+    let def = crate::workflow::parse_workflow_str(&source, "<test>").unwrap();
+    serde_json::to_string(&def).unwrap()
+}
+
+/// A run `id` with `status` in the worktree `w1`, with a failed step `verify`.
+fn add_run(conn: &Connection, id: &str, status: &str) {
+    insert_test_wf_run(conn, id, "wf", status, None);
+    let at = "2026-01-01T00:00:01Z";
+    let step = format!("{id}-verify");
+    insert_test_wf_step(
+        conn, &step, id, "verify", "script", "failed", 0, at, None, None,
+    );
+    conn.execute(
+        "UPDATE workflow_runs SET worktree_id = 'w1', repo_id = 'r1', definition_snapshot = ?2 \
+         WHERE id = ?1",
+        [id, &definition("script verify { run = \"verify.sh\" }")],
+    )
+    .unwrap();
+}
+
+/// A database with the run `run1`, as `status`.
+fn with_run(status: &str) -> Connection {
+    let conn = create_test_conn();
+    insert_test_repo(&conn, "r1", "alpha", "/nonexistent");
+    insert_test_worktree(&conn, "w1", "r1", "one", "/nonexistent/one");
+    add_run(&conn, "run1", status);
+    conn
+}
+
+/// Change the run `run1` with the SQL `set`.
+fn set(conn: &Connection, set: &str) {
+    let sql = format!("UPDATE workflow_runs SET {set} WHERE id = 'run1'");
+    assert_eq!(conn.execute(&sql, []).unwrap(), 1);
+}
+
+fn no_probe() -> Config {
+    let mut config = Config::default();
+    config.usage.probe = false;
+    config
+}
+
+fn resume(
+    conn: &Connection,
+    run_id: &str,
+    options: &ResumeOptions,
+) -> std::result::Result<ResumedRun, ResumeError> {
+    resume_run(conn, &no_probe(), run_id, options)
+}
+
+/// What the caller is told to start.
+fn allowed(conn: &Connection, run_id: &str, options: &ResumeOptions) -> ResumeStart {
+    match resume(conn, run_id, options).unwrap() {
+        ResumedRun::Caller(start) => *start,
+        other => panic!("not the caller's to resume: {other:?}"),
+    }
+}
+
+/// The reason and the words of the refusal, which left the run `run1` as it was.
+fn refused(conn: &Connection, run_id: &str, options: &ResumeOptions) -> (ResumeRefusal, String) {
+    let before = run_status(conn);
+    let refusal = match resume(conn, run_id, options).unwrap_err() {
+        ResumeError::Refused { reason, message } => (reason, message),
+        ResumeError::Failed(e) => panic!("not a refusal: {e}"),
+    };
+    assert_eq!(run_status(conn), before);
+    refusal
+}
+
+fn run_status(conn: &Connection) -> WorkflowRunStatus {
+    get_workflow_run(conn, "run1")
+        .unwrap()
+        .unwrap()
+        .status
+        .clone()
+}
+
+fn plain() -> ResumeOptions {
+    ResumeOptions::default()
+}
+
+fn from_step(step: &str) -> ResumeOptions {
+    ResumeOptions {
+        step: Some(step.into()),
+        ..plain()
+    }
+}
+
+#[test]
+fn a_failed_or_stopped_run_is_the_callers_to_resume_with_what_was_asked() {
+    for status in ["failed", "stopped", "needs_resume"] {
+        let conn = with_run(status);
+        let start = allowed(&conn, "run1", &plain());
+        assert_eq!(start.run_id, "run1", "{status}");
+        assert_eq!(start.options, plain());
+        // No agent runs, so the usage check lets it through; its decision goes with the start.
+        assert!(matches!(start.usage_admission, UsageAdmission::Admitted(_)));
+    }
+
+    let conn = with_run("failed");
+    let start = allowed(&conn, "run1", &from_step("verify"));
+    assert_eq!(start.options.step.as_deref(), Some("verify"));
+    let options = ResumeOptions {
+        model: Some("opus".into()),
+        runtime: Some("claude".into()),
+        restart: true,
+        ..plain()
+    };
+    let start = allowed(&conn, "run1", &options);
+    assert_eq!(start.options.model.as_deref(), Some("opus"));
+    assert_eq!(start.options.runtime.as_deref(), Some("claude"));
+    assert!(start.options.restart);
+}
+
+#[test]
+fn a_running_run_is_resumed_only_when_its_engine_is_gone() {
+    let conn = with_run("running");
+    set(
+        &conn,
+        "owner_token = 'engine', lease_until = datetime('now', '-60 seconds')",
+    );
+    assert_eq!(allowed(&conn, "run1", &plain()).run_id, "run1");
+
+    for lease in [
+        // A live engine.
+        "owner_token = 'engine', lease_until = datetime('now', '+60 seconds')",
+        // Just started or resumed, and not taken by its engine yet.
+        "owner_token = NULL, lease_until = datetime('now', '+60 seconds')",
+        "owner_token = NULL, lease_until = NULL",
+    ] {
+        set(&conn, lease);
+        let (reason, message) = refused(&conn, "run1", &plain());
+        assert_eq!(reason, ResumeRefusal::Held, "{lease}");
+        assert!(message.contains("already running"), "{message}");
+    }
+}
+
+#[test]
+fn a_waiting_run_that_a_live_engine_holds_is_refused() {
+    let conn = with_run("waiting");
+    set(
+        &conn,
+        "owner_token = 'engine', lease_until = datetime('now', '+60 seconds')",
+    );
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::Held);
+    assert!(message.contains("it is waiting"), "{message}");
+}
+
+#[test]
+fn an_ended_a_cancelling_and_a_dismissed_run_are_refused() {
+    for (status, reason, says) in [
+        ("completed", ResumeRefusal::Final, "a completed"),
+        ("cancelled", ResumeRefusal::Final, "a cancelled"),
+        (
+            "cancelling",
+            ResumeRefusal::BeingCancelled,
+            "being cancelled",
+        ),
+    ] {
+        let conn = with_run(status);
+        let (refused_as, message) = refused(&conn, "run1", &plain());
+        assert_eq!(refused_as, reason, "{status}");
+        assert!(message.contains(says), "{message}");
+    }
+
+    // Before the usage check, which would fail to read this definition.
+    let conn = with_run("failed");
+    set(&conn, "dismissed = 1, definition_snapshot = 'no JSON'");
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::Dismissed);
+    assert!(message.contains("--undo"), "{message}");
+}
+
+#[test]
+fn a_run_that_could_only_fail_again_is_refused() {
+    let conn = with_run("failed");
+    let (reason, message) = refused(&conn, "run1", &from_step("nope"));
+    assert_eq!(reason, ResumeRefusal::StepNotFound);
+    assert_eq!(message, "Step 'nope' not found in workflow run 'run1'");
+
+    let both = ResumeOptions {
+        restart: true,
+        ..from_step("verify")
+    };
+    let (reason, message) = refused(&conn, "run1", &both);
+    assert_eq!(reason, ResumeRefusal::RestartWithStep);
+    assert!(message.contains("--restart and --from-step together"));
+
+    set(&conn, "definition_snapshot = NULL");
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::NoSnapshot);
+    assert!(message.contains("no definition snapshot"), "{message}");
+
+    set(&conn, "worktree_id = NULL, repo_id = NULL");
+    let (reason, message) = refused(&conn, "run1", &plain());
+    assert_eq!(reason, ResumeRefusal::NoTarget);
+    assert!(message.contains("ephemeral"), "{message}");
+}
+
+#[test]
+fn a_missing_run_and_a_broken_definition_are_errors() {
+    let conn = with_run("failed");
+    let error = resume(&conn, "nope", &plain()).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ResumeError::Failed(ConductorError::WorkflowRunNotFound { id }) if id == "nope"
+        ),
+        "{error}"
+    );
+
+    set(&conn, "definition_snapshot = 'no JSON'");
+    let error = resume(&conn, "run1", &plain()).unwrap_err();
+    assert!(matches!(&error, ResumeError::Failed(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("Failed to deserialize"),
+        "{error}"
+    );
+}
+
+/// The refusal keeps its numbers, which the API answers with.
+#[test]
+fn a_run_that_does_not_fit_in_the_usage_window_is_refused_unless_forced() {
+    let conn = with_run("failed");
+    conn.execute(
+        "UPDATE workflow_runs SET definition_snapshot = ?1",
+        [definition("call developer")],
+    )
+    .unwrap();
+    let resets = (Utc::now() + Duration::days(3)).timestamp();
+    let reading = crate::usage::parse_rate_limit_event(&json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "allowed",
+            "unifiedWindows": {"seven_day": {"utilization": 0.99, "resetsAt": resets}},
+        },
+    }))
+    .unwrap();
+    crate::usage::record_reading(&conn, None, &reading, Utc::now()).unwrap();
+
+    let error = resume(&conn, "run1", &plain()).unwrap_err();
+    let ResumeError::Failed(ConductorError::UsageAdmissionRefused(decision)) = error else {
+        panic!("not refused for the usage: {error}");
+    };
+    assert!(!decision.admitted);
+
+    let force = ResumeOptions {
+        force: true,
+        ..plain()
+    };
+    match allowed(&conn, "run1", &force).usage_admission {
+        UsageAdmission::Admitted(decision) => assert!(decision.forced),
+        other => panic!("the forced start has no decision: {other:?}"),
+    }
+}
+
+#[test]
+fn a_child_run_resumes_the_root_of_its_tree() {
+    let conn = with_run("failed");
+    add_run(&conn, "child", "failed");
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(allowed(&conn, "child", &plain()).run_id, "run1");
+
+    set(&conn, "status = 'completed'");
+    let (reason, _) = refused(&conn, "child", &plain());
+    assert_eq!(reason, ResumeRefusal::Final);
+}
+
+/// [`with_run`], as the failed run of a queue item that failed too. Returns the item.
+fn queued() -> (Connection, String) {
+    let conn = with_run("failed");
+    let id = insert_item(&conn, "r1", "1");
+    park_item(&conn, &id, "it failed", ParkedFrom::Run, None, None, None).unwrap();
+    edit_item(&conn, &id, |item| {
+        item.workflow_run_id = Some("run1".into());
+        item.worktree_id = Some("w1".into());
+    })
+    .unwrap();
+    (conn, id)
+}
+
+#[test]
+fn the_queue_runner_resumes_the_run_of_a_failed_item() {
+    for (options, live) in [(plain(), false), (from_step("verify"), true)] {
+        let (conn, id) = queued();
+        if live {
+            seed_runner(&conn, std::process::id(), "test", Duration::hours(1));
+        }
+        match resume(&conn, "run1", &options).unwrap() {
+            ResumedRun::Runner { item, runner_live } => {
+                assert_eq!(item, "alpha#1");
+                assert_eq!(runner_live, live);
+            }
+            other => panic!("not the runner's to resume: {other:?}"),
+        }
+        let item = get_item(&conn, &id).unwrap();
+        assert_ne!(item.state, QueueState::Parked);
+        assert_eq!(item.workflow_run_id.as_deref(), Some("run1"));
+        assert_eq!(item.resume_from_step.as_deref(), Some("verify"));
+        assert_eq!(run_status(&conn), WorkflowRunStatus::Failed);
+    }
+    let message = resumed_by_runner("alpha#1", false);
+    assert!(message.contains("conductor queue run"), "{message}");
+    assert!(!resumed_by_runner("alpha#1", true).contains("conductor queue run"));
+}
+
+#[test]
+fn a_queued_run_is_resumed_by_the_queues_rules_only() {
+    let refused_for_queue = |conn: &Connection, options: &ResumeOptions, says: &str| {
+        let (reason, message) = refused(conn, "run1", options);
+        assert_eq!(reason, ResumeRefusal::Queued);
+        assert!(message.contains(says), "{message}");
+        assert!(message.contains("queue item alpha#1"), "{message}");
+        let retry = "conductor queue retry alpha#1";
+        assert!(message.contains(retry), "{message}");
+    };
+    let (conn, id) = queued();
+    let model = ResumeOptions {
+        model: Some("opus".into()),
+        ..plain()
+    };
+    let restart = ResumeOptions {
+        restart: true,
+        ..plain()
+    };
+    let force = ResumeOptions {
+        force: true,
+        ..plain()
+    };
+    for options in [model, restart, force] {
+        refused_for_queue(&conn, &options, "takes no model");
+    }
+    refused_for_queue(&conn, &from_step("nope"), "step 'nope' not found");
+    assert_eq!(get_item(&conn, &id).unwrap().state, QueueState::Parked);
+
+    set_state(&conn, &id, QueueState::Running, None).unwrap();
+    refused_for_queue(&conn, &plain(), "while the item is failed");
+}
+
+#[test]
+fn a_cancel_ends_a_run_that_nothing_holds_and_leaves_one_an_engine_holds() {
+    let conn = with_run("running");
+    set(
+        &conn,
+        "owner_token = 'engine', lease_until = datetime('now', '+60 seconds')",
+    );
+    cancel_through_ops(&conn, "run1", "enough").unwrap();
+    assert_eq!(run_status(&conn), WorkflowRunStatus::Cancelling);
+
+    set(&conn, "lease_until = datetime('now', '-60 seconds')");
+    cancel_through_ops(&conn, "run1", "enough").unwrap();
+    assert_eq!(run_status(&conn), WorkflowRunStatus::Cancelled);
+    let run = get_workflow_run(&conn, "run1").unwrap().unwrap();
+    assert_eq!(run.error.as_deref(), Some("enough"));
+
+    assert!(cancel_through_ops(&conn, "run1", "again").is_err());
+}
+
+#[test]
+fn a_runner_resume_gives_the_message_for_the_person_instead_of_a_start() {
+    let runner = ResumedRun::Runner {
+        item: "repo#7".into(),
+        runner_live: false,
+    };
+    let message = runner.into_caller().unwrap_err();
+    assert_eq!(message, resumed_by_runner("repo#7", false));
+    assert!(message.contains("repo#7"));
+
+    let conn = with_run("failed");
+    let resumed = resume(&conn, "run1", &plain()).unwrap();
+    assert_eq!(resumed.into_caller().unwrap().run_id, "run1");
+}

@@ -11885,7 +11885,7 @@
     },
     "/api/workflows/runs/{id}/resume": {
       "post": {
-        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal\nis undone.",
+        "description": "It answers as soon as the run is accepted; the run then continues in the background.\nA completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or\nwithout `restart`. A dismissed run is refused with 409 (`run_dismissed`) until the dismissal\nis undone. A child run is resumed through the root run of its tree, and `from_step` is then a\nstep of the root.",
         "operationId": "resume_workflow_endpoint",
         "parameters": [
           {
@@ -11918,7 +11918,7 @@
                 }
               }
             },
-            "description": "Workflow resume started"
+            "description": "Workflow resume started, by the queue runner when the run is a queue item's"
           },
           "400": {
             "content": {
@@ -11948,7 +11948,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
+            "description": "Refused, nothing changed: the usage check refused the run (`admission` has the details), the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead), the run can't be resumed as asked (also `run_not_resumable`: it is being cancelled, it has no step `from_step`, no worktree or no saved definition, or it is the run of a queue item, which only the queue runner resumes, while the item is failed and offers a resume, and without `model`, `restart` or `force`), or the run is dismissed (`code` is `run_dismissed`; undo the dismissal first with `POST /api/workflows/runs/{id}/dismiss?undo=true`)"
           },
           "415": {
             "content": {
@@ -11978,7 +11978,7 @@
                 }
               }
             },
-            "description": "The run is running, `restart` and `from_step` were given together, or an internal error"
+            "description": "A process still runs the run, `restart` and `from_step` were given together, or an internal error"
           }
         },
         "summary": "Resume a failed or stopped workflow run, or restart it.",

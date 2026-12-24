@@ -1313,13 +1313,6 @@ impl App {
             }
         };
 
-        if let Err(e) =
-            conductor_core::workflow::validate_resume_preconditions(&run.status, false, None)
-        {
-            self.state.status_message = Some(e.to_string());
-            return;
-        }
-
         self.state.modal = Modal::Confirm {
             title: "Resume Workflow".to_string(),
             message: format!("Resume workflow run '{}'?", run.display_name()),
@@ -1348,13 +1341,6 @@ impl App {
                 return;
             }
         };
-
-        if let Err(e) =
-            conductor_core::workflow::validate_resume_preconditions(&run.status, false, None)
-        {
-            self.state.status_message = Some(format!("Cannot resume: {e}"));
-            return;
-        }
 
         self.state.modal = Modal::Confirm {
             title: "Resume Workflow".to_string(),
@@ -2471,6 +2457,29 @@ mod tests {
         let message = app.state.status_message.clone().unwrap();
         assert!(message.starts_with("Gate rejected. "), "{message}");
         assert!(message.contains("free queue slot"), "{message}");
+    }
+
+    #[test]
+    fn a_second_answer_and_one_for_another_runs_step_change_nothing() {
+        let refused = |seed: fn(&rusqlite::Connection), says: &str| {
+            let (result, status, feedback) = submit_gate_after("late", ctrl_r(), seed);
+            let Action::GateRejectComplete { result: Err(e) } = result else {
+                panic!("not refused: {result:?}");
+            };
+            assert!(e.contains(says), "{e}");
+            assert_ne!(feedback.as_deref(), Some("late"));
+            status
+        };
+        let answered = |conn: &rusqlite::Connection| {
+            conductor_core::workflow::approve_gate(conn, "step1", "alice", None, None).unwrap();
+        };
+        assert_eq!(refused(answered, "already approved by alice"), "completed");
+        let moved = |conn: &rusqlite::Connection| {
+            conductor_core::test_helpers::insert_test_wf_run(conn, "run2", "wf", "waiting", None);
+            conn.execute("UPDATE workflow_run_steps SET workflow_run_id = 'run2'", [])
+                .unwrap();
+        };
+        assert_eq!(refused(moved, "it belongs to run run2"), "waiting");
     }
 
     /// The gate in the modal is answered elsewhere and the next one opens before the submit.

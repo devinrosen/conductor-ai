@@ -188,7 +188,7 @@ These call sites already follow the canonical pattern above.
 | PR merged check | `crud_operations.rs:442` | `has_merged_pr()` — `gh pr list` subprocess | `Action::DeleteWorktreeReady` |
 | Main health check | `crud_operations.rs:564` | `check_main_health()` — git fetch/status | `Action::MainHealthCheckComplete` |
 | Workflow execution | `workflow_management.rs:1175` | `execute_workflow_standalone()` — conductor subprocess | `WorkflowStarted` / `WorkflowCompleted` |
-| Workflow resume | `workflow_management.rs` (`handle_resume_workflow` asks for confirmation), `modal_dialog.rs` (`ConfirmAction::ResumeWorkflow` spawns the thread) | `resume_workflow_standalone()` — runs the workflow | `Action::BackgroundSuccess` |
+| Workflow resume | `workflow_management.rs` (`handle_resume_workflow` asks for confirmation), `modal_dialog.rs` (`ConfirmAction::ResumeWorkflow` spawns the thread) | `resume_run()`, which checks the resume and may probe the usage, then `resume_workflow_standalone()` — runs the workflow. A refusal shows after the confirmation | `Action::BackgroundSuccess` |
 | PR fetch | `background.rs:1359` | `list_open_prs()` — `gh pr list` subprocess | `Action::PrsRefreshed` |
 
 ---
