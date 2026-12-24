@@ -1,7 +1,7 @@
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::Config;
@@ -12,6 +12,7 @@ use crate::github::MergedPr;
 use crate::repo::{slug_by_id, RepoManager};
 use crate::tickets::TicketSyncer;
 
+use super::derived_data;
 use super::git_helpers::*;
 use super::types::{
     map_worktree_row, map_worktree_with_repo_row, worktree_with_repo_select, Worktree,
@@ -302,11 +303,29 @@ pub struct MergedCleanup {
 pub struct WorktreeManager<'a> {
     conn: &'a Connection,
     config: &'a Config,
+    /// Where Xcode's build folders are, which go with their worktree. `None`: leave them alone.
+    derived_data: Option<PathBuf>,
 }
 
 impl<'a> WorktreeManager<'a> {
     pub fn new(conn: &'a Connection, config: &'a Config) -> Self {
-        Self { conn, config }
+        Self {
+            conn,
+            config,
+            derived_data: derived_data::default_dir(),
+        }
+    }
+
+    /// Use `dir` as Xcode's DerivedData folder.
+    #[cfg(test)]
+    pub(crate) fn with_derived_data(mut self, dir: &Path) -> Self {
+        self.derived_data = Some(dir.to_path_buf());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn derived_data(&self) -> Option<&Path> {
+        self.derived_data.as_deref()
     }
 
     /// Run a read-only health check on the base branch of `repo_slug`.
@@ -509,7 +528,7 @@ impl<'a> WorktreeManager<'a> {
                 error = %e,
                 "worktree create failed after git worktree add; rolling back"
             );
-            remove_worktree_dir(&repo.local_path, &wt_path_str);
+            remove_worktree_dir(&repo.local_path, &wt_path_str, self.derived_data.as_deref());
             if created_branch {
                 delete_local_branch(&repo.local_path, branch);
             }
@@ -1261,7 +1280,12 @@ impl<'a> WorktreeManager<'a> {
         };
         let now = Utc::now().to_rfc3339();
 
-        remove_git_artifacts(&repo.local_path, &worktree.path, &worktree.branch);
+        remove_git_artifacts(
+            &repo.local_path,
+            &worktree.path,
+            &worktree.branch,
+            self.derived_data.as_deref(),
+        );
 
         // Soft-delete: update status + completed_at instead of deleting the row
         self.conn.execute(
@@ -1348,8 +1372,15 @@ impl<'a> WorktreeManager<'a> {
     /// NOTE: This is a static method by design — it's a cross-manager utility called from
     /// TicketSyncer that doesn't require WorktreeManager instance state (db connection, config).
     /// Making it an instance method would create circular dependency issues.
-    pub fn remove_artifacts(repo_path: &str, worktree_path: &str, branch: &str) {
-        remove_git_artifacts(repo_path, worktree_path, branch);
+    ///
+    /// `derived_data` is Xcode's DerivedData folder, whose build folders of this worktree go too.
+    pub fn remove_artifacts(
+        repo_path: &str,
+        worktree_path: &str,
+        branch: &str,
+        derived_data: Option<&Path>,
+    ) {
+        remove_git_artifacts(repo_path, worktree_path, branch, derived_data);
     }
 
     pub fn update_status(&self, worktree_id: &str, status: WorktreeStatus) -> Result<()> {
@@ -1607,7 +1638,11 @@ impl<'a> WorktreeManager<'a> {
     /// 2. Run `git worktree prune` on the parent repo
     /// 3. Backfill `completed_at` if NULL
     ///
-    /// Returns the number of worktrees cleaned up.
+    /// Then remove the Xcode build folders left by worktrees of the workspaces folder that were
+    /// removed earlier. The first pass can delete many gigabytes, so never call this on the TUI's
+    /// main thread.
+    ///
+    /// Returns the number of worktrees cleaned up, without the build folders.
     pub fn reap_stale_worktrees(&self) -> Result<usize> {
         let stale: Vec<WorktreeWithRepo> = query_collect(
             self.conn,
@@ -1639,7 +1674,12 @@ impl<'a> WorktreeManager<'a> {
                 continue;
             }
 
-            remove_git_artifacts(repo_path, &wt.path, &wt.branch);
+            remove_git_artifacts(
+                repo_path,
+                &wt.path,
+                &wt.branch,
+                self.derived_data.as_deref(),
+            );
             pruned_repos.insert(repo_path.clone());
             // Deduped per worktree: a no-op when the removal was already announced.
             self.fire_removed(
@@ -1660,6 +1700,10 @@ impl<'a> WorktreeManager<'a> {
         // Run git worktree prune on each affected repo
         for repo_path in &pruned_repos {
             let _ = git_in(repo_path).args(["worktree", "prune"]).output();
+        }
+
+        if let Some(dir) = &self.derived_data {
+            derived_data::remove_leftovers(dir, &self.config.general.workspace_root);
         }
 
         Ok(reaped)
@@ -1889,7 +1933,7 @@ impl<'a> WorktreeManager<'a> {
             )?;
 
             // Remove local git artifacts
-            remove_git_artifacts(repo_path, wt_path, branch);
+            remove_git_artifacts(repo_path, wt_path, branch, self.derived_data.as_deref());
 
             // Delete remote branch (best-effort)
             delete_remote_branch(repo_path, branch);

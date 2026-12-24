@@ -105,6 +105,17 @@ pub(crate) fn close_usage_waits(conn: &Connection, run_id: &str, now: &str) -> R
     close_open_waits(conn, "conductor_usage_waits", "", run_id, now)
 }
 
+/// Whether the usage-limit pause that began when `run_id` ended at `ended_at` is over. For a run
+/// that is still failed, a person cancelled it.
+pub(crate) fn usage_wait_is_over(conn: &Connection, run_id: &str, ended_at: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM conductor_usage_waits \
+         WHERE run_id = :run AND started_at = :ended_at AND ended_at IS NOT NULL)",
+        named_params! { ":run": run_id, ":ended_at": ended_at },
+        |r| r.get(0),
+    )?)
+}
+
 /// End the open waits of `run_id` for a pool place, as runkon's store does in each of its own
 /// run-status writes. Only that store opens them.
 pub(crate) fn close_pool_waits(conn: &Connection, run_id: &str, now: &str) -> Result<()> {
@@ -124,7 +135,8 @@ pub(crate) fn record_stopped_gap(conn: &Connection, run_id: &str, now: &str) -> 
     Ok(())
 }
 
-/// A run's pause for a usage limit; `ended_at` is `None` until the run is resumed.
+/// A run's pause for a usage limit; `ended_at` is `None` until the run is resumed or a person
+/// cancels the wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UsageWait {
     pub run_id: String,
