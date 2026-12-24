@@ -12,7 +12,9 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
 
-use super::git_helpers::{prune_worktrees, remove_git_artifacts, skip_for_live_run, skip_for_local_work};
+use super::git_helpers::{
+    prune_worktrees, remove_git_artifacts, skip_for_live_run, skip_for_local_work,
+};
 use super::types::WorktreeWithRepo;
 use super::WorktreeStatus;
 
