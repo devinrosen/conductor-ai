@@ -30,6 +30,14 @@
 # accepted_findings_sha: HEAD_SHA when the gate asked about them, else empty. record-prepared.sh
 # needs it. Once the comment is on the PR it also emits the acceptance_recorded marker, without
 # which `conductor pipeline review-acceptance` doesn't count the approval as recorded.
+# An approval also emits accepted_tests (#4381), as record-review-acceptance.sh does at
+# iterate-pr's review stop: one record per removed or flipped test the asked findings are about,
+# from `conductor pipeline accepted-tests --gate-run`. Later reviews of the PR don't ask about
+# such a test again while it stays removed or flipped. conductor reads the records from this
+# step's row; the comment and the PR body's `## Removed or changed tests` section only show them.
+# When the tests can't be listed, the approval counts all the same, with a warning, and the next
+# review asks about them again. A rejection, and an approval that asked about no such finding,
+# record none.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
 # decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
 set -euo pipefail
@@ -47,6 +55,10 @@ source "$(lib_path lib-criteria.sh)"
 source "$(lib_path lib-findings.sh)"
 # shellcheck source=lib-check-text.sh
 source "$(lib_path lib-check-text.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
+# shellcheck source=lib-removed-tests.sh
+source "$(lib_path lib-removed-tests.sh)"
 
 # A deliberate refusal ends the run `stopped`: the FLOW_STOP marker must be the last stderr
 # line, and the message is flattened to one line (see post-verification.sh, #3747).
@@ -92,6 +104,10 @@ NOTE="${NOTE:-}"
 [ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
 [[ "${NOTE}" =~ [^[:space:]] ]] || NOTE=""
 
+# The tests an approval accepts for the rest of the PR, and the PR body's section (#4381).
+TESTS="[]"
+SECTION=""
+
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gate_answer.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
@@ -106,7 +122,8 @@ post_answer() {
 
   marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
   jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" \
-    --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" --argjson findings "${FINDINGS}" "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}"'
+    --arg asked "${ASKED_SIGN_OFF}" --argjson accepted "${ACCEPTED}" --argjson findings "${FINDINGS}" --argjson tests "${TESTS}" \
+    "${CRITERIA_JQ_DEFS}${FINDINGS_JQ_DEFS}${REMOVED_TESTS_JQ_DEFS}"'
     $marker,
     "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
     "",
@@ -134,7 +151,8 @@ post_answer() {
         | if length > 30000 then .[0:30000] + "…" else . end),
        "",
        "This covers the findings above at this commit, and a plain merge of the base into it.",
-       ""
+       "",
+       ($tests | accepted_tests_text)
      else empty end),
     (if $note == "" then "No note was given."
      else "Note:", "",
@@ -189,9 +207,36 @@ if [ "${FINDINGS}" != "[]" ]; then
   ACCEPTED_FINDINGS_SHA="${HEAD_SHA}"
 fi
 
+# load_tests — sets TESTS and SECTION. Never fails the step: the person has approved this head, and
+# without the records the next review only asks again.
+load_tests() {
+  local base
+  [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ && "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || return 0 # post_answer fails.
+  base=$(gh_retry gh pr view "${PR_NUMBER}" --json baseRefName --jq .baseRefName) || base=""
+  if [ -z "${base}" ]; then
+    echo "WARNING: could not read the base branch of PR #${PR_NUMBER}; the accepted tests are not recorded, and the next review asks about them again" >&2
+  elif load_accepted_tests --gate-run "${WORKFLOW_RUN_ID}" --base "origin/${base}" --patterns-from "origin/${base}"; then
+    TESTS=$(jq -c '.new_acceptances' <<< "${ACCEPTED_STATE}")
+    SECTION=$(jq -r '.section // ""' <<< "${ACCEPTED_STATE}")
+  else
+    echo "WARNING: the accepted tests are not recorded, and the next review asks about them again: ${ACCEPTED_ERROR}" >&2
+  fi
+}
+[ "${FINDINGS}" = "[]" ] || load_tests
+
 post_answer || fail "${POST_ERROR}; nothing was merged, resume the run to try again"
 
 RECORDED=false
 [ -z "${ACCEPTED_FINDINGS_SHA}" ] || [ "${DRY_RUN:-}" = "true" ] || RECORDED=true
-jq -n --arg n "${PR_NUMBER}" --arg signed "${SIGNED_OFF_SHA}" --arg findings "${ACCEPTED_FINDINGS_SHA}" --argjson recorded "${RECORDED}" '{markers: (["answer_recorded"] + (if $recorded then ["acceptance_recorded"] else [] end)), signed_off_sha: $signed, accepted_findings_sha: $findings, context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
+CONTEXT="A person approved the merge; the answer is recorded on PR #${PR_NUMBER}."
+TEST_COUNT=$(jq 'length' <<< "${TESTS}")
+if [ "${RECORDED}" = "true" ] && [ "${TEST_COUNT}" -gt 0 ]; then
+  CONTEXT="${CONTEXT} ${TEST_COUNT} removed or flipped test(s) are accepted for the rest of the PR."
+  update_removed_tests_body "${PR_NUMBER}" "${SECTION}"
+  CONTEXT="${CONTEXT}${BODY_NOTE:+ ${BODY_NOTE}}"
+fi
+jq -n --arg signed "${SIGNED_OFF_SHA}" --arg findings "${ACCEPTED_FINDINGS_SHA}" --argjson recorded "${RECORDED}" \
+  --argjson tests "${TESTS}" --arg context "${CONTEXT}" '
+  {markers: (["answer_recorded"] + (if $recorded then ["acceptance_recorded"] else [] end)),
+   signed_off_sha: $signed, accepted_findings_sha: $findings, accepted_tests: $tests, context: $context}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

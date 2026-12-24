@@ -25,7 +25,7 @@ use crate::github::run_gh_graphql;
 use crate::tickets::TicketInput;
 
 /// Issues per GraphQL query.
-const GRAPHQL_CHUNK: usize = 50;
+pub(crate) const GRAPHQL_CHUNK: usize = 50;
 
 /// `(owner, repo)` of a GitHub repository.
 pub type RepoRef = (String, String);
@@ -145,7 +145,7 @@ impl IssueInfo {
         }
     }
 
-    fn not_an_issue() -> Self {
+    pub(crate) fn not_an_issue() -> Self {
         IssueInfo {
             state: IssueState::NotAnIssue,
             error: None,
@@ -154,7 +154,7 @@ impl IssueInfo {
     }
 
     /// From a GraphQL `Issue` with `state stateReason title`.
-    fn from_node(node: &serde_json::Value) -> Self {
+    pub(crate) fn from_node(node: &serde_json::Value) -> Self {
         let state = match (node["state"].as_str(), node["stateReason"].as_str()) {
             (Some("OPEN"), _) => IssueState::Open,
             (Some("CLOSED"), Some("COMPLETED")) => IssueState::Completed,
@@ -355,7 +355,10 @@ pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
 
 /// [`parse_body`] for a ticket in `own_repo`, so that the umbrella is also recognised when
 /// a clause writes the ticket's own repo in full.
-fn parse_body_in(body: &str, own_repo: Option<(&str, &str)>) -> (Option<PartHeader>, Vec<DepRef>) {
+pub(crate) fn parse_body_in(
+    body: &str,
+    own_repo: Option<(&str, &str)>,
+) -> (Option<PartHeader>, Vec<DepRef>) {
     let text = strip_code_and_quotes(body);
 
     let header = HEADER_RE.captures(&text).and_then(|c| {
@@ -576,12 +579,22 @@ pub fn fetch_blocked_by(
 /// Build one GraphQL query for the state of each issue, as aliased `repository` fields (`r<i>`,
 /// by its place in `keys`).
 fn build_issue_states_query(keys: &[IssueKey]) -> String {
+    build_issues_query(keys, "", "")
+}
+
+/// [`build_issue_states_query`] that also asks for `repo_fields` of each repository and
+/// `issue_fields` of each issue. Each starts with a space, or is empty.
+pub(crate) fn build_issues_query(
+    keys: &[IssueKey],
+    repo_fields: &str,
+    issue_fields: &str,
+) -> String {
     let fields: String = keys
         .iter()
         .enumerate()
         .map(|(i, key)| {
             format!(
-                "r{i}: repository(owner:{:?}, name:{:?}) {{ issue(number:{}) {{ state stateReason title }} }} ",
+                "r{i}: repository(owner:{:?}, name:{:?}) {{{repo_fields} issue(number:{}) {{ state stateReason title{issue_fields} }} }} ",
                 key.owner, key.name, key.number
             )
         })
@@ -589,43 +602,45 @@ fn build_issue_states_query(keys: &[IssueKey]) -> String {
     format!("query {{ {fields}}}")
 }
 
-/// Parse the response to [`build_issue_states_query`]. `NOT_FOUND` for a repo or its issue is
-/// [`IssueState::NotAnIssue`]; any other error leaves the state unknown.
+/// Parse the response to [`build_issue_states_query`].
 fn parse_issue_states_response(
     json: &serde_json::Value,
     keys: &[IssueKey],
 ) -> HashMap<IssueKey, IssueInfo> {
-    let errors = json["errors"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     keys.iter()
         .enumerate()
-        .map(|(i, key)| {
-            let alias = format!("r{i}");
-            let node = &json["data"][&alias]["issue"];
-            let info = if node.is_object() {
-                IssueInfo::from_node(node)
-            } else {
-                match errors.iter().find(|e| e["path"][0] == alias.as_str()) {
-                    Some(e) if e["type"] == "NOT_FOUND" => IssueInfo::not_an_issue(),
-                    Some(e) => IssueInfo::unknown(e["message"].as_str().unwrap_or(NO_STATE)),
-                    None => IssueInfo::unknown(NO_STATE),
-                }
-            };
-            (key.clone(), info)
-        })
+        .map(|(i, key)| (key.clone(), issue_info_at(json, i)))
         .collect()
+}
+
+/// What the response to [`build_issues_query`] says about the issue at place `i`. `NOT_FOUND` for
+/// a repo or its issue is [`IssueState::NotAnIssue`]; any other error leaves the state unknown.
+pub(crate) fn issue_info_at(json: &serde_json::Value, i: usize) -> IssueInfo {
+    let alias = format!("r{i}");
+    let node = &json["data"][&alias]["issue"];
+    if node.is_object() {
+        return IssueInfo::from_node(node);
+    }
+    let mut errors = json["errors"].as_array().into_iter().flatten();
+    match errors.find(|e| e["path"][0] == alias.as_str()) {
+        Some(e) if e["type"] == "NOT_FOUND" => IssueInfo::not_an_issue(),
+        Some(e) => IssueInfo::unknown(e["message"].as_str().unwrap_or(NO_STATE)),
+        None => IssueInfo::unknown(NO_STATE),
+    }
+}
+
+/// `keys` as `(askable, too big)`: GraphQL's `Int` has 32 bits, and one number over it fails the
+/// whole query. No issue has such a number.
+pub(crate) fn split_too_big(keys: &[IssueKey]) -> (Vec<IssueKey>, Vec<IssueKey>) {
+    keys.iter()
+        .cloned()
+        .partition(|key| i32::try_from(key.number).is_ok())
 }
 
 /// Ask GitHub for the state of each issue, 50 per `gh api graphql` call. Every key gets an
 /// answer: a failed call leaves the states of its issues unknown, with the message.
 fn fetch_issue_states(keys: &[IssueKey], token: Option<&str>) -> HashMap<IssueKey, IssueInfo> {
-    // GraphQL's `Int` has 32 bits, and one number over it fails the whole query.
-    let (keys, too_big): (Vec<IssueKey>, Vec<IssueKey>) = keys
-        .iter()
-        .cloned()
-        .partition(|key| i32::try_from(key.number).is_ok());
+    let (keys, too_big) = split_too_big(keys);
     let mut out: HashMap<IssueKey, IssueInfo> = too_big
         .into_iter()
         .map(|key| (key, IssueInfo::not_an_issue()))
