@@ -326,7 +326,7 @@ Since `prepare-merge` 1.5.0 (#4364) a script runs the checks, and the acceptance
 - **A pass** goes to `verify-acceptance` as `checks_report` and `device_report`. On that head the brief records each passed check with its commit and runs no suite; on any other head it runs the recipe's checks. A suite that only the recipe names isn't run: the agent says so in its summary.
 - **After the gate,** `merge-prepared`'s clean merge runs the `[[test_when]]` suites as `merged-base-suites` (`merged-suites.sh`, with `synced_from`, the prepared head), then `verify` and the CI wait, before the squash-merge. A failure is `prepare_again` with `failed_after_base` and the failing checks: there is no fix attempt in the merge, and a new run prepares the PR again with its fix.
 - **An installed conductor older than 0.44.0** has no `pipeline acceptance-checks`. The step then runs the whole `pipeline verify`, skips nothing, and warns in its log.
-- **Limits.** `acceptance-checks` has a 9000-second timeout, which includes the wait for CI, and the device step 5400 seconds; a step that times out fails the run. A dry run and a repo without `.conductor/verify.toml` run no check here. The command needs conductor 0.44.0 or later; an older one fails the step with that message.
+- **Limits.** `acceptance-checks` has a 9000-second timeout, which includes the wait for CI, and the device step 5400 seconds; a step that times out fails the run. A dry run and a repo without `.conductor/verify.toml` run no check here. A conductor with neither `pipeline acceptance-checks` nor `pipeline verify` fails the step, with a message that asks for 0.44.0.
 
 ## A conflict at the start
 
