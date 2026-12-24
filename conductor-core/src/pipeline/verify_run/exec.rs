@@ -70,8 +70,9 @@ pub fn cancelled() -> bool {
     CANCELLED.load(Ordering::SeqCst)
 }
 
-/// The engine's variables that [`clean_env`] keeps.
-const KEPT_ENV: &[&str] = &[
+/// The engine's variables that [`clean_env`] keeps. `.conductor/scripts/merged-suites.sh` has the
+/// same list for the suites it runs; a test compares the two.
+pub(super) const KEPT_ENV: &[&str] = &[
     "CONDUCTOR_HOME",
     "CONDUCTOR_DB_PATH",
     crate::workflow::step_env::RUN_ID_ENV,

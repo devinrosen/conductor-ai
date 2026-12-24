@@ -154,6 +154,29 @@ assert_jq '.suite_report == ""'
 assert_jq '.suites_passed == "- `test_when: tw-suite`: `tw-suite` (ok)"'
 assert_context_contains "Ran: test_when: tw-suite: ok"
 
+case_begin "a suite sees the five variables clean_env keeps and no other CONDUCTOR_* or FLOW_* one (#4403)"
+cat > "$STUB_DIR/bin/tw-env" <<'STUB'
+#!/usr/bin/env bash
+env | grep -E '^(CONDUCTOR|FLOW)_' | LC_ALL=C sort > "$STUB_DIR/suite_env"
+STUB
+chmod +x "$STUB_DIR/bin/tw-env"
+rm -f "$STUB_DIR/suite_env"
+new_repo "${CONFIG/tw-suite/tw-env}"
+base_moves ui/NewTests.swift
+home=$(scratch_dir)
+# CONDUCTOR_STEP_ID starts with a kept name. lib_path reads CONDUCTOR_PIPELINE_BASE, so it is real.
+run_suites report CONDUCTOR_HOME="$home" CONDUCTOR_DB_PATH="$home/other.db" \
+  CONDUCTOR_WORKFLOW_RUN_ID=run-1 CONDUCTOR_STEP=merged-base-suites CONDUCTOR_POOL_HOLDER=holder-1 \
+  CONDUCTOR_BASE_BRANCH=main CONDUCTOR_STEP_ID=step-1 CONDUCTOR_PIPELINE_BASE="$(dirname "$SCRIPTS")" \
+  FLOW_STEP=flow-1
+assert_exit 0
+assert_no_markers
+assert_eq "CONDUCTOR_DB_PATH=$home/other.db
+CONDUCTOR_HOME=$home
+CONDUCTOR_POOL_HOLDER=holder-1
+CONDUCTOR_STEP=merged-base-suites
+CONDUCTOR_WORKFLOW_RUN_ID=run-1" "$(cat "$STUB_DIR/suite_env")" "the suite's variables"
+
 case_begin "the PR's own diff touches paths and the merge doesn't: the suite runs"
 new_repo
 commit_file "$repo" ui/CardView.swift "let h = 2" "feat: taller card"
