@@ -100,9 +100,8 @@ impl Need {
                     ended_at: noted_ended_at,
                 },
             ) => {
-                let ended_again = ended_at.is_some()
-                    && noted_ended_at.is_some()
-                    && ended_at != noted_ended_at;
+                let ended_again =
+                    ended_at.is_some() && noted_ended_at.is_some() && ended_at != noted_ended_at;
                 (kind, reason, run_ids) == (noted_kind, noted_reason, noted_run_ids) && !ended_again
             }
             _ => self == noted,
