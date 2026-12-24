@@ -5,8 +5,11 @@ mod umbrella;
 mod unresolved;
 
 pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
-pub(crate) use syncer::{find_other_repo_by_remote, find_repo_by_remote, spec_in_repo};
+pub(crate) use syncer::{
+    build_part_index, find_other_repo_by_remote, find_repo_by_remote, spec_in_repo, PartIndex,
+};
 pub use syncer::{no_ticket_in_repo_error, split_ticket_spec, TicketSyncer};
+pub(crate) use umbrella::umbrella_numbers;
 pub use umbrella::umbrella_parts;
 pub(crate) use unresolved::pass_over;
 pub use unresolved::{unresolved_blockers, BlockerRef, UnresolvedBlocker, UnresolvedCause};

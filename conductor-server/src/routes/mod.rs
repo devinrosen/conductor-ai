@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod events;
 pub mod health;
+pub mod milestones;
 pub mod needs_you;
 pub mod queue;
 pub mod repos;
@@ -66,6 +67,12 @@ pub fn api_router() -> Router<AppState> {
         )
         // Milestone queue; `queue_routes` has the queue itself and its changes
         .route("/api/queue/report", get(queue::get_queue_report))
+        // Open milestones, from the database
+        .route("/api/milestones", get(milestones::list_milestones))
+        .route(
+            "/api/milestones/ticket",
+            get(milestones::get_milestone_ticket),
+        )
         // What a person is asked to answer
         .route("/api/needs-you", get(needs_you::get_needs_you))
         // Workflows

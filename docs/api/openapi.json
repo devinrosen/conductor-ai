@@ -2334,6 +2334,189 @@
         ],
         "type": "object"
       },
+      "MilestoneBlocker": {
+        "description": "An issue that blocks another. One that couldn't be read is listed with what is known of it.",
+        "properties": {
+          "error": {
+            "description": "Why the state is `unknown`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "milestone": {
+            "description": "The title of its milestone, if it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "description": "`null` when nothing says which issue it is.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "What names it: `owner/name#N` in lowercase, `part k` (of the ticket's umbrella) when no\nissue is that part, or `unreadable link` for entries of GitHub's list that this account\ncan't read. No two blockers of a ticket have the same one.",
+            "type": "string"
+          },
+          "repo": {
+            "description": "The slug of its repo, or `owner/name` when the repo isn't registered. `null` when nothing\nsays which issue it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/MilestoneIssueState"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reference",
+          "state"
+        ],
+        "type": "object"
+      },
+      "MilestoneIssueState": {
+        "description": "The state of an issue in a milestone, or of one that blocks it.",
+        "enum": [
+          "open",
+          "done",
+          "not_planned",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "MilestoneLabel": {
+        "description": "A label of an issue.",
+        "properties": {
+          "color": {
+            "description": "Six hex digits, without a `#`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "MilestoneList": {
+        "description": "The open milestones of every GitHub repo.",
+        "properties": {
+          "repos": {
+            "description": "The registered repos whose tickets come from GitHub, by slug.",
+            "items": {
+              "$ref": "#/components/schemas/RepoMilestones"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repos"
+        ],
+        "type": "object"
+      },
+      "MilestoneTicket": {
+        "description": "An issue in an open milestone.",
+        "properties": {
+          "blockers": {
+            "description": "What blocks it, open and closed: GitHub's \"blocked by\" list, then the issues that its body\nnames after `Depends on` or `Blocked by`.",
+            "items": {
+              "$ref": "#/components/schemas/MilestoneBlocker"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "items": {
+              "$ref": "#/components/schemas/MilestoneLabel"
+            },
+            "type": "array"
+          },
+          "number": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MilestoneIssueState",
+            "description": "`open`, `done` or `not_planned`, never `unknown`."
+          },
+          "ticket_id": {
+            "description": "Conductor's ID of the ticket, by which it is found in `/api/queue`. `null` when the ticket\nsync hasn't seen the issue.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "umbrella": {
+            "description": "Another issue names it in a `Part k/M of #U` header, or it has the `umbrella` label.",
+            "type": "boolean"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "labels",
+          "state",
+          "umbrella",
+          "blockers"
+        ],
+        "type": "object"
+      },
+      "MilestoneTicketDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MilestoneTicket"
+          },
+          {
+            "properties": {
+              "body": {
+                "description": "The issue's text, in markdown.",
+                "type": "string"
+              },
+              "milestone": {
+                "description": "The title of its milestone.",
+                "type": "string"
+              },
+              "repo": {
+                "description": "The repo's slug.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "repo",
+              "milestone",
+              "body"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One ticket of an open milestone, with its body."
+      },
       "MoveItems": {
         "additionalProperties": false,
         "description": "The body of a move: the items, in the order they are to be in, and where they go.",
@@ -2434,6 +2617,43 @@
           "step_id",
           "step_name",
           "gate_type"
+        ],
+        "type": "object"
+      },
+      "OpenMilestone": {
+        "description": "An open milestone.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tickets": {
+            "description": "Its issues, open and closed, by number. Pull requests aren't listed.",
+            "items": {
+              "$ref": "#/components/schemas/MilestoneTicket"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Its page on GitHub.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "tickets"
         ],
         "type": "object"
       },
@@ -4738,6 +4958,41 @@
           "workspace_dir",
           "created_at",
           "allow_agent_issue_creation"
+        ],
+        "type": "object"
+      },
+      "RepoMilestones": {
+        "description": "The open milestones of one repo, as of its last sync.",
+        "properties": {
+          "error": {
+            "description": "Why the last sync failed. The milestones are then those of the sync at `synced_at`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "milestones": {
+            "description": "By number.",
+            "items": {
+              "$ref": "#/components/schemas/OpenMilestone"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": "string"
+          },
+          "synced_at": {
+            "description": "When the last sync that worked started (ISO 8601). `null` before the first one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repo",
+          "milestones"
         ],
         "type": "object"
       },
@@ -7536,7 +7791,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed` and `pools_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_step_progress`, `workflow_gate_waiting`, `agent_step`,\n`queue_changed`, `pools_changed` and `milestones_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again, and\n`pools_changed` when to fetch `/api/pools` and `/api/pool-assignments` again.\n\n`milestones_changed` says when to fetch `/api/milestones` again: a sync with GitHub found\nsomething else than was stored, a repo's sync error appeared, changed or went away, or a repo\nwas synced for the first time.\n\n`workflow_step_progress` says that a running script step reported other progress: `run_id`,\n`step_id`, `step_name`, `progress` (`doing`, and maybe `done` and `total`) and `last_output_at`.\nA step sends at most one every 2 seconds, with the newest progress, so the last one before it\nends may be missing. New output without new progress sends none, and progress alone never sends\n`queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -7553,6 +7808,112 @@
         "summary": "Stream live events, as server-sent events.",
         "tags": [
           "events"
+        ]
+      }
+    },
+    "/api/milestones": {
+      "get": {
+        "description": "The registered repos whose tickets come from GitHub, each with its open milestones, their\nissues, open and closed, and the blockers of each. The answer is what is stored, at once: a\nrequest never waits for GitHub. It starts a sync in the background for each repo whose data is\nolder than 5 minutes, or a minute after a failed sync, and the `milestones_changed` event on\n`/api/events` says when to fetch the list again. A repo is also synced after the queue merged\none of its tickets. A sync that failed keeps the data from before and sets the repo's `error`.\n\nWhether a ticket is queued or running is in `/api/queue`: join it by `ticket_id`. The blockers\nare for display. What the queue waits for comes from the ticket sync, which can be older or\nnewer.",
+        "operationId": "list_milestones",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MilestoneList"
+                }
+              }
+            },
+            "description": "The stored open milestones of each repo"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List the open milestones of every repo, with their tickets and what blocks those.",
+        "tags": [
+          "milestones"
+        ]
+      }
+    },
+    "/api/milestones/ticket": {
+      "get": {
+        "description": "The same fields as in `/api/milestones`, with the repo, the milestone's title and the issue's\nbody. Read from the database alone: unlike the list, this starts no sync.",
+        "operationId": "get_milestone_ticket",
+        "parameters": [
+          {
+            "description": "The repo's slug.",
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The issue's number.",
+            "in": "query",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MilestoneTicketDetail"
+                }
+              }
+            },
+            "description": "The stored ticket"
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`repo` or `number` is missing or malformed, or there is an unknown parameter"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No repo has this slug, or no stored open milestone of it has the ticket"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show one ticket of an open milestone, with its body.",
+        "tags": [
+          "milestones"
         ]
       }
     },
