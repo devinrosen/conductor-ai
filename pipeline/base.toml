@@ -40,6 +40,7 @@ version = "0.44.0"
 # Set to "0.44.0" since the 0.44.0 release: accepted-tests.sh, detect-removed-tests.sh and record-review-acceptance.sh call conductor pipeline accepted-tests (#4312; with an older conductor no accepted test is remembered, so every review asks about it again).
 # Set to "0.44.0" since the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), with --proof-tests for the tests a PR lists as proof (#4365; with an older conductor their state is unknown and the acceptance agent checks those criteria itself)
 # Set to "0.44.0" since the 0.44.0 release: acceptance-checks.sh calls conductor pipeline acceptance-checks (#4364), and quick-check.sh calls conductor pipeline quick-check in a repo with after_review = "quick" in verify.toml, a key an older conductor refuses (#4367)
+# Raise it to "0.45.0" with the 0.45.0 release: record-gate-answer.sh calls conductor pipeline accepted-tests --gate-run for a prepare-merge run (#4381; an older conductor refuses that run, so a test accepted at the merge gate is asked about again).
 min_conductor = "0.44.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
