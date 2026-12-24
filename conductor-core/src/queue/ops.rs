@@ -63,7 +63,9 @@ use super::runkon::item::{
     phases, plan, run_kind, ticket_blockers, unassigned_pool, CheckRecord, ConductorItem,
     MAX_ATTEMPTS, MERGE_PHASE, TICKET_BLOCKERS,
 };
-use super::runkon::mapping::{retry_action, runkon_option, RunkonItem};
+use super::runkon::mapping::{
+    is_merge_after, retry_action, runkon_option, set_merge_hold, RunkonItem,
+};
 use super::runner::{runner_status_with, RunnerStatus};
 use super::store::{remap, ReadError, Row, Stores};
 use super::{
@@ -89,6 +91,34 @@ use crate::workflow::step_delay::{StepDelays, StepLimits};
 pub enum StoredPayload {
     Item(Box<ConductorItem>),
     Unreadable(Value),
+}
+
+/// The [`OpsHost`] hooks every host of conductor's queue forwards to [`Changes`] and the queue's
+/// own rules, in one place: a host with a `conn` and a `changes` field expands it in its impl, so a
+/// hook can't be left to the trait's default in one host only.
+macro_rules! changes_hooks {
+    ($host:ident) => {
+        fn change(
+            &$host,
+            action: &ItemAction,
+            before: &OpsItem,
+            after: &mut OpsItem,
+        ) -> std::result::Result<(), OpError> {
+            $host.changes.change(action, before, after)
+        }
+
+        fn retry_options(&$host, item: &OpsItem) -> Option<Vec<RetryOption>> {
+            $host.changes.retry_options(item)
+        }
+
+        fn may_change_queue(&$host, action: &QueueAction) -> std::result::Result<(), Refusal> {
+            may_change_queue(action)
+        }
+
+        fn queue_changed(&$host, action: &QueueAction) {
+            queue_changed(&$host.conn, action);
+        }
+    };
 }
 
 type OpsItem = StoredQueueItem<StoredPayload>;
@@ -278,15 +308,13 @@ impl Changes {
                 ..
             } => {
                 let target = get_item(&lock(&self.conn), &other.to_string());
-                payload.after_ticket_id = Some(target.map_err(OpError::failed)?.ticket_id);
-                payload.merge_hold = true;
-                // It replaces a hold stored by 0.43 or 0.44, and any reason one ended with.
-                payload.hold = None;
+                set_merge_hold(payload, target.map_err(OpError::failed)?.ticket_id);
+                // Any reason a hold ended with is no more.
                 payload.hold_ended = None;
             }
             // Any other change that leaves no phase hold (a release, a retry, a retry's wait)
             // leaves no merge hold: the park of a later wait is not worded as one.
-            _ if !after.after.as_ref().is_some_and(|a| a.phase.is_some()) => {
+            _ if !is_merge_after(after.after.as_ref()) => {
                 payload.merge_hold = false;
             }
             _ => {}
@@ -973,26 +1001,7 @@ impl OpsHost<StoredPayload> for SettledQueue {
         may_change(&lock(&self.conn), item, action, &Caller::Unchecked)
     }
 
-    fn change(
-        &self,
-        action: &ItemAction,
-        before: &OpsItem,
-        after: &mut OpsItem,
-    ) -> std::result::Result<(), OpError> {
-        self.changes.change(action, before, after)
-    }
-
-    fn retry_options(&self, item: &OpsItem) -> Option<Vec<RetryOption>> {
-        self.changes.retry_options(item)
-    }
-
-    fn may_change_queue(&self, action: &QueueAction) -> std::result::Result<(), Refusal> {
-        may_change_queue(action)
-    }
-
-    fn queue_changed(&self, action: &QueueAction) {
-        queue_changed(&self.conn, action);
-    }
+    changes_hooks!(self);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1102,7 +1111,7 @@ fn check_change(
              the merge phase, as `conductor queue hold` does",
         ),
         // A merge hold is released; a retry that waits is made at its time, or retried by hand.
-        ItemAction::ReleaseAfter if item.after.as_ref().is_some_and(|a| a.phase.is_some()) => {
+        ItemAction::ReleaseAfter if is_merge_after(item.after.as_ref()) => {
             Ok(())
         }
         ItemAction::ReleaseAfter => refuse(
@@ -1302,26 +1311,7 @@ impl OpsHost<StoredPayload> for CommandHost {
         may_change(&lock(&self.conn), item, action, &self.caller)
     }
 
-    fn change(
-        &self,
-        action: &ItemAction,
-        before: &OpsItem,
-        after: &mut OpsItem,
-    ) -> std::result::Result<(), OpError> {
-        self.changes.change(action, before, after)
-    }
-
-    fn retry_options(&self, item: &OpsItem) -> Option<Vec<RetryOption>> {
-        self.changes.retry_options(item)
-    }
-
-    fn may_change_queue(&self, action: &QueueAction) -> std::result::Result<(), Refusal> {
-        may_change_queue(action)
-    }
-
-    fn queue_changed(&self, action: &QueueAction) {
-        queue_changed(&self.conn, action);
-    }
+    changes_hooks!(self);
 }
 
 /// runkon's operations for a command, on the caller's connection.

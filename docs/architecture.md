@@ -83,7 +83,7 @@ These stay conductor's own:
 
 - **Run lists and run details,** and what needs you across runs, tickets and agents.
 - **Dismissing a run.**
-- **Usage limits:** the check before a run starts or resumes, and the wait for a window's reset. A cancel of a run that waits for one goes through `runkon-ops`, which asks conductor whether a resume is planned and has it drop the plan (`PlannedResume` in `run_ops.rs`). One exception: the current ticket run of a queue item isn't cancelled, only its usage wait ends, and it stays `failed` so that a retry of the item resumes it (#4361). That writes conductor's usage columns, not the run's status.
+- **Usage limits:** the check before a run starts or resumes, and the wait for a window's reset. A cancel of a run that waits for one goes through `runkon-ops`, which asks conductor whether a resume is planned and has it drop the plan (`PlannedResume` in `run_ops.rs`). One exception: the current ticket run of a queue item isn't cancelled, only its usage wait ends, and it stays `failed` so that a retry of the item resumes it (#4361). That writes conductor's usage columns, not the run's status. One more write goes past the operations: before the cancel of a failed run that waits for a usage reset, `release_ended_lease` (`workflow/manager/usage_resume.rs`) clears the lease the run's finished engine left (`owner_token`, `lease_until`), because `RunOps::cancel` refuses a run an engine holds and that lease runs on for a while. It does nothing once a waiter handed the run to a resume. It stays until runkon's cancel accepts a failed run whose lease has ended.
 - **Stopping the agents** of a cancelled run and of its child runs.
 - **Resumes that nobody asked for:** the usage waiter's and the queue runner's.
 

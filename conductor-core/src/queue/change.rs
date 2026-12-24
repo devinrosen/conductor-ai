@@ -24,7 +24,7 @@ use super::retry::{
     IssueCloser, RetryAction, RetryOutcome, RetryRefusalReason, RetryRequest,
 };
 use super::runkon::item::{phases, MERGE_PHASE};
-use super::runkon::mapping::runkon_option;
+use super::runkon::mapping::{is_merge_after, runkon_option};
 use super::runner::{clear_noted_hold, note_stopped, read_notes, runner_status};
 use super::store::{not_found, Row, Stores};
 use super::{
@@ -519,16 +519,27 @@ pub(super) fn hold_merge(conn: &Connection, item: &QueueItem, target: &QueueItem
         .accepting_done();
     let held = command(conn, Some(item), None)?.set_after(&item.id, &request, Utc::now());
     held.map_err(|e| match e.refusal() {
-        Some(_) if has_changed(&e) => changed_while_held(item),
-        Some(r) if r.code == RefusalCode::InvalidAfter => ConductorError::InvalidInput(format!(
-            "{}'s merge can't wait for {}: {}",
-            item.label(),
-            target.label(),
-            r.message
-        )),
-        _ => in_words(e),
+        Some(r) if !has_changed(&e) && r.code == RefusalCode::InvalidAfter => {
+            ConductorError::InvalidInput(format!(
+                "{}'s merge can't wait for {}: {}",
+                item.label(),
+                target.label(),
+                r.message
+            ))
+        }
+        _ => held_error(item, e),
     })?;
     Ok(())
+}
+
+/// What a refused change of the merge hold of `item` says: that it changed meanwhile, or the
+/// refusal in words.
+fn held_error(item: &QueueItem, error: OpError) -> ConductorError {
+    if has_changed(&error) {
+        changed_while_held(item)
+    } else {
+        in_words(error)
+    }
 }
 
 fn changed_while_held(item: &QueueItem) -> ConductorError {
@@ -546,7 +557,7 @@ pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
     let Some(row) = stores.row(conn, &item.id)? else {
         return Err(not_found(&item.id));
     };
-    let held = row.item.after.as_ref().is_some_and(|a| a.phase.is_some());
+    let held = is_merge_after(row.item.after.as_ref());
     if !held {
         stores.update(&item.id, Utc::now(), |stored| {
             stored.payload.hold = None;
@@ -561,13 +572,7 @@ pub(super) fn release_hold(conn: &Connection, item: &QueueItem) -> Result<()> {
         return Ok(());
     }
     let released = command(conn, Some(item), None)?.release_after(&item.id, Utc::now());
-    released.map_err(|e| {
-        if has_changed(&e) {
-            changed_while_held(item)
-        } else {
-            in_words(e)
-        }
-    })?;
+    released.map_err(|e| held_error(item, e))?;
     Ok(())
 }
 

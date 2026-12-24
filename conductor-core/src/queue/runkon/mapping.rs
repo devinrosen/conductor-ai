@@ -111,7 +111,7 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         }
         (after, hold) => (after, hold.clone()),
     };
-    let is_merge_hold = after.as_ref().is_some_and(|a| a.phase.is_some());
+    let is_merge_hold = is_merge_after(after.as_ref());
 
     let run_of = |phase_name: &str, run_id: &Option<String>| {
         let held = run_in_phase(&phase, after.as_ref())
@@ -197,12 +197,34 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
 
 /// The merge hold `hold` of `item` as runkon's `after` on the merge phase.
 fn merge_hold(item: &QueueItem, hold: &ItemHold) -> Result<After> {
-    Ok(After {
-        item: item_id(&hold.item_id)?,
+    Ok(merge_after(
+        item_id(&hold.item_id)?,
+        time(&item.id, "updated_at", &item.updated_at)?,
+    ))
+}
+
+/// runkon's `after` on the merge phase that waits for `other` since `since`: a merge hold.
+pub(in crate::queue) fn merge_after(other: ItemId, since: DateTime<Utc>) -> After {
+    After {
+        item: other,
         then: None,
         phase: Some(PhaseName::from(MERGE_PHASE)),
-        since: time(&item.id, "updated_at", &item.updated_at)?,
-    })
+        since,
+    }
+}
+
+/// Whether `after` is a merge hold (`queue hold --after`): an `after` on a phase, and not the wait
+/// of a retry ([`waits_for_retry`]).
+pub(in crate::queue) fn is_merge_after(after: Option<&After>) -> bool {
+    after.is_some_and(|a| a.phase.is_some())
+}
+
+/// Marks `payload` as that of an item held by a merge hold on the item of `ticket_id`
+/// ([`merge_after`]), which replaces a hold stored by 0.43 or 0.44.
+pub(in crate::queue) fn set_merge_hold(payload: &mut ConductorItem, ticket_id: String) {
+    payload.after_ticket_id = Some(ticket_id);
+    payload.merge_hold = true;
+    payload.hold = None;
 }
 
 /// Whether `item`'s `after` is the wait of a retry (`queue retry --after`), which holds whichever
@@ -217,7 +239,7 @@ pub(in crate::queue) fn waits_for_retry(item: &RunkonItem) -> bool {
 /// 0.44 in the payload.
 fn hold_of(item: &RunkonItem) -> Option<ItemHold> {
     match &item.after {
-        Some(after) if after.phase.is_some() && after.then.is_none() => Some(ItemHold {
+        Some(after) if is_merge_after(Some(after)) && after.then.is_none() => Some(ItemHold {
             item_id: after.item.to_string(),
             ticket_id: item.payload.after_ticket_id.clone().unwrap_or_default(),
         }),
@@ -956,49 +978,55 @@ pub(in crate::queue) fn park_text(reason: &ParkReason, after: AfterLabel<'_>) ->
     }
 }
 
+/// What became of the item a `queue retry --after` or a merge hold waited for, from how the wait
+/// `end`ed and the park `reason` of the other item. `None` when it needs a person and nothing more
+/// is known.
+fn end_cause(end: AfterEnd, reason: Option<&ParkReason>) -> Option<EndCause> {
+    match (end, reason.and_then(park_kind_of)) {
+        (AfterEnd::OtherLeft, _) => Some(EndCause::Left),
+        (_, Some(KIND_SIGN_OFF)) => Some(EndCause::NeedsPerson(PersonNeed::SignOff)),
+        (_, Some(KIND_ALREADY_FIXED)) => Some(EndCause::NeedsPerson(PersonNeed::AlreadyFixed)),
+        (_, Some(KIND_NOT_READY)) => Some(EndCause::NeedsPerson(PersonNeed::NotReady)),
+        (AfterEnd::OtherNeedsPerson, _) => None,
+        (AfterEnd::OtherFailed, _) => Some(EndCause::Failed(
+            reason
+                .map(|r| park_text(r, AfterLabel::default()))
+                .filter(|r| !r.trim().is_empty()),
+        )),
+    }
+}
+
 /// Why a `queue retry --after` ended without its retry: `other`, the ticket it waited for, and
 /// what happened to it.
 fn after_ended_text(other: &str, end: AfterEnd, reason: Option<&ParkReason>) -> String {
-    match (end, reason.and_then(park_kind_of)) {
-        (AfterEnd::OtherLeft, _) => {
+    match end_cause(end, reason) {
+        Some(EndCause::Left) => {
             format!("{other} left the queue before it merged; retry this one again")
         }
-        (_, Some(KIND_SIGN_OFF)) => format!("{other}, which it waited on, needs a sign-off"),
-        (_, Some(KIND_ALREADY_FIXED)) => {
+        Some(EndCause::NeedsPerson(PersonNeed::SignOff)) => {
+            format!("{other}, which it waited on, needs a sign-off")
+        }
+        Some(EndCause::NeedsPerson(PersonNeed::AlreadyFixed)) => {
             format!("{other}, which it waited on, was found already fixed")
         }
-        (_, Some(KIND_NOT_READY)) => format!("{other}, which it waited on, isn't ready"),
-        (AfterEnd::OtherNeedsPerson, _) => {
-            format!("{other}, which it waited on, needs a person")
+        Some(EndCause::NeedsPerson(PersonNeed::NotReady)) => {
+            format!("{other}, which it waited on, isn't ready")
         }
-        (AfterEnd::OtherFailed, _) => {
-            let why = reason
-                .map(|r| park_text(r, AfterLabel::default()))
-                .filter(|r| !r.trim().is_empty())
-                .unwrap_or_else(|| "no reason given".to_string());
-            format!("{other}, which it waited on, failed: {why}")
-        }
+        None => format!("{other}, which it waited on, needs a person"),
+        Some(EndCause::Failed(why)) => format!(
+            "{other}, which it waited on, failed: {}",
+            why.as_deref().unwrap_or("no reason given")
+        ),
     }
 }
 
 /// Why a merge hold (`queue hold --after`) of the item `label` ended without its merge: `other`,
 /// the ticket it waited for, and what happened to it.
 fn hold_ended_text(other: &str, label: &str, end: AfterEnd, reason: Option<&ParkReason>) -> String {
-    let cause = match (end, reason.and_then(park_kind_of)) {
-        (AfterEnd::OtherLeft, _) => EndCause::Left,
-        (_, Some(KIND_SIGN_OFF)) => EndCause::NeedsPerson(PersonNeed::SignOff),
-        (_, Some(KIND_ALREADY_FIXED)) => EndCause::NeedsPerson(PersonNeed::AlreadyFixed),
-        (_, Some(KIND_NOT_READY)) => EndCause::NeedsPerson(PersonNeed::NotReady),
-        (AfterEnd::OtherNeedsPerson, _) => {
-            return format!("{other}, which its merge waited on, needs a person");
-        }
-        (AfterEnd::OtherFailed, _) => EndCause::Failed(
-            reason
-                .map(|r| park_text(r, AfterLabel::default()))
-                .filter(|r| !r.trim().is_empty()),
-        ),
-    };
-    end_reason(other, label, &cause)
+    match end_cause(end, reason) {
+        Some(cause) => end_reason(other, label, &cause),
+        None => format!("{other}, which its merge waited on, needs a person"),
+    }
 }
 
 /// The retry that waits for another item (`queue retry --after`). A hold without a retry isn't

@@ -601,6 +601,8 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<Cance
                 stop_usage_waiter(limit.waiter_pid);
                 return Ok(CancelOutcome::UsageWaitEnded);
             }
+            // The one write past runkon-ops here, named in docs/architecture.md: its cancel refuses
+            // a run whose finished engine's lease hasn't run out yet.
             release_ended_lease(conn, run_id)?;
             cancel_through_ops(conn, run_id, reason)?;
             return Ok(CancelOutcome::UsageWaitCancelled);

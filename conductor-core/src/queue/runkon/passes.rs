@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use runkon_queue::{
-    After, ItemId, ParkReason, PhaseName, PhaseState, PhaseStep, PollReport, QueueError,
+    ItemId, ParkReason, PhaseState, PhaseStep, PollReport, QueueError,
     QueueEvent, RetryOption, Runner,
 };
 use rusqlite::Connection;
@@ -45,6 +45,7 @@ use super::item::{ConductorItem, PhaseRuns, MERGE_PHASE, PREPARE_PHASE, RUN_PHAS
 use super::mapping::{
     add_prepare, drop_prepare, has_prepare, is_prepared, is_sent_back, send_back_after_base_check,
     send_back_to_prepare, waits_for_retry, RunkonItem,
+    merge_after, set_merge_hold,
 };
 use crate::error::Result;
 use crate::queue::after::{base_not_merged, mark_ran_out, ticket_label};
@@ -626,15 +627,8 @@ impl QueueDriver {
                     if item.is_done() || item.after.is_some() || !same {
                         return Ok(Vec::new());
                     }
-                    item.after = Some(After {
-                        item: other,
-                        then: None,
-                        phase: Some(PhaseName::from(MERGE_PHASE)),
-                        since: now,
-                    });
-                    item.payload.after_ticket_id = Some(hold.ticket_id.clone());
-                    item.payload.merge_hold = true;
-                    item.payload.hold = None;
+                    item.after = Some(merge_after(other, now));
+                    set_merge_hold(&mut item.payload, hold.ticket_id.clone());
                     Ok(Vec::new())
                 })
             });
