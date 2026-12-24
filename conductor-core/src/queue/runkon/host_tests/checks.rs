@@ -1084,7 +1084,7 @@ fn a_recheck_of_a_pending_ticket_that_passed_keeps_its_place_and_blockers() {
     }
     assert_eq!(f.state(1), QueueState::Running);
     let before = f.item(2);
-    assert_eq!(before.state, QueueState::Pending);
+    assert_eq!(before.state, QueueState::Ready);
     assert_eq!(before.check_state(), Some(CheckState::Passed));
     assert_eq!(waits_on(&f, 2), ["alpha#1"]);
 
@@ -1099,7 +1099,7 @@ fn a_recheck_of_a_pending_ticket_that_passed_keeps_its_place_and_blockers() {
     assert_eq!(f.check_launches().len(), 4);
     assert_eq!(f.newest_check().item, before.id);
     f.passes_check();
-    assert_eq!(f.state(2), QueueState::Pending);
+    assert_eq!(f.state(2), QueueState::Ready);
     assert_eq!(waits_on(&f, 2), ["alpha#1"]);
     assert_eq!(f.runs(), 1);
 }

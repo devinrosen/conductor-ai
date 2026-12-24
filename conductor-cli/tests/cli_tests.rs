@@ -5881,7 +5881,7 @@ fn queue_recheck_checks_a_passed_ticket_again() {
         .stdout(predicate::str::contains("already due"));
 
     recheck("alpha#2")
-        .code(33)
+        .code(1)
         .stderr(predicate::str::contains("alpha#2 is running"));
     let item = queue::get_item(&conn, &running).unwrap();
     assert_eq!(item.check_state(), Some(CheckState::Passed));

@@ -2891,7 +2891,10 @@ async fn documented_errors_match_the_server() {
             let refused_answer = path == APPROVE || path == REJECT;
             if refused_answer && body.get("code").is_some() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if path == CLOSE_ITEM || path == FIX_ITEM || (path == RESUME && status == 409) {
+            } else if path == CLOSE_ITEM
+                || path == FIX_ITEM
+                || path == RECHECK_ITEM
+                || (path == RESUME && status == 409) {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);
