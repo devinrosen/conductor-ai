@@ -8,6 +8,7 @@
           "check": null,
           "delayed_step": null,
           "id": "<item delta#1>",
+          "ignored": false,
           "merge_run_id": null,
           "parked_from": "dependency",
           "parked_reason": "waiting on alpha#14",
@@ -27,6 +28,7 @@
           "workflow_run_id": null
         }
       ],
+      "nothing_to_ignore": [],
       "outcome": "nothing_to_run",
       "remaining": 0,
       "repos": [

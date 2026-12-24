@@ -2,6 +2,7 @@
   "content": [
     {
       "items": [],
+      "nothing_to_ignore": [],
       "outcome": "timeout",
       "remaining": 2,
       "repos": [

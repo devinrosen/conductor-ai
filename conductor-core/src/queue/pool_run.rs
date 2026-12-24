@@ -54,10 +54,11 @@ pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// command, so that one it wraps for the same pool doesn't wait for it.
 pub const HOLDER_ENV: &str = "CONDUCTOR_POOL_HOLDER";
 
-/// The most characters of the command's program name that a holder's label shows.
+/// The most characters that a holder's label shows of each of its parts that has no limit of its
+/// own: the command's program name, a given label and the worktree.
 const LABEL_COMMAND_CHARS: usize = 80;
 
-/// Where a command was started, by its environment.
+/// Where a command was started, by its environment, and what the CLI knows about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Caller {
     /// The run whose step started it. `None` outside a run.
@@ -67,10 +68,16 @@ pub struct Caller {
     /// The processes whose places it runs under ([`HOLDER_ENV`]).
     pub under: Vec<String>,
     pub pid: u32,
+    /// What the command is for, as [`parse_label`] returned it.
+    pub label: Option<String>,
+    /// The registered worktree it was started in, as `<repo slug>/<worktree slug>`. The CLI looks
+    /// it up: nothing here reads the current directory. It shows only outside a run and without a
+    /// label.
+    pub worktree: Option<String>,
 }
 
 impl Caller {
-    /// This process, as its environment has it.
+    /// This process, as its environment has it: without a label or a worktree.
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         Self {
@@ -80,6 +87,8 @@ impl Caller {
                 .map(|ids| ids.split(',').map(str::to_string).collect())
                 .unwrap_or_default(),
             pid: std::process::id(),
+            label: None,
+            worktree: None,
         }
     }
 }
@@ -109,6 +118,19 @@ pub fn parse_max_wait(length: &str) -> Result<Duration> {
             }
         })
     })
+}
+
+/// A `--label` as the pool list shows it: on one line, without spaces around it, and cut when it
+/// is long. One with nothing in it is refused.
+pub fn parse_label(text: &str) -> Result<String> {
+    // Trimmed first, so that spaces around it don't count for the cut.
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    if text.is_empty() {
+        return Err(ConductorError::InvalidInput(
+            "--label must not be empty; say what the command is for, or leave it out".to_string(),
+        ));
+    }
+    Ok(shown_text(text))
 }
 
 /// What a command that asked for its place does next.
@@ -337,7 +359,9 @@ fn names<'a>(views: impl Iterator<Item = &'a HolderView>) -> String {
 }
 
 /// How the pool list names the holder: `ui-test.sh (alpha#41, ticket-to-pr at implement)`
-/// in a run, `ui-test.sh (pid 4242)` outside.
+/// in a run, `ui-test.sh (pid 4242)` outside. What the command is for goes in front, and the
+/// program into the brackets: `Test the parser (ui-test.sh, pid 4242)`. That is the caller's label
+/// or, outside a run, its worktree.
 fn label(
     conn: &Connection,
     config: &Config,
@@ -345,10 +369,20 @@ fn label(
     caller: &Caller,
     command: &[String],
 ) -> String {
-    let command = shown_command(command);
-    let Some(root) = tree.last() else {
-        return format!("{command} (pid {})", caller.pid);
+    let program = shown_command(command);
+    let step = caller.step.as_deref();
+    let (worktree, details) = match tree.last() {
+        Some(root) => (None, run_details(conn, config, root, step)),
+        None => (caller.worktree.as_deref(), format!("pid {}", caller.pid)),
     };
+    match caller.label.clone().or_else(|| worktree.map(shown_text)) {
+        Some(purpose) => format!("{purpose} ({program}, {details})"),
+        None => format!("{program} ({details})"),
+    }
+}
+
+/// The run `root` and the step, as a label names them: `alpha#41, ticket-to-pr at implement`.
+fn run_details(conn: &Connection, config: &Config, root: &str, step: Option<&str>) -> String {
     let about = run_about(conn, config, root);
     let (repo, workflow) = (about.repo.as_deref(), about.workflow.as_deref());
     let run = match (ticket_name(repo, about.ticket.as_deref()), workflow) {
@@ -358,9 +392,9 @@ fn label(
             run_label(repo, None, workflow).unwrap_or_else(|| format!("run {root}"))
         }
     };
-    match &caller.step {
-        Some(step) => format!("{command} ({run} at {step})"),
-        None => format!("{command} ({run})"),
+    match step {
+        Some(step) => format!("{run} at {step}"),
+        None => run,
     }
 }
 
@@ -368,10 +402,13 @@ fn label(
 /// `queue status`, the pool list and `/api/pools`, and an argument may be a secret.
 fn shown_command(command: &[String]) -> String {
     let program = command.first().map(String::as_str).unwrap_or_default();
-    let program = program.rsplit('/').next().unwrap_or(program);
-    let mut chars = program
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c });
+    shown_text(program.rsplit('/').next().unwrap_or(program))
+}
+
+/// `text` as a part of a label: control characters are spaces, and what is over
+/// [`LABEL_COMMAND_CHARS`] is cut.
+fn shown_text(text: &str) -> String {
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
     let shown: String = chars.by_ref().take(LABEL_COMMAND_CHARS).collect();
     if chars.next().is_some() {
         format!("{shown}…")
