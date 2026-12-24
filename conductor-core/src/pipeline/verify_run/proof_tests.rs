@@ -83,10 +83,10 @@ pub(super) fn evaluate(
 ) -> Vec<ProofTestState> {
     // A pattern that doesn't compile was refused when the config was read.
     let patterns = compile_patterns(&run.cfg.test_patterns).unwrap_or_default();
-    let mut lists = BTreeMap::new();
+    let mut cache = Cache::default();
     let mut out = Vec::new();
     for t in tests {
-        let (state, why) = answer(run, checks, &patterns, &mut lists, t);
+        let (state, why) = answer(run, checks, &patterns, &mut cache, t);
         if run.cancelled {
             break;
         }
@@ -103,11 +103,23 @@ pub(super) fn evaluate(
 /// What `cargo nextest list` selects, by crate.
 type Lists = BTreeMap<String, Result<BTreeSet<TestId>, String>>;
 
+/// A file at HEAD and the test names found in it; `None` when HEAD has no such file.
+type HeadFile = Result<Option<(String, Vec<(String, usize)>)>, String>;
+
+/// What one `evaluate` reads once and reuses for every listed test.
+#[derive(Default)]
+struct Cache {
+    lists: Lists,
+    files: BTreeMap<String, HeadFile>,
+    packages: BTreeMap<String, Option<String>>,
+    selection: Option<Selection>,
+}
+
 fn answer(
     run: &mut Run<'_>,
     checks: &[AcceptanceCheck],
     patterns: &[CompiledPattern],
-    lists: &mut Lists,
+    cache: &mut Cache,
     t: &ProofTest,
 ) -> Answer {
     let missing = |why: &str| (ProofState::Missing, why.to_string());
@@ -117,25 +129,37 @@ fn answer(
         return missing("it names no test in a file of the repo");
     }
     let repo = run.opts.repo.clone();
-    let content = match git_show(&repo, "HEAD", file) {
-        Ok(Some(c)) => c,
+    let script = script_test(file);
+    let head = cache.files.entry(file.to_string()).or_insert_with(|| {
+        git_show(&repo, "HEAD", file).map(|c| {
+            c.map(|c| {
+                let found = extract_tests(file, &c, patterns);
+                (c, found)
+            })
+        })
+    });
+    let exists = match head {
+        Ok(Some((content, found))) => match script {
+            Some(_) => has_case(content, name),
+            None => has_found(file, found, content, name),
+        },
         Ok(None) => return missing("the commit has no such file"),
         Err(e) => return (ProofState::Unclear, format!("its file can't be read: {e}")),
-    };
-    let script = script_test(file);
-    let exists = match script {
-        Some(_) => has_case(&content, name),
-        None => has_test(file, &content, name, patterns),
     };
     if !exists {
         return missing("the file has no test of that name");
     }
     if let Some(base) = script {
-        return script_answer(run, checks, base, name);
+        return script_answer(run, checks, cache, base, name);
     }
     if file.ends_with(".rs") {
-        if let Some(krate) = package_of(&repo, file) {
-            if let Some(a) = rust_answer(run, checks, lists, &krate, name) {
+        let krate = cache
+            .packages
+            .entry(file.to_string())
+            .or_insert_with(|| package_of(&repo, file))
+            .clone();
+        if let Some(krate) = krate {
+            if let Some(a) = rust_answer(run, checks, &mut cache.lists, &krate, name) {
                 return a;
             }
         }
@@ -193,10 +217,15 @@ fn quoted(s: &str) -> Option<(String, String)> {
 
 /// Whether `content` has the test `name`: one of the names [`extract_tests`] finds, or, in a
 /// file it finds none in, the name anywhere in the text.
+#[cfg(test)]
 fn has_test(file: &str, content: &str, name: &str, patterns: &[CompiledPattern]) -> bool {
-    let found = extract_tests(file, content, patterns);
+    has_found(file, &extract_tests(file, content, patterns), content, name)
+}
+
+/// [`has_test`], with the names [`extract_tests`] found in `content`.
+fn has_found(file: &str, found: &[(String, usize)], content: &str, name: &str) -> bool {
     let is = |wanted: &str| found.iter().any(|(n, _)| n == wanted);
-    let bare = name.strip_suffix("()").unwrap_or(name);
+    let bare = strip_parens(name);
     if is(name) || is(bare) {
         return true;
     }
@@ -258,11 +287,20 @@ fn matching<'a>(set: &'a BTreeSet<TestId>, krate: &str, name: &str) -> Vec<&'a T
         .collect()
 }
 
+/// `name` without a trailing `()`.
+fn strip_parens(name: &str) -> &str {
+    name.strip_suffix("()").unwrap_or(name)
+}
+
+/// Whether `text` ends in `name` at a boundary: all of it, or after a character `sep` accepts
+/// as the end of what comes before.
+fn ends_at_boundary(text: &str, name: &str, sep: impl Fn(&str) -> bool) -> bool {
+    text.strip_suffix(name)
+        .is_some_and(|rest| rest.is_empty() || sep(rest))
+}
+
 fn names_rust_test(test: &str, name: &str) -> bool {
-    let is = |test: &str| {
-        test.strip_suffix(name)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
-    };
+    let is = |test: &str| ends_at_boundary(test, name, |rest| rest.ends_with("::"));
     is(test)
         || test
             .rsplit_once("::")
@@ -297,29 +335,19 @@ fn rust_answer(
     }
     let check_name = format!("{NEXTEST_PREFIX}{krate}");
     let check = checks.iter().find(|c| c.name == check_name);
-    let status = check.map_or("", |c| c.status.as_str());
-    let failed = check.is_some_and(|c| {
-        c.tests.iter().any(|entry| {
-            let test = entry.split_once(' ').map_or(entry.as_str(), |(_, n)| n);
-            // `… (timed out)`
-            let test = test.split(" (").next().unwrap_or(test);
-            names_rust_test(test, name)
-        })
-    });
-    if failed {
-        return Some((ProofState::Failed, format!("`{check_name}` failed on it")));
-    }
-    if status == "fail" {
-        return Some((
-            ProofState::Unclear,
-            format!("`{check_name}` failed, and doesn't name it"),
-        ));
-    }
-    if status != "pass" {
-        return Some((
-            ProofState::NotRun,
-            format!("the tests of `{krate}` didn't run"),
-        ));
+    let names_it = |entry: &str| {
+        let test = entry.split_once(' ').map_or(entry, |(_, n)| n);
+        // `… (timed out)`
+        let test = test.split(" (").next().unwrap_or(test);
+        names_rust_test(test, name)
+    };
+    if let Some(a) = check_verdict(
+        check,
+        &check_name,
+        &format!("the tests of `{krate}` didn't run"),
+        names_it,
+    ) {
+        return Some(a);
     }
     let list = match lists.entry(krate.to_string()) {
         Entry::Occupied(e) => e.into_mut(),
@@ -345,22 +373,47 @@ fn rust_answer(
     })
 }
 
-fn script_answer(run: &Run<'_>, checks: &[AcceptanceCheck], base: &str, name: &str) -> Answer {
-    let check = checks.iter().find(|c| c.name == SCRIPT_TESTS);
-    if check.is_some_and(|c| c.tests.iter().any(|t| t == name)) {
-        return (ProofState::Failed, format!("`{SCRIPT_TESTS}` failed on it"));
+/// The answer a check settles on its own, `None` when it passed: `Failed` when it names the
+/// test (`names_it` on each entry), `Unclear` when it failed without naming it, and `NotRun`
+/// (`not_run`) when it isn't there or didn't pass.
+fn check_verdict(
+    check: Option<&AcceptanceCheck>,
+    label: &str,
+    not_run: &str,
+    names_it: impl Fn(&str) -> bool,
+) -> Option<Answer> {
+    if check.is_some_and(|c| c.tests.iter().any(|t| names_it(t))) {
+        return Some((ProofState::Failed, format!("`{label}` failed on it")));
     }
     match check.map(|c| c.status.as_str()) {
-        Some("pass") => {}
-        Some("fail") => {
-            return (
-                ProofState::Unclear,
-                format!("`{SCRIPT_TESTS}` failed, and doesn't name it"),
-            )
-        }
-        _ => return (ProofState::NotRun, format!("`{SCRIPT_TESTS}` didn't run")),
+        Some("pass") => None,
+        Some("fail") => Some((
+            ProofState::Unclear,
+            format!("`{label}` failed, and doesn't name it"),
+        )),
+        _ => Some((ProofState::NotRun, not_run.to_string())),
     }
-    let selected = script_select::select(&run.opts.repo, &run.plan.changed, run.plan.unknown_diff);
+}
+
+fn script_answer(
+    run: &Run<'_>,
+    checks: &[AcceptanceCheck],
+    cache: &mut Cache,
+    base: &str,
+    name: &str,
+) -> Answer {
+    let check = checks.iter().find(|c| c.name == SCRIPT_TESTS);
+    if let Some(a) = check_verdict(
+        check,
+        SCRIPT_TESTS,
+        &format!("`{SCRIPT_TESTS}` didn't run"),
+        |t| t == name,
+    ) {
+        return a;
+    }
+    let selected = cache.selection.get_or_insert_with(|| {
+        script_select::select(&run.opts.repo, &run.plan.changed, run.plan.unknown_diff)
+    });
     match selected {
         Selection::Files { files, .. } if !files.iter().any(|f| f == base) => (
             ProofState::NotRun,
@@ -375,7 +428,7 @@ fn script_answer(run: &Run<'_>, checks: &[AcceptanceCheck], base: &str, name: &s
 
 /// The answer for a test only a configured command can have run.
 fn command_answer(checks: &[AcceptanceCheck], name: &str) -> Answer {
-    let bare = name.strip_suffix("()").unwrap_or(name);
+    let bare = strip_parens(name);
     if let Some(c) = checks
         .iter()
         .find(|c| c.tests.iter().any(|t| names_test(t, bare)))
@@ -412,10 +465,9 @@ fn runs_tests(name: &str) -> bool {
 /// Whether a failing test, as a reader prints it (`AppTests.CardTests testHeight`,
 /// `Test height()`, `card.test.ts › renders`), is the test `name`.
 fn names_test(entry: &str, name: &str) -> bool {
-    let entry = entry.strip_suffix("()").unwrap_or(entry);
-    entry
-        .strip_suffix(name)
-        .is_some_and(|rest| rest.is_empty() || rest.ends_with([' ', '.', '/', ':', '"']))
+    ends_at_boundary(strip_parens(entry), name, |rest| {
+        rest.ends_with([' ', '.', '/', ':', '"'])
+    })
 }
 
 #[cfg(test)]
@@ -438,6 +490,38 @@ mod tests {
             detail: String::new(),
             seconds: 0,
         }
+    }
+
+    #[test]
+    fn a_check_settles_a_test_it_names_fails_or_didnt_run() {
+        let verdict =
+            |c: Option<&AcceptanceCheck>| check_verdict(c, "chk", "chk didn't run", |t| t == "x");
+        let named = check("chk", "fail", &["x"]);
+        assert_eq!(
+            verdict(Some(&named)),
+            Some((ProofState::Failed, "`chk` failed on it".to_string()))
+        );
+        let unnamed = check("chk", "fail", &["y"]);
+        assert_eq!(
+            verdict(Some(&unnamed)).map(|a| a.0),
+            Some(ProofState::Unclear)
+        );
+        let skipped = check("chk", "skip", &[]);
+        assert_eq!(
+            verdict(Some(&skipped)),
+            Some((ProofState::NotRun, "chk didn't run".to_string()))
+        );
+        assert_eq!(verdict(None).map(|a| a.0), Some(ProofState::NotRun));
+        assert_eq!(verdict(Some(&check("chk", "pass", &[]))), None);
+    }
+
+    #[test]
+    fn a_name_matches_only_at_a_boundary() {
+        assert!(ends_at_boundary("a::b", "b", |r| r.ends_with("::")));
+        assert!(ends_at_boundary("b", "b", |r| r.ends_with("::")));
+        assert!(!ends_at_boundary("a::xb", "b", |r| r.ends_with("::")));
+        assert_eq!(strip_parens("t()"), "t");
+        assert_eq!(strip_parens("t"), "t");
     }
 
     #[test]
