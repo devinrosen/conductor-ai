@@ -43,13 +43,10 @@ conductor-cli = "(binary(cli_tests) & test(=workflow_validate_all_passes_in_a_re
 conductor-core = "test(/^workflow::tests::(replaceable_verify|device_at_approval|staged_verify)::/) | test(=pipeline::verify_run::tests::the_schema_file_and_the_validator_agree)"
 conductor-cli = "binary(cli_tests) & test(=workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base)"
 
-# The test that compares ci.yml's nextest and Rust versions with the pinned ones (#4370).
+# The test that compares ci.yml's nextest and Rust versions with the pinned ones (#4370), and the
+# tests that hold each "ran: <check>" step of CI to what its job runs (#4364).
 [path_tests.".github/workflows/ci.yml"]
-conductor-core = "test(/^tool_versions::/)"
-
-# The tests that hold each "ran: <check>" step of CI to what its job runs (#4364).
-[path_tests.".github/workflows/ci.yml"]
-conductor-core = "test(/^pipeline::ci_steps::/)"
+conductor-core = "test(/^tool_versions::/) | test(/^pipeline::ci_steps::/)"
 
 # conductor-cli holds the tests that start `conductor server run` (tests/server.rs).
 [path_tests."conductor-server/"]
