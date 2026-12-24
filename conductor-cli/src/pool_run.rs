@@ -24,8 +24,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::process_group;
 use conductor_core::queue::pool_run::{
-    check_pool_name, parse_max_wait, Caller, Kept, PoolLine, Turn, HOLDER_ENV, KILL_GRACE,
-    PLACE_LEASE, POLL_EVERY, RENEW_EVERY,
+    check_pool_name, parse_label, parse_max_wait, Caller, Kept, PoolLine, Turn, HOLDER_ENV,
+    KILL_GRACE, PLACE_LEASE, POLL_EVERY, RENEW_EVERY,
 };
 
 /// The exit code when `--max-wait` ran out (`EX_TEMPFAIL`).
@@ -66,19 +66,42 @@ fn is_due(last: DateTime<Utc>, every: chrono::Duration, now: DateTime<Utc>) -> b
     now < last || now - last >= every
 }
 
-/// Run `command` with a place in the pool `pool`. Returns the exit code for this process. The
-/// place, or the place in line, is given back on every way out.
+/// The registered worktree of the current directory, as `<repo slug>/<worktree slug>`. It is only
+/// for the label, so a failed lookup counts as none, and stderr stays the command's own.
+fn worktree_name(conn: &Connection, config: &Config) -> Option<String> {
+    match crate::helpers::worktree_for_cwd(conn, config) {
+        Ok(found) => found.map(|(repo, worktree)| format!("{}/{}", repo.slug, worktree.slug)),
+        Err(e) => {
+            tracing::debug!("looking up the current directory's worktree failed: {e:#}");
+            None
+        }
+    }
+}
+
+/// Run `command` with a place in the pool `pool`, where `label` says what it is for. Returns the
+/// exit code for this process. The place, or the place in line, is given back on every way out.
 pub fn run(
     conn: &Connection,
     config: &Config,
     pool: &str,
     max_wait: Option<&str>,
+    label: Option<&str>,
     command: &[String],
 ) -> Result<i32> {
     let key = check_pool_name(pool)?;
     let max_wait = max_wait.map(parse_max_wait).transpose()?;
+    let label = label.map(parse_label).transpose()?;
     install_signal_handlers();
-    let mut line = PoolLine::new(conn, config, key, &Caller::from_env(), command)?;
+    let worktree = match label {
+        Some(_) => None,
+        None => worktree_name(conn, config),
+    };
+    let caller = Caller {
+        label,
+        worktree,
+        ..Caller::from_env()
+    };
+    let mut line = PoolLine::new(conn, config, key, &caller, command)?;
     let code = match wait_for_place(&mut line, pool, max_wait)? {
         Waited::Starts => run_command(&mut line, pool, command)?,
         Waited::Ends(code) => code,
