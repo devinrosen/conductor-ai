@@ -6,6 +6,8 @@
 //! - A write that takes an item out of its park also makes conductor's own edits of a retry, in the
 //!   same fenced write: the runs it forgets, the step it resumes from, the phase a merge goes back
 //!   to. The items that waited behind it are released right after.
+//! - What such a retry did is noted ([`MadeRetry`]), for the answer to say it: the written item
+//!   doesn't show it any more.
 //! - Asking the runner to stop, or to drop its holds, keeps conductor's notes about them.
 //! - A pause has conductor's limits.
 //!
@@ -24,7 +26,9 @@ use runkon_queue::{
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::retry::{apply_action, resume_step, retry_plan, RetryAction};
+use super::retry::{
+    apply_action, resume_step, retry_plan, unparked_labels, RetryAction, RetryOutcome,
+};
 use super::runkon::mapping::{retry_action, runkon_option, RunkonItem};
 use super::store::{remap, ReadError, Stores};
 use super::{after, check, get_item, parking, pause, runner};
@@ -36,6 +40,10 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Where an [`OpsStore`] notes the last retry it wrote. A retry that waits for another item isn't
+/// noted: nothing of it is made yet.
+pub(super) type MadeRetry = Arc<Mutex<Option<RetryOutcome>>>;
+
 /// runkon's store on `conn`, with conductor's part of a change.
 ///
 /// The inner store locks the same connection, so the lock is never held while it is called.
@@ -45,6 +53,7 @@ pub(super) struct OpsStore {
     /// The retry that runs a merge again has an agent fix the PR from the gate's note first, which
     /// runkon has no option for.
     fix_from_note: bool,
+    made: MadeRetry,
 }
 
 impl OpsStore {
@@ -52,11 +61,13 @@ impl OpsStore {
         inner: Arc<SqliteQueueStore>,
         conn: Arc<Mutex<Connection>>,
         fix_from_note: bool,
+        made: MadeRetry,
     ) -> Self {
         OpsStore {
             inner,
             conn,
             fix_from_note,
+            made,
         }
     }
 
@@ -129,14 +140,14 @@ fn retry_made(
 }
 
 /// What to store for `changed`, which is the parked `stored` after a retry: the item as conductor's
-/// own retry leaves it.
+/// own retry leaves it. With what the retry does, unless it waits for another item first.
 fn retried(
     conn: &Connection,
     stored: &StoredItem,
     changed: &StoredItem,
     fix_from_note: bool,
     now: DateTime<Utc>,
-) -> Result<StoredItem> {
+) -> Result<(StoredItem, Option<RetryOutcome>)> {
     let item: RunkonItem = stored.decode()?;
     let row = Stores::on(conn)?.read(conn, item)?;
     let mut view = row.view;
@@ -144,19 +155,31 @@ fn retried(
     if action == RetryAction::Resume && step.is_none() {
         step = resume_step(conn, &view)?;
     }
-    match &changed.after {
+    let made = match &changed.after {
         Some(waits_for) => {
             let target = get_item(conn, &waits_for.item.to_string())?;
             after::wait_for(&mut view, &target, action, step);
+            None
         }
-        None => apply_action(&mut view, action, step.as_deref()),
-    }
+        None => {
+            apply_action(&mut view, action, step.as_deref());
+            Some(RetryOutcome {
+                item: view.clone(),
+                action,
+                // Read before the write: the items are released right after it.
+                unparked: unparked_labels(conn, &view)?,
+                resume_from_step: step,
+                issue_closed: false,
+                after: None,
+            })
+        }
+    };
     // Forgotten first: a verdict that still matched would only hold the ticket again.
     if action == RetryAction::CheckAgain {
         check::delete_verdict(conn, &view.ticket_id)?;
     }
     view.updated_at = now.to_rfc3339();
-    Ok(remap(conn, &row.item, &view, now)?.encode()?)
+    Ok((remap(conn, &row.item, &view, now)?.encode()?, made))
 }
 
 impl QueueStore for OpsStore {
@@ -204,9 +227,10 @@ impl QueueStore for OpsStore {
         }
         let mut item = item.clone();
         let leaves_park = stored.park.is_some() && item.park.is_none();
+        let mut made = None;
         if leaves_park {
             let fix = self.fix_from_note;
-            item = self.ask(|conn| retried(conn, &stored, &item, fix, now))?;
+            (item, made) = self.ask(|conn| retried(conn, &stored, &item, fix, now))?;
         } else if let (Some(before), Some(park)) = (&stored.park, &mut item.park) {
             // The offered options are worked out at each read, and not stored.
             park.options = before.options.clone();
@@ -215,6 +239,7 @@ impl QueueStore for OpsStore {
             return Ok(Fenced::Stale);
         };
         if leaves_park {
+            *lock(&self.made) = made;
             // The retry is recorded. The runner reconciles on every poll too, so a busy database
             // here must not report it as failed.
             if let Err(e) = parking::reconcile_parked(&lock(&self.conn)) {

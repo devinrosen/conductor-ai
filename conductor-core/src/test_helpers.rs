@@ -1154,7 +1154,10 @@ fn should_isolate(existing: Option<std::ffi::OsString>, real: Option<PathBuf>) -
 /// An inherited `CONDUCTOR_DB_PATH` is always removed: it wins over `CONDUCTOR_HOME`, so
 /// `config::db_path()` would still reach the database it names (#3828). A test that needs the
 /// variable sets it itself.
+///
+/// Xcode's real DerivedData folder is turned off as well, whatever `CONDUCTOR_HOME` is (#4333).
 pub fn isolate_conductor_home() {
+    crate::worktree::derived_data::turn_off_default_dir();
     // Runs pre-main, before any other thread exists, so changing the environment is race-free.
     std::env::remove_var("CONDUCTOR_DB_PATH");
     let real = dirs::home_dir().map(|h| h.join(".conductor"));
