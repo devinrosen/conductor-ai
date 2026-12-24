@@ -155,7 +155,10 @@ pub fn resource_summary(waits: &[ResourceWait], now: DateTime<Utc>) -> Option<St
             "base conflict",
             count(|w| matches!(w, ResourceWait::BaseConflict { .. })),
         ),
-        ("paused", count(|w| matches!(w, ResourceWait::Paused { .. }))),
+        (
+            "paused",
+            count(|w| matches!(w, ResourceWait::Paused { .. })),
+        ),
     ];
     let mut parts: Vec<String> = counted
         .iter()

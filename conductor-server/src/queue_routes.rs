@@ -197,8 +197,8 @@ async fn take_pause_extras(request: Request) -> Result<(Request, Option<PauseExt
         .and_then(|u| u.as_str())
         .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
         .map(|u| u.with_timezone(&chrono::Utc));
-    let let_merges_finish = fields.get("allow").and_then(|a| a.as_str())
-        == Some("started_runs_and_finish_phases");
+    let let_merges_finish =
+        fields.get("allow").and_then(|a| a.as_str()) == Some("started_runs_and_finish_phases");
     let json = serde_json::to_vec(&fields).map_err(|e| failed("reading the pause", e))?;
     Ok((
         rebuilt(json),
@@ -227,7 +227,9 @@ async fn with_pause_extras(
     };
     let applied = tokio::task::spawn_blocking(move || {
         let now = chrono::Utc::now();
-        let for_ = extras.until.map(|u| (u - now).num_seconds().max(1).to_string());
+        let for_ = extras
+            .until
+            .map(|u| (u - now).num_seconds().max(1).to_string());
         let request = conductor_core::queue::PauseRequest {
             reason: extras.reason,
             for_,
@@ -242,7 +244,8 @@ async fn with_pause_extras(
     let paused = match applied {
         Ok(Ok(paused)) => paused,
         Ok(Err(ConductorError::InvalidInput(message))) => {
-            let body = serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
+            let body =
+                serde_json::json!({"code": "invalid_request", "message": message, "ids": []});
             return (StatusCode::BAD_REQUEST, Json(body)).into_response();
         }
         Ok(Err(e)) => return failed("pausing the runs", e),

@@ -774,7 +774,10 @@ pub fn pause_queue_reporting(
                 }
                 // One that ended or is being cancelled meanwhile has nothing to pause.
                 Err(super::run_ops::PauseError::Refused { message, .. }) => {
-                    tracing::info!("queue pause --in-flight: {} not paused: {message}", item.label());
+                    tracing::info!(
+                        "queue pause --in-flight: {} not paused: {message}",
+                        item.label()
+                    );
                 }
                 Err(super::run_ops::PauseError::Failed(e)) => return Err(e),
             }

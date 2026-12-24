@@ -280,7 +280,11 @@ mod tests {
             [paused],
         )
         .unwrap();
-        assert_eq!(requests(&conn), [], "a paused tree isn't a person's to answer");
+        assert_eq!(
+            requests(&conn),
+            [],
+            "a paused tree isn't a person's to answer"
+        );
     }
 
     #[test]

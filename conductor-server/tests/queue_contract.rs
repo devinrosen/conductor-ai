@@ -420,9 +420,7 @@ async fn runkons_changes_of_the_queue_are_served() {
     let in_force = queue::read_pause(&server.conn).unwrap().unwrap();
     assert_eq!(in_force.reason.as_deref(), Some("go first"));
     assert_eq!(in_force.except, vec!["424242".to_string()]);
-    server
-        .change("DELETE", "/api/queue/pause", json!({}))
-        .await;
+    server.change("DELETE", "/api/queue/pause", json!({})).await;
     assert!(queue::read_pause(&server.conn).unwrap().is_none());
 
     let runner = |change: &str| format!("/api/queue/runner/{change}");

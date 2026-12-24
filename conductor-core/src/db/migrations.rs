@@ -6161,11 +6161,15 @@ mod tests {
 
     // ── Migration 115 (runkon-flow schema 10, the run pause) ─────────────────
 
-    const PAUSE_COLUMNS_115: [&str; 3] = ["pause_requested_by", "pause_reason", "pause_requested_at"];
+    const PAUSE_COLUMNS_115: [&str; 3] =
+        ["pause_requested_by", "pause_reason", "pause_requested_at"];
 
     fn assert_schema_115(conn: &Connection) {
         for column in PAUSE_COLUMNS_115 {
-            assert!(column_exists(conn, "workflow_runs", column).unwrap(), "{column}");
+            assert!(
+                column_exists(conn, "workflow_runs", column).unwrap(),
+                "{column}"
+            );
         }
         assert!(table_exists(conn, "conductor_queue_pause").unwrap());
         let flow: i64 = conn
@@ -6188,7 +6192,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = crate::test_helpers::database_of_0_42_0(&dir.path().join("conductor.db"));
         for column in PAUSE_COLUMNS_115 {
-            assert!(!column_exists(&conn, "workflow_runs", column).unwrap(), "{column}");
+            assert!(
+                !column_exists(&conn, "workflow_runs", column).unwrap(),
+                "{column}"
+            );
         }
         run(&conn).expect("115 must migrate a database of 0.42.0");
         assert_schema_115(&conn);
@@ -6220,5 +6227,4 @@ mod tests {
             .execute("INSERT INTO conductor_queue_pause (id) VALUES (2)", [])
             .is_err());
     }
-
 }

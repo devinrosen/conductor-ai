@@ -3445,12 +3445,8 @@ mod tests {
     async fn pause_unknown_run_is_404() {
         // The route opens its own connection to the file, so the database is held to the end.
         let (_db, state) = empty_state();
-        let (status, _) = post_pause(
-            state,
-            "/api/workflows/runs/nope/pause".to_string(),
-            "{}",
-        )
-        .await;
+        let (status, _) =
+            post_pause(state, "/api/workflows/runs/nope/pause".to_string(), "{}").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 

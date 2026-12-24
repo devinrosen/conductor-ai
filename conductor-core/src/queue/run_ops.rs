@@ -363,9 +363,9 @@ fn pause_refusal(run_id: &str, refusal: Refusal) -> PauseError {
         .map_or(run_id, |id| id.id.as_str())
         .to_string();
     match refusal.code {
-        RefusalCode::RunNotFound => PauseError::Failed(ConductorError::WorkflowRunNotFound {
-            id: run_id.into(),
-        }),
+        RefusalCode::RunNotFound => {
+            PauseError::Failed(ConductorError::WorkflowRunNotFound { id: run_id.into() })
+        }
         RefusalCode::RunEnded => PauseError::Refused {
             reason: PauseRefusal::Ended,
             message: format!(
@@ -582,9 +582,7 @@ pub fn resume_run(
                 ConductorError::Workflow(why).into()
             })
         }
-        Ok(RunResumed::PauseTakenBack { run }) => {
-            Ok(ResumedRun::PauseTakenBack { run_id: run.id })
-        }
+        Ok(RunResumed::PauseTakenBack { run }) => Ok(ResumedRun::PauseTakenBack { run_id: run.id }),
         // A queue item's paused run: its request is cleared, and the runner resumes it where it
         // paused (#3911).
         Ok(RunResumed::Unpaused { item, .. }) => Ok(ResumedRun::Runner {

@@ -613,15 +613,18 @@ fn start_three_step_run(e: &Env) -> (Engine, PausedRun) {
 }
 
 /// Pause the run while `slow` runs, let `slow` end, and wait for the engine to return.
-fn pause_mid_step(e: &Env) -> (PausedRun, crate::queue::RunPause, crate::workflow::WorkflowResult) {
+fn pause_mid_step(
+    e: &Env,
+) -> (
+    PausedRun,
+    crate::queue::RunPause,
+    crate::workflow::WorkflowResult,
+) {
     let (engine, run) = start_three_step_run(e);
     let answer = crate::queue::pause_run(&conn(e), &run.run_id, "devin", Some("upgrading"))
         .expect("the pause is asked for");
     std::fs::write(&run.release, "").unwrap();
-    let result = engine
-        .join()
-        .unwrap()
-        .expect("a paused run is no error");
+    let result = engine.join().unwrap().expect("a paused run is no error");
     (run, answer, result)
 }
 
@@ -640,7 +643,10 @@ fn a_pause_mid_step_lets_the_step_finish_then_the_run_is_paused_at_its_next_step
     let e = env();
     let (run, answer, result) = pause_mid_step(&e);
 
-    assert!(!answer.in_effect, "a running step finishes first: {answer:?}");
+    assert!(
+        !answer.in_effect,
+        "a running step finishes first: {answer:?}"
+    );
     assert!(!answer.already_requested);
     assert_eq!(answer.step.as_deref(), Some("slow"), "{answer:?}");
     assert!(answer.message.contains("slow"), "{}", answer.message);

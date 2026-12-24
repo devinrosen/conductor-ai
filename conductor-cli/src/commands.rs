@@ -1842,7 +1842,14 @@ mod tests {
         for (argv, want) in [
             (vec!["conductor", "workflow", "pause", "r1"], None),
             (
-                vec!["conductor", "workflow", "pause", "r1", "--reason", "an upgrade"],
+                vec![
+                    "conductor",
+                    "workflow",
+                    "pause",
+                    "r1",
+                    "--reason",
+                    "an upgrade",
+                ],
                 Some("an upgrade"),
             ),
         ] {

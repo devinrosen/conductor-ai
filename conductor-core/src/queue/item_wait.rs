@@ -94,7 +94,10 @@ pub(crate) fn under_way_entry(entry: &StatusEntry, pause: Option<&QueuePause>) -
 
 /// Whether the read gave `entry` the wait of a paused run (#3911).
 pub(crate) fn is_run_paused(entry: &StatusEntry) -> bool {
-    matches!(entry.wait, Some(Wait::Resource(ResourceWait::Paused { .. })))
+    matches!(
+        entry.wait,
+        Some(Wait::Resource(ResourceWait::Paused { .. }))
+    )
 }
 
 /// What `entry`, which has no person request, waits on by conductor's own rules, which runkon
@@ -251,9 +254,9 @@ fn resource_wait(
         // A pause with `--except` (#3911) is conductor's, which holds the start of every other
         // item through the host's start check.
         Some(RunkonWait::Host { .. }) => {
-            if let Some(pause) = pause.filter(|pause| {
-                !pause.except.is_empty() && item_held_by_pause(item, pause)
-            }) {
+            if let Some(pause) =
+                pause.filter(|pause| !pause.except.is_empty() && item_held_by_pause(item, pause))
+            {
                 return Some(paused_by(pause));
             }
         }

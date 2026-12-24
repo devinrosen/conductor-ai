@@ -902,9 +902,16 @@ fn queue_pause_in_flight_pauses_the_runs_under_way_and_queue_resume_resumes_exac
         runs.iter().map(|r| r.run_id.clone()).collect()
     };
     assert_eq!(ids(&paused.paused), [ours.clone()]);
-    assert_eq!(ids(&paused.kept), [theirs.clone()], "a person's pause is kept");
+    assert_eq!(
+        ids(&paused.kept),
+        [theirs.clone()],
+        "a person's pause is kept"
+    );
     assert_eq!(paused.pause.paused_runs, [ours.clone()]);
-    assert_eq!(f.paused_by(&ours).as_deref(), Some(crate::queue::QUEUE_PAUSE_BY));
+    assert_eq!(
+        f.paused_by(&ours).as_deref(),
+        Some(crate::queue::QUEUE_PAUSE_BY)
+    );
     assert_eq!(f.paused_by(&theirs).as_deref(), Some("devin"));
 
     // Nothing new starts while the queue is paused, though both places are free.
@@ -916,7 +923,11 @@ fn queue_pause_in_flight_pauses_the_runs_under_way_and_queue_resume_resumes_exac
     let resumed = crate::queue::resume_queue_reporting(&f.conn, f.now.get()).unwrap();
     assert_eq!(resumed.resumed_runs, [ours.clone()]);
     f.settle();
-    assert_eq!(f.resumed(), [ours.clone()], "only the run the queue pause paused");
+    assert_eq!(
+        f.resumed(),
+        [ours.clone()],
+        "only the run the queue pause paused"
+    );
     assert_eq!(f.paused_by(&ours), None);
     assert_eq!(f.paused_by(&theirs).as_deref(), Some("devin"));
     assert_eq!(f.run_status(&theirs).as_deref(), Some("waiting"));
@@ -965,7 +976,11 @@ fn a_paused_item_takes_no_pool_place_and_is_not_in_flight() {
     let run = f.run_of(1);
     f.person_pauses(&run);
     f.settle();
-    assert_eq!(f.state(2), QueueState::Running, "the paused item gave its place up");
+    assert_eq!(
+        f.state(2),
+        QueueState::Running,
+        "the paused item gave its place up"
+    );
     assert!(f.in_flight());
 
     f.cancel(2);
