@@ -613,6 +613,29 @@ pub fn insert_test_pushback_stop(
     );
 }
 
+/// The `merge-gate` script step before `prepare-merge`'s `human_review` gate, with `output` (with
+/// sign-off findings it records the same fields as `review-stop`, [`test_review_stop_output`]).
+pub fn insert_test_merge_gate_stop(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    output: &str,
+) {
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "merge-gate",
+        "script",
+        position,
+        started,
+        r#"["ask_person"]"#,
+        output,
+    );
+}
+
 /// A `human_approval` gate row. `approved_at` is set only by an approval.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_test_approval_gate(
@@ -725,6 +748,17 @@ pub fn insert_test_pushback_record(
         position,
         started,
     );
+}
+
+/// The `record-approval` script step, after an approved merge gate that asked about findings.
+pub fn insert_test_merge_record(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+) {
+    insert_test_record(conn, "record-approval", id, run_id, position, started);
 }
 
 fn insert_test_record(

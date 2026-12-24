@@ -23,6 +23,33 @@ outcome 'PRIOR_CONTEXTS=[{"step":"review-aggregator","markers":["has_blocking_fi
 assert_exit 0
 assert_no_markers
 
+# review_ctx FINDINGS_JSON [INCOMPLETE] — prior_contexts of a review with these blocking findings.
+review_ctx() {
+  jq -nc --argjson f "$1" --argjson inc "${2:-false}" '
+    [{step: "review-aggregator", markers: ["has_blocking_findings"], structured_output: ({blocking_findings: $f} | tojson)},
+     {step: "submit-review", markers: [], structured_output: ({review_id: 5, incomplete: $inc} | tojson)}]'
+}
+SO='{"reviewer":"Test Coverage","file":"tests/a.sh","line":3,"severity":"critical","sign_off":true,"message":"removed test a"}'
+OTHER='{"reviewer":"Security","file":"src/b.rs","line":3,"severity":"critical","message":"unchecked path"}'
+
+case_begin "rereview-outcome: only sign-off findings start no fix round when the merge gate asks (#4301)"
+outcome ASK_SIGN_OFF=true "PRIOR_CONTEXTS=$(review_ctx "[$SO]")"
+assert_exit 0
+assert_no_markers
+assert_context_contains "the merge gate asks a person"
+for ask in ASK_SIGN_OFF=false "ASK_SIGN_OFF={{ask_sign_off}}" OTHER_VAR=1; do
+  outcome "$ask" "PRIOR_CONTEXTS=$(review_ctx "[$SO]")"
+  assert_exit 0
+  assert_marker rereview_blocking
+done
+
+case_begin "rereview-outcome: a mixed, fileless, incomplete or unlisted blocking review still gets its round (#4301)"
+for ctx in "$(review_ctx "[$SO,$OTHER]")" "$(review_ctx "[$(jq -c '.file = " "' <<< "$SO")]")" "$(review_ctx "[$SO]" true)" "$(review_ctx '[]')"; do
+  outcome ASK_SIGN_OFF=true "PRIOR_CONTEXTS=$ctx"
+  assert_exit 0
+  assert_marker rereview_blocking
+done
+
 case_begin "rereview-outcome: no review-aggregator entry (a reused review or a dry run) emits nothing"
 outcome 'PRIOR_CONTEXTS=[{"step":"review-scope","markers":["reuse_review"]}]'
 assert_exit 0

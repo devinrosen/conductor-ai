@@ -1521,7 +1521,8 @@ fails too.
 ### A merge that waits at a gate
 
 A merge run stops at a gate when a criterion needs a person, when the PR changes the review pipeline
-(see [Sign-off](#sign-off)), or when `iterate-pr` stops at a
+(see [Sign-off](#sign-off)), when its review is blocked only by removed or flipped tests (see
+[Removed or flipped tests](#removed-or-flipped-tests)), or when `iterate-pr` stops at a
 pushback or its review limit after a base merge. That can take days, so the other work goes on
 (#3855):
 
@@ -1558,7 +1559,7 @@ retried, and fails after 3 attempts.
 **Criteria that need a person.** When `verify-acceptance` finds a criterion only a person can
 check before the merge, the run asks at its `human_review` gate, with what to check in the
 prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). A sign-off is
-asked in the same gate. The
+asked in the same gate, and so is a removed or flipped test that nothing cites a decision for. The
 `gate.waiting` notification is sent by the TUI and the API server, not by the queue runner, so
 one of them must be running for it to arrive.
 
@@ -1603,6 +1604,23 @@ it with its state on GitHub, and the queue goes by that state:
 - **After an upgrade** to 0.44.0 the blockers are known once the ticket's repo has been synced.
   A ticket that started too early before may wait from then on.
 
+### Removed or flipped tests
+
+A review blocked only by removed or flipped tests that nothing cites a decision for doesn't fail the
+merge: the run asks a person at the same `human_review` gate (#4301,
+[details](workflow/verify-and-merge.md#removed-or-flipped-tests-at-the-gate)). It needs the
+`ask_sign_off` input, as [Sign-off](#sign-off) does.
+
+- The item waits at a gate with `needs_person` true, so `queue wait` returns `gate_waiting` and the
+  clients offer Approve and Reject. The prompt lists each test's file, line and the reviewer's text,
+  and says when a person accepted the same test at an earlier commit.
+- **Approve** accepts them for the head in the prompt and merges of the base on top of it. Any other
+  change sends the PR back to be prepared, and the gate asks again if the finding is still raised.
+- **Reject** with a note, such as "restore the test", and the item fails with the note.
+  `queue retry <ticket> --fix-from-note` then has an agent make that change
+  ([Fixing from a gate's note](#fixing-from-a-gates-note)).
+- Another blocking finding beside them still fails the item.
+
 ### Sign-off
 
 A PR that changes the review pipeline gets its review as a COMMENT, not an approval (#3297), so a
@@ -1627,6 +1645,7 @@ with `conductor workflow gate-approve --ticket <repo>#<n> --step-id <step_id>` o
 - **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and the API server send
   it, so one of them must be running; `queue status` and `queue wait` show the gate either way.
 - Approving at `iterate-pr`'s review stop or pushback gate accepts findings. It isn't this sign-off.
+  Neither is approving a gate that asked only about removed or flipped tests.
 
 **With an older `verify-and-merge`** (no `ask_sign_off` input, or scripts older than the workflow),
 v&m refuses and the item shows as
