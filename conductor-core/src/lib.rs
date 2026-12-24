@@ -67,6 +67,8 @@ pub mod statusline;
 pub mod text_util;
 pub mod ticket_source;
 pub mod tickets;
+#[cfg(test)]
+mod tool_versions;
 pub mod usage;
 pub mod waits;
 pub mod workflow;
