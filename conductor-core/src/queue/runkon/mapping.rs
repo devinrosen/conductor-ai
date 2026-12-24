@@ -19,7 +19,7 @@
 //! | sent back by `merge-prepared` | parked as `NeedsPerson` with kind `prepare_again` for a moment: the host moves it back to waiting in `prepare` at once, with `base_to_prepare` |
 //! | `prepared`, sent back by a failed base check (#4218) | not parked: waiting in `prepare` again, with `base_to_prepare` |
 //! | `retry --after` | waiting in the retry's phase, with runkon's `after` |
-//! | `hold --after` | `hold` in the payload |
+//! | `hold --after` | runkon's `after` on the `merge` phase, with no retry; one stored by 0.43 or 0.44 is `hold` in the payload until the runner's next poll |
 //! | `approved`, its base conflicting (#4143) | runkon's `base_conflict` mark, set and cleared by the host only |
 //!
 //! The two that aren't parked need no person today and keep their dependents waiting. A park
@@ -47,11 +47,13 @@ use super::item::{
 };
 use crate::error::{ConductorError, Result};
 use crate::queue::check::{not_ready_reason, StoredVerdict, NOT_READY_PREFIX};
+use crate::queue::hold::{end_reason, EndCause, PersonNeed};
 use crate::queue::parking::stored_park_kind;
 use crate::queue::readiness::ItemFacts;
 use crate::queue::{
-    hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ParkKind, ParkedFrom,
-    QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict, MERGE_HOLD_PREFIX,
+    hold_reason, BeingFixed, CheckState, ItemBaseConflict, ItemCheck, ItemHold, ParkKind,
+    ParkedFrom, QueueItem, QueueState, RetryAction, RetryAfter, RetryPlan, Verdict,
+    MERGE_HOLD_PREFIX,
 };
 use crate::usage::parse_time;
 use crate::workflow::WaitGateSummary;
@@ -101,6 +103,15 @@ impl Place {
 pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result<RunkonItem> {
     let id = item_id(&item.id)?;
     let Place { phase, park, after } = place(item, facts)?;
+    // A merge hold is runkon's `after` on the merge phase, unless the item waits for a retry's
+    // `after` too, which runkon can't hold beside it: the hold then waits in the payload.
+    let (after, legacy_hold) = match (after, &item.hold) {
+        (None, Some(hold)) if hold.item_id.parse::<ItemId>().is_ok() => {
+            (Some(merge_hold(item, hold)?), None)
+        }
+        (after, hold) => (after, hold.clone()),
+    };
+    let is_merge_hold = after.as_ref().is_some_and(|a| a.phase.is_some());
 
     let run_of = |phase_name: &str, run_id: &Option<String>| {
         let held = run_in_phase(&phase, after.as_ref())
@@ -132,8 +143,12 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
         hold_merge: (stored_park_kind(item) == Some(ParkKind::Held))
             .then(|| hold_reason(item).map(str::to_string))
             .flatten(),
-        after_ticket_id: item.after.as_ref().map(|a| a.ticket_id.clone()),
-        hold: item.hold.clone(),
+        after_ticket_id: match (&item.after, &item.hold) {
+            (Some(after), _) => Some(after.ticket_id.clone()),
+            (None, hold) => hold.as_ref().map(|h| h.ticket_id.clone()),
+        },
+        merge_hold: is_merge_hold,
+        hold: legacy_hold,
         hold_ended: item.hold_ended.clone(),
         resume_from_step: item
             .resume_from_step
@@ -178,6 +193,34 @@ pub(in crate::queue) fn to_runkon(item: &QueueItem, facts: &ItemFacts) -> Result
     };
     mapped.payload.check = item.check.as_ref().and_then(|c| check_record(c, &mapped));
     Ok(mapped)
+}
+
+/// The merge hold `hold` of `item` as runkon's `after` on the merge phase.
+fn merge_hold(item: &QueueItem, hold: &ItemHold) -> Result<After> {
+    Ok(After {
+        item: item_id(&hold.item_id)?,
+        then: None,
+        phase: Some(PhaseName::from(MERGE_PHASE)),
+        since: time(&item.id, "updated_at", &item.updated_at)?,
+    })
+}
+
+/// Whether `item`'s `after` is the wait of a retry (`queue retry --after`), which holds whichever
+/// phase starts next, and not a merge hold.
+pub(in crate::queue) fn waits_for_retry(item: &RunkonItem) -> bool {
+    item.after.as_ref().is_some_and(|after| after.phase.is_none())
+}
+
+/// The merge hold of `item`: runkon's `after` on a phase with no retry, or one stored by 0.43 and
+/// 0.44 in the payload.
+fn hold_of(item: &RunkonItem) -> Option<ItemHold> {
+    match &item.after {
+        Some(after) if after.phase.is_some() && after.then.is_none() => Some(ItemHold {
+            item_id: after.item.to_string(),
+            ticket_id: item.payload.after_ticket_id.clone().unwrap_or_default(),
+        }),
+        _ => item.payload.hold.clone(),
+    }
 }
 
 /// What `item`'s phase doesn't say about `check`; `None` when it says everything.
@@ -711,7 +754,12 @@ pub struct RowFacts {
 pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
     let payload = &item.payload;
     let state = state_of(item, &facts)?;
-    let (parked_from, parked_reason, parked_on) = park_columns(item, facts.after_label.as_deref());
+    let label = format!("{}#{}", facts.names.repo_slug, facts.names.ticket_source_id);
+    let after = AfterLabel {
+        other: facts.after_label.as_deref(),
+        held: item.payload.merge_hold.then_some(label.as_str()),
+    };
+    let (parked_from, parked_reason, parked_on) = park_columns(item, after);
     let held_run = run_in_phase(&item.phase, item.after.as_ref());
     let run_of = |phase: &str, stored: &Option<String>| {
         held_run
@@ -761,7 +809,7 @@ pub fn from_runkon(item: &RunkonItem, facts: RowFacts) -> Result<QueueItem> {
             run_of(CHECK_PHASE, &payload.runs.check),
             facts.answer.as_ref(),
         ),
-        hold: payload.hold.clone(),
+        hold: hold_of(item),
         hold_ended: payload.hold_ended.clone(),
         transient_retry_at: payload.transient_retry_at.clone(),
         fix_from_note: payload.fix_from_note.clone(),
@@ -795,7 +843,7 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
     if item.park.is_some() || payload.waits_behind.is_some() || payload.hold_merge.is_some() {
         return Ok(QueueState::Parked);
     }
-    let awaits_start = if item.after.is_some() || facts.blocked {
+    let awaits_start = if waits_for_retry(item) || facts.blocked {
         QueueState::Pending
     } else {
         QueueState::Ready
@@ -819,12 +867,12 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
         (RUN_PHASE, PhaseStep::Running) => QueueState::Running,
         (RUN_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (RUN_PHASE, PhaseStep::Done) => QueueState::Approved,
-        (PREPARE_PHASE, PhaseStep::Waiting) if item.after.is_some() => QueueState::Pending,
+        (PREPARE_PHASE, PhaseStep::Waiting) if waits_for_retry(item) => QueueState::Pending,
         (PREPARE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
         (PREPARE_PHASE, PhaseStep::Running) => QueueState::Preparing,
         (PREPARE_PHASE, PhaseStep::Gated { .. }) => QueueState::Gated,
         (PREPARE_PHASE, PhaseStep::Done) => QueueState::Prepared,
-        (MERGE_PHASE, PhaseStep::Waiting) if item.after.is_some() => QueueState::Pending,
+        (MERGE_PHASE, PhaseStep::Waiting) if waits_for_retry(item) => QueueState::Pending,
         (MERGE_PHASE, PhaseStep::Waiting) if has_prepare(item) => QueueState::Prepared,
         (MERGE_PHASE, PhaseStep::Waiting) => QueueState::Approved,
         (MERGE_PHASE, PhaseStep::Running | PhaseStep::Gated { .. }) => QueueState::Merging,
@@ -841,7 +889,7 @@ fn state_of(item: &RunkonItem, facts: &RowFacts) -> Result<QueueState> {
 /// The `parked_from`, `parked_reason` and `parked_on` columns.
 fn park_columns(
     item: &RunkonItem,
-    after: Option<&str>,
+    after: AfterLabel<'_>,
 ) -> (Option<ParkedFrom>, Option<String>, Option<String>) {
     if let Some(park) = &item.park {
         let from = match &item.phase {
@@ -872,9 +920,19 @@ fn park_columns(
     (None, None, None)
 }
 
-/// A park's reason in words. `after` is `<repo>#<n>` of the ticket the item waited for, when it
-/// did. The mapping makes only the first two kinds; runkon's runner makes the others.
-pub(super) fn park_text(reason: &ParkReason, after: Option<&str>) -> String {
+/// Whom a parked item waited for, to word the end of its wait.
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::queue) struct AfterLabel<'a> {
+    /// `<repo>#<n>` of the ticket the item waited for, when it did.
+    pub(in crate::queue) other: Option<&'a str>,
+    /// `<repo>#<n>` of the item itself, when what waited was its merge (`queue hold --after`)
+    /// and not a retry.
+    pub(in crate::queue) held: Option<&'a str>,
+}
+
+/// A park's reason in words. `after` names whom the item waited for, when it did. The mapping
+/// makes only the first two kinds; runkon's runner makes the others.
+pub(in crate::queue) fn park_text(reason: &ParkReason, after: AfterLabel<'_>) -> String {
     match reason {
         ParkReason::Failed { error, .. } => error.clone(),
         ParkReason::NeedsPerson { message, .. } => message.clone(),
@@ -882,7 +940,11 @@ pub(super) fn park_text(reason: &ParkReason, after: Option<&str>) -> String {
             format!("it failed to start {} times", attempts.len())
         }
         ParkReason::AfterEnded { end, reason, .. } => {
-            after_ended_text(after.unwrap_or("the item"), *end, reason.as_deref())
+            let other = after.other.unwrap_or("the item");
+            match after.held {
+                Some(label) => hold_ended_text(other, label, *end, reason.as_deref()),
+                None => after_ended_text(other, *end, reason.as_deref()),
+            }
         }
         ParkReason::Held { note } => note.clone(),
         ParkReason::RunDied {
@@ -909,12 +971,37 @@ fn after_ended_text(other: &str, end: AfterEnd, reason: Option<&ParkReason>) -> 
         }
         (AfterEnd::OtherFailed, _) => {
             let why = reason
-                .map(|r| park_text(r, None))
+                .map(|r| park_text(r, AfterLabel::default()))
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or_else(|| "no reason given".to_string());
             format!("{other}, which it waited on, failed: {why}")
         }
     }
+}
+
+/// Why a merge hold (`queue hold --after`) of the item `label` ended without its merge: `other`,
+/// the ticket it waited for, and what happened to it.
+fn hold_ended_text(
+    other: &str,
+    label: &str,
+    end: AfterEnd,
+    reason: Option<&ParkReason>,
+) -> String {
+    let cause = match (end, reason.and_then(park_kind_of)) {
+        (AfterEnd::OtherLeft, _) => EndCause::Left,
+        (_, Some(KIND_SIGN_OFF)) => EndCause::NeedsPerson(PersonNeed::SignOff),
+        (_, Some(KIND_ALREADY_FIXED)) => EndCause::NeedsPerson(PersonNeed::AlreadyFixed),
+        (_, Some(KIND_NOT_READY)) => EndCause::NeedsPerson(PersonNeed::NotReady),
+        (AfterEnd::OtherNeedsPerson, _) => {
+            return format!("{other}, which its merge waited on, needs a person");
+        }
+        (AfterEnd::OtherFailed, _) => EndCause::Failed(
+            reason
+                .map(|r| park_text(r, AfterLabel::default()))
+                .filter(|r| !r.trim().is_empty()),
+        ),
+    };
+    end_reason(other, label, &cause)
 }
 
 /// The retry that waits for another item (`queue retry --after`). A hold without a retry isn't
@@ -1084,7 +1171,7 @@ pub(in crate::queue) fn send_back_to_prepare(item: &mut RunkonItem) -> bool {
 pub(in crate::queue) fn is_prepared(item: &RunkonItem) -> bool {
     has_prepare(item)
         && item.park.is_none()
-        && item.after.is_none()
+        && !waits_for_retry(item)
         && matches!(
             &item.phase,
             PhaseState::InPhase {

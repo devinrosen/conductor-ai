@@ -25,6 +25,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::check;
+use super::ops::RetryMade;
 use super::parking::{park_kind, ParkKind};
 use super::runkon::mapping::runkon_option;
 use super::{clear_park, get_item, list_live_items, ParkedFrom, QueueItem, QueueState};
@@ -304,6 +305,8 @@ pub struct RetryOutcome {
     /// The label of the item the retry waits for (`queue retry --after`, #3877). The retry is
     /// recorded, and the runner applies it once that item merges.
     pub after: Option<String>,
+    /// The item in `after` is done already: the runner applies the retry at its next poll.
+    pub after_done: bool,
 }
 
 impl RetryOutcome {
@@ -339,6 +342,12 @@ impl RetryOutcome {
         } else {
             " Its worktree gets the new base first."
         };
+        if self.after_done {
+            return format!(
+                "Retrying {label} at the queue runner's next poll, since {after} is done \
+                 already: {what}.{base_sync}{follow_up}"
+            );
+        }
         format!(
             "{label} is pending and waits for {after} to merge, then {what}.{base_sync} If \
              {after} fails or leaves the queue, {label} is failed again.{follow_up}"
@@ -878,6 +887,20 @@ pub(super) fn apply_action(item: &mut QueueItem, action: RetryAction, step: Opti
         RetryAction::CheckAgain => check::make_due(item),
     }
     clear_park(item);
+}
+
+/// Finish a person's retry once runkon stored it, which conductor's part of the write can't do,
+/// since that has to write nothing else ([`super::ops::Changes`]): forget the verdict a check runs
+/// again for, which would only hold the ticket again, and release the items parked behind the
+/// item. The runner releases them at every poll too, so a failure of that is only logged.
+pub(super) fn after_retried(conn: &Connection, made: &RetryMade) -> Result<()> {
+    if made.action == RetryAction::CheckAgain {
+        super::check::delete_verdict(conn, &made.ticket_id)?;
+    }
+    if let Err(e) = super::parking::reconcile_parked(conn) {
+        tracing::warn!("queue: releasing the items behind ticket {}: {e}", made.ticket_id);
+    }
+    Ok(())
 }
 
 /// The labels of the items parked behind `item`, which go back to `pending` when it is retried.

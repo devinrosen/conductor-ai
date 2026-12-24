@@ -113,6 +113,7 @@ pub use manager::lifecycle::{
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
     update_workflow_status_guarded, CancelOutcome, FailedRunWrite, RecordedPipeline,
 };
+pub(crate) use manager::lifecycle::drop_usage_resume;
 pub use manager::place::{get_run_place, set_run_place, RunPlace};
 pub(crate) use manager::queries::queue_root_runs;
 pub use manager::queries::{

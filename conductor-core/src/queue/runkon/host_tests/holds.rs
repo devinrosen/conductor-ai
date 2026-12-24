@@ -1,4 +1,5 @@
-//! PRs a person merges (`[[queue.hold_merge]]`, #3920) and `queue hold --after` (#3933).
+//! PRs a person merges (`[[queue.hold_merge]]`, #3920) and `queue hold --after` (#3933), which is
+//! runkon's hold on the merge phase.
 
 use super::*;
 
@@ -214,19 +215,19 @@ fn a_running_item_whose_hold_ended_parks_once_it_is_approved() {
     f.settle();
     f.hold(1, 2);
     f.run_fails(2, "tests failed");
+    // Runkon ends the hold once the merge it holds is next: until then it runs on, held.
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Running);
-    assert_eq!(one.hold, None);
-    let ended = one.hold_ended.unwrap();
-    assert!(
-        ended.starts_with("alpha#2, which its merge waited on, failed: "),
-        "{ended}"
-    );
+    assert_eq!(one.hold.map(|h| h.item_id), Some(f.item(2).id));
     assert_eq!(f.park_notices(1), 0);
 
     f.finish_approved(1);
     f.settle();
-    assert_eq!(f.reason(1), ended);
+    let ended = f.reason(1);
+    assert!(
+        ended.starts_with("alpha#2, which its merge waited on, failed: "),
+        "{ended}"
+    );
     let one = f.item(1);
     assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
     assert_eq!(one.hold_ended, None);
@@ -281,7 +282,56 @@ fn a_hold_keeps_waiting_while_the_other_item_is_still_on_its_way() {
 #[test]
 fn a_cleared_hold_lets_the_merge_start() {
     let f = held_after_the_second();
-    f.edit(1, |p| p.hold = None);
+    f.clear_hold(1);
+    f.settle();
+    assert_eq!(f.state(1), QueueState::Merging);
+}
+
+/// A hold `queue hold` stored with 0.43.0 (in the payload, with no `after` in runkon) holds
+/// after the upgrade: it shows as held before any poll, the runner's poll makes it runkon's hold
+/// on the merge phase without starting the merge, and the merge starts once the other merged.
+#[test]
+fn a_hold_set_by_0_43_still_holds_after_the_upgrade() {
+    let f = Fixture::new(2);
+    f.settle();
+    f.hold_as_before(1, 2);
+    let stored = f.host.get(&f.id(1)).unwrap().unwrap();
+    assert_eq!(stored.after, None);
+    let one = f.item(1);
+    assert_eq!(one.hold.map(|h| h.item_id), Some(f.item(2).id));
+    assert_eq!(one.state, QueueState::Running);
+
+    f.finish_approved(1);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Approved, "its merge waits");
+    assert_eq!(one.hold.map(|h| h.item_id), Some(f.item(2).id));
+    assert!(!f.merges().contains(&one.id));
+    let stored = f.host.get(&f.id(1)).unwrap().unwrap();
+    let after = stored.after.expect("runkon's hold");
+    assert_eq!((after.item, after.then), (f.id(2), None));
+    assert_eq!(after.phase.as_ref().map(|p| p.as_str()), Some("merge"));
+    assert_eq!(stored.payload.hold, None);
+    assert!(stored.payload.merge_hold);
+
+    f.to_merging(2);
+    f.finish_merge(2);
+    f.settle();
+    let one = f.item(1);
+    assert_eq!(one.hold, None);
+    assert_eq!(one.state, QueueState::Merging);
+    assert_eq!(f.merges(), [f.item(2).id, one.id]);
+}
+
+/// A hold stored with 0.43.0 that `queue hold --clear` clears before the runner converts it.
+#[test]
+fn a_hold_set_by_0_43_is_cleared_before_the_runner_converts_it() {
+    let f = Fixture::new(2);
+    f.settle();
+    f.hold_as_before(1, 2);
+    f.clear_hold(1);
+    assert_eq!(f.item(1).hold, None);
+    f.finish_approved(1);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
 }

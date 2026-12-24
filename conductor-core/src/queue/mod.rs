@@ -62,7 +62,8 @@
 //!
 //! [`ops`] lists the queue: it is runkon-ops' host (#4147), and has the one reader,
 //! [`read_queue`], behind `queue status`, the MCP tools and the API server. The changes of all
-//! three go through the same operations (#4148), over the store in [`ops_store`]. [`run_ops`]
+//! three go through the same operations (#4148), with conductor's part of a change in runkon's host
+//! hooks ([`ops::Changes`]). [`run_ops`]
 //! does the same for a person's actions on a run: a gate's answer, a cancel and a resume (#4149).
 //!
 //! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
@@ -103,7 +104,6 @@ pub(crate) mod gate_answer;
 pub mod hold;
 pub mod item_wait;
 pub mod ops;
-mod ops_store;
 pub mod outside;
 pub mod parking;
 pub mod pause;

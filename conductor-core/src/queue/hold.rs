@@ -10,15 +10,19 @@
 //! when it gets there. `--clear` ends a hold.
 //!
 //! Unlike `queue retry --after` ([`super::after`]), which waits a *failed* item and then applies
-//! a retry, a hold keeps the item's state and only gates its merge. The two are stored apart, so
-//! an item may have both, and each is judged on its own.
+//! a retry, a hold keeps the item's state and only gates its merge. runkon holds an item after
+//! one other at a time, so an item that waits to be retried can't be held too.
+//!
+//! The hold is runkon's `after` on the item's merge phase (#4363): runkon keeps the merge back,
+//! releases the hold once the other item is done, and parks the item with the reason once its
+//! merge is next and the other item won't merge. A hold stored by 0.43 or 0.44, in conductor's
+//! payload, is read as a hold and made runkon's at the runner's next poll
+//! ([`super::runkon::passes`]).
 //!
 //! The first section is generic queue logic, on item ids and [`QueueState`]s only: whether an
 //! item may be held, what a hold's target means for it, what happens when a hold ends, whether
-//! an item may start its finish step, and the search for a chain of waits. It moves into the
-//! runkon queue library with the rest of the queue (#3915). The second section is conductor's:
-//! items are tickets with PRs and the commands resolve `<repo>#<n>`. The runner's pass over the
-//! holds is in [`super::runkon::passes`].
+//! an item may start its finish step, and the search for a chain of waits. The second section is
+//! conductor's: items are tickets with PRs and the commands resolve `<repo>#<n>`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,7 +32,6 @@ use serde::{Deserialize, Serialize};
 
 use super::after::{cycle, ticket_label};
 use super::parking::{park_kind_at, ParkKind};
-use super::store::Stores;
 use super::{get_item, resolve_item, QueueItem, QueueState};
 use crate::error::{ConductorError, Result};
 
@@ -243,31 +246,9 @@ pub struct HoldOutcome {
 /// released at the runner's next poll. A second hold replaces the first.
 pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<HoldOutcome> {
     let item = resolve_item(conn, spec)?;
-    let label = item.label();
-    if let Err(refusal) = may_hold(item.state) {
-        return Err(ConductorError::InvalidInput(match refusal {
-            HoldRefusal::FinishStarted => format!(
-                "{label} is merging: its merge already started, so it can't be held; cancel \
-                 the merge run first"
-            ),
-            HoldRefusal::Parked => format!(
-                "{label} is {}; only an item that hasn't failed can be held. To have a failed \
-                 item wait for another, run `conductor queue retry {label} --after <other>`",
-                item.shown_state()
-            ),
-            HoldRefusal::Finished => {
-                format!("{label} is {}; it has no merge left to hold", item.state)
-            }
-        }));
-    }
+    may_hold_item(&item)?;
     let target = match resolve_item(conn, after_spec) {
-        Ok(t) if t.state != QueueState::Cancelled => t,
-        Ok(t) => {
-            return Err(ConductorError::InvalidInput(format!(
-                "{} was cancelled and isn't queued; queue it first",
-                t.label()
-            )))
-        }
+        Ok(t) => t,
         Err(ConductorError::InvalidInput(e)) => {
             return Err(ConductorError::InvalidInput(format!(
                 "{e}; --after takes a queued ticket: queue it first"
@@ -275,20 +256,70 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
         }
         Err(e) => return Err(e),
     };
+    check_hold(conn, &item, &target)?;
     let target_label = target.label();
+
+    let replaced = match &item.hold {
+        Some(old) if old.item_id != target.id => Some(ticket_label(conn, &old.ticket_id)?),
+        _ => None,
+    };
+    super::change::hold_merge(conn, &item, &target)?;
+    Ok(HoldOutcome {
+        item: get_item(conn, &item.id)?,
+        after: target_label,
+        after_done: target.state.is_done(),
+        replaced,
+    })
+}
+
+/// Refuse to hold `item` when [`may_hold`] doesn't allow it.
+fn may_hold_item(item: &QueueItem) -> Result<()> {
+    let label = item.label();
+    let Err(refusal) = may_hold(item.state) else {
+        return Ok(());
+    };
+    Err(ConductorError::InvalidInput(match refusal {
+        HoldRefusal::FinishStarted => format!(
+            "{label} is merging: its merge already started, so it can't be held; cancel the \
+             merge run first"
+        ),
+        HoldRefusal::Parked => format!(
+            "{label} is {}; only an item that hasn't failed can be held. To have a failed item \
+             wait for another, run `conductor queue retry {label} --after <other>`",
+            item.shown_state()
+        ),
+        HoldRefusal::Finished => {
+            format!("{label} is {}; it has no merge left to hold", item.state)
+        }
+    }))
+}
+
+/// Conductor's refusals of a hold of `item`'s merge until `target` is done, beyond runkon's: an
+/// item that may not be held, a cancelled target, the item itself, a target that can't merge
+/// before it (a cycle through `blocks` edges, `retry --after` waits and other holds) or needs a
+/// person now, and an item that waits to be retried after another. A `target` that is done is
+/// accepted. The CLI, MCP and `POST /api/queue/{item}/after` all ask this.
+pub(super) fn check_hold(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<()> {
+    may_hold_item(item)?;
+    let (label, target_label) = (item.label(), target.label());
+    if target.state == QueueState::Cancelled {
+        return Err(ConductorError::InvalidInput(format!(
+            "{target_label} was cancelled and isn't queued; queue it first"
+        )));
+    }
     if target.id == item.id {
         return Err(ConductorError::InvalidInput(format!(
             "{label}'s merge can't wait for itself"
         )));
     }
-    if let Some(path) = cycle(conn, &item, &target)? {
+    if let Some(path) = cycle(conn, item, target)? {
         return Err(ConductorError::InvalidInput(format!(
             "{label} can't wait for {target_label}: {target_label} can't merge before {label} \
              ({})",
             path.join(" -> ")
         )));
     }
-    let needs = match judge(target_status(Some(&target), Utc::now())) {
+    let needs = match judge(target_status(Some(target), Utc::now())) {
         HoldVerdict::Wait | HoldVerdict::Release => None,
         HoldVerdict::End(EndCause::Left) => Some(format!("{target_label} isn't queued")),
         HoldVerdict::End(EndCause::Failed(_)) => Some(format!(
@@ -310,34 +341,14 @@ pub fn hold_item(conn: &Connection, spec: &str, after_spec: &str) -> Result<Hold
     if let Some(message) = needs {
         return Err(ConductorError::InvalidInput(message));
     }
-
-    let replaced = match &item.hold {
-        Some(old) if old.item_id != target.id => Some(ticket_label(conn, &old.ticket_id)?),
-        _ => None,
-    };
-    Stores::on(conn)?.update_row(conn, &item.id, Utc::now(), |stored, view| {
-        // Of a hold and the runner's start of the merge, only one wins: the runner claims the
-        // item first, and reads the hold before it claims.
-        let merge_claimed = view.state.awaits_merge() && stored.claim.is_some();
-        if merge_claimed || may_hold(view.state).is_err() {
-            return Err(ConductorError::InvalidInput(format!(
-                "{label} changed while it was being held (its merge may have started); check the \
-                 queue again"
-            )));
-        }
-        stored.payload.hold = Some(ItemHold {
-            item_id: target.id.clone(),
-            ticket_id: target.ticket_id.clone(),
-        });
-        stored.payload.hold_ended = None;
-        Ok(())
-    })?;
-    Ok(HoldOutcome {
-        item: get_item(conn, &item.id)?,
-        after: target_label,
-        after_done: target.state.is_done(),
-        replaced,
-    })
+    // runkon holds an item after one other item at a time.
+    if let Some(after) = &item.after {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} waits to be retried after {}; hold its merge once that retry is made",
+            ticket_label(conn, &after.ticket_id)?
+        )));
+    }
+    Ok(())
 }
 
 /// End the hold on the item `spec` names (`queue hold --clear`), and any reason a hold ended
@@ -350,19 +361,7 @@ pub fn clear_hold(conn: &Connection, spec: &str) -> Result<QueueItem> {
             item.label()
         )));
     }
-    Stores::on(conn)?.update(&item.id, Utc::now(), |stored| {
-        stored.payload.hold = None;
-        stored.payload.hold_ended = None;
-        Ok(())
-    })?;
-    // A payload edit doesn't wake the runner by itself, and the merge may start now (#4130).
-    // The hold is cleared already, so a failed raise is no error: the next poll sees it.
-    if let Err(e) = crate::db::raise_wake(conn) {
-        tracing::warn!(
-            "queue: waking the runner for {}, whose hold was cleared: {e}",
-            item.label()
-        );
-    }
+    super::change::release_hold(conn, &item)?;
     get_item(conn, &item.id)
 }
 

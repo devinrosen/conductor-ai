@@ -955,7 +955,20 @@ impl Fixture {
     }
 
     /// `queue hold <n> --after <other>`.
+    /// `queue hold <n> --after <other>`: runkon's hold on item `n`'s merge phase.
     fn hold(&self, n: usize, other: usize) {
+        let (item, after) = (format!("alpha#{n}"), format!("alpha#{other}"));
+        crate::queue::hold_item(&self.conn, &item, &after).unwrap();
+    }
+
+    /// `queue hold <n> --clear`.
+    fn clear_hold(&self, n: usize) {
+        crate::queue::clear_hold(&self.conn, &format!("alpha#{n}")).unwrap();
+    }
+
+    /// The hold `queue hold <n> --after <other>` stored with 0.43 and 0.44: in the payload, with
+    /// no `after` in runkon.
+    fn hold_as_before(&self, n: usize, other: usize) {
         let other = self.item(other);
         self.edit(n, |p| {
             p.hold = Some(ItemHold {

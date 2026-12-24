@@ -149,9 +149,14 @@ async fn with_summary(list: Response, summary: QueueSummary) -> Response {
 
 /// runkon's answer to a change, with a `message` for a person when the change was a retry.
 ///
-/// The retry is stored already, so a failure here is only logged, and the answer goes out without
-/// the message.
+/// A retry is stored already, so it is finished first ([`SettledQueue::finish_retry`]: the items
+/// behind it are released, a verdict it checks again is forgotten), and a failure here is only
+/// logged: the answer goes out without the message.
 async fn with_retry_message(changed: Response, queue: SettledQueue) -> Response {
+    let finishing = queue.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || finishing.finish_retry()).await {
+        tracing::warn!("/api/queue: finishing a retry didn't finish: {e}");
+    }
     if !queue.has_retried() {
         return changed;
     }

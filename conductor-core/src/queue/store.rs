@@ -297,6 +297,12 @@ pub(super) fn remap(
     }
     // The view doesn't show how often `merge-prepared` sent it back; a command keeps the count.
     mapped.payload.prepared_again = item.payload.prepared_again;
+    // A hold that stays keeps the time it was set, which the view doesn't show.
+    if let (Some(hold), Some(stored)) = (mapped.after.as_mut(), item.after.as_ref()) {
+        if hold.item == stored.item && hold.phase == stored.phase {
+            hold.since = stored.since;
+        }
+    }
     // A person's command that took it out of its park (a retry or an approve) starts the
     // runner's own retries after a transient GitHub error over, and drops a retry still waiting:
     // the person's runs now (#4265). Any other command keeps both.

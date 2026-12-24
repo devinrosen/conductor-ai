@@ -1911,6 +1911,8 @@ impl ConductorQueueHost {
         view: &QueueItem,
         now: DateTime<Utc>,
     ) -> HostResult<Option<String>> {
+        // A merge hold is runkon's `after`, which keeps the merge back itself. One stored by 0.43
+        // or 0.44 holds until the runner made it runkon's (`convert_legacy_holds`).
         if let Some(hold) = &item.payload.hold {
             let other =
                 crate::queue::after::ticket_label(conn, &hold.ticket_id).map_err(host_error)?;

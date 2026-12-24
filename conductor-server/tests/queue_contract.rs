@@ -383,7 +383,13 @@ async fn runkons_changes_of_the_queue_are_served() {
     assert!(item["park"].is_null(), "{item}");
     assert_eq!(item["detail"]["waiting_after"]["item_id"], ready, "{item}");
 
+    // Marked again, within conductor's limits.
     let path = server.item_path(fx::BEING_FIXED, "/fixing");
+    let until = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let mark = json!({"note": "on it again", "until": until});
+    let marked = server.change("POST", &path, mark).await;
+    let note = &marked["item"]["detail"]["being_fixed"]["note"];
+    assert_eq!(note, "on it again", "{marked}");
     let cleared = server.change("DELETE", &path, json!({})).await;
     assert_eq!(cleared["cleared"], true, "{cleared}");
     assert!(cleared["item"]["detail"]["being_fixed"].is_null());
@@ -456,6 +462,8 @@ async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
 
     let after = |other: &str| json!({"other": id(other)});
     let note = json!({"note": "n", "until": "2099-01-01T00:00:00Z"});
+    let soon = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let long_note = json!({"note": "x".repeat(201), "until": soon});
     for (method, label, change, body, status, code) in [
         // One that merged already, and the item itself.
         (
@@ -491,7 +499,9 @@ async fn a_change_that_conductor_or_runkon_refuses_changes_nothing() {
             409,
             "not_allowed",
         ),
+        // Over conductor's limits: a mark lasts at most a day, and its note is short.
         ("POST", fx::FAILED, "/fixing", note, 409, "not_allowed"),
+        ("POST", fx::FAILED, "/fixing", long_note, 409, "not_allowed"),
         (
             "DELETE",
             fx::READY,

@@ -295,7 +295,7 @@ fn a_pr_sent_back_by_a_check_is_not_failed_by_another_merge_before_it_is_prepare
     assert_eq!(f.state(1), QueueState::Prepared);
     assert_eq!(f.state(2), QueueState::Preparing);
     // Item 2 merges as soon as it is prepared.
-    f.edit(2, |p| p.hold = None);
+    f.clear_hold(2);
 
     // Item 1's new prepare-merge waits for usage, so it is `approved` when item 2 merges.
     f.refuse_merge_usage();
@@ -321,7 +321,7 @@ fn a_pr_sent_back_by_a_check_is_not_failed_by_another_merge_before_it_is_prepare
     f.set_base_check(Some(CheckOutcome::Passed { note: None }));
     f.finish_prepare(1);
     assert!(!f.base_to_prepare(1));
-    f.edit(1, |p| p.hold = None);
+    f.clear_hold(1);
     f.settle();
     assert_eq!(f.state(1), QueueState::Merging);
     f.finish_merge(1);
