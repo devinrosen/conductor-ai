@@ -161,6 +161,11 @@ pub enum GithubCommands {
 #[derive(Subcommand)]
 pub enum ServerCommands {
     /// Serve the API in the foreground, on 127.0.0.1:3000 by default
+    ///
+    /// The server answers only under host names it knows. At the start it adds this machine's
+    /// Tailscale names, from `tailscale status --json`. When a request over Tailscale gets a 403
+    /// with the code foreign_host, look for "No Tailscale host names" in the log of the start, or
+    /// list the name in `[server] hosts` in config.toml.
     Run {
         /// IP address to bind. Wins over CONDUCTOR_HOST [default: 127.0.0.1]
         #[arg(long, value_name = "IP")]
@@ -179,9 +184,13 @@ pub enum ServerCommands {
     /// waits until it answers /health. It replaces an agent with that name, also one set up by
     /// hand, and refuses while another conductor server runs.
     ///
-    /// The agent stores the options, a PATH with gh, git, claude and tmux, and CONDUCTOR_HOME when
-    /// it is set, but no other variable. Installing again without the options goes back to the
-    /// defaults. The server's token stays in its file (`conductor server token`).
+    /// The agent stores the options, a PATH, and CONDUCTOR_HOME when it is set, but no other
+    /// variable. When it replaces an agent that has others, it names them and says how to set one
+    /// again. Installing again without the address options goes back to their defaults. The
+    /// server's token stays in its file (`conductor server token`).
+    ///
+    /// The PATH is that of the replaced agent, or a list of standard folders for a new one. A
+    /// folder of your own PATH is added only when gh, git, claude or tmux is found nowhere else.
     ///
     /// The agent runs only while you are logged in on the Mac.
     Install {
@@ -194,6 +203,9 @@ pub enum ServerCommands {
         /// Start with a server token on a non-loopback address without a TLS terminator
         #[arg(long)]
         allow_plain_http: bool,
+        /// Store exactly this PATH, instead of the replaced agent's or the standard folders
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        path: Option<String>,
     },
     /// Stop the launchd agent and remove it. The log and the token stay
     Uninstall,
@@ -1653,6 +1665,16 @@ mod tests {
         // A free port is a new one at every start, which no client could find.
         assert!(server_command(&["run", "--port", "0"]).is_ok());
         assert!(server_command(&["install", "--port", "0"]).is_err());
+    }
+
+    #[test]
+    fn server_install_takes_a_path() {
+        match server_command(&["install", "--path", "/a:/b"]).unwrap() {
+            ServerCommands::Install { path, .. } => assert_eq!(path.as_deref(), Some("/a:/b")),
+            _ => panic!("expected install"),
+        }
+        assert!(server_command(&["install", "--path", ""]).is_err());
+        assert!(server_command(&["run", "--path", "/a"]).is_err());
     }
 
     /// The `--allow-plain-http` of `conductor server run` with `args`.

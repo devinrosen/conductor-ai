@@ -25,6 +25,15 @@ const KEYS: [&str; 8] = [
     "StandardErrorPath",
 ];
 
+/// The variables of a replaced agent that an installation handles by itself: the first two are
+/// stored, and a token moves to the token file.
+const HANDLED_VARS: [&str; 4] = [
+    "PATH",
+    "CONDUCTOR_HOME",
+    server_token::ENV_VAR,
+    server_token::OLD_ENV_VAR,
+];
+
 /// `path` as text, which a property list holds.
 fn text(path: &Path) -> Result<Value> {
     path.to_str()
@@ -147,6 +156,17 @@ fn read(job: &Dictionary) -> Installed {
         runs_conductor_web,
         by_conductor,
         conductor_home: env_var("CONDUCTOR_HOME").map(PathBuf::from),
+        path: env
+            .and_then(|env| env.get("PATH"))
+            .and_then(Value::as_string)
+            .filter(|path| !path.trim().is_empty())
+            .map(str::to_string),
+        left_out: env
+            .into_iter()
+            .flat_map(Dictionary::keys)
+            .filter(|name| !HANDLED_VARS.contains(&name.as_str()))
+            .cloned()
+            .collect(),
         log: string("StandardErrorPath")
             .or_else(|| string("StandardOutPath"))
             .map(PathBuf::from),

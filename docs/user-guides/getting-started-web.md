@@ -40,20 +40,45 @@ This starts the server and waits until it answers. From then on launchd starts i
 
 **It runs only while you are logged in.** The server needs your keychain (for `gh`), your home folder and Tailscale, so it is an agent of your login session, not a system daemon. After a reboot it starts when someone logs in to your account on the Mac, not before.
 
-**The address** is `127.0.0.1:3000` unless you pass `--host`, `--port` or `--allow-plain-http` to `install`. The agent stores them, so pass them again when you install again: without them it goes back to the defaults. `CONDUCTOR_HOST` and `CONDUCTOR_PORT` in your shell don't reach it.
+**The address** is `127.0.0.1:3000` unless you pass `--host`, `--port` or `--allow-plain-http` to `install`. The agent stores them, so pass them again when you install again: without them the address goes back to the defaults. `CONDUCTOR_HOST` and `CONDUCTOR_PORT` in your shell don't reach it.
 
 **What else is stored.** launchd doesn't read your shell's setup, so `install` stores two variables in `~/Library/LaunchAgents/com.devinrosen.conductor-server.plist`, and nothing else from your environment:
 
-- `PATH`, with the folders in which it found `gh`, `git`, `claude` and `tmux`. It warns about each one it can't find. After installing or moving one of them, run `conductor server install` again.
+- `PATH`, the folders in which the server looks for `gh`, `git`, `claude` and `tmux` ([below](#the-stored-path)).
 - `CONDUCTOR_HOME`, when it is set.
 
 The token is never stored there, since the file is a plain one. The service uses the token file ([below](#a-shared-network-or-work-vpn)), also when `CONDUCTOR_SERVER_TOKEN` is set in your shell.
+
+<a id="the-stored-path"></a>
+
+**The stored `PATH`** doesn't depend on the shell or session that runs `install`:
+
+- **A replaced agent keeps its `PATH`,** with the folder of `conductor` added at the end when it is missing.
+- **A new agent gets a fixed list:** the folder of `conductor`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`.
+- **For a tool in none of those folders,** `install` looks in your own `PATH` and adds the folder it finds at the end. It warns about each tool it can't find. After installing or moving one of them, run `conductor server install` again.
+- **`--path <PATH>` stores exactly the `PATH` you give,** for a new and for a replaced agent, and warns about each tool it doesn't have. The next `install` without it keeps that `PATH`, as for any replaced agent.
+
+An agent installed by 0.43 or 0.44 may have folders of the session that installed it, such as `~/.claude/rm-guard/<id>`. They stay when you install again. To get rid of them, pass `--path`, or run `conductor server uninstall` and then `install`.
 
 **The log** is `~/.conductor/logs/conductor-server.log`. When the server starts and the log is over 10 MB, it moves to `conductor-server.log.1`, replacing the one before.
 
 **Another server in the way.** `install` and `restart` refuse while another conductor server runs, and name its PID and where it runs. Stop that one first.
 
 **An agent you set up by hand** under the same name is replaced, whatever it runs. Its file is kept beside the new one, as `com.devinrosen.conductor-server.plist.bak`. If it held a server token and there is no token file yet, the token moves to the token file, so paired phones stay signed in.
+
+**Its other variables are left out,** since anyone who can read the file can read them. `install` prints their names, never their values, and the backup file that still has them. To set one again:
+
+1. Add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.devinrosen.conductor-server.plist`.
+2. Load the file again. `conductor server restart` doesn't reload an edited file.
+
+   ```bash
+   launchctl bootout gui/$(id -u)/com.devinrosen.conductor-server
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.devinrosen.conductor-server.plist
+   ```
+
+   If `bootstrap` fails with `Input/output error`, launchd hasn't let go of the old agent yet: run it again.
+
+The next `conductor server install` leaves the variable out again.
 
 On other systems these commands fail. Run `conductor server run` under your own service manager there.
 
@@ -342,7 +367,13 @@ This forwards your Tailscale hostname to `localhost:3000` with automatic HTTPS.
 
 Every route, `/health` included, answers only under names it knows: `localhost`, `127.0.0.1`, `[::1]`, the address it binds (`--host` or `CONDUCTOR_HOST`), this machine's Tailscale names and the names in `[server] hosts`. Under another name it answers 403 with the code `foreign_host`, and a `message` that names the host to add. This applies whether or not a token is set, so that a web page can't read the API by pointing its own domain at this machine (DNS rebinding).
 
-**Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. If `tailscale` is missing, fails or takes longer than 5 seconds, nothing is added, the server starts anyway, and one info line in its log says why. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
+**Tailscale names are added for you.** When the server starts, it runs `tailscale status --json` and accepts this machine's MagicDNS name (such as `mac.example.ts.net`) and its tailnet IPs, so `tailscale serve` and devices that use the tailnet name or address need no config. On macOS it uses `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when `tailscale` isn't on `PATH`. It sets `TAILSCALE_BE_CLI=1` for that command, because the app's program otherwise acts as the app when no terminal started it, as under launchd. The names are read only at the start: after renaming the machine in Tailscale, restart the server.
+
+**When the names aren't found,** the server starts anyway and answers requests under them with 403 `foreign_host`. To find out why:
+
+1. Look in the log of the last start ([the service's log](#run-it-as-a-service) is `~/.conductor/logs/conductor-server.log`). `Accepted host names` lists every name the server answers under. `No Tailscale host names` says what went wrong: a warning with the start of the output when `tailscale` printed something that isn't a status, or an info line when it is missing, fails or takes longer than 5 seconds.
+2. Run `tailscale status --json` yourself. It has to print a status with this machine under `Self`.
+3. Once that works, restart the server (`conductor server restart` for the service). If it can't work, list the name in `[server] hosts`, as below.
 
 **The start log lists every accepted name** in one line, `Accepted host names: …`. Check a 403 against it.
 
