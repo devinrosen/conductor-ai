@@ -16,14 +16,17 @@ use runkon_ops::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::get_item;
 use super::ops::{changing_stores, CommandHost};
 use super::ops_store::lock;
+use super::retry::resume_step;
 use super::runkon::item::phases;
 use super::store::Stores;
+use super::{get_item, QueueItem, QueueState};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
-use crate::usage::admission::admit_run_resume;
+use crate::usage::admission::{admit_run_resume, local_time};
+use crate::usage::limit::waiter_is_alive;
+use crate::usage::parse_time;
 use crate::workflow::{
     dismissed_run_refusal, engine_is_gone, final_run_refusal, get_workflow_run, UsageAdmission,
     WorkflowRunStatus, ALREADY_RUNNING, RESTART_WITH_STEP,
@@ -342,11 +345,16 @@ fn in_our_words(
 ) -> ResumeError {
     let named = |kind| refusal.ids.iter().rev().find(|id| id.kind == kind);
     if let Some(item) = named(IdKind::Item) {
-        let label = match get_item(conn, &item.id) {
-            Ok(item) => item.label(),
-            Err(_) => item.id.clone(),
-        };
-        return refuse(ResumeRefusal::Queued, queued_refusal(&label, &refusal));
+        let found = get_item(conn, &item.id).ok();
+        let waits = found
+            .as_ref()
+            .filter(|_| refusal.code == RefusalCode::RunNotResumable)
+            .and_then(|item| usage_wait_refusal(conn, item));
+        let message = waits.unwrap_or_else(|| {
+            let label = found.map_or_else(|| item.id.clone(), |item| item.label());
+            queued_refusal(&label, &refusal)
+        });
+        return refuse(ResumeRefusal::Queued, message);
     }
     // The root is named last.
     let root = named(IdKind::Run).map_or(run_id, |id| id.id.as_str());
@@ -403,6 +411,44 @@ fn queued_refusal(label: &str, refusal: &Refusal) -> String {
         "Cannot resume this run: it belongs to queue item {label}, and {why}. See `conductor queue \
          status`; a failed item is retried with `conductor queue retry {label}`."
     )
+}
+
+/// Why the run of `item` isn't resumed by hand while it waits for a usage reset, and the two
+/// commands that get around the wait (#4361). `None` when the item's run doesn't wait for one, or
+/// when that can't be read: [`queued_refusal`] says it then.
+fn usage_wait_refusal(conn: &Connection, item: &QueueItem) -> Option<String> {
+    // Not a ticket's check: cancelling its run would start the ticket unchecked.
+    if !matches!(
+        item.state,
+        QueueState::Running | QueueState::Preparing | QueueState::Merging
+    ) {
+        return None;
+    }
+    let run = get_workflow_run(conn, item.own_run_id()?).ok()??;
+    let limit = run.usage_limit.as_ref()?;
+    let reset = local_time(&parse_time(&limit.resume_after)?);
+    let label = item.label();
+    let retry = if item.state == QueueState::Running {
+        let step = resume_step(conn, item).ok()??;
+        format!("`conductor queue retry {label} --from-step {step}`")
+    } else {
+        // A failed merge is never resumed.
+        format!("`conductor queue retry {label}`, which runs the merge again")
+    };
+    let when = if waiter_is_alive(limit) {
+        format!("It resumes by itself after {reset}.")
+    } else {
+        format!(
+            "The usage limit resets at {reset}, but nothing resumes the run by itself, because no \
+             waiter is running."
+        )
+    };
+    Some(format!(
+        "Cannot resume this run: it belongs to queue item {label} and waits for a usage reset. \
+         {when} To go on now, run `conductor workflow cancel {}`, which ends the wait and fails \
+         the item at the queue runner's next poll, then {retry}.",
+        run.id
+    ))
 }
 
 #[cfg(test)]

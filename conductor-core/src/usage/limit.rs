@@ -12,7 +12,7 @@ use super::parse_time;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::workflow::run_figures::open_usage_wait;
-use crate::workflow::ConductorWorkflowRun;
+use crate::workflow::{ConductorWorkflowRun, UsageLimitState};
 
 /// A usage-limit failure found on a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +293,14 @@ pub fn record_usage_limit_failure(
     Ok(Some(hit))
 }
 
+/// Whether a waiter is running that resumes the run after the reset.
+pub(crate) fn waiter_is_alive(limit: &UsageLimitState) -> bool {
+    limit
+        .waiter_pid
+        .and_then(|pid| u32::try_from(pid).ok())
+        .is_some_and(crate::process_utils::pid_is_alive)
+}
+
 /// One line about a run's pending usage-limit resume, for `run-show`,
 /// `workflow active`, `conductor_get_run` and the TUI.
 pub fn render_usage_limit(run: &ConductorWorkflowRun, now: DateTime<Utc>) -> Option<String> {
@@ -311,9 +319,7 @@ pub fn render_usage_limit(run: &ConductorWorkflowRun, now: DateTime<Utc>) -> Opt
         "now".to_string()
     };
     let waiter = match limit.waiter_pid {
-        Some(pid) if u32::try_from(pid).is_ok_and(crate::process_utils::pid_is_alive) => {
-            format!("waiter pid {pid}")
-        }
+        Some(pid) if waiter_is_alive(limit) => format!("waiter pid {pid}"),
         Some(_) => "no waiter is running".to_string(),
         None => format!(
             "no waiter is running; run `conductor workflow resume {}` after then",
@@ -610,7 +616,7 @@ mod tests {
         )
         .unwrap();
         // Cancel on a pending usage resume: cancelled, state cleared.
-        crate::workflow::cancel_run(&conn, "r1", "Cancelled by user").unwrap();
+        let outcome = crate::workflow::cancel_run(&conn, "r1", "Cancelled by user").unwrap();
         let (status, after, pid): (String, Option<String>, Option<i64>) = conn
             .query_row(
                 "SELECT status, resume_after, resume_waiter_pid FROM workflow_runs",
@@ -619,6 +625,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status.as_str(), after, pid), ("cancelled", None, None));
+        assert_eq!(outcome, crate::workflow::CancelOutcome::UsageWaitCancelled);
+        assert!(outcome.describe().starts_with("cancelled;"));
 
         // A plain failed run keeps the terminal-state error.
         insert_test_wf_run(&conn, "r2", "wf", "failed", None);
