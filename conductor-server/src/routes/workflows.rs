@@ -954,14 +954,17 @@ pub async fn cancel_workflow(
         let run = conductor_core::workflow::get_workflow_run(&conn, &run_id)?
             .ok_or_else(|| ConductorError::WorkflowRunNotFound { id: run_id.clone() })?;
 
-        conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")?;
+        // A queue item's ticket run that waited for a usage reset stays failed (#4361).
+        let status = conductor_core::workflow::cancel_run(&conn, &run_id, "Cancelled by user")?
+            .status()
+            .to_string();
 
         // Announced from here, not after the await: when the client has gone, the cancel still
         // ends but the handler doesn't go on.
         state.events.emit(ConductorEvent::WorkflowRunStatusChanged {
             run_id,
             worktree_id: run.worktree_id.clone(),
-            status: "cancelled".to_string(),
+            status,
         });
         Ok(())
     })
