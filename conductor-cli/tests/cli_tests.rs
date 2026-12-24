@@ -3353,6 +3353,81 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
     );
 }
 
+/// A ticket that GitHub links as blocked by an issue of a repo that isn't registered (#4324).
+#[cfg(unix)]
+#[test]
+fn a_ticket_waits_for_an_open_blocker_in_an_unregistered_repo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let stub = tempfile::tempdir().unwrap();
+    let issues = stub.path().join("issues.json");
+    let graphql = stub.path().join("graphql.json");
+    let gh = stub.path().join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"issue list\") cat {} ;;\n  \"api graphql\") cat {} ;;\n  *) echo '[]' ;;\nesac\n",
+            issues.display(),
+            graphql.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let list = serde_json::json!([{
+        "number": 1, "title": "Issue 1", "body": "", "labels": [], "assignees": [],
+        "state": "OPEN", "milestone": null,
+        "url": "https://github.com/example/myrepo/issues/1",
+    }]);
+    std::fs::write(&issues, list.to_string()).unwrap();
+    // The answer to the sync's question about issue 1, and to the queue's about its blocker.
+    let answer = serde_json::json!({"data": {
+        "repository": {"i1": {"blockedBy": {
+            "totalCount": 1,
+            "pageInfo": {"hasNextPage": false},
+            "nodes": [{
+                "number": 402, "state": "OPEN", "stateReason": null, "title": "Blocker",
+                "repository": {"owner": {"login": "runkon"}, "name": "runkon"},
+            }],
+        }}},
+        "r0": {"issue": {"state": "OPEN", "stateReason": null, "title": "Blocker"}},
+    }});
+    std::fs::write(&graphql, answer.to_string()).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home.path(), &[stub.path()]);
+        cmd.args(args).assert().success()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let path = checkout.path().to_str().unwrap();
+    let url = "https://github.com/example/myrepo.git";
+    run(&["repo", "register", url, "--local-path", path]);
+    run(&["tickets", "sync"]);
+
+    let reason = "runkon/runkon#402 is open; that repo isn't registered";
+    let add = [
+        "queue",
+        "add",
+        "myrepo",
+        "1",
+        "--base",
+        "main",
+        "--no-check",
+    ];
+    run(&add).stdout(predicate::str::contains(format!(
+        "myrepo#1 waits: {reason}"
+    )));
+    run(&["queue", "status"])
+        .stdout(predicate::str::contains("pending"))
+        .stdout(predicate::str::contains(reason));
+
+    run(&["queue", "approve", "myrepo#1"]).stdout(predicate::str::contains(reason));
+    run(&["queue", "status"])
+        .stdout(predicate::str::contains("ready"))
+        .stdout(predicate::str::contains(reason).not());
+}
+
 #[test]
 fn pipeline_drift_exit_status_and_json() {
     let home = tempfile::tempdir().unwrap();

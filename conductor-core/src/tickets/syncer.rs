@@ -1,16 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, OptionalExtension};
 use tracing::warn;
 
 use crate::db::{query_collect, sql_placeholders, with_in_clause};
 use crate::error::{ConductorError, Result};
 use crate::github::{merged_branches_for_repo, MergedPr};
+use crate::github_deps::{dep_issue_key, DepRef, GithubDeps, IssueInfo, PartHeader, RepoRef};
+use crate::queue::readiness::{ORIGIN_GITHUB_BODY, ORIGIN_GITHUB_RELATION};
 use crate::repo::slug_by_id;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
+use super::unresolved::{self, BlockerRef, UnresolvedBlocker, UnresolvedCause};
 use super::{
     ticket_not_found, ReadyTicket, Ticket, TicketDependencies, TicketFilter, TicketInput,
     TicketLabel, VALID_TICKET_STATES,
@@ -105,7 +108,7 @@ pub(crate) fn find_other_repo_by_remote(
 
 /// `Part k/M of #U` (or `of owner/repo#U`) for the header `h`, as the sibling lookup warnings
 /// print it. `M` is the header's own: the sibling shares its umbrella.
-fn fmt_part(part: u32, h: &crate::github_deps::PartHeader) -> String {
+fn fmt_part(part: u32, h: &PartHeader) -> String {
     match &h.umbrella_repo {
         Some((o, n)) => format!("Part {part}/{} of {o}/{n}#{}", h.of, h.umbrella),
         None => format!("Part {part}/{} of #{}", h.of, h.umbrella),
@@ -113,27 +116,20 @@ fn fmt_part(part: u32, h: &crate::github_deps::PartHeader) -> String {
 }
 
 /// Map an optional `owner/repo` reference to a registered repo id: `None` is the repo
-/// being synced. Warns (with `what` naming the reference) and returns `None` when the
-/// repo isn't registered.
+/// being synced. Gives `None` when the repo isn't registered.
 fn resolve_repo_ref(
     tx: &rusqlite::Transaction<'_>,
     default_repo_id: &str,
-    repo: Option<&crate::github_deps::RepoRef>,
-    owner_source_id: &str,
-    what: &str,
+    repo: Option<&RepoRef>,
 ) -> Result<Option<String>> {
-    let Some((o, n)) = repo else {
-        return Ok(Some(default_repo_id.to_string()));
-    };
-    let id = find_repo_by_remote(tx, o, n)?;
-    if id.is_none() {
-        warn!("ticket #{owner_source_id}: {what} is in an unregistered repo {o}/{n}, skipping");
+    match repo {
+        Some((owner, name)) => find_repo_by_remote(tx, owner, name),
+        None => Ok(Some(default_repo_id.to_string())),
     }
-    Ok(id)
 }
 
 /// `(umbrella, part, umbrella repo)` of a `Part k/M of #U` header.
-type PartKey = (u64, u32, Option<crate::github_deps::RepoRef>);
+type PartKey = (u64, u32, Option<RepoRef>);
 
 /// For one repo, the `(id, source_id)` of the GitHub tickets claiming each part header,
 /// in ticket-number order. Built once per sync, on first use.
@@ -165,53 +161,46 @@ fn build_part_index(tx: &rusqlite::Transaction<'_>, repo_id: &str) -> Result<Par
     Ok(index)
 }
 
-/// Resolve a GitHub dependency reference to the internal id of the blocking ticket, or
-/// `None` (after a warning) when it can't be resolved: an unregistered repo, a ticket
-/// that was never synced, or a part with no header or no matching sibling.
+/// What a GitHub dependency reference resolves to.
+enum Resolution {
+    /// The internal id of the blocking ticket.
+    Ticket(String),
+    Unresolved(UnresolvedCause),
+}
+
+/// Resolve a GitHub dependency reference to the blocking ticket, or say why it can't be resolved:
+/// an unregistered repo, a ticket that was never synced, or a part with no header or no matching
+/// sibling.
 fn resolve_github_ref(
     tx: &rusqlite::Transaction<'_>,
     repo_id: &str,
     owner_source_id: &str,
-    header: Option<&crate::github_deps::PartHeader>,
-    dep: &crate::github_deps::DepRef,
+    header: Option<&PartHeader>,
+    dep: &DepRef,
     part_indexes: &mut HashMap<String, PartIndex>,
-) -> Result<Option<String>> {
-    use crate::github_deps::DepRef;
+) -> Result<Resolution> {
+    use Resolution::{Ticket, Unresolved};
     match dep {
         DepRef::Issue { repo, number } => {
-            let what = format!("dependency #{number}");
-            let Some(target_repo) =
-                resolve_repo_ref(tx, repo_id, repo.as_ref(), owner_source_id, &what)?
-            else {
-                return Ok(None);
+            let Some(target_repo) = resolve_repo_ref(tx, repo_id, repo.as_ref())? else {
+                return Ok(Unresolved(UnresolvedCause::RepoNotRegistered));
             };
-            resolve_dep_ticket_id(
-                &HashMap::new(),
-                tx,
-                &target_repo,
-                "github",
-                &number.to_string(),
-                owner_source_id,
-                "github dependency",
-            )
+            let id = tx
+                .query_row(
+                    "SELECT id FROM tickets WHERE repo_id = :repo_id AND source_type = 'github' AND source_id = :source_id",
+                    named_params! { ":repo_id": target_repo, ":source_id": number.to_string() },
+                    |row| row.get("id"),
+                )
+                .optional()?;
+            Ok(id.map_or(Unresolved(UnresolvedCause::NotSynced), Ticket))
         }
         DepRef::Part { part } => {
             let Some(h) = header else {
-                warn!(
-                    "ticket #{owner_source_id}: 'part {part}' dependency but no 'Part k/M of #U' header, skipping"
-                );
-                return Ok(None);
+                return Ok(Unresolved(UnresolvedCause::NoPartHeader));
             };
-            let what = format!("umbrella #{}", h.umbrella);
-            let Some(umbrella_repo) = resolve_repo_ref(
-                tx,
-                repo_id,
-                h.umbrella_repo.as_ref(),
-                owner_source_id,
-                &what,
-            )?
+            let Some(umbrella_repo) = resolve_repo_ref(tx, repo_id, h.umbrella_repo.as_ref())?
             else {
-                return Ok(None);
+                return Ok(Unresolved(UnresolvedCause::RepoNotRegistered));
             };
             if !part_indexes.contains_key(&umbrella_repo) {
                 let index = build_part_index(tx, &umbrella_repo)?;
@@ -229,18 +218,182 @@ fn resolve_github_ref(
                     matches[0].1
                 );
             }
-            match matches.first() {
-                Some((id, _)) => Ok(Some(id.clone())),
-                None => {
-                    warn!(
-                        "ticket #{owner_source_id}: no sibling '{}' found, skipping",
-                        fmt_part(*part, h)
-                    );
-                    Ok(None)
-                }
-            }
+            Ok(match matches.first() {
+                Some((id, _)) => Ticket(id.clone()),
+                None => Unresolved(UnresolvedCause::NoMatchingPart),
+            })
         }
     }
+}
+
+/// Record that ticket `blocker_id` blocks `ticket_id`, unless it is the ticket itself.
+/// DO NOTHING: a declared edge is never downgraded, and the relation (written first) wins over a
+/// body line naming the same blocker.
+fn insert_github_edge(
+    tx: &rusqlite::Transaction<'_>,
+    blocker_id: &str,
+    ticket_id: &str,
+    origin: &str,
+) -> Result<()> {
+    if blocker_id != ticket_id {
+        tx.execute(
+            "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type, origin) VALUES (:from_id, :to_id, 'blocks', :origin)
+             ON CONFLICT(from_ticket_id, to_ticket_id, dep_type) DO NOTHING",
+            named_params! { ":from_id": blocker_id, ":to_id": ticket_id, ":origin": origin },
+        )?;
+    }
+    Ok(())
+}
+
+/// The `(owner, name)` a reference with no repo means in a ticket of `repo_id`.
+fn own_repo(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    deps: &GithubDeps,
+) -> Result<Option<RepoRef>> {
+    if let Some(own) = &deps.own_repo {
+        return Ok(Some(own.clone()));
+    }
+    let remote: Option<String> = tx
+        .query_row(
+            "SELECT remote_url FROM repos WHERE id = :id",
+            named_params! { ":id": repo_id },
+            |row| row.get("remote_url"),
+        )
+        .optional()?;
+    Ok(remote.and_then(|remote| crate::github::parse_github_remote(&remote)))
+}
+
+/// Write the GitHub-sourced blockers of ticket `ticket_id`: an edge for each that resolves to a
+/// synced ticket, and an unresolved blocker (#4324) for each that doesn't. The unresolved ones that
+/// the ticket no longer names are deleted. One it still names keeps its row, and with it a
+/// person's answer to start without it.
+fn write_github_deps(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    source_id: &str,
+    ticket_id: &str,
+    deps: &GithubDeps,
+    part_indexes: &mut HashMap<String, PartIndex>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_body'",
+        named_params! { ":ticket_id": ticket_id },
+    )?;
+    // `relation: None` means the GraphQL fetch failed: keep the previous edges.
+    if deps.relation.is_some() {
+        tx.execute(
+            "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_relation'",
+            named_params! { ":ticket_id": ticket_id },
+        )?;
+    }
+    let stored = unresolved::unresolved_blockers(tx, ticket_id)?;
+    // The same for the unresolved links.
+    let mut named: HashSet<String> = stored
+        .iter()
+        .filter(|blocker| deps.relation.is_none() && blocker.is_link())
+        .map(|blocker| blocker.reference.to_string())
+        .collect();
+
+    let relation = deps.relation.iter().flatten();
+    let relation = relation.map(|dep| (dep, ORIGIN_GITHUB_RELATION));
+    let body = deps.body.iter().map(|dep| (dep, ORIGIN_GITHUB_BODY));
+    let mut unresolved_deps = Vec::new();
+    for (dep, origin) in relation.chain(body) {
+        let header = deps.header.as_ref();
+        match resolve_github_ref(tx, repo_id, source_id, header, dep, part_indexes)? {
+            Resolution::Ticket(id) => insert_github_edge(tx, &id, ticket_id, origin)?,
+            Resolution::Unresolved(cause) => unresolved_deps.push((dep, origin, cause)),
+        }
+    }
+
+    let mut blockers = Vec::new();
+    if !unresolved_deps.is_empty() {
+        let own = own_repo(tx, repo_id, deps)?;
+        for (dep, origin, cause) in unresolved_deps {
+            let (reference, info) = match dep {
+                DepRef::Part { part } => (BlockerRef::Part(*part), UnresolvedBlocker::no_issue()),
+                DepRef::Issue { repo, number } => {
+                    // A ref that names its repo needs no own one.
+                    let own = own.as_ref().or(repo.as_ref());
+                    let key = own.and_then(|(o, n)| dep_issue_key(dep, (o.as_str(), n.as_str())));
+                    let Some(key) = key else {
+                        warn!(
+                            "ticket #{source_id}: the repo of dependency #{number} is unknown, skipping"
+                        );
+                        continue;
+                    };
+                    let info = deps.issues.get(&key).cloned();
+                    let info = info.unwrap_or_else(|| IssueInfo::unknown("its state wasn't read"));
+                    (BlockerRef::Issue(key), info)
+                }
+            };
+            blockers.push(UnresolvedBlocker {
+                reference,
+                origin: origin.to_string(),
+                cause,
+                info,
+                passed_over: false,
+            });
+        }
+    }
+    if deps.unreadable_link {
+        blockers.push(UnresolvedBlocker {
+            reference: BlockerRef::UnreadableLink,
+            origin: ORIGIN_GITHUB_RELATION.to_string(),
+            cause: UnresolvedCause::Unreadable,
+            info: IssueInfo::unknown("GitHub lists a blocker that this account can't read"),
+            passed_over: false,
+        });
+    }
+    for blocker in &blockers {
+        // The relation comes first and wins over a body line naming the same blocker.
+        if named.insert(blocker.reference.to_string()) {
+            unresolved::upsert(tx, ticket_id, blocker, now)?;
+        }
+    }
+    for blocker in &stored {
+        if !named.contains(&blocker.reference.to_string()) {
+            unresolved::delete(tx, ticket_id, &blocker.reference)?;
+        }
+    }
+    Ok(())
+}
+
+/// Try again to resolve every stored unresolved blocker, of any repo (#4324), so that the order in
+/// which the repos are synced doesn't matter. One that is now a synced ticket becomes an ordinary
+/// edge; the others get their cause refreshed.
+fn retry_unresolved(
+    tx: &rusqlite::Transaction<'_>,
+    part_indexes: &mut HashMap<String, PartIndex>,
+) -> Result<()> {
+    for row in unresolved::all(tx)? {
+        let (dep, header) = match &row.reference {
+            BlockerRef::Issue(key) => {
+                let repo = Some((key.owner.clone(), key.name.clone()));
+                let number = key.number;
+                (DepRef::Issue { repo, number }, None)
+            }
+            BlockerRef::Part(part) => (
+                DepRef::Part { part: *part },
+                crate::github_deps::parse_body(&row.body).0,
+            ),
+            BlockerRef::UnreadableLink => continue,
+        };
+        let header = header.as_ref();
+        match resolve_github_ref(tx, &row.repo_id, &row.source_id, header, &dep, part_indexes)? {
+            Resolution::Ticket(id) => {
+                insert_github_edge(tx, &id, &row.ticket_id, &row.origin)?;
+                unresolved::delete(tx, &row.ticket_id, &row.reference)?;
+            }
+            Resolution::Unresolved(cause) if cause != row.cause => {
+                unresolved::set_cause(tx, &row.ticket_id, &row.reference, cause)?;
+            }
+            Resolution::Unresolved(_) => {}
+        }
+    }
+    Ok(())
 }
 
 impl<'a> TicketSyncer<'a> {
@@ -454,53 +607,21 @@ impl<'a> TicketSyncer<'a> {
         // `conductor_upsert_ticket`) survive.
         let mut part_indexes: HashMap<String, PartIndex> = HashMap::new();
         for (ticket, ticket_id) in &ticket_ids {
-            let Some(deps) = &ticket.github_deps else {
-                continue;
-            };
-            tx.execute(
-                "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_body'",
-                named_params! { ":ticket_id": ticket_id },
-            )?;
-            // `relation: None` means the GraphQL fetch failed: keep the previous edges.
-            if deps.relation.is_some() {
-                tx.execute(
-                    "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_relation'",
-                    named_params! { ":ticket_id": ticket_id },
-                )?;
-            }
-            let relation = deps
-                .relation
-                .iter()
-                .flatten()
-                .map(|r| (r, crate::queue::readiness::ORIGIN_GITHUB_RELATION));
-            let body = deps
-                .body
-                .iter()
-                .map(|r| (r, crate::queue::readiness::ORIGIN_GITHUB_BODY));
-            for (dep, origin) in relation.chain(body) {
-                let Some(blocker_id) = resolve_github_ref(
+            if let Some(deps) = &ticket.github_deps {
+                let source_id = &ticket.source_id;
+                write_github_deps(
                     &tx,
                     repo_id,
-                    &ticket.source_id,
-                    deps.header.as_ref(),
-                    dep,
+                    source_id,
+                    ticket_id,
+                    deps,
                     &mut part_indexes,
-                )?
-                else {
-                    continue;
-                };
-                if &blocker_id == ticket_id {
-                    continue;
-                }
-                // DO NOTHING: a declared edge is never downgraded, and the relation
-                // (written first) wins over a body line naming the same blocker.
-                tx.execute(
-                    "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type, origin) VALUES (:from_id, :to_id, 'blocks', :origin)
-                     ON CONFLICT(from_ticket_id, to_ticket_id, dep_type) DO NOTHING",
-                    named_params! { ":from_id": blocker_id, ":to_id": ticket_id, ":origin": origin },
+                    &now,
                 )?;
             }
         }
+        // Also with no tickets: a repo may have been registered since.
+        retry_unresolved(&tx, &mut part_indexes)?;
 
         tx.commit()?;
         Ok(tickets.len())
@@ -727,7 +848,6 @@ impl<'a> TicketSyncer<'a> {
     /// no `--ticket` is given: one of the repo's tickets, open first, then the most recently
     /// synced (ULID order breaks ties). `None` when the repo has no tickets.
     pub fn smoke_ticket_for_repo(&self, repo_id: &str) -> Result<Option<Ticket>> {
-        use rusqlite::OptionalExtension;
         let sql = format!(
             "SELECT {TICKET_COLS_BARE} FROM tickets WHERE repo_id = :repo_id \
              ORDER BY (state = 'open') DESC, synced_at DESC, id DESC LIMIT 1"

@@ -3971,10 +3971,10 @@
         "type": "object"
       },
       "QueueStatusBlocker": {
-        "description": "A ticket an item waits on.",
+        "description": "An issue an item waits on.",
         "properties": {
           "base_branch": {
-            "description": "The branch a PR for the blocker has to merge into.",
+            "description": "The branch a PR for the blocker has to merge into. Empty when its repo isn't registered.",
             "type": "string"
           },
           "origin": {
@@ -3982,17 +3982,22 @@
             "type": "string"
           },
           "reason": {
-            "description": "`not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.",
+            "description": "`not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked. For a blocker\nthat isn't a synced ticket also its state in words, such as `o/r#1 is open; that repo\nisn't registered`.",
             "type": "string"
           },
           "repo": {
+            "description": "The repo's slug. For a blocker that isn't a synced ticket, `owner/name`, or empty when\nGitHub doesn't say which issue it is.",
             "type": "string"
           },
           "ticket": {
             "type": "string"
           },
           "ticket_id": {
-            "type": "string"
+            "description": "`null` for a blocker that isn't a synced ticket: its repo isn't registered, or it was\nnever synced (#4324). `conductor queue approve` starts the item without it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "title": {
             "type": "string"
@@ -4001,7 +4006,6 @@
         "required": [
           "repo",
           "ticket",
-          "ticket_id",
           "title",
           "base_branch",
           "reason",
@@ -4167,6 +4171,13 @@
                 "description": "The mark of a failed item that a person is fixing (`conductor queue fixing`). Set only\nwhile it counts: once `until` passes the item is failed again."
               }
             ]
+          },
+          "blocker_warnings": {
+            "description": "References in the ticket's text that name no issue or part, probably a typo (#4324). They\ndon't keep the item from starting.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "check": {
             "oneOf": [
@@ -4443,7 +4454,8 @@
           "workflow",
           "created_at",
           "updated_at",
-          "waiting_on"
+          "waiting_on",
+          "blocker_warnings"
         ],
         "type": "object"
       },
@@ -8313,7 +8325,7 @@
     },
     "/api/queue": {
       "get": {
-        "description": "The queue's items in order, without the finished ones unless `items=all`, read from the database alone: a request never asks GitHub and changes nothing. The `queue_changed` event on `/api/events` says when to fetch it again. It isn't sent when only the progress of a `running_step` changed: `workflow_step_progress` has that.\n\nEach item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is always `not_merged`, and readiness is what the queue runner or `conductor queue status` last stored.\n\nAn item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the runner as there. `detail.wait` and `runner_status.running` check its process.",
+        "description": "The queue's items in order, without the finished ones unless `items=all`, read from the database alone: a request never asks GitHub and changes nothing. The `queue_changed` event on `/api/events` says when to fetch it again. It isn't sent when only the progress of a `running_step` changed: `workflow_step_progress` has that.\n\nEach item has runkon's own fields and, in `detail`, conductor's: those of `conductor queue status --json`. In `detail`, `stage` is from a closed set, and `display` (`label`, `detail`, `tone`, `icon`) says how to show an item whose `state` a client doesn't know. A client matches a run to its item through `active_run_id` and `run_ids`. `waiting_on[].reason` is `not_merged` for a blocker that is a synced ticket. For one that isn't, `ticket_id` is `null` and `reason` says in words what the last sync of the blocked ticket found. Readiness is what the queue runner or `conductor queue status` last stored.\n\nAn item has two waits. `detail.wait` is the one conductor shows. `wait` is runkon's, in its own terms: for up to one lease after the queue runner was killed, it and `runner.live` still count the runner as there. `detail.wait` and `runner_status.running` check its process.",
         "operationId": "queue.list",
         "parameters": [
           {

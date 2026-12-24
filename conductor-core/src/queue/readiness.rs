@@ -7,6 +7,10 @@
 //! closed (as completed, for GitHub). Anything else, including a failed GitHub lookup, keeps the
 //! item waiting.
 //!
+//! A blocker that the ticket sync couldn't resolve to a synced ticket (#4324) holds the item too,
+//! unless it is closed as completed or a person started the ticket without it (`queue approve`):
+//! see [`evaluate_unresolved`]. A reference that is probably a typo only gives a warning.
+//!
 //! An item that waits for another to merge after `queue retry --after` (#3877) stays `pending`
 //! and isn't evaluated: the runner retries it once that item is done.
 //!
@@ -30,7 +34,11 @@ use super::{
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
+use crate::github_deps::{IssueKey, IssueState};
 use crate::repo::{Repo, RepoManager};
+use crate::tickets::{
+    find_repo_by_remote, unresolved_blockers, BlockerRef, UnresolvedBlocker, UnresolvedCause,
+};
 use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
@@ -69,6 +77,16 @@ pub trait MergeLookup {
         Ok(false)
     }
 
+    /// The state of an issue in any repo, registered or not (#4324). An unreadable one is an error.
+    /// `None` when GitHub isn't asked: the state stored by the last sync counts.
+    fn issue_state(&self, _issue: &IssueKey) -> Result<Option<IssueState>> {
+        Ok(None)
+    }
+
+    /// Ask GitHub for the state of all `issues` at once, so that the [`Self::issue_state`] calls
+    /// of this tick find them. A lookup that doesn't ask GitHub ignores it.
+    fn prefetch_issue_states(&self, _issues: &[IssueKey]) {}
+
     /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
     /// it once per tick: a merge made outside the queue must show up (#3880).
     fn forget(&self) {}
@@ -87,6 +105,8 @@ pub struct GhMergeLookup {
     /// The listing per (repo, base), or the error message of a failed listing.
     merged: RefCell<HashMap<(String, String), MergedListing>>,
     closed: RefCell<HashMap<(String, String), bool>>,
+    /// The state of each issue asked about, or the message of the failed lookup.
+    issues: RefCell<HashMap<IssueKey, std::result::Result<IssueState, String>>>,
 }
 
 type MergedFetch = Box<dyn Fn(&str, &str, &str) -> Result<Vec<serde_json::Value>> + Send>;
@@ -129,6 +149,7 @@ impl GhMergeLookup {
             fetch,
             merged: RefCell::default(),
             closed: RefCell::default(),
+            issues: RefCell::default(),
         }
     }
 }
@@ -193,9 +214,40 @@ impl MergeLookup for GhMergeLookup {
         })
     }
 
+    fn prefetch_issue_states(&self, issues: &[IssueKey]) {
+        let missing: Vec<IssueKey> = {
+            let known = self.issues.borrow();
+            issues
+                .iter()
+                .filter(|key| !known.contains_key(*key))
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        self.issues
+            .borrow_mut()
+            .extend(crate::github_deps::issue_states(&missing));
+    }
+
     fn forget(&self) {
         self.merged.borrow_mut().clear();
         self.closed.borrow_mut().clear();
+        self.issues.borrow_mut().clear();
+    }
+
+    fn issue_state(&self, issue: &IssueKey) -> Result<Option<IssueState>> {
+        let known = self.issues.borrow().get(issue).cloned();
+        let answer = known.unwrap_or_else(|| {
+            let asked = crate::github_deps::issue_state(&issue.owner, &issue.name, issue.number);
+            let answer = asked.map_err(ConductorError::into_lookup_message);
+            self.issues
+                .borrow_mut()
+                .insert(issue.clone(), answer.clone());
+            answer
+        });
+        answer.map(Some).map_err(ConductorError::TicketSync)
     }
 
     fn closed_unmerged_pr(&self, repo: &Repo, pr: i64) -> Result<bool> {
@@ -260,19 +312,53 @@ pub const ORIGIN_GITHUB_BODY: &str = "github_body";
 /// A blocker that isn't done yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingOn {
-    pub ticket_id: String,
+    /// `None` for a blocker that isn't a synced ticket (#4324).
+    pub ticket_id: Option<String>,
+    /// The repo's slug, or `owner/name` (empty when unknown) for one that isn't a synced ticket.
     pub repo_slug: String,
     pub source_id: String,
     pub title: String,
-    /// The branch a PR for the blocker has to merge into.
+    /// The branch a PR for the blocker has to merge into. Empty when its repo isn't registered.
     pub base_branch: String,
-    /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.
+    /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked. For a blocker
+    /// that isn't a synced ticket, its state and why it isn't one, in words.
     pub reason: String,
     /// Where the dependency edge came from: `declared`, `github_relation` or `github_body`.
     pub origin: String,
 }
 
 impl WaitingOn {
+    /// `repo#n`. For a blocker that isn't a synced ticket, the reference it is stored under
+    /// ([`BlockerRef`]).
+    pub fn label(&self) -> String {
+        if self.repo_slug.is_empty() {
+            self.source_id.clone()
+        } else {
+            format!("{}#{}", self.repo_slug, self.source_id)
+        }
+    }
+
+    /// Whether it isn't a synced ticket, so that `queue approve` can start the ticket without it.
+    pub fn is_unresolved(&self) -> bool {
+        self.ticket_id.is_none()
+    }
+
+    /// Whether its reason already names the blocker: a blocker that isn't a synced ticket, whose
+    /// state could be read.
+    pub fn reason_names_it(&self) -> bool {
+        self.is_unresolved() && self.lookup_failed_message().is_none()
+    }
+
+    /// The blocker and why it holds the ticket, in one phrase.
+    pub fn describe(&self) -> String {
+        if self.reason_names_it() {
+            // It names the blocker itself.
+            self.reason.clone()
+        } else {
+            format!("{} [{}]", self.label(), self.reason)
+        }
+    }
+
     /// Whether the blocker is simply not merged yet (rather than a failed lookup).
     pub fn is_not_merged(&self) -> bool {
         self.reason == REASON_NOT_MERGED
@@ -289,6 +375,10 @@ impl WaitingOn {
 pub struct Readiness {
     pub ready: bool,
     pub waiting_on: Vec<WaitingOn>,
+    /// References that don't hold the item, but are probably a typo (#4324).
+    pub warnings: Vec<String>,
+    /// Blockers that a person started the ticket without (`queue approve`).
+    pub passed_over: Vec<WaitingOn>,
 }
 
 /// The merge an item waits for: a `ready` one before it starts (see [`merge_ahead_where`]), or a
@@ -373,6 +463,9 @@ pub(super) fn start_held_by_merge<'a>(
 pub struct StatusEntry {
     pub item: QueueItem,
     pub waiting_on: Vec<WaitingOn>,
+    /// References in the ticket that hold nothing, but are probably a typo
+    /// ([`Readiness::warnings`]).
+    pub blocker_warnings: Vec<String>,
     /// The gate where the item's live run waits for a person, if any (#3778). Read from the
     /// run each time, never stored: the item's state stays `gated` or `merging`.
     pub waiting_gate: Option<WaitGateSummary>,
@@ -561,7 +654,7 @@ pub(super) fn evaluate_with(
             }
         };
         waiting_on.push(WaitingOn {
-            ticket_id: blocker.id.clone(),
+            ticket_id: Some(blocker.id.clone()),
             repo_slug: blocker_repo.slug.clone(),
             source_id: blocker.source_id.clone(),
             title: blocker.title.clone(),
@@ -570,10 +663,167 @@ pub(super) fn evaluate_with(
             origin: blocker.origin.clone(),
         });
     }
-    Ok(Readiness {
-        ready: waiting_on.is_empty(),
+    let mut readiness = Readiness {
         waiting_on,
-    })
+        ..Readiness::default()
+    };
+    evaluate_unresolved(conn, config, item, lookup, &mut readiness)?;
+    readiness.ready = readiness.waiting_on.is_empty();
+    Ok(readiness)
+}
+
+/// Add to `out` the blockers of `item`'s ticket that the sync couldn't resolve to a synced ticket
+/// (#4324):
+///
+/// - Closed as completed: nothing.
+/// - Open, or closed for another reason: it holds the item. In a registered repo a PR that closes
+///   it and merged into the base an ordinary blocker would have counts as done, too.
+/// - Its state can't be read: it holds the item, as any failed lookup does. A link that GitHub
+///   knows no issue for is one of these.
+/// - A reference in the body that is no issue, or a `part k` with no match: a warning.
+/// - One that a person started the ticket without: it is in `passed_over`.
+///
+/// A stored state is asked about again with `lookup`, except a completed one and a reference that
+/// is no issue: those change only with a sync.
+pub(super) fn evaluate_unresolved(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    lookup: &dyn MergeLookup,
+    out: &mut Readiness,
+) -> Result<()> {
+    for blocker in unresolved_blockers(conn, &item.ticket_id)? {
+        let Some(issue) = blocker.issue() else {
+            match &blocker.reference {
+                BlockerRef::Part(part) => out.warnings.push(part_warning(*part, blocker.cause)),
+                _ => {
+                    let reason = lookup_failed(blocker.info.error.as_deref());
+                    let waiting = unresolved_wait(&blocker, None, String::new(), reason);
+                    push_unresolved(out, &blocker, waiting);
+                }
+            }
+            continue;
+        };
+        let repo = match find_repo_by_remote(conn, &issue.owner, &issue.name)? {
+            Some(id) => Some(RepoManager::new(conn, config).get_by_id(&id)?),
+            None => None,
+        };
+        let base = match &repo {
+            Some(repo) if repo.id == item.repo_id => item.base_branch.clone(),
+            Some(repo) => repo.default_branch.clone(),
+            None => String::new(),
+        };
+        let stored = blocker.info.state;
+        let settled = matches!(stored, IssueState::Completed | IssueState::NotAnIssue);
+        // A person's answer stands whatever GitHub says now.
+        let asked = if settled || blocker.passed_over {
+            Ok(None)
+        } else {
+            lookup
+                .issue_state(issue)
+                .map_err(ConductorError::into_lookup_message)
+        };
+        let state = asked.map(|state| state.unwrap_or(stored));
+        let registered = repo.is_some();
+        let reason = match state {
+            Ok(IssueState::Completed) => continue,
+            Ok(IssueState::NotAnIssue) if !blocker.is_link() => {
+                out.warnings.push(format!(
+                    "{issue} in the ticket's text is no such issue, or not readable; it doesn't \
+                     hold the ticket"
+                ));
+                continue;
+            }
+            Ok(IssueState::NotAnIssue) => {
+                lookup_failed(Some("GitHub finds no such issue, or it isn't readable"))
+            }
+            Ok(IssueState::Unknown) => lookup_failed(blocker.info.error.as_deref()),
+            Err(message) => lookup_failed(Some(&message)),
+            Ok(state @ (IssueState::Open | IssueState::NotPlanned)) => {
+                let merged = match &repo {
+                    Some(repo) if !blocker.passed_over => {
+                        lookup.merged_pr_into(repo, &issue.number.to_string(), &base)
+                    }
+                    _ => Ok(None),
+                };
+                match merged {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => open_reason(issue, state, registered),
+                    Err(e) => lookup_failed(Some(&e.into_lookup_message())),
+                }
+            }
+        };
+        let waiting = unresolved_wait(&blocker, Some(issue), base, reason);
+        push_unresolved(out, &blocker, waiting);
+    }
+    Ok(())
+}
+
+fn push_unresolved(out: &mut Readiness, blocker: &UnresolvedBlocker, waiting: WaitingOn) {
+    if blocker.passed_over {
+        out.passed_over.push(waiting);
+    } else {
+        out.waiting_on.push(waiting);
+    }
+}
+
+/// `blocker` as something the item waits on. Its [`WaitingOn::label`] is its reference.
+fn unresolved_wait(
+    blocker: &UnresolvedBlocker,
+    issue: Option<&IssueKey>,
+    base_branch: String,
+    reason: String,
+) -> WaitingOn {
+    let (repo_slug, source_id) = match issue {
+        Some(key) => (
+            format!("{}/{}", key.owner, key.name),
+            key.number.to_string(),
+        ),
+        None => (String::new(), blocker.reference.to_string()),
+    };
+    WaitingOn {
+        ticket_id: None,
+        repo_slug,
+        source_id,
+        title: blocker.info.title.clone().unwrap_or_default(),
+        base_branch,
+        reason,
+        origin: blocker.origin.clone(),
+    }
+}
+
+fn lookup_failed(message: Option<&str>) -> String {
+    let message = message.unwrap_or("its state couldn't be read");
+    format!("{REASON_LOOKUP_FAILED_PREFIX}{message}")
+}
+
+/// Why an issue that isn't a synced ticket holds an item: `o/r#1 is open; that repo isn't
+/// registered`.
+fn open_reason(issue: &IssueKey, state: IssueState, registered: bool) -> String {
+    let state = if state == IssueState::Open {
+        "is open"
+    } else {
+        "was closed as not planned"
+    };
+    let why = if registered {
+        "it was never synced"
+    } else {
+        "that repo isn't registered"
+    };
+    format!("{issue} {state}; {why}")
+}
+
+/// The warning for a `part k` that names no synced ticket.
+fn part_warning(part: u32, cause: UnresolvedCause) -> String {
+    let why = match cause {
+        UnresolvedCause::NoPartHeader => "the ticket has no `Part k/M of #U` header",
+        UnresolvedCause::RepoNotRegistered => "its umbrella's repo isn't registered",
+        _ => {
+            "no synced ticket is that part of the umbrella (one closed before conductor synced it \
+             looks the same)"
+        }
+    };
+    format!("part {part} in the ticket's text isn't known: {why}; it doesn't hold the ticket")
 }
 
 /// The blocker's own PR as far as conductor knows it: the PR number of its live queue item, and
@@ -928,11 +1178,11 @@ fn is_held(item: &QueueItem) -> bool {
         )
 }
 
-/// The items of a queue read, with their states settled, and what each waits on (one list per
-/// item).
+/// The items of a queue read, with their states settled, and the readiness of each (the default
+/// for one that isn't evaluated).
 pub(super) struct Evaluated {
     pub(super) rows: Vec<Row>,
-    pub(super) waiting_on: Vec<Vec<WaitingOn>>,
+    pub(super) readiness: Vec<Readiness>,
 }
 
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
@@ -969,15 +1219,16 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
     let tickets = TicketItems::new(conn, &stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
     let mut rows = stores.rows(conn)?;
-    let mut blockers = Vec::with_capacity(rows.len());
+    prefetch_unresolved_states(conn, &rows, lookup)?;
+    let mut evaluated = Vec::with_capacity(rows.len());
     for Row { view: item, .. } in &mut rows {
-        let mut waiting_on = Vec::new();
+        let mut readiness = Readiness::default();
         if is_held(item) {
-            waiting_on = evaluate_with(conn, config, item, lookup, &live)?.waiting_on;
+            readiness = evaluate_with(conn, config, item, lookup, &live)?;
         } else if matches!(item.state, QueueState::Pending | QueueState::Ready)
             && item.after.is_none()
         {
-            let readiness = evaluate_with(conn, config, item, lookup, &live)?;
+            readiness = evaluate_with(conn, config, item, lookup, &live)?;
             // An item isn't ready before its check passes (#3872).
             let want = if readiness.ready && !super::check::awaits_check(item) {
                 QueueState::Ready
@@ -988,14 +1239,46 @@ fn evaluate_all(conn: &Connection, config: &Config, lookup: &dyn MergeLookup) ->
                 note_unblocked(&stores, &item.id, readiness.ready)?;
                 item.state = want;
             }
-            waiting_on = readiness.waiting_on;
         }
-        blockers.push(waiting_on);
+        evaluated.push(readiness);
     }
     Ok(Evaluated {
         rows,
-        waiting_on: blockers,
+        readiness: evaluated,
     })
+}
+
+/// Ask GitHub once for the state of every unresolved blocker that [`evaluate_unresolved`] will ask
+/// about for these rows, instead of once per blocker.
+fn prefetch_unresolved_states(
+    conn: &Connection,
+    rows: &[Row],
+    lookup: &dyn MergeLookup,
+) -> Result<()> {
+    let mut keys: Vec<IssueKey> = Vec::new();
+    for Row { view: item, .. } in rows {
+        let waits = is_held(item)
+            || (matches!(item.state, QueueState::Pending | QueueState::Ready)
+                && item.after.is_none());
+        if !waits {
+            continue;
+        }
+        for blocker in unresolved_blockers(conn, &item.ticket_id)? {
+            let settled = matches!(
+                blocker.info.state,
+                IssueState::Completed | IssueState::NotAnIssue
+            );
+            if let Some(issue) = blocker.issue() {
+                if !settled && !blocker.passed_over && !keys.contains(issue) {
+                    keys.push(issue.clone());
+                }
+            }
+        }
+    }
+    if !keys.is_empty() {
+        lookup.prefetch_issue_states(&keys);
+    }
+    Ok(())
 }
 
 /// Store whether what blocks the item's ticket is done, for the readers that may not ask GitHub.
@@ -1015,8 +1298,9 @@ pub(super) fn note_unblocked(stores: &Stores<'_>, item_id: &str, unblocked: bool
 /// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
 /// (a closing PR, or its own PR from its queue item or worktree branch, merged into the base) is
 /// still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
-/// whether it was closed as completed isn't stored.) An item the ready check held as not ready
-/// gets its `waiting_on` the same way, and stays parked (#3979).
+/// whether it was closed as completed isn't stored.) A blocker that isn't a synced ticket counts
+/// with the state the last sync of the blocked ticket stored (#4324). An item the ready check held
+/// as not ready gets its `waiting_on` the same way, and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
     let limits = &mut StepLimits::default();
     Ok(read_queue(conn, config, ItemFilter::Open, limits)?.entries)
@@ -1031,23 +1315,27 @@ pub(super) fn evaluate_stored(
 ) -> Result<Evaluated> {
     let tickets = TicketItems::new(conn, stores);
     let live = |ticket_id: &str| tickets.get(ticket_id);
-    let mut blockers = Vec::with_capacity(rows.len());
+    let mut evaluated = Vec::with_capacity(rows.len());
     for Row { view: item, .. } in &mut rows {
-        let mut waiting_on = Vec::new();
+        let mut readiness = Readiness::default();
         if is_held(item) {
-            waiting_on = evaluate_with(conn, config, item, &StoredLookup, &live)?.waiting_on;
+            readiness = evaluate_with(conn, config, item, &StoredLookup, &live)?;
         } else if item.state == QueueState::Pending && item.after.is_none() {
-            let readiness = evaluate_with(conn, config, item, &StoredLookup, &live)?;
+            readiness = evaluate_with(conn, config, item, &StoredLookup, &live)?;
             if readiness.ready && !super::check::awaits_check(item) {
                 item.state = QueueState::Ready;
             }
-            waiting_on = readiness.waiting_on;
+        } else if item.state == QueueState::Ready {
+            // Its stored state is trusted. A typo in its ticket is still worth a warning.
+            let mut stored = Readiness::default();
+            evaluate_unresolved(conn, config, item, &StoredLookup, &mut stored)?;
+            readiness.warnings = stored.warnings;
         }
-        blockers.push(waiting_on);
+        evaluated.push(readiness);
     }
     Ok(Evaluated {
         rows,
-        waiting_on: blockers,
+        readiness: evaluated,
     })
 }
 
@@ -1057,7 +1345,7 @@ mod waiting_on_reason_tests {
 
     fn waiting(reason: &str) -> WaitingOn {
         WaitingOn {
-            ticket_id: "t".into(),
+            ticket_id: Some("t".into()),
             repo_slug: "r".into(),
             source_id: "1".into(),
             title: "T".into(),

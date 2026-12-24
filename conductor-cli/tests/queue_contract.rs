@@ -261,7 +261,12 @@ fn mcp_queue_add_remove_and_clear() {
     // A new item has few fields set; the cleared ones have the rest of the same struct.
     let mut report = added["content"][0].clone();
     let new_items = report.as_object_mut().unwrap().remove("added").unwrap();
-    assert_every_field_seen("conductor_queue_add", &[&report], &[]);
+    // No fixture ticket has an unresolved blocker, so neither field is ever set.
+    assert_every_field_seen(
+        "conductor_queue_add",
+        &[&report],
+        &["blocker_warnings", "held_by"],
+    );
     let clear = &cleared[0]["content"][0];
     assert_every_field_seen(
         "the queue items of conductor_queue_add and conductor_queue_clear",

@@ -40,13 +40,14 @@ pub use runkon_ops::ItemFilter;
 use super::after::{check_action, check_target, waiting_after};
 use super::check::{self, CheckState};
 use super::commands::check_removal;
-use super::item_wait::{item_waits, ticket_label};
+use super::item_wait::item_waits;
 use super::ops_store::{lock, OpsStore};
 use super::pool_wait::{held_merge, merge_at_gate};
 use super::pools::{external_steps, PoolView};
 use super::readiness::{
     delayed_steps, evaluate_stored, item_facts, own_run_usage_limit, running_step,
-    start_held_by_merge, Evaluated, GateLookup, ItemFacts, StatusEntry, WaitingForMerge, WaitingOn,
+    start_held_by_merge, Evaluated, GateLookup, ItemFacts, Readiness, StatusEntry, WaitingForMerge,
+    WaitingOn,
 };
 use super::retry::{check_resumable, RetryAction};
 use super::runkon::host::phase_pool;
@@ -143,10 +144,7 @@ fn blocker_status(blocker: &ItemRef, waiting_on: Option<&[WaitingOn]>) -> Blocke
         None => BlockerStatus::Unknown,
         Some([]) => BlockerStatus::Done,
         Some(open) => {
-            let labels: Vec<String> = open
-                .iter()
-                .map(|w| ticket_label(&w.repo_slug, &w.source_id))
-                .collect();
+            let labels: Vec<String> = open.iter().map(WaitingOn::label).collect();
             BlockerStatus::Open {
                 label: labels.join(", "),
             }
@@ -279,7 +277,8 @@ struct Shared {
     stored: Vec<RunkonItem>,
     /// Each as conductor shows it, its state settled.
     items: Vec<QueueItem>,
-    waiting_on: Vec<Vec<WaitingOn>>,
+    /// What each waits on, and the warnings about its blockers.
+    readiness: Vec<Readiness>,
     /// Where each item is in the lists above.
     index: HashMap<ItemId, usize>,
     pools: Vec<PoolView>,
@@ -299,7 +298,7 @@ impl Shared {
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let stores = Stores::on(conn)?;
-        let Evaluated { rows, waiting_on } = match evaluated {
+        let Evaluated { rows, readiness } = match evaluated {
             Some(evaluated) => evaluated,
             None => {
                 let rows = match filter {
@@ -331,7 +330,7 @@ impl Shared {
                 .collect(),
             stored,
             items,
-            waiting_on,
+            readiness,
             pools,
             external,
             at_gate,
@@ -340,20 +339,20 @@ impl Shared {
     }
 
     /// Put `row`, read on its own, in its item's place.
-    fn put(&mut self, row: Row, waiting_on: Vec<WaitingOn>) -> usize {
+    fn put(&mut self, row: Row, readiness: Readiness) -> usize {
         let id = row.item.id;
         match self.index.get(&id) {
             Some(&at) => {
                 self.stored[at] = row.item;
                 self.items[at] = row.view;
-                self.waiting_on[at] = waiting_on;
+                self.readiness[at] = readiness;
                 at
             }
             None => {
                 let at = self.stored.len();
                 self.stored.push(row.item);
                 self.items.push(row.view);
-                self.waiting_on.push(waiting_on);
+                self.readiness.push(readiness);
                 self.index.insert(id, at);
                 at
             }
@@ -420,11 +419,10 @@ impl State<'_> {
             Err(ReadError::Unreadable(_)) => return Ok(None),
             Err(ReadError::Failed(e)) => return Err(e),
         };
-        let Evaluated { rows, waiting_on } =
-            evaluate_stored(conn, self.config, &stores, vec![row])?;
+        let Evaluated { rows, readiness } = evaluate_stored(conn, self.config, &stores, vec![row])?;
         // One row in, one out.
-        let read = rows.into_iter().zip(waiting_on).next();
-        Ok(read.map(|(row, waiting_on)| shared.put(row, waiting_on)))
+        let read = rows.into_iter().zip(readiness).next();
+        Ok(read.map(|(row, readiness)| shared.put(row, readiness)))
     }
 
     fn waiting_on(&mut self, conn: &Connection, item: &OpsItem) -> Result<Option<Vec<WaitingOn>>> {
@@ -432,7 +430,7 @@ impl State<'_> {
         let shared = self.shared.as_ref();
         Ok(at
             .zip(shared)
-            .map(|(at, shared)| shared.waiting_on[at].clone()))
+            .map(|(at, shared)| shared.readiness[at].waiting_on.clone()))
     }
 
     /// `item` with its `waiting_on` and the gate, merge or slot it waits for, what a retry of a
@@ -466,7 +464,8 @@ impl State<'_> {
             QueueState::Running | QueueState::Preparing | QueueState::Merging
         );
         Ok(Some(StatusEntry {
-            waiting_on: shared.waiting_on[at].clone(),
+            waiting_on: shared.readiness[at].waiting_on.clone(),
+            blocker_warnings: shared.readiness[at].warnings.clone(),
             waiting_for_merge: shared.merge_ahead(conn, self.config, &item),
             waiting_after: waiting_after(conn, &item),
             waiting_external: shared.external.get(&item.id).filter(|_| under_way).cloned(),

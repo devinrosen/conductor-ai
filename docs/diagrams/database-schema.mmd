@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (111 migrations)
+%% Entity-relationship diagram for conductor.db (112 migrations)
 erDiagram
 
     _conductor_meta {
@@ -170,6 +170,18 @@ erDiagram
         text ticket_id FK
         text label PK
         text color
+    }
+
+    ticket_unresolved_blockers {
+        text ticket_id FK
+        text reference PK
+        text origin
+        text cause
+        text state
+        text state_error
+        text title
+        text synced_at
+        text passed_over_at
     }
 
     tickets {
@@ -361,6 +373,7 @@ erDiagram
     tickets ||--o{ ticket_labels : "has"
     tickets ||--o{ ticket_dependencies : "blocks"
     tickets ||--o{ ticket_dependencies : "blocked by"
+    tickets ||--o{ ticket_unresolved_blockers : "blocked by (unresolved)"
     tickets ||--o{ feature_tickets : "in"
     features ||--o{ feature_tickets : "groups"
     features ||--o{ workflow_runs : "for"
